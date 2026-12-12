@@ -9,12 +9,46 @@ if(BUILD_TESTING)
         "${PROJECT_SOURCE_DIR}/tests/gpu/c1.py" "$<TARGET_FILE:gpu_decode>")
     if(APPLE)
         enable_language(OBJCXX)
-        add_executable(gpu_offscreen offscreen.cpp offscreen.mm)
-        set_target_properties(gpu_offscreen PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
-        target_compile_options(gpu_offscreen PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
-        target_link_libraries(gpu_offscreen PRIVATE ps5_gpu "-framework Metal" "-framework Foundation")
+        add_library(gpu_readback STATIC readback.cpp offscreen.mm)
+        set_target_properties(gpu_readback PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
+        target_compile_options(gpu_readback PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
+        target_link_libraries(gpu_readback PUBLIC ps5_gpu PRIVATE "-framework Metal" "-framework Foundation")
+        add_executable(gpu_offscreen offscreen.cpp)
+        target_link_libraries(gpu_offscreen PRIVATE gpu_readback)
         add_test(NAME gpu.offscreen COMMAND gpu_offscreen)
         set_tests_properties(gpu.offscreen PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
+        if(TARGET ps5_cpu)
+            set(draw_dir "${CMAKE_BINARY_DIR}/draw")
+            foreach(variant IN ITEMS A B)
+                set(base "${draw_dir}/draw${variant}")
+                add_custom_command(OUTPUT "${base}.bin"
+                    COMMAND "${CMAKE_COMMAND}" -E make_directory "${draw_dir}"
+                    COMMAND "${CMAKE_CXX_COMPILER}" -target x86_64-none-elf -c -DDRAW_${variant}
+                        "${PROJECT_SOURCE_DIR}/tools/fixtures/draw.S" -o "${base}.o"
+                    COMMAND "${CPU_OBJCOPY}" -O binary -j .text "${base}.o" "${base}.bin"
+                    DEPENDS "${PROJECT_SOURCE_DIR}/tools/fixtures/draw.S" VERBATIM)
+            endforeach()
+            add_custom_target(draw_fixtures DEPENDS "${draw_dir}/drawA.bin" "${draw_dir}/drawB.bin")
+            add_library(draw_guest STATIC guest.cpp)
+            add_dependencies(draw_guest draw_fixtures)
+            target_include_directories(draw_guest PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+            target_link_libraries(draw_guest PUBLIC ps5_runtime ps5_gpu)
+
+            add_executable(draw_test ../../tests/integration/draw.cpp)
+            target_link_libraries(draw_test PRIVATE draw_guest)
+            ps5_sign_cpu(draw_test)
+            add_test(NAME runtime.draw COMMAND draw_test "${draw_dir}")
+
+            add_executable(gpu_frames frames.cpp ../../src/macos/presenter.mm)
+            set_target_properties(gpu_frames PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
+            target_compile_options(gpu_frames PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
+            target_link_libraries(gpu_frames PRIVATE draw_guest gpu_readback
+                "-framework AppKit" "-framework MetalKit" "-framework QuartzCore" "-framework Metal")
+            ps5_sign_cpu(gpu_frames)
+            add_test(NAME gpu.frames COMMAND gpu_frames "${draw_dir}")
+            set_tests_properties(runtime.draw gpu.frames PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+        endif()
     endif()
 endif()
 

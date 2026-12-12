@@ -2,7 +2,7 @@
 
 Build one macOS runtime for multiple PS5 games. ANIMAL WELL is the first private integration fixture. Select behavior by capability and keep title-specific expectations in tests.
 
-**Current milestone** — Two generated guest contexts can call a checked read service and resume through a guest return. An independent Metal experiment renders a synthetic draw offscreen. For ANIMAL WELL the highest verified milestone is read-only inspection.
+**Current milestone** — Two generated guest contexts can call a checked read service and resume through a guest return. Drawing variants of A and B submit synthetic commands, receive completed fences and flip distinct Metal frames. For ANIMAL WELL the highest verified milestone is read-only inspection.
 
 ### Next three parallel PRs
 
@@ -16,7 +16,7 @@ Start each branch from the merged [Step 5 baseline](https://github.com/coma8765/
 
 **First execution** — Join 5A and 5B in [5C](#5c-attempt-one-bounded-start). Stop at the first verified service boundary or earlier blocker. [5D](#5d-implement-services-as-the-guest-reaches-them) adds the observed services one at a time. A window is optional for this work.
 
-**From window to game frame** — [6B](#6b-present-generated-guest-frames) reuses the 6A window for generated guests independently of private startup. [Step 6 Live](#step-6-live-present-a-frame-from-a-running-game) requires both the renderer and a running game that reaches a graphics submission.
+**From window to game frame** — [6B](#6b-present-generated-guest-frames) presents generated guest frames independently of private startup. [Step 6 Live](#step-6-live-present-a-frame-from-a-running-game) requires both the renderer and a running game that reaches a graphics submission.
 
 ### What the merged code proves
 
@@ -45,7 +45,7 @@ Defer a complete console OS, firmware boot, network services and a general packa
 
 ## 2. Platform boundaries
 
-Use C++20, CMake and CTest in one repository. Keep one CLI and a common session lifecycle for the future app. Keep the five internal static libraries independently testable. The CPU target is optional. The GPU still runs offline, so its runtime connection in the diagram is planned.
+Use C++20, CMake and CTest in one repository. Keep one CLI and a common session lifecycle for the future app. Keep the five internal static libraries independently testable. The CPU target is optional. The generated drawing harness connects the session to the GPU through synchronous submit and flip callbacks.
 
 ### Five internal libraries
 
@@ -55,7 +55,7 @@ Use C++20, CMake and CTest in one repository. Keep one CLI and a common session 
 | `ps5_loader` | Module formats, dependency graph, mapping and relocation plans | None. Receives a bounded byte reader | Load a memory-backed ELF without an image reader or CPU |
 | `ps5_cpu` | Register state, execution backends, faults and service exits | None. Receives a guest memory interface | Execute a tiny program and return a typed exit without linking services |
 | `ps5_gpu` | Packet decoder, state, shader translation and render operations | None. Receives bounded snapshots and a renderer interface | Decode an offline submission without a CPU, OS services or window |
-| `ps5_runtime` | Session, guest memory ownership, linking policy, threads, services, scheduling and reporting | Content and loader, optional CPU, future GPU | Run A → B → A against deterministic backends |
+| `ps5_runtime` | Session, guest memory ownership, linking policy, threads, services, scheduling and reporting | Content and loader, optional CPU and GPU | Run A → B → A against deterministic backends |
 
 Keep shared value types and narrow interfaces in `include/ps5/`. Each component owns its public header and keeps implementation details private. The four lower-level libraries are independent. The loader returns a mapping plan for the runtime to apply. When guest code requests a service, the CPU returns control to the runtime for dispatch. GPU completion reaches the scheduler through an event. This prevents a CPU → services → CPU dependency cycle.
 
@@ -219,7 +219,7 @@ Reproduce startup with fixture A and inspect the private entry and its dependenc
 
 #### 6B. Present generated guest frames
 
-**First guest-submitted frame** — Add drawing variants of A and B that issue a synthetic submit and flip with their own command and resource bytes. Validate guest ranges in the runtime, pass owned snapshots to `ps5_gpu` and return completion to the scheduler. Feed the existing synthetic decoder and 6A presenter. This can run independently of private startup and AGC research.
+**First guest-submitted frame** — [Generated drawing variants of A and B](../../../experiments/gpu/README.md#generated-guest-frames) submit their own commands, shader literals and textures. The session checks guest ranges, snapshots the bytes for `ps5_gpu` and returns the completed fence before accepting a flip. The opt-in AppKit window presents the verified Metal readbacks. This experiment covers one synchronous submission per session.
 
 **Renderer work** — Extend coverage in separate changes while preserving the generated frame tests.
 

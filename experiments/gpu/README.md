@@ -64,3 +64,37 @@ within one level per channel, exact clear and exterior pixels, and the
 completion signal. It excludes the shared diagonal from frame comparison.
 Shader errors use zero-based word offsets within the shader, so a trailing
 instruction fails at word 2. Full programs and live submissions remain open.
+
+## Generated guest frames
+
+With the default Release test build and Unicorn installed, run from the repository root.
+
+```sh
+ctest --test-dir build -R 'runtime[.]draw|gpu[.]frames' -V
+build/experiments/gpu/gpu_frames build/draw --present
+```
+
+Use only the generated fixtures in `build/draw`. The first test uses a recording
+renderer and needs no GPU. The second uses Metal without opening a window.
+The optional window shows the two verified readbacks in flip order. Each
+`presented` line requires both command completion and a drawable callback with
+a nonzero presentation time. Exit 77 indicates unavailable hardware or display.
+
+[draw.S](../../tools/fixtures/draw.S) builds two raw x86-64 variants. A adds
+40 and 2. B reads its TLS word and adds the value through a pointer at a
+different load address. Each checks its result before an INT3 submit. The
+fixture ABI uses RDI for 18 command words, RAX for two shader words and R11
+for 16 texture bytes. The session snapshots all three ranges before decoding.
+A successful synchronous draw returns its completed fence in R11. The guest
+checks that value, then requests a flip with the fence in RDI.
+
+| Guest | Gain | First texel RGB | Expected top-left RGB | Fence |
+| --- | --- | --- | --- | --- |
+| A | 1 | 220, 40, 60 | 120, 40, 60 | 7 |
+| B | 0.5 | 100, 200, 60 | 35, 70, 45 | 8 |
+
+The offscreen pixel tolerances above apply to both guests. Command offsets
+count words from the submission start. Shader offsets count from the shader
+start. This single-thread fixture protocol exercises the existing synthetic
+decoder. Console graphics APIs, renderer selection and live game frames
+remain separate work.

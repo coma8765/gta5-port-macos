@@ -23,7 +23,6 @@ add_executable(ps5_startup src/loader/startup.cpp)
 target_link_libraries(ps5_startup PRIVATE ps5_loader ps5_content)
 
 include(src/gpu/targets.cmake)
-add_subdirectory(experiments/gpu)
 option(PS5_CPU "Build the Apple silicon CPU comparison and synthetic execution tests" ON)
 if(PS5_CPU)
     set(UNICORN_ROOT "${CMAKE_BINARY_DIR}/deps/unicorn" CACHE PATH "Unicorn 2.1.4 Python package directory")
@@ -38,6 +37,7 @@ endif()
 include(src/content/targets.cmake)
 include(src/loader/targets.cmake)
 include(src/runtime/targets.cmake)
+add_subdirectory(experiments/gpu)
 
 # Platform composition belongs in the runtime. Check even CPU-off configurations.
 foreach(target IN ITEMS ps5_content ps5_loader ps5_cpu ps5_gpu)

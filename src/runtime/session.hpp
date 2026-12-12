@@ -2,10 +2,17 @@
 #include "ps5/cpu.hpp"
 #include "services/read.hpp"
 
+#include <functional>
 #include <optional>
 #include <vector>
 
+namespace ps5::gpu { struct Triangle; }
+
 namespace ps5::runtime {
+// A successful synthetic submit returns only after the renderer signals the fence.
+using Submit = std::function<int(const gpu::Triangle&, float)>;
+using Flip = std::function<int(unsigned)>;
+
 struct Trap {
     uint64_t pc, resume_pc;
 };
@@ -39,6 +46,7 @@ public:
     Session& operator=(const Session&) = delete;
 
     Event dispatch(std::span<const Trap> allowed = {}, uint64_t stop = 0);
+    int dispatch_draw(Trap submit_site, Trap flip_site, const Submit&, const Flip&);
     void register_read(Trap);
     void preopen(uint64_t handle, std::vector<uint8_t> data);
     Event run_services(uint64_t stop = 0);
