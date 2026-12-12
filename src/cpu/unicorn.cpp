@@ -164,6 +164,7 @@ public:
     uint64_t tail_end{};
     std::array<uint8_t, 64> saved{};
     std::optional<uint64_t> saved_start;
+    bool rejected_tail_write{};
 
     static void tail_access(uc_engine* uc, uc_mem_type type, uint64_t address, int width,
                             int64_t, void* arg) {
@@ -180,6 +181,7 @@ public:
             self.saved_start = address;
         }
         if (address < self.tail_end && uint64_t(width) <= self.tail_end - address) return;
+        if (type == UC_MEM_WRITE) self.rejected_tail_write = true;
         if (!self.fault_address) self.fault_address = std::max(address, self.tail_end);
         self.halt(Reason::fault, type == UC_MEM_WRITE ? "write_protected" : "read_protected");
     }
@@ -265,9 +267,13 @@ public:
         reason = Reason::stopped;
         fault_address.reset();
         saved_start.reset();
+        rejected_tail_write = false;
         detail = "";
         auto result = uc_emu_start(engine.get(), regs.rip, UINT64_MAX, 0, 0);
-        if (saved_start && fault_address)
+        // A fetch fault can precede the next instruction hook. In that case
+        // the saved bytes belong to a store that already completed.
+        if (saved_start && (rejected_tail_write || result == UC_ERR_WRITE_UNMAPPED ||
+                            result == UC_ERR_WRITE_PROT))
             check(uc_mem_write(engine.get(), *saved_start, saved.data(), tail_end - *saved_start));
         check(uc_context_save(engine.get(), context));
         regs = state();
