@@ -298,6 +298,7 @@ static void partial_page(uint64_t size) {
         0x48, 0x89, 0x07, 0xcc, // mov [rdi],rax
         0x48, 0x8b, 0x07, 0xcc, // mov rax,[rdi]
         0xc5, 0xf8, 0x11, 0x07, 0xcc, // vmovups [rdi],xmm0
+        0xff, 0xd0, // call rax
     };
     cpu->write(code, program);
     auto& mem = cpu->memory();
@@ -336,6 +337,19 @@ static void partial_page(uint64_t size) {
     auto denied = run(code, end);
     expect(denied.reason == Reason::fault && denied.detail == "write_protected" &&
            denied.fault_address == end, "tail_store_allowed");
+
+    // The next fetch can fault before the next instruction hook runs.
+    constexpr auto call = code + sizeof(program) - 2;
+    for (auto target : {base + 4096, base}) {
+        expect(mem.write(end - 8, original) == CopyResult::ok, "tail_call_seed");
+        auto thread = cpu->create({.rip = call, .rsp = end, .rax = target});
+        auto jump = cpu->run(thread, 4, Clock::now() + 1s);
+        expect(jump.reason == Reason::fault &&
+               jump.detail == (target == base ? "execute_protected" : "execute_unmapped") &&
+               jump.state.rip == target && jump.fault_address == target && jump.state.rsp == end - 8 &&
+               mem.read(end - 8, word) == CopyResult::ok && std::bit_cast<uint64_t>(word) == call + 2,
+               "tail_call_return_pc");
+    }
 }
 
 int main() try {
