@@ -1,0 +1,27 @@
+#pragma once
+#include "content/content.hpp"
+#include <memory>
+#include <string>
+
+namespace ps5::content {
+struct Entry {
+    std::string name;
+    uint64_t size{};
+    bool directory{};
+};
+struct Application {
+    std::string entry, title_id, version, title;
+    std::vector<std::string> test_nids;
+    bool operator==(const Application&) const = default;
+};
+// Exact relative paths. Empty path denotes root. Only absence returns nullopt.
+struct Tree {
+    virtual ~Tree() = default;
+    virtual std::vector<Entry> list(std::string_view path) const = 0;
+    virtual std::optional<Entry> stat(std::string_view path) const = 0;
+    virtual Bytes read(std::string_view path, uint64_t offset, size_t length) const = 0;
+};
+std::shared_ptr<const Tree> open_tree(const std::filesystem::path&);
+std::shared_ptr<const Tree> image_tree(Bytes);
+Application describe(const Tree&);
+}
