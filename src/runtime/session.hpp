@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <optional>
+#include <stop_token>
 #include <vector>
 
 namespace ps5::gpu { struct Triangle; }
@@ -45,8 +46,8 @@ class Session {
     std::optional<InitEnvSite> init_env;
     bool returned{};
     services::ExitHandlers handlers;
-    unsigned registrations{}, invoked{};
-    Event finish_exit(Event, const AtexitSite&);
+    unsigned registrations{}, completed_callbacks{};
+    Event finish_exit(Event, const AtexitSite&, std::stop_token);
     Event run_init_env(std::span<const Trap>);
 
 public:
@@ -60,9 +61,9 @@ public:
     int dispatch_draw(Trap submit_site, Trap flip_site, const Submit&, const Flip&);
     void register_read(Trap);
     void register_init_env(const PreparedStartup&);
-    Event run_entry(std::span<const Trap>, const PreparedStartup&);
+    Event run_entry(std::span<const Trap>, const PreparedStartup&, std::stop_token);
     unsigned atexit_returns() const { return registrations; }
-    unsigned callbacks_run() const { return invoked; }
+    unsigned callbacks_returned() const { return completed_callbacks; }
     bool init_env_returned() const { return returned; }
     void preopen(uint64_t handle, std::vector<uint8_t> data);
     Event run_services(uint64_t stop = 0);

@@ -66,7 +66,8 @@ Event Session::run_init_env(std::span<const Trap> allowed) {
     return event;
 }
 
-Event Session::run_entry(std::span<const Trap> allowed, const PreparedStartup& startup) {
+Event Session::run_entry(std::span<const Trap> allowed, const PreparedStartup& startup,
+                         std::stop_token cancel) {
     const auto* site = startup.atexit ? &*startup.atexit : nullptr;
     uint64_t slot{};
     if (site) {
@@ -106,6 +107,7 @@ Event Session::run_entry(std::span<const Trap> allowed, const PreparedStartup& s
 
         const auto status = handlers.add(callback, site->allocation_limit);
         engine.set_r11(event.thread, status);
+        last_state.r11 = status;
         event = dispatch({}, ret);
         if (event.exit.reason != cpu::Reason::stopped) return event;
         const auto& after = event.exit.state;
@@ -118,17 +120,23 @@ Event Session::run_entry(std::span<const Trap> allowed, const PreparedStartup& s
     if (event.exit.reason != cpu::Reason::stopped) return event;
     if (event.exit.state.rip != site->stop_pc || registrations != site->calls.size())
         return reject("incomplete_atexit_sequence");
-    if (site->normal_exit) return finish_exit(event, *site);
+    if (site->normal_exit) return finish_exit(event, *site, cancel);
     event.exit.detail = "before_dt_init";
     return event;
 }
 
 // Generated normal exit only. Keep the original session budget and TLS.
 // Each callback gets a fresh context and a checked guest return slot.
-Event Session::finish_exit(Event event, const AtexitSite& site) {
+Event Session::finish_exit(Event event, const AtexitSite& site, std::stop_token cancel) {
     const auto sp = event.exit.state.rsp, fs = event.exit.state.fs;
     auto landing = std::bit_cast<std::array<uint8_t, 8>>(site.landing);
     while (handlers.size()) {
+        // A stop can arrive after the last CPU run, before the next frame exists.
+        if (cancel.stop_requested()) {
+            event.exit.reason = cpu::Reason::cancelled;
+            event.exit.detail = "cancelled";
+            return event;
+        }
         if (elapsed == max_ticks || Clock::now() >= deadline)
             return dispatch({}, site.landing);
         const auto callback = handlers.take_last();
@@ -145,7 +153,7 @@ Event Session::finish_exit(Event event, const AtexitSite& site) {
         const auto& after = event.exit.state;
         if (after.rip != site.landing || after.rsp != sp || after.fs != fs)
             throw std::runtime_error("invalid_callback_return");
-        ++invoked;
+        ++completed_callbacks;
     }
     event.exit.detail = "normal_exit";
     return event;

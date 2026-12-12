@@ -58,7 +58,9 @@ true with reason `unresolved_call`. No callback is registered or invoked.
 Use `--prepare-atexit` for the extended read-only checks. The corresponding
 `--execute-atexit` mode returns through both registrations and stops before the
 entry stub invokes `DT_INIT`. Expect `before_dt_init`, two `atexit_returns`
-and zero `callbacks_run`. The session discards the registrations on teardown.
+and zero `callbacks_returned`. This counter records validated returns. A faulting
+callback can change guest memory before returning. The session discards the
+registrations on teardown.
 Only generated programs exercise normal exit and callback execution.
 
 Generated tests exercise shared relocation and dispatch through dependency

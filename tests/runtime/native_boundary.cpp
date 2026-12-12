@@ -83,7 +83,7 @@ void check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
                 "expected a bound callback import");
         const auto verified = verify_atexit_prefix(plan, bytes);
         require(verified.slot == 0x8062d8 && verified.callback == 0x802069 &&
-                verified.init_pc == 0x80202d, "wrong atexit prefix");
+                verified.first_return == 0x802021 && verified.init_pc == 0x80202d, "wrong atexit prefix");
         // Entry starts at file offset 0x1000. Change one displacement at a time.
         auto bad = bytes;
         bad.at(0x1029) -= 16; // Second registration now calls the init_env PLT stub.
@@ -98,8 +98,8 @@ void check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
         } catch (const std::runtime_error& error) {
             if (std::string_view(error.what()) != "native_callback_not_deferred") throw;
         }
-        startup.atexit = AtexitSite{on_exit_pc, {{prefix.resume_pc + 8, callbacks + 1},
-                                                 {prefix.resume_pc + 20, verified.callback}},
+        startup.atexit = AtexitSite{on_exit_pc, {{verified.first_return, callbacks + 1},
+                                                 {verified.init_pc, verified.callback}},
                                     verified.init_pc};
         // INT3, mov %r11d,%eax, ret
         engine->write(on_exit_pc, std::array<uint8_t, 5>{0xcc, 0x44, 0x89, 0xd8, 0xc3});

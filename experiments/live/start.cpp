@@ -197,7 +197,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     run_prepared(*engine, startup, result, prep.limits, prep.deadline);
     if (registration) {
         report.verified = result.executed && result.init_env_returned && result.atexit_returns == 2 &&
-            !result.callbacks_run && result.reason == "before_dt_init" &&
+            !result.callbacks_returned && result.reason == "before_dt_init" &&
             result.exit.reason == cpu::Reason::stopped &&
             result.exit.state.rip == startup.atexit->stop_pc &&
             result.exit.state.rsp == startup.entry.rsp - 40 && result.exit.state.rax == 0;

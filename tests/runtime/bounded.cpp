@@ -51,23 +51,30 @@ static void boundary(const Result& result, uint64_t pc, const char* reason,
             result.caller_word == 0x5555555555555555, "read returned or modified guest state");
 }
 
-// Let Unicorn execute the CALL and RET, then fail restoring the caller.
-class RestoreFailure final : public cpu::Engine {
+// Inject failures at exact dispatch boundaries while Unicorn runs the guest.
+class ObservedEngine final : public cpu::Engine {
     std::unique_ptr<cpu::Engine> cpu_ = cpu::unicorn();
     unsigned runs{};
 public:
+    bool fail_restore{};
+    unsigned contexts{};
+    uint64_t cancel_at{};
+    std::stop_source stop_source;
     cpu::GuestMemory& memory() override { return cpu_->memory(); }
     void map(uint64_t a, uint64_t n, unsigned flags) override { cpu_->map(a, n, flags); }
     void write(uint64_t a, std::span<const uint8_t> data) override { cpu_->write(a, data); }
     void read(uint64_t a, std::span<uint8_t> data) override { cpu_->read(a, data); }
-    unsigned create(cpu::Registers r) override { return cpu_->create(r); }
+    unsigned create(cpu::Registers r) override { ++contexts; return cpu_->create(r); }
     void set_r11(unsigned t, uint64_t v) override { cpu_->set_r11(t, v); }
     bool began_execution() const override { return cpu_->began_execution(); }
     void cancel() override { cpu_->cancel(); }
     cpu::Exit run(unsigned thread, uint64_t budget, std::chrono::steady_clock::time_point deadline,
                   uint64_t stop) override {
-        if (++runs == 3) throw std::runtime_error("restore_failed");
-        return cpu_->run(thread, budget, deadline, stop);
+        if (fail_restore && ++runs == 3) throw std::runtime_error("restore_failed");
+        auto exit = cpu_->run(thread, budget, deadline, stop);
+        if (cancel_at && exit.reason == cpu::Reason::stopped && exit.state.rip == cancel_at)
+            stop_source.request_stop();
+        return exit;
     }
 };
 
@@ -77,7 +84,8 @@ static void init_env_checks() {
     enum class Case { valid, denied, version, collision, stack, opcode, slot, restore };
     auto run = [](Case test, Limits limits = {}) {
         constexpr uint64_t trap = 0x5000, next = 0x5010;
-        auto engine = test == Case::restore ? std::make_unique<RestoreFailure>() : cpu::unicorn();
+        auto engine = std::make_unique<ObservedEngine>();
+        engine->fail_restore = test == Case::restore;
         engine->map(0x1000, 4096, 5);
         engine->map(0x2000, 8192, 6);
         engine->write(0x1000, Bytes{0xff, 0x15, 0xfa, 0x0f, 0, 0,   // call *0x2000
@@ -154,11 +162,11 @@ static void init_env_checks() {
 }
 
 static void atexit_checks() {
-    enum class Case { valid, callback, stack, guard, overflow_success, opcode };
+    enum class Case { valid, callback, stack, guard, overflow_success, opcode, cancel_exit, cancel_guard, fault };
     auto run = [](Case test, Limits limits = {}) {
         constexpr uint64_t entry = 0x1000, slot = 0x2000, trap = 0x5000;
         constexpr unsigned count = 65;
-        auto engine = cpu::unicorn();
+        auto engine = std::make_unique<ObservedEngine>();
         engine->map(entry, 4096, 5);
         engine->map(slot, 8192, 6);
         engine->map(trap, 4096, 5);
@@ -175,7 +183,7 @@ static void atexit_checks() {
         binding.value = trap;
         binding.target = slot;
         PreparedStartup startup;
-        startup.entry = {.rip = entry, .rsp = 0x4000, .rax = 0xabcdef};
+        startup.entry = {.rip = entry, .rsp = 0x4000, .rax = 0xabcdef, .r11 = 0x1234};
         startup.targets = {{trap, &binding}};
         startup.atexit = AtexitSite{trap, {}, 0};
         auto& site = *startup.atexit;
@@ -205,48 +213,80 @@ static void atexit_checks() {
             pc += call.size();
             auto body = check_marker(uint8_t(site.allocation_limit - 1 - i));
             body.insert(body.end(), {0xfe, 0x04, 0x25, 0, 0x21, 0, 0, 0xc3}); // inc byte [0x2100], ret
+            if (test == Case::fault && i == 63) {
+                body.pop_back();
+                body.insert(body.end(), {0x0f, 0x0b}); // UD2 after the marker write
+            }
             engine->write(callback, failed ? Bytes{0x0f, 0x0b} : body);
         }
         auto no_callbacks_yet = check_marker(0);
         engine->write(pc, no_callbacks_yet);
         site.stop_pc = pc + no_callbacks_yet.size();
         engine->write(site.stop_pc, Bytes{0x0f, 0x0b});
-        if (test == Case::guard) site.guard = site.calls[63].second;
+        if (test == Case::guard || test == Case::cancel_guard) site.guard = site.calls[63].second;
+        if (test == Case::cancel_exit || test == Case::cancel_guard) {
+            engine->cancel_at = site.stop_pc;
+            limits.cancel = engine->stop_source.get_token();
+        }
 
         Result result;
         run_prepared(*engine, startup, result, limits,
                      std::chrono::steady_clock::now() + std::chrono::seconds(1));
         std::array<uint8_t, 1> marker{};
         engine->read(0x2100, marker);
-        require(marker[0] == result.callbacks_run, "guest callback count mismatch");
+        if (engine->cancel_at) {
+            std::array<uint8_t, 8> word{};
+            engine->read(0x3ff8, word);
+            require(engine->stop_source.stop_requested() && result.reason == "cancelled" &&
+                    result.exit.reason == cpu::Reason::cancelled && result.atexit_returns == 65 &&
+                    engine->contexts == 1 && std::bit_cast<uint64_t>(word) == site.calls.back().first,
+                    "exit cancellation lost or callback frame prepared");
+        }
+        if (limits.max_dispatches == 1) {
+            // Unicorn restores the cancelled context without executing an instruction.
+            auto saved = engine->run(0, 1, std::chrono::steady_clock::time_point::max(), 0);
+            require(saved.reason == cpu::Reason::cancelled && saved.state.r11 == 0 &&
+                    result.reason == "dispatch_limit" && result.dispatches == 1 &&
+                    result.exit.state.r11 == saved.state.r11, "stale R11 at dispatch limit");
+        }
+        if (test == Case::fault)
+            require(marker[0] == 1 && result.reason == "invalid_instruction" &&
+                    result.exit.reason == cpu::Reason::fault && !result.callbacks_returned,
+                    "fault after guest write counted as a callback return");
+        else
+            require(marker[0] == result.callbacks_returned, "guest callback count mismatch");
         return result;
     };
     auto success = [&] {
         auto result = run(Case::valid);
         require(result.reason == "normal_exit" && result.atexit_returns == 65 &&
-                result.callbacks_run == 64, "atexit return or callback order");
+                result.callbacks_returned == 64, "atexit return or callback order");
     };
     success();
     auto overflow = run(Case::overflow_success);
-    require(overflow.reason == "normal_exit" && overflow.callbacks_run == 65,
+    require(overflow.reason == "normal_exit" && overflow.callbacks_returned == 65,
             "dynamic registration failed");
     for (auto test : {Case::callback, Case::stack, Case::opcode}) {
         auto rejected = run(test);
         require(rejected.reason == "invalid_atexit_call" && !rejected.atexit_returns &&
-                !rejected.callbacks_run && rejected.exit.state.rax == 0xabcdef &&
+                !rejected.callbacks_returned && rejected.exit.state.rax == 0xabcdef &&
                 rejected.exit.state.rsp == 0x3ff8, "invalid atexit call changed state");
     }
+    run(Case::cancel_exit);
+    run(Case::cancel_guard);
+    run(Case::valid, {.max_dispatches = 1});
+    run(Case::fault);
     auto guarded = run(Case::guard);
     require(guarded.reason == "guarded_exit_callback" && guarded.atexit_returns == 65 &&
-            !guarded.callbacks_run, "guarded callback executed");
+            !guarded.callbacks_returned, "guarded callback executed");
     auto limited = run(Case::valid, {.max_dispatches = 2});
     require(limited.reason == "dispatch_limit" && limited.atexit_returns == 1 &&
-            !limited.callbacks_run, "atexit ran a callback at budget exhaustion");
+            !limited.callbacks_returned, "atexit ran a callback at budget exhaustion");
     std::stop_source stop;
     stop.request_stop();
     auto cancelled = run(Case::valid, {.cancel = stop.get_token()});
     require(cancelled.reason == "cancelled" && !cancelled.executed &&
-            !cancelled.callbacks_run, "cancelled atexit ran");
+            !cancelled.callbacks_returned, "cancelled atexit ran");
     success();
 }
 
