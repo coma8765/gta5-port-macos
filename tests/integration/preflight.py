@@ -39,6 +39,21 @@ def check(source):
     require(doc["modules"][0]["name"] == doc["descriptor"]["entry"] == "eboot.bin", "entry")
     names = {m["name"] for m in doc["modules"]}
     require(all(b["module"] in names for b in doc["bindings"]), "unknown relocation owner")
+    bindings = doc["bindings"]
+    require(doc["startup_writes"] == [i for i, b in enumerate(bindings) if not b["deferred"]]
+            and doc["deferred_calls"] == [i for i, b in enumerate(bindings) if b["deferred"]],
+            "incomplete relocation partition")
+    for b in bindings:
+        require(type(b["addend"]) is int and -(1 << 63) <= b["addend"] < (1 << 63), "signed addend")
+        if b["type"] == 8:
+            require(b["decision"] == "relative" and b["required"] is None and b["selected"] is None
+                    and not b["missing_evidence"], "relative identity")
+        elif b["reason"] == "unresolved_symbol":
+            identity = b["required"]
+            require(identity["identifier"] == b["symbol"] and b["symbol"]
+                    and b["selected"] is None and not b["provider"], "unresolved provider")
+            unknown = {k for k in ("module", "abi", "version", "kind") if identity[k] is None}
+            require(set(b["missing_evidence"]) == unknown | {"provider"}, "missing evidence")
     for module in doc["modules"]:
         counts = Counter(str(b["type"]) for b in doc["bindings"] if b["module"] == module["name"])
         require(dict(counts) == module["relocation_counts"], "incomplete bindings")
@@ -75,6 +90,7 @@ for name in ("A", "B"):
         binding, = doc["bindings"]
         require(binding["type"] == 8 and binding["provider"] == "eboot.bin"
                 and not binding["reason"] and not binding["deferred"]
+                and binding["value"] == spec["bias"] + binding["addend"]
                 and binding["target"] >= spec["bias"] and binding["value"] == binding["target"] + 8,
                 "relative write")
 
@@ -104,6 +120,8 @@ def appendix(source):
         for key, value in fields.items():
             require(main[key] == value, f"appendix {key}")
         require(len(main["segments"]) == 5 and len(main["dependencies"]) == 17, "appendix layout")
+        require(len(doc["modules"]) == 1 and not any(c["selected"] for c in main["candidates"]),
+                "rejected dependency in graph")
         candidates = {c["path"]: c for c in main["candidates"]}
         require(Counter(c["reason"] for c in candidates.values()) == {
             "missing_dependency": 14, "unsupported_wrapper": 2, "unsupported_library_type": 1
@@ -117,6 +135,18 @@ def appendix(source):
         require(Counter((b["reason"], b["deferred"]) for b in doc["bindings"]) == {
             ("", False): 2812, ("unresolved_symbol", False): 5, ("unresolved_symbol", True): 406
         }, "binding decisions")
+        bindings = doc["bindings"]
+        startup = [bindings[i] for i in doc["startup_writes"]]
+        calls = [bindings[i] for i in doc["deferred_calls"]]
+        require(Counter(b["decision"] for b in startup) == {"relative": 2812, "rejected": 5},
+                "startup decisions")
+        unresolved = [b for b in startup if b["decision"] == "rejected"]
+        pair = [b for b in unresolved if b["type"] == 1]
+        require(len({b["symbol"] for b in unresolved}) == 4 and len(pair) == 2
+                and pair[0]["symbol"] == pair[1]["symbol"]
+                and len({b["target"] for b in unresolved}) == 5, "distinct required writes")
+        require(len(calls) == 406 and all(b["decision"] == "deferred" and b["type"] == 7
+                and b["required"]["kind"] == "function" for b in calls), "deferred calls")
     finally:
         verify_image(source)
 
