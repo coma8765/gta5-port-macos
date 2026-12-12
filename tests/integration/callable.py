@@ -8,7 +8,8 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "loader"))
-from plan import assemble, make_calls
+from plan import assemble, make_calls, make_typed
+from preflight import check as check_preflight
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "content"))
 from parity import pack
@@ -119,18 +120,20 @@ with tempfile.TemporaryDirectory() as scratch:
         raise ValueError(overflow)
 
 
-def repeated(app, symbol, count, *, compact=False):
+def repeated(app, symbol, count, *, compact=False, varying=False):
     assemble(app, Path(sys.argv[2]), "eboot.bin", f"""
         .text
         .global _start
         .type _start,@function
         _start: ret
         .data
+        .set delta, 0
         .rept {count}
-        .quad {symbol}
+        .quad {symbol} + delta
+        .set delta, delta + {int(varying)}
         .endr
     """, "-shared", "-e", "_start")
-    doc = report(app)
+    doc = check_preflight(app)
     required, = doc["required_identities"]
     writes = doc["bindings"]
     if (required["identifier"] != symbol or len(writes) != count
@@ -138,16 +141,15 @@ def repeated(app, symbol, count, *, compact=False):
         raise ValueError("incomplete repeated binding inventory")
     if compact:
         diagnostic, = doc["diagnostics"]
-        if diagnostic != dict(addend=0, decision="rejected", required=0, selected=None,
+        if diagnostic != dict(decision="rejected", required=0, selected=None,
                               missing_evidence=0):
             raise ValueError(diagnostic)
     elif "diagnostics" in doc:
         raise ValueError("unexpected compact report")
     for i, b in enumerate(writes):
-        if compact:
-            if b["diagnostic"] != 0 or diagnostic.keys() & b.keys():
-                raise ValueError(b)
-        elif b["required"] != 0 or b["addend"] != 0:
+        if compact and b["diagnostic"] != 0:
+            raise ValueError(b)
+        if b["required"] != 0 or b["addend"] != (i if varying else 0):
             raise ValueError(b)
         if (b["module"] != "eboot.bin" or b["deferred"] or b["symbol"] != symbol or b["type"] != 1
                 or "offset" in b or b["target"] != writes[0]["target"] + 8 * i):
@@ -169,17 +171,35 @@ with tempfile.TemporaryDirectory() as scratch:
                 or b["value"] != selected["address"] or b["missing_evidence"] is not None):
             raise ValueError(b)
 
-    for symbol, count, compact in (("missing", 60000, False), ("optional_handler", 60000, True),
-                                   ("missing", 65536, True)):
-        doc = repeated(app, symbol, count, compact=compact)
+    for symbol, count, compact, varying in (
+        ("missing", 60000, False, False),
+        ("optional_handler", 60000, True, False),
+        ("optional_handler", 60000, True, True),
+        ("missing", 65536, True, False),
+    ):
+        doc = repeated(app, symbol, count, compact=compact, varying=varying)
         evidence, = doc["evidence_sets"]
         blocker = f"eboot.bin:unresolved_symbol:1:{symbol}"
         if (set(evidence) != {"provider", "module", "version", "kind"} or doc["selected_providers"]
                 or doc["blockers"] != [blocker] * count + ["backend_unqualified"]):
             raise ValueError("incomplete unresolved binding evidence or blockers")
         for b in doc["bindings"]:
-            d = doc["diagnostics"][b["diagnostic"]] if compact else b
-            if (d["decision"] != "rejected" or b["reason"] != "unresolved_symbol"
+            if (b["decision"] != "rejected" or b["reason"] != "unresolved_symbol"
                     or b["provider"] or b["value"] != 0
-                    or d["selected"] is not None or d["missing_evidence"] != 0):
+                    or b["selected"] is not None or b["missing_evidence"] != 0):
                 raise ValueError(b)
+
+
+with tempfile.TemporaryDirectory() as scratch:
+    app = Path(scratch)
+    (app / "sce_sys").mkdir()
+    (app / "sce_sys/param.json").write_text("{}")
+    make_typed(app, Path(sys.argv[2]))
+    (app / "hidden-guest").rename(app / "eboot.bin")
+    doc = check_preflight(app)
+    hidden, = doc["bindings"]
+    if (hidden["symbol"] != "_start" or hidden["decision"] != "rejected"
+            or hidden["reason"] != "unsupported_local_definition" or hidden["provider"]
+            or hidden["selected"] is not None or hidden["missing_evidence"] is not None
+            or doc["evidence_sets"]):
+        raise ValueError(hidden)

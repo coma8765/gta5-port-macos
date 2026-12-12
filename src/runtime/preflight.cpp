@@ -187,7 +187,7 @@ struct BindingTables {
 };
 
 void diagnostic(Json& j, const loader::Binding& b, BindingTables& tables) {
-    j << R"("addend":)" << std::to_string(b.addend) << R"(,"decision":)";
+    j << R"("decision":)";
     j.quote(decision(b.decision));
     j << R"(,"required":)";
     if (b.type == 8) j << "null"; // Relative writes need no symbol.
@@ -232,7 +232,8 @@ void binding(Json& j, const loader::Binding& b, BindingTables& tables, bool comp
         j << R"(,"target":null,"offset":)" << b.offset;
     else j << R"(,"target":)" << b.target;
     j << R"(,"type":)" << b.type
-      << R"(,"value":)" << b.value << R"(,"deferred":)" << (b.deferred ? "true" : "false") << ",";
+      << R"(,"value":)" << b.value << R"(,"deferred":)" << (b.deferred ? "true" : "false")
+      << R"(,"addend":)" << std::to_string(b.addend) << ",";
     if (compact) {
         Json row;
         row << "{";
