@@ -82,19 +82,31 @@ def make_typed(root, llvm):
     """
     library(root, llvm, "entry.so", start)
     # Keep _start preemptible so LLD retains a symbol-based relocation.
-    for name, deps in (("hidden", ()), ("hidden-guest", ("--no-as-needed", "entry.so"))):
+    for name, visibility, deps in (("hidden", 2, ()), ("hidden-guest", 2, ("--no-as-needed", "entry.so")),
+                                   ("protected.so", 3, ("-soname", "protected.so"))):
         assemble(root, llvm, name, start + """
             .data
             .quad _start
         """, "-shared", "-e", "_start", *deps)
-        hidden = bytearray((root / name).read_bytes())
-        if not deps:
-            (root / "defined").write_bytes(hidden)
-        # Hide the definition after linking to preserve the same R_X86_64_64.
-        info = first_symbol_info(hidden)
-        assert hidden[info:info+2] == bytes((0x12, 0))
-        hidden[info + 1] = 2  # STV_HIDDEN
-        (root / name).write_bytes(hidden)
+        image = bytearray((root / name).read_bytes())
+        # Change visibility after linking to preserve the same R_X86_64_64.
+        info = first_symbol_info(image)
+        assert image[info:info+2] == bytes((0x12, 0))
+        if name == "hidden":
+            (root / "defined").write_bytes(image)
+            image[info + 1] = 1  # STV_INTERNAL
+            (root / "internal").write_bytes(image)
+        image[info + 1] = visibility
+        (root / name).write_bytes(image)
+
+    library(root, llvm, "external.so", """
+        .text
+        ret
+        .data
+        .quad _start
+    """)
+    assemble(root, llvm, "protected-entry", start, "-shared", "-e", "_start",
+             "--no-as-needed", "protected.so", "external.so")
 
     assemble(root, llvm, "pointer", """
         .text
