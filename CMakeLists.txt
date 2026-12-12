@@ -37,6 +37,7 @@ endif()
 include(src/content/targets.cmake)
 include(src/loader/targets.cmake)
 include(src/runtime/targets.cmake)
+include(experiments/live/targets.cmake)
 add_subdirectory(experiments/gpu)
 
 # Platform composition belongs in the runtime. Check even CPU-off configurations.

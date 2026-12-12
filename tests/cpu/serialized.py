@@ -90,7 +90,8 @@ def measure(build):
 
 
 CONTROLS = {"cpu_control", "runtime.startup", "runtime.indirect", "runtime.session",
-            "runtime.read", "runtime.callable", "runtime.bounded", "runtime.traps"}
+            "runtime.read", "runtime.callable", "runtime.bounded", "runtime.traps",
+            "loader_plan", "runtime.native_startup", "runtime.live_gate", "runtime.native_boundary"}
 
 
 def qualify(build):

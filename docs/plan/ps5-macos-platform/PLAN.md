@@ -2,11 +2,11 @@
 
 Build one macOS runtime for multiple PS5 games. ANIMAL WELL is the first private integration fixture. Select behavior by capability and keep title-specific expectations in tests.
 
-**Current milestone** — Two generated guest contexts can call a checked read service and resume through a guest return. Drawing variants of A and B submit synthetic commands, receive completed fences and flip distinct Metal frames. For ANIMAL WELL the highest verified milestone is read-only inspection.
+**Current milestone** — Two generated guest contexts can call a checked read service and resume through a guest return. Drawing variants of A and B submit synthetic commands, receive completed fences and flip distinct Metal frames. ANIMAL WELL reached its first verified libc call in the [5C Live experiment](STEP5C.md). Execution stopped before the handler.
 
-**Fork progress** — [5A and 5B evidence](STEP5AB.md) covers static provider comparisons and generated serialized startup. Private execution remains blocked by unresolved dependencies, eager writes and ABI assumptions.
+**Fork progress** — [5A and 5B evidence](STEP5AB.md) covers static provider comparisons and generated serialized startup. The no-provider baseline still blocks. The separate 5C profile qualifies only the transfer to the first import.
 
-### Next three parallel PRs
+### Parallel workstreams
 
 Start each branch from the merged [Step 5 baseline](https://github.com/coma8765/gta5-port-macos/pull/13) or a later reviewed revision. See [task ownership and integration checks](PROCESS.md).
 
@@ -16,7 +16,7 @@ Start each branch from the merged [Step 5 baseline](https://github.com/coma8765/
 | [5B · CPU qualification](#5b-qualify-one-cpu-configuration) | Test the exact backend and execution mode intended for startup | Generated guests pass isolation, ABI, initialization, fault, service and cancellation checks |
 | [6A · macOS window](#6a-show-a-synthetic-draw-in-a-macos-window) | Present the existing synthetic Metal draw with diagnostics | Changing the input literal visibly changes the frame. Readback and presentation both pass with the CPU disabled |
 
-**First execution** — Join 5A and 5B in [5C](#5c-attempt-one-bounded-start). Stop at the first verified service boundary or earlier blocker. [5D](#5d-implement-services-as-the-guest-reaches-them) adds the observed services one at a time. A window is optional for this work.
+**First execution** — [5C](#5c-attempt-one-bounded-start) joined 5A and 5B for a bounded stop at the first service boundary. [5D](#5d-implement-services-as-the-guest-reaches-them) adds the observed services one at a time. A window is optional for this work.
 
 **From window to game frame** — [6B](#6b-present-generated-guest-frames) presents generated guest frames independently of private startup. [Step 6 Live](#step-6-live-present-a-frame-from-a-running-game) requires both the renderer and a running game that reaches a graphics submission.
 

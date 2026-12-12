@@ -1,6 +1,6 @@
 # PS5 platform experiments for macOS
 
-The [platform plan](docs/plan/ps5-macos-platform/PLAN.md) now has a read-only application tree, a static process planner, a synthetic Unicorn runtime and generated Metal frames. Only generated guests execute. The private compatibility fixture remains blocked.
+The [platform plan](docs/plan/ps5-macos-platform/PLAN.md) now has a read-only application tree, a static process planner, a synthetic Unicorn runtime and generated Metal frames. The separate [5C Live experiment](docs/plan/ps5-macos-platform/STEP5C.md) also reaches the first libc call in the pinned ANIMAL WELL image.
 
 ## Build and test
 
@@ -27,22 +27,29 @@ See [5A and 5B evidence](docs/plan/ps5-macos-platform/STEP5AB.md) for the import
 
 ## Step 5C bounded startup
 
-On macOS, run `build/ps5_bounded "$SOURCE" --json` with a local image file.
-The command checks the startup plan and compares SHA-256 before and after
-releasing the image. Keep its output local. Exit 0 means the report completed,
-1 means a failed check or I/O error, and 2 means invalid arguments. The first
-blocker appears in `reason`. Until 5A and 5B qualify private startup together,
-even a fully linked image stops with `executed: false` and zero dispatches.
-No command-line option enables private execution.
+On macOS, `build/ps5_bounded "$SOURCE" --json` keeps the original read-only
+baseline. It reports zero dispatches even when all imports are available.
+The separate Release experiment requires a complete build with tests, Unicorn
+and the exact image in the plan. Keep its reports local.
 
-Run `ctest --test-dir build -R 'runtime[.](bounded|gate)' -V` for the generated
-checks. The CPU test changes a pinned copy of fixture C in memory to call through
-a lazy PLT slot. Each run uses a fresh Unicorn session, a five-second deadline,
-at most 10,000 dispatches by default and a cancellation token. It stops at the
-typed service trap or a distinct unresolved trap before any handler runs.
-The test checks the symbol, trap and resume PCs, arguments and unchanged buffer.
-This synthetic ABI supports one plain ELF with disjoint single-page segments,
-no TLS and no dynamic initializers. The image command cannot invoke this harness.
+```sh
+build/ps5_live "$SOURCE" --prepare
+build/ps5_live "$SOURCE" --execute
+```
+
+Preparation checks the source digest, provider set, entry instructions, mappings,
+relocation bytes, TLS and call traps without dispatch. Only `--execute` runs the
+generated CPU qualification and then starts the guest. Run it without concurrent
+builds or tests. Ctrl-C cancels the attempt. The guest has five seconds and at
+most 16 dispatches. Exit 0 requires a successful preparation or a verified first
+call, respectively. Exit 1 indicates a failed check or earlier stop and 2 means
+invalid arguments. Qualification goes to stderr and the local JSON report to
+stdout. Neither CTest nor the static CLI starts the private guest.
+
+Generated tests exercise shared relocation and dispatch through dependency
+constructors, TLS and entry. Run `ctest --test-dir build -R 'runtime[.](bounded|gate|startup|native|traps|live)' -V`.
+The [5C notes](docs/plan/ps5-macos-platform/STEP5C.md) explain the narrower
+native startup contract and the remaining service work.
 
 ## Static inspection and synthetic execution
 
@@ -56,7 +63,7 @@ ctest --test-dir build -R 'content|loader_plan|runtime|gpu' -V
 python3 tests/cpu/serialized.py build
 ```
 
-`inspect` resolves metadata and the entry. `check` reports candidate paths, mappings, TLS, proposed initialization order, relocation writes and blockers. A zero exit means the report completed. Check the JSON status for launch readiness. Every check includes `backend_unqualified` because the CPU path is restricted to generated fixtures. Run the full optional appendix regression with `ctest --test-dir build -L private -V` after setting `PS5_PRIVATE_IMAGE`.
+`inspect` resolves metadata and the entry. `check` reports candidate paths, mappings, TLS, proposed initialization order, relocation writes and blockers. A zero exit means the report completed. Check the JSON status for launch readiness. Every check includes `backend_unqualified` because static inspection does not qualify or dispatch a CPU. Run the full optional appendix regression with `ctest --test-dir build -L private -V` after setting `PS5_PRIVATE_IMAGE`.
 
 Each item in `bindings` describes one relocation. Its `target` is the absolute guest destination. If address addition overflows, `target` is null and `offset` preserves the original ELF offset. The signed `addend` applies to relative and absolute writes. `startup_writes` and `deferred_calls` contain zero-based indices into `bindings`. Non-null `required` and `selected` indices refer to `required_identities` and `selected_providers`. Index zero is valid. For unresolved imports, check `reason` and use `missing_evidence` to look up the missing fields in `evidence_sets`.
 
