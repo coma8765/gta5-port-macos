@@ -55,6 +55,15 @@ def make_calls(root, llvm):
     """, "-pie", "-z", "now", "libfixture.so")
 
 
+def first_symbol_info(data):
+    shoff, = struct.unpack_from("<Q", data, 40)
+    count, = struct.unpack_from("<H", data, 60)
+    dynsym, = (struct.unpack_from("<Q", data, h + 24)[0]
+               for h in range(shoff, shoff + 64 * count, 64)
+               if struct.unpack_from("<I", data, h + 4)[0] == 11)
+    return dynsym + 24 + 4
+
+
 def make_typed(root, llvm):
     # One dynamic import at index 1, with no DT_NEEDED fallback.
     flags = ("-pie", "-E", "--unresolved-symbols=ignore-all")
@@ -74,6 +83,13 @@ def make_typed(root, llvm):
         .data
         .quad _start
     """, "-shared", "-e", "_start")
+    # Hide the definition after linking to preserve the same R_X86_64_64.
+    hidden = bytearray((root / "defined").read_bytes())
+    info = first_symbol_info(hidden)
+    assert hidden[info:info+2] == bytes((0x12, 0))
+    hidden[info + 1] = 2  # STV_HIDDEN
+    (root / "hidden").write_bytes(hidden)
+
     assemble(root, llvm, "pointer", """
         .text
         .global _start
@@ -86,6 +102,13 @@ def make_typed(root, llvm):
         .global _start
         _start:
             call *work@GOTPCREL(%rip)
+            ret
+    """, *flags)
+    assemble(root, llvm, "got-data", """
+        .text
+        .global _start
+        _start:
+            mov work@GOTPCREL(%rip), %rax
             ret
     """, *flags)
     assemble(root, llvm, "mixed", """
@@ -109,12 +132,7 @@ def make_typed(root, llvm):
     # LLD folds undefined weak references here. Change STB_GLOBAL to STB_WEAK
     # after linking to retain all three R_X86_64_64 records.
     weak = bytearray((root / "typed-strong").read_bytes())
-    shoff, = struct.unpack_from("<Q", weak, 40)
-    count, = struct.unpack_from("<H", weak, 60)
-    dynsym, = (struct.unpack_from("<Q", weak, h + 24)[0]
-               for h in range(shoff, shoff + 64 * count, 64)
-               if struct.unpack_from("<I", weak, h + 4)[0] == 11)
-    info = dynsym + 24 + 4
+    info = first_symbol_info(weak)
     assert weak[info] == 0x11
     weak[info] = 0x21
     (root / "typed-weak").write_bytes(weak)

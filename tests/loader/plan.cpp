@@ -197,6 +197,41 @@ static void check_defined(const fs::path& root) {
     auto invalid = typed(files, override_id, {{override_id, ProviderSource::runtime, 0x12340000}});
     check(!invalid.blockers.empty() && invalid.bindings.size() == 1);
     rejected(invalid.bindings.front(), "invalid_import_metadata");
+
+    files["eboot.bin"] = load(root/"hidden");
+    LinkOptions options;
+    options.providers.push_back({{{}, 0, {}, SymbolKind::function, "_start"},
+                                 ProviderSource::runtime, 0x12340000});
+    auto hidden = build(files, options);
+    check(!hidden.modules.at(0).exports.contains("_start"));
+    check(hidden.blockers.size() == 1 && hidden.bindings.size() == 1);
+    check(hidden.bindings.front().symbol == "_start" && hidden.bindings.front().type == 1);
+    rejected(hidden.bindings.front(), "unresolved_symbol");
+}
+
+static void check_got(const fs::path& root) {
+    Files files{{"eboot.bin", load(root/"indirect")}};
+    const Provider data{{{}, 0, {}, SymbolKind::data, "work"}, ProviderSource::runtime, 0x12340000};
+    const Provider function{{{}, 0, {}, SymbolKind::function, "work"}, ProviderSource::runtime, 0x43210000};
+    auto failure = build(files, LinkOptions{{data}, {}});
+    check(failure.blockers.size() == 1 && failure.bindings.size() == 1);
+    check(failure.bindings.front().symbol == "work" && failure.bindings.front().type == 6);
+    rejected(failure.bindings.front(), "incompatible_callable");
+
+    auto bound = [&](const Plan& p, const Provider& expected) {
+        auto memory = apply_plan(files, p);
+        check(p.bindings.size() == 1);
+        const auto& b = p.bindings.front();
+        check(b.symbol == "work" && b.type == 6 && b.target == 0x802340);
+        check(b.decision == BindingDecision::bound && b.selected && b.selected->source == ProviderSource::runtime);
+        check(b.selected->identity.kind == expected.identity.kind && b.selected->address == expected.address);
+        check_word(memory, b.target, expected.address);
+    };
+    bound(build(files, LinkOptions{{function}, {}}), function);
+
+    // Both instructions use NOTYPE GLOB_DAT. Only the load declares a data import.
+    files["eboot.bin"] = load(root/"got-data");
+    bound(typed(files, data.identity, {data}), data);
 }
 
 static void check_pointer(const fs::path& root) {
@@ -366,6 +401,7 @@ int main(int argc, char** argv) {
     check(argc == 3);
     fs::path fixtures(argv[1]), extra(argv[2]);
     check_defined(extra);
+    check_got(extra);
     check_pointer(extra);
     check_typed_calls(extra);
     check_typed_data(extra);
