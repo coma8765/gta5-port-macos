@@ -21,7 +21,34 @@ void rejects(auto operation, std::string_view reason, std::size_t offset,
     throw std::runtime_error("malformed input accepted");
 }
 
+void test_fragment_gain() {
+    // Original V_MOV_B32 v0, literal. Check the result before rasterization.
+    std::array<Word, 3> words{0x7e0002ff, 0x3f800000, 0xffffffff};
+    auto code = std::span(words).first(2);
+    auto translate = [&]{ return fragment_gain(code); };
+    check(translate() == 1.0f);
+    words[1] = 0x3f000000;
+    check(translate() == 0.5f);
+    words[1] = 0;
+    check(translate() == 0.0f);
+    rejects([&]{ fragment_gain({}); }, "truncated_shader", 0);
+    rejects([&]{ fragment_gain(code.first(1)); }, "truncated_shader", 0);
+    rejects([&]{ fragment_gain(words); }, "unsupported_shader", 2);
+    for (Word invalid : {0xbf800000u, 0x3f800001u, 0x7f800000u, 0x7fc00000u}) {
+        words[1] = invalid;
+        rejects(translate, "invalid_gain", 1);
+    }
+    words[1] = 0x3f800000;
+    words[0] = 0x7e0202ff; // v1
+    rejects(translate, "unsupported_destination", 0);
+    words[0] = 0x7e0004ff; // different opcode
+    rejects(translate, "unsupported_shader", 0);
+    words[0] = 0x7e0002fe; // non-literal source
+    rejects(translate, "unsupported_shader", 0);
+}
+
 int main() {
+    test_fragment_gain();
     std::array<Word, 10> words{0xc0001000, 9, 0xc0036400, 0x80, 1, 0x80000000, 1,
                                0xc0012d00, 17, 2};
     constexpr Address base = 0x100000080;

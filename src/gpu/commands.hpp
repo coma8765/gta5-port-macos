@@ -31,6 +31,9 @@ struct Move {
 };
 Move literal_move(std::span<const Word> code);
 
+// Synthetic fragment ABI: one V_MOV_B32 sets v0 to an RGB gain in [0, 1].
+float fragment_gain(std::span<const Word> code);
+
 // Original test protocol. No PS5 descriptors or synchronization semantics implied.
 struct Triangle {
     Word clear_rgba;

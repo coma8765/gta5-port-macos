@@ -43,4 +43,24 @@ other indirect packets (0x63 and 0x9f), descriptor formats, lane masks,
 program selection and fence effects still need independent observations.
 Vary one binding or shader constant per capture and compare the command
 changes and pixel readback before attributing rendered output to these
-writes. No game frames or shader execution were tested.
+writes. The probe never executes the captured shader.
+
+## Synthetic fragment test
+
+Run `ctest --test-dir build -R 'gpu[.]' -V`. The miniature tests validate
+the shader result and failure offsets without Metal. The offscreen test
+requires a Metal device and reports a skip if none is available.
+
+The original fixture supplies exactly one two-word instruction.
+`0x7e0002ff` moves the following 32 bits into v0. Our test convention
+interprets v0 as a finite float in [0, 1] and binds it to fragment buffer
+0. A fixed Metal shader scales sampled RGB before source-over blending
+and preserves sampled alpha. This convention is specific to the fixture.
+
+Only the literal changes between draws. With `0x3f800000` (1.0), the
+top-left texel blends to (120, 40, 60, 255). With `0x3f000000` (0.5),
+it blends to (65, 30, 45, 255). The test checks all three visible texels
+within one level per channel, exact clear and exterior pixels, and the
+completion signal. It excludes the shared diagonal from frame comparison.
+Shader errors use zero-based word offsets within the shader, so a trailing
+instruction fails at word 2. Full programs and live submissions remain open.
