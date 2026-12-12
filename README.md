@@ -28,6 +28,33 @@ open build/apps/macos/ps5_ui.app
 build/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui --smoke
 ```
 
+**Open Capture…** below the viewport loads a [PS5G capture](experiments/gpu/README.md#generated-submission-capture-and-offline-replay)
+for offline replay. Use **Previous**, **Next** or the slider to select a frame.
+The caption tracks the last confirmed display. The details panel shows the
+queue, fence, submit and flip PCs, buffer addresses, texture version, shader
+operation, gain and recorded synchronization events. A recorded discard
+can still be viewed offline. Replaying a frame gives no live-game credit.
+
+The app validates the entire file before display. If opening a replacement
+fails, the previous capture and frame remain available. Opening a capture
+leaves the local startup source unchanged. Viewing works with CPU support
+disabled. Recording requires a CPU-enabled test build.
+
+To try the three-frame M fixture and test navigation in a visible window,
+run the following from the repository root.
+
+```sh
+mkdir -p captures
+run=$(mktemp -d captures/ui.XXXXXX)
+build/experiments/gpu/gpu_record build/draw M "$run/m.ps5g" > "$run/m.rgba"
+build/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui --smoke-replay "$run/m.ps5g"
+```
+
+The display check interrupts a pending load, reopens the window, visits
+frames 1 → 2 → 3 → 2 → 1 and verifies that a rejected replacement leaves
+frame 1 visible. The headless `macos.replay` test checks decoding and
+diagnostics without a display.
+
 **Open** selects a local directory or image and runs read-only inspection.
 Try `build/fixtures/A` and press **Check** to see the static launch blockers.
 With the CPU and tests enabled, **Prepare** checks a selected image without

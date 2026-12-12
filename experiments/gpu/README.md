@@ -188,6 +188,10 @@ build-static/experiments/gpu/gpu_replay "$run/m.ps5g" > "$run/replay.rgba"
 cmp "$run/original.rgba" "$run/replay.rgba"
 ```
 
+In the [macOS app](../../README.md#step-6-live-ui), choose **Open Capture…**
+and select `m.ps5g` to navigate the same frames and inspect the recorded
+events. The UI renders directly from the validated capture.
+
 Each output contains one 32×32 RGBA8 image per draw in submission order,
 4,096 bytes per image. The recorder creates a new capture only after all
 generated draws retire. It refuses to replace an existing file. The
