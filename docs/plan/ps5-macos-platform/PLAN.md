@@ -208,7 +208,7 @@ Reproduce startup with fixture A and inspect the private entry and its dependenc
 
 ### Step 6 — Translate guest graphics and validate the first live frame
 
-**Merged offline milestone.** The [synthetic fragment test](../../../experiments/gpu/README.md#synthetic-fragment-test) interprets one decoded `V_MOV_B32` literal as an RGB multiplier in a fixed Metal shader. Keep the independent C1 inspection and headless pixel tests. A visible demo can use Metal while the full renderer comparison remains open.
+**Merged offline milestone.** The [synthetic fragment test](../../../experiments/gpu/README.md#synthetic-fragment-test) interprets one decoded `V_MOV_B32` literal as an RGB multiplier in a fixed Metal shader. Keep the independent C1 inspection and headless pixel tests. The [offscreen backend comparison](../../../experiments/gpu/compare/README.md) keeps direct Metal for the synthetic workload. Both routes passed the pixel and fence checks. Live submissions remain unverified.
 
 #### 6A. Show a synthetic draw in a macOS window
 

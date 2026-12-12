@@ -1,6 +1,7 @@
 #pragma once
 #include "gpu/shader/pair.hpp"
 #include <memory>
+#include <string>
 
 using Pixel = std::array<int, 4>;
 inline constexpr unsigned readback_side = 32;
@@ -18,6 +19,8 @@ public:
                Readback& clear, Readback& frame);
     unsigned uploads() const;
     unsigned pipelines() const;
+    double compile_ms() const;
+    std::string device_name() const;
     int check_draw(const ps5::gpu::Triangle& state, const ps5::gpu::ShaderPair& pair,
                    Pixel top_left, Pixel top_right, Pixel bottom_left, Readback& frame);
 };

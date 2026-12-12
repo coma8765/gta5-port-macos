@@ -84,6 +84,8 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+add_subdirectory(compare)
+
 # Explicit opt-in. No network or third-party input during configure, build or CTest.
 add_custom_target(gpu_capture
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/capture.py"
