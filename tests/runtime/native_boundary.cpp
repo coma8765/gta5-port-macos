@@ -13,6 +13,7 @@ using namespace ps5::runtime;
 
 namespace {
 constexpr uint64_t first = 0x70000000, on_exit_pc = first + 16;
+constexpr uint64_t fill_pc = first + 32, scratch = 0x62000000;
 constexpr uint64_t callbacks = first + 4096, lazy = 0x71000000;
 
 void require(bool ok, const char* reason) {
@@ -31,12 +32,15 @@ void reject_atexit(const loader::Plan& plan, const std::vector<uint8_t>& bytes,
 }
 
 enum class Mode {
-    unresolved, boundary, init_env, register_callbacks, dt_init, init_budget, init_fault, init_bad_return
+    unresolved, boundary, init_env, register_callbacks, dt_init, init_budget, init_fault, init_bad_return,
+    constructors, wrong_target, constructor_budget
 };
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const bool run_init = mode == Mode::dt_init || mode == Mode::init_budget ||
+    const bool constructors = mode == Mode::constructors || mode == Mode::wrong_target ||
+                              mode == Mode::constructor_budget;
+    const bool run_init = constructors || mode == Mode::dt_init || mode == Mode::init_budget ||
                           mode == Mode::init_fault || mode == Mode::init_bad_return;
     const bool bind_exit = run_init || mode == Mode::register_callbacks;
     const bool resume = bind_exit || mode == Mode::init_env;
@@ -44,6 +48,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                                   loader::NativeStartup::stateless, {}};
     if (provide) libc.exports.push_back({"bzQExy189ZI", loader::SymbolKind::function, first});
     if (bind_exit) libc.exports.push_back({"8G2LB+A3rzg", loader::SymbolKind::function, on_exit_pc});
+    if (constructors) libc.exports.push_back({"8zTFvBIAIN8", loader::SymbolKind::function, fill_pc});
     auto read = [&](std::string_view name) -> std::optional<std::vector<uint8_t>> {
         if (name == "eboot.bin") return bytes;
         return {};
@@ -51,10 +56,11 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     auto plan = loader::plan_typed("eboot.bin", read, {.native_dependencies = {libc}});
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
-    require(prefix.slot == 0x8062d0 && prefix.resume_pc == 0x802019 &&
-            plan.bindings.size() == 2 && plan.bindings[0].target == prefix.slot &&
+    if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (constructors ? 3 : 2) &&
+            plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
-            plan.bindings[1].target == 0x8062d8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
+            plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
             "unexpected native imports");
 
     auto engine = cpu::unicorn();
@@ -86,7 +92,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         require(plan.blockers.empty() && plan.bindings[1].decision == loader::BindingDecision::bound,
                 "expected a bound callback import");
         const auto verified = verify_atexit_prefix(plan, bytes);
-        require(verified.slot == 0x8062d8 && verified.callback == 0x802069 &&
+        require(verified.slot == prefix.slot + 8 && verified.callback == 0x802069 &&
                 verified.first_return == 0x802021 && verified.init_pc == 0x80202d, "wrong atexit prefix");
         // Entry starts at file offset 0x1000. Change one displacement at a time.
         auto bad = bytes;
@@ -113,9 +119,38 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         require(init == 0x80206a && startup.constructors.empty(), "wrong DT_INIT ownership");
         startup.dt_init = DtInit{init, startup.entry.rip + 50};
     }
+    if (constructors) {
+        // Fixed .org offsets in the extended fixture. The PLT lives on a
+        // separate executable page above the constructor bodies.
+        engine->map(scratch, 4096, 6);
+        engine->write(fill_pc + 1, std::array<uint8_t, 1>{0xc3});
+        auto& init = *startup.dt_init;
+        init.indirect_call = 0x802090;
+        init.text_begin = 0x802000;
+        init.text_end = 0x805000;
+        init.targets = {0x8020b0, 0x8020e0};
+        if (mode == Mode::wrong_target) init.targets[1] = init.targets[0];
+        init.services = {fill_pc};
+    }
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    if (constructors) {
+        const bool both = mode == Mode::constructors;
+        require(result.dt_init_entered && result.dt_init_returned == both &&
+                result.constructors_returned == (both ? 2 : 1) && result.constructor_services == 1 &&
+                word(scratch) == (both ? 0x2211 : 0x11), "wrong constructor order or service count");
+        if (mode == Mode::wrong_target) {
+            require(result.reason == "unexpected_constructor" && result.exit.state.rip == 0x802090 &&
+                    result.exit.state.rax == 0x8020e0, "wrong constructor mismatch state");
+        } else if (mode == Mode::constructor_budget) {
+            require(result.reason == "dispatch_limit" && result.dispatches == limits.max_dispatches,
+                    "constructor dispatch budget reset");
+        } else {
+            require(result.reason == "dt_init_returned", "constructors did not return");
+        }
+        return result.dispatches;
+    }
     const bool completed = mode == Mode::dt_init && !limits.cancel.stop_requested();
     require(result.dt_init_returned == completed && word(0x8062b0) == (completed ? 1 : 0),
             "wrong DT_INIT completion or marker");
@@ -190,9 +225,15 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
 }
 
 int main(int argc, char** argv) try {
-    if (argc != 2) return 2;
+    if (argc != 2 && !(argc == 3 && std::string_view(argv[2]) == "--constructors")) return 2;
     std::ifstream input(argv[1], std::ios::binary);
     const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(input), {}};
+    if (argc == 3) {
+        const auto before_second = check(bytes, Mode::wrong_target);
+        check(bytes, Mode::constructor_budget, {.max_dispatches = before_second});
+        check(bytes, Mode::constructors);
+        return 0;
+    }
     check(bytes, Mode::boundary, {.max_dispatches = 0});
     check(bytes, Mode::boundary);
     check(bytes, Mode::init_env);
