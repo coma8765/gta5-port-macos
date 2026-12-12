@@ -119,7 +119,7 @@ with tempfile.TemporaryDirectory() as scratch:
         raise ValueError(overflow)
 
 
-def repeated(app, symbol, count):
+def repeated(app, symbol, count, *, compact=False):
     assemble(app, Path(sys.argv[2]), "eboot.bin", f"""
         .text
         .global _start
@@ -136,8 +136,20 @@ def repeated(app, symbol, count):
     if (required["identifier"] != symbol or len(writes) != count
             or doc["startup_writes"] != list(range(count)) or doc["deferred_calls"]):
         raise ValueError("incomplete repeated binding inventory")
+    if compact:
+        diagnostic, = doc["diagnostics"]
+        if diagnostic != dict(addend=0, decision="rejected", required=0, selected=None,
+                              missing_evidence=0):
+            raise ValueError(diagnostic)
+    elif "diagnostics" in doc:
+        raise ValueError("unexpected compact report")
     for i, b in enumerate(writes):
-        if (b["required"] != 0 or b["symbol"] != symbol or b["type"] != 1 or b["addend"] != 0
+        if compact:
+            if b["diagnostic"] != 0 or diagnostic.keys() & b.keys():
+                raise ValueError(b)
+        elif b["required"] != 0 or b["addend"] != 0:
+            raise ValueError(b)
+        if (b["module"] != "eboot.bin" or b["deferred"] or b["symbol"] != symbol or b["type"] != 1
                 or "offset" in b or b["target"] != writes[0]["target"] + 8 * i):
             raise ValueError(b)
     return doc
@@ -157,13 +169,17 @@ with tempfile.TemporaryDirectory() as scratch:
                 or b["value"] != selected["address"] or b["missing_evidence"] is not None):
             raise ValueError(b)
 
-    doc = repeated(app, "missing", 60000)
-    evidence, = doc["evidence_sets"]
-    blocker = "eboot.bin:unresolved_symbol:1:missing"
-    if (set(evidence) != {"provider", "module", "version", "kind"} or doc["selected_providers"]
-            or doc["blockers"] != [blocker] * 60000 + ["backend_unqualified"]):
-        raise ValueError("incomplete unresolved binding evidence or blockers")
-    for b in doc["bindings"]:
-        if (b["decision"] != "rejected" or b["reason"] != "unresolved_symbol"
-                or b["selected"] is not None or b["missing_evidence"] != 0):
-            raise ValueError(b)
+    for symbol, count, compact in (("missing", 60000, False), ("optional_handler", 60000, True),
+                                   ("missing", 65536, True)):
+        doc = repeated(app, symbol, count, compact=compact)
+        evidence, = doc["evidence_sets"]
+        blocker = f"eboot.bin:unresolved_symbol:1:{symbol}"
+        if (set(evidence) != {"provider", "module", "version", "kind"} or doc["selected_providers"]
+                or doc["blockers"] != [blocker] * count + ["backend_unqualified"]):
+            raise ValueError("incomplete unresolved binding evidence or blockers")
+        for b in doc["bindings"]:
+            d = doc["diagnostics"][b["diagnostic"]] if compact else b
+            if (d["decision"] != "rejected" or b["reason"] != "unresolved_symbol"
+                    or b["provider"] or b["value"] != 0
+                    or d["selected"] is not None or d["missing_evidence"] != 0):
+                raise ValueError(b)
