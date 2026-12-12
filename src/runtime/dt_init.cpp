@@ -34,7 +34,7 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
 }
 
 Event Session::run_dt_init(Event event, std::span<const Trap> traps,
-                           const PreparedStartup& startup, std::stop_token cancel) {
+                           const PreparedStartup& startup, std::stop_token cancel) try {
     const auto& init = *startup.dt_init;
     const auto caller = event.exit.state;
     if (!init.address || init.return_pc != caller.rip + 5 || caller.rsp < 48 ||
@@ -90,6 +90,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     if (event.exit.state.rsp != caller.rsp) throw std::runtime_error("invalid_init_return");
     finished_init = true;
     event.exit.detail = "dt_init_returned";
+    return event;
+} catch (const std::exception& error) {
+    // Preserve the last checkpoint or service trap for fault diagnostics.
+    engine.cancel();
+    event.exit.reason = cpu::Reason::fault;
+    event.exit.detail = error.what();
     return event;
 }
 }
