@@ -207,6 +207,18 @@ static void check_defined(const fs::path& root) {
     check(hidden.blockers.size() == 1 && hidden.bindings.size() == 1);
     check(hidden.bindings.front().symbol == "_start" && hidden.bindings.front().type == 1);
     rejected(hidden.bindings.front(), "unresolved_symbol");
+
+    files["eboot.bin"] = load(root/"hidden-guest");
+    files["entry.so"] = load(root/"entry.so");
+    auto guest = build(files, {});
+    check(guest.modules.size() == 2 && guest.modules[0].module.dependencies == Names{"entry.so"});
+    check(!guest.modules[0].exports.contains("_start"));
+    check(guest.modules[1].name == "entry.so" && guest.modules[1].callable("_start"));
+    check(guest.bindings.size() == 1);
+    const auto& relocation = guest.bindings.front();
+    check(relocation.module == "eboot.bin" && relocation.symbol == "_start" && relocation.type == 1);
+    check(guest.blockers == Names{"eboot.bin:unresolved_symbol:1:_start"});
+    rejected(relocation, "unresolved_symbol");
 }
 
 static void check_got(const fs::path& root) {
