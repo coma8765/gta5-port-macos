@@ -1,28 +1,30 @@
 # Isolated implementation and review
 
-Follow [SKILL.md](../../../SKILL.md) and the [platform roadmap](PLAN.md). [PR #8](https://github.com/coma8765/gta5-port-macos/pull/8) established the [Step 2 baseline](STEP2.md). The next batch targets a checked service return in a synthetic guest and better read-only startup diagnostics. Begin implementation once the user approves the plan.
+Follow [SKILL.md](../../../SKILL.md) and the [platform roadmap](PLAN.md). [PR #13](https://github.com/coma8765/gta5-port-macos/pull/13) established the synthetic read and return in fixture C. After the user approves the next batch, open three independent pull requests from the same reviewed revision.
 
 ## Prepare the shared contracts
 
-The lead delegates through the `codex` MCP tool. Give each task the approved revision, active skill instructions, exact writable files, test commands, constraints and acceptance criteria. Start from one reviewed base in separate worktrees. Use task-local pseudo mounts for read-only inputs and separate build, scratch, cache and save directories.
+The lead delegates through the `codex` MCP tool. Give each task the revision, skill instructions, exact writable files, test commands, constraints and acceptance criteria. Use a separate worktree per task, read-only pseudo mounts for inputs and separate build, scratch, cache and save directories.
 
-The integration owner coordinates one small contract change before parallel implementation. Agree on the provider and binding records, guest-memory copy results, typed service exit and fixture C calling convention. Keep the guest program, expected bytes and error codes independent of the handler implementation. Use test doubles at these boundaries until the branches are integrated.
+The integration owner coordinates shared headers, top-level CMake files, fixture generation and shared integration tests. Assign each shared file to one writer before work starts. Agree on how 5A describes mappings, bindings, TLS and initializers and how 5B applies them. Test each side with generated inputs and independent expectations.
 
 ## Parallel tasks
 
 | Owner | Write scope | Independent review evidence |
 | --- | --- | --- |
-| Loader | `src/loader/`, `tests/loader/` | Provider collision, function versus data, incompatible ABI, unknown version and weak-addend cases. Explain every unresolved binding |
-| CPU and memory | `src/cpu/`, `tests/cpu/`, `experiments/cpu/` | Cross-page checks, zero partial writes, exact fault reasons, direct syscall rejection and two-context cancellation |
-| Runtime services | `src/services/`, `src/runtime/session.*`, `tests/services/` | Session-local read handler and dispatch. Check success, short reads, EOF, invalid handles, rejected traps and reset with test doubles |
-| Offline graphics | `src/gpu/`, `experiments/gpu/`, `tests/gpu/` | Vary a decoded guest literal, verify predicted pixels and reject unsupported encodings at the correct offset |
-
-The integration owner controls public headers, build wiring, `src/runtime/preflight.*`, `tools/fixtures/`, `tests/fixtures/` and `tests/integration/`. Assign the exFAT up-case table regression as a separate content follow-up. It does not block the service experiment.
+| 5A · Startup dependencies and imports | `src/loader/`, `src/runtime/preflight.*`, `tests/loader/`, `tests/integration/preflight.py` | Generated cases cover resolved, missing and ambiguous providers. Read-only reports explain each startup write and deferred call |
+| 5B · CPU qualification | `src/cpu/`, `src/runtime/session.*`, `tests/cpu/`, `experiments/cpu/` | Generated startup ABI tests check entry registers, stack, TLS and initialization. Verify isolation, mediated calls, faults and cancellation for the selected mode |
+| 6A · Visible Metal window | `src/macos/`, `experiments/gpu/`, `tests/gpu/` | A small opt-in demo presents synthetic output and closes cleanly. Default tests stay offscreen |
 
 ## Integrate and verify
 
-1. Review each diff, new files and test output. Submit changes through pull requests. Record the exact component commits in the combined review and keep one integration target.
-2. Rebuild cleanly with and without CPU support. Run CTest and report passes, skips and failures separately. Preserve raw and loaded A → B → A. Run C from directory and image sources, then repeat A after a rejected C call. Verify that expired handles and callbacks cannot cross sessions.
-3. Run `python3 tests/cpu/serialized.py build` separately from CTest with no concurrent builds. Check the report schema, 100 scheduling seeds, 20 cold launches, 100 cancellations, switch counts and p95 times for both benchmark modes. Report the parallel configuration separately.
-4. Only the integration owner runs the optional private inventory checks. Verify the source hash before and after, `executed: false`, all dependency and relocation counts, and explicit unresolved evidence for each startup write. Keep private inputs, captures and reports out of Git and releases.
-5. Review the synthetic service results, private blockers and offline graphics separately. Keep the CLI read-only. A later live startup experiment depends on the eligibility checks in Step 4 of the roadmap.
+1. Review each diff, new files and test output against the approved scope. Record the exact commits tested together.
+2. Follow the [Release build](../../../README.md#build-and-test) with CPU support enabled, then repeat in a separate directory with `-DPS5_CPU=OFF`. Run `ctest --test-dir build --output-on-failure` with each build path. Report missing tests, skips, failures and passes separately. Preserve raw and loaded A → B → A, C from both sources, cancellation, restart and A after a rejected call.
+3. Run `python3 tests/cpu/serialized.py build` on the CPU build with no concurrent builds or tests. Check the report schema, 100 seeds, 20 cold launches, 100 cancellations within 100 ms each, switch counts and p95 times for both modes. Assess parallel execution separately.
+4. Only the integration owner runs the [optional private checks](../../../README.md#static-inspection-and-synthetic-execution) with `ctest --test-dir build -L private -V`. Verify an unchanged source hash, `executed` set to `false`, dependency and relocation counts and the evidence for each unresolved binding. Keep private inputs, reports and captures out of Git, CI artifacts and releases.
+
+## Sequence the follow-ups
+
+- **5C** can integrate 5A and 5B using generated tests. A private start requires both to pass together, including the roadmap’s live eligibility checks. Keep `inspect` and `check` read-only. A separate opt-in run stops at the first verified service boundary, earlier blocker or budget limit.
+- **5D** reproduces the first verified service boundary in a generated fixture. Verify one service at a time before resuming the bounded run.
+- **6B** starts after 6A using generated graphics independently of private startup. Live presentation requires both 6B and a 5D run that reaches a graphics submission.
