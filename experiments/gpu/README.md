@@ -136,8 +136,9 @@ checks that value, then requests a flip with the fence in RDI.
 The offscreen pixel tolerances above apply to both guests. Command offsets
 count words from the submission start. Shader offsets count from the start
 of each stage. This single-thread fixture protocol exercises the existing synthetic
-decoder. Console graphics APIs, renderer selection and live game frames
-remain separate work.
+decoder. The [backend comparison](compare/README.md) checks identical decoded
+workloads on direct Metal and MoltenVK. Console graphics APIs and live game
+frames remain separate work.
 
 
 ## Multiple frames in one synthetic session

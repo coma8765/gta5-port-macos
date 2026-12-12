@@ -1,5 +1,6 @@
 #import <Metal/Metal.h>
 #include "readback.hpp"
+#include <chrono>
 #include <iostream>
 
 using namespace ps5::gpu;
@@ -40,6 +41,7 @@ struct MetalRenderer::Resources {
     Address address{};
     std::array<uint8_t, 16> pixels{};
     unsigned uploads{};
+    double compile_ms{};
 
     int prepare(bool blend) {
         if (!device) device = MTLCreateSystemDefaultDevice();
@@ -61,6 +63,7 @@ struct MetalRenderer::Resources {
 
         // Device, shader source and attachment format are fixed for the session.
         if (pipeline[blend]) return 0;
+        auto start = std::chrono::steady_clock::now();
         NSError* error = nil;
         if (!library)
             library = [device newLibraryWithSource:[NSString stringWithUTF8String:shader]
@@ -77,12 +80,17 @@ struct MetalRenderer::Resources {
         color.sourceAlphaBlendFactor = MTLBlendFactorOne;
         color.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
         pipeline[blend] = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+        compile_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         return pipeline[blend] ? 0 : failure("pipeline ", error);
     }
 };
 
 MetalRenderer::MetalRenderer() : resources(std::make_unique<Resources>()) {}
 MetalRenderer::~MetalRenderer() = default;
+double MetalRenderer::compile_ms() const { return resources->compile_ms; }
+std::string MetalRenderer::device_name() const {
+    return resources->device ? resources->device.name.UTF8String : "";
+}
 unsigned MetalRenderer::uploads() const { return resources->uploads; }
 unsigned MetalRenderer::pipelines() const {
     return (resources->pipeline[0] != nil) + (resources->pipeline[1] != nil);
@@ -91,6 +99,7 @@ unsigned MetalRenderer::pipelines() const {
 int MetalRenderer::render(const Triangle& state, const ShaderPair& pair,
                           Readback& clear, Readback& frame) {
     @autoreleasepool {
+        if (state.count != pair.vertices.size() || !state.fence) return failure("invalid_draw");
         constexpr unsigned side = readback_side;
         auto& r = *resources;
         if (int rc = r.prepare(state.source_over)) return rc;
