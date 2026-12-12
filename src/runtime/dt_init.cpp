@@ -53,6 +53,31 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         throw std::runtime_error("invalid_init_frame");
     entered_init = true;
 
+    auto serve = [&](uint64_t ceiling) {
+        const auto pc = event.exit.trap_pc;
+        if (event.exit.reason != cpu::Reason::service ||
+            std::ranges::find(init.services, pc) == init.services.end()) return false;
+        const auto& binding = *startup.targets.at(pc);
+        if (entered_main && !binding.symbol.starts_with("8zTFvBIAIN8#")) return false;
+        const auto regs = event.exit.state;
+        auto ret = stack_word(engine, regs.rsp);
+        if ((regs.rsp & 15) != 8 || regs.rsp >= ceiling ||
+            !service_call(engine, init, ret, binding.target) ||
+            (binding.symbol.starts_with("tsvEmnenz48#") &&
+             (regs.rdi < init.text_begin || regs.rdi >= init.text_end)))
+            throw std::runtime_error("invalid_constructor_call");
+        if (cancel.stop_requested() || elapsed == max_ticks || std::chrono::steady_clock::now() >= deadline)
+            {
+            event = dispatch({}, ret);
+            return false;
+        }
+        constructor_services.invoke(engine, event.thread, binding, regs, pc);
+        event = dispatch({}, ret);
+        if (event.exit.reason != cpu::Reason::stopped) return false;
+        if (event.exit.state.rip != ret || event.exit.state.rsp != regs.rsp + 8 ||
+            event.exit.state.fs != caller.fs) throw std::runtime_error("invalid_service_return");
+        return true;
+    };
     for (auto target : init.targets) {
         if (!stopped(init.indirect_call)) return event;
         const auto sp = event.exit.state.rsp;
@@ -63,24 +88,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (event.exit.state.rsp != sp - 8 || stack_word(engine, sp - 8) != resume)
             throw std::runtime_error("invalid_constructor_frame");
         while (!stopped(resume)) {
-            const auto pc = event.exit.trap_pc;
-            if (event.exit.reason != cpu::Reason::service ||
-                std::ranges::find(init.services, pc) == init.services.end()) return event;
-            const auto& binding = *startup.targets.at(pc);
-            const auto regs = event.exit.state;
-            auto ret = stack_word(engine, regs.rsp);
-            if ((regs.rsp & 15) != 8 || regs.rsp >= sp - 8 ||
-                !service_call(engine, init, ret, binding.target) ||
-                (binding.symbol.starts_with("tsvEmnenz48#") &&
-                 (regs.rdi < init.text_begin || regs.rdi >= init.text_end)))
-                throw std::runtime_error("invalid_constructor_call");
-            if (cancel.stop_requested() || elapsed == max_ticks || std::chrono::steady_clock::now() >= deadline)
-                return dispatch({}, ret);
-            constructor_services.invoke(engine, event.thread, binding, regs, pc);
-            event = dispatch({}, ret);
-            if (event.exit.reason != cpu::Reason::stopped) return event;
-            if (event.exit.state.rip != ret || event.exit.state.rsp != regs.rsp + 8 ||
-                event.exit.state.fs != caller.fs) throw std::runtime_error("invalid_service_return");
+            if (!serve(sp - 8)) return event;
             ++completed_services;
         }
         if (event.exit.state.rsp != sp) throw std::runtime_error("invalid_constructor_return");
@@ -89,7 +97,24 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     if (!stopped(init.return_pc)) return event;
     if (event.exit.state.rsp != caller.rsp) throw std::runtime_error("invalid_init_return");
     finished_init = true;
-    event.exit.detail = "dt_init_returned";
+    if (!startup.main_call) {
+        event.exit.detail = "dt_init_returned";
+        return event;
+    }
+
+    const auto main = *startup.main_call;
+    if (!stopped(main.address)) return event;
+    const auto regs = event.exit.state;
+    if (regs.rsp != caller.rsp - 8 || stack_word(engine, regs.rsp) != main.return_pc ||
+        regs.rdi != stack_word(engine, startup.entry.rdi) ||
+        regs.rsi != startup.entry.rdi + 8 || regs.rdx)
+        throw std::runtime_error("invalid_main_frame");
+    entered_main = true;
+    while (!stopped(main.return_pc)) {
+        if (main_services == 2 || !serve(regs.rsp)) return event;
+        ++main_services;
+    }
+    event.exit.detail = "main_returned";
     return event;
 } catch (const std::exception& error) {
     // Preserve the last checkpoint or service trap for fault diagnostics.

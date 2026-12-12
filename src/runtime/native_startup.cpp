@@ -126,6 +126,20 @@ AtexitPrefix verify_atexit_prefix(const loader::Plan& plan, std::span<const uint
     return {second.slot, image.bias + callback, third.resume_pc, second.resume_pc};
 }
 
+MainCall verify_main_call(const loader::Plan& plan, std::span<const uint8_t> file) {
+    verify_atexit_prefix(plan, file);
+    const auto& image = plan.modules.front();
+    const auto& m = image.module;
+    auto setup = code(m, file, m.entry + 50, 13);
+    // argc from R14D, argv from R15, null envp, direct relative CALL.
+    constexpr uint8_t args[]{0x44, 0x89, 0xf7, 0x4c, 0x89, 0xfe, 0x31, 0xd2, 0xe8};
+    require(std::ranges::equal(setup.first(sizeof args), args), "native_main_unverified");
+    const auto ret = m.entry + 63;
+    const auto target = relative(setup, ret);
+    code(m, file, target, 1);
+    return {image.bias + target, image.bias + ret};
+}
+
 uint64_t native_tls(cpu::Engine& engine, const loader::Plan& plan, uint64_t base) {
     verify_layout(plan);
     require(base && !(base % page) && base <= (1ull << 47) - page, "native_tls_address");

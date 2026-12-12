@@ -10,9 +10,10 @@ struct LiveReport {
     unsigned eager{}, relative{}, lazy{}, deferred{};
     bool verified{};
 };
-enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init };
+enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
+                      prepare_main, guest_main };
 inline bool preparation_only(LiveMode mode) {
-    return mode == LiveMode::prepare_init || mode == LiveMode::prepare || mode == LiveMode::prepare_atexit;
+    return mode == LiveMode::prepare_main || mode == LiveMode::prepare_init || mode == LiveMode::prepare || mode == LiveMode::prepare_atexit;
 }
 LiveReport live(const std::filesystem::path&, LiveMode, Limits);
 }

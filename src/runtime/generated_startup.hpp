@@ -1,5 +1,5 @@
 #pragma once
-#include "ps5/cpu.hpp"
+#include "runtime/native_startup.hpp"
 #include "ps5/loader.hpp"
 
 namespace ps5::runtime {
@@ -43,6 +43,7 @@ struct PreparedStartup {
     std::optional<InitEnv> init_env;
     std::optional<AtexitSite> atexit;
     std::optional<DtInit> dt_init;
+    std::optional<MainCall> main_call;
 };
 
 // Apply a checked plan to already mapped modules. The owner must separately

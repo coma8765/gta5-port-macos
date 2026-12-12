@@ -22,6 +22,11 @@ struct AtexitPrefix {
 };
 AtexitPrefix verify_atexit_prefix(const loader::Plan&, std::span<const uint8_t> file);
 
+struct MainCall {
+    uint64_t address, return_pc;
+};
+MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);
+
 // Single thread, no guest TLS templates. Reserve a fresh page for the TCB.
 uint64_t native_tls(cpu::Engine&, const loader::Plan&, uint64_t base);
 

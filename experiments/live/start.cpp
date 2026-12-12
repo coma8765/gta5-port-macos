@@ -108,7 +108,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         return tree.read(name, 0, item->size);
     };
     prep.check();
-    const bool initialize = mode == LiveMode::dt_init || mode == LiveMode::prepare_init;
+    const bool enter_main = mode == LiveMode::prepare_main || mode == LiveMode::guest_main;
+    const bool initialize = enter_main || mode == LiveMode::dt_init || mode == LiveMode::prepare_init;
     const bool registration = initialize || mode == LiveMode::register_callbacks ||
                               mode == LiveMode::prepare_atexit;
     auto plan = plan_typed(result.module, reader, profile(registration, initialize));
@@ -216,6 +217,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             init.services.push_back(pc);
         }
         startup.dt_init = std::move(init);
+        if (enter_main) {
+            startup.main_call = verify_main_call(plan, file);
+            require(startup.main_call->address == image.bias + 0x18e00, "unexpected_main");
+        }
     }
     prep.check();
     result.stage = "ready";
@@ -225,6 +230,25 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         return;
     }
     run_prepared(*engine, startup, result, prep.limits, prep.deadline);
+    if (enter_main) {
+        const auto frame = startup.entry.rsp - 56;
+        const auto& regs = result.exit.state;
+        const auto trap = startup.targets.find(result.exit.trap_pc);
+        std::array<uint8_t, 40> params{}, expected{};
+        expected.front() = expected.size();
+        report.verified = result.dt_init_returned && result.main_entered &&
+            result.constructors_returned == startup.dt_init->targets.size() &&
+            result.main_services == 2 && result.reason == "unresolved_call" &&
+            trap != startup.targets.end() && regs.rip == trap->first + 1 &&
+            trap->second->target == plan.modules.front().bias + 0x2252870 &&
+            result.target == "m87BHxt-H60#L#M" &&
+            result.return_pc == startup.main_call->address + 0x54 &&
+            regs.rsp == frame - 25120 - 8 && regs.rdi == frame - 48 &&
+            engine->memory().read(regs.rdi, params) == cpu::CopyResult::ok && params == expected;
+        if (!report.verified && result.reason == "unresolved_call")
+            result.reason = "unexpected_boundary";
+        return;
+    }
     if (initialize) {
         report.verified = result.executed && result.dt_init_entered && result.dt_init_returned &&
             result.reason == "dt_init_returned" && result.atexit_returns == 2 &&
