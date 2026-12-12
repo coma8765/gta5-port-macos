@@ -50,7 +50,7 @@ std::string incompatible(SymbolKind required) {
 
 struct Import {
     const Symbol* symbol{};
-    bool called{};
+    bool called{}, got{};
     const SymbolIdentity* qualifiers{};
 };
 
@@ -66,6 +66,7 @@ Imports collect_imports(const Plan& plan) {
             if (r.type == 8 || !r.symbol || r.symbol >= symbols.size()) continue;
             auto& use = imports[{image.name, r.symbol}];
             use.symbol = &symbols[r.symbol];
+            if (r.type == 6) use.got = true;
             if (r.type == 7) use.called = true;
         }
     }
@@ -103,12 +104,15 @@ std::string requirements(const Mapping& image, const Import& use,
     return {};
 }
 
-std::string select(std::span<const Offer> offers, Binding& b) {
+std::string select(std::span<const Offer> offers, const Import& use, Binding& b) {
     if (offers.empty()) return "invalid_provider_source";
     const auto& need = b.required;
     // Ordinary ELF interposition fixes the first definition before checking
     // its type. Explicit module or version requirements filter the full scope.
     if (offers.front().image && !need.module && !need.version) offers = offers.first(1);
+    // An untyped GOT slot can be called indirectly. Restrict runtime
+    // offers without claiming the ELF import itself is a function.
+    const bool untyped_got = use.got && need.kind == SymbolKind::unknown;
     const Offer* match = nullptr;
     bool module = false, abi = false, version = false;
     bool unknown_kind = false, invalid_address = false;
@@ -125,6 +129,7 @@ std::string select(std::span<const Offer> offers, Binding& b) {
             continue;
         }
         if (need.kind != SymbolKind::unknown && id.kind != need.kind) continue;
+        if (!offer.image && untyped_got && id.kind == SymbolKind::data) continue;
         if (!offer.valid_address) {
             invalid_address = true;
             continue;
@@ -139,7 +144,7 @@ std::string select(std::span<const Offer> offers, Binding& b) {
     if (!match) {
         if (invalid_address) return "invalid_provider_address";
         if (unknown_kind && need.kind != SymbolKind::function) return "unknown_provider_kind";
-        return incompatible(need.kind);
+        return untyped_got ? "incompatible_callable" : incompatible(need.kind);
     }
     b.selected = match->provider;
     b.provider = match->image ? match->image->name : "runtime";
@@ -154,9 +159,11 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
     b.offset = r.vaddr;
     b.addend = r.addend;
     std::string conflict;
+    const Import* use = nullptr;
     if (r.type != 8 && r.symbol && r.symbol < m.symbols.size()) {
         b.symbol = m.symbols[r.symbol].name;
-        conflict = requirements(image, imports.at({image.name, r.symbol}), r, b);
+        use = &imports.at({image.name, r.symbol});
+        conflict = requirements(image, *use, r, b);
     }
     if (r.vaddr > UINT64_MAX - image.bias) return "relocation_target_overflow";
     b.target = image.bias + r.vaddr;
@@ -171,17 +178,22 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
         return {};
     }
     if (!providers) return "invalid_import_metadata";
-    if (b.symbol.empty()) return "invalid_symbol";
+    if (!use || b.symbol.empty()) return "invalid_symbol";
     if (m.versioned) return "unsupported_symbol_version";
     const auto& sym = m.symbols[r.symbol];
     if ((sym.info & 15) > 2 || ((sym.info >> 4) != 1 && (sym.info >> 4) != 2))
         return "unsupported_symbol";
     const auto offers = providers->find(b.symbol);
+    // Guest exports precede runtime offers. A definition without a guest
+    // match cannot be supplied by a service or deferred to lazy lookup.
+    if (sym.section && (offers == providers->end() || offers->second.empty() ||
+                        !offers->second.front().image))
+        return "unresolved_symbol";
     if (offers == providers->end() && services.contains(b.symbol))
         return "legacy_provider_untyped";
     if (!conflict.empty()) return conflict;
     if (offers != providers->end()) {
-        if (auto reason = select(offers->second, b); !reason.empty()) return reason;
+        if (auto reason = select(offers->second, *use, b); !reason.empty()) return reason;
     } else if (!sym.section && (sym.info >> 4) == 2) {
         b.provider = "undefined_weak";
         b.decision = BindingDecision::weak_zero;
