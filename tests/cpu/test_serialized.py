@@ -1,0 +1,74 @@
+"""Check the experiment report independently of CPU availability."""
+import json
+from pathlib import Path
+import subprocess
+import unittest
+from unittest.mock import patch
+
+import serialized
+
+ROOT = Path(__file__).resolve().parents[2]
+SCHEMA = json.loads((ROOT / "docs/plan/ps5-macos-platform/result.schema.json").read_text())
+
+
+def worker(command, timeout):
+    if command[0].name == "cpu_test":
+        return b'{"contexts_started":2,"cancellation_ms":0.2}'
+    if command[1] in ("bench", "bench-pair"):
+        pair = command[1] == "bench-pair"
+        return json.dumps(dict(mode="serialized_pair" if pair else "single", contexts=2 if pair else 1,
+                               batches=[dict(p95_ms=12 if pair else 8, switches=4000 if pair else 0)] * 3))
+    return b""
+
+
+class SerializedReport(unittest.TestCase):
+    def result(self, side_effect, status, reason, stage):
+        with patch("subprocess.check_output", side_effect=side_effect):
+            report = serialized.measure(Path("build"))
+        for field in SCHEMA["required"]:
+            value = report[field]
+            spec = SCHEMA["properties"][field]
+            if "const" in spec:
+                self.assertEqual(value, spec["const"])
+            if "enum" in spec:
+                self.assertIn(value, spec["enum"])
+            if spec.get("type") == "string":
+                self.assertIsInstance(value, str)
+                self.assertGreaterEqual(len(value), spec["minLength"])
+        self.assertEqual((report["status"], report["reason"], report["last_stage"]),
+                         (status, reason, stage))
+        return report
+
+    def test_success(self):
+        report = self.result(worker, "pass", "ok", "benchmark_complete")
+        self.assertEqual(report["baseline"]["timing"], "within_target")
+        self.assertEqual(report["benchmark"]["timing"], "profile")
+        self.assertEqual(report["worst_p95_ms"], 12)
+
+    def test_prerequisites(self):
+        self.result(FileNotFoundError(), "blocked", "missing_worker", "none")
+        self.result(subprocess.CalledProcessError(77, "worker"), "blocked", "host_unavailable", "none")
+
+    def test_timeout_and_failure(self):
+        self.result(subprocess.TimeoutExpired("smoke", 10), "fail", "worker_timeout", "none")
+
+        def fail_seed(command, timeout):
+            if command[-1] == "32":
+                raise subprocess.CalledProcessError(1, command)
+            return worker(command, timeout)
+
+        report = self.result(fail_seed, "fail", "worker_failed", "cancellations_complete")
+        self.assertEqual(report["failing_seed"], 32)
+
+    def test_no_actual_switches(self):
+        def no_switches(command, timeout):
+            result = worker(command, timeout)
+            if command[-1] == "bench-pair":
+                return result.replace('"switches": 4000', '"switches": 0')
+            return result
+
+        self.result(no_switches, "fail", "invalid_worker_result", "baseline_complete")
+
+
+if __name__ == "__main__":
+    unittest.main()
