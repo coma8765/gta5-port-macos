@@ -21,11 +21,14 @@ def libc_imports(data):
     offset, = struct.unpack_from("<Q", data, dynamic + 24)
     struct.pack_into("<QQ", data, dynamic + 16, 0x61000045, 4 << 48 | 0x101 << 32 | offset)
     struct.pack_into("<QQ", data, dynamic + 32, 0x61000049, 3 << 48 | 1 << 32 | offset)
-    return data.replace(b"FirstImportXXXX", b"bzQExy189ZI#D#E").replace(
-        b"ExitHandlerXXXX", b"8G2LB+A3rzg#D#E")
+    for symbol, nid in ((b"FirstImportXXXX", b"bzQExy189ZI#D#E"),
+                        (b"ExitHandlerXXXX", b"8G2LB+A3rzg#D#E"),
+                        (b"FillServiceXXXX", b"8zTFvBIAIN8#D#E")):
+        data = data.replace(symbol, nid)
+    return data
 
 
-def make_native(root, llvm, libc=False):
+def make_native(root, llvm, libc=False, constructors=False):
     flags = []
     if libc:
         deps = ("libc.prx", "libc", "spare")
@@ -72,10 +75,49 @@ def make_native(root, llvm, libc=False):
         exit_callback:
             ret
         begin:
+        .if {int(constructors)}
+            push %rbx
+            sub $16, %rsp
+            lea ctor_one(%rip), %rax
+            lea ctor_two(%rip), %rbx
+            jmp invoke
+        fail:
+            ud2
+            .org 0x90, 0x90
+        invoke:
+            call *%rax
+            test %rbx, %rbx
+            jz done
+            mov %rbx, %rax
+            xor %ebx, %ebx
+            jmp invoke
+        done:
+            add $16, %rsp
+            pop %rbx
+            ret
+            .org 0xb0, 0x90
+        ctor_one:
+            sub $8, %rsp
+            mov $0x62000000, %edi
+            mov $0x11, %esi
+            mov $1, %edx
+            call FillServiceXXXX@PLT
+            add $8, %rsp
+            cmp $0x62000000, %rax
+            jne fail
+            ret
+            .org 0xe0, 0x90
+        ctor_two:
+            cmpb $0x11, 0x62000000
+            jne fail
+            movb $0x22, 0x62000001
+            ret
+        .else
             incl marker(%rip)
             ret
         fail:
             ud2
+        .endif
         .data
         marker: .long 0
     """, "-pie", "-Ttext=0x2000", "-init", "begin", "-z", "lazy",
@@ -90,5 +132,11 @@ def make_native(root, llvm, libc=False):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
-        make_native(root, Path(sys.argv[2]), sys.argv[3:] == ['--libc'])
-        sys.exit(subprocess.call([sys.argv[1], root / "eboot.bin"]))
+        libc = sys.argv[3:] == ["--libc"]
+        make_native(root, Path(sys.argv[2]), libc)
+        command = [sys.argv[1], root / "eboot.bin"]
+        status = subprocess.call(command)
+        if status == 0 and libc:
+            make_native(root, Path(sys.argv[2]), libc=True, constructors=True)
+            status = subprocess.call([*command, "--constructors"])
+        sys.exit(status)
