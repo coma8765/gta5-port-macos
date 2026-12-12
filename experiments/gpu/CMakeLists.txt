@@ -7,10 +7,12 @@ if(APPLE)
     target_compile_options(gpu_readback PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
     target_link_libraries(gpu_readback PUBLIC ps5_gpu PRIVATE "-framework Metal" "-framework Foundation")
     target_include_directories(gpu_readback PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_executable(gpu_replay replay.cpp)
+    target_link_libraries(gpu_replay PRIVATE gpu_readback)
 endif()
 
 if(BUILD_TESTING)
-    foreach(test IN ITEMS pair queue)
+    foreach(test IN ITEMS pair queue capture replay)
         add_executable(gpu_${test}_test ../../tests/gpu/${test}.cpp)
         target_link_libraries(gpu_${test}_test PRIVATE ps5_gpu)
         add_test(NAME gpu.synthetic.${test} COMMAND gpu_${test}_test)
@@ -46,6 +48,14 @@ if(BUILD_TESTING)
                 "${draw_dir}/drawM.inc")
             target_include_directories(draw_guest PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PRIVATE "${draw_dir}")
             target_link_libraries(draw_guest PUBLIC ps5_runtime ps5_gpu)
+
+            add_executable(gpu_record record.cpp)
+            target_link_libraries(gpu_record PRIVATE draw_guest gpu_readback)
+            ps5_sign_cpu(gpu_record)
+            add_test(NAME gpu.synthetic.roundtrip COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/gpu/roundtrip.py" "$<TARGET_FILE:gpu_record>"
+                "$<TARGET_FILE:gpu_replay>" "${draw_dir}")
+            set_tests_properties(gpu.synthetic.roundtrip PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
             add_executable(draw_test ../../tests/integration/draw.cpp)
             target_link_libraries(draw_test PRIVATE draw_guest)

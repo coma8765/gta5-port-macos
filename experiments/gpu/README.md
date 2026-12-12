@@ -172,3 +172,67 @@ identical bytes at another address, toggles blending and checks both pixel
 values and cache counts. Headless runs check completion and flip separately.
 Only the optional window confirms drawable presentation. All inputs are
 synthetic and provide no live-game frame evidence.
+
+## Generated submission capture and offline replay
+
+Use a Release test build with Unicorn to record A, B or M. The replay
+executable only needs Metal and a capture. The example uses a second
+build configured with `-DPS5_CPU=OFF` to verify that separation.
+
+```sh
+mkdir -p captures
+run=$(mktemp -d captures/generated.XXXXXX)
+build/experiments/gpu/gpu_record build/draw M "$run/m.ps5g" > "$run/original.rgba"
+build-static/experiments/gpu/gpu_replay "$run/m.ps5g" > "$run/replay.rgba"
+cmp "$run/original.rgba" "$run/replay.rgba"
+```
+
+Each output contains one 32×32 RGBA8 image per draw in submission order,
+4,096 bytes per image. The recorder creates a new capture only after all
+generated draws retire. It refuses to replace an existing file. The
+capture contains inputs and synchronization records only. Replay uses a
+fresh queue, decodes the packets and shader pair again, and renders from
+the captured texture bytes without opening the guest fixture or a window.
+
+### Reusable interfaces
+
+Call `Session::start_capture(queue_id)` once before the first dispatch.
+The session owns a bounded capture of one queue. Each successful draw
+appends the original bytes read before the guest resumes. Failed draws
+leave the previous records intact. Copy `session.capture()` before
+destroying the session or serialize it with `gpu::encode_capture`.
+
+`gpu::decode_capture` checks framing and integrity. `gpu::replay` validates
+all ranges, packet and shader inputs, resource versions and synchronization
+before calling a synchronous renderer for each decoded frame. A nonzero
+renderer status stops execution. A recorded presentation is historical
+information and gives replay no presentation credit.
+
+### Synthetic PS5G version 1
+
+All integers are little endian. The four-byte magic `PS5G` is followed
+by three 32-bit fields for version, nonzero queue ID and draw count
+(1–1,024). Each 192-byte draw has the following layout.
+
+| Byte offset | Contents |
+| --- | --- |
+| 0 | 64-bit submit and flip guest PCs |
+| 16 | 64-bit addresses for command, shader and texture ranges |
+| 40 | 18 command words |
+| 112 | Three fragment words followed by three vertex words |
+| 136 | 16 bytes of linear RGBA8 texels |
+| 152 | 64-bit texture version within the queue |
+| 160 | Four pairs of 32-bit event kind and fence |
+
+Event kinds are submit (1), complete (2), flip (3), then either headless
+discard (4) or confirmed presentation (5). The CLI records headless draws.
+The final 32-bit CRC32 covers the entire header and records. It detects
+accidental damage and provides no authentication. File diagnostics use
+byte offsets. Replay metadata errors use draw indices, synchronization
+errors use event indices, and packet or shader errors use word offsets.
+
+`gpu.synthetic.roundtrip` compares each record with the assembled input,
+replays each capture twice in fresh processes and compares every pixel byte.
+It also checks repeatable M captures and rejects a changed final flip fence
+even after CRC repair. Exact output is tested on the same host and Metal
+configuration. This synthetic format makes no claim about game submissions.

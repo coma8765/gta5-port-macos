@@ -91,6 +91,7 @@ unsigned MetalRenderer::pipelines() const {
 int MetalRenderer::render(const Triangle& state, const ShaderPair& pair,
                           Readback& clear, Readback& frame) {
     @autoreleasepool {
+        if (state.count != pair.vertices.size() || !state.fence) return failure("invalid_draw");
         constexpr unsigned side = readback_side;
         auto& r = *resources;
         if (int rc = r.prepare(state.source_over)) return rc;
