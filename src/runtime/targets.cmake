@@ -16,6 +16,7 @@ if(TARGET ps5_cpu)
     target_sources(ps5_runtime PRIVATE src/runtime/generated_startup.cpp)
     target_link_libraries(ps5_runtime PUBLIC ps5_cpu)
     target_sources(ps5_runtime PRIVATE src/runtime/draw.cpp)
+    target_sources(ps5_runtime PRIVATE src/runtime/native_startup.cpp)
     target_link_libraries(ps5_runtime PRIVATE ps5_gpu)
 endif()
 
@@ -69,6 +70,13 @@ if(BUILD_TESTING)
         add_test(NAME runtime.startup COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/cpu/startup.py" "$<TARGET_FILE:startup_test>" "${FIXTURE_LLVM}")
         set_tests_properties(runtime.startup PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
+
+        add_executable(native_startup_test tests/cpu/native.cpp)
+        target_link_libraries(native_startup_test PRIVATE ps5_runtime)
+        ps5_sign_cpu(native_startup_test)
+        add_test(NAME runtime.native_startup COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/cpu/native.py" "$<TARGET_FILE:native_startup_test>" "${FIXTURE_LLVM}")
+        set_tests_properties(runtime.native_startup PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
 
         add_executable(indirect_test tests/integration/indirect.cpp)
         target_link_libraries(indirect_test PRIVATE ps5_loader ps5_cpu)
