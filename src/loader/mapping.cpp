@@ -124,6 +124,20 @@ void initialize(Plan& plan) {
 }
 }
 
+bool valid_runtime_address(const Plan& plan, const Provider& provider) {
+    if (provider.address >= limit) return false;
+    if (provider.identity.kind != SymbolKind::function) return true;
+    // Runtime stubs can live outside the ELF images, but cannot override NX.
+    for (const auto& image : plan.modules) {
+        if (provider.address < image.bias) continue;
+        auto offset = provider.address - image.bias;
+        for (const auto& s : image.module.segments)
+            if (!(s.flags & 1) && offset >= s.vaddr && offset - s.vaddr < s.memsz)
+                return false;
+    }
+    return true;
+}
+
 std::optional<uint64_t> Mapping::callable(std::string_view symbol) const {
     auto it = functions.find(symbol);
     if (it == functions.end()) return std::nullopt;

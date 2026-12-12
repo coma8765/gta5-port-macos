@@ -3,6 +3,7 @@
 
 namespace ps5::loader {
 using LegacyServices = std::map<std::string, uint64_t>;
+bool valid_runtime_address(const Plan&, const Provider&);
 void link(Plan&, const LinkOptions&, const LegacyServices&);
 std::vector<Provider> guest_exports(const Mapping&);
 }

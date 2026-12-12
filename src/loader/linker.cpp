@@ -24,6 +24,7 @@ SymbolKind kind(const Symbol& symbol) {
 struct Offer {
     Provider provider;
     const Mapping* image;
+    bool valid_address{true};
 };
 using Scope = std::map<std::string, std::vector<Offer>>;
 
@@ -37,7 +38,8 @@ Scope scope(const Plan& plan, const LinkOptions& options) {
     // bucket for a forged source so it cannot trigger weak or lazy fallback.
     for (const auto& provider : options.providers) {
         auto& offers = result[provider.identity.identifier];
-        if (provider.source == ProviderSource::runtime) offers.push_back({provider, nullptr});
+        if (provider.source == ProviderSource::runtime)
+            offers.push_back({provider, nullptr, valid_runtime_address(plan, provider)});
     }
     return result;
 }
@@ -47,7 +49,7 @@ std::string incompatible(SymbolKind required) {
 }
 
 struct Import {
-    std::string_view name;
+    const Symbol* symbol{};
     bool called{};
     const SymbolIdentity* qualifiers{};
 };
@@ -63,7 +65,7 @@ Imports collect_imports(const Plan& plan) {
         for (const auto& r : image.module.relocations) {
             if (r.type == 8 || !r.symbol || r.symbol >= symbols.size()) continue;
             auto& use = imports[{image.name, r.symbol}];
-            use.name = symbols[r.symbol].name;
+            use.symbol = &symbols[r.symbol];
             if (r.type == 7) use.called = true;
         }
     }
@@ -73,7 +75,8 @@ Imports collect_imports(const Plan& plan) {
 bool qualify(Imports& imports, const LinkOptions& options) {
     for (const auto& [key, id] : options.imports) {
         auto it = imports.find(key);
-        if (it == imports.end() || id.identifier.empty() || id.identifier != it->second.name)
+        if (it == imports.end() || it->second.symbol->section || id.identifier.empty() ||
+            id.identifier != it->second.symbol->name)
             return false;
         it->second.qualifiers = &id;
     }
@@ -108,6 +111,7 @@ std::string select(std::span<const Offer> offers, Binding& b) {
     if (offers.front().image && !need.module && !need.version) offers = offers.first(1);
     const Offer* match = nullptr;
     bool module = false, abi = false, version = false;
+    bool unknown_kind = false, invalid_address = false;
     for (const auto& offer : offers) {
         const auto& id = offer.provider.identity;
         if (need.module && id.module != need.module) continue;
@@ -116,7 +120,15 @@ std::string select(std::span<const Offer> offers, Binding& b) {
         abi = true;
         if (need.version && id.version != need.version) continue;
         version = true;
+        if (!offer.image && id.kind == SymbolKind::unknown) {
+            unknown_kind = true;
+            continue;
+        }
         if (need.kind != SymbolKind::unknown && id.kind != need.kind) continue;
+        if (!offer.valid_address) {
+            invalid_address = true;
+            continue;
+        }
         if (match) return "ambiguous_provider";
         match = &offer;
     }
@@ -124,7 +136,11 @@ std::string select(std::span<const Offer> offers, Binding& b) {
     if (!module) return "module_mismatch";
     if (!abi) return "abi_mismatch";
     if (!version) return "version_mismatch";
-    if (!match) return incompatible(need.kind);
+    if (!match) {
+        if (invalid_address) return "invalid_provider_address";
+        if (unknown_kind && need.kind != SymbolKind::function) return "unknown_provider_kind";
+        return incompatible(need.kind);
+    }
     b.selected = match->provider;
     b.provider = match->image ? match->image->name : "runtime";
     b.value = b.selected->address;
@@ -161,20 +177,10 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
     if ((sym.info & 15) > 2 || ((sym.info >> 4) != 1 && (sym.info >> 4) != 2))
         return "unsupported_symbol";
     const auto offers = providers->find(b.symbol);
-    const auto service = services.find(b.symbol);
-    if (offers == providers->end() && service != services.end()) {
-        // requirements() includes every JUMP_SLOT use of this symbol index.
-        if (m.module_kind != "elf" || b.required.kind != SymbolKind::unknown)
-            return "legacy_provider_untyped";
-        b.selected.emplace();
-        b.selected->identity.identifier = b.symbol;
-        b.selected->address = service->second;
-        b.provider = "runtime";
-        b.value = service->second;
-        b.decision = BindingDecision::bound;
-    } else if (!conflict.empty()) {
-        return conflict;
-    } else if (offers != providers->end()) {
+    if (offers == providers->end() && services.contains(b.symbol))
+        return "legacy_provider_untyped";
+    if (!conflict.empty()) return conflict;
+    if (offers != providers->end()) {
         if (auto reason = select(offers->second, b); !reason.empty()) return reason;
     } else if (!sym.section && (sym.info >> 4) == 2) {
         b.provider = "undefined_weak";
