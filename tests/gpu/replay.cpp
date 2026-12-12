@@ -45,6 +45,17 @@ int main() {
     check(replay(input, [&](const Frame&) { return ++calls == 2 ? 77 : 0; }) == 77);
     check(calls == 2);
 
+    // The texture straddles the last eight command bytes and first eight
+    // shader bytes. Matching aliases are valid in both address orders.
+    auto alias = record(7);
+    alias.texture_address = alias.commands[4] = 0x1140;
+    alias.commands[5] = 0;
+    alias.texture = {0, 0, 0, 0, 0, 0, 0, 0, 0xff, 2, 0, 0x7e, 0, 0, 0x80, 0x3f};
+    check(replay(Capture{1, {alias}}, [&](const Frame& frame) {
+        check(frame.draw.texture == alias.texture);
+        return 0;
+    }) == 0);
+
     // Even the last record must be checked before the first renderer callback.
     auto rejects = [&](auto mutate, std::string_view reason, std::size_t offset) {
         auto copy = input;
@@ -64,6 +75,16 @@ int main() {
     rejects([](auto&, auto& d){ d.commands_address = UINT64_MAX - 70; }, "command_range", 2);
     rejects([](auto&, auto& d){ d.shader_address = UINT64_MAX - 22; }, "shader_range", 2);
     rejects([](auto&, auto& d){ d.texture_address = UINT64_MAX - 14; }, "texture_range", 2);
+    rejects([](auto&, auto& d){ d.shader_address = d.commands_address; }, "snapshot_conflict", 2);
+    for (auto byte : {7, 15}) {
+        rejects([&](auto&, auto& d) {
+            d = alias;
+            d.commands[11] = 9;
+            d.texture_version = 2;
+            for (auto& event : d.sync) event.fence = 9;
+            d.texture[byte] ^= 1;
+        }, "snapshot_conflict", 2);
+    }
     rejects([](auto&, auto& d){ d.texture_address += 16; }, "missing_range", 0);
     rejects([](auto&, auto& d){ d.texture_version = 1; }, "texture_version_mismatch", 2);
     rejects([](auto&, auto& d){ d = record(8); }, "stale_fence", 11);

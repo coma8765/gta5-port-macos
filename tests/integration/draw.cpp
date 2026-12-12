@@ -104,6 +104,25 @@ static void check_capture(const std::filesystem::path& directory) {
           {SyncKind::complete, 8}, {SyncKind::flip, 8}, {SyncKind::presented, 8}}},
           "wrong capture sync");
 
+    // A readable mapping at guest address zero is valid for the recorder.
+    DrawGuest mapped(directory, 'A');
+    std::array<uint8_t, 72> commands{};
+    mapped.engine->read(mapped.base + 256, commands);
+    mapped.engine->map(0, 4096, 4);
+    mapped.engine->write(0, commands);
+    mapped.engine->write(mapped.base + 144, std::array<uint8_t, 8>{});
+    mapped.session.start_capture(1);
+    check(mapped.run(submit, flip) == 0, "mapped zero capture failed");
+    const auto decoded = gpu::decode_capture(gpu::encode_capture(mapped.session.capture()));
+    check(decoded.draws.size() == 1 && decoded.draws[0].commands_address == 0,
+          "lost mapped zero address");
+    unsigned rendered = 0;
+    check(gpu::replay(decoded, [&](const gpu::Frame& frame) {
+        ++rendered;
+        check(frame.draw.fence == 7, "wrong mapped zero draw");
+        return 0;
+    }) == 0 && rendered == 1, "mapped zero replay failed");
+
     DrawGuest late(directory, 'A');
     check(late.run(submit, flip) == 0, "uncaptured draw failed");
     rejects([&]{ late.session.start_capture(1); }, "capture_started_late");
