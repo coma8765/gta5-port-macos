@@ -2,6 +2,8 @@
 
 Follow [SKILL.md](../../../SKILL.md) and the [platform roadmap](PLAN.md). [PR #8](https://github.com/coma8765/gta5-port-macos/pull/8) established the [Step 2 baseline](STEP2.md). The next batch targets a checked service return in a synthetic guest and better read-only startup diagnostics. Begin implementation once the user approves the plan.
 
+For a loader-only run, follow the [Step 3 runbook](STEP3-RUNBOOK.md). It subdivides loader and reporting work among three agents. Run those assignments in place of the loader and preflight assignments below to avoid overlapping edits.
+
 ## Prepare the shared contracts
 
 The lead delegates through the `codex` MCP tool. Give each task the approved revision, active skill instructions, exact writable files, test commands, constraints and acceptance criteria. Start from one reviewed base in separate worktrees. Use task-local pseudo mounts for read-only inputs and separate build, scratch, cache and save directories.
