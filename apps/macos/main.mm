@@ -1,8 +1,11 @@
 #import "Runner.h"
 #include "StartupModes.hpp"
 #import "macos/viewport.h"
-#include "gpu/commands.hpp"
+#include "Replay.hpp"
+#include "readback.hpp"
 #include "samples.hpp"
+
+#include <cmath>
 
 static NSString *draw(NSInteger index, DisplayFrame& frame) try {
     int rc;
@@ -19,6 +22,12 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
     return @(e.what());
 }
 
+// One renderer per opened file. Rendering stays on the replay worker queue.
+struct ReplaySession {
+    ps5::ui::Replay data;
+    MetalRenderer renderer;
+};
+
 @interface LiveApp : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @end
 
@@ -34,6 +43,13 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
     BOOL _busy, _quitting;
     NSObject *_activeSample;
     unsigned _submitted, _presented;
+    NSButton *_openCapture, *_previous, *_next;
+    NSSlider *_position;
+    NSURL *_captureURL, *_smokeCapture;
+    dispatch_queue_t _replayWorker;
+    std::shared_ptr<ReplaySession> _replay;
+    NSInteger _frameIndex;
+    unsigned _smokeStep;
     presentation::Clock::time_point _visibilityDeadline;
 }
 
@@ -125,9 +141,31 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
     _caption = [NSTextField labelWithString:_viewport.device ? @"No frame submitted" : @"Metal unavailable"];
     _caption.alignment = NSTextAlignmentCenter;
     [root addSubview:_caption];
+    _replayWorker = dispatch_queue_create("ps5.offline-replay", DISPATCH_QUEUE_SERIAL);
+    _openCapture = button(@"Open Capture…", @selector(openCapture:));
+    _openCapture.toolTip = @"Replay a PS5G capture offline";
+    _previous = button(@"Previous", @selector(navigate:));
+    _next = button(@"Next", @selector(navigate:));
+    _position = [NSSlider sliderWithValue:0 minValue:0 maxValue:1 target:self action:@selector(navigate:)];
+    _position.continuous = NO;
+    _position.accessibilityLabel = @"Replay frame";
+    NSStackView *controls = row(@[_openCapture, _previous, _position, _next]);
+    controls.translatesAutoresizingMaskIntoConstraints = NO;
+    [root addSubview:controls];
+    [NSLayoutConstraint activateConstraints:@[
+        [controls.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:360],
+        [controls.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-20],
+        [controls.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-14],
+        [_position.widthAnchor constraintGreaterThanOrEqualToConstant:80]]];
     [self windowDidResize:notification];
     [self setBusy:NO];
-    BOOL smoke = [NSProcessInfo.processInfo.arguments containsObject:@"--smoke"];
+    NSArray *args = NSProcessInfo.processInfo.arguments;
+    NSUInteger flag = [args indexOfObject:@"--smoke-replay"];
+    if (flag != NSNotFound) {
+        if (flag + 1 >= args.count) exit(2);
+        _smokeCapture = [NSURL fileURLWithPath:args[flag + 1]];
+    }
+    BOOL smoke = _smokeCapture || [args containsObject:@"--smoke"];
     if (smoke) {
         if (!_viewport.device || !NSScreen.mainScreen) {
             fprintf(stderr, "no_display_or_device\n");
@@ -159,8 +197,53 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
     }
 }
 
+// Drive the real controls with a generated three-frame M capture.
+- (void)smokeReplay {
+    if (!_busy) {
+        if (!_smokeStep) {
+            [_window setContentSize:NSMakeSize(820, 560)];
+            [self replayFrame:0 opening:_smokeCapture];
+            [_window close];
+            [self showWindow:nil];
+            if (_busy || !_viewport.hidden || _replay) exit(1);
+            [self replayFrame:0 opening:_smokeCapture];
+        } else if (_smokeStep == 6) {
+            if (!_replay || _frameIndex || _viewport.hidden || !_next.enabled ||
+                ![_details.string containsString:@"capture_not_regular"]) {
+                fprintf(stderr, "failed_open_changed_frame\n");
+                exit(1);
+            }
+            exit(0);
+        } else {
+            constexpr NSInteger expected[]{0, 1, 2, 1, 0};
+            NSInteger index = expected[_smokeStep - 1];
+            if (!_replay || _replay->data.frames.size() != 3 || _frameIndex != index ||
+                _previous.enabled != (index > 0) || _next.enabled != (index < 2) ||
+                _position.integerValue != index || _viewport.hidden ||
+                ![_status.stringValue isEqualToString:@"Offline replay displayed"] ||
+                ![_details.string containsString:@"Recorded events"]) {
+                fprintf(stderr, "replay_smoke_failed %s\n", _details.string.UTF8String);
+                exit(1);
+            }
+            printf("%s\n", _caption.stringValue.UTF8String);
+            if (_smokeStep == 5) {
+                // A failed replacement must preserve the last confirmed frame.
+                [self replayFrame:0 opening:_smokeCapture.URLByDeletingLastPathComponent];
+            } else if (_smokeStep == 4) {
+                _position.integerValue = 0;
+                [_position sendAction:_position.action to:self];
+            } else {
+                [(_smokeStep == 3 ? _previous : _next) performClick:nil];
+            }
+        }
+        ++_smokeStep;
+    }
+    [self performSelector:@selector(smokeReplay) withObject:nil afterDelay:0.2];
+}
+
 // Explicit display test. Exercise the same controls as a user without opening a source.
 - (void)smoke {
+    if (_smokeCapture) return [self smokeReplay];
     if (!_busy) {
         if (_draw.hiddenOrHasHiddenAncestor || _details.visibleRect.size.height < 40) {
             fprintf(stderr, "controls_not_visible\n");
@@ -192,9 +275,9 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
 - (void)windowDidResize:(NSNotification *)notification {
     NSSize size = _window.contentView.bounds.size;
     CGFloat width = size.width - 380;
-    CGFloat side = MIN(width, size.height - 72);
-    _viewport.frame = NSMakeRect(360 + (width-side)/2, 52 + (size.height-72-side)/2, side, side);
-    _caption.frame = NSMakeRect(350, 16, width + 20, 22);
+    CGFloat side = MIN(width, size.height - 100);
+    _viewport.frame = NSMakeRect(360 + (width-side)/2, 80 + (size.height-100-side)/2, side, side);
+    _caption.frame = NSMakeRect(350, 50, width + 20, 22);
 }
 
 - (void)showWindow:(id)sender {
@@ -209,6 +292,13 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
 - (void)setBusy:(BOOL)busy {
     _busy = busy;
     _open.enabled = !busy;
+    _openCapture.enabled = !busy && _viewport.device;
+    NSInteger count = _replay ? _replay->data.frames.size() : 0;
+    _previous.enabled = !busy && count && _frameIndex > 0;
+    _next.enabled = !busy && _frameIndex + 1 < count;
+    _position.enabled = !busy && count > 1;
+    _position.maxValue = MAX(1, count - 1);
+    _position.integerValue = count ? _frameIndex : 0;
     _inspect.enabled = _check.enabled = !busy && _source;
     _draw.enabled = _sample.enabled = !busy && _viewport.device;
 #ifdef LIVE_RUNNER
@@ -231,6 +321,79 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
         self->_path.toolTip = self->_source.path;
         [self run:self->_inspect];
     }];
+}
+
+- (void)openCapture:(id)sender {
+    if (_busy) return;
+    NSOpenPanel *picker = NSOpenPanel.openPanel;
+    picker.message = @"Choose a PS5G capture for offline replay.";
+    [picker beginSheetModalForWindow:_window completionHandler:^(NSModalResponse result) {
+        if (result == NSModalResponseOK && picker.URL) [self replayFrame:0 opening:picker.URL];
+    }];
+}
+
+- (void)navigate:(id)sender {
+    if (!_replay || _busy) return;
+    NSInteger index = sender == _position ? std::lround(_position.doubleValue) :
+        _frameIndex + (sender == _next ? 1 : -1);
+    if (index < 0 || index >= (NSInteger)_replay->data.frames.size()) return;
+    [self replayFrame:index opening:nil];
+}
+
+- (void)replayFrame:(NSInteger)index opening:(NSURL *)url {
+    if (_busy || (!url && !_replay)) return;
+    [self setBusy:YES];
+    _stop.enabled = NO;
+    _status.stringValue = url ? @"Validating capture…" : @"Rendering replay…";
+    NSObject *token = [NSObject new];
+    _activeSample = token;
+    NSURL *file = url ?: _captureURL;
+    auto session = url ? std::make_shared<ReplaySession>() : _replay;
+    dispatch_async(_replayWorker, ^{
+        DisplayFrame frame{'R'};
+        NSString *error = nil, *details = nil;
+        try {
+            if (url) session->data = ps5::ui::Replay::load(file.fileSystemRepresentation);
+            const auto& selected = session->data.frames.at(index);
+            frame.fence = selected.draw.fence;
+            frame.gain = selected.shaders.gain;
+            Readback clear;
+            int rc = session->renderer.render(selected.draw, selected.shaders, clear, frame.rgba);
+            if (rc) error = rc == 77 ? @"Metal unavailable" : @"Replay render failed";
+            details = @(session->data.diagnostics(index).c_str());
+        } catch (const ps5::gpu::Error& e) {
+            error = [NSString stringWithFormat:@"%s\nOffset %zu   Address 0x%llx", e.reason,
+                     e.offset, (unsigned long long)e.address];
+        } catch (const std::exception& e) {
+            error = @(e.what());
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->_activeSample != token) return;
+            void (^finish)(NSString *) = ^(NSString *failure) {
+                if (self->_activeSample != token) return;
+                self->_activeSample = nil;
+                if (failure) {
+                    self->_status.stringValue = @"Replay failed";
+                    self->_details.string = [NSString stringWithFormat:@"%@\n%@", file.lastPathComponent, failure];
+                } else {
+                    // Commit navigation only after the viewport confirms this drawable.
+                    self->_replay = session;
+                    self->_frameIndex = index;
+                    self->_captureURL = file;
+                    self->_status.stringValue = @"Offline replay displayed";
+                    self->_caption.stringValue = [NSString stringWithFormat:
+                        @"Offline replay   ·   %ld of %zu   ·   Fence %u",
+                        (long)index + 1, session->data.frames.size(), frame.fence];
+                    self->_details.string = [NSString stringWithFormat:@"%@\n%@", file.lastPathComponent, details];
+                }
+                [self->_details scrollRangeToVisible:NSMakeRange(0, 0)];
+                [self setBusy:NO];
+            };
+            if (error) return finish(error);
+            self->_status.stringValue = @"Waiting for replay display…";
+            [self->_viewport presentFrame:frame completion:finish];
+        });
+    });
 }
 
 - (void)modeChanged:(id)sender {
@@ -257,6 +420,8 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
         args = @[_source.path, @(sender == _prepare ? mode.prepare : mode.launch)];
     }
 #endif
+    _replay.reset();
+    _captureURL = nil;
     [_viewport reset];
     _caption.stringValue = @"No frame submitted";
     [self setBusy:YES];
@@ -292,9 +457,12 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
         return;
     }
     _activeSample = nil;
+    _replay.reset();
+    _captureURL = nil;
     [_viewport reset];
     _caption.stringValue = @"No frame submitted";
-    _status.stringValue = @"Sample cancelled";
+    _status.stringValue = @"Display cancelled";
+    _details.string = @"";
     [self setBusy:NO];
 }
 
@@ -332,6 +500,8 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
                 if (self->_activeSample != token) return;
                 self->_activeSample = nil;
                 if (!failure) {
+                    self->_replay.reset();
+                    self->_captureURL = nil;
                     ++self->_presented;
                     self->_caption.stringValue = [NSString stringWithFormat:@"%@   ·   Frame %u   ·   32 × 32", name, number];
                 }
