@@ -1,4 +1,5 @@
 #pragma once
+#include "gpu/queue.hpp"
 #include "ps5/cpu.hpp"
 #include "services/read.hpp"
 #include "services/atexit.hpp"
@@ -7,8 +8,6 @@
 #include <optional>
 #include <stop_token>
 #include <vector>
-
-namespace ps5::gpu { struct Triangle; struct ShaderPair; }
 
 namespace ps5::runtime {
 // A successful synthetic submit returns only after the renderer signals the fence.
@@ -44,6 +43,7 @@ class Session {
     unsigned elapsed{};
     std::vector<Trap> read_traps;
     services::Files files;
+    gpu::FrameQueue draw_queue;
     struct InitEnvSite { uint64_t pc, slot, return_pc; };
     std::optional<InitEnvSite> init_env;
     bool returned{};

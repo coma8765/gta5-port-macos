@@ -1,5 +1,4 @@
 #include "runtime/session.hpp"
-#include "gpu/queue.hpp"
 
 #include <bit>
 #include <stdexcept>
@@ -42,11 +41,10 @@ int Session::dispatch_draw(Trap submit_site, Trap flip_site, const Submit& submi
     const auto texture = snapshot<std::array<uint8_t, 16>>(memory, args.r11, "texture_range", 4);
     const gpu::Snapshot resources[]{{args.r11, texture}};
     const auto code = std::span(shader);
-    gpu::FrameQueue queue;
-    const auto& frame = queue.submit({words, resources}, code.last(3), code.first(3));
+    const auto& frame = draw_queue.submit({words, resources}, code.last(3), code.first(3));
     const auto& triangle = frame.draw;
     if (int rc = submit(triangle, frame.shaders)) return rc;
-    queue.complete(triangle.fence);
+    draw_queue.complete(triangle.fence);
     engine.set_r11(request.thread, triangle.fence);
     last_state.r11 = triangle.fence;
     auto display = service(flip_site);
@@ -54,12 +52,12 @@ int Session::dispatch_draw(Trap submit_site, Trap flip_site, const Submit& submi
         throw gpu::Error{"flip_fence_mismatch", triangle.fence_offset + 1};
     const auto fence = triangle.fence;
     if (int rc = flip(fence)) return rc;
-    queue.flip(fence);
+    draw_queue.flip(fence);
     if (present) {
         if (int rc = present(fence)) return rc;
-        queue.presented(fence);
+        draw_queue.presented(fence);
     } else {
-        queue.discard(fence);
+        draw_queue.discard(fence);
     }
     guard.succeeded = true;
     return 0;
