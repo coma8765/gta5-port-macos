@@ -70,8 +70,12 @@ def make_native(root, llvm, libc=False, constructors=False):
             jne bad_args
             cmpq $0, 8(%rsi)
             jne bad_args
+        .if {int(constructors)}
+            jmp main_fills
+        .else
             incl marker(%rip)
             ud2
+        .endif
         bad_args:
             int3
             # Keep exit_callback and begin at the same offsets in both variants.
@@ -135,6 +139,19 @@ def make_native(root, llvm, libc=False, constructors=False):
             cmpb $0x11, 0x62000000
             jne fail
             movb $0x22, 0x62000001
+            ret
+            .org 0x100, 0x90
+        main_fills:
+            sub $8, %rsp
+            mov $0x62000011, %edi
+            xor %esi, %esi
+            mov $3, %edx
+            call FillServiceXXXX@PLT
+            mov $0x6200001a, %edi
+            xor %esi, %esi
+            mov $5, %edx
+            call FillServiceXXXX@PLT
+            add $8, %rsp
             ret
         .else
             incl marker(%rip)

@@ -36,16 +36,18 @@ enum class Mode {
     unresolved, boundary, init_env, register_callbacks, dt_init, init_budget, init_fault,
     init_bad_return, guest_main, main_budget, main_return, main_bad_return,
     bad_argc, bad_argv, bad_terminator,
-    constructors, wrong_target, constructor_budget
+    constructors, wrong_target, constructor_budget, main_fills, wrong_fill
 };
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const bool constructors = mode == Mode::constructors || mode == Mode::wrong_target ||
+    const bool fills = mode == Mode::main_fills || mode == Mode::wrong_fill;
+    const bool constructors = fills || mode == Mode::constructors || mode == Mode::wrong_target ||
                               mode == Mode::constructor_budget;
     const bool corrupt = mode == Mode::bad_argc || mode == Mode::bad_argv || mode == Mode::bad_terminator;
     const bool returning = mode == Mode::main_return || mode == Mode::main_bad_return;
-    const bool run_main = mode == Mode::guest_main || mode == Mode::main_budget || corrupt || returning;
+    const bool run_main = fills || mode == Mode::guest_main || mode == Mode::main_budget ||
+                          corrupt || returning;
     const bool run_init = constructors || run_main || mode == Mode::dt_init ||
                           mode == Mode::init_budget || mode == Mode::init_fault ||
                           mode == Mode::init_bad_return;
@@ -155,16 +157,36 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         init.targets = {0x8020b0, 0x8020e0};
         if (mode == Mode::wrong_target) init.targets[1] = init.targets[0];
         init.services = {fill_pc};
+        if (fills) {
+            std::array<uint8_t, 16> sentinels;
+            sentinels.fill(0xa5);
+            engine->write(scratch + 16, sentinels);
+            startup.main_call->zero_fills = {{0x802115, scratch + 17, 3}, {0x802126, scratch + 26, 5}};
+        }
     }
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
     if (constructors) {
-        const bool both = mode == Mode::constructors;
+        const bool both = fills || mode == Mode::constructors;
         require(result.dt_init_entered && result.dt_init_returned == both &&
                 result.constructors_returned == (both ? 2 : 1) && result.constructor_services == 1 &&
                 word(scratch) == (both ? 0x2211 : 0x11), "wrong constructor order or service count");
-        if (mode == Mode::wrong_target) {
+        if (fills) {
+            const bool valid = mode == Mode::main_fills;
+            require(result.main_entered && result.main_services == (valid ? 2 : 1) &&
+                    result.exit.reason == (valid ? cpu::Reason::stopped : cpu::Reason::fault) &&
+                    result.reason == (valid ? "main_returned" : "unexpected_main_memset"),
+                    "wrong main fill dispatch");
+            // Check every byte, including the guards on each side of both destinations.
+            require(word(scratch + 16) == 0xa5a5a5a5000000a5 &&
+                    word(scratch + 24) == (valid ? 0xa50000000000a5a5 : 0xa5a5a5a5a5a5a5a5),
+                    "wrong main fill range");
+            const auto& regs = result.exit.state;
+            require(valid ? regs.rax == scratch + 26 :
+                    (result.exit.trap_pc == fill_pc && regs.rdi == scratch + 27 && regs.rdx == 5 &&
+                     word(regs.rsp) == 0x802126), "wrong main fill return or fault state");
+        } else if (mode == Mode::wrong_target) {
             require(result.reason == "unexpected_constructor" && result.exit.state.rip == 0x802090 &&
                     result.exit.state.rax == 0x8020e0, "wrong constructor mismatch state");
         } else if (mode == Mode::constructor_budget) {
@@ -271,6 +293,10 @@ int main(int argc, char** argv) try {
         const auto before_second = check(bytes, Mode::wrong_target);
         check(bytes, Mode::constructor_budget, {.max_dispatches = before_second});
         check(bytes, Mode::constructors);
+        auto bad = bytes;
+        ++bad.at(0x1116); // Shift only the second MOV destination by one byte.
+        check(bad, Mode::wrong_fill);
+        check(bytes, Mode::main_fills);
         return 0;
     }
     check(bytes, Mode::boundary, {.max_dispatches = 0});
