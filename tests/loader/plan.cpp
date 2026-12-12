@@ -130,9 +130,10 @@ static void rejected(const Binding& b, std::string_view reason) {
 }
 
 static void check_legacy(const Files& files, const fs::path& root) {
-    const std::map<std::string, uint64_t> services{{"service", 0x12340000}, {"work", 0x43210000}};
+    const std::map<std::string, uint64_t> services{{"service", 0x12340000}, {"work", 0x43210000},
+                                                   {"other", 0x43210000}};
     auto p = plan("eboot.bin", reader(files), services);
-    auto memory = apply_plan(files, p);
+    check(p.blockers.size() == 1);
     const auto& child = p.modules.at(2);
     check(child.name == "fakelib/child.so");
     int service = 0, calls = 0, addresses = 0;
@@ -140,18 +141,13 @@ static void check_legacy(const Files& files, const fs::path& root) {
         if (b.symbol == "service") {
             ++service;
             check(b.module == child.name && b.type == 1 && b.addend == 3);
-            check(b.decision == BindingDecision::bound && !b.deferred && b.provider == "runtime");
-            check(b.selected && b.selected->source == ProviderSource::runtime);
-            const auto& id = b.selected->identity;
-            check(id.identifier == "service" && !id.abi && id.kind == SymbolKind::unknown);
-            check(b.selected->address == services.at("service") && b.value == 0x12340003);
-            check_word(memory, b.target, 0x12340003);
+            rejected(b, "legacy_provider_untyped");
         } else if (b.symbol == "work") {
             calls += b.type == 7;
             addresses += b.type == 1;
             check(b.selected && b.selected->source == ProviderSource::guest);
             check(b.provider == child.name && b.value == child.exports.at("work"));
-            check_word(memory, b.target, child.exports.at("work"));
+            check(b.decision == BindingDecision::bound && !b.deferred);
         }
     }
     check(service == 1 && calls == 1 && addresses == 1);
@@ -160,6 +156,17 @@ static void check_legacy(const Files& files, const fs::path& root) {
     auto empty = plan("eboot.bin", reader(imports), {});
     check(empty.blockers.size() == 1 && empty.bindings.size() == 1);
     rejected(empty.bindings.front(), "unresolved_symbol");
+
+    auto legacy_address = [&](const char* fixture, const char* symbol, unsigned type) {
+        Files input{{"eboot.bin", load(root/fixture)}};
+        auto failure = plan("eboot.bin", reader(input), services);
+        check(failure.blockers.size() == 1 && failure.bindings.size() == 1);
+        const auto& b = failure.bindings.front();
+        check(b.symbol == symbol && b.type == type && b.required.kind == SymbolKind::unknown);
+        rejected(b, "legacy_provider_untyped");
+    };
+    legacy_address("indirect", "work", 6);
+    legacy_address("pointer", "other", 1);
 
     for (bool mixed : {false, true}) {
         if (mixed) imports["eboot.bin"] = load(root/"mixed");
@@ -173,6 +180,43 @@ static void check_legacy(const Files& files, const fs::path& root) {
             rejected(b, "legacy_provider_untyped");
         }
         check(jumps == 1);
+    }
+}
+
+static void check_defined(const fs::path& root) {
+    Files files{{"eboot.bin", load(root/"defined")}};
+    auto normal = build(files, {});
+    auto memory = apply_plan(files, normal);
+    check(normal.bindings.size() == 1);
+    const auto& b = normal.bindings.front();
+    check(b.symbol == "_start" && b.type == 1 && b.target == 0x803330);
+    check(b.selected && b.selected->source == ProviderSource::guest && b.provider == "eboot.bin");
+    check_word(memory, b.target, 0x801288);
+
+    const SymbolIdentity override_id{"audio", 0, "1", SymbolKind::function, "_start"};
+    auto invalid = typed(files, override_id, {{override_id, ProviderSource::runtime, 0x12340000}});
+    check(!invalid.blockers.empty() && invalid.bindings.size() == 1);
+    rejected(invalid.bindings.front(), "invalid_import_metadata");
+}
+
+static void check_pointer(const fs::path& root) {
+    Files files{{"eboot.bin", load(root/"pointer")}};
+    const SymbolIdentity required{{}, 0, {}, SymbolKind::unknown, "other"};
+    const Provider unknown{required, ProviderSource::runtime, 0x12340000};
+    auto failure = typed(files, required, {unknown});
+    check(failure.blockers.size() == 1 && failure.bindings.size() == 1);
+    rejected(failure.bindings.front(), "unknown_provider_kind");
+
+    const Provider data{{{}, 0, {}, SymbolKind::data, "other"}, ProviderSource::runtime, 0x43210000};
+    for (const auto& offers : {std::vector{unknown, data}, std::vector{data, unknown}}) {
+        auto p = typed(files, required, offers);
+        auto memory = apply_plan(files, p);
+        check(p.bindings.size() == 1);
+        const auto& b = p.bindings.front();
+        check(b.symbol == "other" && b.type == 1 && b.target == 0x803378);
+        check(b.required.kind == SymbolKind::unknown && b.decision == BindingDecision::bound);
+        check(b.selected && b.selected->identity.kind == SymbolKind::data && b.selected->address == data.address);
+        check_word(memory, b.target, data.address);
     }
 }
 
@@ -217,7 +261,8 @@ static void check_typed_calls(const fs::path& root) {
 
     // Change one qualifier at a time. A mismatched offer must neither win
     // by insertion order nor make the unique matching offer ambiguous.
-    auto collision = [&](SymbolIdentity identity, std::string_view reason) {
+    auto collision = [&](SymbolIdentity identity, std::string_view reason, uint64_t address = 0x43210000) {
+        other.address = address;
         other.identity = identity;
         reject({other}, reason);
         for (bool first : {false, true}) {
@@ -241,6 +286,10 @@ static void check_typed_calls(const fs::path& root) {
     collision({"audio", {}, "1", SymbolKind::function, "work"}, "abi_mismatch");
     collision({"audio", 0, {}, SymbolKind::function, "work"}, "version_mismatch");
     collision({"audio", 0, "1", SymbolKind::unknown, "work"}, "incompatible_callable");
+
+    // The writable GOT slot and the first address above the guest range.
+    collision(required, "invalid_provider_address", 0x802398);
+    collision(required, "invalid_provider_address", 1ull << 47);
 
     // The call constrains both uses of the same STT_NOTYPE import.
     files["eboot.bin"] = load(root/"mixed");
@@ -316,6 +365,8 @@ static void check_typed_data(const fs::path& root) {
 int main(int argc, char** argv) {
     check(argc == 3);
     fs::path fixtures(argv[1]), extra(argv[2]);
+    check_defined(extra);
+    check_pointer(extra);
     check_typed_calls(extra);
     check_typed_data(extra);
     check_calls(extra/"calls");
@@ -385,9 +436,15 @@ int main(int argc, char** argv) {
     check(p.bindings.size() == 5);
     for (auto& r : p.bindings) {
         if (r.symbol == "lazy") check(r.deferred && r.type == 7 && r.reason == "unresolved_symbol");
-        else if (r.symbol == "work") check(r.provider == child.name && r.value == child.exports.at("work"));
-        else if (r.symbol == "service") check(r.provider == "runtime" && r.value == 0x12340003);
-        else check(r.type == 8);
+        else if (r.symbol == "work") {
+            check(r.provider == child.name && r.value == child.exports.at("work"));
+            check_word(memory, r.target, child.exports.at("work"));
+        } else if (r.symbol == "service") {
+            check(r.provider == "runtime" && r.value == 0x12340003);
+            check(r.selected && r.selected->source == ProviderSource::runtime);
+            check(r.selected->identity.kind == SymbolKind::function && r.selected->address == 0x12340000);
+            check_word(memory, r.target, 0x12340003);
+        } else check(r.type == 8);
     }
     auto inventory = files;
     auto& library = inventory.at("sce_module/libfixture.so");
