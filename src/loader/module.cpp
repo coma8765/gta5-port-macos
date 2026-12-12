@@ -141,6 +141,9 @@ void inventory(Module& m, Bytes file, Bytes dynamic) {
             throw std::runtime_error("missing_dynamic_tag");
         return range(file, translate(m, tags[address], tags[size]), tags[size]);
     };
+    // DT_INIT, DT_INIT_ARRAY and DT_PREINIT_ARRAY (including size tags).
+    m.has_initializers = tags.contains(12) || tags.contains(25) || tags.contains(27) ||
+                         tags.contains(32) || tags.contains(33);
     m.bind_now = tags.contains(24) || (tags[30] & 8) || (tags[0x6ffffffb] & 1);
     m.versioned = tags.contains(0x6ffffff0) || tags.contains(0x6ffffffc) || tags.contains(0x6ffffffe);
     Bytes strings;

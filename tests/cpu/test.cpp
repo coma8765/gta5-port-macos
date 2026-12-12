@@ -31,7 +31,9 @@ static void smoke() {
     auto id = cpu->create({code});
     auto result = cpu->run(id, 0, limit);
     expect(result.reason == Reason::budget && result.state.rip == code, "zero_budget");
+    expect(!cpu->began_execution(), "zero_budget_execution");
     result = cpu->run(id, 1, limit);
+    expect(cpu->began_execution(), "missing_execution");
     expect(result.reason == Reason::budget && result.state.rip == code + 1, "one_instruction");
     result = cpu->run(id, 1, limit);
     expect(result.reason == Reason::service && result.state.rip == code + 2, "service");

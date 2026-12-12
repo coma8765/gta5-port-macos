@@ -52,7 +52,7 @@ struct Module {
     std::vector<Relative> relative;
     std::string soname;
     uint16_t abi{}; // ELF OS ABI and ABI version, low byte first
-    bool bind_now{}, versioned{};
+    bool bind_now{}, versioned{}, has_initializers{};
     std::vector<Symbol> symbols; // ELF symbol index order, including STN_UNDEF
     std::vector<Relocation> relocations;
     std::vector<Candidate> candidates; // paths considered for each DT_NEEDED

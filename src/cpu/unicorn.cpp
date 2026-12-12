@@ -60,6 +60,7 @@ class Unicorn final : public Engine {
     Context initial{nullptr, uc_context_free};
     std::vector<Context> threads;
     std::atomic<bool> cancelled{};
+    bool started{};
     Clock::time_point deadline;
     uint64_t remaining{}, instruction_pc{};
     Reason reason{};
@@ -87,6 +88,7 @@ class Unicorn final : public Engine {
             self.halt(Reason::cancelled, "cancelled");
         else if ((--self.remaining & 1023) == 0 && Clock::now() >= self.deadline)
             self.halt(Reason::cancelled, "deadline");
+        else self.started = true;
     }
 
     static void interrupt(uc_engine* uc, uint32_t vector, void* arg) {
@@ -196,6 +198,7 @@ public:
         return {reason, regs, detail, reason == Reason::service ? instruction_pc : 0};
     }
 
+    bool began_execution() const override { return started; }
     void cancel() override { cancelled.store(true); }
 };
 }
