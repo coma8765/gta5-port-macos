@@ -200,6 +200,15 @@ def make_native(root, llvm):
         assert name + b"XXXX" in data
         data = data.replace(name + b"XXXX", name + suffix)
     (root / "native").write_bytes(data)
+    # Change only st_other in each undefined .dynsym record. Cover a
+    # matching function, a lazy-only call and a matching data provider.
+    hidden = data.copy()
+    first = first_symbol_info(data)
+    for index, visibility in enumerate((1, 3, 2)):  # INTERNAL, PROTECTED, HIDDEN
+        offset = first + index * 24
+        assert data[offset + 1:offset + 4] == bytes(3)
+        hidden[offset + 1] = visibility
+    (root / "native-visibility").write_bytes(hidden)
     (root / "native-bad").write_bytes(data.replace(b"CurrentTime#A#C", b"CurrentTime#A#E"))
     struct.pack_into("<H", data, needed[4] + 14, 4)
     (root / "native-duplicate").write_bytes(data)

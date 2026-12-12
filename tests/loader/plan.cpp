@@ -462,6 +462,15 @@ static void check_native_profile(const fs::path& root) {
     check(build(files, partial).blockers.at(0) == "missing_native_dependency");
     partial.native_dependencies.push_back(partial.native_dependencies.at(0));
     check(build(files, partial).blockers.at(0) == "ambiguous_dependency");
+    files.at("eboot.bin") = load(root/"native-visibility");
+    for (const auto& trial : {options, LinkOptions{}}) {
+        auto hidden = build(files, trial);
+        check(hidden.bindings.size() == 5 && !hidden.blockers.empty());
+        for (const auto& b : hidden.bindings) {
+            rejected(b, "unsupported_import_visibility");
+            check(!b.required.module && !b.required.version);
+        }
+    }
     files.at("eboot.bin") = load(root/"native-bad");
     check(build(files, options).blockers.at(0) == "unknown_native_suffix");
     files.at("eboot.bin") = load(root/"native-duplicate");
