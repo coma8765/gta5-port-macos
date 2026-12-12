@@ -148,7 +148,8 @@ std::vector<Provider> guest_exports(const Mapping& image) {
     return result;
 }
 
-Plan plan_typed(std::string entry, const Reader& read, const LinkOptions& options) {
+static Plan build_plan(std::string entry, const Reader& read, const LinkOptions& options,
+                       const LegacyServices& services) {
     Plan result;
     try {
         auto data = read(entry);
@@ -201,9 +202,17 @@ Plan plan_typed(std::string entry, const Reader& read, const LinkOptions& option
             candidates.insert(candidates.end(), found.begin(), found.end());
         }
     }
-    link(result, options);
+    link(result, options, services);
     initialize(result);
     return result;
+}
+
+Plan plan_typed(std::string entry, const Reader& read, const LinkOptions& options) {
+    return build_plan(std::move(entry), read, options, {});
+}
+
+Plan plan(std::string entry, const Reader& read, const LegacyServices& services) {
+    return build_plan(std::move(entry), read, {}, services);
 }
 
 Plan plan(std::string entry, const Reader& read) {

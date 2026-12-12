@@ -133,7 +133,7 @@ std::string select(std::span<const Offer> offers, Binding& b) {
 }
 
 std::string resolve(const Mapping& image, const Imports& imports, const Scope* providers,
-                    const Relocation& r, Binding& b) {
+                    const LegacyServices& services, const Relocation& r, Binding& b) {
     const auto& m = image.module;
     b.offset = r.vaddr;
     b.addend = r.addend;
@@ -160,9 +160,22 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
     const auto& sym = m.symbols[r.symbol];
     if ((sym.info & 15) > 2 || ((sym.info >> 4) != 1 && (sym.info >> 4) != 2))
         return "unsupported_symbol";
-    if (!conflict.empty()) return conflict;
-    if (auto it = providers->find(b.symbol); it != providers->end()) {
-        if (auto reason = select(it->second, b); !reason.empty()) return reason;
+    const auto offers = providers->find(b.symbol);
+    const auto service = services.find(b.symbol);
+    if (offers == providers->end() && service != services.end()) {
+        // requirements() includes every JUMP_SLOT use of this symbol index.
+        if (m.module_kind != "elf" || b.required.kind != SymbolKind::unknown)
+            return "legacy_provider_untyped";
+        b.selected.emplace();
+        b.selected->identity.identifier = b.symbol;
+        b.selected->address = service->second;
+        b.provider = "runtime";
+        b.value = service->second;
+        b.decision = BindingDecision::bound;
+    } else if (!conflict.empty()) {
+        return conflict;
+    } else if (offers != providers->end()) {
+        if (auto reason = select(offers->second, b); !reason.empty()) return reason;
     } else if (!sym.section && (sym.info >> 4) == 2) {
         b.provider = "undefined_weak";
         b.decision = BindingDecision::weak_zero;
@@ -176,7 +189,7 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
 }
 }
 
-void link(Plan& plan, const LinkOptions& options) {
+void link(Plan& plan, const LinkOptions& options, const LegacyServices& services) {
     auto imports = collect_imports(plan);
     const bool valid = qualify(imports, options);
     if (!valid) plan.blockers.push_back("invalid_import_metadata");
@@ -196,7 +209,7 @@ void link(Plan& plan, const LinkOptions& options) {
             Binding b;
             b.module = image.name;
             b.type = r.type;
-            b.reason = resolve(image, imports, valid ? &providers : nullptr, r, b);
+            b.reason = resolve(image, imports, valid ? &providers : nullptr, services, r, b);
             if (b.reason.empty() || b.deferred) {
                 auto next = writes.lower_bound(b.target);
                 if ((next != writes.end() && *next - b.target < 8) ||
