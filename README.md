@@ -23,7 +23,7 @@ With the prerequisites installed, the default suite needs no network, game files
 * **Public graphics capture** — `cmake --build build --target gpu_capture` fetches and verifies the optional pinned public input. See [C1 evidence](experiments/gpu/README.md) for the register and shader checks.
 * **Read-only startup inspection** — `build/ps5_startup build/fixtures/B` prints the inventory. To check the specific image from the plan, configure with `cmake -S . -B build -DPS5_PRIVATE_IMAGE="$SOURCE"` using its absolute path, then run `ctest --test-dir build -R private_inventory -V`. Clear the cached path with `cmake -S . -B build -UPS5_PRIVATE_IMAGE`. The opt-in check verifies the image digest before and after inspection. A passing regression means the expected inventory and blocker were observed.
 
-## Step 2 and the parallel workstreams
+## Static inspection and synthetic execution
 
 Use the same commands with an application directory or a readable PFS image. The old `ps5_startup` probe remains available for the original root-level regression.
 
@@ -36,6 +36,10 @@ python3 tests/cpu/serialized.py build
 ```
 
 `inspect` resolves metadata and the entry. `check` reports candidate paths, mappings, TLS, proposed initialization order, relocation writes and blockers. A zero exit means the report completed. Check the JSON status for launch readiness. Every check includes `backend_unqualified` because the CPU path is restricted to generated fixtures. Run the full optional appendix regression with `ctest --test-dir build -L private -V` after setting `PS5_PRIVATE_IMAGE`.
+
+Each item in `bindings` describes one relocation. Its `offset` is the original ELF offset and `target` is the absolute guest destination, or null if address addition overflowed. The signed `addend` applies to relative and absolute writes. `startup_writes` and `deferred_calls` contain zero-based indices into `bindings`. Non-null `required` and `selected` indices refer to `required_identities` and `selected_providers`. Index zero is valid. For unresolved imports, check `reason` and `missing_evidence`.
+
+Use `loader::plan(entry, reader)` for ordinary ELF lookup. To supply runtime providers, replace the former name-to-address map with `loader::plan_typed(entry, reader, options)`. Declare the ABI and symbol kind on each runtime offer. Optional import constraints use the importing path and ELF symbol index as the key and must name the referenced symbol. Explicit versions come from these descriptors. ELF version tables remain unsupported.
 
 * **Content** supports unsigned D32 PFS direct and contiguous extents, stored and zlib PFSC blocks with an eight-block cache, and nested exFAT with contiguous and FAT-linked data. Paths are exact relative UTF-8 with ASCII case aliases rejected. Non-ASCII normalization and exFAT upcase table matching are outside this subset. Images are held in memory up to 256 MiB, logical volumes up to 4 GiB and individual reads up to 64 MiB. No mount or extraction is required.
 * **Loader** plans unversioned x86-64 ELF relocations of types 1, 6, 7 and 8. A similar filename never grants a binding. Unsupported wrappers stay opaque. Initialization order is a plan only. Deferred calls have no executable thunks.
