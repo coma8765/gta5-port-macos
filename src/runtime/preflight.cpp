@@ -12,12 +12,16 @@ namespace ps5::runtime {
 namespace {
 using std::string_view;
 
+struct ReportLimit : std::length_error {
+    ReportLimit() : std::length_error("report_limit") {}
+};
+
 // Buffer the entire document so a limit failure never publishes partial JSON.
 struct Json {
     std::string data;
 
     Json& operator<<(string_view text) {
-        if (text.size() > (16u << 20) - data.size()) throw std::length_error("report_limit");
+        if (text.size() > (16u << 20) - data.size()) throw ReportLimit();
         data.append(text);
         return *this;
     }
@@ -179,20 +183,11 @@ struct Table {
 };
 
 struct BindingTables {
-    Table required, selected, evidence;
+    Table required, selected, evidence, diagnostics;
 };
 
-void binding(Json& j, const loader::Binding& b, BindingTables& tables) {
-    j << R"({"module":)"; j.quote(b.module);
-    j << R"(,"symbol":)"; j.quote(b.symbol);
-    j << R"(,"provider":)"; j.quote(b.provider);
-    j << R"(,"reason":)"; j.quote(b.reason);
-    if (b.reason == "relocation_target_overflow")
-        j << R"(,"target":null,"offset":)" << b.offset;
-    else j << R"(,"target":)" << b.target;
-    j << R"(,"type":)" << b.type
-      << R"(,"value":)" << b.value << R"(,"deferred":)" << (b.deferred ? "true" : "false")
-      << R"(,"addend":)" << std::to_string(b.addend) << R"(,"decision":)";
+void diagnostic(Json& j, const loader::Binding& b, BindingTables& tables) {
+    j << R"("addend":)" << std::to_string(b.addend) << R"(,"decision":)";
     j.quote(decision(b.decision));
     j << R"(,"required":)";
     if (b.type == 8) j << "null"; // Relative writes need no symbol.
@@ -226,6 +221,51 @@ void binding(Json& j, const loader::Binding& b, BindingTables& tables) {
         row.names(missing);
         j << tables.evidence.intern(std::move(row));
     } else j << "null";
+}
+
+void binding(Json& j, const loader::Binding& b, BindingTables& tables, bool compact) {
+    j << R"({"module":)"; j.quote(b.module);
+    j << R"(,"symbol":)"; j.quote(b.symbol);
+    j << R"(,"provider":)"; j.quote(b.provider);
+    j << R"(,"reason":)"; j.quote(b.reason);
+    if (b.reason == "relocation_target_overflow")
+        j << R"(,"target":null,"offset":)" << b.offset;
+    else j << R"(,"target":)" << b.target;
+    j << R"(,"type":)" << b.type
+      << R"(,"value":)" << b.value << R"(,"deferred":)" << (b.deferred ? "true" : "false") << ",";
+    if (compact) {
+        Json row;
+        row << "{";
+        diagnostic(row, b, tables);
+        row << "}";
+        j << R"("diagnostic":)" << tables.diagnostics.intern(std::move(row));
+    } else {
+        diagnostic(j, b, tables);
+    }
+    j << "}";
+}
+
+void bindings(Json& j, const loader::Plan& plan, bool compact) {
+    // Both lists index bindings in loader order, preserving repeated symbols
+    // without duplicating records against the report size limit.
+    BindingTables tables;
+    std::vector<size_t> startup, deferred;
+    size_t index = 0;
+    j.array(plan.bindings, [&](const loader::Binding& b) {
+        (b.deferred ? deferred : startup).push_back(index++);
+        binding(j, b, tables, compact);
+    });
+    j << R"(,"required_identities":)"; tables.required.emit(j);
+    j << R"(,"selected_providers":)"; tables.selected.emit(j);
+    j << R"(,"evidence_sets":)"; tables.evidence.emit(j);
+    j << R"(,"startup_writes":)";
+    j.array(startup, [&](size_t i) { j << i; });
+    j << R"(,"deferred_calls":)";
+    j.array(deferred, [&](size_t i) { j << i; });
+    if (compact) {
+        j << R"(,"diagnostics":)";
+        tables.diagnostics.emit(j);
+    }
     j << "}";
 }
 
@@ -248,22 +288,14 @@ void check(Json& j, const content::Tree& tree, const std::string& entry) {
     j.array(plan.modules, [&](auto& image) { mapping(j, image); });
     j << R"(,"initialization":)"; j.names(plan.initialization);
     j << R"(,"bindings":)";
-    // Both lists index bindings in loader order, preserving repeated symbols
-    // without duplicating records against the report size limit.
-    BindingTables tables;
-    std::vector<size_t> startup, deferred;
-    size_t index = 0;
-    j.array(plan.bindings, [&](const loader::Binding& b) {
-        (b.deferred ? deferred : startup).push_back(index++);
-        binding(j, b, tables);
-    });
-    j << R"(,"required_identities":)"; tables.required.emit(j);
-    j << R"(,"selected_providers":)"; tables.selected.emit(j);
-    j << R"(,"evidence_sets":)"; tables.evidence.emit(j);
-    j << R"(,"startup_writes":)";
-    j.array(startup, [&](size_t i) { j << i; });
-    j << R"(,"deferred_calls":)";
-    j.array(deferred, [&](size_t i) { j << i; });
+    // Retry only the binding suffix, including the final document delimiter.
+    const auto start = j.data.size();
+    try {
+        bindings(j, plan, false);
+    } catch (const ReportLimit&) {
+        j.data.resize(start);
+        bindings(j, plan, true);
+    }
 }
 }
 
@@ -278,12 +310,11 @@ Report preflight(const std::filesystem::path& source, Request request) {
         j << R"({"schema_version":1,"executed":false,"descriptor":)";
         descriptor(j, app);
         if (request == Request::inspect)
-            j << R"(,"track":"inspect","status":"pass","reason":"ok","last_stage":"identified")";
+            j << R"(,"track":"inspect","status":"pass","reason":"ok","last_stage":"identified"})";
         else {
             j << R"(,"track":"check")";
             check(j, *tree, app.entry);
         }
-        j << "}";
         return {std::move(j.data), true};
     } catch (const std::exception& e) {
         // Only stable error codes belong in reports, never host paths.
