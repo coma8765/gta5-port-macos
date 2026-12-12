@@ -110,9 +110,6 @@ std::string select(std::span<const Offer> offers, const Import& use, Binding& b)
     // Ordinary ELF interposition fixes the first definition before checking
     // its type. Explicit module or version requirements filter the full scope.
     if (offers.front().image && !need.module && !need.version) offers = offers.first(1);
-    // An untyped GOT slot can be called indirectly. Restrict runtime
-    // offers without claiming the ELF import itself is a function.
-    const bool untyped_got = use.got && need.kind == SymbolKind::unknown;
     const Offer* match = nullptr;
     bool module = false, abi = false, version = false;
     bool unknown_kind = false, invalid_address = false;
@@ -129,7 +126,6 @@ std::string select(std::span<const Offer> offers, const Import& use, Binding& b)
             continue;
         }
         if (need.kind != SymbolKind::unknown && id.kind != need.kind) continue;
-        if (!offer.image && untyped_got && id.kind == SymbolKind::data) continue;
         if (!offer.valid_address) {
             invalid_address = true;
             continue;
@@ -141,11 +137,15 @@ std::string select(std::span<const Offer> offers, const Import& use, Binding& b)
     if (!module) return "module_mismatch";
     if (!abi) return "abi_mismatch";
     if (!version) return "version_mismatch";
+    const bool untyped_got = use.got && need.kind == SymbolKind::unknown;
     if (!match) {
         if (invalid_address) return "invalid_provider_address";
         if (unknown_kind && need.kind != SymbolKind::function) return "unknown_provider_kind";
         return untyped_got ? "incompatible_callable" : incompatible(need.kind);
     }
+    // Data competes in untyped lookup, but cannot alone satisfy a potentially called slot.
+    if (untyped_got && !match->image && match->provider.identity.kind == SymbolKind::data)
+        return "incompatible_callable";
     b.selected = match->provider;
     b.provider = match->image ? match->image->name : "runtime";
     b.value = b.selected->address;
@@ -183,7 +183,7 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
     const auto& sym = m.symbols[r.symbol];
     // STV_INTERNAL and STV_HIDDEN definitions cannot use another image's export.
     const auto visibility = sym.visibility & 3;
-    if (sym.section && (visibility == 1 || visibility == 2)) return "unresolved_symbol";
+    if (sym.section && (visibility == 1 || visibility == 2)) return "unsupported_local_definition";
     if ((sym.info & 15) > 2 || ((sym.info >> 4) != 1 && (sym.info >> 4) != 2))
         return "unsupported_symbol";
     const auto offers = providers->find(b.symbol);
@@ -196,7 +196,15 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
         return "legacy_provider_untyped";
     if (!conflict.empty()) return conflict;
     if (offers != providers->end()) {
-        if (auto reason = select(offers->second, *use, b); !reason.empty()) return reason;
+        std::span<const Offer> candidates = offers->second;
+        // STV_PROTECTED binds locally only for references in the defining image.
+        if (sym.section && visibility == 3) {
+            auto own = std::find_if(candidates.begin(), candidates.end(),
+                                    [&](const Offer& offer) { return offer.image == &image; });
+            if (own == candidates.end()) return "unresolved_symbol";
+            candidates = {own, 1};
+        }
+        if (auto reason = select(candidates, *use, b); !reason.empty()) return reason;
     } else if (!sym.section && (sym.info >> 4) == 2) {
         b.provider = "undefined_weak";
         b.decision = BindingDecision::weak_zero;
