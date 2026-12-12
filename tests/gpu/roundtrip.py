@@ -67,6 +67,14 @@ with tempfile.TemporaryDirectory() as temp:
     if path.read_bytes() != data:
         raise RuntimeError("existing capture overwritten")
 
+    # Give the final shader the same address as the differing command bytes.
+    alias = data.copy()
+    last = 16 + 2 * 192
+    alias[last + 24:last + 32] = alias[last + 16:last + 24]
+    alias[-4:] = struct.pack("<I", zlib.crc32(alias[:-4]))
+    path.write_bytes(alias)
+    run(replay, path, reject=b"snapshot_conflict offset=2")
+
     # Alter the final flip fence. First check the CRC, then exercise semantic validation.
     data[16 + 2 * 192 + 160 + 2 * 8 + 4] ^= 1
     path.write_bytes(data)

@@ -204,7 +204,10 @@ destroying the session or serialize it with `gpu::encode_capture`.
 
 `gpu::decode_capture` checks framing and integrity. `gpu::replay` validates
 all ranges, packet and shader inputs, resource versions and synchronization
-before calling a synchronous renderer for each decoded frame. A nonzero
+before calling a synchronous renderer for each decoded frame. Guest buffer
+addresses may be zero when mapped. Within one draw, overlapping command,
+shader and texture snapshots must agree on every shared byte. A conflict
+reports the draw index and guest address of the mismatched byte. A nonzero
 renderer status stops execution. A recorded presentation is historical
 information and gives replay no presentation credit.
 
