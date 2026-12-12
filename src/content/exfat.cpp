@@ -22,7 +22,8 @@ void verify_boot(View boot, size_t sector) {
 
 std::string filename(View set) {
     size_t length = set.get<uint8_t>(35);
-    if (!length || set.data.size() != 64 + 32 * ((length + 14) / 15))
+    size_t required = 64 + 32 * ((length + 14) / 15);
+    if (!length || set.data.size() < required)
         throw std::runtime_error("exfat_name");
     auto unit = [&](size_t i) {
         if (i >= length) throw std::runtime_error("exfat_unicode");
@@ -43,6 +44,13 @@ std::string filename(View set) {
         }
         utf8(name, ch);
     }
+    // Extensions may follow all required File Name entries. Only in-use
+    // benign secondary entries are safe to ignore (exFAT §§6.4, 7.8).
+    for (size_t at = required; at < set.data.size(); at += 32) {
+        auto type = set.get<uint8_t>(at);
+        if (type == 0xc1) throw std::runtime_error("exfat_name");
+        if ((type & 0xe0) != 0xe0) throw std::runtime_error("unsupported_exfat_secondary");
+    }
     validate(name);
     return name;
 }
@@ -57,17 +65,22 @@ struct Node {
 class Exfat final : public Tree {
     Volume volume;
     uint64_t heap, cluster;
-    Bytes fat;
+    Bytes fat, bitmap;
     std::vector<bool> claimed;
     Node root;
     size_t entries = 0;
+
+    void require_allocated(size_t index) const {
+        if (!(bitmap[index / 8] & (1u << (index % 8))))
+            throw std::runtime_error("exfat_free_cluster");
+    }
 
     // The root has no length field. Follow its FAT chain up to EOC. Other
     // chains must cover exactly DataLength, including uninitialized tails.
     void allocate(Node& node, uint32_t first, bool contiguous, uint64_t size) {
         bool top = &node == &root;
         if (!top && !size) {
-            if (first || contiguous || node.entry.directory) throw std::runtime_error("exfat_size");
+            if (first || contiguous) throw std::runtime_error("exfat_size");
             return;
         }
         if (size > claimed.size() * cluster ||
@@ -76,6 +89,7 @@ class Exfat final : public Tree {
         uint64_t count = (size + cluster - 1) / cluster;
         for (uint32_t c = first;;) {
             if (c < 2 || c - 2 >= claimed.size()) throw std::runtime_error("exfat_range");
+            if (!bitmap.empty()) require_allocated(c-2);
             if (claimed[c-2]) throw std::runtime_error("exfat_cycle_or_overlap");
             claimed[c-2] = true;
             node.chain.push_back(c);
@@ -105,15 +119,52 @@ class Exfat final : public Tree {
         return out;
     }
 
-    void scan(Node& dir, size_t depth, size_t prefix) {
+    // Bootstrap using the active FAT. System entries can follow ordinary
+    // files, so reserve them before processing any application allocation.
+    void reserve_system(View root_data, unsigned copies, unsigned active) {
+        unsigned seen = 0;
+        bool upcase = false;
+        size_t needed = (claimed.size() + 7) / 8;
+        for (size_t at = 0; at < root_data.data.size(); at += 32) {
+            auto type = root_data.get<uint8_t>(at);
+            if (!type) break;
+            if (type == 0x85) {
+                at += 32 * root_data.get<uint8_t>(at + 1);
+                continue;
+            }
+            if (type != 0x81 && type != 0x82) continue;
+            unsigned id = root_data.get<uint8_t>(at + 1) & 1;
+            auto size = root_data.get<uint64_t>(at + 24);
+            if (type == 0x81) {
+                if (id >= copies || (seen & (1u << id)) || size < needed)
+                    throw std::runtime_error("exfat_bitmap");
+                seen |= 1u << id;
+            } else {
+                if (upcase || !size) throw std::runtime_error("exfat_upcase");
+                upcase = true;
+            }
+            Node system;
+            system.initialized = size;
+            allocate(system, root_data.get<uint32_t>(at + 20), false, size);
+            if (type == 0x81 && id == active) bitmap = contents(system, 0, needed);
+        }
+        if (seen != (1u << copies) - 1) throw std::runtime_error("missing_exfat_bitmap");
+        // Check root and all allocations made before the bitmap was available.
+        for (size_t i = 0; i < claimed.size(); ++i)
+            if (claimed[i]) require_allocated(i);
+    }
+
+    void scan(Node& dir, size_t depth, size_t prefix, unsigned copies = 0, unsigned active = 0) {
         if (depth >= 64 || dir.initialized > (64 << 20)) throw std::runtime_error("exfat_limit");
         auto raw = contents(dir, 0, dir.initialized);
+        if (copies) reserve_system({raw}, copies, active);
         std::set<std::string> folded;
         for (size_t at = 0; at < raw.size();) {
             auto type = raw[at];
             if (!type) break;
             if (type != 0x85) {
-                if ((type & 0x80) && type != 0x81 && type != 0x82 && type != 0x83 && !(type & 0x20))
+                bool system = &dir == &root && (type == 0x81 || type == 0x82 || type == 0x83);
+                if ((type & 0x80) && !system && !(type & 0x20))
                     throw std::runtime_error("unsupported_exfat_entry");
                 at += 32;
                 continue;
@@ -189,7 +240,8 @@ public:
         claimed.resize(clusters);
         root.entry.directory = true;
         allocate(root, boot.get<uint32_t>(96), false, 0);
-        scan(root, 0, 0);
+        scan(root, 0, 0, copies, active);
+        bitmap.clear();
         fat.clear();
         claimed.clear();
     }
