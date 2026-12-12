@@ -14,6 +14,18 @@ uint64_t stack_word(cpu::Engine& engine, uint64_t address) {
     return std::bit_cast<uint64_t>(bytes);
 }
 
+bool valid_arguments(cpu::Engine& engine, const PreparedStartup& startup, const cpu::Registers& regs) {
+    const auto& expected = startup.argument_record;
+    if (expected.size() < 3 || expected.size() > native_argument_limit + 2 || expected.front() != expected.size() - 2 ||
+        expected.back() || regs.rdi != expected.front() || regs.rsi != startup.entry.rdi + 8 ||
+        regs.rdx) return false;
+    // Bound the read by the prepared record, never by mutable guest argc.
+    std::array<uint8_t, (native_argument_limit + 2) * sizeof(uint64_t)> buffer{};
+    auto record = std::span(buffer).first(expected.size() * sizeof(uint64_t));
+    return engine.memory().read(startup.entry.rdi, record) == cpu::CopyResult::ok &&
+           std::ranges::equal(std::as_bytes(record), std::as_bytes(std::span(expected)));
+}
+
 // Qualify the direct CALL and RIP-relative PLT jump before dispatching
 // a constructor service. Only immutable executable bytes may supply them.
 bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_t slot) {
@@ -111,14 +123,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     if (!stopped(main.address)) return event;
     const auto regs = event.exit.state;
     if (regs.rsp != caller.rsp - 8 || stack_word(engine, regs.rsp) != main.return_pc ||
-        regs.rdi != stack_word(engine, startup.entry.rdi) ||
-        regs.rsi != startup.entry.rdi + 8 || regs.rdx)
+        !valid_arguments(engine, startup, regs))
         throw std::runtime_error("invalid_main_frame");
     entered_main = true;
     while (!stopped(main.return_pc)) {
         if (main_services == main.zero_fills.size() || !serve(regs.rsp)) return event;
         ++main_services;
     }
+    if (event.exit.state.rsp != caller.rsp) throw std::runtime_error("invalid_main_return");
     event.exit.detail = "main_returned";
     return event;
 } catch (const std::exception& error) {

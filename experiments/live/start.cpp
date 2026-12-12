@@ -177,7 +177,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     engine->map(top - stack_size, stack_size, 6);
     auto fs = native_tls(*engine, plan, 0x60000000);
     startup.entry = native_entry(*engine, plan, file, std::array{result.module}, top,
-                                 fs, callbacks, callbacks + 1);
+                                 fs, callbacks, callbacks + 1, &startup.argument_record);
     NativePrefix next{};
     if (registration) {
         const auto verified = verify_atexit_prefix(plan, file);

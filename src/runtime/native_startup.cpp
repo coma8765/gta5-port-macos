@@ -150,7 +150,8 @@ uint64_t native_tls(cpu::Engine& engine, const loader::Plan& plan, uint64_t base
 
 cpu::Registers native_entry(cpu::Engine& engine, const loader::Plan& plan,
                             std::span<const uint8_t> file, std::span<const std::string> argv,
-                            uint64_t top, uint64_t fs, uint64_t return_trap, uint64_t exit_callback) {
+                            uint64_t top, uint64_t fs, uint64_t return_trap, uint64_t exit_callback,
+                            std::vector<uint64_t>* argument_record) {
     if (auto blockers = startup_blockers(plan); !blockers.empty())
         throw std::runtime_error(blockers.front());
     const auto prefix = verify_native_prefix(plan, file);
@@ -170,7 +171,7 @@ cpu::Registers native_entry(cpu::Engine& engine, const loader::Plan& plan,
         require(opcode == 0xcc, pc == target ? "native_target_invalid" : "native_callback_invalid");
     }
     require(top >= 2 * page && top <= (1ull << 47) && !(top % page), "native_stack_invalid");
-    require(!argv.empty() && argv.size() <= 128, "native_argument_limit");
+    require(!argv.empty() && argv.size() <= native_argument_limit, "native_argument_limit");
     // One page for strings, the argument record and the synthetic return
     // slot. Keep the lower page free for the guest's own call frames.
     std::array<uint8_t, page> data{};
@@ -190,6 +191,7 @@ cpu::Registers native_entry(cpu::Engine& engine, const loader::Plan& plan,
     std::memcpy(data.data() + offset - 8, &return_trap, 8);
     write(engine, top - page, data);
     const auto& image = plan.modules.front();
+    if (argument_record) *argument_record = std::move(words);
     const auto args = top - page + offset;
     return {.rip = image.bias + image.module.entry, .rsp = args - 8,
             .fs = fs, .rdi = args, .rsi = exit_callback};

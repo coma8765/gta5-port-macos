@@ -33,8 +33,9 @@ void reject(Verify verify, const loader::Plan& plan, const std::vector<uint8_t>&
 }
 
 enum class Mode {
-    unresolved, boundary, init_env, register_callbacks, dt_init, init_budget, init_fault, init_bad_return,
-    guest_main, main_budget,
+    unresolved, boundary, init_env, register_callbacks, dt_init, init_budget, init_fault,
+    init_bad_return, guest_main, main_budget, main_return, main_bad_return,
+    bad_argc, bad_argv, bad_terminator,
     constructors, wrong_target, constructor_budget
 };
 
@@ -42,9 +43,12 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     const bool provide = mode != Mode::unresolved;
     const bool constructors = mode == Mode::constructors || mode == Mode::wrong_target ||
                               mode == Mode::constructor_budget;
-    const bool run_main = mode == Mode::guest_main || mode == Mode::main_budget;
-    const bool run_init = constructors || run_main || mode == Mode::dt_init || mode == Mode::init_budget ||
-                          mode == Mode::init_fault || mode == Mode::init_bad_return;
+    const bool corrupt = mode == Mode::bad_argc || mode == Mode::bad_argv || mode == Mode::bad_terminator;
+    const bool returning = mode == Mode::main_return || mode == Mode::main_bad_return;
+    const bool run_main = mode == Mode::guest_main || mode == Mode::main_budget || corrupt || returning;
+    const bool run_init = constructors || run_main || mode == Mode::dt_init ||
+                          mode == Mode::init_budget || mode == Mode::init_fault ||
+                          mode == Mode::init_bad_return;
     const bool bind_exit = run_init || mode == Mode::register_callbacks;
     const bool resume = bind_exit || mode == Mode::init_env;
     loader::NativeDependency libc{"libc.prx", "libc", "libc", 0x101, 1, 0x209,
@@ -80,7 +84,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     engine->map(0x7ffee000, 8192, 6);
     auto fs = native_tls(*engine, plan, 0x60000000);
     startup.entry = native_entry(*engine, plan, bytes, std::array{main.name},
-                                 0x7fff0000, fs, callbacks, callbacks + 1);
+                                 0x7fff0000, fs, callbacks, callbacks + 1, &startup.argument_record);
     auto word = [&](uint64_t address) {
         std::array<uint8_t, 8> data;
         require(engine->memory().read(address, data) == cpu::CopyResult::ok, "unreadable word");
@@ -124,6 +128,11 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     }
     if (run_main) {
         startup.main_call = verify_main_call(plan, bytes);
+        if (corrupt) {
+            const auto offset = mode == Mode::bad_argc ? 0 : mode == Mode::bad_argv ? 8 : 16;
+            engine->write(startup.entry.rdi + offset,
+                          std::bit_cast<std::array<uint8_t, 8>>(uint64_t(offset == 16)));
+        }
         require(startup.main_call->address == 0x802041 && startup.main_call->return_pc == 0x80203f,
                 "wrong main transfer");
         auto bad = bytes;
@@ -167,9 +176,9 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         return result.dispatches;
     }
     const bool initialized = (mode == Mode::dt_init || run_main) && !limits.cancel.stop_requested();
-    const bool entered = mode == Mode::guest_main && !limits.cancel.stop_requested();
+    const bool entered = (mode == Mode::guest_main || returning) && !limits.cancel.stop_requested();
     require(result.dt_init_returned == initialized && result.main_entered == entered &&
-            word(0x8062b0) == unsigned(initialized) + unsigned(entered), "wrong guest progress");
+            word(0x8062b0) == unsigned(initialized) + unsigned(entered && !returning), "wrong guest progress");
     const auto exit_slot = bind_exit ? on_exit_pc : lazy + !provide;
     require(word(prefix.slot) == (provide ? first : lazy) && word(0x8062d8) == exit_slot,
             "wrong PLT slots");
@@ -188,6 +197,15 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         if (mode == Mode::init_budget || mode == Mode::main_budget) {
             require(result.exit.reason == cpu::Reason::cancelled && result.reason == "dispatch_limit" &&
                     result.dispatches == limits.max_dispatches, "startup reset dispatch budget");
+        } else if (corrupt) {
+            require(result.exit.reason == cpu::Reason::fault && result.reason == "invalid_main_frame" &&
+                    regs.rip == 0x802041 && regs.rsp == 0x7ffeff98, "accepted corrupt arguments");
+        } else if (returning) {
+            const bool valid = mode == Mode::main_return;
+            require(result.exit.reason == (valid ? cpu::Reason::stopped : cpu::Reason::fault) &&
+                    result.reason == (valid ? "main_returned" : "invalid_main_return") &&
+                    regs.rip == 0x80203f && regs.rsp == (valid ? 0x7ffeffa0 : 0x7ffeffa8),
+                    "wrong main return frame");
         } else if (mode == Mode::guest_main) {
             require(result.exit.reason == cpu::Reason::fault && result.reason == "invalid_instruction" &&
                     regs.rip == 0x80205f && regs.rsp == 0x7ffeff98 && word(regs.rsp) == 0x80203f &&
@@ -261,6 +279,16 @@ int main(int argc, char** argv) try {
     const auto prefix_ticks = check(bytes, Mode::register_callbacks);
     const auto init_ticks = check(bytes, Mode::dt_init);
     check(bytes, Mode::guest_main);
+    check(bytes, Mode::bad_argc);
+    check(bytes, Mode::bad_argv);
+    check(bytes, Mode::bad_terminator);
+    auto returning = bytes;
+    returning.at(0x1041) = 0xc3; // RET
+    check(returning, Mode::main_return);
+    returning.at(0x1041) = 0xc2; // RET 8
+    returning.at(0x1042) = 8;
+    returning.at(0x1043) = 0;
+    check(returning, Mode::main_bad_return);
     check(bytes, Mode::main_budget, {.max_dispatches = init_ticks});
     check(bytes, Mode::init_budget, {.max_dispatches = prefix_ticks});
     auto fault = bytes;
