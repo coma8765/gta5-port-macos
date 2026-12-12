@@ -12,16 +12,34 @@ using namespace ps5;
 using namespace ps5::runtime;
 
 namespace {
-constexpr uint64_t first = 0x70000000, callbacks = first + 4096, lazy = 0x71000000;
+constexpr uint64_t first = 0x70000000, on_exit_pc = first + 16;
+constexpr uint64_t callbacks = first + 4096, lazy = 0x71000000;
 
 void require(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
 }
 
-void check(const std::vector<uint8_t>& bytes, bool provide, Limits limits = {}, bool resume = false) {
+void reject_atexit(const loader::Plan& plan, const std::vector<uint8_t>& bytes,
+                   std::string_view expected) {
+    try {
+        verify_atexit_prefix(plan, bytes);
+    } catch (const std::runtime_error& error) {
+        if (expected == error.what()) return;
+        throw;
+    }
+    throw std::runtime_error("accepted unverified atexit prefix");
+}
+
+enum class Mode { unresolved, boundary, init_env, register_callbacks };
+
+void check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
+    const bool provide = mode != Mode::unresolved;
+    const bool bind_exit = mode == Mode::register_callbacks;
+    const bool resume = bind_exit || mode == Mode::init_env;
     loader::NativeDependency libc{"libc.prx", "libc", "libc", 0x101, 1, 0x209,
                                   loader::NativeStartup::stateless, {}};
     if (provide) libc.exports.push_back({"bzQExy189ZI", loader::SymbolKind::function, first});
+    if (bind_exit) libc.exports.push_back({"8G2LB+A3rzg", loader::SymbolKind::function, on_exit_pc});
     auto read = [&](std::string_view name) -> std::optional<std::vector<uint8_t>> {
         if (name == "eboot.bin") return bytes;
         return {};
@@ -31,7 +49,7 @@ void check(const std::vector<uint8_t>& bytes, bool provide, Limits limits = {}, 
     // Independent LLD map and disassembly of the --libc variant in native.py.
     require(prefix.slot == 0x8062d0 && prefix.resume_pc == 0x802019 &&
             plan.bindings.size() == 2 && plan.bindings[0].target == prefix.slot &&
-            plan.bindings[0].deferred == !provide && plan.bindings[1].deferred &&
+            plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == 0x8062d8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
             "unexpected native imports");
 
@@ -60,12 +78,39 @@ void check(const std::vector<uint8_t>& bytes, bool provide, Limits limits = {}, 
         startup.init_env = InitEnv{first, prefix.resume_pc};
         engine->write(first + 1, std::array<uint8_t, 1>{0xc3});
     }
+    if (bind_exit) {
+        require(plan.blockers.empty() && plan.bindings[1].decision == loader::BindingDecision::bound,
+                "expected a bound callback import");
+        const auto verified = verify_atexit_prefix(plan, bytes);
+        require(verified.slot == 0x8062d8 && verified.callback == 0x802069 &&
+                verified.init_pc == 0x80202d, "wrong atexit prefix");
+        // Entry starts at file offset 0x1000. Change one displacement at a time.
+        auto bad = bytes;
+        bad.at(0x1029) -= 16; // Second registration now calls the init_env PLT stub.
+        reject_atexit(plan, bad, "native_atexit_slot_mismatch");
+        bad = bytes;
+        bad.at(0x1024) = 0x88; // LEA now targets the writable marker at 0x8062b0.
+        bad.at(0x1025) = 0x42;
+        reject_atexit(plan, bad, "native_text_unverified");
+        try {
+            verify_callback_prefix(plan, bytes);
+            throw std::runtime_error("accepted bound callback import");
+        } catch (const std::runtime_error& error) {
+            if (std::string_view(error.what()) != "native_callback_not_deferred") throw;
+        }
+        startup.atexit = AtexitSite{on_exit_pc, {{prefix.resume_pc + 8, callbacks + 1},
+                                                 {prefix.resume_pc + 20, verified.callback}},
+                                    verified.init_pc};
+        // INT3, mov %r11d,%eax, ret
+        engine->write(on_exit_pc, std::array<uint8_t, 5>{0xcc, 0x44, 0x89, 0xd8, 0xc3});
+    }
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
     require(!word(0x8062b0), "early constructor");
-    require(word(prefix.slot) == (provide ? first : lazy) &&
-            word(0x8062d8) == (provide ? lazy : lazy + 1), "wrong PLT slots");
+    const auto exit_slot = bind_exit ? on_exit_pc : lazy + !provide;
+    require(word(prefix.slot) == (provide ? first : lazy) && word(0x8062d8) == exit_slot,
+            "wrong PLT slots");
     if (!limits.max_dispatches || limits.cancel.stop_requested()) {
         require(!result.executed && !result.dispatches && !result.target_identity &&
                 result.reason == (limits.cancel.stop_requested() ? "cancelled" : "dispatch_limit"),
@@ -75,18 +120,15 @@ void check(const std::vector<uint8_t>& bytes, bool provide, Limits limits = {}, 
 
     const auto& regs = result.exit.state;
     require(result.init_env_returned == resume, "unexpected init_env return state");
+    if (bind_exit) {
+        require(result.atexit_returns == 2 && result.reason == "before_dt_init" &&
+                regs.rip == 0x80202d && regs.rsp == 0x7ffeffa0 && regs.rax == 0,
+                "wrong state after atexit returns");
+        return;
+    }
+    require(result.atexit_returns == 0, "unexpected atexit return");
     if (resume) {
-        libc.exports.push_back({"8G2LB+A3rzg", loader::SymbolKind::function, first + 2});
-        const auto eager = loader::plan_typed("eboot.bin", read, {.native_dependencies = {libc}});
-        require(eager.blockers.empty() && eager.bindings.size() == 2 &&
-                eager.bindings[1].decision == loader::BindingDecision::bound,
-                "expected a bound callback import");
-        try {
-            verify_callback_prefix(eager, bytes);
-            throw std::runtime_error("accepted bound callback import");
-        } catch (const std::runtime_error& error) {
-            if (std::string_view(error.what()) != "native_callback_not_deferred") throw;
-        }
+        reject_atexit(plan, bytes, "native_atexit_unbound");
         const auto next = verify_callback_prefix(plan, bytes);
         require(next.slot == 0x8062d8 && next.resume_pc == 0x802021 &&
                 result.reason == "unresolved_call" && result.target == "8G2LB+A3rzg#D#E" &&
@@ -117,14 +159,17 @@ int main(int argc, char** argv) try {
     if (argc != 2) return 2;
     std::ifstream input(argv[1], std::ios::binary);
     const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(input), {}};
-    check(bytes, true, {.max_dispatches = 0});
-    check(bytes, true);
-    check(bytes, true, {}, true);
-    check(bytes, false);
+    check(bytes, Mode::boundary, {.max_dispatches = 0});
+    check(bytes, Mode::boundary);
+    check(bytes, Mode::init_env);
+    check(bytes, Mode::register_callbacks);
+    check(bytes, Mode::unresolved);
     std::stop_source stop;
     stop.request_stop();
-    check(bytes, true, {.cancel = stop.get_token()});
-    check(bytes, true, {}, true);
+    check(bytes, Mode::boundary, {.cancel = stop.get_token()});
+    check(bytes, Mode::register_callbacks, {.cancel = stop.get_token()});
+    check(bytes, Mode::init_env);
+    check(bytes, Mode::register_callbacks);
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

@@ -1,5 +1,6 @@
 #include "runtime/native_startup.hpp"
 #include "runtime/startup.hpp"
+#include "services/atexit.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -107,6 +108,22 @@ NativePrefix verify_callback_prefix(const loader::Plan& plan, std::span<const ui
             binding->decision == loader::BindingDecision::deferred,
             "native_callback_not_deferred");
     return next;
+}
+
+AtexitPrefix verify_atexit_prefix(const loader::Plan& plan, std::span<const uint8_t> file) {
+    const auto first = verify_native_prefix(plan, file);
+    const auto& image = plan.modules.front();
+    const auto& m = image.module;
+    const auto second = import_call(image, file, 28);
+    const auto third = import_call(image, file, 40);
+    require(second.slot != first.slot && second.slot == third.slot, "native_atexit_slot_mismatch");
+    auto binding = std::ranges::find(plan.bindings, second.slot, &loader::Binding::target);
+    require(binding != plan.bindings.end() && binding->module == image.name &&
+            services::atexit_binding(*binding, binding->value), "native_atexit_unbound");
+    // RIP-relative LEA forms an address without reading the callback body.
+    const auto callback = relative(code(m, file, m.entry + 33, 7), m.entry + 40);
+    code(m, file, callback, 1);
+    return {second.slot, image.bias + callback, third.resume_pc, second.resume_pc};
 }
 
 uint64_t native_tls(cpu::Engine& engine, const loader::Plan& plan, uint64_t base) {

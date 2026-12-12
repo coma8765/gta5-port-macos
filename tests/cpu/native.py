@@ -48,8 +48,8 @@ def make_native(root, llvm, libc=False):
             call {"FirstImportXXXX" if libc else "probe"}@PLT
             mov %rbx, %rdi
             call {"ExitHandlerXXXX@PLT" if libc else "check_callback"}
-            lea marker(%rip), %rdi
-            call check_marker
+            lea {"exit_callback" if libc else "marker"}(%rip), %rdi
+            call {"ExitHandlerXXXX@PLT" if libc else "check_marker"}
             call begin
             mov marker(%rip), %eax
             int3
@@ -69,6 +69,7 @@ def make_native(root, llvm, libc=False):
         check_marker:
             cmpl $0, (%rdi)
             jne fail
+        exit_callback:
             ret
         begin:
             incl marker(%rip)
