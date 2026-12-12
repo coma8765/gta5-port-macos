@@ -3,6 +3,14 @@
 #include "ps5/content.hpp"
 #include "ps5/loader.hpp"
 
+#ifdef __APPLE__
+#include "runtime/startup.hpp"
+
+#include <CommonCrypto/CommonDigest.h>
+#include <array>
+#include <chrono>
+#endif
+
 #include <map>
 #include <stdexcept>
 #include <string_view>
@@ -11,6 +19,15 @@
 namespace ps5::runtime {
 namespace {
 using std::string_view;
+
+string_view error_code(const std::exception& e) {
+    // Only stable error codes belong in reports, never host paths.
+    string_view reason = e.what();
+    if (reason.empty() || reason.size() > 128 ||
+        reason.find_first_not_of("abcdefghijklmnopqrstuvwxyz_0123456789") != reason.npos)
+        reason = "preflight_failed";
+    return reason;
+}
 
 struct ReportLimit : std::length_error {
     ReportLimit() : std::length_error("report_limit") {}
@@ -277,9 +294,9 @@ void bindings(Json& j, const loader::Plan& plan, BindingFormat format) {
     j << "}";
 }
 
-void check(Json& j, const content::Tree& tree, const std::string& entry) {
+loader::Plan plan_tree(const content::Tree& tree, const std::string& entry) {
     uint64_t remaining = 256u << 20;
-    auto plan = loader::plan(entry, [&](string_view path) -> std::optional<content::Bytes> {
+    return loader::plan(entry, [&](string_view path) -> std::optional<content::Bytes> {
         auto item = tree.stat(path);
         if (!item) return std::nullopt;
         if (item->directory) throw std::runtime_error("not_regular_file");
@@ -288,6 +305,10 @@ void check(Json& j, const content::Tree& tree, const std::string& entry) {
         remaining -= item->size;
         return tree.read(path, 0, item->size);
     });
+}
+
+void check(Json& j, const content::Tree& tree, const std::string& entry) {
+    auto plan = plan_tree(tree, entry);
     plan.blockers.emplace_back("backend_unqualified");
     j << R"(,"status":"blocked","last_stage":"static_check","reason":)";
     j.quote(plan.blockers.front());
@@ -329,19 +350,78 @@ Report preflight(const std::filesystem::path& source, Request request) {
         }
         return {std::move(j.data), true};
     } catch (const std::exception& e) {
-        // Only stable error codes belong in reports, never host paths.
-        string_view reason = e.what();
-        if (reason.empty() || reason.size() > 128 ||
-            reason.find_first_not_of("abcdefghijklmnopqrstuvwxyz_0123456789") != reason.npos)
-            reason = "preflight_failed";
         Json j;
         j << R"({"schema_version":1,"executed":false,"status":"fail","track":)";
         j.quote(request == Request::inspect ? "inspect" : "check");
         j << R"(,"last_stage":)";
         j.quote(stage);
-        j << R"(,"reason":)"; j.quote(reason);
+        j << R"(,"reason":)"; j.quote(error_code(e));
         j << "}";
         return {std::move(j.data), false};
     }
 }
+
+#ifdef __APPLE__
+namespace {
+auto digest(const content::Bytes& image) {
+    std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> result;
+    CC_SHA256(image.data(), CC_LONG(image.size()), result.data());
+    return result;
+}
+}
+
+Report bounded_preflight(const std::filesystem::path& source) {
+    using namespace std::chrono;
+    const auto start = steady_clock::now();
+    string_view stage = "none";
+    string_view unchanged = "null";
+    auto header = [&] {
+        Json j;
+        j << R"({"schema_version":1,"track":"bounded","executed":false,"dispatch_count":0)"
+          << R"(,"guest_pc":null,"resume_pc":null,"target":null,"last_stage":)";
+        j.quote(stage);
+        j << R"(,"source_unchanged":)" << unchanged
+          << R"(,"elapsed_ms":)" << duration_cast<milliseconds>(steady_clock::now() - start).count()
+          << R"(,"module":)";
+        return j;
+    };
+    try {
+        auto image = content::read_image(source);
+        const auto before = digest(image);
+        // Plan exactly the bytes we hashed. Release all loader and tree state
+        // before reopening the source, including on invalid input.
+        std::string entry;
+        std::vector<std::string> blockers;
+        std::string failure;
+        try {
+            auto tree = content::image_tree(std::move(image));
+            stage = "source_opened";
+            entry = content::describe(*tree).entry;
+            stage = "identified";
+            blockers = private_blockers(plan_tree(*tree, entry));
+            stage = "static_check";
+        } catch (const std::exception& e) {
+            failure = error_code(e);
+        }
+        if (before != digest(content::read_image(source))) {
+            unchanged = "false";
+            throw std::runtime_error("source_changed");
+        }
+        unchanged = "true";
+        if (!failure.empty()) throw std::runtime_error(failure);
+        if (blockers.empty()) throw std::runtime_error("private_execution_disabled");
+        auto j = header();
+        j.quote(entry);
+        j << R"(,"status":"blocked","reason":)"; j.quote(blockers.front());
+        j << R"(,"blockers":)"; j.names(blockers);
+        j << "}";
+        return {std::move(j.data), true};
+    } catch (const std::exception& e) {
+        auto j = header();
+        j << R"(null,"status":"fail","reason":)"; j.quote(error_code(e));
+        j << "}";
+        return {std::move(j.data), false};
+    }
+}
+#endif
 }

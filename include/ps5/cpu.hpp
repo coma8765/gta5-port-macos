@@ -36,6 +36,8 @@ struct Engine {
     virtual void set_r11(unsigned thread, uint64_t value) = 0;
     virtual Exit run(unsigned thread, uint64_t budget,
                      std::chrono::steady_clock::time_point deadline, uint64_t stop = 0) = 0;
+    // True once an instruction passed the dispatch guards, even if it faulted.
+    virtual bool began_execution() const = 0;
     virtual void cancel() = 0;
 };
 std::unique_ptr<Engine> unicorn();

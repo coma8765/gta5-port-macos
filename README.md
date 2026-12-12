@@ -23,6 +23,25 @@ With the prerequisites installed, the default suite needs no network, game files
 * **Public graphics capture** — `cmake --build build --target gpu_capture` fetches and verifies the optional pinned public input. See [C1 evidence](experiments/gpu/README.md) for the register and shader checks.
 * **Read-only startup inspection** — `build/ps5_startup build/fixtures/B` prints the inventory. To check the specific image from the plan, configure with `cmake -S . -B build -DPS5_PRIVATE_IMAGE="$SOURCE"` using its absolute path, then run `ctest --test-dir build -R private_inventory -V`. Clear the cached path with `cmake -S . -B build -UPS5_PRIVATE_IMAGE`. The opt-in check verifies the image digest before and after inspection. A passing regression means the expected inventory and blocker were observed.
 
+## Step 5C bounded startup
+
+On macOS, run `build/ps5_bounded "$SOURCE" --json` with a local image file.
+The command checks the startup plan and compares SHA-256 before and after
+releasing the image. Keep its output local. Exit 0 means the report completed,
+1 means a failed check or I/O error, and 2 means invalid arguments. The first
+blocker appears in `reason`. Until 5A and 5B qualify private startup together,
+even a fully linked image stops with `executed: false` and zero dispatches.
+No command-line option enables private execution.
+
+Run `ctest --test-dir build -R 'runtime[.](bounded|gate)' -V` for the generated
+checks. The CPU test changes a pinned copy of fixture C in memory to call through
+a lazy PLT slot. Each run uses a fresh Unicorn session, a five-second deadline,
+at most 10,000 dispatches by default and a cancellation token. It stops at the
+typed service trap or a distinct unresolved trap before any handler runs.
+The test checks the symbol, trap and resume PCs, arguments and unchanged buffer.
+This synthetic ABI supports one plain ELF with disjoint single-page segments,
+no TLS and no dynamic initializers. The image command cannot invoke this harness.
+
 ## Static inspection and synthetic execution
 
 Use the same commands with an application directory or a readable PFS image. The old `ps5_startup` probe remains available for the original root-level regression.

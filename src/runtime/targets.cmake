@@ -1,4 +1,4 @@
-add_library(ps5_runtime STATIC src/runtime/preflight.cpp)
+add_library(ps5_runtime STATIC src/runtime/preflight.cpp src/runtime/startup.cpp)
 target_include_directories(ps5_runtime PUBLIC src)
 target_link_libraries(ps5_runtime PRIVATE ps5_content ps5_loader)
 
@@ -6,12 +6,26 @@ target_link_libraries(ps5_runtime PRIVATE ps5_content ps5_loader)
 add_executable(ps5run src/cli/main.cpp)
 target_link_libraries(ps5run PRIVATE ps5_runtime)
 
+if(APPLE)
+    add_executable(ps5_bounded src/cli/bounded.cpp)
+    target_link_libraries(ps5_bounded PRIVATE ps5_runtime)
+endif()
+
 if(TARGET ps5_cpu)
-    target_sources(ps5_runtime PRIVATE src/runtime/session.cpp src/services/read.cpp)
+    target_sources(ps5_runtime PRIVATE src/runtime/bounded.cpp src/runtime/session.cpp src/services/read.cpp)
     target_link_libraries(ps5_runtime PUBLIC ps5_cpu)
 endif()
 
 if(BUILD_TESTING)
+    if(TARGET ps5_bounded)
+        set(bounded_test_command "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/integration/bounded.py" "$<TARGET_FILE:ps5_bounded>")
+        add_test(NAME runtime.gate COMMAND ${bounded_test_command} "${FIXTURE_DIR}")
+        if(PS5_PRIVATE_IMAGE)
+            add_test(NAME private_gate COMMAND ${bounded_test_command} "${PS5_PRIVATE_IMAGE}")
+            set_tests_properties(private_gate PROPERTIES LABELS private TIMEOUT 30)
+        endif()
+    endif()
     set(preflight_test "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/integration/preflight.py" "$<TARGET_FILE:ps5run>" "${FIXTURE_DIR}")
     add_test(NAME runtime.preflight COMMAND ${preflight_test})
@@ -26,6 +40,13 @@ if(BUILD_TESTING)
     set(callable_test "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/integration/callable.py" "$<TARGET_FILE:ps5run>" "${FIXTURE_LLVM}")
     if(TARGET ps5_cpu)
+        add_executable(bounded_test tests/runtime/bounded.cpp)
+        target_link_libraries(bounded_test PRIVATE ps5_runtime ps5_loader)
+        add_dependencies(bounded_test fixtures)
+        ps5_sign_cpu(bounded_test)
+        add_test(NAME runtime.bounded COMMAND bounded_test "${FIXTURE_DIR}/C/eboot.bin")
+        set_tests_properties(runtime.bounded PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
+
         add_executable(indirect_test tests/integration/indirect.cpp)
         target_link_libraries(indirect_test PRIVATE ps5_loader ps5_cpu)
         ps5_sign_cpu(indirect_test)

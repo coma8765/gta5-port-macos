@@ -22,6 +22,7 @@ struct Tree {
     virtual Bytes read(std::string_view path, uint64_t offset, size_t length) const = 0;
 };
 std::shared_ptr<const Tree> open_tree(const std::filesystem::path&);
+Bytes read_image(const std::filesystem::path&);
 std::shared_ptr<const Tree> image_tree(Bytes);
 Application describe(const Tree&);
 }

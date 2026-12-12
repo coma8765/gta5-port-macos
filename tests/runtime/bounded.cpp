@@ -1,0 +1,108 @@
+#include "runtime/bounded.hpp"
+
+#include <CommonCrypto/CommonDigest.h>
+#include <array>
+#include <fstream>
+#include <stdexcept>
+
+using namespace ps5;
+using namespace ps5::runtime;
+using Bytes = std::vector<uint8_t>;
+
+static void require(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+// Pin the generated C ELF before applying layout-specific edits or executing it.
+static Bytes fixture(const char* path) {
+    std::ifstream file(path, std::ios::binary);
+    Bytes elf(2520);
+    file.read(reinterpret_cast<char*>(elf.data()), elf.size());
+    require(file && file.peek() == EOF, "unexpected fixture C size");
+    constexpr std::array<uint8_t, CC_SHA256_DIGEST_LENGTH> expected{
+        0x1d, 0xbe, 0xc6, 0x04, 0x91, 0x63, 0x73, 0x9f, 0x69, 0xea, 0x23, 0xba, 0x85, 0x2c, 0x7d, 0x8e,
+        0xc4, 0xc1, 0x0c, 0x3d, 0xa2, 0xf9, 0x85, 0xf1, 0x9f, 0x30, 0x6f, 0xff, 0x0b, 0x98, 0xee, 0xf6};
+    std::array<uint8_t, CC_SHA256_DIGEST_LENGTH> digest;
+    CC_SHA256(elf.data(), CC_LONG(elf.size()), digest.data());
+    require(digest == expected, "unexpected fixture C digest");
+    return elf;
+}
+
+static void boundary(const Result& result, uint64_t pc, const char* reason) {
+    require(result.executed && result.dispatches > 0 && result.stage == "boundary" &&
+            result.reason == reason && result.module == "eboot.bin" &&
+            result.target == "fixture_read", "wrong boundary evidence");
+    const auto& state = result.exit.state;
+    require(result.exit.trap_pc == pc && state.rip == pc + 1, "wrong trap or resume PC");
+    // The first CALL in C.S must still have its return address and original
+    // arguments. The three-byte read destination sits in this sentinel word.
+    const auto stack = loader::Stack{}.pointer;
+    require(state.rsp == stack - 24 && state.rax == 3 && state.r11 == stack - 15 &&
+            result.caller_word == 0x5555555555555555, "read returned or modified guest state");
+}
+
+int main(int argc, char** argv) {
+    require(argc == 2, "expected generated C ELF");
+    auto elf = fixture(argv[1]);
+    loader::Reader read = [&](std::string_view name) -> std::optional<Bytes> {
+        if (name == "eboot.bin") return elf;
+        return std::nullopt;
+    };
+    auto eager = run_generated("eboot.bin", read, {});
+    require(!eager.executed && !eager.dispatches &&
+            eager.reason == "eboot.bin:unresolved_symbol:6:fixture_read",
+            "eager import escaped preflight");
+
+    // Retain C's indirect CALL and slot, but describe it as a lazy PLT relocation.
+    elf[0x270] = 7;  // R_X86_64_GLOB_DAT -> R_X86_64_JUMP_SLOT
+    elf[0x488] = 23; // DT_RELA -> DT_JMPREL
+    elf[0x498] = 2;  // DT_RELASZ -> DT_PLTRELSZ
+    elf[0x4a8] = 20; // DT_RELAENT -> DT_PLTREL
+    elf[0x4b0] = 7;  // DT_RELA
+    auto lazy = loader::plan("eboot.bin", read);
+    require(lazy.blockers.empty() && lazy.bindings.size() == 1 &&
+            lazy.bindings.front().deferred, "expected one deferred call");
+
+    constexpr uint64_t service = 0x70000000, unresolved = 0x71000000;
+    loader::LinkOptions options;
+    options.providers.push_back({{{}, 0, {}, loader::SymbolKind::function, "fixture_read"},
+                                 loader::ProviderSource::runtime, service});
+    auto run = [&](Limits limits = {}) { return run_generated("eboot.bin", read, options, limits); };
+    auto mistyped = options;
+    mistyped.providers.front().identity.kind = loader::SymbolKind::data;
+    auto rejected = run_generated("eboot.bin", read, mistyped);
+    require(!rejected.executed && !rejected.dispatches &&
+            rejected.reason == "eboot.bin:incompatible_callable:7:fixture_read",
+            "invalid provider fell back to a deferred call");
+
+    // Replace the redundant SysV hash tag with DT_INIT. GNU hash remains.
+    elf[0x508] = 12;
+    auto init = run();
+    require(!init.executed && !init.dispatches && init.reason == "unsupported_generated_abi",
+            "initializer silently skipped");
+    elf[0x508] = 4;
+
+    auto first = run();
+    if (first.reason == "unicorn_host_cache_unavailable") return 77;
+    boundary(first, service, "service_boundary");
+    boundary(run_generated("eboot.bin", read, {}), unresolved, "unresolved_call");
+
+    std::stop_source stop;
+    stop.request_stop();
+    auto cancelled = run({.cancel = stop.get_token()});
+    require(!cancelled.executed && !cancelled.dispatches && cancelled.reason == "cancelled",
+            "pre-cancelled session ran");
+    auto expired = run({.timeout = std::chrono::milliseconds{0}});
+    require(!expired.executed && !expired.dispatches && expired.reason == "deadline",
+            "expired session ran");
+    auto exhausted = run({.max_dispatches = 1});
+    require(exhausted.executed && exhausted.dispatches == 1 && exhausted.reason == "dispatch_limit",
+            "dispatch budget not enforced");
+
+    elf[0x280] = 0xcc; // Unregistered INT3 at entry.
+    auto fault = run();
+    require(fault.executed && fault.reason == "unknown_service" && fault.target.empty() &&
+            fault.exit.trap_pc == 0x801280, "unexpected trap accepted");
+    elf[0x280] = 0x49;
+    boundary(run(), service, "service_boundary");
+}

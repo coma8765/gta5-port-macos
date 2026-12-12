@@ -30,6 +30,7 @@ struct LateEngine final : cpu::Engine {
         return {result, {.rip = 0x401234, .rax = 42}, result == cpu::Reason::service ? "int3" : "",
                 0x401233};
     }
+    bool began_execution() const override { return false; }
     void cancel() override { cancelled = true; }
 
     cpu::GuestMemory& memory() override { throw std::logic_error("unexpected memory access"); }

@@ -126,14 +126,24 @@ public:
         return read_file(file.fd, at, count);
     }
 };
+
+Bytes snapshot(int fd, const Entry& item) {
+    if (item.directory) throw std::runtime_error("not_regular_file");
+    if (item.size > (256 << 20)) throw std::runtime_error("file_too_large");
+    return read_file(fd, 0, item.size);
+}
+}
+
+Bytes read_image(const std::filesystem::path& path) {
+    Handle file(open(path.c_str(), flags));
+    return snapshot(file.fd, attributes(file.fd, ""));
 }
 
 std::shared_ptr<const Tree> open_tree(const std::filesystem::path& path) {
     Handle file(open(path.c_str(), flags));
     auto item = attributes(file.fd, "");
     if (item.directory) return std::make_shared<Directory>(file.fd);
-    if (item.size > (256 << 20)) throw std::runtime_error("file_too_large");
-    return image_tree(read_file(file.fd, 0, item.size));
+    return image_tree(snapshot(file.fd, item));
 }
 
 Source detail::whole_files(std::shared_ptr<const Tree> tree) {
