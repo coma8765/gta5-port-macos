@@ -4,7 +4,6 @@
 #include <set>
 
 namespace ps5::loader {
-std::vector<Provider> guest_exports(const Mapping&);
 
 namespace {
 bool writable(const Module& m, uint64_t target) {
@@ -47,21 +46,53 @@ std::string incompatible(SymbolKind required) {
     return required == SymbolKind::function ? "incompatible_callable" : "incompatible_data";
 }
 
-std::string requirements(const Mapping& image, const LinkOptions& options,
+struct Import {
+    std::string_view name;
+    bool called{};
+    const SymbolIdentity* qualifiers{};
+};
+
+using Imports = std::map<std::pair<std::string, uint32_t>, Import>;
+
+// Collect uses before resolving any write. A later JUMP_SLOT establishes
+// callability for GOT and absolute references to the same ELF symbol too.
+Imports collect_imports(const Plan& plan) {
+    Imports imports;
+    for (const auto& image : plan.modules) {
+        const auto& symbols = image.module.symbols;
+        for (const auto& r : image.module.relocations) {
+            if (r.type == 8 || !r.symbol || r.symbol >= symbols.size()) continue;
+            auto& use = imports[{image.name, r.symbol}];
+            use.name = symbols[r.symbol].name;
+            if (r.type == 7) use.called = true;
+        }
+    }
+    return imports;
+}
+
+bool qualify(Imports& imports, const LinkOptions& options) {
+    for (const auto& [key, id] : options.imports) {
+        auto it = imports.find(key);
+        if (it == imports.end() || id.identifier.empty() || id.identifier != it->second.name)
+            return false;
+        it->second.qualifiers = &id;
+    }
+    return true;
+}
+
+std::string requirements(const Mapping& image, const Import& use,
                          const Relocation& r, Binding& b) {
     const auto& sym = image.module.symbols[r.symbol];
     auto& id = b.required;
     id.identifier = sym.name;
     id.abi = image.module.abi;
-    id.kind = r.type == 7 ? SymbolKind::function : kind(sym);
-    if (r.type == 7 && kind(sym) == SymbolKind::data) return "incompatible_callable";
+    id.kind = use.called ? SymbolKind::function : kind(sym);
+    if (use.called && kind(sym) == SymbolKind::data) return "incompatible_callable";
 
-    auto it = options.imports.find({image.name, r.symbol});
-    if (it == options.imports.end()) return {};
-    const auto& extra = it->second;
+    if (!use.qualifiers) return {};
+    const auto& extra = *use.qualifiers;
     id.module = extra.module;
     id.version = extra.version;
-    if (!extra.identifier.empty() && extra.identifier != id.identifier) return "invalid_symbol";
     if (extra.abi && extra.abi != id.abi) return "abi_mismatch";
     if (id.kind == SymbolKind::unknown) id.kind = extra.kind;
     else if (extra.kind != SymbolKind::unknown && extra.kind != id.kind)
@@ -101,14 +132,15 @@ std::string select(std::span<const Offer> offers, Binding& b) {
     return {};
 }
 
-std::string resolve(const Mapping& image, const LinkOptions& options, const Scope& providers,
+std::string resolve(const Mapping& image, const Imports& imports, const Scope* providers,
                     const Relocation& r, Binding& b) {
     const auto& m = image.module;
+    b.offset = r.vaddr;
     b.addend = r.addend;
     std::string conflict;
-    if (r.symbol && r.symbol < m.symbols.size()) {
+    if (r.type != 8 && r.symbol && r.symbol < m.symbols.size()) {
         b.symbol = m.symbols[r.symbol].name;
-        conflict = requirements(image, options, r, b);
+        conflict = requirements(image, imports.at({image.name, r.symbol}), r, b);
     }
     if (r.vaddr > UINT64_MAX - image.bias) return "relocation_target_overflow";
     b.target = image.bias + r.vaddr;
@@ -122,13 +154,14 @@ std::string resolve(const Mapping& image, const LinkOptions& options, const Scop
         b.decision = BindingDecision::relative;
         return {};
     }
+    if (!providers) return "invalid_import_metadata";
     if (b.symbol.empty()) return "invalid_symbol";
     if (m.versioned) return "unsupported_symbol_version";
     const auto& sym = m.symbols[r.symbol];
     if ((sym.info & 15) > 2 || ((sym.info >> 4) != 1 && (sym.info >> 4) != 2))
         return "unsupported_symbol";
     if (!conflict.empty()) return conflict;
-    if (auto it = providers.find(b.symbol); it != providers.end()) {
+    if (auto it = providers->find(b.symbol); it != providers->end()) {
         if (auto reason = select(it->second, b); !reason.empty()) return reason;
     } else if (!sym.section && (sym.info >> 4) == 2) {
         b.provider = "undefined_weak";
@@ -143,22 +176,11 @@ std::string resolve(const Mapping& image, const LinkOptions& options, const Scop
 }
 }
 
-void link(Plan& plan, const std::map<std::string, uint64_t>& services) {
-    LinkOptions options;
-    if (!plan.modules.empty()) {
-        for (const auto& [name, address] : services) {
-            SymbolIdentity id;
-            id.identifier = name;
-            id.abi = plan.modules.front().module.abi;
-            id.kind = SymbolKind::function;
-            options.providers.push_back({std::move(id), ProviderSource::runtime, address});
-        }
-    }
-    link(plan, options);
-}
-
 void link(Plan& plan, const LinkOptions& options) {
-    const auto providers = scope(plan, options);
+    auto imports = collect_imports(plan);
+    const bool valid = qualify(imports, options);
+    if (!valid) plan.blockers.push_back("invalid_import_metadata");
+    const auto providers = valid ? scope(plan, options) : Scope{};
     for (const auto& image : plan.modules) {
         // Emit failures in breadth-first module order, then DT_NEEDED and
         // relocation order within each module. Candidate paths are diagnostic
@@ -174,7 +196,7 @@ void link(Plan& plan, const LinkOptions& options) {
             Binding b;
             b.module = image.name;
             b.type = r.type;
-            b.reason = resolve(image, options, providers, r, b);
+            b.reason = resolve(image, imports, valid ? &providers : nullptr, r, b);
             if (b.reason.empty() || b.deferred) {
                 auto next = writes.lower_bound(b.target);
                 if ((next != writes.end() && *next - b.target < 8) ||

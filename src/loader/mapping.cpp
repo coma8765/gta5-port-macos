@@ -148,8 +148,7 @@ std::vector<Provider> guest_exports(const Mapping& image) {
     return result;
 }
 
-template<class Options>
-static Plan make_plan(std::string entry, const Reader& read, const Options& options) {
+Plan plan_typed(std::string entry, const Reader& read, const LinkOptions& options) {
     Plan result;
     try {
         auto data = read(entry);
@@ -207,11 +206,7 @@ static Plan make_plan(std::string entry, const Reader& read, const Options& opti
     return result;
 }
 
-Plan plan_typed(std::string entry, const Reader& read, const LinkOptions& options) {
-    return make_plan(std::move(entry), read, options);
-}
-
-Plan plan(std::string entry, const Reader& read, const std::map<std::string, uint64_t>& services) {
-    return make_plan(std::move(entry), read, services);
+Plan plan(std::string entry, const Reader& read) {
+    return plan_typed(std::move(entry), read, {});
 }
 }
