@@ -1,7 +1,9 @@
 #include "ps5/cpu.hpp"
+#include "vex.hpp"
 #include <unicorn/unicorn.h>
 
 #include <atomic>
+#include <cstring>
 #include <map>
 #include <sys/sysctl.h>
 #include <stdexcept>
@@ -81,7 +83,7 @@ class Unicorn final : public Engine {
         uc_emu_stop(engine.get());
     }
 
-    static void instruction(uc_engine*, uint64_t pc, uint32_t, void* arg) {
+    static void instruction(uc_engine* uc, uint64_t pc, uint32_t size, void* arg) {
         auto& self = *static_cast<Unicorn*>(arg);
         self.instruction_pc = pc;
         if (!self.remaining) self.halt(Reason::budget);
@@ -89,7 +91,11 @@ class Unicorn final : public Engine {
             self.halt(Reason::cancelled, "cancelled");
         else if ((--self.remaining & 1023) == 0 && Clock::now() >= self.deadline)
             self.halt(Reason::cancelled, "deadline");
-        else self.started = true;
+        else {
+            self.started = true;
+            if (size == 4 && !scalar_divide(uc, pc))
+                self.halt(Reason::fault, "unsupported_vdivss");
+        }
     }
 
     static void interrupt(uc_engine* uc, uint32_t vector, void* arg) {
@@ -118,7 +124,8 @@ class Unicorn final : public Engine {
             return value;
         };
         return {read(UC_X86_REG_RIP), read(UC_X86_REG_RSP), read(UC_X86_REG_FS_BASE),
-                read(UC_X86_REG_RAX), read(UC_X86_REG_RDI), read(UC_X86_REG_R11), read(UC_X86_REG_RSI)};
+                read(UC_X86_REG_RAX), read(UC_X86_REG_RDI), read(UC_X86_REG_R11), read(UC_X86_REG_RSI),
+                read(UC_X86_REG_RDX)};
     }
 
 public:
@@ -139,10 +146,45 @@ public:
                           reinterpret_cast<void*>(invalid_access), this, 1, 0));
         for (int op : {UC_X86_INS_SYSCALL, UC_X86_INS_SYSENTER})
             check(uc_hook_add(raw, &hook, UC_HOOK_INSN, reinterpret_cast<void*>(syscall), this, 1, 0, op));
+        uint32_t mxcsr = 0x1f80; // x86 reset value, masked exceptions and nearest-even.
+        check(uc_reg_write(raw, UC_X86_REG_MXCSR, &mxcsr));
         initial = snapshot();
     }
 
     GuestMemory& memory() override { return checked; }
+
+    // One final BSS fragment shares a page with a no-access segment. Back
+    // only the valid bytes. Unicorn splits wide MMIO operations into words.
+    std::vector<uint8_t> tail;
+    uint64_t tail_base{};
+
+    bool tail_access(uint64_t offset, unsigned width, const char* reason) {
+        if (width <= 8 && offset < tail.size() && width <= tail.size() - offset) return true;
+        if (!fault_address) fault_address = tail_base + offset;
+        halt(Reason::fault, reason);
+        return false;
+    }
+
+    void map_tail(uint64_t address, uint64_t size) override {
+        if (!tail.empty() || address % 4096 || address > UINT64_MAX - 4096 || !size || size >= 4096)
+            throw std::invalid_argument("invalid_tail");
+        tail_base = address;
+        tail.resize(size);
+        auto load = [](uc_engine*, uint64_t offset, unsigned width, void* arg) -> uint64_t {
+            auto& self = *static_cast<Unicorn*>(arg);
+            uint64_t value{};
+            if (self.tail_access(offset, width, "read_protected"))
+                std::memcpy(&value, self.tail.data() + offset, width);
+            return value;
+        };
+        auto store = [](uc_engine*, uint64_t offset, unsigned width, uint64_t value, void* arg) {
+            auto& self = *static_cast<Unicorn*>(arg);
+            if (self.tail_access(offset, width, "write_protected"))
+                std::memcpy(self.tail.data() + offset, &value, width);
+        };
+        check(uc_mmio_map(engine.get(), address, 4096, load, this, store, this));
+        checked.record(address, size, 6);
+    }
 
     void map(uint64_t address, uint64_t size, unsigned flags) override {
         if (!size || ((address | size) & 4095) || size > UINT64_MAX - address || flags > 7)
@@ -171,8 +213,29 @@ public:
         set(UC_X86_REG_RDI, regs.rdi);
         set(UC_X86_REG_R11, regs.r11);
         set(UC_X86_REG_RSI, regs.rsi);
+        set(UC_X86_REG_RDX, regs.rdx);
         threads.push_back(snapshot());
         return threads.size() - 1;
+    }
+
+    void set_rax(unsigned thread, uint64_t value) override {
+        check(uc_context_reg_write(threads.at(thread).get(), UC_X86_REG_RAX, &value));
+    }
+
+    std::array<float, 2> scalar_args(unsigned thread) override {
+        auto* context = threads.at(thread).get();
+        std::array<float, 4> x{}, y{};
+        check(uc_context_reg_read(context, UC_X86_REG_XMM0, x.data()));
+        check(uc_context_reg_read(context, UC_X86_REG_XMM1, y.data()));
+        return {x[0], y[0]};
+    }
+
+    void set_scalar_result(unsigned thread, float value) override {
+        auto* context = threads.at(thread).get();
+        std::array<float, 4> lanes{};
+        check(uc_context_reg_read(context, UC_X86_REG_XMM0, lanes.data()));
+        lanes[0] = value;
+        check(uc_context_reg_write(context, UC_X86_REG_XMM0, lanes.data()));
     }
 
     void set_r11(unsigned thread, uint64_t value) override {
@@ -208,7 +271,7 @@ public:
         if (reason == Reason::stopped && (!stop || regs.rip != stop))
             return {Reason::fault, regs, "unexpected_halt"};
         return {reason, regs, detail,
-                reason == Reason::service || reason == Reason::fault ? instruction_pc : 0};
+                reason == Reason::service || reason == Reason::fault ? instruction_pc : 0, fault_address};
     }
 
     bool began_execution() const override { return started; }

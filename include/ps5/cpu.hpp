@@ -1,5 +1,7 @@
 #pragma once
+#include <array>
 #include <chrono>
+#include <stdexcept>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -8,7 +10,7 @@
 
 namespace ps5::cpu {
 struct Registers {
-    uint64_t rip{}, rsp{}, fs{}, rax{}, rdi{}, r11{}, rsi{};
+    uint64_t rip{}, rsp{}, fs{}, rax{}, rdi{}, r11{}, rsi{}, rdx{};
 };
 enum class Reason { service, fault, cancelled, budget, stopped };
 struct Exit {
@@ -32,6 +34,11 @@ struct Engine {
     // Privileged loader and diagnostic access. Never pass Engine to services.
     // Page-aligned guest mappings. ELF PF_R=4, PF_W=2, PF_X=1.
     virtual void map(uint64_t address, uint64_t size, unsigned flags) = 0;
+    // Optional partial RW page and saved-context service ABI.
+    virtual void map_tail(uint64_t, uint64_t) { throw std::runtime_error("unsupported_tail"); }
+    virtual void set_rax(unsigned, uint64_t) { throw std::runtime_error("unsupported_rax"); }
+    virtual std::array<float, 2> scalar_args(unsigned) { throw std::runtime_error("unsupported_xmm"); }
+    virtual void set_scalar_result(unsigned, float) { throw std::runtime_error("unsupported_xmm"); }
     virtual void write(uint64_t address, std::span<const uint8_t>) = 0;
     virtual void read(uint64_t address, std::span<uint8_t>) = 0;
     virtual unsigned create(Registers) = 0;
