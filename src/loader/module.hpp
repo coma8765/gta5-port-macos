@@ -49,10 +49,12 @@ struct Candidate {
     std::optional<CandidateStartup> startup; // Observed metadata only, even on rejected images.
 };
 
-// Adjacent vendor tags are observation only. Never used by the linker.
+// Untrusted tag evidence. An opt-in profile must independently match both
+// string-table names, the dependency and the exact version bits.
 struct ImportHint {
     std::string suffix;
     uint16_t module_bits, library_bits;
+    std::string module, library;
 };
 
 struct Module {
@@ -71,6 +73,7 @@ struct Module {
     std::optional<uint64_t> init, init_array;
     uint64_t init_array_size{};
     std::map<std::string, ImportHint> import_hints;
+    size_t import_tag_count{};
     bool unsupported_preinit{};
     std::vector<Symbol> symbols; // ELF symbol index order, including STN_UNDEF
     std::vector<Relocation> relocations;

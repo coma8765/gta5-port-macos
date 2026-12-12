@@ -133,6 +133,7 @@ void inventory(Module& m, Bytes file, Bytes dynamic) {
         if (i == dynamic.size()) throw std::runtime_error("unterminated_dynamic");
         auto tag = get(dynamic, i), value = get(dynamic, i + 8);
         if (!tag) break;
+        if (tag == 0x61000045 || tag == 0x61000049) ++m.import_tag_count;
         if (tag == 1) needed.push_back(i);
         else {
             if ((tag == 12 || tag == 25 || tag == 27 || tag == 32 || tag == 33) && tags.contains(tag))
@@ -182,15 +183,16 @@ void inventory(Module& m, Bytes file, Bytes dynamic) {
             dep.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_+.-") != dep.npos)
             throw std::runtime_error("unsafe_dependency");
         m.dependencies.push_back(dep);
-        // Observed DT_NEEDED / module / library triples. Preserve only
-        // single-letter ID correlations and raw middle bits. Neither tag
-        // adjacency nor the encoding establishes a binding or a version.
+        // Preserve the supported single-letter DT_NEEDED / module / library
+        // triples. Adjacency alone never establishes a provider.
         if (m.elf_type == 0xfe10 && dynamic.size() - offset >= 48 &&
             get(dynamic, offset + 16) == 0x61000045 && get(dynamic, offset + 32) == 0x61000049) {
             auto mod = get(dynamic, offset + 24), lib = get(dynamic, offset + 40);
             if ((mod >> 48) < 26 && (lib >> 48) < 26) {
                 std::string suffix{'#', char('A' + (lib >> 48)), '#', char('A' + (mod >> 48))};
-                m.import_hints.emplace(dep, ImportHint{suffix, uint16_t(mod >> 32), uint16_t(lib >> 32)});
+                m.import_hints.emplace(dep, ImportHint{suffix, uint16_t(mod >> 32), uint16_t(lib >> 32),
+                                                       string_at(strings, uint32_t(mod)),
+                                                       string_at(strings, uint32_t(lib))});
             }
         }
     }

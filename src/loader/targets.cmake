@@ -1,4 +1,4 @@
-target_sources(ps5_loader PRIVATE src/loader/mapping.cpp src/loader/linker.cpp)
+target_sources(ps5_loader PRIVATE src/loader/mapping.cpp src/loader/linker.cpp src/loader/native.cpp)
 if(BUILD_TESTING)
     add_executable(loader_plan_test tests/loader/plan.cpp)
     target_link_libraries(loader_plan_test PRIVATE ps5_loader)

@@ -212,6 +212,7 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
         }
         return reason;
     };
+    const bool native = !sym.section && (m.elf_type == 0xfe10 || m.module_kind == "self");
     if (offers != providers->end()) {
         std::span<const Offer> candidates = offers->second;
         // STV_PROTECTED binds locally only for references in the defining image.
@@ -221,11 +222,12 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
             if (own == candidates.end()) return "unresolved_symbol";
             candidates = {own, 1};
         }
-        const bool native = !sym.section && (m.elf_type == 0xfe10 || m.module_kind == "self");
         auto reason = select(candidates, *use, native, b);
         if (reason == "insufficient_import_evidence") return unresolved(reason);
         if (!reason.empty()) return reason;
-    } else if (!sym.section && (sym.info >> 4) == 2) {
+    } else if (!native && !sym.section && (sym.info >> 4) == 2) {
+        // Undefined weak zero is an ordinary ELF convention. A native
+        // provider must still supply every eager write.
         b.provider = "undefined_weak";
         b.decision = BindingDecision::weak_zero;
     } else {
@@ -238,9 +240,24 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
 
 void link(Plan& plan, const LinkOptions& options, const LegacyServices& services) {
     auto imports = collect_imports(plan);
-    const bool valid = qualify(imports, options);
-    if (!valid) plan.blockers.push_back("invalid_import_metadata");
-    const auto providers = valid ? scope(plan, options) : Scope{};
+    LinkOptions native;
+    const bool profile = !options.native_dependencies.empty();
+    std::string error;
+    if (profile) {
+        if (!options.imports.empty() || !options.providers.empty())
+            error = "mixed_native_providers";
+        else
+            error = qualify_native(plan, options.native_dependencies, native);
+    }
+    const auto& descriptors = profile ? native : options;
+    if (error.empty() && !qualify(imports, descriptors)) error = "invalid_import_metadata";
+    const bool valid = error.empty();
+    if (!valid) plan.blockers.push_back(error);
+    else {
+        for (const auto& dep : options.native_dependencies)
+            plan.stateless_dependencies.insert(dep.dependency);
+    }
+    const auto providers = valid ? scope(plan, descriptors) : Scope{};
     for (const auto& image : plan.modules) {
         // Emit failures in breadth-first module order, then DT_NEEDED and
         // relocation order within each module. Candidate paths are diagnostic
@@ -249,7 +266,7 @@ void link(Plan& plan, const LinkOptions& options, const LegacyServices& services
         for (auto& c : image.module.candidates)
             if (c.reason.empty()) resolved.insert(c.dependency);
         for (auto& c : image.module.candidates)
-            if (!resolved.contains(c.dependency))
+            if (!resolved.contains(c.dependency) && !plan.stateless_dependencies.contains(c.dependency))
                 plan.blockers.push_back(image.name + ":" + c.reason + ":" + c.path);
         std::set<uint64_t> writes;
         for (const auto& r : image.module.relocations) {

@@ -1,0 +1,87 @@
+#include "loader/internal.hpp"
+
+namespace ps5::loader {
+namespace {
+bool valid_nid(std::string_view name) {
+    constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
+    return name.size() == 11 && name.find_first_not_of(alphabet) == name.npos;
+}
+
+// Compare exact words. Do not assume a semantic version ordering or
+// silently upgrade to a different library revision.
+std::string version(uint16_t module, uint16_t library) {
+    return std::to_string(module) + "/" + std::to_string(library);
+}
+}
+
+// Only support one module/library pair per DT_NEEDED and the single-letter
+// local IDs checked by the parser. The suffix is meaningful only in this ELF.
+// The runtime descriptor supplies a bare NID, never an importer-local ID.
+std::string qualify_native(const Plan& plan, const std::vector<NativeDependency>& dependencies,
+                           LinkOptions& out) {
+    if (plan.modules.size() != 1) return "ambiguous_dependency";
+    const auto& image = plan.modules.front();
+    const auto& m = image.module;
+    if (m.elf_type != 0xfe10 || m.import_hints.size() != m.dependencies.size() ||
+        m.import_tag_count != 2 * m.dependencies.size())
+        return "invalid_native_tags";
+    for (const auto& candidate : m.candidates)
+        if (candidate.reason == "ambiguous_dependency") return "ambiguous_dependency";
+
+    std::set<std::string> names;
+    std::set<char> modules, libraries;
+    std::map<std::string, const NativeDependency*> suffixes;
+    std::set<uint64_t> addresses;
+    for (const auto& dep : dependencies) {
+        if (!names.insert(dep.dependency).second) return "ambiguous_dependency";
+        auto it = m.import_hints.find(dep.dependency);
+        if (it == m.import_hints.end()) return "unknown_native_dependency";
+        const auto& tags = it->second;
+        if (!modules.insert(tags.suffix[3]).second || !libraries.insert(tags.suffix[1]).second)
+            return "ambiguous_native_tags";
+        if (dep.module.empty() || dep.library.empty() ||
+            dep.module != tags.module || dep.library != tags.library)
+            return "module_mismatch";
+        if (dep.module_bits != tags.module_bits || dep.library_bits != tags.library_bits)
+            return "version_mismatch";
+        if (dep.abi != m.abi) return "abi_mismatch";
+        if (dep.startup != NativeStartup::stateless) return "unsupported_native_startup";
+        suffixes.emplace(tags.suffix, &dep);
+        std::set<std::string> nids;
+        for (const auto& exp : dep.exports) {
+            if (!valid_nid(exp.nid)) return "invalid_native_identifier";
+            if (!nids.insert(exp.nid).second) return "ambiguous_provider";
+            if (exp.kind != SymbolKind::function && exp.kind != SymbolKind::data)
+                return "unknown_provider_kind";
+            if (!exp.address || exp.address >= (1ull << 47) || !addresses.insert(exp.address).second)
+                return "invalid_provider_address";
+            for (const auto& s : m.segments)
+                if (exp.address >= image.bias + s.vaddr && exp.address - image.bias - s.vaddr < s.memsz)
+                    return "invalid_provider_address";
+            SymbolIdentity id{dep.dependency, dep.abi,
+                              version(dep.module_bits, dep.library_bits),
+                              exp.kind, exp.nid + tags.suffix};
+            out.providers.push_back({std::move(id), ProviderSource::runtime, exp.address});
+        }
+    }
+    if (names.size() != m.dependencies.size()) return "missing_native_dependency";
+
+    for (const auto& r : m.relocations) {
+        if (r.type == 8 || !r.symbol || r.symbol >= m.symbols.size()) continue;
+        const auto& sym = m.symbols[r.symbol];
+        if (sym.section) continue;
+        if (sym.name.size() != 15 || !valid_nid(std::string_view(sym.name).substr(0, 11)))
+            return "invalid_native_identifier";
+        auto it = suffixes.find(sym.name.substr(11));
+        if (it == suffixes.end()) return "unknown_native_suffix";
+        const auto& hint = m.import_hints.at(it->second->dependency);
+        // Import requirements come from the ELF. In particular, a provider
+        // does not get to choose the kind of an untyped eager import.
+        out.imports[{image.name, r.symbol}] = {
+            it->second->dependency, m.abi,
+            version(hint.module_bits, hint.library_bits),
+            SymbolKind::unknown, sym.name};
+    }
+    return {};
+}
+}

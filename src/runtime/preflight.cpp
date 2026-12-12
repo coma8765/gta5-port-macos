@@ -143,7 +143,14 @@ void requirements(Json& j, const loader::Mapping& image, const loader::Plan& pla
         j << R"({"dependency":)"; j.quote(dep);
         if (auto it = image.module.import_hints.find(dep); it != image.module.import_hints.end()) {
             const auto& hint = it->second;
-            j << R"(,"unverified_tag_correlation":{"suffix":)"; j.quote(hint.suffix);
+            if (plan.stateless_dependencies.contains(dep)) {
+                j << R"(,"native_import":{"module":)"; j.quote(hint.module);
+                j << R"(,"library":)"; j.quote(hint.library);
+                j << R"(,"suffix":)";
+            } else {
+                j << R"(,"unverified_tag_correlation":{"suffix":)";
+            }
+            j.quote(hint.suffix);
             j << R"(,"module_bits":)" << hint.module_bits << R"(,"library_bits":)" << hint.library_bits;
             j << R"(,"bindings":)";
             j.array(suffixes[hint.suffix], [&](size_t i) { j << i; });
@@ -159,6 +166,8 @@ void requirements(Json& j, const loader::Mapping& image, const loader::Plan& pla
             const auto& m = *modules.at(it->second);
             j << R"(,"tls":)" << (m.tls ? "true" : "false");
             j << R"(,"initializers":)"; initializers(j, m);
+        } else if (plan.stateless_dependencies.contains(dep)) {
+            j << R"(null,"runtime_provider":"stateless","tls":false,"initializers":null)";
         } else {
             j << R"(null,"tls":null,"initializers":null)";
         }
