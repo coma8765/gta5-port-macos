@@ -17,7 +17,7 @@ already present, omit the pip command and set UNICORN_ROOT to your local prefix.
 python3 -m pip install --target build/deps unicorn==2.1.4
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DUNICORN_ROOT="$PWD/build/deps/unicorn"
 cmake --build build --target ps5_unicorn ps5_rosetta
-ctest --test-dir build -R 'ps5_(unicorn|rosetta)_smoke' --output-on-failure
+ctest --test-dir build -R 'cpu_compare|ps5_(unicorn|rosetta)_smoke' --output-on-failure
 python3 experiments/cpu/run.py build/experiments/cpu > build/cpu.jsonl
 ```
 
@@ -42,6 +42,12 @@ Rosetta applies RX permissions after copying into MAP_JIT. Both memory hints
 avoid MAP_FIXED. Unicorn executes the same bytes from an RX guest mapping, with a
 separate RW stack and shared RW data. A linked x86 host routine is inapplicable
 to the arm64 emulator.
+
+Both Unicorn engines map the same two TLS records. Each thread selects its own
+FS base, switches to the other record and switches back. CTest also forces both
+engines to use one base and requires a specific `fs_base` failure. The Python
+comparison test injects timeouts and checks that each failed mode is reported
+while the remaining checks run.
 
 The fixed tick runs 100,000 branch iterations seeded with 0x51a7, 16,384 SSE2
 paddd operations, a 512 KiB copy (1 MiB traffic) and 64 ordered callbacks.

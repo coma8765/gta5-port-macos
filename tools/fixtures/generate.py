@@ -25,8 +25,12 @@ def generate(root, tools):
     run("ld.lld", "-shared", "-soname", "libfixture.so", "-o", "B/libfixture.so", "service.o")
     run("ld.lld", "-pie", "-o", "B.elf", "B.o", "B/libfixture.so")
     run("llvm-objcopy", "-O", "binary", "-j", ".text", "B/libfixture.so", "service.bin")
+    # Same implementation and SONAME, different dynamic export. Keep service.bin intact.
+    run("clang", "-target", "x86_64-unknown-none-elf", "-Dfixture_error=wrong_export",
+        "-c", HERE / "service.S", "-o", "wrong.o")
+    run("ld.lld", "-shared", "-soname", "libfixture.so", "-o", "wrong.so", "wrong.o")
     expected = json.loads((HERE / "expected.json").read_text())
-    outputs = ["service.bin", "B/libfixture.so"]
+    outputs = ["service.bin", "B/libfixture.so", "wrong.so"]
     for name, spec in expected.items():
         elf = name + ".elf"
         info = run("llvm-readobj", "--file-headers", "--program-headers", "--relocations",

@@ -3,6 +3,7 @@
 
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <set>
 #include <stdexcept>
 
@@ -27,13 +28,24 @@ void names(const std::vector<std::string>& list) {
     cout << "]";
 }
 
+struct RelocationBlocker {
+    std::string module;
+    uint32_t type;
+};
+
+std::optional<RelocationBlocker> first_unsupported(const std::string& name, const Module& module) {
+    for (auto [type, count] : module.relocation_counts)
+        if (type != 8) return RelocationBlocker{name, type};
+    return std::nullopt;
+}
+
 void report(const Module& m, const Stack& stack,
             const std::map<std::string, std::vector<std::string>>& graph,
-            const std::vector<std::string>& unresolved) {
+            const std::vector<std::string>& unresolved,
+            const std::optional<RelocationBlocker>& blocker) {
     const char* reason = "backend_unqualified";
     if (!unresolved.empty()) reason = "missing_dependency";
-    else for (auto [type, count] : m.relocation_counts)
-        if (type != 8) reason = "unsupported_relocation";
+    else if (blocker) reason = "unsupported_relocation";
     cout << R"({"schema_version":1,"track":"startup","status":"blocked","reason":)"
          << std::quoted(reason) << R"(,"last_stage":"stack_initialized")"
          << R"(,"entry":)" << m.entry << R"(,"entry_size":)" << m.entry_size
@@ -61,7 +73,11 @@ void report(const Module& m, const Stack& stack,
         cout << std::quoted(name) << ":";
         names(deps);
     }
-    cout << R"(},"relocation_counts":{)";
+    cout << R"(},"relocation_blocker":)";
+    if (blocker)
+        cout << R"({"module":)" << std::quoted(blocker->module) << R"(,"type":)" << blocker->type << "}";
+    else cout << "null";
+    cout << R"(,"relocation_counts":{)";
     for (auto [type, n] : m.relocation_counts) {
         if (type != m.relocation_counts.begin()->first) cout << ",";
         cout << '"' << type << R"(":)" << n;
@@ -94,6 +110,7 @@ int main(int argc, char** argv) {
         if (!bytes) return fail("missing_entry");
         stage = "entry_read";
         auto main = inspect(*bytes);
+        auto blocker = first_unsupported("eboot.bin", main);
         stage = "entry_inspected";
         std::map<std::string, std::vector<std::string>> graph{{"eboot.bin", main.dependencies}};
         auto pending = main.dependencies;
@@ -104,14 +121,15 @@ int main(int argc, char** argv) {
             if (!seen.insert(name).second) continue;
             if (seen.size() > 128) return fail("dependency_limit");
             if (auto child = source(name)) {
-                auto deps = inspect(*child, false).dependencies;
-                pending.insert(pending.end(), deps.begin(), deps.end());
-                graph.emplace(name, std::move(deps));
+                auto module = inspect(*child, false);
+                if (!blocker) blocker = first_unsupported(name, module);
+                pending.insert(pending.end(), module.dependencies.begin(), module.dependencies.end());
+                graph.emplace(name, std::move(module.dependencies));
             } else {
                 unresolved.push_back(name);
             }
         }
-        report(main, Stack{}, graph, unresolved);
+        report(main, Stack{}, graph, unresolved, blocker);
         return 0;
     } catch (const std::filesystem::filesystem_error&) {
         return fail("source_io");

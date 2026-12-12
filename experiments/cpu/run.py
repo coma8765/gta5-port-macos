@@ -9,6 +9,8 @@ import sys
 import time
 from pathlib import Path
 
+TIMEOUTS = (TimeoutError, subprocess.TimeoutExpired)
+
 
 def milliseconds(start):
     return (time.perf_counter() - start) * 1000
@@ -35,7 +37,11 @@ def ipc(exe):
                 raise ValueError("ipc")
             times.append(milliseconds(start))
         worker.stdin.close()
-        worker.wait(timeout=5)
+        try:
+            worker.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            worker.kill()
+            raise
         return percentile(times[1:], .5) * 1000
 
 
@@ -61,10 +67,16 @@ def compare(exe, report):
     def run(*args):
         return subprocess.run([exe, *args], capture_output=True, timeout=180 if "bench" in args else 5)
 
+    failures = report["failures"] = []
     launches = []
     for _ in range(20):
         start = time.perf_counter()
-        result = run("smoke")
+        try:
+            result = run("smoke")
+        except TIMEOUTS:
+            failures.append("cold_start")
+            report["cold_start"] = "timeout"
+            break
         if result.returncode == 77:
             report.update(status="blocked", reason="host_capability_unavailable")
             return
@@ -72,32 +84,45 @@ def compare(exe, report):
             report.update(status="fail", reason=result.stderr.decode().strip() or "cold_start")
             return
         launches.append(milliseconds(start))
-    report.update(cold_launches=len(launches), cold_p50_ms=percentile(launches, .5),
-                  cold_p95_ms=percentile(launches, .95), last_stage="cold")
-    report["ipc_p50_us"] = ipc(exe)
-    times = [cancel(exe, rosetta) for _ in range(100)]
+    report["cold_launches"] = len(launches)
+    if launches:
+        report.update(cold_p50_ms=percentile(launches, .5), cold_p95_ms=percentile(launches, .95))
+    report["last_stage"] = "cold"
+    try:
+        report["ipc_p50_us"] = ipc(exe)
+    except (*TIMEOUTS, ValueError) as error:
+        failures.append("ipc")
+        report["ipc"] = "timeout" if isinstance(error, TIMEOUTS) else str(error)
+    times = []
+    try:
+        for _ in range(100):
+            times.append(cancel(exe, rosetta))
+    except (*TIMEOUTS, ValueError) as error:
+        report["cancellation"] = "timeout" if isinstance(error, TIMEOUTS) else str(error)
     report["cancel_under_100ms"] = sum(t is not None and t <= 100 for t in times)
     report["max_cancel_ms"] = max((t for t in times if t is not None), default=None)
-    failures = [] if report["cancel_under_100ms"] == 100 else ["cancellation"]
+    if report["cancel_under_100ms"] != 100:
+        failures.append("cancellation")
     report["last_stage"] = "control"
     for variant in (["mapped", "linked"] if rosetta else ["mapped"]):
         args = ["linked"] if variant == "linked" else []
         checks = report[variant] = {}
-        for mode in ("threads", "tls", "fault"):
-            result = run(mode, *args)
+        for mode in ("threads", "tls", "fault", "bench"):
+            try:
+                result = run(mode, *args)
+            except TIMEOUTS:
+                checks[mode] = "timeout"
+                failures.append(f"{variant}_{mode}")
+                continue
             expected = -signal.SIGSEGV if mode == "fault" and rosetta else 0
             if result.returncode != expected:
                 checks[mode] = result.stderr.decode().strip() or f"exit_{result.returncode}"
                 failures.append(f"{variant}_{mode}")
+            elif mode == "bench":
+                checks.update(json.loads(result.stdout))
             else:
                 checks[mode] = "host_sigsegv" if expected else "pass"
-        result = run("bench", *args)
-        if result.returncode:
-            checks["bench"] = result.stderr.decode().strip() or f"exit_{result.returncode}"
-            failures.append(f"{variant}_bench")
-            continue
-        checks.update(json.loads(result.stdout))
-        if variant == "mapped":
+        if variant == "mapped" and "batches" in checks:
             if not checks.get("requested_data_match", True) or not checks.get("requested_text_match", True):
                 failures.append("range_mismatch")
             p95 = max(b["p95_ms"] for b in checks["batches"])
@@ -116,6 +141,7 @@ if __name__ == "__main__":
                       macos=platform.mac_ver()[0])
         try:
             compare(Path(sys.argv[1]) / name, report)
-        except (OSError, TimeoutError, subprocess.TimeoutExpired, ValueError) as error:
-            report.update(status="blocked", reason=type(error).__name__)
+        except (OSError, ValueError) as error:
+            unavailable = isinstance(error, OSError) and report["last_stage"] == "setup"
+            report.update(status="blocked" if unavailable else "fail", reason=type(error).__name__)
         print(json.dumps(report), flush=True)

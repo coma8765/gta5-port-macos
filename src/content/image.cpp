@@ -146,19 +146,22 @@ Files root_files(const Stream& stream) {
         uint16_t sum = 0;
         for (size_t j = 0; j < len; ++j)
             if (j != 2 && j != 3) sum = std::rotr(sum, 1) + set.data[j];
-        if (sum != set.get<uint16_t>(2) || set.get<uint8_t>(32) != 0xc0)
+        if (len < 64 || sum != set.get<uint16_t>(2) || set.get<uint8_t>(32) != 0xc0)
             throw std::runtime_error("exfat_directory");
         at += len - 32;
-        // Only short, contiguous, initialized ASCII root files are in scope.
-        if (set.get<uint16_t>(4) & 0x10 || len != 96) continue;
-        auto n = set.get<uint8_t>(35);
-        if (n > 15 || set.get<uint8_t>(64) != 0xc1)
+        if (set.get<uint16_t>(4) & 0x10) continue;
+        // Each File Name entry carries 15 UTF-16 code units after its two-byte header.
+        const size_t n = set.get<uint8_t>(35);
+        if (!n || len != 64 + 32 * ((n + 14) / 15))
             throw std::runtime_error("exfat_name");
         std::string name;
-        for (unsigned j = 0; j < n; ++j) {
-            auto ch = set.get<uint16_t>(66 + 2*j);
-            if (!ch || ch > 127) throw std::runtime_error("exfat_unicode");
-            name += char(ch);
+        for (size_t record = 64; record < len; record += 32) {
+            if (set.get<uint8_t>(record) != 0xc1) throw std::runtime_error("exfat_name");
+            for (size_t j = 0; j < 15 && name.size() < n; ++j) {
+                auto ch = set.get<uint16_t>(record + 2 + 2*j);
+                if (!ch || ch > 127) throw std::runtime_error("exfat_unicode");
+                name += char(ch);
+            }
         }
         auto size = set.get<uint64_t>(56);
         if (!size) continue;

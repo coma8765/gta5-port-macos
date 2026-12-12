@@ -26,7 +26,7 @@ struct alignas(4096) State {
     Word alignment, scalar, input[4], result[4], tls, payload, ready, seen, count;
     alignas(4096) std::array<unsigned char, 524288> source, destination;
 };
-static_assert(offsetof(State, count) == 56 && offsetof(State, source) == 4096);
+static_assert(offsetof(State, tls) == 40 && offsetof(State, count) == 56 && offsetof(State, source) == 4096);
 constexpr uintptr_t data = 0x7000000000;
 constexpr uintptr_t code = 0x6000000000;
 
@@ -51,7 +51,7 @@ class Engine {
     State* state;
     decltype(&tick) entry;
 public:
-    explicit Engine(State* s, bool linked) : state(s), entry(tick) {
+    explicit Engine(State* s, bool linked, size_t = 1) : state(s), entry(tick) {
         require(uintptr_t(tick_end) - uintptr_t(tick) == tick_bin_len &&
                 !memcmp(reinterpret_cast<void*>(tick), tick_bin, tick_bin_len), "linked_bytes");
         if (linked) return;
@@ -71,9 +71,9 @@ public:
                uintptr_t(entry) == code ? "true" : "false",
                uintptr_t(state) == data ? "true" : "false");
     }
-    Word run(Op op) {
+    Word run(Op op, unsigned record = 0) {
         calls = 0;
-        return entry(state, op, service);
+        return entry(state + record, op, service);
     }
 };
 #else
@@ -95,9 +95,9 @@ class Engine {
         check(uc_reg_write(cpu, UC_X86_REG_RAX, &result));
     }
 public:
-    explicit Engine(State* state, bool) {
+    explicit Engine(State* state, bool, size_t records = 1) {
         check(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
-        check(uc_mem_map_ptr(uc, data, sizeof(State), UC_PROT_READ|UC_PROT_WRITE, state));
+        check(uc_mem_map_ptr(uc, data, records * sizeof(State), UC_PROT_READ|UC_PROT_WRITE, state));
         check(uc_mem_map(uc, code, 4096, UC_PROT_READ|UC_PROT_EXEC));
         check(uc_mem_map(uc, stack, 16384, UC_PROT_READ|UC_PROT_WRITE));
         check(uc_mem_write(uc, code, tick_bin, tick_bin_len));
@@ -109,7 +109,7 @@ public:
     }
     ~Engine() { uc_close(uc); }
 
-    Word run(Op op) {
+    Word run(Op op, unsigned record = 0) {
         calls = 0;
         uint64_t rsp = stack + 16384 - 8, arg = op, handler = op == Tls ? 0 : callback;
         check(uc_mem_write(uc, rsp, &stop, sizeof(stop)));
@@ -117,7 +117,8 @@ public:
         check(uc_reg_write(uc, UC_X86_REG_RDI, &data));
         check(uc_reg_write(uc, UC_X86_REG_RSI, &arg));
         check(uc_reg_write(uc, UC_X86_REG_RDX, &handler));
-        check(uc_reg_write(uc, UC_X86_REG_FS_BASE, &data));
+        const uint64_t fs = data + record * sizeof(State);
+        check(uc_reg_write(uc, UC_X86_REG_FS_BASE, &fs));
         auto err = uc_emu_start(uc, code, stop, op == Spin ? 2000 : 1000000, 0);
         if (op == Fault) {
             require(err == UC_ERR_READ_UNMAPPED, "fault_kind");
@@ -136,21 +137,34 @@ public:
 };
 #endif
 
-void threads(bool tls, State* state, bool linked) {
+void threads(bool tls, State* state, bool linked, bool same_base) {
+    // Both engines see both records through the same underlying memory.
+    std::unique_ptr<State[]> records;
+    if (tls) {
+        records = std::make_unique<State[]>(2);
+        records[0].tls = 101;
+        records[1].tls = 102;
+        state = records.get();
+    }
+    std::array<bool, 2> correct{true, true};
     std::atomic<int> ready{0};
-    auto body = [&](int id) {
-        auto local = std::make_unique<State>();
-        local->tls = 101 + id;
-        Engine e(tls ? local.get() : state, linked);
+    auto body = [&](unsigned id) {
+        Engine e(state, linked, tls ? 2 : 1);
         ++ready;
         while (ready.load() != 2) std::this_thread::yield();
-        auto result = e.run(tls ? Tls : (id ? Consume : Produce));
-        if (tls) require(result == 101 + id, "fs_base");
+        if (tls) {
+            for (unsigned slot : {id, 1u - id, id})
+                correct[id] &= e.run(Tls, same_base ? 0 : slot) == 101 + slot;
+        } else {
+            e.run(id ? Consume : Produce);
+        }
     };
     std::thread a(body, 0), b(body, 1);
     a.join();
     b.join();
-    if (!tls) {
+    if (tls) {
+        require(correct[0] && correct[1], "fs_base");
+    } else {
         require(state->seen == 12345, "message_order");
         require(state->count == 200000, "lock_increment");
     }
@@ -224,8 +238,8 @@ int main(int argc, char** argv) {
                    MAP_PRIVATE|MAP_ANON, -1, 0);
     require(p != MAP_FAILED, "state_allocation");
     auto state = new (p) State{};
-    if (mode == "threads" || mode == "tls") {
-        threads(mode == "tls", state, linked);
+    if (mode == "threads" || mode == "tls" || mode == "tls_same_base") {
+        threads(mode != "threads", state, linked, mode == "tls_same_base");
         return 0;
     }
     Engine engine(state, linked);

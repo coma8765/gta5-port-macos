@@ -1,3 +1,8 @@
+if(BUILD_TESTING)
+  add_test(NAME cpu_compare COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/cpu/test_compare.py")
+endif()
+
 if(NOT APPLE OR NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
   message(STATUS "CPU experiments require macOS on Apple silicon")
   return()

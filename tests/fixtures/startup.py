@@ -1,14 +1,17 @@
 """Exercise only the generated test ABI. Never dispatch a private program."""
 import json
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 
 from unicorn import Uc, UC_ARCH_X86, UC_MODE_64, UC_HOOK_INTR, UC_PROT_READ, UC_PROT_EXEC
-from unicorn.x86_const import UC_X86_REG_RSP, UC_X86_REG_EAX, UC_X86_REG_FS_BASE, UC_X86_REG_RIP
+from unicorn.x86_const import (UC_X86_REG_RSP, UC_X86_REG_EAX, UC_X86_REG_FS_BASE,
+                               UC_X86_REG_RIP, UC_X86_REG_R11, UC_X86_REG_EDI)
 
-probe, root = sys.argv[1], Path(sys.argv[2])
+probe, root, readobj = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
 expected = json.loads((Path(__file__).resolve().parents[2] / "tools/fixtures/expected.json").read_text())
 
 
@@ -17,8 +20,38 @@ def check(ok, detail):
         raise ValueError(detail)
 
 
-def execute(name):
-    app = root / name
+class MissingExport(ValueError):
+    pass
+
+
+def bind_error(cpu, library):
+    # The pinned LLVM 12 reader exposes GNU text. Accept only the fixture's
+    # single defined, global function and a file-backed executable LOAD.
+    data = library.read_bytes()
+    info = subprocess.check_output([readobj, "--elf-output-style=GNU", "--dyn-symbols",
+                                    "--program-headers", "-"], input=data, timeout=5)
+    rows = [line.split() for line in info.decode().splitlines()]
+    symbols = [row for row in rows if len(row) == 8 and row[3:6] == ["FUNC", "GLOBAL", "DEFAULT"]
+               and row[6].isdigit() and row[7] == "fixture_error"]
+    if not symbols:
+        raise MissingExport("missing fixture_error export")
+    check(len(symbols) == 1, "ambiguous fixture_error")
+    address, size = int(symbols[0][1], 16), int(symbols[0][2])
+    for row in rows:
+        if row[:1] != ["LOAD"] or row[6:-1] != ["R", "E"]:
+            continue
+        offset, vaddr, length = (int(row[i], 16) for i in (1, 2, 4))
+        if vaddr <= address and size > 0 and address + size <= vaddr + length:
+            check(offset + length <= len(data) and (vaddr & 4095) + length <= 4096,
+                  "expected a single page of service text")
+            base = 0x50000000
+            cpu.mem_map(base + (vaddr & ~4095), 4096, UC_PROT_READ | UC_PROT_EXEC)
+            cpu.mem_write(base + vaddr, data[offset:offset + length])
+            return base + address
+    raise ValueError("unbacked fixture_error")
+
+
+def execute(name, app):
     spec = expected[name]
     plan = json.loads(subprocess.check_output([probe, app], timeout=5))
     check(plan["entry"] == spec["entry"] and plan["dependencies"] == spec["dependencies"]
@@ -56,7 +89,7 @@ def execute(name):
               "wrapper identifier mismatch")
 
     def interrupt(uc, vector, _):
-        check(vector == 3 and uc.reg_read(UC_X86_REG_RIP) == entry + len(raw) - 1,
+        check(vector == 3 and uc.reg_read(UC_X86_REG_RIP) == entry + spec["trap"] + 1,
               "unexpected service PC or interrupt")
         calls.append(nids[0])
         uc.emu_stop()
@@ -65,17 +98,33 @@ def execute(name):
     cpu.emu_start(entry, entry + len(raw), timeout=500000, count=32)
     value = cpu.reg_read(UC_X86_REG_EAX)
     check(calls == spec["calls"] and value == spec["eax"], (name, calls, value))
+    report = dict(schema_version=1, track="startup", status="pass", reason="ok",
+                  last_stage="service_exit", fixture=name, calls=calls, eax_at_exit=value)
     if "return" in spec:
-        # Simulated dispatcher runs the dependency's exported test routine up to RET.
-        service = (root / "service.bin").read_bytes()
-        cpu.mem_map(0x50000000, 4096, UC_PROT_READ | UC_PROT_EXEC)
-        cpu.mem_write(0x50000000, service)
-        cpu.emu_start(0x50000000, 0x50000000 + len(service) - 1, timeout=500000, count=16)
-        check(cpu.reg_read(UC_X86_REG_EAX) == (spec["return"] & 0xffffffff), "error return")
-    print(json.dumps(dict(schema_version=1, track="startup", status="pass", reason="ok",
-                          last_stage="service_return" if "return" in spec else "service_exit",
-                          fixture=name, calls=calls, eax_at_exit=value)))
+        library, = plan["dependencies"]
+        target = bind_error(cpu, app / library)
+        cpu.reg_write(UC_X86_REG_R11, target)
+        # Resume at CALL. The guest service executes RET, then B copies EAX to EDI.
+        stop = entry + len(raw) - 1
+        cpu.emu_start(cpu.reg_read(UC_X86_REG_RIP), stop, timeout=500000, count=16)
+        check(cpu.reg_read(UC_X86_REG_RIP) == stop and cpu.reg_read(UC_X86_REG_RSP) == sp,
+              "service did not return to caller")
+        observed = struct.unpack("<i", struct.pack("<I", cpu.reg_read(UC_X86_REG_EDI)))[0]
+        check(observed == spec["return"], "caller observed wrong service result")
+        report.update(last_stage="service_return", caller_result=observed)
+    print(json.dumps(report))
 
 
 for guest in ("A", "B", "A"):
-    execute(guest)
+    execute(guest, root / guest)
+
+# Replace only the dependency. The original service.bin remains available.
+with tempfile.TemporaryDirectory() as tmp:
+    app = shutil.copytree(root / "B", Path(tmp) / "B")
+    shutil.copyfile(root / "wrong.so", app / "libfixture.so")
+    try:
+        execute("B", app)
+    except MissingExport:
+        pass
+    else:
+        raise ValueError("accepted dependency without fixture_error")
