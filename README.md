@@ -71,7 +71,7 @@ static checks and both synthetic gains remain available.
 * **Public graphics capture** — `cmake --build build --target gpu_capture` fetches and verifies the optional pinned public input. See [C1 evidence](experiments/gpu/README.md) for the register and shader checks.
 * **Read-only startup inspection** — `build/ps5_startup build/fixtures/B` prints the inventory. To check the specific image from the plan, configure with `cmake -S . -B build -DPS5_PRIVATE_IMAGE="$SOURCE"` using its absolute path, then run `ctest --test-dir build -R private_inventory -V`. Clear the cached path with `cmake -S . -B build -UPS5_PRIVATE_IMAGE`. The opt-in check verifies the image digest before and after inspection. A passing regression means the expected inventory and blocker were observed.
 
-## Step 5C bounded startup
+## Steps 5C and 5D bounded startup
 
 On macOS, `build/ps5_bounded "$SOURCE" --json` keeps the original read-only
 baseline. It reports zero dispatches even when all imports are available.
@@ -84,13 +84,15 @@ build/ps5_live "$SOURCE" --execute
 build/ps5_live "$SOURCE" --execute-init-env
 build/ps5_live "$SOURCE" --prepare-atexit
 build/ps5_live "$SOURCE" --execute-atexit
+build/ps5_live "$SOURCE" --prepare-dt-init
+build/ps5_live "$SOURCE" --execute-dt-init
 ```
 
 Preparation checks the source digest, provider set, entry instructions, mappings,
-relocation bytes, TLS and call traps without dispatch. All three execution modes run
+relocation bytes, TLS and call traps without dispatch. All execution modes run
 generated CPU qualification before starting the guest. Run each without concurrent
 builds or tests. Ctrl-C cancels the attempt. The guest has five seconds and at
-most 16 dispatches. Exit 0 requires successful preparation or the verified
+most 16 dispatches for the early stops or 65,536 for constructor execution. Exit 0 requires successful preparation or the verified
 boundary for the selected mode. Exit 1 indicates a failed check or earlier stop and 2 means
 invalid arguments. Qualification goes to stderr and the local JSON report to
 stdout. Neither CTest nor the static CLI starts the private guest.
@@ -108,6 +110,11 @@ and zero `callbacks_returned`. This counter records validated returns. A faultin
 callback can change guest memory before returning. The session discards the
 registrations on teardown.
 Only generated programs exercise normal exit and callback execution.
+
+Use `--prepare-dt-init` to validate the relocated tables without executing.
+`--execute-dt-init` runs the entry stub through all 144 constructors and stops
+on return to the caller. Expect `dt_init_returned` and `verified` to be true.
+See the [5D notes](docs/plan/ps5-macos-platform/STEP5D.md) for supported services.
 
 Generated tests exercise shared relocation and dispatch through dependency
 constructors, TLS and entry. Run `ctest --test-dir build -R 'runtime[.](bounded|gate|startup|native|traps|live)' -V`.

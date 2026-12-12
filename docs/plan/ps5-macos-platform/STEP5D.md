@@ -3,7 +3,7 @@
 [5C](STEP5C.md) established the transfer to libc. The first call can return
 under a narrow condition. The pinned PS5 library defines the imported function
 as a single x86-64 near return in execute-only text. The next two calls register
-the startup callback and the executable finalizer with `atexit`. The extended
+the startup callback and the executable finalizer with `atexit`. The registration
 profile stops before the entry stub calls `DT_INIT`.
 
 ## Identify the calls
@@ -146,6 +146,29 @@ The numbers show worst batch p95 for generated workloads. Two paired runs exceed
 
 Eight dispatches returned through entry +33 and +45 with success. Both
 registrations stayed in the session, no callbacks ran and the digest matched
-after teardown. The next blocker is the entry-owned `DT_INIT` routine. Before
-continuing, verify its initialization tables, traversal order, indirect targets
-and guest memory requirements. No constructor or graphics submission ran.
+after teardown.
+
+## Execute DT_INIT
+
+Use `--prepare-dt-init` to check the pinned image and relocated tables without
+dispatch. The ascending range is empty. The reverse table contains 144
+file-backed executable targets followed by an all-ones sentinel. Only this
+extended path maps the writable end of BSS within the final mixed page.
+The remaining bytes stay inaccessible.
+
+`--execute-dt-init` lets entry issue the call on the original thread. Check
+each indirect call against the table, then check the saved return address
+and stack on return. A hook checks stops even inside cached translation
+blocks. The 64-page stack, five-second deadline and 65,536 dispatch ceiling
+cover the entire attempt. A register-form VDIVSS correction handles the
+distinct numerator on Unicorn 2.1.4 for the qualified arithmetic subset.
+
+Four typed libc imports can return through checked guest stubs. These cover
+finite positive-base powf, bounded memset, type-2 mutex initialization and
+destructor registration. Handles and registrations expire with the session.
+Lock operations, destructor execution and normal exit remain unqualified.
+
+The pinned run returned through all 144 constructors and 1,123 service calls
+in 15,343 dispatches. Execution stopped at entry +50 with the original caller
+stack restored. The source digest matched after teardown. The generated
+timing check exceeded the frame budget. Real-time performance remains open.
