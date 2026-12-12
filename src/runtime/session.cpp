@@ -121,6 +121,7 @@ Event Session::run_entry(std::span<const Trap> allowed, const PreparedStartup& s
     if (event.exit.state.rip != site->stop_pc || registrations != site->calls.size())
         return reject("incomplete_atexit_sequence");
     if (site->normal_exit) return finish_exit(event, *site, cancel);
+    if (startup.dt_init) return run_dt_init(event, allowed, startup, cancel);
     event.exit.detail = "before_dt_init";
     return event;
 }

@@ -53,11 +53,16 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             result.exit = {cpu::Reason::fault, {}, error.what()};
         }
         result.init_env_returned = session.init_env_returned();
+        result.dt_init_entered = session.dt_init_entered();
+        result.dt_init_returned = session.dt_init_returned();
+        result.constructors_returned = session.constructors_returned();
+        result.constructor_services = session.service_returns();
         result.atexit_returns = session.atexit_returns();
         result.callbacks_returned = session.callbacks_returned();
         result.dispatches += session.ticks();
         result.executed = engine.began_execution();
         if (result.executed) result.stage = result.in_initializer ? "initializer" : "execution";
+        if (result.dt_init_entered && !result.dt_init_returned) result.stage = "dt_init";
         if (result.exit.reason == cpu::Reason::service) boundary(engine, startup, result);
         else result.reason = result.exit.detail;
     };

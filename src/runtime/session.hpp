@@ -2,6 +2,7 @@
 #include "gpu/queue.hpp"
 #include "ps5/cpu.hpp"
 #include "services/read.hpp"
+#include "services/constructors.hpp"
 #include "services/atexit.hpp"
 
 #include <functional>
@@ -48,6 +49,10 @@ class Session {
     std::optional<InitEnvSite> init_env;
     bool returned{};
     services::ExitHandlers handlers;
+    services::ConstructorServices constructor_services;
+    bool entered_init{}, finished_init{};
+    unsigned completed_ctors{}, completed_services{};
+    Event run_dt_init(Event, std::span<const Trap>, const PreparedStartup&, std::stop_token);
     unsigned registrations{}, completed_callbacks{};
     Event finish_exit(Event, const AtexitSite&, std::stop_token);
     Event run_init_env(std::span<const Trap>);
@@ -65,6 +70,10 @@ public:
     void register_read(Trap);
     void register_init_env(const PreparedStartup&);
     Event run_entry(std::span<const Trap>, const PreparedStartup&, std::stop_token);
+    bool dt_init_entered() const { return entered_init; }
+    bool dt_init_returned() const { return finished_init; }
+    unsigned constructors_returned() const { return completed_ctors; }
+    unsigned service_returns() const { return completed_services; }
     unsigned atexit_returns() const { return registrations; }
     unsigned callbacks_returned() const { return completed_callbacks; }
     bool init_env_returned() const { return returned; }

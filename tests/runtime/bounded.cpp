@@ -1,4 +1,5 @@
 #include "runtime/bounded.hpp"
+#include "constructor_services.hpp"
 #include "runtime/generated_startup.hpp"
 
 #include <bit>
@@ -363,6 +364,7 @@ int main(int argc, char** argv) {
     if (first.reason == "unicorn_host_cache_unavailable") return 77;
     init_env_checks();
     atexit_checks();
+    constructor_service_checks();
     boundary(first, service, "service_boundary", "one");
     auto other = options;
     other.providers.front().identity.module = "two";

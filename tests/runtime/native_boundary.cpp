@@ -30,11 +30,14 @@ void reject_atexit(const loader::Plan& plan, const std::vector<uint8_t>& bytes,
     throw std::runtime_error("accepted unverified atexit prefix");
 }
 
-enum class Mode { unresolved, boundary, init_env, register_callbacks };
+enum class Mode {
+    unresolved, boundary, init_env, register_callbacks, dt_init, init_budget, init_fault
+};
 
-void check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
+unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const bool bind_exit = mode == Mode::register_callbacks;
+    const bool run_init = mode == Mode::dt_init || mode == Mode::init_budget || mode == Mode::init_fault;
+    const bool bind_exit = run_init || mode == Mode::register_callbacks;
     const bool resume = bind_exit || mode == Mode::init_env;
     loader::NativeDependency libc{"libc.prx", "libc", "libc", 0x101, 1, 0x209,
                                   loader::NativeStartup::stateless, {}};
@@ -104,10 +107,17 @@ void check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
         // INT3, mov %r11d,%eax, ret
         engine->write(on_exit_pc, std::array<uint8_t, 5>{0xcc, 0x44, 0x89, 0xd8, 0xc3});
     }
+    if (run_init) {
+        const auto init = main.bias + main.module.init.value();
+        require(init == 0x80206a && startup.constructors.empty(), "wrong DT_INIT ownership");
+        startup.dt_init = DtInit{init, startup.entry.rip + 50};
+    }
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
-    require(!word(0x8062b0), "early constructor");
+    const bool completed = mode == Mode::dt_init && !limits.cancel.stop_requested();
+    require(result.dt_init_returned == completed && word(0x8062b0) == (completed ? 1 : 0),
+            "wrong DT_INIT completion or marker");
     const auto exit_slot = bind_exit ? on_exit_pc : lazy + !provide;
     require(word(prefix.slot) == (provide ? first : lazy) && word(0x8062d8) == exit_slot,
             "wrong PLT slots");
@@ -115,16 +125,34 @@ void check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
         require(!result.executed && !result.dispatches && !result.target_identity &&
                 result.reason == (limits.cancel.stop_requested() ? "cancelled" : "dispatch_limit"),
                 "interrupted startup ran");
-        return;
+        return result.dispatches;
     }
 
     const auto& regs = result.exit.state;
     require(result.init_env_returned == resume, "unexpected init_env return state");
+    if (run_init) {
+        require(result.atexit_returns == 2 && !result.callbacks_returned,
+                "wrong registration count before DT_INIT");
+        if (mode == Mode::init_budget) {
+            require(result.exit.reason == cpu::Reason::cancelled && result.reason == "dispatch_limit" &&
+                    result.dispatches == limits.max_dispatches, "DT_INIT reset dispatch budget");
+        } else if (mode == Mode::init_fault) {
+            require(result.exit.reason == cpu::Reason::fault && result.reason == "unknown_service" &&
+                    result.exit.trap_pc == 0x80206a, "unexpected DT_INIT fault");
+        } else {
+            // RET must restore the same caller frame before the next MOV executes.
+            require(result.exit.reason == cpu::Reason::stopped && result.reason == "dt_init_returned" &&
+                    regs.rip == 0x802032 && regs.rsp == 0x7ffeffa0 && regs.fs == 0x60000000 &&
+                    regs.rax == 0 && word(regs.rsp - 8) == regs.rip && word(regs.rsp) == 0x5678 &&
+                    word(startup.entry.rsp) == callbacks, "wrong DT_INIT return frame");
+        }
+        return result.dispatches;
+    }
     if (bind_exit) {
         require(result.atexit_returns == 2 && result.reason == "before_dt_init" &&
                 regs.rip == 0x80202d && regs.rsp == 0x7ffeffa0 && regs.rax == 0,
                 "wrong state after atexit returns");
-        return;
+        return result.dispatches;
     }
     require(result.atexit_returns == 0, "unexpected atexit return");
     if (resume) {
@@ -136,7 +164,7 @@ void check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
                 result.return_pc == next.resume_pc && result.caller_word == 0x5678 &&
                 regs.rsp == 0x7ffeff98 && regs.rdi == callbacks + 1 && regs.rax == 0x5678,
                 "wrong callback boundary");
-        return;
+        return result.dispatches;
     }
     auto pc = provide ? first : lazy;
     require(result.executed && result.stage == "boundary" && result.module == main.name &&
@@ -152,6 +180,7 @@ void check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     require(regs.rsp == 0x7ffeff98 && regs.rsi == callbacks + 1 && regs.fs == 0x60000000 &&
             regs.rdi == 0x7ffeffd0 && word(regs.rdi) == 1 && word(regs.rdi + 8) == 0x7ffefff6 &&
             !word(regs.rdi + 16) && word(regs.rdi - 8) == callbacks, "wrong call frame");
+    return result.dispatches;
 }
 }
 
@@ -162,14 +191,21 @@ int main(int argc, char** argv) try {
     check(bytes, Mode::boundary, {.max_dispatches = 0});
     check(bytes, Mode::boundary);
     check(bytes, Mode::init_env);
-    check(bytes, Mode::register_callbacks);
+    const auto prefix_ticks = check(bytes, Mode::register_callbacks);
+    check(bytes, Mode::dt_init);
+    check(bytes, Mode::init_budget, {.max_dispatches = prefix_ticks});
+    auto fault = bytes;
+    fault.at(0x106a) = 0xcc; // Unregistered INT3 instead of the first initializer instruction.
+    check(fault, Mode::init_fault);
     check(bytes, Mode::unresolved);
     std::stop_source stop;
     stop.request_stop();
     check(bytes, Mode::boundary, {.cancel = stop.get_token()});
     check(bytes, Mode::register_callbacks, {.cancel = stop.get_token()});
+    check(bytes, Mode::dt_init, {.cancel = stop.get_token()});
     check(bytes, Mode::init_env);
     check(bytes, Mode::register_callbacks);
+    check(bytes, Mode::dt_init);
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

@@ -25,6 +25,15 @@ struct AtexitSite {
     size_t allocation_limit{64};
 };
 
+// Entry owns the CALL. Optional reverse-table checkpoints describe the
+// indirect CALL instruction and verified target order in the native stub.
+struct DtInit {
+    uint64_t address, return_pc;
+    uint64_t indirect_call{}, text_begin{}, text_end{};
+    std::vector<uint64_t> targets;
+    std::vector<uint64_t> services;
+};
+
 // The loader plan must outlive the prepared startup and its dispatch.
 struct PreparedStartup {
     cpu::Registers entry;
@@ -33,6 +42,7 @@ struct PreparedStartup {
     std::map<uint64_t, const loader::Binding*> targets;
     std::optional<InitEnv> init_env;
     std::optional<AtexitSite> atexit;
+    std::optional<DtInit> dt_init;
 };
 
 // Apply a checked plan to already mapped modules. The owner must separately
