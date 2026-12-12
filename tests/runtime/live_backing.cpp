@@ -37,6 +37,18 @@ int main() try {
     bad.relocations.push_back({0xffa, 0, 8, 0, false});
     invalid(bad, text);
 
+    lib.symbols = {{"8G2LB+A3rzg#D#A", 0x1000, 75, 1, 0x12, 3}};
+    lib.segments = {{0, 0x1000, 75, 75, 1}};
+    std::array<uint8_t, 75> wrapper{};
+    verify_atexit_definition(lib, wrapper);
+    lib.relocations.push_back({0x104a, 0, 8, 0, false});
+    try {
+        verify_atexit_definition(lib, wrapper);
+        throw std::logic_error("relocated atexit wrapper accepted");
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()) != "invalid_atexit_definition") throw;
+    }
+
     // No guest or CPU. Model a consistent plan where every relocation value
     // tracks its selected address, including when two providers are swapped.
     Plan plan;

@@ -7,18 +7,19 @@ import sys
 import tempfile
 
 
-def prepare(path, valid):
+def prepare(path, valid, mode="--prepare"):
     before = hashlib.sha256(path.read_bytes()).digest()
-    proc = subprocess.run([sys.argv[1], path, "--prepare"], stdout=subprocess.PIPE, timeout=15)
+    proc = subprocess.run([sys.argv[1], path, mode], stdout=subprocess.PIPE, timeout=15)
     report = json.loads(proc.stdout)
     if (proc.returncode != (0 if valid else 1) or report["executed"] is not False or
-            report["dispatch_count"] or report["verified"] is not False or
+            report["dispatch_count"] or report["atexit_returns"] or report["callbacks_run"] or
+            report["verified"] is not False or
             report["source_unchanged"] is not True or hashlib.sha256(path.read_bytes()).digest() != before or
             any(report[k] is not None for k in ("guest_pc", "resume_pc", "return_pc", "target"))):
         raise ValueError("invalid preparation report")
     if valid:
         expected = dict(last_stage="ready", reason="prepared", relative=2812, eager=5,
-                        plt=406, deferred=403, module="eboot.bin")
+                        plt=406, deferred=402 if mode == "--prepare-atexit" else 403, module="eboot.bin")
         if any(report[k] != v for k, v in expected.items()):
             raise ValueError("unexpected startup plan")
     elif report["reason"] != "unsupported_source":
@@ -27,10 +28,12 @@ def prepare(path, valid):
 
 if len(sys.argv) == 3:
     prepare(Path(sys.argv[2]), True)
+    prepare(Path(sys.argv[2]), True, "--prepare-atexit")
 else:
     with tempfile.TemporaryDirectory() as scratch:
         path = Path(scratch) / "other.ffpfsc"
         path.write_bytes(b"unrecognized")
         prepare(path, False)
+        prepare(path, False, "--prepare-atexit")
         if subprocess.run([sys.argv[1], path], timeout=5).returncode != 2:
             raise ValueError("missing mode accepted")
