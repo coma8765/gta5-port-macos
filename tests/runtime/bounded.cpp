@@ -153,6 +153,103 @@ static void init_env_checks() {
     success();
 }
 
+static void atexit_checks() {
+    enum class Case { valid, callback, stack, guard, overflow_success, opcode };
+    auto run = [](Case test, Limits limits = {}) {
+        constexpr uint64_t entry = 0x1000, slot = 0x2000, trap = 0x5000;
+        constexpr unsigned count = 65;
+        auto engine = cpu::unicorn();
+        engine->map(entry, 4096, 5);
+        engine->map(slot, 8192, 6);
+        engine->map(trap, 4096, 5);
+        engine->write(trap, Bytes{0xcc, 0x44, 0x89, 0xd8, 0xc3}); // INT3, mov eax,r11d, RET
+        if (test == Case::opcode) engine->write(trap + 1, Bytes{0x90});
+        engine->write(slot, std::bit_cast<std::array<uint8_t, 8>>(trap));
+
+        loader::Binding binding;
+        binding.symbol = "8G2LB+A3rzg#B#C";
+        binding.required = {"libc.prx", 0x209, "257/1", loader::SymbolKind::function, binding.symbol};
+        binding.selected = loader::Provider{binding.required, loader::ProviderSource::runtime, trap};
+        binding.decision = loader::BindingDecision::bound;
+        binding.type = 7;
+        binding.value = trap;
+        binding.target = slot;
+        PreparedStartup startup;
+        startup.entry = {.rip = entry, .rsp = 0x4000, .rax = 0xabcdef};
+        startup.targets = {{trap, &binding}};
+        startup.atexit = AtexitSite{trap, {}, 0};
+        auto& site = *startup.atexit;
+        site.normal_exit = true;
+        site.landing = 0x5100;
+        site.allocation_limit = test == Case::overflow_success ? 65 : 64;
+
+        // UD2 makes any failed guest assertion visible as a CPU fault. Each
+        // callback checks its own LIFO position before incrementing the marker.
+        auto check_marker = [](uint8_t expected) {
+            return Bytes{0x80, 0x3c, 0x25, 0, 0x21, 0, 0, expected, // cmp byte [0x2100], expected
+                         0x74, 2, 0x0f, 0x0b};                    // je ok, ud2
+        };
+        auto pc = entry;
+        for (unsigned i = 0; i < count; ++i) {
+            const uint64_t callback = 0x1800 + 24 * i;
+            const auto argument = callback + (test == Case::callback && !i ? 24 : 0);
+            Bytes call{0xbf, uint8_t(argument), uint8_t(argument >> 8), 0, 0, // mov edi,callback
+                       0xff, 0x14, 0x25, 0, 0x20, 0, 0};                      // call [0x2000]
+            site.calls.emplace_back(pc + call.size() + (test == Case::stack && !i), callback);
+            // Registration 65 fails when storage cannot grow. Its callback
+            // must never execute, and all earlier registrations must survive.
+            const bool failed = i == site.allocation_limit;
+            call.insert(call.end(), {0x83, 0xf8, uint8_t(failed ? 0xff : 0), // cmp eax,-1 or 0
+                                     0x74, 2, 0x0f, 0x0b});
+            engine->write(pc, call);
+            pc += call.size();
+            auto body = check_marker(uint8_t(site.allocation_limit - 1 - i));
+            body.insert(body.end(), {0xfe, 0x04, 0x25, 0, 0x21, 0, 0, 0xc3}); // inc byte [0x2100], ret
+            engine->write(callback, failed ? Bytes{0x0f, 0x0b} : body);
+        }
+        auto no_callbacks_yet = check_marker(0);
+        engine->write(pc, no_callbacks_yet);
+        site.stop_pc = pc + no_callbacks_yet.size();
+        engine->write(site.stop_pc, Bytes{0x0f, 0x0b});
+        if (test == Case::guard) site.guard = site.calls[63].second;
+
+        Result result;
+        run_prepared(*engine, startup, result, limits,
+                     std::chrono::steady_clock::now() + std::chrono::seconds(1));
+        std::array<uint8_t, 1> marker{};
+        engine->read(0x2100, marker);
+        require(marker[0] == result.callbacks_run, "guest callback count mismatch");
+        return result;
+    };
+    auto success = [&] {
+        auto result = run(Case::valid);
+        require(result.reason == "normal_exit" && result.atexit_returns == 65 &&
+                result.callbacks_run == 64, "atexit return or callback order");
+    };
+    success();
+    auto overflow = run(Case::overflow_success);
+    require(overflow.reason == "normal_exit" && overflow.callbacks_run == 65,
+            "dynamic registration failed");
+    for (auto test : {Case::callback, Case::stack, Case::opcode}) {
+        auto rejected = run(test);
+        require(rejected.reason == "invalid_atexit_call" && !rejected.atexit_returns &&
+                !rejected.callbacks_run && rejected.exit.state.rax == 0xabcdef &&
+                rejected.exit.state.rsp == 0x3ff8, "invalid atexit call changed state");
+    }
+    auto guarded = run(Case::guard);
+    require(guarded.reason == "guarded_exit_callback" && guarded.atexit_returns == 65 &&
+            !guarded.callbacks_run, "guarded callback executed");
+    auto limited = run(Case::valid, {.max_dispatches = 2});
+    require(limited.reason == "dispatch_limit" && limited.atexit_returns == 1 &&
+            !limited.callbacks_run, "atexit ran a callback at budget exhaustion");
+    std::stop_source stop;
+    stop.request_stop();
+    auto cancelled = run(Case::valid, {.cancel = stop.get_token()});
+    require(cancelled.reason == "cancelled" && !cancelled.executed &&
+            !cancelled.callbacks_run, "cancelled atexit ran");
+    success();
+}
+
 int main(int argc, char** argv) {
     require(argc == 2, "expected generated C ELF");
     auto elf = fixture(argv[1]);
@@ -225,6 +322,7 @@ int main(int argc, char** argv) {
     auto first = run();
     if (first.reason == "unicorn_host_cache_unavailable") return 77;
     init_env_checks();
+    atexit_checks();
     boundary(first, service, "service_boundary", "one");
     auto other = options;
     other.providers.front().identity.module = "two";

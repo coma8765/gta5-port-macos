@@ -1,3 +1,4 @@
+#include "services/libc_binding.hpp"
 #include "services/init_env.hpp"
 
 #include <array>
@@ -5,20 +6,7 @@
 
 namespace ps5::services {
 bool init_env_binding(const loader::Binding& b, uint64_t trap_pc) {
-    // Local module/library indices belong to the importer. Match both full
-    // identities after the loader has qualified those indices.
-    auto local = [](char c) { return c >= 'A' && c <= 'Z'; };
-    auto matches = [&](const loader::SymbolIdentity& id) {
-        return id.module == "libc.prx" && id.abi == 0x209 && id.version == "257/1" &&
-               id.kind == loader::SymbolKind::function && id.identifier == b.symbol;
-    };
-    return b.type == 7 && !b.addend && !b.deferred && b.value == trap_pc &&
-           b.decision == loader::BindingDecision::bound && b.selected &&
-           b.selected->source == loader::ProviderSource::runtime &&
-           b.selected->address == trap_pc && b.symbol.size() == 15 &&
-           b.symbol.starts_with("bzQExy189ZI#") && local(b.symbol[12]) &&
-           b.symbol[13] == '#' && local(b.symbol[14]) &&
-           matches(b.required) && matches(b.selected->identity);
+    return libc_function_binding(b, trap_pc, "bzQExy189ZI");
 }
 
 bool init_env(cpu::GuestMemory& memory, const cpu::Registers& regs, uint64_t slot,

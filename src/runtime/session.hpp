@@ -1,6 +1,7 @@
 #pragma once
 #include "ps5/cpu.hpp"
 #include "services/read.hpp"
+#include "services/atexit.hpp"
 
 #include <functional>
 #include <optional>
@@ -14,6 +15,7 @@ using Submit = std::function<int(const gpu::Triangle&, float)>;
 using Flip = std::function<int(unsigned)>;
 
 struct PreparedStartup;
+struct AtexitSite;
 
 struct Trap {
     uint64_t pc, resume_pc;
@@ -42,6 +44,10 @@ class Session {
     struct InitEnvSite { uint64_t pc, slot, return_pc; };
     std::optional<InitEnvSite> init_env;
     bool returned{};
+    services::ExitHandlers handlers;
+    unsigned registrations{}, invoked{};
+    Event finish_exit(Event, const AtexitSite&);
+    Event run_init_env(std::span<const Trap>);
 
 public:
     Session(cpu::Engine&, std::span<const unsigned> threads, uint64_t quantum,
@@ -54,7 +60,9 @@ public:
     int dispatch_draw(Trap submit_site, Trap flip_site, const Submit&, const Flip&);
     void register_read(Trap);
     void register_init_env(const PreparedStartup&);
-    Event run_entry(std::span<const Trap>);
+    Event run_entry(std::span<const Trap>, const PreparedStartup&);
+    unsigned atexit_returns() const { return registrations; }
+    unsigned callbacks_run() const { return invoked; }
     bool init_env_returned() const { return returned; }
     void preopen(uint64_t handle, std::vector<uint8_t> data);
     Event run_services(uint64_t stop = 0);
