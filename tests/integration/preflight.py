@@ -47,13 +47,13 @@ def check(source):
         require(type(b["addend"]) is int and -(1 << 63) <= b["addend"] < (1 << 63), "signed addend")
         if b["type"] == 8:
             require(b["decision"] == "relative" and b["required"] is None and b["selected"] is None
-                    and not b["missing_evidence"], "relative identity")
+                    and b["missing_evidence"] is None, "relative identity")
         elif b["reason"] == "unresolved_symbol":
             identity = doc["required_identities"][b["required"]]
             require(identity["identifier"] == b["symbol"] and b["symbol"]
                     and b["selected"] is None and not b["provider"], "unresolved provider")
             unknown = {k for k in ("module", "abi", "version", "kind") if identity[k] is None}
-            require(set(b["missing_evidence"]) == unknown | {"provider"}, "missing evidence")
+            require(set(doc["evidence_sets"][b["missing_evidence"]]) == unknown | {"provider"}, "missing evidence")
     for module in doc["modules"]:
         counts = Counter(str(b["type"]) for b in doc["bindings"] if b["module"] == module["name"])
         require(dict(counts) == module["relocation_counts"], "incomplete bindings")

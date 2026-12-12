@@ -178,14 +178,18 @@ struct Table {
     }
 };
 
-void binding(Json& j, const loader::Binding& b, Table& required, Table& selected) {
+struct BindingTables {
+    Table required, selected, evidence;
+};
+
+void binding(Json& j, const loader::Binding& b, BindingTables& tables) {
     j << R"({"module":)"; j.quote(b.module);
     j << R"(,"symbol":)"; j.quote(b.symbol);
     j << R"(,"provider":)"; j.quote(b.provider);
     j << R"(,"reason":)"; j.quote(b.reason);
-    j << R"(,"offset":)" << b.offset << R"(,"target":)";
-    if (b.reason == "relocation_target_overflow") j << "null";
-    else j << b.target;
+    if (b.reason == "relocation_target_overflow")
+        j << R"(,"target":null,"offset":)" << b.offset;
+    else j << R"(,"target":)" << b.target;
     j << R"(,"type":)" << b.type
       << R"(,"value":)" << b.value << R"(,"deferred":)" << (b.deferred ? "true" : "false")
       << R"(,"addend":)" << std::to_string(b.addend) << R"(,"decision":)";
@@ -195,7 +199,7 @@ void binding(Json& j, const loader::Binding& b, Table& required, Table& selected
     else {
         Json row;
         identity(row, b.required);
-        j << required.intern(std::move(row));
+        j << tables.required.intern(std::move(row));
     }
     j << R"(,"selected":)";
     if (b.selected) {
@@ -205,21 +209,23 @@ void binding(Json& j, const loader::Binding& b, Table& required, Table& selected
         row << R"(,"address":)" << b.selected->address << R"(,"identity":)";
         identity(row, b.selected->identity);
         row << "}";
-        j << selected.intern(std::move(row));
+        j << tables.selected.intern(std::move(row));
     } else j << "null";
 
     // Unknown qualifiers are evidence gaps for unresolved lookups, not
     // additional constraints on successful unversioned ELF bindings.
-    std::vector<std::string> missing;
+    j << R"(,"missing_evidence":)";
     if (b.reason == "unresolved_symbol") {
-        missing.emplace_back("provider");
+        std::vector<std::string> missing{"provider"};
         if (b.required.identifier.empty()) missing.emplace_back("identifier");
         if (!b.required.module) missing.emplace_back("module");
         if (!b.required.abi) missing.emplace_back("abi");
         if (!b.required.version) missing.emplace_back("version");
         if (b.required.kind == loader::SymbolKind::unknown) missing.emplace_back("kind");
-    }
-    j << R"(,"missing_evidence":)"; j.names(missing);
+        Json row;
+        row.names(missing);
+        j << tables.evidence.intern(std::move(row));
+    } else j << "null";
     j << "}";
 }
 
@@ -244,15 +250,16 @@ void check(Json& j, const content::Tree& tree, const std::string& entry) {
     j << R"(,"bindings":)";
     // Both lists index bindings in loader order, preserving repeated symbols
     // without duplicating records against the report size limit.
-    Table required, selected;
+    BindingTables tables;
     std::vector<size_t> startup, deferred;
     size_t index = 0;
     j.array(plan.bindings, [&](const loader::Binding& b) {
         (b.deferred ? deferred : startup).push_back(index++);
-        binding(j, b, required, selected);
+        binding(j, b, tables);
     });
-    j << R"(,"required_identities":)"; required.emit(j);
-    j << R"(,"selected_providers":)"; selected.emit(j);
+    j << R"(,"required_identities":)"; tables.required.emit(j);
+    j << R"(,"selected_providers":)"; tables.selected.emit(j);
+    j << R"(,"evidence_sets":)"; tables.evidence.emit(j);
     j << R"(,"startup_writes":)";
     j.array(startup, [&](size_t i) { j << i; });
     j << R"(,"deferred_calls":)";
