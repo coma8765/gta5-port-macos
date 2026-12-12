@@ -12,9 +12,11 @@ vertex Vertex triangle(uint id [[vertex_id]]) {
     float2 uv = float2(id == 1, id == 2);
     return {float4(uv.x * 2 - 1, 1 - uv.y * 2, 0, 1), uv};
 }
-fragment float4 textured(Vertex in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
+fragment float4 textured(Vertex in [[stage_in]], texture2d<float> tex [[texture(0)]],
+                         constant float& gain [[buffer(0)]]) {
     constexpr sampler nearest(coord::normalized, filter::nearest);
-    return tex.sample(nearest, in.uv);
+    float4 color = tex.sample(nearest, in.uv);
+    return float4(color.rgb * gain, color.a);
 }
 )";
 
@@ -23,7 +25,7 @@ static int failure(const char* stage, NSError* error = nil) {
     return 1;
 }
 
-int render(const Triangle& state, unsigned side, std::span<uint8_t> clear,
+int render(const Triangle& state, float gain, unsigned side, std::span<uint8_t> clear,
            std::span<uint8_t> frame) {
     @autoreleasepool {
         auto device = MTLCreateSystemDefaultDevice();
@@ -77,6 +79,7 @@ int render(const Triangle& state, unsigned side, std::span<uint8_t> clear,
             if (draw) {
                 [encoder setRenderPipelineState:pipeline];
                 [encoder setFragmentTexture:tex atIndex:0];
+                [encoder setFragmentBytes:&gain length:sizeof(gain) atIndex:0];
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:state.count];
             }
             [encoder endEncoding];

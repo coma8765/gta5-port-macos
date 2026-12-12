@@ -103,12 +103,6 @@ std::vector<Packet> inspect(Submission input) {
     return stream;
 }
 
-Move literal_move(std::span<const Word> code) {
-    if (code.size() < 2) throw Error{"truncated_shader", 0};
-    if ((code[0] & 0xfe01ffff) != 0x7e0002ff) throw Error{"unsupported_shader", 0};
-    return {(code[0] >> 17) & 0xff, code[1]};
-}
-
 Triangle decode_triangle(Submission input) {
     auto stream = packets(input.words);
     const Memory memory(input.snapshots);
