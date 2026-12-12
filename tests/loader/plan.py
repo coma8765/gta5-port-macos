@@ -46,13 +46,15 @@ def make_calls(root, llvm):
         work: ret
         fixture_error: ret
     """)
-    assemble(root, llvm, "eboot.bin", """
+    caller = """
         .text
         .global _start
         _start:
             call work@PLT
             ret
-    """, "-pie", "-z", "now", "libfixture.so")
+    """
+    assemble(root, llvm, "eboot.bin", caller, "-pie", "-z", "now", "libfixture.so")
+    assemble(root, llvm, "lazy", caller, "-pie", "-z", "lazy", "libfixture.so")
 
 
 def first_symbol_info(data):

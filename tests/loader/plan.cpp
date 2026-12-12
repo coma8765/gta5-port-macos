@@ -406,6 +406,42 @@ static void check_typed_calls(const fs::path& root) {
     check_word(memory, 0x8033c8, 0x12d6); // original PLT trampoline
 }
 
+static void check_console_lazy(const fs::path& root) {
+    Files files{{"eboot.bin", load(root/"calls/lazy")},
+                {"libfixture.so", load(root/"calls/libfixture.so")}};
+    auto& bytes = files.at("eboot.bin");
+    bytes.at(16) = 0x10;
+    bytes.at(17) = 0xfe;
+    auto p = build(files, {});
+    check(p.modules.size() == 2 && p.blockers.empty() && p.bindings.size() == 1);
+    const auto& b = p.bindings.front();
+    check(b.symbol == "work" && b.type == 7 && b.decision == BindingDecision::deferred);
+    check(b.deferred && b.reason == "insufficient_import_evidence");
+    check(!b.selected && b.provider.empty() && b.value == 0);
+
+    // The same SONAME and symbol point to an object. Missing qualifiers
+    // cannot erase the independent JUMP_SLOT function requirement.
+    files.at("libfixture.so") = load(root/"calls/object.so");
+    auto conflict = build(files, {});
+    check(conflict.modules.size() == 2 && conflict.bindings.size() == 1);
+    check(conflict.blockers == Names{"eboot.bin:incompatible_callable:7:work"});
+    rejected(conflict.bindings.front(), "incompatible_callable");
+
+    // Runtime offers with incomplete import evidence still undergo validation.
+    files.erase("libfixture.so");
+    bytes = load(root/"lazy");
+    bytes.at(16) = 0x10;
+    bytes.at(17) = 0xfe;
+    Provider fn{{"audio", 0, "1", SymbolKind::function, "work"}, ProviderSource::runtime, 0x12340000};
+    rejected(build(files, LinkOptions{{fn, fn}, {}}).bindings.at(0), "ambiguous_provider");
+    SymbolIdentity partial{"video", 0, {}, SymbolKind::function, "work"};
+    rejected(typed(files, partial, {fn}).bindings.at(0), "module_mismatch");
+    fn.address = 1ull << 47;
+    rejected(build(files, LinkOptions{{fn}, {}}).bindings.at(0), "invalid_provider_address");
+    fn.source = ProviderSource::guest;
+    rejected(build(files, LinkOptions{{fn}, {}}).bindings.at(0), "invalid_provider_source");
+}
+
 static void check_console_imports(const fs::path& root) {
     // Give a generated PIE the console ELF type. Keep its ordinary dynamic
     // symbols, so there is no implicit module or version evidence.
@@ -493,6 +529,7 @@ int main(int argc, char** argv) {
     check_pointer(extra);
     check_typed_calls(extra);
     check_typed_data(extra);
+    check_console_lazy(extra);
     check_console_imports(extra);
     check_calls(extra/"calls");
     check_weak(extra/"calls");

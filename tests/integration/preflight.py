@@ -39,8 +39,16 @@ def check(source):
     require(doc["startup_writes"] == [i for i, b in enumerate(bindings) if not b["deferred"]]
             and doc["deferred_calls"] == [i for i, b in enumerate(bindings) if b["deferred"]],
             "incomplete relocation partition")
+    if "diagnostics" in doc:
+        for identity in doc["required_identities"]:
+            index = identity["evidence"]
+            require(type(index) is int and 0 <= index < len(doc["provenance"]), "provenance index")
+            identity["evidence"] = doc["provenance"][index]
     for b in bindings:
         if "diagnostics" in doc:
+            if b["deferred"]:
+                require("policy" not in b, "duplicate deferred policy")
+                b["policy"] = doc["deferred_policy"]
             index = b["diagnostic"]
             require(type(index) is int and 0 <= index < len(doc["diagnostics"]), "diagnostic index")
             row = doc["diagnostics"][index]

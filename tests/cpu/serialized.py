@@ -112,10 +112,21 @@ def qualify(build):
             pattern = "^(" + "|".join(map(re.escape, sorted(CONTROLS))) + ")$"
             run = subprocess.run(["ctest", "--test-dir", build, "-R", pattern, "--output-junit", path],
                                  stdout=sys.stderr, timeout=120)
-            checks = {case.attrib["name"]: case.attrib["status"]
-                      for case in ET.parse(path).iter("testcase")}
+            checks = {}
+            for case in ET.parse(path).iter("testcase"):
+                status = case.attrib["status"]
+                if case.find("failure") is not None or case.find("error") is not None:
+                    status = "fail"
+                elif status == "run" and case.find("skipped") is not None:
+                    status = "skipped"
+                checks[case.attrib["name"]] = status
         result["controls"] = checks
-        if run.returncode or any(s not in ("run", "notrun", "disabled", "skipped") for s in checks.values()):
+        # CTest also returns 8 for a registered executable that was never built.
+        # Only excuse that exit when the report accounts for every control.
+        missing_binary = (run.returncode == 8 and checks.keys() == CONTROLS
+                          and "notrun" in checks.values())
+        if ((run.returncode and not missing_binary)
+                or any(s not in ("run", "notrun", "disabled", "skipped") for s in checks.values())):
             result.update(status="fail", reason="control_failed")
             return result
         if checks.keys() != CONTROLS or any(s != "run" for s in checks.values()):
@@ -127,7 +138,8 @@ def qualify(build):
             result["real_time"] = ("within_target" if worst <= 10 else "profile_and_retest"
                                    if worst <= 16.67 else "over_budget")
     except (FileNotFoundError, PermissionError):
-        pass
+        if result["last_stage"] == "configuration_checked":
+            result.update(status="fail", reason="qualification_failed")
     except (subprocess.SubprocessError, ValueError, KeyError, TypeError, ET.ParseError, OSError):
         result.update(status="fail", reason="qualification_failed")
     return result

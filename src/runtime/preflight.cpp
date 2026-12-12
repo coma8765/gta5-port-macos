@@ -229,7 +229,25 @@ string_view decision(loader::BindingDecision d) {
     throw std::runtime_error("invalid_binding_decision");
 }
 
-void identity(Json& j, const loader::SymbolIdentity& id, const loader::Binding* requirement = nullptr) {
+// Map keys own the serialized objects. Their addresses are stable across
+// insertions, so the report can emit each object once in first-use order.
+struct Table {
+    std::map<std::string, size_t> indices;
+    std::vector<string_view> rows;
+
+    size_t intern(Json row) {
+        auto [it, inserted] = indices.try_emplace(std::move(row.data), rows.size());
+        if (inserted) rows.push_back(it->first);
+        return it->second;
+    }
+
+    void emit(Json& j) const {
+        j.array(rows, [&](string_view row) { j << row; });
+    }
+};
+
+void identity(Json& j, const loader::SymbolIdentity& id,
+              const loader::Binding* requirement = nullptr, Table* provenance = nullptr) {
     j << R"({"identifier":)";
     if (id.identifier.empty()) j << "null";
     else j.quote(id.identifier);
@@ -250,47 +268,34 @@ void identity(Json& j, const loader::SymbolIdentity& id, const loader::Binding* 
     }
     if (requirement) {
         j << R"(,"symbol_index":)" << requirement->symbol_index;
-        j << R"(,"evidence":{"identifier":)" << (id.identifier.empty() ? "null" : R"("dynsym")");
-        j << R"(,"abi":)" << (id.abi ? R"("e_ident")" : "null");
-        j << R"(,"module":)" << (id.module ? R"("import_descriptor")" : "null");
-        j << R"(,"version":)" << (id.version ? R"("import_descriptor")" : "null");
-        j << R"(,"kind":)";
-        if (requirement->kind_evidence.empty()) j << "null";
-        else j.quote(requirement->kind_evidence);
-        j << "}";
+        Json fields;
+        fields << R"({"identifier":)" << (id.identifier.empty() ? "null" : R"("dynsym")");
+        fields << R"(,"abi":)" << (id.abi ? R"("e_ident")" : "null");
+        fields << R"(,"module":)" << (id.module ? R"("import_descriptor")" : "null");
+        fields << R"(,"version":)" << (id.version ? R"("import_descriptor")" : "null");
+        fields << R"(,"kind":)";
+        if (requirement->kind_evidence.empty()) fields << "null";
+        else fields.quote(requirement->kind_evidence);
+        fields << "}";
+        j << R"(,"evidence":)";
+        if (provenance) j << provenance->intern(std::move(fields));
+        else j << fields.data;
     }
     j << "}";
 }
 
-// Map keys own the serialized objects. Their addresses are stable across
-// insertions, so the report can emit each object once in first-use order.
-struct Table {
-    std::map<std::string, size_t> indices;
-    std::vector<string_view> rows;
-
-    size_t intern(Json row) {
-        auto [it, inserted] = indices.try_emplace(std::move(row.data), rows.size());
-        if (inserted) rows.push_back(it->first);
-        return it->second;
-    }
-
-    void emit(Json& j) const {
-        j.array(rows, [&](string_view row) { j << row; });
-    }
-};
-
 struct BindingTables {
-    Table required, selected, evidence, diagnostics;
+    Table required, selected, evidence, diagnostics, provenance;
 };
 
-void diagnostic(Json& j, const loader::Binding& b, BindingTables& tables) {
+void diagnostic(Json& j, const loader::Binding& b, BindingTables& tables, bool compact) {
     j << R"("decision":)";
     j.quote(decision(b.decision));
     j << R"(,"required":)";
     if (b.type == 8) j << "null"; // Relative writes need no symbol.
     else {
         Json row;
-        identity(row, b.required, &b);
+        identity(row, b.required, &b, compact ? &tables.provenance : nullptr);
         j << tables.required.intern(std::move(row));
     }
     j << R"(,"selected":)";
@@ -331,7 +336,7 @@ void binding(Json& j, const loader::Binding& b, BindingTables& tables, BindingFo
     j << R"(,"symbol":)"; j.quote(b.symbol);
     j << R"(,"provider":)"; j.quote(b.provider);
     j << R"(,"reason":)"; j.quote(b.reason);
-    if (b.deferred) j << R"(,"policy":"stop_before_use")";
+    if (b.deferred && format == BindingFormat::full) j << R"(,"policy":"stop_before_use")";
     if (b.reason == "relocation_target_overflow")
         j << R"(,"target":null,"offset":)" << b.offset;
     else j << R"(,"target":)" << b.target;
@@ -342,11 +347,11 @@ void binding(Json& j, const loader::Binding& b, BindingTables& tables, BindingFo
         Json row;
         row << "{";
         if (format == BindingFormat::shared_addend) addend(row, b);
-        diagnostic(row, b, tables);
+        diagnostic(row, b, tables, true);
         row << "}";
         j << R"("diagnostic":)" << tables.diagnostics.intern(std::move(row));
     } else {
-        diagnostic(j, b, tables);
+        diagnostic(j, b, tables, false);
     }
     j << "}";
 }
@@ -369,6 +374,8 @@ void bindings(Json& j, const loader::Plan& plan, BindingFormat format) {
     j << R"(,"deferred_calls":)";
     j.array(deferred, [&](size_t i) { j << i; });
     if (format != BindingFormat::full) {
+        j << R"(,"provenance":)"; tables.provenance.emit(j);
+        if (!deferred.empty()) j << R"(,"deferred_policy":"stop_before_use")";
         j << R"(,"diagnostics":)";
         tables.diagnostics.emit(j);
     }
