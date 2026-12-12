@@ -114,7 +114,7 @@ int main(int argc, char** argv) try {
     // no transition to the next constructor or entry once that budget ends.
     auto limited = bounded({}, {.max_dispatches = 2});
     require(limited.in_initializer && limited.stage == "initializer" &&
-            limited.reason == "dispatch_limit" && limited.dispatches == 2 &&
+            limited.module == "first.so" && limited.reason == "dispatch_limit" && limited.dispatches == 2 &&
             limited.exit.state.rip == 0x70000000, "lost constructor stop state");
     files["first.so"] = load(root / "early.so");
     auto early = bounded();
@@ -124,6 +124,11 @@ int main(int argc, char** argv) try {
             "lost dependency initializer trap");
     files["main"] = load(root / "main");
     files["first.so"] = load(root / "trap.so");
+    auto fault = bounded();
+    require(fault.executed && fault.in_initializer && fault.stage == "initializer" &&
+            fault.reason == "unknown_service" && fault.module == "first.so" &&
+            fault.exit.reason == cpu::Reason::fault && fault.target.empty(),
+            "initializer fault attributed to main");
     rejects("initializer_failed:unknown_service");
     files["main"] = load(root / "invalid");
     rejects("invalid_initializer");
@@ -148,6 +153,14 @@ int main(int argc, char** argv) try {
     };
     for (auto name : {"relative-function", "direct-function", "direct-alias"})
         require(launch(name, 0x802006).rax == 42, "local initializer did not run exactly once");
+    // The last main array slot calls b.so. Its owner must not leak into
+    // a subsequent unregistered trap at the main entry.
+    files["main"] = load(root / "two");
+    auto entry_fault = bounded();
+    require(entry_fault.executed && !entry_fault.in_initializer &&
+            entry_fault.stage == "execution" && entry_fault.module == "main" &&
+            entry_fault.exit.trap_pc == 0x802006 && entry_fault.exit.state.rax == 42 &&
+            entry_fault.reason == "unknown_service", "entry attributed to initializer owner");
     auto two = launch("two", 0x802006);
     require(two.rax == 42 && two.fs == 0x60003000 && pointer(two.fs) == 0x8051f0,
             "wrong TLS placement, relocation or initializer order");

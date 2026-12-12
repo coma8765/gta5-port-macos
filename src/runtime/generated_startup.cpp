@@ -59,13 +59,13 @@ uint64_t arguments(cpu::Engine& engine, std::span<const std::string> argv, uint6
     return sp;
 }
 
-std::vector<uint64_t> constructors(cpu::Engine& engine, const loader::Plan& plan) {
+std::vector<Constructor> constructors(cpu::Engine& engine, const loader::Plan& plan) {
     std::map<std::string_view, const loader::Mapping*> images;
     std::map<uint64_t, const loader::Binding*> writes;
     for (const auto& image : plan.modules) images.emplace(image.name, &image);
     for (const auto& b : plan.bindings) writes.emplace(b.target, &b);
 
-    std::vector<uint64_t> calls;
+    std::vector<Constructor> calls;
     auto append = [&](const loader::Mapping& owner, uint64_t address) {
         require(calls.size() < 128, "initializer_limit");
         require(std::ranges::any_of(owner.module.segments, [&](auto s) {
@@ -84,7 +84,7 @@ std::vector<uint64_t> constructors(cpu::Engine& engine, const loader::Plan& plan
                 return owner.callable(name) == address;
             }), "invalid_initializer");
         }
-        calls.push_back(address);
+        calls.push_back({address, owner.name});
     };
     for (const auto& name : plan.initialization) {
         const auto& image = *images.at(name);
