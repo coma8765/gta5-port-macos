@@ -167,7 +167,7 @@ Report preflight(const std::filesystem::path& source, Request request) {
         j << R"({"schema_version":1,"executed":false,"descriptor":)";
         descriptor(j, app);
         if (request == Request::inspect)
-            j << R"(,"track":"inspect","status":"identified","last_stage":"identified")";
+            j << R"(,"track":"inspect","status":"pass","reason":"ok","last_stage":"identified")";
         else {
             j << R"(,"track":"check")";
             check(j, *tree, app.entry);
@@ -181,7 +181,9 @@ Report preflight(const std::filesystem::path& source, Request request) {
             reason.find_first_not_of("abcdefghijklmnopqrstuvwxyz_0123456789") != reason.npos)
             reason = "preflight_failed";
         Json j;
-        j << R"({"schema_version":1,"executed":false,"status":"error","last_stage":)";
+        j << R"({"schema_version":1,"executed":false,"status":"fail","track":)";
+        j.quote(request == Request::inspect ? "inspect" : "check");
+        j << R"(,"last_stage":)";
         j.quote(stage);
         j << R"(,"reason":)"; j.quote(reason);
         j << "}";

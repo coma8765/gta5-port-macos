@@ -1,6 +1,6 @@
 # PS5 platform experiments for macOS
 
-Step 1 of the [platform plan](docs/plan/ps5-macos-platform/PLAN.md) measures CPU candidates, checks an offline graphics submission and inspects startup dependencies. Only original synthetic programs execute. The inspection tool has no path to a CPU worker.
+The [platform plan](docs/plan/ps5-macos-platform/PLAN.md) now has a read-only application tree, a static process planner, a synthetic Unicorn runtime and offline Metal tests. Only generated guests execute. The private compatibility fixture remains blocked.
 
 ## Build and test
 
@@ -23,7 +23,26 @@ With the prerequisites installed, the default suite needs no network, game files
 * **Public graphics capture** — `cmake --build build --target gpu_capture` fetches and verifies the optional pinned public input. See [C1 evidence](experiments/gpu/README.md) for the register and shader checks.
 * **Read-only startup inspection** — `build/ps5_startup build/fixtures/B` prints the inventory. To check the specific image from the plan, configure with `cmake -S . -B build -DPS5_PRIVATE_IMAGE="$SOURCE"` using its absolute path, then run `ctest --test-dir build -R private_inventory -V`. Clear the cached path with `cmake -S . -B build -UPS5_PRIVATE_IMAGE`. The opt-in check verifies the image digest before and after inspection. A passing regression means the expected inventory and blocker were observed.
 
-The image subset accepts a contiguous PFS extent, stored or zlib PFSC blocks and initialized, contiguous exFAT root files with ASCII names spanning one or more filename records. Dependency lookup uses exact sibling names only. Missing files in that search scope may exist elsewhere in an application. The `relocation_blocker` field identifies the first module and unsupported relocation type encountered in the dependency walk. The loader supports a limited set of readable records, with no decryption or execution of private modules.
+## Step 2 and the parallel workstreams
+
+Use the same commands with an application directory or a readable PFS image. The old `ps5_startup` probe remains available for the original root-level regression.
+
+```sh
+build/ps5run inspect build/fixtures/A --json
+build/ps5run check build/fixtures/B --json
+build/ps5run check "$SOURCE" --json > build/preflight.json
+ctest --test-dir build -R 'content|loader_plan|runtime|gpu' -V
+python3 tests/cpu/serialized.py build
+```
+
+`inspect` resolves metadata and the entry. `check` reports candidate paths, mappings, TLS, proposed initialization order, relocation writes and blockers. A zero exit means the report completed. Check the JSON status for launch readiness. Every check includes `backend_unqualified` because the CPU path is restricted to generated fixtures. Run the full optional appendix regression with `ctest --test-dir build -L private -V` after setting `PS5_PRIVATE_IMAGE`.
+
+* **Content** supports unsigned D32 PFS direct and contiguous extents, stored and zlib PFSC blocks with an eight-block cache, and nested exFAT with contiguous and FAT-linked data. Paths are exact relative UTF-8 with ASCII case aliases rejected. Non-ASCII normalization and exFAT upcase table matching are outside this subset. Images are held in memory up to 256 MiB, logical volumes up to 4 GiB and individual reads up to 64 MiB. No mount or extraction is required.
+* **Loader** plans unversioned x86-64 ELF relocations of types 1, 6, 7 and 8. A similar filename never grants a binding. Unsupported wrappers stay opaque. Initialization order is a plan only. Deferred calls have no executable thunks.
+* **Session** compares independent raw and mapped A → B → A runs with a fresh engine per session. The two-instruction dispatch budget forces context yields. The synthetic ABI uses one-page segments, INT3 service exits and a fixture-specific call target. No general game launcher is enabled.
+* **Graphics** verifies the C1 structure separately from the synthetic draw. The offscreen Metal test uses original register data, a 2×2 texture and hand-written shaders. It checks the clear, blending and fence order. Live graphics, shader translation and backend selection remain open.
+
+See the [integration evidence](docs/plan/ps5-macos-platform/STEP2.md) for results and remaining blockers.
 
 [Experiment results](docs/plan/ps5-macos-platform/result.schema.json) distinguish an observed failure from a blocked test. Keep build products, local reports and captures out of Git and published artifacts.
 

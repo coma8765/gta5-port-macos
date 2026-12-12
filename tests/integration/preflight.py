@@ -5,6 +5,10 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "content"))
+from parity import pack
 
 executable, root = sys.argv[1], Path(sys.argv[2])
 expected = json.loads((Path(__file__).resolve().parents[2] / "tools/fixtures/expected.json").read_text())
@@ -27,7 +31,7 @@ def report(command, source, code=0):
 
 def check(source):
     info = report("inspect", source)
-    require(info["status"] == "identified" and "modules" not in info, "inspect scope")
+    require(info["status"] == "pass" and "modules" not in info, "inspect scope")
     doc = report("check", source)
     require(info["descriptor"] == doc["descriptor"], "descriptor changed")
     require(doc["status"] == "blocked" and doc["blockers"][-1] == "backend_unqualified"
@@ -50,6 +54,10 @@ def check(source):
 
 for name in ("A", "B"):
     doc = check(root / name)
+    with tempfile.TemporaryDirectory() as scratch:
+        image = Path(scratch) / "application.dat"
+        image.write_bytes(pack(root / name, reverse=True))
+        require(check(image) == doc, "image and directory plans differ")
     spec = expected[name]
     main = doc["modules"][0]
     require(doc["descriptor"]["test_nids"] == spec["calls"], "fixture metadata")
@@ -70,7 +78,7 @@ for name in ("A", "B"):
                 and binding["target"] >= spec["bias"] and binding["value"] == binding["target"] + 8,
                 "relative write")
 
-require(report("inspect", root / "absent", 1)["status"] == "error", "missing input")
+require(report("inspect", root / "absent", 1)["status"] == "fail", "missing input")
 
 
 def verify_image(source):
@@ -96,11 +104,19 @@ def appendix(source):
         for key, value in fields.items():
             require(main[key] == value, f"appendix {key}")
         require(len(main["segments"]) == 5 and len(main["dependencies"]) == 17, "appendix layout")
-        require(any(c["dependency"] == "libSceAgcDriver.prx"
-                    and c["path"] == "fakelib/libSceAgcDriver.sprx"
-                    and not c["selected"] and c["reason"] != "missing_dependency"
-                    for c in main["candidates"]), "alias candidate")
-        require(len(doc["blockers"]) > 1, "expected unresolved startup work")
+        candidates = {c["path"]: c for c in main["candidates"]}
+        require(Counter(c["reason"] for c in candidates.values()) == {
+            "missing_dependency": 14, "unsupported_wrapper": 2, "unsupported_library_type": 1
+        }, "candidate classification")
+        require(doc["reason"] == "eboot.bin:unsupported_wrapper:fakelib/libSceAgcDriver.sprx",
+                "first blocker")
+        libc = candidates["sce_module/libc.prx"]
+        require(libc["soname"] == "libc.prx" and libc["exports"] == 2922 and
+                libc["dependencies"] == ["libkernel.prx", "libSceLibcInternal.prx", "libSceSysmodule.prx"],
+                "candidate inventory")
+        require(Counter((b["reason"], b["deferred"]) for b in doc["bindings"]) == {
+            ("", False): 2812, ("unresolved_symbol", False): 5, ("unresolved_symbol", True): 406
+        }, "binding decisions")
     finally:
         verify_image(source)
 

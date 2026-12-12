@@ -7,6 +7,13 @@ import subprocess
 import sys
 import tempfile
 
+# Reuse the signed probe's host capability check before Unicorn initializes its JIT.
+if len(sys.argv) == 5:
+    smoke = subprocess.run([sys.argv[4], "smoke"], timeout=5, stdout=subprocess.DEVNULL)
+    if smoke.returncode == 77:
+        sys.exit(77)
+    smoke.check_returncode()
+
 from unicorn import Uc, UC_ARCH_X86, UC_MODE_64, UC_HOOK_INTR, UC_PROT_READ, UC_PROT_EXEC
 from unicorn.x86_const import (UC_X86_REG_RSP, UC_X86_REG_EAX, UC_X86_REG_FS_BASE,
                                UC_X86_REG_RIP, UC_X86_REG_R11, UC_X86_REG_EDI)
