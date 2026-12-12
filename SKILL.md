@@ -6,4 +6,5 @@
 - After Codex finishes its work, check `git diff` for bugs, logic, and compliance with the plan.
 - Make anywork with ISOLATED tasks
 - Parallel work of codex, with pseudo mounts and parallel running it
-- Maximum emphasis on simplicity, architectural purity, and maintainability.
+- Maximum emphasis on simplicity, architectural purity, and maintainability
+- Any changes must suggested for me via Pull Request
