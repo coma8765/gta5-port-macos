@@ -16,7 +16,7 @@ struct Result {
     bool executed{};
     bool in_initializer{};
     bool init_env_returned{};
-    unsigned atexit_returns{}, callbacks_run{};
+    unsigned atexit_returns{}, callbacks_returned{};
     std::string stage{"preflight"}, module, target, reason;
     unsigned dispatches{};
     cpu::Exit exit{cpu::Reason::stopped, {}, {}};

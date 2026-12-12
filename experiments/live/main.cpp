@@ -49,7 +49,7 @@ void print(const ps5::runtime::LiveReport& report) {
               << R"({"schema_version":1,"track":"live","executed":)" << r.executed
               << R"(,"init_env_returned":)" << r.init_env_returned
               << R"(,"atexit_returns":)" << r.atexit_returns
-              << R"(,"callbacks_run":)" << r.callbacks_run
+              << R"(,"callbacks_returned":)" << r.callbacks_returned
               << R"(,"verified":)" << report.verified
               << R"(,"last_stage":)" << std::quoted(r.stage)
               << R"(,"reason":)" << std::quoted(reason)
