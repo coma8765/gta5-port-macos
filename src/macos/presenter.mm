@@ -8,7 +8,7 @@
 #include <memory>
 
 using namespace std::chrono_literals;
-using Clock = std::chrono::steady_clock;
+using presentation::Clock;
 
 static int failure(const char* reason, int status = 1) {
     std::cerr << reason << '\n';
@@ -44,10 +44,21 @@ static int show(NSWindow* window, CAMetalLayer* layer, id<MTLCommandQueue> queue
     // has a zero timestamp. Late callbacks never advance the next frame.
     auto presented = std::make_shared<std::atomic<bool>>(false);
     auto deadline = Clock::now() + 5s;
-    while (!presented->load()) {
-        if (!window.visible && !window.miniaturized) return failure("window_closed");
-        if (Clock::now() >= deadline) return failure("presentation_timeout");
+    // Allow only one outstanding command. A positive callback can come
+    // before completion, or from a previous completed refresh of this frame.
+    id<MTLCommandBuffer> command = nil;
+    using presentation::Action;
+    for (;;) {
         pump_events();
+        if (command.status == MTLCommandBufferStatusError) return failure("presentation_command");
+        bool pending = command && command.status != MTLCommandBufferStatusCompleted;
+        bool closed = !window.visible && !window.miniaturized;
+        bool shown = presented->load();
+        auto action = presentation::poll(Clock::now(), deadline, closed, pending, shown);
+        if (action == Action::closed) return failure("window_closed");
+        if (action == Action::timeout) return failure("presentation_timeout");
+        if (action == Action::credit) break;
+        if (action == Action::wait) continue;
         if (!(window.occlusionState & NSWindowOcclusionStateVisible)) continue;
         @autoreleasepool {
             layer.drawableSize = CGSizeMake(32, 32);
@@ -55,7 +66,7 @@ static int show(NSWindow* window, CAMetalLayer* layer, id<MTLCommandQueue> queue
             if (!drawable) continue;
             if (drawable.texture.width != 32 || drawable.texture.height != 32)
                 return failure("unexpected_drawable_size");
-            auto command = [queue commandBuffer];
+            command = [queue commandBuffer];
             auto copy = [command blitCommandEncoder];
             if (!copy) return failure("presentation_encoder");
             [copy copyFromBuffer:pixels sourceOffset:0 sourceBytesPerRow:128 sourceBytesPerImage:bgra.size()
@@ -67,9 +78,6 @@ static int show(NSWindow* window, CAMetalLayer* layer, id<MTLCommandQueue> queue
             }];
             [command presentDrawable:drawable];
             [command commit];
-            [command waitUntilCompleted];
-            if (command.status != MTLCommandBufferStatusCompleted)
-                return failure("presentation_command");
         }
     }
     title(number);
@@ -80,7 +88,7 @@ static int show(NSWindow* window, CAMetalLayer* layer, id<MTLCommandQueue> queue
     return 0;
 }
 
-int present_frames(std::span<const DisplayFrame> frames) {
+int with_window(const std::function<int(const Present&)>& run) {
     @autoreleasepool {
         auto device = MTLCreateSystemDefaultDevice();
         if (!device) return failure("no_metal_device", 77);
@@ -114,13 +122,15 @@ int present_frames(std::span<const DisplayFrame> frames) {
         [NSApp activate];
         [CATransaction flush];
 
-        int status = 0;
         unsigned count = 0;
-        for (auto& frame : frames) {
-            status = show(window, layer, queue, frame, ++count);
-            if (status) break;
+        @try {
+            return run([&](const DisplayFrame& frame) {
+                int rc = show(window, layer, queue, frame, count + 1);
+                if (!rc) ++count;
+                return rc;
+            });
+        } @finally {
+            [window close];
         }
-        [window close];
-        return status;
     }
 }

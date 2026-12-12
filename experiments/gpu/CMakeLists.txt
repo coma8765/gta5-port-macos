@@ -22,17 +22,17 @@ if(BUILD_TESTING)
             set(draw_dir "${CMAKE_BINARY_DIR}/draw")
             foreach(variant IN ITEMS A B)
                 set(base "${draw_dir}/draw${variant}")
-                add_custom_command(OUTPUT "${base}.bin"
+                add_custom_command(OUTPUT "${base}.bin" "${base}.inc"
                     COMMAND "${CMAKE_COMMAND}" -E make_directory "${draw_dir}"
                     COMMAND "${CMAKE_CXX_COMPILER}" -target x86_64-none-elf -c -DDRAW_${variant}
                         "${PROJECT_SOURCE_DIR}/tools/fixtures/draw.S" -o "${base}.o"
                     COMMAND "${CPU_OBJCOPY}" -O binary -j .text "${base}.o" "${base}.bin"
+                    COMMAND "${CMAKE_COMMAND}" -E chdir "${draw_dir}"
+                        /usr/bin/xxd -i "draw${variant}.bin" "draw${variant}.inc"
                     DEPENDS "${PROJECT_SOURCE_DIR}/tools/fixtures/draw.S" VERBATIM)
             endforeach()
-            add_custom_target(draw_fixtures DEPENDS "${draw_dir}/drawA.bin" "${draw_dir}/drawB.bin")
-            add_library(draw_guest STATIC guest.cpp)
-            add_dependencies(draw_guest draw_fixtures)
-            target_include_directories(draw_guest PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+            add_library(draw_guest STATIC guest.cpp "${draw_dir}/drawA.inc" "${draw_dir}/drawB.inc")
+            target_include_directories(draw_guest PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PRIVATE "${draw_dir}")
             target_link_libraries(draw_guest PUBLIC ps5_runtime ps5_gpu)
 
             add_executable(draw_test ../../tests/integration/draw.cpp)

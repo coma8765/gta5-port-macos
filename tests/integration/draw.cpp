@@ -1,23 +1,74 @@
 #include "guest.hpp"
+#include "macos/presenter.hpp"
 
+#include <bit>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
 
 using namespace ps5;
+using runtime::DrawGuest;
 
 static void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 
+static void check_deadline() {
+    using namespace presentation;
+    using namespace std::chrono_literals;
+    const auto start = Clock::time_point{};
+    const auto deadline = start + 5s;
+    check(poll(start, deadline, false, true, true) == Action::wait, "pending command credited");
+    check(poll(start, deadline, false, false, false) == Action::refresh, "missing presentation credited");
+    check(poll(start, deadline, false, false, true) == Action::credit, "completed draw lost");
+    check(poll(start, deadline, true, true, false) == Action::closed, "ignored close");
+    check(poll(deadline, deadline, false, false, false) == Action::timeout, "missing callback");
+    check(poll(start + 7s, deadline, false, false, true) == Action::timeout, "late callback credited");
+    check(poll(start + 7s, deadline, false, true, true) == Action::timeout, "slow command");
+}
+
+static void check_fixtures(const std::filesystem::path& directory) {
+    auto negative = directory / "negative";
+    std::filesystem::create_directories(negative);
+    auto reject = [&](char source, unsigned at) {
+        auto file = negative / "drawA.bin";
+        std::filesystem::copy_file(directory / (source == 'A' ? "drawA.bin" : "drawB.bin"), file,
+                                   std::filesystem::copy_options::overwrite_existing);
+        if (source == 'A') {
+            std::fstream data(file, std::ios::in | std::ios::out | std::ios::binary);
+            data.seekp(at);
+            data.put(41);
+            data.close();
+            check(bool(data), "failed to patch negative fixture");
+        }
+        try {
+            DrawGuest guest(negative, 'A');
+        } catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()) == "invalid_draw_fixture", "wrong fixture diagnostic");
+            return;
+        }
+        throw std::runtime_error("accepted substituted fixture");
+    };
+    reject('A', 1);     // Same length, changed arithmetic.
+    reject('A', 4111);  // Last byte of the texture.
+    reject('B', 0);     // Correct bytes for the wrong variant.
+}
+
+static void cancelled(DrawGuest& guest) {
+    check(guest.session.dispatch().exit.reason == cpu::Reason::cancelled, "failed session resumed");
+}
+
 int main(int argc, char** argv) try {
     check(argc == 2, "expected draw fixture directory");
     const std::filesystem::path directory = argv[1];
+    check_deadline();
+    check_fixtures(directory);
     unsigned submits = 0, flips = 0;
-    auto run = [&](const auto& path, char variant, int submit_result = 0, int flip_result = 0) {
+    auto run = [&](DrawGuest& guest, char variant, int submit_result = 0, int flip_result = 0) {
         const bool b = variant == 'B';
-        return runtime::run_draw(path, variant, [&](const gpu::Triangle& draw, float gain) {
+        submits = flips = 0;
+        return guest.run([&](const gpu::Triangle& draw, float gain) {
             ++submits;
             check(draw.fence == (b ? 8 : 7) && gain == (b ? 0.5f : 1.f), "wrong draw");
             check(draw.texture[0] == (b ? 100 : 220) && draw.texture[1] == (b ? 200 : 40),
@@ -29,40 +80,44 @@ int main(int argc, char** argv) try {
             return flip_result;
         });
     };
-    for (char variant : {'A', 'B'})
-        check(run(directory, variant) == 0, "draw failed");
-    check(submits == 2 && flips == 2, "missing flip");
-    check(run(directory, 'A', 9) == 9 && flips == 2, "flipped after failed submit");
-    check(run(directory, 'B', 0, 10) == 10 && flips == 3, "lost flip failure");
-
-    auto negative = directory / "negative";
-    std::filesystem::create_directories(negative);
-    auto reject = [&](unsigned at, uint32_t value, std::string_view reason, unsigned offset) {
-        auto file = negative / "drawA.bin";
-        std::filesystem::copy_file(directory / "drawA.bin", file,
-                                   std::filesystem::copy_options::overwrite_existing);
-        std::fstream data(file, std::ios::in | std::ios::out | std::ios::binary);
-        data.seekp(at);
-        data.write(reinterpret_cast<const char*>(&value), sizeof(value));
-        data.close();
-        check(bool(data), "failed to patch negative fixture");
+    for (char variant : {'A', 'B'}) {
+        DrawGuest guest(directory, variant);
+        check(run(guest, variant) == 0 && submits == 1 && flips == 1, "draw failed");
+    }
+    {
+        DrawGuest guest(directory, 'A');
+        check(run(guest, 'A', 9) == 9 && submits == 1 && !flips, "flipped after failed submit");
+        cancelled(guest);
+    }
+    {
+        DrawGuest guest(directory, 'B');
+        check(run(guest, 'B', 0, 10) == 10 && flips == 1, "lost flip failure");
+        cancelled(guest);
+    }
+    auto reject = [&](unsigned at, uint32_t value, std::string_view reason, unsigned offset,
+                      unsigned expected_submits = 0) {
+        DrawGuest guest(directory, 'A');
+        // Only the test harness changes a verified snapshot, after loading.
+        guest.engine->write(guest.base + at, std::bit_cast<std::array<uint8_t, 4>>(value));
         try {
-            run(negative, 'A');
+            run(guest, 'A');
             throw std::runtime_error("accepted invalid draw");
         } catch (const gpu::Error& e) {
             check(e.reason == reason && e.offset == offset, "wrong draw diagnostic");
         }
-        check(submits == 4 && flips == 3, "submitted invalid draw");
+        check(submits == expected_submits && !flips, "unexpected callback for rejected draw");
+        cancelled(guest);
     };
-    // Cross the final mapped page with each of the three submit arguments.
     reject(144, 0x2ffc, "command_range", 0);
     reject(152, 0x2ffc, "shader_range", 0);
     reject(160, 0x2ffc, "texture_range", 4);
+    reject(168, 8, "flip_fence_mismatch", 11, 1);
     constexpr unsigned commands = 256;
     reject(commands + 4*4, 0x3000, "missing_range", 0);
     reject(commands + 7*4, 0xc001ff00, "unsupported_operation", 7);
     reject(commands + 19*4, 0x7fc00000, "invalid_gain", 1);
-    check(run(directory, 'A') == 0 && flips == 4, "restart failed");
+    DrawGuest restarted(directory, 'A');
+    check(run(restarted, 'A') == 0 && flips == 1, "restart failed");
     return 0;
 } catch (const gpu::Error& e) {
     std::cerr << e.reason << " offset=" << e.offset << '\n';

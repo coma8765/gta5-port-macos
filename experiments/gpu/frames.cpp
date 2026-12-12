@@ -5,12 +5,8 @@
 #include <iostream>
 #include <string_view>
 
-int main(int argc, char** argv) try {
-    if (argc < 2 || argc > 3 || (argc == 3 && std::string_view(argv[2]) != "--present")) {
-        std::cerr << "usage: gpu_frames DRAW_DIRECTORY [--present]\n";
-        return 2;
-    }
-    std::vector<DisplayFrame> ready;
+static int run(const std::filesystem::path& directory, const Present& present) {
+    unsigned flips = 0;
     for (char variant : {'A', 'B'}) {
         const bool first = variant == 'A';
         DisplayFrame frame{variant};
@@ -29,14 +25,22 @@ int main(int argc, char** argv) try {
         };
         auto flip = [&](unsigned fence) {
             if (!fence || fence != frame.fence) return 1;
-            ready.push_back(frame);
+            ++flips;
             std::cout << "flip guest=" << variant << " fence=" << fence << '\n';
-            return 0;
+            return present ? present(frame) : 0;
         };
-        if (int rc = ps5::runtime::run_draw(argv[1], variant, submit, flip)) return rc;
+        if (int rc = ps5::runtime::DrawGuest(directory, variant).run(submit, flip)) return rc;
     }
-    if (ready.size() != 2) return 1;
-    return argc == 3 ? present_frames(ready) : 0;
+    return flips == 2 ? 0 : 1;
+}
+
+int main(int argc, char** argv) try {
+    if (argc < 2 || argc > 3 || (argc == 3 && std::string_view(argv[2]) != "--present")) {
+        std::cerr << "usage: gpu_frames DRAW_DIRECTORY [--present]\n";
+        return 2;
+    }
+    if (argc == 2) return run(argv[1], {});
+    return with_window([&](const Present& present) { return run(argv[1], present); });
 } catch (const ps5::gpu::Error& error) {
     std::cerr << error.reason << " offset=" << error.offset << " address=" << error.address << '\n';
     return 1;

@@ -27,6 +27,13 @@ int Session::dispatch_draw(Trap submit_site, Trap flip_site, const Submit& submi
     };
 
     auto request = service(submit_site);
+    // After consuming submit, a rejected call must never resume at the next
+    // instruction. Keep the original callback status or decoding exception.
+    struct CancelOnFailure {
+        cpu::Engine& engine;
+        bool succeeded = false;
+        ~CancelOnFailure() { if (!succeeded) engine.cancel(); }
+    } guard{engine};
     auto args = request.exit.state;
     auto& memory = engine.memory();
     const auto words = snapshot<std::array<gpu::Word, 18>>(memory, args.rdi, "command_range", 0);
@@ -42,6 +49,8 @@ int Session::dispatch_draw(Trap submit_site, Trap flip_site, const Submit& submi
     auto display = service(flip_site);
     if (display.thread != request.thread || display.exit.state.rdi != triangle.fence)
         throw gpu::Error{"flip_fence_mismatch", 11};
-    return flip(triangle.fence);
+    const int rc = flip(triangle.fence);
+    guard.succeeded = rc == 0;
+    return rc;
 }
 }
