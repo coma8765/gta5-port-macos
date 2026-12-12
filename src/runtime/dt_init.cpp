@@ -66,8 +66,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             (binding.symbol.starts_with("tsvEmnenz48#") &&
              (regs.rdi < init.text_begin || regs.rdi >= init.text_end)))
             throw std::runtime_error("invalid_constructor_call");
-        if (cancel.stop_requested() || elapsed == max_ticks || std::chrono::steady_clock::now() >= deadline)
-            {
+        if (entered_main) {
+            const auto& fill = startup.main_call->zero_fills.at(main_services);
+            if (ret != fill.return_pc || regs.rdi != fill.destination || regs.rsi ||
+                regs.rdx != fill.length) throw std::runtime_error("unexpected_main_memset");
+        }
+        if (cancel.stop_requested() || elapsed == max_ticks ||
+            std::chrono::steady_clock::now() >= deadline) {
             event = dispatch({}, ret);
             return false;
         }
@@ -102,7 +107,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         return event;
     }
 
-    const auto main = *startup.main_call;
+    const auto& main = *startup.main_call;
     if (!stopped(main.address)) return event;
     const auto regs = event.exit.state;
     if (regs.rsp != caller.rsp - 8 || stack_word(engine, regs.rsp) != main.return_pc ||
@@ -111,7 +116,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         throw std::runtime_error("invalid_main_frame");
     entered_main = true;
     while (!stopped(main.return_pc)) {
-        if (main_services == 2 || !serve(regs.rsp)) return event;
+        if (main_services == main.zero_fills.size() || !serve(regs.rsp)) return event;
         ++main_services;
     }
     event.exit.detail = "main_returned";

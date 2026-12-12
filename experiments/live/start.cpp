@@ -220,6 +220,11 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         if (enter_main) {
             startup.main_call = verify_main_call(plan, file);
             require(startup.main_call->address == image.bias + 0x18e00, "unexpected_main");
+            const auto frame = startup.entry.rsp - 56;
+            startup.main_call->zero_fills = {
+                {image.bias + 0x18e36, frame - 25092, 4},
+                {image.bias + 0x1907c, frame - 48, 40},
+            };
         }
     }
     prep.check();

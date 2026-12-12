@@ -22,8 +22,12 @@ struct AtexitPrefix {
 };
 AtexitPrefix verify_atexit_prefix(const loader::Plan&, std::span<const uint8_t> file);
 
+struct MainZeroFill {
+    uint64_t return_pc, destination, length;
+};
 struct MainCall {
     uint64_t address, return_pc;
+    std::vector<MainZeroFill> zero_fills{};
 };
 MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);
 
