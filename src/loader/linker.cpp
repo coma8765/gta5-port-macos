@@ -181,6 +181,9 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
     if (!use || b.symbol.empty()) return "invalid_symbol";
     if (m.versioned) return "unsupported_symbol_version";
     const auto& sym = m.symbols[r.symbol];
+    // STV_INTERNAL and STV_HIDDEN definitions cannot use another image's export.
+    const auto visibility = sym.visibility & 3;
+    if (sym.section && (visibility == 1 || visibility == 2)) return "unresolved_symbol";
     if ((sym.info & 15) > 2 || ((sym.info >> 4) != 1 && (sym.info >> 4) != 2))
         return "unsupported_symbol";
     const auto offers = providers->find(b.symbol);
