@@ -1,28 +1,28 @@
 # Isolated implementation and review
 
-Follow the repository [SKILL.md](../../../SKILL.md) for the [PS5 platform plan](PLAN.md). Step 1 was reviewed in [PR #2](https://github.com/coma8765/gta5-port-macos/pull/2). Start the next implementation batch after the user approves it.
+Follow [SKILL.md](../../../SKILL.md) and the [platform roadmap](PLAN.md). [PR #8](https://github.com/coma8765/gta5-port-macos/pull/8) established the [Step 2 baseline](STEP2.md). The next batch targets a checked service return in a synthetic guest and better read-only startup diagnostics. Begin implementation once the user approves the plan.
 
-## Next batch
+## Prepare the shared contracts
 
-The lead delegates implementation through the `codex` MCP tool. Assign separate worktrees from the same reviewed base. Give each worker the approved plan revision, current skill instructions, exact writable files, frozen contracts, test commands, constraints and pass criteria. Check that each worktree has the intended instructions before starting work.
+The lead delegates through the `codex` MCP tool. Give each task the approved revision, active skill instructions, exact writable files, test commands, constraints and acceptance criteria. Start from one reviewed base in separate worktrees. Use task-local pseudo mounts for read-only inputs and separate build, scratch, cache and save directories.
 
-The integration owner first agrees on the read-only tree, module plan, CPU exit and graphics submission interfaces with the workers. Use small in-memory inputs for each component so the four tasks can proceed independently.
+The integration owner coordinates one small contract change before parallel implementation. Agree on the provider and binding records, guest-memory copy results, typed service exit and fixture C calling convention. Keep the guest program, expected bytes and error codes independent of the handler implementation. Use test doubles at these boundaries until the branches are integrated.
 
-| Task | Write scope | First result |
+## Parallel tasks
+
+| Owner | Write scope | Independent review evidence |
 | --- | --- | --- |
-| Content | `src/content/`, `tests/content/` | Nested directory and image parity, malformed input checks |
-| Loader | `src/loader/`, `tests/loader/` | Per-module mappings, symbol bindings, TLS, initialization order and relocation blockers |
-| CPU | `src/cpu/`, `experiments/cpu/`, `tests/cpu/` | Shared-memory context switch tests and separate serialized and concurrent results |
-| Offline graphics | `src/gpu/`, `experiments/gpu/`, `tests/gpu/` | Independent decoder regression and offscreen pixel comparison |
-| Integration | Shared headers, CMake files, `src/runtime/`, `tools/fixtures/`, `tests/fixtures/`, `tests/integration/` | Scheduler policy, raw and loaded A/B comparisons, session resets and read-only startup report |
+| Loader | `src/loader/`, `tests/loader/` | Provider collision, function versus data, incompatible ABI, unknown version and weak-addend cases. Explain every unresolved binding |
+| CPU and memory | `src/cpu/`, `tests/cpu/`, `experiments/cpu/` | Cross-page checks, zero partial writes, exact fault reasons, direct syscall rejection and two-context cancellation |
+| Runtime services | `src/services/`, `src/runtime/session.*`, `tests/services/` | Session-local read handler and dispatch. Check success, short reads, EOF, invalid handles, rejected traps and reset with test doubles |
+| Offline graphics | `src/gpu/`, `experiments/gpu/`, `tests/gpu/` | Vary a decoded guest literal, verify predicted pixels and reject unsupported encodings at the correct offset |
 
-The scopes above reserve ownership. Enumerate the actual files before each delegation. The integration owner maintains build wiring and shared headers, combines the four results and records blocked tests. Keep the private inventory path disconnected from execution in this batch.
+The integration owner controls public headers, build wiring, `src/runtime/preflight.*`, `tools/fixtures/`, `tests/fixtures/` and `tests/integration/`. Assign the exFAT up-case table regression as a separate content follow-up. It does not block the service experiment.
 
-Use task-local pseudo mounts for read-only inputs and separate writable build, scratch, cache and save directories. The integration owner runs the private inventory regression using a read-only mount or handle for the image. Keep the image out of worktrees. Keep public third-party captures in an optional local cache with revision, license and SHA-256 recorded. Default tests must work offline without any private files.
+## Integrate and verify
 
-## Integration and later work
-
-1. Inspect `git diff`, staged changes and untracked files after each handoff. Check logic, API ownership, plan compliance and the absence of sensitive or third-party data in commits.
-2. Configure a clean build, run each library's tests and the combined CTest suite, then run the relevant opt-in local checks. Verify the input hash before and after. Record the first failure and its reproducer.
-3. Run the full CPU comparison separately from CTest. Record the backend, scheduling mode, seeds, correctness, cancellation and timing results. Retain the parallel failure even if serialized tests pass.
-4. Review the startup report, CPU decision and offline graphics evidence together. Schedule the first live service call only after the qualification criteria in Step 4 of the plan are met. Confirm that the CPU and loader can stop at a known service boundary on synthetic inputs first.
+1. Review each diff, new files and test output. Submit changes through pull requests. Record the exact component commits in the combined review and keep one integration target.
+2. Rebuild cleanly with and without CPU support. Run CTest and report passes, skips and failures separately. Preserve raw and loaded A → B → A. Run C from directory and image sources, then repeat A after a rejected C call. Verify that expired handles and callbacks cannot cross sessions.
+3. Run `python3 tests/cpu/serialized.py build` separately from CTest with no concurrent builds. Check the report schema, 100 scheduling seeds, 20 cold launches, 100 cancellations, switch counts and p95 times for both benchmark modes. Report the parallel configuration separately.
+4. Only the integration owner runs the optional private inventory checks. Verify the source hash before and after, `executed: false`, all dependency and relocation counts, and explicit unresolved evidence for each startup write. Keep private inputs, captures and reports out of Git and releases.
+5. Review the synthetic service results, private blockers and offline graphics separately. Keep the CLI read-only. A later live startup experiment depends on the eligibility checks in Step 4 of the roadmap.
