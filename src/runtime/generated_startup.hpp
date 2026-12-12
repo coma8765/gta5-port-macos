@@ -44,6 +44,7 @@ struct PreparedStartup {
     std::optional<AtexitSite> atexit;
     std::optional<DtInit> dt_init;
     std::optional<MainCall> main_call;
+    std::vector<uint64_t> argument_record; // Prepared argc, argv pointers and null terminator.
 };
 
 // Apply a checked plan to already mapped modules. The owner must separately
