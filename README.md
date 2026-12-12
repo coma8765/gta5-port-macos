@@ -17,6 +17,38 @@ With the prerequisites installed, the default suite needs no network, game files
 
 See [5A and 5B evidence](docs/plan/ps5-macos-platform/STEP5AB.md) for the import correlations, remaining private blockers and generated CPU qualification. Run the serialized experiment without concurrent builds or tests.
 
+## Step 6 Live UI
+
+After the Release build, run the local app from its build tree. It uses the
+CLI executables and generated fixtures in that tree. Keep them together.
+
+```sh
+open build/apps/macos/ps5_ui.app
+# Optional display test with original samples only
+build/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui --smoke
+```
+
+**Open** selects a local directory or image and runs read-only inspection.
+Try `build/fixtures/A` and press **Check** to see the static launch blockers.
+With the CPU and tests enabled, **Prepare** checks a selected image without
+dispatch. Choose 5C or 5D and press **Launch** to opt into the corresponding
+[bounded experiment](#step-5c-bounded-startup). Run it without concurrent
+builds or tests. **Stop** interrupts the worker. Wait for it to exit before
+starting again. Closing the window requests cancellation. Reopen it from the
+Dock or with ⌘1 and use ⌘Q to quit. Keep reports local.
+
+The worker timer includes qualification. The final report shows guest timing,
+stage, stop reason, execution and verification flags, PCs, call target and
+dispatch count when available. Starting a source operation clears the sample
+viewport. The current private startup path has no graphics submission.
+
+**Draw** displays a labeled synthetic sample or a generated guest flip. The
+display test checks both gains, resizes, closes and reopens the window, draws
+generated A and B when available, then repeats the first gain. A presentation
+requires command completion and a positive drawable timestamp. Exit 77 means
+the display or Metal device was unavailable. With `PS5_CPU=OFF`, inspection,
+static checks and both synthetic gains remain available.
+
 ## Reproduce the experiments
 
 * **Fixtures** — `ctest --test-dir build -R fixture_digests -V` rebuilds in a fresh directory, checks ELF properties with llvm-readobj and compares every generated payload and manifest by SHA-256. See `build/fixtures/hashes.json`.

@@ -237,6 +237,8 @@ Reproduce startup with fixture A and inspect the private entry and its dependenc
 
 #### Step 6 Live. Present a frame from a running game
 
+**[6 Live UI](../../../README.md#step-6-live-ui)** — The persistent macOS app runs inspection and bounded startup through the CLI workers. It shares a Metal viewport with the generated frame experiment. Sample presentations and startup reports are separate. The game frame milestone remains open.
+
 Once 5D reaches a graphics submission, record the queue, guest PC, buffer ranges, resource snapshots and synchronization order privately. Replay the submission offscreen and isolate the first missing or divergent state. With 6B verified, trace a fresh live draw through buffer registration, display flip and presentation.
 
 **Pass** — Correlate a running game's own submission with the frame displayed in the window. Report capture, replay and live presentation separately. A synthetic draw or prerecorded replay earns no live-frame credit.
