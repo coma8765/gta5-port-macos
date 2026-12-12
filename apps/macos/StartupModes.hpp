@@ -7,9 +7,10 @@ struct StartupMode {
     const char *launch;
 };
 
-// Keep the first import as the default. Only the last choice opts into registration.
+// Keep the first import as the default.
 inline constexpr std::array startupModes{
     StartupMode{"5C · First import", "--prepare", "--execute"},
     StartupMode{"5D · Return from _init_env", "--prepare", "--execute-init-env"},
     StartupMode{"5D · Register atexit · Before DT_INIT", "--prepare-atexit", "--execute-atexit"},
+    StartupMode{"5D · Execute DT_INIT", "--prepare-dt-init", "--execute-dt-init"},
 };
