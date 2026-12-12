@@ -1,0 +1,43 @@
+#pragma once
+#include <ps5/gpu.hpp>
+#include <array>
+#include <vector>
+
+namespace ps5::gpu {
+using Word = uint32_t;
+using Address = uint64_t;
+struct Error {
+    const char* reason;
+    std::size_t offset;
+    Address address = 0;
+    std::size_t bytes = 0;
+};
+
+// Ordered observations only. Uninterpreted packet payloads are opaque.
+// Payloads borrow the submission words for the duration of inspection.
+struct Packet {
+    std::size_t offset;
+    Word opcode;
+    std::span<const Word> payload;
+    Address address = 0;
+    std::vector<Word> pairs;
+    Word first_register = 0;
+};
+std::vector<Packet> inspect(Submission input);
+
+struct Move {
+    Word vdst;
+    Word literal;
+};
+Move literal_move(std::span<const Word> code);
+
+// Original test protocol. No PS5 descriptors or synchronization semantics implied.
+struct Triangle {
+    Word clear_rgba;
+    std::array<uint8_t, 16> texture; // 2x2, linear RGBA8
+    bool source_over;
+    Word count;
+    Word fence;
+};
+Triangle decode_triangle(Submission input);
+}
