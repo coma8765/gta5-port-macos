@@ -74,21 +74,27 @@ def make_typed(root, llvm):
             _start: ret
             call work@PLT
         """, *flags, "-z", mode)
-    # Keep _start preemptible so LLD retains a symbol-based relocation.
-    assemble(root, llvm, "defined", """
+    start = """
         .text
         .global _start
         .type _start,@function
         _start: ret
-        .data
-        .quad _start
-    """, "-shared", "-e", "_start")
-    # Hide the definition after linking to preserve the same R_X86_64_64.
-    hidden = bytearray((root / "defined").read_bytes())
-    info = first_symbol_info(hidden)
-    assert hidden[info:info+2] == bytes((0x12, 0))
-    hidden[info + 1] = 2  # STV_HIDDEN
-    (root / "hidden").write_bytes(hidden)
+    """
+    library(root, llvm, "entry.so", start)
+    # Keep _start preemptible so LLD retains a symbol-based relocation.
+    for name, deps in (("hidden", ()), ("hidden-guest", ("--no-as-needed", "entry.so"))):
+        assemble(root, llvm, name, start + """
+            .data
+            .quad _start
+        """, "-shared", "-e", "_start", *deps)
+        hidden = bytearray((root / name).read_bytes())
+        if not deps:
+            (root / "defined").write_bytes(hidden)
+        # Hide the definition after linking to preserve the same R_X86_64_64.
+        info = first_symbol_info(hidden)
+        assert hidden[info:info+2] == bytes((0x12, 0))
+        hidden[info + 1] = 2  # STV_HIDDEN
+        (root / name).write_bytes(hidden)
 
     assemble(root, llvm, "pointer", """
         .text
