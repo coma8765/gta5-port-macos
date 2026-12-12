@@ -47,7 +47,40 @@ void test_fragment_gain() {
     rejects(translate, "unsupported_shader", 0);
 }
 
+void test_synthetic_registers() {
+    constexpr Address base = 0x100000080;
+    std::array<uint8_t, 16> pixels{11, 12, 13, 14};
+    Snapshot texture[]{{base, pixels}};
+    Word words[]{
+        0xc0027600, 3, 1, 1,          // high address and format
+        0xc0037600, 0, 42, 0, 0x90,   // initial binding is never consumed
+        0xc0027600, 1, 1, 0x80,       // update blend and low address
+        0xc0012d00, 3, 2,
+        0xc0064900, 9, 0, 0, 0, 0, 0, 0
+    };
+    auto decode = [&]{ return decode_triangle({words, texture}); };
+    auto draw = decode();
+    check(draw.texture_address == base && draw.texture == pixels && draw.source_over &&
+          draw.clear_rgba == 42 && draw.fence == 9 && draw.fence_offset == 16);
+    rejects([&]{ decode_triangle({std::span(words).subspan(4), texture}); },
+            "incomplete_state", 9);
+    words[16] = 0xc0067600;
+    rejects(decode, "unsupported_operation", 16);
+    words[16] = 0xc0064900;
+    words[17] = 0;
+    rejects(decode, "unsupported_fence", 16);
+    words[12] = 0x90;
+    rejects(decode, "missing_range", 9, base + 16, 16);
+    words[9] |= 1;
+    rejects(decode, "unsupported_operation", 9);
+    words[7] = 2;
+    rejects(decode, "unsupported_state", 4);
+    words[1] = 4; // write extends beyond the synthetic register block
+    rejects(decode, "unsupported_state", 0);
+}
+
 int main() {
+    test_synthetic_registers();
     test_fragment_gain();
     std::array<Word, 10> words{0xc0001000, 9, 0xc0036400, 0x80, 1, 0x80000000, 1,
                                0xc0012d00, 17, 2};

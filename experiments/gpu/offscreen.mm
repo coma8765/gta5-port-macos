@@ -1,5 +1,5 @@
 #import <Metal/Metal.h>
-#include "gpu/commands.hpp"
+#include "gpu/shader/pair.hpp"
 #include <iostream>
 
 using namespace ps5::gpu;
@@ -8,9 +8,9 @@ static const char* shader = R"(
 #include <metal_stdlib>
 using namespace metal;
 struct Vertex { float4 position [[position]]; float2 uv; };
-vertex Vertex triangle(uint id [[vertex_id]]) {
-    float2 uv = float2(id == 1, id == 2);
-    return {float4(uv.x * 2 - 1, 1 - uv.y * 2, 0, 1), uv};
+vertex Vertex triangle(uint id [[vertex_id]], constant float4* vertices [[buffer(0)]]) {
+    float4 v = vertices[id];
+    return {float4(v.xy, 0, 1), v.zw};
 }
 fragment float4 textured(Vertex in [[stage_in]], texture2d<float> tex [[texture(0)]],
                          constant float& gain [[buffer(0)]]) {
@@ -25,7 +25,7 @@ static int failure(const char* stage, NSError* error = nil) {
     return 1;
 }
 
-int render(const Triangle& state, float gain, unsigned side, std::span<uint8_t> clear,
+int render(const Triangle& state, const ShaderPair& pair, unsigned side, std::span<uint8_t> clear,
            std::span<uint8_t> frame) {
     @autoreleasepool {
         auto device = MTLCreateSystemDefaultDevice();
@@ -78,8 +78,9 @@ int render(const Triangle& state, float gain, unsigned side, std::span<uint8_t> 
             if (!encoder) return failure("metal_encoder");
             if (draw) {
                 [encoder setRenderPipelineState:pipeline];
+                [encoder setVertexBytes:pair.vertices.data() length:sizeof(pair.vertices) atIndex:0];
                 [encoder setFragmentTexture:tex atIndex:0];
-                [encoder setFragmentBytes:&gain length:sizeof(gain) atIndex:0];
+                [encoder setFragmentBytes:&pair.gain length:sizeof(pair.gain) atIndex:0];
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:state.count];
             }
             [encoder endEncoding];

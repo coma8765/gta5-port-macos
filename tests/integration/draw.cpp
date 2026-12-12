@@ -68,9 +68,9 @@ int main(int argc, char** argv) try {
     auto run = [&](DrawGuest& guest, char variant, int submit_result = 0, int flip_result = 0) {
         const bool b = variant == 'B';
         submits = flips = 0;
-        return guest.run([&](const gpu::Triangle& draw, float gain) {
+        return guest.run([&](const gpu::Triangle& draw, const gpu::ShaderPair& pair) {
             ++submits;
-            check(draw.fence == (b ? 8 : 7) && gain == (b ? 0.5f : 1.f), "wrong draw");
+            check(draw.fence == (b ? 8 : 7) && pair.gain == (b ? 0.5f : 1.f), "wrong draw");
             check(draw.texture[0] == (b ? 100 : 220) && draw.texture[1] == (b ? 200 : 40),
                   "wrong texture");
             return submit_result;
@@ -92,6 +92,23 @@ int main(int argc, char** argv) try {
     {
         DrawGuest guest(directory, 'B');
         check(run(guest, 'B', 0, 10) == 10 && flips == 1, "lost flip failure");
+        cancelled(guest);
+    }
+    // Simulate a presentation error after a successful completion and flip.
+    {
+        DrawGuest guest(directory, 'A');
+        unsigned stage = 0;
+        int rc = guest.run([&](const gpu::Triangle&, const gpu::ShaderPair&) {
+            check(stage++ == 0, "submit order");
+            return 0;
+        }, [&](unsigned fence) {
+            check(stage++ == 1 && fence == 7, "flip order");
+            return 0;
+        }, [&](unsigned fence) {
+            check(stage++ == 2 && fence == 7, "presentation order");
+            return 11;
+        });
+        check(rc == 11 && stage == 3, "lost presentation failure");
         cancelled(guest);
     }
     auto reject = [&](unsigned at, uint32_t value, std::string_view reason, unsigned offset,
@@ -116,6 +133,8 @@ int main(int argc, char** argv) try {
     reject(commands + 4*4, 0x3000, "missing_range", 0);
     reject(commands + 7*4, 0xc001ff00, "unsupported_operation", 7);
     reject(commands + 19*4, 0x7fc00000, "invalid_gain", 1);
+    reject(commands + 20*4, 0x020f0101, "unsupported_texture_slot", 2);
+    reject(commands + 22*4, 0x01010100, "unsupported_vertex_mask", 1);
     DrawGuest restarted(directory, 'A');
     check(run(restarted, 'A') == 0 && flips == 1, "restart failed");
     return 0;

@@ -1,6 +1,6 @@
 #pragma once
 #include "runtime/session.hpp"
-#include "gpu/commands.hpp"
+#include "gpu/shader/pair.hpp"
 
 #include <filesystem>
 
@@ -12,6 +12,6 @@ struct DrawGuest {
     Session session;
 
     DrawGuest(const std::filesystem::path& directory, char variant);
-    int run(const Submit&, const Flip&);
+    int run(const Submit&, const Flip&, const PresentFrame& = {});
 };
 }
