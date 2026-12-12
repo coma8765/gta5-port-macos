@@ -43,6 +43,11 @@ std::string resolve(const Plan& plan, const Mapping& image, const Services& serv
     // Synthetic unversioned ELF scope in breadth-first dependency order.
     for (const auto& provider : plan.modules) {
         if (auto it = provider.exports.find(b.symbol); it != provider.exports.end()) {
+            // JUMP_SLOT is a call even when the import has no declared type.
+            // Function addresses loaded through GOT and absolute relocations
+            // require the same executable backing as direct PLT calls.
+            if ((r.type == 7 || (sym.info & 15) == 2) && !provider.callable(b.symbol))
+                return "incompatible_callable";
             b.provider = provider.name;
             b.value = it->second;
             break;
@@ -52,6 +57,11 @@ std::string resolve(const Plan& plan, const Mapping& image, const Services& serv
         if (auto it = services.find(b.symbol); it != services.end()) {
             b.provider = "runtime";
             b.value = it->second;
+        } else if (!sym.section && (sym.info >> 4) == 2) {
+            // SHN_UNDEF + STB_WEAK supplies S = 0 after normal lookup.
+            // R_X86_64_64 still adds A below, GLOB_DAT and JUMP_SLOT use S.
+            b.provider = "undefined_weak";
+            b.value = 0;
         } else {
             b.deferred = r.type == 7 && r.plt && !m.bind_now;
             return "unresolved_symbol";

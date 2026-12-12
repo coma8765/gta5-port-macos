@@ -9,7 +9,7 @@ import zlib
 
 BLOCK = 4096
 SECTOR = 512
-HEAP = 25
+HEAP = 26
 CLUSTERS = 96
 
 
@@ -22,16 +22,19 @@ def checksum(data, bits, skip):
 
 
 def exfat(folder, reverse, bad):
+    # Exercise the second FAT and its bitmap independently of the first.
+    active = int(reverse)
+    copies = active + 1
     boot = bytearray(SECTOR * 11)
     boot[:11] = b"\xeb\x76\x90EXFAT   "
     struct.pack_into("<QIIIII", boot, 72, HEAP + CLUSTERS, 24, 1, HEAP, CLUSTERS, 2)
-    struct.pack_into("<HHBBB", boot, 104, 0x100, 0, 9, 0, 1)
+    struct.pack_into("<HHBBB", boot, 104, 0x100, active, 9, 0, copies)
     boot[510:512] = b"\x55\xaa"
     boot.extend(struct.pack("<I", checksum(boot, 32, {106, 107, 112})) * (SECTOR // 4))
-    data = boot * 2 + bytearray((CLUSTERS + 1) * SECTOR)
+    data = boot * 2 + bytearray((CLUSTERS + HEAP - 24) * SECTOR)
     if bad == "checksum":
         data[23 * SECTOR] ^= 1
-    fat = 24 * SECTOR
+    fat = (24 + active) * SECTOR
     struct.pack_into("<II", data, fat, 0xfffffff8, 0xffffffff)
     next_cluster = 2
 
@@ -51,9 +54,19 @@ def exfat(folder, reverse, bad):
                 nxt = chain[i+1] if i+1 < len(chain) else 0xffffffff
                 struct.pack_into("<I", data, fat + 4*c, nxt)
 
+    bitmaps = []
+    upcase_cluster = []
+    param_cluster = None
+
     def directory(path, root=False):
-        chain = allocate(2 if root else 1)
+        nonlocal param_cluster
         children = sorted(path.iterdir(), reverse=reverse)
+        if not root and not children:
+            return 0, 0
+        chain = allocate(2 if root else 1)
+        if root:
+            bitmaps.extend(allocate(copies))
+            upcase_cluster.extend(allocate(1))
         rows = bytearray()
         if root and bad == "duplicate":
             children.append(path/"eboot.bin")
@@ -71,6 +84,12 @@ def exfat(folder, reverse, bad):
                     blocks.reverse()
                 write(blocks, payload, linked)
                 first = blocks[0] if blocks else 0
+            if item.name == "param.json":
+                param_cluster = first
+                if bad == "bitmap_overlap":
+                    first = bitmaps[active]
+                if bad == "upcase_overlap":
+                    first = upcase_cluster[0]
             name = item.name.encode("utf-16le")
             chunks = [name[i:i+30] for i in range(0, len(name), 30)]
             row = bytearray(64 + 32 * len(chunks))
@@ -89,12 +108,40 @@ def exfat(folder, reverse, bad):
                     struct.pack_into("<Q", row, 40, size + 1)
                 if bad == "name":
                     row[35] = 0
+                if bad == "truncated_name":
+                    row[35] = 16
                 if bad == "record":
                     row[64] = 0xc0
+                if reverse or bad == "critical":
+                    row[1] += 1
+                    row.extend(struct.pack("<Bx16s14x", 0xc2 if bad == "critical" else 0xe0,
+                                           b"synthetic-vendor"))
             struct.pack_into("<H", row, 2, checksum(row, 16, {2, 3}))
             if bad == "directory":
                 row[2] ^= 1
             rows.extend(row)
+        if root:
+            # Place system entries after user files. The active bitmap
+            # describes every allocation, including the root and system files.
+            table = struct.pack("<130H", *(ord(chr(i).upper()) for i in range(128)),
+                                0xffff, 65536 - 128)
+            write(upcase_cluster, table, True)
+            rows.extend(struct.pack("<B3xI12xIQ", 0x82, checksum(table, 32, set()),
+                                    upcase_cluster[0], len(table)))
+            bits = bytearray((CLUSTERS + 7) // 8)
+            for i in range(next_cluster - 2):
+                bits[i // 8] |= 1 << (i % 8)
+            if bad in ("free", "free_root", "free_bitmap"):
+                index = {"free": param_cluster, "free_root": 2,
+                         "free_bitmap": bitmaps[active]}[bad] - 2
+                bits[index // 8] ^= 1 << (index % 8)
+            for identifier, block in enumerate(bitmaps):
+                write([block], bits if identifier == active else bytes(len(bits)), True)
+                if bad != "missing_bitmap":
+                    rows.extend(struct.pack("<BB18xIQ", 0x81, identifier, block,
+                                            len(bits) - (bad == "short_bitmap")))
+                    if bad == "duplicate_bitmap":
+                        rows.extend(rows[-32:])
         if len(rows) > len(chain)*SECTOR:
             raise ValueError("too many test files")
         write(chain, rows, root)
@@ -168,11 +215,18 @@ def run(probe, fixtures, tmp):
         (app/"sce_sys"/"12345678901234🌐").write_bytes(bytes(range(256)) * 37)
         (app/"123456789012345").touch()
         (app/"1234567890123456").write_bytes(b"exact")
+        (app/"empty").mkdir()
         for reverse in (False, True):
             path = tmp/("unexpected.dat" if reverse else "test.ffpfsc")
             path.write_bytes(pack(app, reverse))
             subprocess.run([probe, path, app], check=True, timeout=10)
     for bad, reason in {
+        "free": "exfat_free_cluster", "free_root": "exfat_free_cluster",
+        "free_bitmap": "exfat_free_cluster", "short_bitmap": "exfat_bitmap",
+        "bitmap_overlap": "exfat_cycle_or_overlap", "upcase_overlap": "exfat_cycle_or_overlap",
+        "missing_bitmap": "missing_exfat_bitmap", "duplicate_bitmap": "exfat_bitmap",
+        "critical": "unsupported_exfat_secondary",
+        "truncated_name": "exfat_name",
         "pfs_cycle": "pfs_cycle", "ambiguous": "ambiguous_stream",
         "truncated": "image_truncated", "terminal": "pfsc_terminal", "index": "pfsc_index",
         "codec": "unsupported_pfsc_codec", "inflate": "pfsc_inflate",

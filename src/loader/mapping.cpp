@@ -30,6 +30,9 @@ void exports(Mapping& image) {
             throw std::runtime_error("unsupported_export");
         if (!image.exports.emplace(sym.name, image.bias + sym.value).second)
             throw std::runtime_error("duplicate_export");
+        // backed() checks the complete function range against executable
+        // file bytes, excluding zero-fill and the end of the segment.
+        if ((sym.info & 15) == 2) image.functions.insert(sym.name);
     }
 }
 
@@ -65,7 +68,7 @@ std::vector<Candidate> discover(Plan& plan, const std::string& dep, const Reader
                 c.abi = module.abi;
                 c.dependencies = module.dependencies;
                 auto bias = 0x50000000ull + (plan.modules.size()-1) * 0x10000000ull;
-                Mapping image{path, std::move(module), bias, {}};
+                Mapping image{path, std::move(module), bias, {}, {}};
                 const auto& m = image.module;
                 if (m.elf_type != 3) c.reason = "unsupported_library_type";
                 else if (!m.symbol_error.empty()) c.reason = m.symbol_error;
@@ -121,6 +124,12 @@ void initialize(Plan& plan) {
 }
 }
 
+std::optional<uint64_t> Mapping::callable(std::string_view symbol) const {
+    auto it = functions.find(symbol);
+    if (it == functions.end()) return std::nullopt;
+    return exports.at(*it);
+}
+
 Plan plan(std::string entry, const Reader& read, const std::map<std::string, uint64_t>& services) {
     Plan result;
     try {
@@ -128,7 +137,7 @@ Plan plan(std::string entry, const Reader& read, const std::map<std::string, uin
         if (!data) throw std::runtime_error("missing_entry");
         auto module = inspect(*data);
         uint64_t bias = module.elf_type == 2 ? 0 : 0x800000;
-        result.modules.push_back({entry, std::move(module), bias, {}});
+        result.modules.push_back({entry, std::move(module), bias, {}, {}});
     } catch (const std::runtime_error& error) {
         result.blockers.push_back(entry + ":" + error.what());
         return result;
@@ -141,6 +150,7 @@ Plan plan(std::string entry, const Reader& read, const std::map<std::string, uin
         exports(main);
     } catch (const std::runtime_error& error) {
         main.exports.clear();
+        main.functions.clear();
         result.blockers.push_back(entry + ":" + error.what());
     }
 
