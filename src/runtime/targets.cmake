@@ -26,6 +26,13 @@ if(BUILD_TESTING)
     set(callable_test "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/integration/callable.py" "$<TARGET_FILE:ps5run>" "${FIXTURE_LLVM}")
     if(TARGET ps5_cpu)
+        add_executable(indirect_test tests/integration/indirect.cpp)
+        target_link_libraries(indirect_test PRIVATE ps5_loader ps5_cpu)
+        ps5_sign_cpu(indirect_test)
+        add_test(NAME runtime.indirect COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/integration/indirect.py" "$<TARGET_FILE:indirect_test>" "${FIXTURE_LLVM}")
+        set_tests_properties(runtime.indirect PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
+
         add_executable(session_test tests/integration/session.cpp)
         target_link_libraries(session_test PRIVATE ps5_runtime ps5_content)
         add_dependencies(session_test fixtures)
