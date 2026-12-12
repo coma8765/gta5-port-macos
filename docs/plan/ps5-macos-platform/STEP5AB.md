@@ -42,3 +42,24 @@ The repeat puts single mode above the 10 ms profiling threshold and paired mode 
 ### Verification on master 7862959
 
 The rebased Release build passed 37/37 tests including six read-only private checks. The CPU-off build passed 15/15. Neither suite skipped a test. All eight qualification controls passed, including bounded startup and trap reservation. The isolated run passed 20 cold launches (29.234 ms p95), 100 cancellations (0.001125 ms maximum) and all 100 seeded schedules. Worst batch p95 was 13.882 ms single and 13.452 ms paired. Both require profiling and retesting. The earlier over-budget result remains relevant.
+
+### PR review verification at 6d77c14
+
+Release passed 37/37 with CPU support and 15/15 without. No expected test was missing, skipped or failed. The six private tests also passed separately. The source digest was unchanged, both preflight plans reported `executed: false` and the bounded check recorded zero dispatches. The unresolved dependency and import counts above still apply.
+
+- A native PLT call with only a data provider now reports `incompatible_callable`. A plausible function missing independent qualification stays deferred and unbound.
+- Startup validates all initializer slots before creating a context. A symbol relocation must name a guest function at its exact exported address. The tests reject an executable data object and a function interior, and invoke a dependency function through the main array after DT_INIT. The function checks a relocated pointer in main TLS. Traps, exhausted dispatch budgets and deadlines stop initialization.
+- The generated tests reach entry with two dependencies and main TLS, and with three dependencies occupying the former return range and main code occupying the former stack range. The latter needs no return page.
+- The compact report preserved 41,000 distinct lazy calls in 15,104,703 bytes including the newline. Each symbol index, target and addend was checked against the generated ELF relocation table.
+- A temporary CTest project with one missing executable and seven passing controls returned qualification exit 77. Adding a failed control produced exit 1. Both omitted timing.
+
+The isolated serialized run used the Release configuration above. All eight controls passed, followed by 20/20 launches (32.398 ms p95), 100/100 two-context cancellations (0.001209 ms maximum), and 100/100 seeded schedules with the expected increments, payload and TLS. Each mode ran 100 warm-up ticks before three batches of 1,000.
+
+| Mode | Batch p50 (ms) | Worst p95 (ms) | Switches per batch | Peak bytes | Service batch (µs) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Single | 5.169, 5.194, 5.143 | 5.714 | 0 | 5,488,640 | 42.452 |
+| Paired | 12.662, 12.550, 12.865 | 14.116 | 117,000 | 5,521,408 | 47.271 |
+
+The 14.116 ms result triggered profiling. In a separate three-second paired sample, the most frequent named leaf frames were Unicorn condition-code computation and exit checks (119 samples each), the instruction hook (93) and flag reads (91). The sample does not explain the variation across runs.
+
+Without the sampler, the retest reached 10.914 ms single and 10.960 ms paired worst p95. Both still exceed 10 ms. Keep the configuration diagnostic-only given the earlier 17.004 ms paired result and the unresolved startup evidence.
