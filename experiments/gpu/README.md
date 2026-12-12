@@ -1,0 +1,46 @@
+# Offline C1 probe
+
+After the root build, run `ctest --test-dir build -R gpu.miniatures` for
+original in-memory examples. To opt into the public C1 data, run
+`cmake --build build --target gpu_capture`. This fetches the pinned
+[submission and run](https://github.com/mihawk-99/PS5_Vulkan/tree/3a6f00df0c1cc35c6514290b6c4949769fce0b6a/golden/c1-triangle),
+repository README and license once. It checks each SHA-256 on every run
+and writes the source, revision, digests and declared repository license
+(GPL-3.0-or-later) to `build/experiments/gpu/cache/provenance.json`.
+Keep this local cache out of releases and CI artifacts.
+
+Python matches the run and converts explicitly captured chunks to a sparse
+map of 64-bit byte addresses to 32-bit values. The C++ probe reads decimal
+tokens on stdin (word and mapping counts, command words, address/value
+pairs, two shader words) and emits JSON. It checks the complete stream
+before consulting any snapshot. Packet offsets count words from zero.
+
+## Results and independent comparisons
+
+* All 104 words form 18 Type-3 packets. Draws at 58 and 85 have counts 6
+  and 3. Releases start at 88 and 96. The packet at 37 references three
+  pairs at 0x200076000, in C1 stage 0 at +0x6000. The second lookup at
+  66 finds matching values in stage 1. Removing the first 24 bytes gives
+  `missing_range` at 37. Dropping the final word gives `truncated_packet`
+  at 96, even with the first table absent.
+* [Linux v6.12 packet definitions](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/soc15d.h)
+  identify opcodes 0x2d, 0x49 and 0x76. The latter uses shader register
+  base 0x2c00. Offset 0x8c gives 0x2c8c, independently matching
+  [GC 10.3 SPI_SHADER_USER_DATA_GS_0](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_3_0_offset.h)
+  at 0x1a2c plus [segment base 0x1260](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/include/sienna_cichlid_ip_offset.h).
+  Packets 47 and 76 change its first value from 0x30100 to zero.
+* A separate shader check follows the candidate stage 1 pointer at +0x2010
+  to 0x200083000. Its address agrees with the shifted value at +0x2064.
+  [AMD's machine-readable RDNA 2 ISA](https://gpuopen.com/machine-readable-isa/)
+  (amdgpu_isa_rdna2.xml dated 2026-02-20, MIT, SHA-256
+  `d671ecbc36543674ab59e9b2feffd56718fd2137e7ad913c314f2e2508b9f4f7`)
+  identifies VOP1_INST_LITERAL opcode 1 as V_MOV_B32. With source 255,
+  bits 17–24 select v0 and the following word supplies 0x3f70f0f1.
+  This checks one candidate instruction encoding in isolation.
+
+The indexed table layout is a C1 observation. PS5 register meanings,
+other indirect packets (0x63 and 0x9f), descriptor formats, lane masks,
+program selection and fence effects still need independent observations.
+Vary one binding or shader constant per capture and compare the command
+changes and pixel readback before attributing rendered output to these
+writes. No game frames or shader execution were tested.

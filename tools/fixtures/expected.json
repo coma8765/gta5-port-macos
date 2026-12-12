@@ -1,0 +1,4 @@
+{
+  "A": {"entry": 4194304, "bias": 0, "calls": ["test.sum"], "eax": 42, "dependencies": []},
+  "B": {"entry": 4776, "bias": 8388608, "calls": ["test.error"], "eax": 13, "return": -22, "dependencies": ["libfixture.so"]}
+}
