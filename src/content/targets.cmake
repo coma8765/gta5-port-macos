@@ -1,0 +1,12 @@
+target_sources(ps5_content PRIVATE src/content/exfat.cpp src/content/metadata.cpp)
+if(BUILD_TESTING)
+    add_executable(content_parity tests/content/parity.cpp)
+    target_link_libraries(content_parity PRIVATE ps5_content)
+    add_dependencies(content_parity fixtures)
+    add_test(NAME content_parity COMMAND "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/tests/content/parity.py" "$<TARGET_FILE:content_parity>" "${FIXTURE_DIR}")
+    if(PS5_PRIVATE_IMAGE)
+        add_test(NAME content_private COMMAND content_parity "${PS5_PRIVATE_IMAGE}")
+        set_tests_properties(content_private PROPERTIES LABELS private TIMEOUT 15 SKIP_RETURN_CODE 77)
+    endif()
+endif()
