@@ -42,9 +42,9 @@ static void boundary(const Result& result, uint64_t pc, const char* reason,
     require(result.exit.trap_pc == pc && state.rip == pc + 1, "wrong trap or resume PC");
     // The first CALL in C.S must still have its return address and original
     // arguments. The three-byte read destination sits in this sentinel word.
-    const auto stack = loader::Stack{}.pointer;
+    constexpr uint64_t stack = 0x7ffeffc0; // argc=1 and argv[0]="eboot.bin"
     require(state.rsp == stack - 24 && result.return_pc == 0x8012ac &&
-            state.rax == 3 && state.rdi == UINT64_MAX - 1 && state.r11 == stack - 15 &&
+            state.rax == 3 && state.rdi == stack - 2 && state.r11 == stack - 15 &&
             result.caller_word == 0x5555555555555555, "read returned or modified guest state");
 }
 
@@ -87,12 +87,14 @@ int main(int argc, char** argv) {
     auto invalid = run();
     require(!invalid.executed && !invalid.dispatches &&
             invalid.reason == "eboot.bin:invalid_initializer", "hash address accepted as code");
-    // A valid DT_INIT pointing to the executable entry must still be gated.
+    // DT_INIT reaches the service before control can transfer to entry.
     elf[0x510] = 0x80;
     elf[0x511] = 0x12;
     auto init = run();
-    require(!init.executed && !init.dispatches && init.reason == "unsupported_generated_abi",
-            "initializer silently skipped");
+    if (init.reason == "unicorn_host_cache_unavailable") return 77;
+    require(init.executed && init.in_initializer && init.reason == "service_boundary" &&
+            init.exit.trap_pc == service && init.return_pc == 0x8012ac &&
+            init.exit.state.rsp == 0x7ffeffc0 - 32, "initializer silently skipped");
     elf[0x508] = 4;
     elf[0x510] = 0x30;
     elf[0x511] = 0x02;
