@@ -62,6 +62,34 @@ int main(int argc, char **argv) {
             done = NO;
         };
 
+        for (const auto& mode : startupModes) {
+            if ([startupDescription(@(mode.launch)) isEqual:@"Run to the selected startup boundary."]) return 1;
+#ifdef TEST_LIVE_RUNNER
+            // Exercise each menu choice without qualifying or executing a guest.
+            NSString *fixture = [source stringByAppendingPathComponent:@"eboot.bin"];
+            [runner run:@TEST_LIVE_RUNNER arguments:@[fixture, @(mode.prepare)] completion:complete];
+            wait();
+            if (![error isEqual:@"worker_exit_1"] || ![report[@"reason"] isEqual:@"unsupported_source"] ||
+                ![report[@"executed"] isEqual:@NO] || ![report[@"dispatch_count"] isEqual:@0] ||
+                ![report[@"source_unchanged"] isEqual:@YES]) return 1;
+#endif
+        }
+
+        NSDictionary *partial = @{@"executed": @YES, @"reason": @"constructor_fault",
+            @"dt_init_entered": @YES, @"dt_init_returned": @NO, @"constructors_returned": @3,
+            @"constructor_services": @7, @"guest_pc": @4096, @"source_unchanged": @NO};
+        NSString *fault = diagnostics(partial, @"worker_exit_1", YES);
+        for (NSString *line in @[@"Entered DT_INIT", @"Constructors returned 3 · services 7",
+                                 @"reason  constructor_fault", @"guest_pc  0x1000", @"source_unchanged  no",
+                                 @"Stop requested", @"worker_exit_1"])
+            if (![fault containsString:line]) return 1;
+        if ([fault containsString:@"DT_INIT returned"] || [fault containsString:@"Entered main"]) return 1;
+        NSString *mainReport = diagnostics(@{@"executed": @YES, @"main_entered": @YES,
+            @"main_services": @0, @"dt_init_entered": @YES, @"dt_init_returned": @YES}, nil, NO);
+        if (![mainReport containsString:@"Entered main · services 0"]) return 1;
+        NSString *prepared = diagnostics(@{@"executed": @NO, @"reason": @"prepared"}, nil, NO);
+        if ([prepared containsString:@"Entered"]) return 1;
+
         [runner run:[source stringByAppendingPathComponent:@"absent"] arguments:@[] completion:complete];
         wait();
         if (![error isEqual:@"launch_failed"] || report) return 1;

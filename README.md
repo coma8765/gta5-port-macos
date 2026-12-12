@@ -43,6 +43,13 @@ to 12 additional blockers and counts any remaining ones.
 Closing the window requests cancellation. Reopen it from the
 Dock or with ⌘1 and use ⌘Q to quit. Keep reports local.
 
+The startup menu follows the modes in the build. The text below the menu
+explains the planned stop. Hover over **Prepare** or **Launch** to see the
+corresponding CLI flag. The report keeps the operation and mode you used
+even if you change the selection. It summarizes the furthest observed step,
+including partial constructor progress and services in main when available.
+An early stop can leave the selected boundary unreached.
+
 The worker timer includes qualification. The final report shows guest timing,
 stage, stop reason, execution and verification flags, PCs, call target and
 dispatch count when available. Starting a source operation clears the sample
