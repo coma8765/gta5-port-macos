@@ -1,0 +1,147 @@
+#include "gpu/commands.hpp"
+
+#include <algorithm>
+#include <limits>
+
+namespace ps5::gpu {
+namespace {
+void check_range(Address address, std::size_t bytes, std::size_t offset) {
+    if (bytes && bytes - 1 > std::numeric_limits<Address>::max() - address)
+        throw Error{"range_overflow", offset, address, bytes};
+}
+
+class Memory {
+    std::vector<Snapshot> ranges;
+public:
+    explicit Memory(std::span<const Snapshot> input) {
+        if (input.size() > 65536) throw Error{"snapshot_limit", 0};
+        for (auto range : input) {
+            if (range.data.empty()) continue;
+            check_range(range.address, range.data.size(), 0);
+            ranges.push_back(range);
+        }
+        std::ranges::sort(ranges, {}, &Snapshot::address);
+        for (std::size_t i = 1; i < ranges.size(); ++i) {
+            const auto& prev = ranges[i-1];
+            if (ranges[i].address - prev.address < prev.data.size())
+                throw Error{"overlapping_snapshot", 0, ranges[i].address};
+        }
+    }
+
+    void read(Address address, std::span<uint8_t> out, std::size_t offset) const {
+        check_range(address, out.size(), offset);
+        auto it = std::ranges::upper_bound(ranges, address, {}, &Snapshot::address);
+        if (it != ranges.begin()) --it;
+        while (!out.empty()) {
+            if (it == ranges.end() || address < it->address || address - it->address >= it->data.size())
+                throw Error{"missing_range", offset, address, out.size()};
+            auto data = it->data.subspan(address - it->address);
+            const auto n = std::min(data.size(), out.size());
+            std::copy_n(data.begin(), n, out.begin());
+            out = out.subspan(n);
+            if (!out.empty()) address += n;
+            ++it;
+        }
+    }
+};
+
+std::vector<Packet> packets(std::span<const Word> words) {
+    if (words.size() > 65536) throw Error{"invalid_count", 0};
+    std::vector<Packet> result;
+    for (std::size_t i = 0; i < words.size();) {
+        const Word header = words[i];
+        if ((header >> 30) != 3) throw Error{"expected_type3", i};
+        const auto length = 2 + ((header >> 16) & 0x3fff);
+        if (length > words.size() - i) throw Error{"truncated_packet", i};
+        result.push_back({i, (header >> 8) & 0xff, words.subspan(i + 1, length - 1)});
+        i += length;
+    }
+    return result;
+}
+
+Address pointer(std::span<const Word> words) {
+    return (Address(words[1]) << 32) | words[0];
+}
+
+void validate(Packet& p, const Memory& memory, std::size_t& budget) {
+    const auto w = p.payload;
+    switch (p.opcode) {
+    case 0x64: {
+        if (w.size() != 4 || w[2] != 0x80000000 || (w[0] & 3) || !w[3] || w[3] > 0x3fff)
+            throw Error{"unsupported_table", p.offset};
+        p.address = pointer(w);
+        const auto bytes = 8 * w[3];
+        if (bytes > budget) throw Error{"table_limit", p.offset};
+        budget -= bytes;
+        std::vector<uint8_t> data(bytes);
+        memory.read(p.address, data, p.offset);
+        for (std::size_t i = 0; i < bytes; i += 4)
+            p.pairs.push_back(data[i] | (Word(data[i+1]) << 8) |
+                              (Word(data[i+2]) << 16) | (Word(data[i+3]) << 24));
+        break;
+    }
+    case 0x76:
+        if (w.size() < 2 || w[0] >= 0x400 || w.size()-1 > 0x400 - w[0])
+            throw Error{"unsupported_sh_range", p.offset};
+        p.first_register = 0x2c00 + w[0];
+        break;
+    case 0x2d:
+        if (w.size() != 2) throw Error{"invalid_draw", p.offset};
+        break;
+    case 0x49:
+        if (w.size() != 7) throw Error{"invalid_release", p.offset};
+        break;
+    }
+}
+}
+
+std::vector<Packet> inspect(Submission input) {
+    auto stream = packets(input.words);
+    const Memory memory(input.snapshots);
+    std::size_t budget = 65536 * sizeof(Word); // bound repeated table expansion
+    for (auto& p : stream) validate(p, memory, budget);
+    return stream;
+}
+
+Move literal_move(std::span<const Word> code) {
+    if (code.size() < 2) throw Error{"truncated_shader", 0};
+    if ((code[0] & 0xfe01ffff) != 0x7e0002ff) throw Error{"unsupported_shader", 0};
+    return {(code[0] >> 17) & 0xff, code[1]};
+}
+
+Triangle decode_triangle(Submission input) {
+    auto stream = packets(input.words);
+    const Memory memory(input.snapshots);
+    // One register block, one draw, one completion marker. Reject all other
+    // packet kinds and flags, even those retained for structural C1 inspection.
+    constexpr Word expected[] = {0x76, 0x2d, 0x49};
+    Triangle state{};
+    std::size_t stage = 0;
+    for (auto& p : stream) {
+        if (stage >= std::size(expected) || p.opcode != expected[stage] ||
+            (input.words[p.offset] & 0xff))
+            throw Error{"unsupported_operation", p.offset};
+        std::size_t budget = 0;
+        validate(p, memory, budget);
+        auto w = p.payload;
+        if (p.opcode == 0x76) {
+            // Test registers: clear, blend, texture low/high, linear RGBA8 tag.
+            if (p.first_register != 0x2c00 || w.size() != 6 || w[2] > 1 || w[5] != 1)
+                throw Error{"unsupported_state", p.offset};
+            state.clear_rgba = w[1];
+            state.source_over = w[2];
+            memory.read(pointer(w.subspan(3)), state.texture, p.offset);
+        } else if (p.opcode == 0x2d) {
+            if (w[0] != 3 || w[1] != 2) throw Error{"unsupported_draw", p.offset};
+            state.count = w[0];
+        } else {
+            if (!w[0] || !std::ranges::all_of(w.subspan(1), [](Word v){ return v == 0; }))
+                throw Error{"unsupported_fence", p.offset};
+            state.fence = w[0];
+        }
+        ++stage;
+    }
+    if (stage != std::size(expected)) throw Error{"incomplete_triangle", input.words.size()};
+    return state;
+}
+}

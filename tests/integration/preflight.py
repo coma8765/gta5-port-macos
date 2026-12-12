@@ -1,0 +1,109 @@
+"""Read-only static checks for generated guests and the optional appendix image."""
+from collections import Counter
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+executable, root = sys.argv[1], Path(sys.argv[2])
+expected = json.loads((Path(__file__).resolve().parents[2] / "tools/fixtures/expected.json").read_text())
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def report(command, source, code=0):
+    result = subprocess.run([executable, command, source, "--json"], stdout=subprocess.PIPE,
+                            timeout=30, check=False)
+    require(result.returncode == code, f"{command} exit {result.returncode}")
+    require(len(result.stdout) <= (16 << 20) + 1, "oversized report")
+    doc = json.loads(result.stdout.decode("utf-8"))
+    require(doc["schema_version"] == 1 and doc["executed"] is False, "static schema")
+    return doc
+
+
+def check(source):
+    info = report("inspect", source)
+    require(info["status"] == "identified" and "modules" not in info, "inspect scope")
+    doc = report("check", source)
+    require(info["descriptor"] == doc["descriptor"], "descriptor changed")
+    require(doc["status"] == "blocked" and doc["blockers"][-1] == "backend_unqualified"
+            and doc["reason"] == doc["blockers"][0], "startup policy")
+    require(doc["modules"][0]["name"] == doc["descriptor"]["entry"] == "eboot.bin", "entry")
+    names = {m["name"] for m in doc["modules"]}
+    require(all(b["module"] in names for b in doc["bindings"]), "unknown relocation owner")
+    for module in doc["modules"]:
+        counts = Counter(str(b["type"]) for b in doc["bindings"] if b["module"] == module["name"])
+        require(dict(counts) == module["relocation_counts"], "incomplete bindings")
+        require({c["dependency"] for c in module["candidates"]} == set(module["dependencies"]),
+                "incomplete dependency decisions")
+        for candidate in module["candidates"]:
+            if candidate["selected"]:
+                require(not candidate["reason"] and candidate["path"] in names, "unmapped selection")
+            else:
+                require(candidate["reason"], "unexplained rejection")
+    return doc
+
+
+for name in ("A", "B"):
+    doc = check(root / name)
+    spec = expected[name]
+    main = doc["modules"][0]
+    require(doc["descriptor"]["test_nids"] == spec["calls"], "fixture metadata")
+    require(doc["blockers"] == ["backend_unqualified"], "unexpected loader blocker")
+    require(main["segments"] and all(main[k] == spec[k] for k in ("entry", "bias", "dependencies")),
+            "fixture layout")
+    require(doc["initialization"] == spec["dependencies"] + ["eboot.bin"], "initialization order")
+    if name == "A":
+        require(main["tls"] is None and not doc["bindings"], "unexpected TLS or relocation")
+    else:
+        require(main["tls"]["filesz"] == 4 and main["elf_offset"] == 256, "wrapper or TLS")
+        library = doc["modules"][1]
+        require(library["name"] == "libfixture.so" and main["candidates"][0]["selected"]
+                and any(e["name"] == "fixture_error" for e in library["exports"]), "library export")
+        binding, = doc["bindings"]
+        require(binding["type"] == 8 and binding["provider"] == "eboot.bin"
+                and not binding["reason"] and not binding["deferred"]
+                and binding["target"] >= spec["bias"] and binding["value"] == binding["target"] + 8,
+                "relative write")
+
+require(report("inspect", root / "absent", 1)["status"] == "error", "missing input")
+
+
+def verify_image(source):
+    digest = hashlib.sha256()
+    with source.open("rb") as image:
+        while chunk := image.read(1 << 20):
+            digest.update(chunk)
+    require(source.stat().st_size == 109838336 and digest.hexdigest() ==
+            "17d74b91f326a9e84ceb98f1d71020940da658ae3e545663508fb701498cfce3", "appendix hash")
+
+
+def appendix(source):
+    verify_image(source)
+    try:
+        doc = check(source)
+        app = doc["descriptor"]
+        require((app["title_id"], app["version"], app["title"]) ==
+                ("PPSA22520", "01.000.011", "ANIMAL WELL"), "appendix metadata")
+        main = doc["modules"][0]
+        fields = dict(entry_size=36264122, module_kind="self", wrapper_records=12,
+                      elf_offset=0x1a0, elf_type=0xfe10, program_headers=14, entry=0x70,
+                      relocation_counts={"1": 2, "6": 3, "7": 406, "8": 2812})
+        for key, value in fields.items():
+            require(main[key] == value, f"appendix {key}")
+        require(len(main["segments"]) == 5 and len(main["dependencies"]) == 17, "appendix layout")
+        require(any(c["dependency"] == "libSceAgcDriver.prx"
+                    and c["path"] == "fakelib/libSceAgcDriver.sprx"
+                    and not c["selected"] and c["reason"] != "missing_dependency"
+                    for c in main["candidates"]), "alias candidate")
+        require(len(doc["blockers"]) > 1, "expected unresolved startup work")
+    finally:
+        verify_image(source)
+
+
+if len(sys.argv) == 4:
+    appendix(Path(sys.argv[3]))

@@ -1,10 +1,10 @@
-#include "decode.hpp"
+#include "gpu/commands.hpp"
 
 #include <array>
 #include <iostream>
 #include <sstream>
 
-using namespace gpu;
+using namespace ps5::gpu;
 
 namespace {
 template<typename T> T read() {
@@ -21,35 +21,32 @@ void decode() {
     if (!count || count > 65536 || mapped > 65536) throw Error{"invalid_count", 0};
     std::vector<Word> words(count);
     for (auto& w : words) w = read<Word>();
-    Snapshot memory;
+    std::vector<std::array<uint8_t, 4>> data(mapped);
+    std::vector<Snapshot> memory;
     for (Word i = 0; i < mapped; ++i) {
         const auto addr = read<Address>();
-        if ((addr & 3) || !memory.emplace(addr, read<Word>()).second)
-            throw Error{"invalid_mapping", i, addr};
+        if (addr & 3) throw Error{"invalid_mapping", i, addr};
+        const auto value = read<Word>();
+        for (unsigned j = 0; j < 4; ++j) data[i][j] = uint8_t(value >> (8*j));
+        memory.push_back({addr, data[i]});
     }
     const std::array code{read<Word>(), read<Word>()};
-    const auto stream = packets(words);
+    const auto stream = inspect({words, memory});
     std::ostringstream out;
     out << R"({"schema_version":1,"track":"gpu","status":"pass","reason":"ok","last_stage":"decoded","packets":[)";
     for (const auto& packet : stream) {
-        const auto [offset, op, w] = packet;
+        const auto& [offset, op, w, address, pairs, first] = packet;
         if (offset) out << ',';
         out << R"({"offset":)" << offset << R"(,"opcode":)" << op;
         if (op == 0x64) {
-            const auto table = lookup(packet, memory);
-            out << R"(,"address":)" << table.address << R"(,"pairs":[)";
-            for (std::size_t i = 0; i < table.pairs.size(); ++i)
-                out << (i ? "," : "") << table.pairs[i];
+            out << R"(,"address":)" << address << R"(,"pairs":[)";
+            for (std::size_t i = 0; i < pairs.size(); ++i)
+                out << (i ? "," : "") << pairs[i];
             out << ']';
         } else if (op == 0x76) {
-            if (w.size() < 2 || w[0] >= 0x400 || w.size() - 1 > 0x400 - w[0])
-                throw Error{"unsupported_sh_range", offset};
-            out << R"(,"first_register":)" << 0x2c00 + w[0] << R"(,"value":)" << w[1];
+            out << R"(,"first_register":)" << first << R"(,"value":)" << w[1];
         } else if (op == 0x2d) {
-            if (w.size() != 2) throw Error{"invalid_draw", offset};
             out << R"(,"count":)" << w[0];
-        } else if (op == 0x49 && w.size() != 7) {
-            throw Error{"invalid_release", offset};
         }
         out << '}';
     }
