@@ -59,6 +59,56 @@ static void cancelled(DrawGuest& guest) {
     check(guest.session.dispatch().exit.reason == cpu::Reason::cancelled, "failed session resumed");
 }
 
+static void check_capture(const std::filesystem::path& directory) {
+    using gpu::SyncKind;
+    auto rejects = [](auto operation, std::string_view reason) {
+        try {
+            operation();
+        } catch (const std::logic_error& e) {
+            check(reason == e.what(), "wrong capture diagnostic");
+            return;
+        }
+        throw std::runtime_error("invalid capture accepted");
+    };
+
+    DrawGuest guest(directory, 'M');
+    auto& session = guest.session;
+    rejects([&]{ session.capture(); }, "capture_not_started");
+    rejects([&]{ session.start_capture(0); }, "invalid_queue_id");
+    session.start_capture(42);
+    rejects([&]{ session.start_capture(7); }, "capture_already_started");
+    const auto& capture = session.capture();
+    check(capture.queue_id == 42 && capture.draws.empty(), "wrong initial capture");
+
+    auto submit = [](const auto&, const auto&) { return 0; };
+    auto flip = [](unsigned) { return 0; };
+    check(guest.run(submit, flip) == 0 && capture.draws.size() == 1, "missing headless draw");
+    // Modify the guest after retirement. The second draw reuses the texture address.
+    for (unsigned offset : {256u, 328u, 4096u})
+        guest.engine->write(guest.base + offset, std::array<uint8_t, 4>{});
+    check(guest.run(submit, flip, [&](unsigned) {
+        check(capture.draws.size() == 1, "premature presentation record");
+        return 0;
+    }) == 0 && capture.draws.size() == 2, "missing simulated presentation");
+    const auto& first = capture.draws[0];
+    const auto& second = capture.draws[1];
+    check(first.submit_pc == guest.base + 64 && first.flip_pc == guest.base + 96 &&
+          first.commands_address == guest.base + 256 && first.shader_address == guest.base + 328 &&
+          first.texture_address == guest.base + 4096, "wrong capture addresses");
+    check(first.commands[0] == 0xc0057600 && first.shader[0] == 0x7e0002ff &&
+          first.texture[0] == 220 && first.texture_version == 1 && second.texture[0] == 0 &&
+          second.texture_version == 2, "capture lost snapshot");
+    check(first.sync == std::array<gpu::SyncRecord, 4>{{{SyncKind::submit, 7},
+          {SyncKind::complete, 7}, {SyncKind::flip, 7}, {SyncKind::discard, 7}}} &&
+          second.sync == std::array<gpu::SyncRecord, 4>{{{SyncKind::submit, 8},
+          {SyncKind::complete, 8}, {SyncKind::flip, 8}, {SyncKind::presented, 8}}},
+          "wrong capture sync");
+
+    DrawGuest late(directory, 'A');
+    check(late.run(submit, flip) == 0, "uncaptured draw failed");
+    rejects([&]{ late.session.start_capture(1); }, "capture_started_late");
+}
+
 static void check_repeat(const std::filesystem::path& directory, bool advance) {
     DrawGuest guest(directory, 'A');
     // Replace the post-flip UD2 at +97 with a short jump back to +0.
@@ -124,6 +174,7 @@ int main(int argc, char** argv) try {
     const std::filesystem::path directory = argv[1];
     check_deadline();
     check_fixtures(directory);
+    check_capture(directory);
     check_repeat(directory, false);
     check_repeat(directory, true);
     check_failed_frame(directory, 20, 0x050f0100, "unsupported_fragment_opcode", 2);
@@ -150,17 +201,22 @@ int main(int argc, char** argv) try {
     }
     {
         DrawGuest guest(directory, 'A');
+        guest.session.start_capture(1);
         check(run(guest, 'A', 9) == 9 && submits == 1 && !flips, "flipped after failed submit");
+        check(guest.session.capture().draws.empty(), "captured failed callback");
         cancelled(guest);
     }
     {
         DrawGuest guest(directory, 'B');
+        guest.session.start_capture(1);
         check(run(guest, 'B', 0, 10) == 10 && flips == 1, "lost flip failure");
+        check(guest.session.capture().draws.empty(), "captured failed callback");
         cancelled(guest);
     }
     // Simulate a presentation error after a successful completion and flip.
     {
         DrawGuest guest(directory, 'A');
+        guest.session.start_capture(1);
         unsigned stage = 0;
         int rc = guest.run([&](const gpu::Triangle&, const gpu::ShaderPair&) {
             check(stage++ == 0, "submit order");
@@ -173,6 +229,7 @@ int main(int argc, char** argv) try {
             return 11;
         });
         check(rc == 11 && stage == 3, "lost presentation failure");
+        check(guest.session.capture().draws.empty(), "captured failed callback");
         cancelled(guest);
     }
     auto reject = [&](unsigned at, uint32_t value, std::string_view reason, unsigned offset,

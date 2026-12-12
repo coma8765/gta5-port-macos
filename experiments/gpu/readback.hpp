@@ -10,11 +10,12 @@ using Readback = std::array<uint8_t, readback_side * readback_side * 4>;
 class MetalRenderer {
     struct Resources;
     std::unique_ptr<Resources> resources;
-    int render(const ps5::gpu::Triangle&, const ps5::gpu::ShaderPair&, Readback&, Readback&);
 
 public:
     MetalRenderer();
     ~MetalRenderer();
+    int render(const ps5::gpu::Triangle&, const ps5::gpu::ShaderPair&,
+               Readback& clear, Readback& frame);
     unsigned uploads() const;
     unsigned pipelines() const;
     int check_draw(const ps5::gpu::Triangle& state, const ps5::gpu::ShaderPair& pair,

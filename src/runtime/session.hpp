@@ -1,5 +1,5 @@
 #pragma once
-#include "gpu/queue.hpp"
+#include "gpu/capture.hpp"
 #include "ps5/cpu.hpp"
 #include "services/read.hpp"
 #include "services/constructors.hpp"
@@ -45,6 +45,7 @@ class Session {
     std::vector<Trap> read_traps;
     services::Files files;
     gpu::FrameQueue draw_queue;
+    std::optional<gpu::Capture> recording;
     struct InitEnvSite { uint64_t pc, slot, return_pc; };
     std::optional<InitEnvSite> init_env;
     bool returned{};
@@ -65,6 +66,9 @@ public:
     Session& operator=(const Session&) = delete;
 
     Event dispatch(std::span<const Trap> allowed = {}, uint64_t stop = 0);
+    // Opt in before first dispatch. Only successfully retired draws are visible.
+    void start_capture(gpu::Word queue_id);
+    const gpu::Capture& capture() const;
     int dispatch_draw(Trap submit_site, Trap flip_site, const Submit&, const Flip&,
                       const PresentFrame& = {});
     void register_read(Trap);
