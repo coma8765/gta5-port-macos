@@ -16,6 +16,8 @@ struct Result {
     bool executed{};
     bool in_initializer{};
     bool init_env_returned{};
+    bool dt_init_entered{}, dt_init_returned{};
+    unsigned constructors_returned{}, constructor_services{};
     unsigned atexit_returns{}, callbacks_returned{};
     std::string stage{"preflight"}, module, target, reason;
     unsigned dispatches{};
