@@ -1,0 +1,24 @@
+#include "live.hpp"
+#include <iostream>
+
+using namespace ps5::runtime;
+
+int main() {
+    std::stop_source cancelled;
+    cancelled.request_stop();
+    for (bool execute : {false, true}) {
+        for (bool expired : {false, true}) {
+            Limits limits;
+            if (expired) limits.timeout = std::chrono::milliseconds::zero();
+            else limits.cancel = cancelled.get_token();
+            // A limit already reached must win over even the first open.
+            auto report = live("missing-source", execute, limits);
+            const auto& r = report.result;
+            if (r.reason != (expired ? "deadline" : "cancelled") || r.executed ||
+                r.dispatches || report.verified || report.unchanged.has_value()) {
+                std::cerr << r.reason << '\n';
+                return 1;
+            }
+        }
+    }
+}

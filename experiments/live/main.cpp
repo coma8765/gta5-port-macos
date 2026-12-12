@@ -8,6 +8,9 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <unicorn/unicorn.h>
+
+extern const char live_build_id[];
 
 extern char** environ;
 namespace {
@@ -17,8 +20,11 @@ void interrupt(int) { interrupted = 1; }
 // Keep qualification outside the guest deadline. Use this build's tests,
 // never a cached pass file. Leave stdout exclusively for the local report.
 bool qualify() {
+    if (std::string_view(LIVE_CONFIG) != "Release" ||
+        (uc_version(nullptr, nullptr) >> 8) != 0x020104) return false;
+    std::string id = live_build_id, controls = LIVE_CONTROLS;
     std::string python = LIVE_PYTHON, script = LIVE_SCRIPT, build = LIVE_BUILD;
-    char* args[] = {python.data(), script.data(), build.data(), nullptr};
+    char* args[] = {python.data(), script.data(), build.data(), id.data(), controls.data(), nullptr};
     posix_spawn_file_actions_t actions;
     if (posix_spawn_file_actions_init(&actions)) return false;
     pid_t child{};

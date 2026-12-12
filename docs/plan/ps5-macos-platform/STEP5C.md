@@ -11,10 +11,18 @@ Keep the detailed JSON and qualification logs local.
 Follow the [Release build and run instructions](../../../README.md#step-5c-bounded-startup).
 Use an arm64 Mac and Unicorn 2.1.4. The live experiment lives in
 `experiments/live/` and accepts only the appendix SHA-256. The qualification
-worker runs twelve controls, 20 cold launches, 100 cancellations and 100
+worker runs fourteen controls, 20 cold launches, 100 cancellations and 100
 seeded schedules before the five-second guest deadline starts. A missing,
-skipped or failing prerequisite prevents dispatch. The diagnostic run tolerates
-slow synthetic ticks. A single-context worst batch p95 of 16.82 ms exceeded
+skipped or failing prerequisite prevents dispatch. The runner checks its own
+Release configuration and linked Unicorn version. It verifies a shared build ID
+derived from the runtime archives in the worker and controls before and after
+qualification. Run `cmake --build build --target live_rebuild_check` to test
+partial rebuilds and mismatched binaries in a disposable tree with inert input.
+
+Preparation observes cancellation and the deadline between stages. Once the
+image is pinned, teardown and digest verification still finish after a stop.
+
+The diagnostic run tolerates slow synthetic ticks. A single-context worst batch p95 of 16.82 ms exceeded
 the 16.67 ms cutoff, so this configuration remains unsuitable for real-time use.
 
 ## What changed
