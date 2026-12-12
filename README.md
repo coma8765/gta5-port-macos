@@ -36,10 +36,12 @@ and the exact image in the plan. Keep its reports local.
 build/ps5_live "$SOURCE" --prepare
 build/ps5_live "$SOURCE" --execute
 build/ps5_live "$SOURCE" --execute-init-env
+build/ps5_live "$SOURCE" --prepare-atexit
+build/ps5_live "$SOURCE" --execute-atexit
 ```
 
 Preparation checks the source digest, provider set, entry instructions, mappings,
-relocation bytes, TLS and call traps without dispatch. Both execution modes run
+relocation bytes, TLS and call traps without dispatch. All three execution modes run
 generated CPU qualification before starting the guest. Run each without concurrent
 builds or tests. Ctrl-C cancels the attempt. The guest has five seconds and at
 most 16 dispatches. Exit 0 requires successful preparation or the verified
@@ -52,6 +54,12 @@ The 5C mode `--execute` stops before the first service. The opt-in
 checks the bundled libc definition, returns through the guest stack and stops at
 the unresolved `atexit` call. Expect `init_env_returned` and `verified` to be
 true with reason `unresolved_call`. No callback is registered or invoked.
+
+Use `--prepare-atexit` for the extended read-only checks. The corresponding
+`--execute-atexit` mode returns through both registrations and stops before the
+entry stub invokes `DT_INIT`. Expect `before_dt_init`, two `atexit_returns`
+and zero `callbacks_run`. The session discards the registrations on teardown.
+Only generated programs exercise normal exit and callback execution.
 
 Generated tests exercise shared relocation and dispatch through dependency
 constructors, TLS and entry. Run `ctest --test-dir build -R 'runtime[.](bounded|gate|startup|native|traps|live)' -V`.
