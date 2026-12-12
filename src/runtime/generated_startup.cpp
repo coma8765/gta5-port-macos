@@ -1,5 +1,4 @@
 #include "runtime/generated_startup.hpp"
-#include "runtime/session.hpp"
 #include "runtime/startup.hpp"
 #include "ps5/loader.hpp"
 
@@ -124,15 +123,81 @@ std::vector<uint64_t> constructors(cpu::Engine& engine, const loader::Plan& plan
 }
 }
 
-unsigned start_generated(cpu::Engine& engine, const GeneratedImages& files,
-                         std::span<const std::string> argv,
-                         std::chrono::steady_clock::time_point deadline) {
+
+void relocate(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& startup,
+              std::span<const uint64_t> verified_data) {
+    if (auto blockers = startup_blockers(plan); !blockers.empty())
+        throw std::runtime_error(blockers.front());
+    auto& targets = startup.targets;
+    // Reserve all typed targets first so lazy placement is independent of
+    // relocation order. A trap must identify one service and importer.
+    for (const auto& b : plan.bindings) {
+        if (!b.selected || b.selected->source != loader::ProviderSource::runtime) continue;
+        const auto& provider = *b.selected;
+        const auto& id = provider.identity;
+        if (id.kind == loader::SymbolKind::data &&
+            std::ranges::find(verified_data, provider.address) != verified_data.end())
+            continue;
+        require(id.kind == loader::SymbolKind::function && b.value == provider.address,
+                "unsupported_runtime_binding");
+        auto [it, added] = targets.emplace(provider.address, &b);
+        if (!added) {
+            const auto& prior = it->second->selected->identity;
+            require(it->second->module == b.module && id.module == prior.module &&
+                    id.abi == prior.abi && id.version == prior.version &&
+                    id.kind == prior.kind && id.identifier == prior.identifier,
+                    "ambiguous_trap");
+            // A GLOB_DAT reference and a PLT slot can share a function.
+            // Keep the call slot for the boundary report in either order.
+            if (b.type == 7) it->second = &b;
+        }
+    }
+
+    // Track whole page-rounded ranges, including zero-fill. Never place a
+    // lazy trap inside a later page of a multi-page segment.
+    std::map<uint64_t, uint64_t> occupied;
+    for (const auto& image : plan.modules)
+        for (const auto& s : image.module.segments) {
+            if (!s.memsz) continue;
+            const auto start = image.bias + s.vaddr;
+            occupied.emplace((start + s.memsz + page - 1) & ~(page - 1), start & ~(page - 1));
+        }
+    for (auto address : verified_data) {
+        const auto base = address & ~(page - 1);
+        occupied.emplace(base + page, base);
+    }
+    uint64_t next = 0x71000000;
+    for (const auto& b : plan.bindings) {
+        auto value = b.value;
+        if (b.deferred) {
+            for (;;) {
+                require(next < (1ull << 47), "trap_address_exhausted");
+                auto range = occupied.upper_bound(next);
+                if (range != occupied.end() && next >= range->second) next = range->first;
+                else if (targets.contains(next)) ++next;
+                else break;
+            }
+            value = next++;
+            targets.emplace(value, &b);
+        }
+        store(engine, b.target, value);
+    }
+
+    std::optional<uint64_t> mapped;
+    for (const auto& [pc, binding] : targets) {
+        const auto base = pc & ~(page - 1);
+        if (mapped != base) {
+            engine.map(base, page, rx);
+            mapped = base;
+        }
+        engine.write(pc, std::array<uint8_t, 1>{0xcc});
+    }
+}
+
+PreparedStartup prepare_generated(cpu::Engine& engine, const loader::Plan& plan,
+                                  const GeneratedImages& files,
+                                  std::span<const std::string> argv) {
     require(!argv.empty(), "missing_argv");
-    auto plan = loader::plan(argv.front(), [&](std::string_view name)
-                             -> std::optional<std::vector<uint8_t>> {
-        if (auto it = files.find(name); it != files.end()) return it->second;
-        return std::nullopt;
-    });
     if (auto blockers = startup_blockers(plan); !blockers.empty())
         throw std::runtime_error(blockers.front());
     const auto& main = plan.modules.front();
@@ -159,9 +224,11 @@ unsigned start_generated(cpu::Engine& engine, const GeneratedImages& files,
                 engine.write(address + s.filesz, std::vector<uint8_t>(s.memsz - s.filesz));
         }
     }
-    for (const auto& b : plan.bindings) {
-        require(!b.deferred && b.reason.empty(), "unresolved_startup_binding");
-        store(engine, b.target, b.value);
+    PreparedStartup startup;
+    relocate(engine, plan, startup);
+    for (const auto& [pc, binding] : startup.targets) {
+        const auto base = pc & ~(page - 1);
+        layout.ranges.emplace(base, base + page);
     }
     uint64_t fs = 0;
     if (auto t = main.module.tls) {
@@ -176,22 +243,12 @@ unsigned start_generated(cpu::Engine& engine, const GeneratedImages& files,
     }
     const auto stack = layout.reserve(0x7fff0000 - 2 * page, 2 * page);
     const auto sp = arguments(engine, argv, stack + 2 * page);
-    const auto calls = constructors(engine, plan);
-    // Synthetic ABI uses fresh registers for each call and entry. Only memory,
-    // including the TLS block, survives a constructor's successful return.
-    const auto landing = calls.empty() ? 0 : layout.reserve(0x70000000, page);
-    if (landing) engine.map(landing, page, rx);
-    for (auto address : calls) {
-        store(engine, sp - 8, landing);
-        auto thread = engine.create({address, sp - 8, fs});
-        Session session(engine, std::array{thread}, 128, 32, deadline);
-        auto exit = session.dispatch({}, landing).exit;
-        if (exit.reason != cpu::Reason::stopped)
-            throw std::runtime_error("initializer_failed:" + exit.detail);
-        require(exit.state.rip == landing && exit.state.rsp == sp && exit.state.fs == fs,
-                "invalid_initializer_return");
+    startup.constructors = constructors(engine, plan);
+    if (!startup.constructors.empty()) {
+        startup.landing = layout.reserve(0x70000000, page);
+        engine.map(startup.landing, page, rx);
     }
-    require(std::chrono::steady_clock::now() < deadline, "startup_deadline");
-    return engine.create({main.bias + main.module.entry, sp, fs, 0, sp});
+    startup.entry = {main.bias + main.module.entry, sp, fs, 0, sp};
+    return startup;
 }
 }

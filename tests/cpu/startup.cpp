@@ -1,3 +1,4 @@
+#include "runtime/bounded.hpp"
 #include "runtime/session.hpp"
 #include "runtime/generated_startup.hpp"
 
@@ -82,6 +83,46 @@ int main(int argc, char** argv) try {
         }
         throw std::runtime_error("invalid initializer reached entry");
     };
+    auto bounded = [&](loader::LinkOptions options = {}, Limits limits = {}) {
+        std::set<std::string> seen;
+        return run_generated("main", [&](std::string_view name)
+                             -> std::optional<std::vector<uint8_t>> {
+            require(seen.emplace(name).second, "repeated module read");
+            if (auto it = files.find(name); it != files.end()) return it->second;
+            return std::nullopt;
+        }, options, limits);
+    };
+    files["main"] = load(root / "bounded");
+    loader::LinkOptions service;
+    service.providers.push_back({{{}, 0, {}, loader::SymbolKind::function, "work"},
+                                 loader::ProviderSource::runtime, 0x70000000});
+    for (bool resolved : {false, true}) {
+        auto stop = resolved ? bounded(service) : bounded();
+        const auto pc = resolved ? 0x70000000 : 0x71000000;
+        require(stop.executed && stop.stage == "boundary" && !stop.in_initializer &&
+                stop.reason == (resolved ? "service_boundary" : "unresolved_call") &&
+                stop.module == "main" && stop.target == "work" && stop.exit.trap_pc == pc &&
+                stop.exit.state.rip == pc + 1 && stop.return_pc == 0x802105 &&
+                stop.caller_word == 123 && stop.exit.state.rax == 42 &&
+                stop.exit.state.fs == 0x60000000, "incorrect post-initializer boundary");
+        auto exhausted = bounded(resolved ? service : loader::LinkOptions{},
+                                 {.max_dispatches = stop.dispatches - 1});
+        require(exhausted.executed && exhausted.reason == "dispatch_limit" &&
+                exhausted.dispatches + 1 == stop.dispatches, "initializer budget reset");
+    }
+    // first.so takes six instructions in two dispatches. There must be
+    // no transition to the next constructor or entry once that budget ends.
+    auto limited = bounded({}, {.max_dispatches = 2});
+    require(limited.in_initializer && limited.stage == "initializer" &&
+            limited.reason == "dispatch_limit" && limited.dispatches == 2 &&
+            limited.exit.state.rip == 0x70000000, "lost constructor stop state");
+    files["first.so"] = load(root / "early.so");
+    auto early = bounded();
+    require(early.executed && early.in_initializer && early.reason == "unresolved_call" &&
+            early.module == "first.so" && early.target == "early" &&
+            early.exit.trap_pc == 0x71000001 && early.exit.state.rip == 0x71000002,
+            "lost dependency initializer trap");
+    files["main"] = load(root / "main");
     files["first.so"] = load(root / "trap.so");
     rejects("initializer_failed:unknown_service");
     files["main"] = load(root / "invalid");
