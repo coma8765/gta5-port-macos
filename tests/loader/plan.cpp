@@ -198,15 +198,17 @@ static void check_defined(const fs::path& root) {
     check(!invalid.blockers.empty() && invalid.bindings.size() == 1);
     rejected(invalid.bindings.front(), "invalid_import_metadata");
 
-    files["eboot.bin"] = load(root/"hidden");
     LinkOptions options;
     options.providers.push_back({{{}, 0, {}, SymbolKind::function, "_start"},
                                  ProviderSource::runtime, 0x12340000});
-    auto hidden = build(files, options);
-    check(!hidden.modules.at(0).exports.contains("_start"));
-    check(hidden.blockers.size() == 1 && hidden.bindings.size() == 1);
-    check(hidden.bindings.front().symbol == "_start" && hidden.bindings.front().type == 1);
-    rejected(hidden.bindings.front(), "unresolved_symbol");
+    for (auto name : {"hidden", "internal"}) {
+        files["eboot.bin"] = load(root/name);
+        auto local = build(files, options);
+        check(!local.modules.at(0).exports.contains("_start"));
+        check(local.blockers.size() == 1 && local.bindings.size() == 1);
+        check(local.bindings.front().symbol == "_start" && local.bindings.front().type == 1);
+        rejected(local.bindings.front(), "unsupported_local_definition");
+    }
 
     files["eboot.bin"] = load(root/"hidden-guest");
     files["entry.so"] = load(root/"entry.so");
@@ -217,8 +219,29 @@ static void check_defined(const fs::path& root) {
     check(guest.bindings.size() == 1);
     const auto& relocation = guest.bindings.front();
     check(relocation.module == "eboot.bin" && relocation.symbol == "_start" && relocation.type == 1);
-    check(guest.blockers == Names{"eboot.bin:unresolved_symbol:1:_start"});
-    rejected(relocation, "unresolved_symbol");
+    check(guest.blockers == Names{"eboot.bin:unsupported_local_definition:1:_start"});
+    rejected(relocation, "unsupported_local_definition");
+}
+
+static void check_protected(const fs::path& root) {
+    Files files{{"eboot.bin", load(root/"protected-entry")},
+                {"protected.so", load(root/"protected.so")},
+                {"external.so", load(root/"external.so")}};
+    auto p = build(files, {});
+    auto memory = apply_plan(files, p);
+    check(p.modules.size() == 3 && p.bindings.size() == 2);
+    const auto& entry = p.modules[0];
+    const auto& library = p.modules[1];
+    check(entry.name == "eboot.bin" && library.name == "protected.so");
+    check(entry.exports.at("_start") != library.exports.at("_start"));
+    for (const auto& b : p.bindings) {
+        check(b.module == library.name || b.module == "external.so");
+        const auto& expected = b.module == library.name ? library : entry;
+        check(b.symbol == "_start" && b.type == 1 && b.decision == BindingDecision::bound);
+        check(b.selected && b.selected->source == ProviderSource::guest && b.provider == expected.name);
+        check_word(memory, b.target, expected.exports.at("_start"));
+    }
+    check(p.bindings[0].module != p.bindings[1].module);
 }
 
 static void check_got(const fs::path& root) {
@@ -241,9 +264,24 @@ static void check_got(const fs::path& root) {
     };
     bound(build(files, LinkOptions{{function}, {}}), function);
 
-    // Both instructions use NOTYPE GLOB_DAT. Only the load declares a data import.
+    // The NOTYPE GLOB_DAT load alone gives no evidence of the required kind.
     files["eboot.bin"] = load(root/"got-data");
     bound(typed(files, data.identity, {data}), data);
+    for (const auto& offers : {std::vector{function, data}, std::vector{data, function}}) {
+        bound(typed(files, function.identity, offers), function);
+        bound(typed(files, data.identity, offers), data);
+
+        auto invalid = offers;
+        for (auto& offer : invalid)
+            if (offer.identity.kind == SymbolKind::data) offer.address = 1ull << 47;
+        bound(build(files, LinkOptions{invalid, {}}), function);
+
+        auto ambiguous = build(files, LinkOptions{offers, {}});
+        check(ambiguous.blockers.size() == 1 && ambiguous.bindings.size() == 1);
+        const auto& b = ambiguous.bindings.front();
+        check(b.symbol == "work" && b.type == 6 && b.required.kind == SymbolKind::unknown);
+        rejected(b, "ambiguous_provider");
+    }
 }
 
 static void check_pointer(const fs::path& root) {
@@ -412,6 +450,7 @@ static void check_typed_data(const fs::path& root) {
 int main(int argc, char** argv) {
     check(argc == 3);
     fs::path fixtures(argv[1]), extra(argv[2]);
+    check_protected(extra);
     check_defined(extra);
     check_got(extra);
     check_pointer(extra);
