@@ -16,8 +16,9 @@ def worker(command, timeout):
         return b'{"contexts_started":2,"cancellation_ms":0.2}'
     if command[1] in ("bench", "bench-pair"):
         pair = command[1] == "bench-pair"
+        batch = dict(p50_ms=3, p95_ms=12 if pair else 8, switches=4000 if pair else 0)
         return json.dumps(dict(mode="serialized_pair" if pair else "single", contexts=2 if pair else 1,
-                               batches=[dict(p95_ms=12 if pair else 8, switches=4000 if pair else 0)] * 3))
+                               service_batch_us=5, batches=[batch] * 3))
     return b""
 
 
@@ -45,6 +46,37 @@ class SerializedReport(unittest.TestCase):
         self.assertEqual(report["benchmark"]["timing"], "profile")
         self.assertEqual(report["worst_p95_ms"], 12)
 
+    def reject_sample(self, mode, field, value):
+        def invalid(command, timeout):
+            result = worker(command, timeout)
+            if command[-1] != mode:
+                return result
+            sample = json.loads(result)
+            # A single bad middle batch can be hidden by max().
+            target = sample if field == "service_batch_us" else sample["batches"][1]
+            target[field] = value
+            return json.dumps(sample)
+
+        with self.subTest(mode=mode, field=field, value=value):
+            stage = "baseline_complete" if mode == "bench-pair" else "scheduling_complete"
+            report = self.result(invalid, "fail", "invalid_worker_result", stage)
+            self.assertNotIn("timing", report)
+            json.dumps(report, allow_nan=False)
+
+    def test_invalid_timing(self):
+        for value in (-1, float("nan"), float("inf"), False):
+            for field in ("p50_ms", "p95_ms", "service_batch_us"):
+                self.reject_sample("bench-pair", field, value)
+        for mode in ("bench", "bench-pair"):
+            self.reject_sample(mode, "p95_ms", 2.5)  # Below the 3 ms median.
+
+    def test_invalid_switches(self):
+        for mode in ("bench", "bench-pair"):
+            for value in (float("nan"), float("inf"), 2000.5, False, True, 0.0, 4000.0):
+                self.reject_sample(mode, "switches", value)
+        self.reject_sample("bench", "switches", 1)
+        self.reject_sample("bench-pair", "switches", 1999)
+
     def test_prerequisites(self):
         self.result(FileNotFoundError(), "blocked", "missing_worker", "none")
         self.result(subprocess.CalledProcessError(77, "worker"), "blocked", "host_unavailable", "none")
@@ -59,15 +91,6 @@ class SerializedReport(unittest.TestCase):
 
         report = self.result(fail_seed, "fail", "worker_failed", "cancellations_complete")
         self.assertEqual(report["failing_seed"], 32)
-
-    def test_no_actual_switches(self):
-        def no_switches(command, timeout):
-            result = worker(command, timeout)
-            if command[-1] == "bench-pair":
-                return result.replace('"switches": 4000', '"switches": 0')
-            return result
-
-        self.result(no_switches, "fail", "invalid_worker_result", "baseline_complete")
 
 
 if __name__ == "__main__":

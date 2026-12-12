@@ -1,14 +1,158 @@
+#include "fixtures.hpp"
 #include "runtime/session.hpp"
 
+#include <array>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
+#include <type_traits>
 
 namespace {
 using namespace ps5::runtime;
 
 void check(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+static_assert(!std::is_copy_constructible_v<Session> && !std::is_copy_assignable_v<Session>);
+
+using Clock = std::chrono::steady_clock;
+namespace cpu = ps5::cpu;
+
+struct LateEngine final : cpu::Engine {
+    explicit LateEngine(cpu::Reason result) : result(result) {}
+    cpu::Reason result;
+    bool cancelled{};
+
+    cpu::Exit run(unsigned, uint64_t, Clock::time_point deadline, uint64_t) override {
+        std::this_thread::sleep_until(deadline);
+        return {result, {.rip = 0x401234, .rax = 42}, result == cpu::Reason::service ? "int3" : "",
+                0x401233};
+    }
+    void cancel() override { cancelled = true; }
+
+    cpu::GuestMemory& memory() override { throw std::logic_error("unexpected memory access"); }
+    void map(uint64_t, uint64_t, unsigned) override { throw std::logic_error("unexpected map"); }
+    void write(uint64_t, std::span<const uint8_t>) override { throw std::logic_error("unexpected write"); }
+    void read(uint64_t, std::span<uint8_t>) override { throw std::logic_error("unexpected read"); }
+    unsigned create(cpu::Registers) override { throw std::logic_error("unexpected create"); }
+    void set_r11(unsigned, uint64_t) override { throw std::logic_error("unexpected set_r11"); }
+};
+
+void late_exits() {
+    constexpr Trap allowed[]{{0x401233, 0x401234}};
+    for (auto reason : {cpu::Reason::service, cpu::Reason::stopped}) {
+        LateEngine engine(reason);
+        Session session(engine, std::array{7u, 8u}, 10, 2,
+                        Clock::now() + std::chrono::milliseconds(30));
+        auto [thread, exit] = session.dispatch(allowed, reason == cpu::Reason::stopped ? 0x401234 : 0);
+        check(engine.cancelled && exit.reason == cpu::Reason::cancelled && exit.detail == "deadline" &&
+              thread == 7 && exit.state.rip == 0x401234 && exit.state.rax == 42, "late exit");
+    }
+}
+
+void scheduling_controls() {
+    using cpu::Reason;
+    constexpr uint64_t base = 0x400000;
+    constexpr uint8_t program[]{0x90, 0xcc, 0xcc}; // nop, int3, int3
+    constexpr Trap allowed[]{{base + 1, base + 2}, {base + 2, base + 3}};
+    for (unsigned limit : {0u, 1u, 10u}) {
+        auto engine = cpu::unicorn();
+        engine->map(base, 4096, 5);
+        engine->write(base, program);
+        auto first = engine->create({base});
+        auto second = engine->create({base + 1});
+        auto deadline = Clock::now() + std::chrono::seconds(1);
+        Session session(*engine, std::array{first, second}, limit == 1 ? 1 : 2, limit, deadline);
+        if (limit < 2) {
+            auto [thread, exit] = session.dispatch(allowed);
+            check(exit.reason == Reason::cancelled && exit.detail == "dispatch_limit" &&
+                  session.ticks() == limit && thread == first &&
+                  exit.state.rip == (limit ? base + 1 : 0), "dispatch limit context");
+            continue;
+        }
+
+        try {
+            Session invalid(*engine, std::array{first, first, second}, 2, limit, deadline);
+            throw std::runtime_error("accepted duplicate thread");
+        } catch (const std::invalid_argument& error) {
+            check(std::string_view(error.what()) == "duplicate_thread", "wrong schedule error");
+        }
+        auto event = session.dispatch(allowed);
+        check(event.thread == first && event.exit.reason == Reason::service, "first context");
+        session.retire(first);
+        for (auto trap : allowed) {
+            event = session.dispatch(allowed);
+            check(event.thread == second && event.exit.reason == Reason::service &&
+                  event.exit.trap_pc == trap.pc, "retired context ran again");
+        }
+    }
+}
+
+void dispatch_controls() {
+    using namespace ps5::cpu;
+    constexpr uint64_t base = 0x400000;
+    constexpr uint8_t program[]{0xcc, 0xcc, 0xcd, 3, 0x0f, 5, 0xeb, 0xfe};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    auto reject = [&](unsigned offset, Trap allowed, Reason reason, std::string_view detail) {
+        auto engine = unicorn();
+        engine->map(base, 4096, 5);
+        engine->write(base, program);
+        unsigned threads[]{engine->create({base + offset})};
+        Session session(*engine, threads, 1, 4, deadline);
+        auto exit = session.dispatch(std::array{allowed}).exit;
+        check(exit.reason == reason && exit.detail == detail, "unexpected exit: " + exit.detail);
+        check(session.dispatch().exit.reason == Reason::cancelled, "resumed rejected exit");
+    };
+    reject(1, {base, base + 1}, Reason::fault, "unknown_service");
+    reject(0, {base, base + 2}, Reason::fault, "invalid_resume_pc");
+    reject(2, {base + 2, base + 3}, Reason::fault, "unsupported_interrupt");
+    reject(4, {}, Reason::fault, "unsupported_syscall");
+    reject(6, {}, Reason::cancelled, "dispatch_limit");
+
+    auto engine = unicorn();
+    unsigned threads[]{engine->create({base}), engine->create({base})};
+    try {
+        Session session(*engine, threads, 1, 4, deadline, true);
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()) == "parallel_unsupported") return;
+        throw;
+    }
+    throw std::runtime_error("accepted parallel execution");
+}
+
+// In-memory file double for the service boundary. Commit the cursor only after copy-out.
+struct File {
+    std::array<uint8_t, 5> bytes{10, 11, 12, 13, 14};
+    size_t position = 1;
+
+    ps5::cpu::CopyResult read(ps5::cpu::GuestMemory& memory, uint64_t address) {
+        auto remaining = std::span(bytes).subspan(position);
+        auto result = memory.write(address, remaining);
+        if (result == ps5::cpu::CopyResult::ok) position += remaining.size();
+        return result;
+    }
+};
+
+void rejected_copy() {
+    using namespace ps5::cpu;
+    auto engine = unicorn();
+    constexpr uint64_t page = 4096;
+    engine->map(page, page, 6);
+    File file;
+    auto& memory = engine->memory();
+    check(file.read(memory, 2 * page - 2) == CopyResult::unmapped && file.position == 1,
+          "gap advanced file");
+    engine->map(2 * page, page, 4);
+    check(file.read(memory, 2 * page - 2) == CopyResult::protected_access && file.position == 1,
+          "read-only page advanced file");
+    std::array<uint8_t, 4> bytes{};
+    check(memory.read(2 * page - 2, bytes) == CopyResult::ok &&
+          bytes == std::array<uint8_t, 4>{}, "partial file copy");
+    check(file.read(memory, page) == CopyResult::ok && file.position == 5 &&
+          memory.read(page, bytes) == CopyResult::ok &&
+          bytes == std::array<uint8_t, 4>{11, 12, 13, 14}, "file retry");
 }
 
 Bytes read(const ps5::content::Tree& tree, const std::string& name) {
@@ -67,6 +211,10 @@ int main(int argc, char** argv) try {
         reject_export(root, read(*provider, "object.so"), "incompatible_callable");
         return 0;
     }
+    late_exits();
+    scheduling_controls();
+    dispatch_controls();
+    rejected_copy();
     auto first = compare(root, Fixture::A);
     compare(root, Fixture::B);
     check(compare(root, Fixture::A) == first, "session state leaked from B");

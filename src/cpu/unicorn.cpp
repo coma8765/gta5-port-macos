@@ -2,6 +2,7 @@
 #include <unicorn/unicorn.h>
 
 #include <atomic>
+#include <map>
 #include <sys/sysctl.h>
 #include <stdexcept>
 #include <vector>
@@ -15,14 +16,52 @@ void check(uc_err status) {
     if (status != UC_ERR_OK) throw std::runtime_error(uc_strerror(status));
 }
 
+class CheckedMemory final : public GuestMemory {
+    Engine& engine;
+    struct Mapping { uint64_t start; unsigned flags; };
+    // Keyed by exclusive end. Unicorn rejects overlapping mappings.
+    std::map<uint64_t, Mapping> mappings;
+
+    CopyResult validate(uint64_t address, size_t size, unsigned permission) const {
+        if (size > UINT64_MAX - address) return CopyResult::overflow;
+        const auto end = address + size;
+        for (auto it = mappings.upper_bound(address); address < end; ++it) {
+            if (it == mappings.end() || it->second.start > address) return CopyResult::unmapped;
+            if (!(it->second.flags & permission)) return CopyResult::protected_access;
+            address = it->first;
+        }
+        return CopyResult::ok;
+    }
+
+public:
+    explicit CheckedMemory(Engine& owner) : engine(owner) {}
+
+    void record(uint64_t address, uint64_t size, unsigned flags) {
+        mappings.emplace(address + size, Mapping{address, flags});
+    }
+
+    CopyResult read(uint64_t address, std::span<uint8_t> bytes) override {
+        auto result = validate(address, bytes.size(), 4);
+        if (result == CopyResult::ok) engine.read(address, bytes);
+        return result;
+    }
+
+    CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override {
+        auto result = validate(address, bytes.size(), 2);
+        if (result == CopyResult::ok) engine.write(address, bytes);
+        return result;
+    }
+};
+
 // One owner runs and mutates the engine. Only cancel() may be called concurrently.
 class Unicorn final : public Engine {
     std::unique_ptr<uc_engine, decltype(&uc_close)> engine{nullptr, uc_close};
+    CheckedMemory checked{*this};
     Context initial{nullptr, uc_context_free};
     std::vector<Context> threads;
     std::atomic<bool> cancelled{};
     Clock::time_point deadline;
-    uint64_t remaining{};
+    uint64_t remaining{}, instruction_pc{};
     Reason reason{};
     const char* detail = "";
 
@@ -40,8 +79,9 @@ class Unicorn final : public Engine {
         uc_emu_stop(engine.get());
     }
 
-    static void instruction(uc_engine*, uint64_t, uint32_t, void* arg) {
+    static void instruction(uc_engine*, uint64_t pc, uint32_t, void* arg) {
         auto& self = *static_cast<Unicorn*>(arg);
+        self.instruction_pc = pc;
         if (!self.remaining) self.halt(Reason::budget);
         else if (self.cancelled.load(std::memory_order_relaxed))
             self.halt(Reason::cancelled, "cancelled");
@@ -49,9 +89,13 @@ class Unicorn final : public Engine {
             self.halt(Reason::cancelled, "deadline");
     }
 
-    static void interrupt(uc_engine*, uint32_t vector, void* arg) {
+    static void interrupt(uc_engine* uc, uint32_t vector, void* arg) {
         auto& self = *static_cast<Unicorn*>(arg);
-        if (vector == 3) self.halt(Reason::service, "int3");
+        // INT $3 also raises vector 3. Only the single-byte INT3 is a service trap.
+        uint8_t opcode{};
+        if (vector == 3 && uc_mem_read(uc, self.instruction_pc, &opcode, 1) == UC_ERR_OK &&
+            opcode == 0xcc)
+            self.halt(Reason::service, "int3");
         else self.halt(Reason::fault, "unsupported_interrupt");
     }
 
@@ -88,11 +132,14 @@ public:
         initial = snapshot();
     }
 
+    GuestMemory& memory() override { return checked; }
+
     void map(uint64_t address, uint64_t size, unsigned flags) override {
         if (!size || ((address | size) & 4095) || size > UINT64_MAX - address || flags > 7)
             throw std::invalid_argument("invalid_mapping");
         unsigned prot = ((flags & 4) >> 2) | (flags & 2) | ((flags & 1) << 2);
         check(uc_mem_map(engine.get(), address, size, prot));
+        checked.record(address, size, flags);
     }
 
     void write(uint64_t address, std::span<const uint8_t> bytes) override {
@@ -146,7 +193,7 @@ public:
         }
         if (reason == Reason::stopped && (!stop || regs.rip != stop))
             return {Reason::fault, regs, "unexpected_halt"};
-        return {reason, regs, detail};
+        return {reason, regs, detail, reason == Reason::service ? instruction_pc : 0};
     }
 
     void cancel() override { cancelled.store(true); }
