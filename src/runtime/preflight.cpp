@@ -386,10 +386,11 @@ Report bounded_preflight(const std::filesystem::path& source) {
         return j;
     };
     try {
-        auto image = content::read_image(source);
-        const auto before = digest(image);
+        content::ImageFile file(source);
+        std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> before;
+        auto image = file.read([&](const auto& bytes) { before = digest(bytes); });
         // Plan exactly the bytes we hashed. Release all loader and tree state
-        // before reopening the source, including on invalid input.
+        // before rereading the pinned source, including on invalid input.
         std::string entry;
         std::vector<std::string> blockers;
         std::string failure;
@@ -403,10 +404,9 @@ Report bounded_preflight(const std::filesystem::path& source) {
         } catch (const std::exception& e) {
             failure = error_code(e);
         }
-        if (before != digest(content::read_image(source))) {
-            unchanged = "false";
-            throw std::runtime_error("source_changed");
-        }
+        file.read([&](const auto& bytes) {
+            if (before != digest(bytes)) throw std::runtime_error("source_changed");
+        });
         unchanged = "true";
         if (!failure.empty()) throw std::runtime_error(failure);
         if (blockers.empty()) throw std::runtime_error("private_execution_disabled");
@@ -417,6 +417,7 @@ Report bounded_preflight(const std::filesystem::path& source) {
         j << "}";
         return {std::move(j.data), true};
     } catch (const std::exception& e) {
+        if (error_code(e) == "source_changed") unchanged = "false";
         auto j = header();
         j << R"(null,"status":"fail","reason":)"; j.quote(error_code(e));
         j << "}";

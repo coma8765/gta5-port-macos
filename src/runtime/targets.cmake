@@ -47,6 +47,13 @@ if(BUILD_TESTING)
         add_test(NAME runtime.bounded COMMAND bounded_test "${FIXTURE_DIR}/C/eboot.bin")
         set_tests_properties(runtime.bounded PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
 
+        add_executable(traps_test tests/runtime/traps.cpp)
+        target_link_libraries(traps_test PRIVATE ps5_runtime ps5_loader)
+        ps5_sign_cpu(traps_test)
+        add_test(NAME runtime.traps COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/integration/traps.py" "$<TARGET_FILE:traps_test>" "${FIXTURE_LLVM}")
+        set_tests_properties(runtime.traps PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
+
         add_executable(indirect_test tests/integration/indirect.cpp)
         target_link_libraries(indirect_test PRIVATE ps5_loader ps5_cpu)
         ps5_sign_cpu(indirect_test)

@@ -10,6 +10,6 @@ int main(int argc, char** argv) {
         return 2;
     }
     auto report = ps5::runtime::bounded_preflight(argv[1]);
-    std::cout << report.json << '\n';
+    std::cout << report.json << '\n' << std::flush;
     return report.complete && std::cout ? 0 : 1;
 }

@@ -4,6 +4,7 @@
 #include <array>
 #include <fstream>
 #include <stdexcept>
+#include <thread>
 
 using namespace ps5;
 using namespace ps5::runtime;
@@ -28,16 +29,22 @@ static Bytes fixture(const char* path) {
     return elf;
 }
 
-static void boundary(const Result& result, uint64_t pc, const char* reason) {
+static void boundary(const Result& result, uint64_t pc, const char* reason,
+                     std::string_view expected_module) {
     require(result.executed && result.dispatches > 0 && result.stage == "boundary" &&
             result.reason == reason && result.module == "eboot.bin" &&
             result.target == "fixture_read", "wrong boundary evidence");
+    const auto& id = result.target_identity;
+    require(id && id->module == expected_module && id->abi == 0 && id->version == "v1" &&
+            id->kind == loader::SymbolKind::function && id->identifier == "fixture_read",
+            "wrong target identity");
     const auto& state = result.exit.state;
     require(result.exit.trap_pc == pc && state.rip == pc + 1, "wrong trap or resume PC");
     // The first CALL in C.S must still have its return address and original
     // arguments. The three-byte read destination sits in this sentinel word.
     const auto stack = loader::Stack{}.pointer;
-    require(state.rsp == stack - 24 && state.rax == 3 && state.r11 == stack - 15 &&
+    require(state.rsp == stack - 24 && result.return_pc == 0x8012ac &&
+            state.rax == 3 && state.rdi == UINT64_MAX - 1 && state.r11 == stack - 15 &&
             result.caller_word == 0x5555555555555555, "read returned or modified guest state");
 }
 
@@ -65,7 +72,7 @@ int main(int argc, char** argv) {
 
     constexpr uint64_t service = 0x70000000, unresolved = 0x71000000;
     loader::LinkOptions options;
-    options.providers.push_back({{{}, 0, {}, loader::SymbolKind::function, "fixture_read"},
+    options.providers.push_back({{"one", 0, "v1", loader::SymbolKind::function, "fixture_read"},
                                  loader::ProviderSource::runtime, service});
     auto run = [&](Limits limits = {}) { return run_generated("eboot.bin", read, options, limits); };
     auto mistyped = options;
@@ -82,10 +89,33 @@ int main(int argc, char** argv) {
             "initializer silently skipped");
     elf[0x508] = 4;
 
+    // The provider overlaps the ELF. A setup error must not mask a stop
+    // requested while the synchronous reader still owns control.
+    auto conflict = options;
+    conflict.providers.front().address = 0x801280;
+    std::stop_source during_read;
+    auto interrupted = run_generated("eboot.bin", [&](std::string_view name) {
+        during_read.request_stop();
+        return read(name);
+    }, conflict, {.cancel = during_read.get_token()});
+    require(!interrupted.executed && !interrupted.dispatches && interrupted.stage == "preflight" &&
+            interrupted.reason == "cancelled", "reader cancellation reached backend setup");
+    auto timed_out = run_generated("eboot.bin", [&](std::string_view name) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        return read(name);
+    }, conflict, {.timeout = std::chrono::milliseconds{1}});
+    require(!timed_out.executed && !timed_out.dispatches && timed_out.stage == "preflight" &&
+            timed_out.reason == "deadline", "reader timeout reached backend setup");
+
     auto first = run();
     if (first.reason == "unicorn_host_cache_unavailable") return 77;
-    boundary(first, service, "service_boundary");
-    boundary(run_generated("eboot.bin", read, {}), unresolved, "unresolved_call");
+    boundary(first, service, "service_boundary", "one");
+    auto other = options;
+    other.providers.front().identity.module = "two";
+    boundary(run_generated("eboot.bin", read, other), service, "service_boundary", "two");
+    loader::LinkOptions missing;
+    missing.imports[{"eboot.bin", 1}] = {"required", 0, "v1", loader::SymbolKind::function, "fixture_read"};
+    boundary(run_generated("eboot.bin", read, missing), unresolved, "unresolved_call", "required");
 
     std::stop_source stop;
     stop.request_stop();
@@ -104,5 +134,5 @@ int main(int argc, char** argv) {
     require(fault.executed && fault.reason == "unknown_service" && fault.target.empty() &&
             fault.exit.trap_pc == 0x801280, "unexpected trap accepted");
     elf[0x280] = 0x49;
-    boundary(run(), service, "service_boundary");
+    boundary(run(), service, "service_boundary", "one");
 }

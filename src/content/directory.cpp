@@ -127,23 +127,61 @@ public:
     }
 };
 
-Bytes snapshot(int fd, const Entry& item) {
-    if (item.directory) throw std::runtime_error("not_regular_file");
-    if (item.size > (256 << 20)) throw std::runtime_error("file_too_large");
-    return read_file(fd, 0, item.size);
+Bytes snapshot(int fd, uint64_t size) {
+    if (size > (256 << 20)) throw std::runtime_error("file_too_large");
+    return read_file(fd, 0, size);
 }
 }
 
-Bytes read_image(const std::filesystem::path& path) {
-    Handle file(open(path.c_str(), flags));
-    return snapshot(file.fd, attributes(file.fd, ""));
+struct ImageFile::State {
+    std::filesystem::path path;
+    Handle file;
+    struct stat initial;
+
+    explicit State(const std::filesystem::path& source)
+        : path(source), file(open(path.c_str(), flags)) {
+        if (fstat(file.fd, &initial)) throw std::runtime_error("source_io");
+        if (!S_ISREG(initial.st_mode)) throw std::runtime_error("not_regular_file");
+    }
+
+    bool matches(const struct stat& current) const {
+        auto same = [](timespec a, timespec b) {
+            return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+        };
+        return initial.st_dev == current.st_dev && initial.st_ino == current.st_ino &&
+               initial.st_size == current.st_size &&
+#ifdef __APPLE__
+               same(initial.st_mtimespec, current.st_mtimespec) &&
+               same(initial.st_ctimespec, current.st_ctimespec);
+#else
+               same(initial.st_mtim, current.st_mtim) && same(initial.st_ctim, current.st_ctim);
+#endif
+    }
+
+    void verify() const {
+        struct stat current, named;
+        if (fstat(file.fd, &current) || lstat(path.c_str(), &named))
+            throw std::runtime_error("source_io");
+        if (!matches(current) || !matches(named))
+            throw std::runtime_error("source_changed");
+    }
+};
+
+ImageFile::ImageFile(const std::filesystem::path& path) : state(std::make_shared<State>(path)) {}
+
+Bytes ImageFile::read(const std::function<void(const Bytes&)>& digest) const {
+    state->verify();
+    auto bytes = snapshot(state->file.fd, state->initial.st_size);
+    digest(bytes);
+    state->verify();
+    return bytes;
 }
 
 std::shared_ptr<const Tree> open_tree(const std::filesystem::path& path) {
     Handle file(open(path.c_str(), flags));
     auto item = attributes(file.fd, "");
     if (item.directory) return std::make_shared<Directory>(file.fd);
-    return image_tree(snapshot(file.fd, item));
+    return image_tree(snapshot(file.fd, item.size));
 }
 
 Source detail::whole_files(std::shared_ptr<const Tree> tree) {

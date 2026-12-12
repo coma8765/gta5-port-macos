@@ -22,7 +22,17 @@ struct Tree {
     virtual Bytes read(std::string_view path, uint64_t offset, size_t length) const = 0;
 };
 std::shared_ptr<const Tree> open_tree(const std::filesystem::path&);
-Bytes read_image(const std::filesystem::path&);
+
+// Pin a regular image across multiple reads. Metadata and path identity must
+// remain stable through the supplied digest operation.
+class ImageFile {
+    struct State;
+    std::shared_ptr<const State> state;
+public:
+    explicit ImageFile(const std::filesystem::path&);
+    Bytes read(const std::function<void(const Bytes&)>& digest) const;
+};
+
 std::shared_ptr<const Tree> image_tree(Bytes);
 Application describe(const Tree&);
 }
