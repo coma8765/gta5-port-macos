@@ -12,6 +12,7 @@ struct DrawGuest {
     Session session;
 
     DrawGuest(const std::filesystem::path& directory, char variant);
+    // Run one submit/flip pair. A and B have one pair each, M has three.
     int run(const Submit&, const Flip&, const PresentFrame& = {});
 };
 }

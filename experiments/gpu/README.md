@@ -68,7 +68,8 @@ instruction fails at word 2. Full programs and live submissions remain open.
 ## Synthetic shader pair and queue
 
 Run `ctest --test-dir build -R 'gpu[.]synthetic' -V` with either CPU setting.
-Both tests run without a GPU. The encodings below belong to the generated
+The pair and queue tests run without a GPU. Resource checks require Metal,
+and the multiframe guest also requires CPU support. The encodings below belong to the generated
 fixtures. They provide no evidence of console shader or queue semantics.
 
 * `gpu.synthetic.pair` checks the translated vertex data and gain before
@@ -77,7 +78,9 @@ fixtures. They provide no evidence of console shader or queue semantics.
   Three exports become Metal vertex buffer 0 with clip coordinates
   (2U − 1, 1 − 2V) and the original UVs. The fragment stage appends
   `0x020f0100` to the original literal move. This selects SAMPLE opcode 2,
-  RGBA mask 15, perspective interpolation 1 and texture slot 0. Errors
+  RGBA mask 15, perspective interpolation 1 and texture slot 0. Opcodes
+  3 and 4 swap red with blue and invert RGB, respectively. Both operate
+  before gain and leave alpha unchanged. Errors
   count words from zero within the offending stage.
 * `gpu.synthetic.queue` submits successive frames to one synchronous queue.
   One frame can be outstanding. The queue owns the translated data and
@@ -135,3 +138,37 @@ count words from the submission start. Shader offsets count from the start
 of each stage. This single-thread fixture protocol exercises the existing synthetic
 decoder. Console graphics APIs, renderer selection and live game frames
 remain separate work.
+
+
+## Multiple frames in one synthetic session
+
+```sh
+ctest --test-dir build -R 'gpu[.]synthetic[.](resources|multiframe)|runtime[.]draw' -V
+build/experiments/gpu/gpu_multiframe build/draw --present
+```
+
+Generated guest M advances through three command and shader records in one
+Unicorn context. It checks the returned fence before requesting each flip.
+The normal run reads an immutable fixture. Negative tests change the second
+record in memory to verify that a missing texture or unsupported opcode
+cancels the session before another renderer callback.
+
+| Fence | Texture | Sample operation | Top-left RGB | Cumulative uploads |
+| --- | --- | --- | --- | --- |
+| 7 | First | Identity | 120, 40, 60 | 1 |
+| 8 | First | Swap red and blue | 40, 40, 140 | 1 |
+| 9 | Second | Invert RGB | 88, 48, 128 | 2 |
+
+The session uses one Metal device, command queue, shader library, input
+texture and render target. Draws finish synchronously before reuse.
+The fixed shader takes the operation and gain as parameters. Only blending
+changes pipeline state, so at most two pipelines are retained. The three
+frames above share one. The renderer uploads the 16-byte texture again
+when its guest address or contents change. Destroying the renderer releases
+the cached resources.
+
+The CPU-independent resource test changes bytes at the same address, rebinds
+identical bytes at another address, toggles blending and checks both pixel
+values and cache counts. Headless runs check completion and flip separately.
+Only the optional window confirms drawable presentation. All inputs are
+synthetic and provide no live-game frame evidence.

@@ -1,9 +1,25 @@
 #pragma once
 #include "gpu/shader/pair.hpp"
+#include <memory>
 
 using Pixel = std::array<int, 4>;
-using Readback = std::array<uint8_t, 32*32*4>;
+inline constexpr unsigned readback_side = 32;
+using Readback = std::array<uint8_t, readback_side * readback_side * 4>;
+
+// One synchronous Metal session. Every draw finishes before any resource is reused.
+class MetalRenderer {
+    struct Resources;
+    std::unique_ptr<Resources> resources;
+    int render(const ps5::gpu::Triangle&, const ps5::gpu::ShaderPair&, Readback&, Readback&);
+
+public:
+    MetalRenderer();
+    ~MetalRenderer();
+    unsigned uploads() const;
+    unsigned pipelines() const;
+    int check_draw(const ps5::gpu::Triangle& state, const ps5::gpu::ShaderPair& pair,
+                   Pixel top_left, Pixel top_right, Pixel bottom_left, Readback& frame);
+};
 
 int check_draw(const ps5::gpu::Triangle& state, const ps5::gpu::ShaderPair& pair,
-               Pixel top_left,
-               Pixel top_right, Pixel bottom_left, Readback& frame);
+               Pixel top_left, Pixel top_right, Pixel bottom_left, Readback& frame);

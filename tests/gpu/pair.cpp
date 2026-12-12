@@ -23,7 +23,7 @@ int main() {
     const std::array<std::array<float, 4>, 3> expected{{
         {-1, 1, 0, 0}, {1, 1, 1, 0}, {-1, -1, 0, 1}
     }};
-    if (pair.vertices != expected || pair.gain != .5f)
+    if (pair.vertices != expected || pair.gain != .5f || pair.color_op != ColorOp::identity)
         throw std::runtime_error("incorrect synthetic shader result");
 
     Word vertex[]{0x01030000, 0x01030101, 0x01030001, 0};
@@ -44,6 +44,19 @@ int main() {
     rejects(triangle_vertex, fragment, "unsupported_shader", 3);
     rejects(triangle_vertex, code.first(1), "truncated_shader", 0);
     rejects(triangle_vertex, code.first(2), "truncated_shader", 2);
+    for (Word opcode : {3u, 4u}) {
+        const auto op = opcode == 3 ? ColorOp::swap_rb : ColorOp::invert;
+        fragment[2] = (opcode << 24) | 0x0f0100;
+        const auto translated = translate_pair(triangle_vertex, code);
+        if (translated.color_op != op || translated.gain != .5f || translated.vertices != expected)
+            throw std::runtime_error("incorrect synthetic color operation");
+        fragment[2] = (opcode << 24) | 0x070100;
+        rejects(triangle_vertex, code, "unsupported_fragment_mask", 2);
+        fragment[2] = (opcode << 24) | 0x0f0101;
+        rejects(triangle_vertex, code, "unsupported_texture_slot", 2);
+    }
+    fragment[2] = 0x050f0100;
+    rejects(triangle_vertex, code, "unsupported_fragment_opcode", 2);
     fragment[2] = 0x010f0100;
     rejects(triangle_vertex, code, "unsupported_fragment_opcode", 2);
     fragment[2] = 0x02070100;

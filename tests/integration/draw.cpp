@@ -95,6 +95,30 @@ static void check_repeat(const std::filesystem::path& directory, bool advance) {
     cancelled(guest);
 }
 
+static void check_failed_frame(const std::filesystem::path& directory, unsigned word,
+                               uint32_t value, std::string_view reason, unsigned offset) {
+    DrawGuest guest(directory, 'M');
+    unsigned submits = 0, flips = 0, presentations = 0;
+    auto run = [&] {
+        return guest.run([&](const auto&, const auto&) { ++submits; return 0; },
+                         [&](unsigned) { ++flips; return 0; },
+                         [&](unsigned) { ++presentations; return 0; });
+    };
+    check(run() == 0, "first frame failed");
+    // Only mutate the next record after the first simulated presentation.
+    constexpr unsigned second = 256 + 24 * 4;
+    guest.engine->write(guest.base + second + word * 4,
+                        std::bit_cast<std::array<uint8_t, 4>>(value));
+    try {
+        run();
+        throw std::runtime_error("invalid second frame accepted");
+    } catch (const gpu::Error& error) {
+        check(error.reason == reason && error.offset == offset, "wrong second frame diagnostic");
+    }
+    check(submits == 1 && flips == 1 && presentations == 1, "invalid frame reached renderer");
+    cancelled(guest);
+}
+
 int main(int argc, char** argv) try {
     check(argc == 2, "expected draw fixture directory");
     const std::filesystem::path directory = argv[1];
@@ -102,6 +126,8 @@ int main(int argc, char** argv) try {
     check_fixtures(directory);
     check_repeat(directory, false);
     check_repeat(directory, true);
+    check_failed_frame(directory, 20, 0x050f0100, "unsupported_fragment_opcode", 2);
+    check_failed_frame(directory, 4, 0x2ffc, "texture_range", 4);
     unsigned submits = 0, flips = 0;
     auto run = [&](DrawGuest& guest, char variant, int submit_result = 0, int flip_result = 0) {
         const bool b = variant == 'B';
