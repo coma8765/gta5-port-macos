@@ -1,5 +1,6 @@
 #import "Runner.h"
 #include <spawn.h>
+#include <string_view>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -7,26 +8,34 @@ extern char **environ;
 
 // Simulate qualification. The parent handles interruption cooperatively and
 // stays alive until the child exits. A parent-only signal would hang the test.
-static int qualify() {
-    signal(SIGINT, [](int) {});
+static volatile sig_atomic_t interrupted;
+
+static int qualify(bool withReport) {
+    signal(SIGINT, [](int) { interrupted = 1; });
     char path[] = "/bin/sleep", seconds[] = "30";
     char *args[] = {path, seconds, nullptr};
     pid_t pid;
     if (posix_spawn(&pid, path, nullptr, nullptr, args, environ)) return 1;
     while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+    if (withReport && interrupted) {
+        puts(R"({"reason":"source_changed","source_unchanged":false,"executed":true,"dispatch_count":1})");
+        return 1;
+    }
     return 0;
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2) return qualify();
-    if (argc != 3) return 1;
+    if (argc == 2) return qualify(std::string_view(argv[1]) == "report");
+    if (argc != 4) return 1;
     @autoreleasepool {
         PS5Runner *runner = [PS5Runner new];
         NSString *worker = @(argv[1]), *source = @(argv[2]);
         __block NSString *error;
         __block NSDictionary *report;
         __block BOOL done = NO;
-        auto complete = ^(NSDictionary *result, NSString *reason) {
+        __block BOOL stopped = NO;
+        auto complete = ^(NSDictionary *result, NSString *reason, BOOL stopRequested) {
+            stopped = stopRequested;
             if (!NSThread.isMainThread || done) abort();
             error = reason;
             report = result;
@@ -49,19 +58,42 @@ int main(int argc, char **argv) {
         wait();
         if (![error isEqual:@"worker_exit_1"] || ![report[@"status"] isEqual:@"fail"]) return 1;
 
-        [runner run:@(argv[0]) arguments:@[@"qualify"] completion:complete];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            [runner stop];
-        });
-        wait();
-        if (![error isEqual:@"cancelled"] || report) return 1;
+        for (NSString *mode in @[@"qualify", @"report"]) {
+            [runner run:@(argv[0]) arguments:@[mode] completion:complete];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                [runner stop];
+            });
+            wait();
+            if (!stopped) return 1;
+            if ([mode isEqual:@"qualify"]) {
+                if (![error isEqual:@"cancelled"] || report) return 1;
+            } else {
+                if (![error isEqual:@"worker_exit_1"] || ![report[@"reason"] isEqual:@"source_changed"]) return 1;
+                NSString *text = diagnostics(report, error, stopped);
+                for (NSString *line in @[@"Stop requested", @"reason  source_changed", @"executed  yes",
+                                         @"source_unchanged  no", @"dispatch_count  1"])
+                    if (![text containsString:line]) return 1;
+            }
+        }
 
         [runner run:worker arguments:@[@"inspect", source, @"--json"] completion:complete];
         wait();
-        if (error || ![report[@"status"] isEqual:@"pass"] || ![report[@"executed"] isEqual:@NO]) return 1;
+        if (stopped || error || ![report[@"status"] isEqual:@"pass"] || ![report[@"executed"] isEqual:@NO]) return 1;
 
         [runner run:worker arguments:@[@"check", source, @"--json"] completion:complete];
         wait();
         if (error || ![report[@"status"] isEqual:@"blocked"] || ![report[@"executed"] isEqual:@NO]) return 1;
+
+        [runner run:worker arguments:@[@"check", @(argv[3]), @"--json"] completion:complete];
+        wait();
+        NSString *text = diagnostics(report, error, stopped);
+        if (error || [text componentsSeparatedByString:@"fixture_read"].count != 2 ||
+            ![text containsString:@"backend_unqualified"]) return 1;
+
+        NSMutableArray *blockers = [NSMutableArray arrayWithObject:@"primary"];
+        for (int i = 0; i < 14; ++i) [blockers addObject:[NSString stringWithFormat:@"extra_%d", i]];
+        text = diagnostics(@{@"reason": @"primary", @"blockers": blockers}, nil, NO);
+        if (![text containsString:@"extra_11"] || [text containsString:@"extra_12"] ||
+            ![text containsString:@"2 more blockers"]) return 1;
     }
 }

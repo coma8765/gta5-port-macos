@@ -4,13 +4,13 @@
 
 @implementation PS5Runner {
     NSTask *_active;
-    BOOL _cancelled;
+    BOOL _stopRequested;
 }
 
 - (void)run:(NSString *)executable arguments:(NSArray<NSString *> *)arguments
- completion:(void (^)(NSDictionary *, NSString *))completion {
+ completion:(void (^)(NSDictionary *, NSString *, BOOL))completion {
     if (_active) {
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, @"busy"); });
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, @"busy", NO); });
         return;
     }
 
@@ -28,11 +28,11 @@
     // ps5_live writes qualification logs to stderr. Only stdout is a report.
     task.standardError = NSFileHandle.fileHandleWithNullDevice;
     if (![task launchAndReturnError:nil]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, @"launch_failed"); });
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, @"launch_failed", NO); });
         return;
     }
     _active = task;
-    _cancelled = NO;
+    _stopRequested = NO;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSMutableData *data = [NSMutableData data];
         NSString *error = nil;
@@ -63,15 +63,16 @@
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_active = nil;
-            if (self->_cancelled) completion(nil, @"cancelled");
-            else completion(report, error);
+            // Stop can race delivery of a completed report, including integrity failures.
+            BOOL stopped = self->_stopRequested;
+            completion(report, stopped && !report ? @"cancelled" : error, stopped);
         });
     });
 }
 
 - (void)stop {
-    if (!_active || _cancelled) return;
-    _cancelled = YES;
+    if (!_active || _stopRequested) return;
+    _stopRequested = YES;
     // Interrupt the task group so qualification and its children stop as well.
     // Keep the slot occupied until the worker has exited.
     NSTask *task = _active;

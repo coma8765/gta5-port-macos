@@ -1,0 +1,31 @@
+#import "Runner.h"
+
+NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested) {
+    if (!report) return error ?: @"Missing report";
+    NSMutableArray *lines = [NSMutableArray array];
+    if (stopRequested) [lines addObject:@"Stop requested"];
+    NSDictionary *descriptor = report[@"descriptor"];
+    for (NSString *key in @[@"title", @"title_id", @"version", @"entry"]) {
+        if ([descriptor[key] length]) [lines addObject:descriptor[key]];
+    }
+    for (NSString *key in @[@"track", @"status", @"last_stage", @"reason", @"executed",
+                            @"verified", @"module", @"target", @"guest_pc", @"resume_pc",
+                            @"return_pc", @"init_env_returned", @"dispatch_count", @"elapsed_us",
+                            @"relative", @"eager", @"plt", @"deferred", @"source_unchanged"]) {
+        id value = report[key];
+        if (!value || value == NSNull.null) continue;
+        if ([key hasSuffix:@"_pc"]) value = [NSString stringWithFormat:@"0x%llx", [value unsignedLongLongValue]];
+        else if (CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) value = [value boolValue] ? @"yes" : @"no";
+        [lines addObject:[NSString stringWithFormat:@"%@  %@", key, value]];
+    }
+    constexpr NSUInteger limit = 12;
+    NSUInteger additional = 0;
+    for (NSString *blocker in report[@"blockers"]) {
+        if ([blocker isEqual:report[@"reason"]]) continue;
+        if (++additional <= limit) [lines addObject:blocker];
+    }
+    if (additional > limit)
+        [lines addObject:[NSString stringWithFormat:@"%lu more blockers", additional - limit]];
+    if (error) [lines addObject:error];
+    return [lines componentsJoinedByString:@"\n"];
+}
