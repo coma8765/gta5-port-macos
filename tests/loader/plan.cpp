@@ -23,11 +23,15 @@ static void check(bool ok, int line = __builtin_LINE()) {
     if (!ok) throw std::runtime_error("loader plan check at line " + std::to_string(line));
 }
 
-static Plan build(const Files& files, const LinkOptions& options) {
-    return plan_typed("eboot.bin", [&](std::string_view name) -> std::optional<Bytes> {
+static Reader reader(const Files& files) {
+    return [&files](std::string_view name) -> std::optional<Bytes> {
         if (auto i = files.find(std::string(name)); i != files.end()) return i->second;
         return std::nullopt;
-    }, options);
+    };
+}
+
+static Plan build(const Files& files, const LinkOptions& options) {
+    return plan_typed("eboot.bin", reader(files), options);
 }
 
 static Plan build(const Files& files) {
@@ -123,6 +127,53 @@ static void rejected(const Binding& b, std::string_view reason) {
     check(b.decision == BindingDecision::rejected && !b.deferred);
     check(!b.selected && b.provider.empty() && b.value == 0);
     check(b.reason == reason);
+}
+
+static void check_legacy(const Files& files, const fs::path& root) {
+    const std::map<std::string, uint64_t> services{{"service", 0x12340000}, {"work", 0x43210000}};
+    auto p = plan("eboot.bin", reader(files), services);
+    auto memory = apply_plan(files, p);
+    const auto& child = p.modules.at(2);
+    check(child.name == "fakelib/child.so");
+    int service = 0, calls = 0, addresses = 0;
+    for (const auto& b : p.bindings) {
+        if (b.symbol == "service") {
+            ++service;
+            check(b.module == child.name && b.type == 1 && b.addend == 3);
+            check(b.decision == BindingDecision::bound && !b.deferred && b.provider == "runtime");
+            check(b.selected && b.selected->source == ProviderSource::runtime);
+            const auto& id = b.selected->identity;
+            check(id.identifier == "service" && !id.abi && id.kind == SymbolKind::unknown);
+            check(b.selected->address == services.at("service") && b.value == 0x12340003);
+            check_word(memory, b.target, 0x12340003);
+        } else if (b.symbol == "work") {
+            calls += b.type == 7;
+            addresses += b.type == 1;
+            check(b.selected && b.selected->source == ProviderSource::guest);
+            check(b.provider == child.name && b.value == child.exports.at("work"));
+            check_word(memory, b.target, child.exports.at("work"));
+        }
+    }
+    check(service == 1 && calls == 1 && addresses == 1);
+
+    Files imports{{"eboot.bin", load(root/"now")}};
+    auto empty = plan("eboot.bin", reader(imports), {});
+    check(empty.blockers.size() == 1 && empty.bindings.size() == 1);
+    rejected(empty.bindings.front(), "unresolved_symbol");
+
+    for (bool mixed : {false, true}) {
+        if (mixed) imports["eboot.bin"] = load(root/"mixed");
+        auto failure = plan("eboot.bin", reader(imports), services);
+        check(failure.bindings.size() == (mixed ? 2u : 1u));
+        check(failure.blockers.size() == failure.bindings.size());
+        int jumps = 0;
+        for (const auto& b : failure.bindings) {
+            check(b.symbol == "work" && (b.type == 7 || b.type == 1));
+            jumps += b.type == 7;
+            rejected(b, "legacy_provider_untyped");
+        }
+        check(jumps == 1);
+    }
 }
 
 static void check_typed_calls(const fs::path& root) {
@@ -324,6 +375,7 @@ int main(int argc, char** argv) {
     files.erase("libfixture.so");
     files["sce_module/libfixture.so"] = load(extra/"libfixture.so");
     files["fakelib/child.so"] = load(extra/"child.so");
+    check_legacy(files, extra);
     auto p = build(files);
     memory = apply_plan(files, p);
     check(p.initialization == Names{"fakelib/child.so", "sce_module/libfixture.so", "eboot.bin"});
