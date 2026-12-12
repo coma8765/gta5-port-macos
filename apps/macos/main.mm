@@ -1,4 +1,5 @@
 #import "Runner.h"
+#include "StartupModes.hpp"
 #import "macos/viewport.h"
 #include "gpu/commands.hpp"
 #include "samples.hpp"
@@ -70,7 +71,7 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
     _check = button(@"Check", @selector(run:));
     _prepare = button(@"Prepare", @selector(run:));
     _mode = [NSPopUpButton new];
-    [_mode addItemsWithTitles:@[@"5C · First import", @"5D · Return from _init_env"]];
+    for (const auto& mode : startupModes) [_mode addItemWithTitle:@(mode.title)];
     _launch = button(@"Launch", @selector(run:));
     _stop = button(@"Stop", @selector(stop:));
     _status = heading(@"Ready");
@@ -228,8 +229,10 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
 #ifdef LIVE_RUNNER
     if (sender == _launch || sender == _prepare) {
         worker = @LIVE_RUNNER;
-        NSString *mode = _mode.indexOfSelectedItem ? @"--execute-init-env" : @"--execute";
-        args = @[_source.path, sender == _prepare ? @"--prepare" : mode];
+        NSInteger index = _mode.indexOfSelectedItem;
+        if (index < 0 || index >= (NSInteger)startupModes.size()) return;
+        const auto& mode = startupModes[index];
+        args = @[_source.path, @(sender == _prepare ? mode.prepare : mode.launch)];
     }
 #endif
     [_viewport reset];

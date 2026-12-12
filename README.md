@@ -31,8 +31,11 @@ build/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui --smoke
 **Open** selects a local directory or image and runs read-only inspection.
 Try `build/fixtures/A` and press **Check** to see the static launch blockers.
 With the CPU and tests enabled, **Prepare** checks a selected image without
-dispatch. Choose 5C or 5D and press **Launch** to opt into the corresponding
-[bounded experiment](#step-5c-bounded-startup). Run it without concurrent
+dispatch. The default 5C mode stops at the first import. Choose the first 5D
+mode to return from `_init_env`, or **Register atexit** for the extended
+preparation checks and the stop before `DT_INIT`. Press **Launch** to opt into
+the selected [bounded experiment](#step-5c-bounded-startup). The report counts
+`atexit_returns` and `callbacks_returned` separately. Run it without concurrent
 builds or tests. **Stop** interrupts the worker. Wait for it to exit before
 starting again. When a stopped worker returns a report, the UI shows the stop
 request alongside the final reason and source integrity result. Check lists up

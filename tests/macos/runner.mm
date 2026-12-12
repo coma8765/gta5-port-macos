@@ -1,4 +1,5 @@
 #import "Runner.h"
+#include "StartupModes.hpp"
 #include <spawn.h>
 #include <string_view>
 #include <sys/wait.h>
@@ -28,6 +29,18 @@ int main(int argc, char **argv) {
     if (argc == 2) return qualify(std::string_view(argv[1]) == "report");
     if (argc != 4) return 1;
     @autoreleasepool {
+        NSArray *prepare = @[@"--prepare", @"--prepare", @"--prepare-atexit"];
+        NSArray *launch = @[@"--execute", @"--execute-init-env", @"--execute-atexit"];
+        if (startupModes.size() != launch.count) return 1;
+        for (size_t i = 0; i < startupModes.size(); ++i) {
+            if (![prepare[i] isEqual:@(startupModes[i].prepare)] ||
+                ![launch[i] isEqual:@(startupModes[i].launch)]) return 1;
+        }
+        NSString *registration = diagnostics(@{@"reason": @"before_dt_init", @"atexit_returns": @2,
+                                                @"callbacks_returned": @0}, nil, NO);
+        if (![registration containsString:@"atexit_returns  2"] ||
+            ![registration containsString:@"callbacks_returned  0"]) return 1;
+
         PS5Runner *runner = [PS5Runner new];
         NSString *worker = @(argv[1]), *source = @(argv[2]);
         __block NSString *error;
