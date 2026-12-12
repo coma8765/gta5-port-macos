@@ -7,4 +7,5 @@
 - (void)stop;
 @end
 
+NSString *startupDescription(NSString *launchFlag);
 NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested);

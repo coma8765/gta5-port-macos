@@ -1,9 +1,36 @@
 #import "Runner.h"
 
+NSString *startupDescription(NSString *launchFlag) {
+    if ([launchFlag isEqual:@"--execute"]) return @"Stop before the first imported service.";
+    if ([launchFlag isEqual:@"--execute-init-env"]) return @"Return from _init_env and stop before atexit.";
+    if ([launchFlag isEqual:@"--execute-atexit"]) return @"Register exit handlers and stop before DT_INIT.";
+    if ([launchFlag isEqual:@"--execute-dt-init"]) return @"Run constructors and stop when DT_INIT returns.";
+    if ([launchFlag isEqual:@"--execute-main"]) return @"Enter main and stop before game-intent initialization.";
+    return @"Run to the selected startup boundary.";
+}
+
+// Report only observed progress, even if the selected mode aimed further.
+static NSString *progress(NSDictionary *report) {
+    if (![report[@"executed"] isEqual:@YES]) return nil;
+    if ([report[@"main_entered"] isEqual:@YES]) {
+        return [NSString stringWithFormat:@"Entered main · services %@", report[@"main_services"] ?: @"—"];
+    }
+    if ([report[@"dt_init_entered"] isEqual:@YES]) {
+        NSString *stage = [report[@"dt_init_returned"] isEqual:@YES] ? @"DT_INIT returned" : @"Entered DT_INIT";
+        return [NSString stringWithFormat:@"%@\nConstructors returned %@ · services %@", stage,
+            report[@"constructors_returned"] ?: @"—", report[@"constructor_services"] ?: @"—"];
+    }
+    if ([report[@"atexit_returns"] unsignedIntegerValue])
+        return [NSString stringWithFormat:@"atexit returns %@", report[@"atexit_returns"]];
+    if ([report[@"init_env_returned"] isEqual:@YES]) return @"_init_env returned";
+    return nil;
+}
+
 NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested) {
     if (!report) return error ?: @"Missing report";
     NSMutableArray *lines = [NSMutableArray array];
     if (stopRequested) [lines addObject:@"Stop requested"];
+    if (NSString *observed = progress(report)) [lines addObject:observed];
     NSDictionary *descriptor = report[@"descriptor"];
     for (NSString *key in @[@"title", @"title_id", @"version", @"entry"]) {
         if ([descriptor[key] length]) [lines addObject:descriptor[key]];

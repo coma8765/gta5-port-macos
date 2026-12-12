@@ -25,7 +25,7 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
 @implementation LiveApp {
     NSWindow *_window;
     PS5Viewport *_viewport;
-    NSTextField *_path, *_status, *_caption;
+    NSTextField *_path, *_status, *_caption, *_scope;
     NSTextView *_details;
     NSButton *_open, *_inspect, *_check, *_prepare, *_launch, *_stop, *_draw;
     NSPopUpButton *_mode, *_sample;
@@ -70,9 +70,20 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
     _inspect = button(@"Inspect", @selector(run:));
     _check = button(@"Check", @selector(run:));
     _prepare = button(@"Prepare", @selector(run:));
-    _mode = [NSPopUpButton new];
-    for (const auto& mode : startupModes) [_mode addItemWithTitle:@(mode.title)];
     _launch = button(@"Launch", @selector(run:));
+    _mode = [NSPopUpButton new];
+    _scope = [NSTextField wrappingLabelWithString:@""];
+    _scope.textColor = NSColor.secondaryLabelColor;
+    [_scope.widthAnchor constraintEqualToConstant:322].active = YES;
+#ifdef LIVE_RUNNER
+    for (const auto& mode : startupModes) [_mode addItemWithTitle:@(mode.title)];
+    _mode.target = self;
+    _mode.action = @selector(modeChanged:);
+    [self modeChanged:nil];
+#else
+    [_mode addItemWithTitle:@"Live startup unavailable"];
+    _scope.stringValue = @"Requires CPU support and tests.";
+#endif
     _stop = button(@"Stop", @selector(stop:));
     _status = heading(@"Ready");
     [_status.widthAnchor constraintLessThanOrEqualToConstant:322].active = YES;
@@ -94,7 +105,7 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
 #endif
     NSStackView *panel = [NSStackView stackViewWithViews:@[
         heading(@"Local source"), row(@[_open, _path]), row(@[_inspect, _check, _prepare]),
-        heading(@"Bounded startup"), _mode, row(@[_launch, _stop]), _status, scroll,
+        heading(@"Bounded startup"), _mode, _scope, row(@[_launch, _stop]), _status, scroll,
         heading(@"Metal samples"), row(@[_sample, _draw])]];
     panel.orientation = NSUserInterfaceLayoutOrientationVertical;
     panel.alignment = NSLayoutAttributeLeading;
@@ -222,9 +233,19 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
     }];
 }
 
+- (void)modeChanged:(id)sender {
+    NSInteger index = _mode.indexOfSelectedItem;
+    if (index < 0 || index >= (NSInteger)startupModes.size()) return;
+    const auto& mode = startupModes[index];
+    _scope.stringValue = startupDescription(@(mode.launch));
+    _prepare.toolTip = @(mode.prepare);
+    _launch.toolTip = @(mode.launch);
+}
+
 - (void)run:(NSButton *)sender {
     if (_busy || !_source) return;
     NSString *worker = @STATIC_RUNNER;
+    NSString *operation = sender.title;
     NSArray *args = @[sender == _check ? @"check" : @"inspect", _source.path, @"--json"];
 #ifdef LIVE_RUNNER
     if (sender == _launch || sender == _prepare) {
@@ -232,6 +253,7 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
         NSInteger index = _mode.indexOfSelectedItem;
         if (index < 0 || index >= (NSInteger)startupModes.size()) return;
         const auto& mode = startupModes[index];
+        operation = [NSString stringWithFormat:@"%@ · %@", sender.title, @(mode.title)];
         args = @[_source.path, @(sender == _prepare ? mode.prepare : mode.launch)];
     }
 #endif
@@ -240,16 +262,17 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
     [self setBusy:YES];
     _status.stringValue = sender == _launch ? @"Qualifying CPU and starting guest…" :
         [sender.title stringByAppendingString:@"…"];
-    NSString *operation = [args componentsJoinedByString:@"\n"];
-    _details.string = operation;
+    NSString *invocation = [args componentsJoinedByString:@"\n"];
+    _details.string = invocation;
     auto start = presentation::Clock::now();
     NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *) {
         auto elapsed = std::chrono::duration<double>(presentation::Clock::now() - start);
-        self->_details.string = [NSString stringWithFormat:@"%@\n\nWorker elapsed  %.0f s", operation, elapsed.count()];
+        self->_details.string = [NSString stringWithFormat:@"%@\n\nWorker elapsed  %.0f s", invocation, elapsed.count()];
     }];
     [_runner run:worker arguments:args completion:^(NSDictionary *report, NSString *error, BOOL stopRequested) {
         [timer invalidate];
-        self->_details.string = diagnostics(report, error, stopRequested);
+        self->_details.string = [NSString stringWithFormat:@"%@\n\n%@", operation,
+            diagnostics(report, error, stopRequested)];
         [self->_details scrollRangeToVisible:NSMakeRange(0, 0)];
         self->_status.stringValue = report[@"reason"] ?: error ?: @"Finished";
         [self setBusy:NO];
