@@ -1,0 +1,148 @@
+#include "runtime/native_startup.hpp"
+#include "runtime/startup.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cstring>
+#include <stdexcept>
+
+namespace ps5::runtime {
+namespace {
+constexpr uint64_t page = 4096;
+using Word = std::array<uint8_t, 8>;
+static_assert(std::endian::native == std::endian::little);
+
+void require(bool valid, const char* reason) {
+    if (!valid) throw std::runtime_error(reason);
+}
+
+void verify_layout(const loader::Plan& plan) {
+    require(plan.modules.size() == 1, "native_dependency_startup_unverified");
+    const auto& m = plan.modules.front().module;
+    require(!m.tls, "native_tls_template_unverified");
+    require(m.init && !m.unsupported_preinit && !m.init_array_size,
+            "native_initializers_unverified");
+}
+
+// Bounded reads of file-backed, immutable guest instructions, including
+// execute-only text. Relative offsets are signed and independent of load bias.
+std::span<const uint8_t> code(const loader::Module& m, std::span<const uint8_t> file,
+                              uint64_t pc, size_t length) {
+    for (const auto& s : m.segments) {
+        if ((s.flags & 3) != 1 || pc < s.vaddr || length > s.filesz ||
+            pc - s.vaddr > s.filesz - length) continue;
+        require(s.offset <= file.size() && s.filesz <= file.size() - s.offset,
+                "native_text_truncated");
+        return file.subspan(s.offset + (pc - s.vaddr), length);
+    }
+    throw std::runtime_error("native_text_unverified");
+}
+
+uint64_t relative(std::span<const uint8_t> instruction, uint64_t next) {
+    int32_t displacement;
+    std::memcpy(&displacement, instruction.last(4).data(), 4);
+    return next + displacement;
+}
+
+void write(cpu::Engine& engine, uint64_t address, std::span<const uint8_t> data) {
+    require(engine.memory().write(address, data) == cpu::CopyResult::ok, "native_write_denied");
+}
+}
+
+NativePrefix verify_native_prefix(const loader::Plan& plan, std::span<const uint8_t> file) {
+    verify_layout(plan);
+    const auto& image = plan.modules.front();
+    const auto& m = image.module;
+    require(m.elf_type == 0xfe10 && m.abi == 0x209, "native_abi_unverified");
+    code(m, file, *m.init, 1);
+
+    // Narrow x86-64 startup profile. No branches, TLS references or other
+    // memory accesses before the first call except the frame and argc.
+    auto entry = code(m, file, m.entry, 50);
+    auto expect = [&](size_t offset, std::initializer_list<uint8_t> bytes) {
+        require(std::ranges::equal(entry.subspan(offset, bytes.size()), bytes),
+                "native_entry_unverified");
+    };
+    expect(0, {0x55, 0x48, 0x89, 0xe5});       // Frame pointer.
+    expect(4, {0x41, 0x57, 0x41, 0x56});       // Save R15 and R14.
+    expect(8, {0x53, 0x50});                   // Save RBX and align for CALL.
+    expect(10, {0x44, 0x8b, 0x37});            // argc = *(int32_t*)RDI
+    expect(13, {0x48, 0x89, 0xf3});            // Preserve RSI callback.
+    expect(16, {0x4c, 0x8d, 0x7f, 8});         // argv = RDI + 8
+    expect(20, {0xe8});
+    const uint64_t resume = m.entry + 25;
+    const auto plt = relative(entry.first(25), resume);
+    auto jump = code(m, file, plt, 6);
+    require(jump[0] == 0xff && jump[1] == 0x25, "native_plt_unverified");
+    const auto slot = relative(jump, plt + 6);
+    require(std::ranges::count_if(m.relocations, [&](const auto& r) {
+        return r.vaddr == slot && r.type == 7 && r.plt && !r.addend && r.symbol &&
+               r.symbol < m.symbols.size() && !m.symbols[r.symbol].name.empty();
+    }) == 1, "native_slot_unverified");
+
+    // The entry stub forwards the callback and invokes DT_INIT itself.
+    // Check ownership without treating any later call as qualified to run.
+    expect(25, {0x48, 0x89, 0xdf});
+    expect(28, {0xe8});
+    expect(33, {0x48, 0x8d, 0x3d});
+    expect(40, {0xe8});
+    expect(45, {0xe8});
+    require(relative(entry, m.entry + entry.size()) == *m.init, "native_init_owner_unverified");
+    return {image.bias + slot, image.bias + resume};
+}
+
+uint64_t native_tls(cpu::Engine& engine, const loader::Plan& plan, uint64_t base) {
+    verify_layout(plan);
+    require(base && !(base % page) && base <= (1ull << 47) - page, "native_tls_address");
+    engine.map(base, page, 6);
+    write(engine, base, std::bit_cast<Word>(base));
+    return base;
+}
+
+cpu::Registers native_entry(cpu::Engine& engine, const loader::Plan& plan,
+                            std::span<const uint8_t> file, std::span<const std::string> argv,
+                            uint64_t top, uint64_t fs, uint64_t return_trap, uint64_t exit_callback) {
+    if (auto blockers = startup_blockers(plan); !blockers.empty())
+        throw std::runtime_error(blockers.front());
+    const auto prefix = verify_native_prefix(plan, file);
+    Word slot{};
+    require(engine.memory().read(prefix.slot, slot) == cpu::CopyResult::ok,
+            "native_slot_unreadable");
+    const auto target = std::bit_cast<uint64_t>(slot);
+    require(target && target != return_trap && target != exit_callback,
+            "native_target_invalid");
+    Word tcb{};
+    require(fs && !(fs % page) && engine.memory().read(fs, tcb) == cpu::CopyResult::ok &&
+            std::bit_cast<uint64_t>(tcb) == fs, "native_tls_uninitialized");
+    require(return_trap && exit_callback && return_trap != exit_callback, "native_callback_invalid");
+    for (auto pc : {return_trap, exit_callback, target}) {
+        uint8_t opcode{};
+        engine.read(pc, {&opcode, 1});
+        require(opcode == 0xcc, pc == target ? "native_target_invalid" : "native_callback_invalid");
+    }
+    require(top >= 2 * page && top <= (1ull << 47) && !(top % page), "native_stack_invalid");
+    require(!argv.empty() && argv.size() <= 128, "native_argument_limit");
+    // One page for strings, the argument record and the synthetic return
+    // slot. Keep the lower page free for the guest's own call frames.
+    std::array<uint8_t, page> data{};
+    std::vector<uint64_t> words{argv.size()};
+    size_t cursor = page;
+    for (const auto& arg : argv) {
+        require(arg.size() < cursor && arg.find('\0') == arg.npos, "native_argument_invalid");
+        cursor -= arg.size() + 1;
+        std::memcpy(data.data() + cursor, arg.c_str(), arg.size() + 1);
+        words.push_back(top - page + cursor);
+    }
+    words.push_back(0);
+    const size_t bytes = words.size() * sizeof(uint64_t);
+    require(cursor >= bytes + 16, "native_argument_limit");
+    const auto offset = (cursor - bytes) & ~size_t{15};
+    std::memcpy(data.data() + offset, words.data(), bytes);
+    std::memcpy(data.data() + offset - 8, &return_trap, 8);
+    write(engine, top - page, data);
+    const auto& image = plan.modules.front();
+    const auto args = top - page + offset;
+    return {.rip = image.bias + image.module.entry, .rsp = args - 8,
+            .fs = fs, .rdi = args, .rsi = exit_callback};
+}
+}

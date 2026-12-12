@@ -1,0 +1,26 @@
+#pragma once
+
+#include "ps5/cpu.hpp"
+#include "ps5/loader.hpp"
+
+namespace ps5::runtime {
+// Only the straight-line transfer to the first import is qualified. DT_INIT
+// belongs to the entry stub, never to the runtime's constructor dispatch.
+struct NativePrefix {
+    uint64_t slot;      // Absolute guest address of the first JUMP_SLOT.
+    uint64_t resume_pc; // Caller return address, distinct from INT3 resume RIP.
+};
+
+// Read-only. Does not establish dependency availability or backend eligibility.
+NativePrefix verify_native_prefix(const loader::Plan&, std::span<const uint8_t> file);
+
+// Single thread, no guest TLS templates. Reserve a fresh page for the TCB.
+uint64_t native_tls(cpu::Engine&, const loader::Plan&, uint64_t base);
+
+// Caller owns the immutable file, mapped and relocated plan, two writable
+// stack pages below stack_top and distinct RX stop traps for both callbacks.
+// This function prepares registers only. No context is created or dispatched.
+cpu::Registers native_entry(cpu::Engine&, const loader::Plan&, std::span<const uint8_t> file,
+                            std::span<const std::string> argv, uint64_t stack_top, uint64_t fs,
+                            uint64_t return_trap, uint64_t exit_callback);
+}
