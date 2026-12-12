@@ -1,0 +1,38 @@
+if(NOT TARGET ps5_unicorn)
+    return()
+endif()
+
+add_library(ps5_cpu STATIC src/cpu/unicorn.cpp)
+target_include_directories(ps5_cpu PUBLIC include PRIVATE "${CPU_INCLUDE}")
+target_link_libraries(ps5_cpu PRIVATE "${CPU_LIBRARY}")
+
+function(ps5_sign_cpu target)
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND codesign --force --sign - --options runtime --entitlements
+            "${PROJECT_SOURCE_DIR}/experiments/cpu/entitlements.plist"
+            "$<TARGET_FILE:${target}>" VERBATIM)
+endfunction()
+
+if(BUILD_TESTING)
+    add_executable(cpu_test tests/cpu/test.cpp)
+    target_link_libraries(cpu_test PRIVATE ps5_cpu)
+    ps5_sign_cpu(cpu_test)
+    add_test(NAME cpu_control COMMAND cpu_test)
+endif()
+
+add_custom_command(OUTPUT serialized.inc
+    COMMAND "${CMAKE_CXX_COMPILER}" -target x86_64-none-elf -c
+        "${PROJECT_SOURCE_DIR}/experiments/cpu/serialized.S" -o serialized.o
+    COMMAND "${CPU_OBJCOPY}" -O binary -j .text serialized.o serialized.bin
+    COMMAND /usr/bin/xxd -i serialized.bin serialized.inc
+    DEPENDS experiments/cpu/serialized.S experiments/cpu/tick.S VERBATIM)
+add_executable(ps5_serialized experiments/cpu/serialized.cpp "${CMAKE_BINARY_DIR}/serialized.inc")
+target_include_directories(ps5_serialized PRIVATE "${CMAKE_BINARY_DIR}")
+target_link_libraries(ps5_serialized PRIVATE ps5_cpu)
+ps5_sign_cpu(ps5_serialized)
+if(BUILD_TESTING)
+    add_test(NAME cpu_serialized COMMAND ps5_serialized 0)
+    add_test(NAME cpu_serialized_tick COMMAND ps5_serialized smoke)
+    set_tests_properties(cpu_control cpu_serialized cpu_serialized_tick
+        PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
+endif()

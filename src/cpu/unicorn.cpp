@@ -1,0 +1,149 @@
+#include "ps5/cpu.hpp"
+#include <unicorn/unicorn.h>
+
+#include <atomic>
+#include <sys/sysctl.h>
+#include <stdexcept>
+#include <vector>
+
+namespace ps5::cpu {
+namespace {
+using Clock = std::chrono::steady_clock;
+using Context = std::unique_ptr<uc_context, decltype(&uc_context_free)>;
+
+void check(uc_err status) {
+    if (status != UC_ERR_OK) throw std::runtime_error(uc_strerror(status));
+}
+
+// One owner runs and mutates the engine. Only cancel() may be called concurrently.
+class Unicorn final : public Engine {
+    std::unique_ptr<uc_engine, decltype(&uc_close)> engine{nullptr, uc_close};
+    Context initial{nullptr, uc_context_free};
+    std::vector<Context> threads;
+    std::atomic<bool> cancelled{};
+    Clock::time_point deadline;
+    uint64_t remaining{};
+    Reason reason{};
+    const char* detail = "";
+
+    Context snapshot() {
+        uc_context* raw{};
+        check(uc_context_alloc(engine.get(), &raw));
+        Context context(raw, uc_context_free);
+        check(uc_context_save(engine.get(), raw));
+        return context;
+    }
+
+    void halt(Reason why, const char* message = "") {
+        reason = why;
+        detail = message;
+        uc_emu_stop(engine.get());
+    }
+
+    static void instruction(uc_engine*, uint64_t, uint32_t, void* arg) {
+        auto& self = *static_cast<Unicorn*>(arg);
+        if (!self.remaining) self.halt(Reason::budget);
+        else if (self.cancelled.load(std::memory_order_relaxed))
+            self.halt(Reason::cancelled, "cancelled");
+        else if ((--self.remaining & 1023) == 0 && Clock::now() >= self.deadline)
+            self.halt(Reason::cancelled, "deadline");
+    }
+
+    static void interrupt(uc_engine*, uint32_t vector, void* arg) {
+        auto& self = *static_cast<Unicorn*>(arg);
+        if (vector == 3) self.halt(Reason::service, "int3");
+        else self.halt(Reason::fault, "unsupported_interrupt");
+    }
+
+    static void syscall(uc_engine*, void* arg) {
+        static_cast<Unicorn*>(arg)->halt(Reason::fault, "unsupported_syscall");
+    }
+
+    Registers state() const {
+        auto read = [&](int id) {
+            uint64_t value{};
+            check(uc_reg_read(engine.get(), id, &value));
+            return value;
+        };
+        return {read(UC_X86_REG_RIP), read(UC_X86_REG_RSP), read(UC_X86_REG_FS_BASE),
+                read(UC_X86_REG_RAX), read(UC_X86_REG_RDI), read(UC_X86_REG_R11)};
+    }
+
+public:
+    Unicorn() {
+        // Unicorn's arm64 code generator can trap during initialization
+        // if a host sandbox prevents discovery of the cache line size.
+        uint64_t line{};
+        size_t length = sizeof(line);
+        if (sysctlbyname("hw.cachelinesize", &line, &length, nullptr, 0) || !line)
+            throw std::runtime_error("unicorn_host_cache_unavailable");
+        uc_engine* raw{};
+        check(uc_open(UC_ARCH_X86, UC_MODE_64, &raw));
+        engine.reset(raw);
+        uc_hook hook;
+        check(uc_hook_add(raw, &hook, UC_HOOK_CODE, reinterpret_cast<void*>(instruction), this, 1, 0));
+        check(uc_hook_add(raw, &hook, UC_HOOK_INTR, reinterpret_cast<void*>(interrupt), this, 1, 0));
+        for (int op : {UC_X86_INS_SYSCALL, UC_X86_INS_SYSENTER})
+            check(uc_hook_add(raw, &hook, UC_HOOK_INSN, reinterpret_cast<void*>(syscall), this, 1, 0, op));
+        initial = snapshot();
+    }
+
+    void map(uint64_t address, uint64_t size, unsigned flags) override {
+        if (!size || ((address | size) & 4095) || size > UINT64_MAX - address || flags > 7)
+            throw std::invalid_argument("invalid_mapping");
+        unsigned prot = ((flags & 4) >> 2) | (flags & 2) | ((flags & 1) << 2);
+        check(uc_mem_map(engine.get(), address, size, prot));
+    }
+
+    void write(uint64_t address, std::span<const uint8_t> bytes) override {
+        if (!bytes.empty()) check(uc_mem_write(engine.get(), address, bytes.data(), bytes.size()));
+    }
+
+    void read(uint64_t address, std::span<uint8_t> bytes) override {
+        if (!bytes.empty()) check(uc_mem_read(engine.get(), address, bytes.data(), bytes.size()));
+    }
+
+    unsigned create(Registers regs) override {
+        // Always start with pristine general, SIMD, flag and segment registers.
+        check(uc_context_restore(engine.get(), initial.get()));
+        auto set = [&](int id, uint64_t value) { check(uc_reg_write(engine.get(), id, &value)); };
+        set(UC_X86_REG_RIP, regs.rip);
+        set(UC_X86_REG_RSP, regs.rsp);
+        set(UC_X86_REG_FS_BASE, regs.fs);
+        set(UC_X86_REG_RAX, regs.rax);
+        set(UC_X86_REG_RDI, regs.rdi);
+        set(UC_X86_REG_R11, regs.r11);
+        threads.push_back(snapshot());
+        return threads.size() - 1;
+    }
+
+    void set_r11(unsigned thread, uint64_t value) override {
+        check(uc_context_reg_write(threads.at(thread).get(), UC_X86_REG_R11, &value));
+    }
+
+    Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
+        auto* context = threads.at(thread).get();
+        check(uc_context_restore(engine.get(), context));
+        auto regs = state();
+        if (cancelled.load()) return {Reason::cancelled, regs, "cancelled"};
+        if (Clock::now() >= limit) return {Reason::cancelled, regs, "deadline"};
+        if (!budget) return {Reason::budget, regs, {}};
+        deadline = limit;
+        remaining = budget;
+        reason = Reason::stopped;
+        detail = "";
+        auto result = uc_emu_start(engine.get(), regs.rip, stop ? stop : UINT64_MAX, 0, 0);
+        check(uc_context_save(engine.get(), context));
+        regs = state();
+        if (result != UC_ERR_OK) return {Reason::fault, regs, uc_strerror(result)};
+        if (reason == Reason::stopped && (!stop || regs.rip != stop))
+            return {Reason::fault, regs, "unexpected_halt"};
+        return {reason, regs, detail};
+    }
+
+    void cancel() override { cancelled.store(true); }
+};
+}
+
+std::unique_ptr<Engine> unicorn() { return std::make_unique<Unicorn>(); }
+}
