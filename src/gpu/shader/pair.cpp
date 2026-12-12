@@ -7,6 +7,7 @@ struct Emit {
 };
 struct Sample {
     float gain;
+    ColorOp color_op;
 };
 
 Emit decode_emit(Word word, std::size_t offset) {
@@ -23,12 +24,18 @@ Sample decode_sample(std::span<const Word> code) {
     const auto gain = fragment_gain(code.first(2));
     if (code.size() == 2) throw Error{"truncated_shader", 2};
     const auto word = code[2];
-    if ((word >> 24) != 2) throw Error{"unsupported_fragment_opcode", 2};
+    ColorOp op;
+    switch (word >> 24) {
+    case 2: op = ColorOp::identity; break;
+    case 3: op = ColorOp::swap_rb; break;
+    case 4: op = ColorOp::invert; break;
+    default: throw Error{"unsupported_fragment_opcode", 2};
+    }
     if (((word >> 16) & 255) != 15) throw Error{"unsupported_fragment_mask", 2};
     if (((word >> 8) & 255) != 1) throw Error{"unsupported_interpolation", 2};
     if ((word & 255) != 0) throw Error{"unsupported_texture_slot", 2};
     if (code.size() > 3) throw Error{"unsupported_shader", 3};
-    return {gain};
+    return {gain, op};
 }
 }
 
@@ -40,7 +47,9 @@ ShaderPair translate_pair(std::span<const Word> vertex, std::span<const Word> fr
         result.vertices[i] = {2*u - 1, 1 - 2*v, u, v};
     }
     if (vertex.size() > result.vertices.size()) throw Error{"unsupported_vertex_opcode", 3};
-    result.gain = decode_sample(fragment).gain;
+    const auto sample = decode_sample(fragment);
+    result.gain = sample.gain;
+    result.color_op = sample.color_op;
     return result;
 }
 }

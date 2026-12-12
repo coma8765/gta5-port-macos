@@ -4,14 +4,16 @@
 
 using namespace ps5::gpu;
 
-int render(const Triangle& state, const ShaderPair& pair, unsigned side, std::span<uint8_t> clear,
-           std::span<uint8_t> frame);
-
 int check_draw(const Triangle& state, const ShaderPair& pair, Pixel top_left,
                Pixel top_right, Pixel bottom_left, Readback& frame) {
-    constexpr unsigned side = 32;
+    return MetalRenderer{}.check_draw(state, pair, top_left, top_right, bottom_left, frame);
+}
+
+int MetalRenderer::check_draw(const Triangle& state, const ShaderPair& pair, Pixel top_left,
+                              Pixel top_right, Pixel bottom_left, Readback& frame) {
+    constexpr unsigned side = readback_side;
     Readback clear{};
-    if (int rc = render(state, pair, side, clear, frame)) return rc;
+    if (int rc = render(state, pair, clear, frame)) return rc;
 
     // Top-left right triangle. Skip the diagonal to avoid edge tie rules.
     constexpr Pixel background{20, 40, 60, 255};

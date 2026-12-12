@@ -3,20 +3,27 @@
 #include <algorithm>
 #include <fstream>
 #include <stdexcept>
+#include <vector>
 
 namespace ps5::runtime {
 namespace {
 #include "drawA.inc"
 #include "drawB.inc"
+#include "drawM.inc"
 constexpr size_t page = 4096;
 static_assert(sizeof(drawA_bin) == page + 16 && sizeof(drawB_bin) == page + 16);
+static_assert(sizeof(drawM_bin) == page + 32);
 
 std::unique_ptr<cpu::Engine> load(const std::filesystem::path& directory, char variant, uint64_t base) {
-    if (variant != 'A' && variant != 'B') throw std::invalid_argument("unknown_draw_variant");
-    const bool b = variant == 'B';
-    std::ifstream input(directory / (b ? "drawB.bin" : "drawA.bin"), std::ios::binary);
-    std::array<uint8_t, page + 16> image{};
-    const auto& expected = b ? drawB_bin : drawA_bin;
+    std::span<const uint8_t> expected;
+    switch (variant) {
+    case 'A': expected = drawA_bin; break;
+    case 'B': expected = drawB_bin; break;
+    case 'M': expected = drawM_bin; break;
+    default: throw std::invalid_argument("unknown_draw_variant");
+    }
+    std::ifstream input(directory / (std::string("draw") + variant + ".bin"), std::ios::binary);
+    std::vector<uint8_t> image(expected.size());
     // Compare the entire snapshot with the embedded build output before creating
     // the engine. Never reopen a caller-supplied path after verification.
     if (!input.read(reinterpret_cast<char*>(image.data()), image.size()) || input.peek() != EOF ||
