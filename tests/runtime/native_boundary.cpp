@@ -31,12 +31,13 @@ void reject_atexit(const loader::Plan& plan, const std::vector<uint8_t>& bytes,
 }
 
 enum class Mode {
-    unresolved, boundary, init_env, register_callbacks, dt_init, init_budget, init_fault
+    unresolved, boundary, init_env, register_callbacks, dt_init, init_budget, init_fault, init_bad_return
 };
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const bool run_init = mode == Mode::dt_init || mode == Mode::init_budget || mode == Mode::init_fault;
+    const bool run_init = mode == Mode::dt_init || mode == Mode::init_budget ||
+                          mode == Mode::init_fault || mode == Mode::init_bad_return;
     const bool bind_exit = run_init || mode == Mode::register_callbacks;
     const bool resume = bind_exit || mode == Mode::init_env;
     loader::NativeDependency libc{"libc.prx", "libc", "libc", 0x101, 1, 0x209,
@@ -136,6 +137,10 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         if (mode == Mode::init_budget) {
             require(result.exit.reason == cpu::Reason::cancelled && result.reason == "dispatch_limit" &&
                     result.dispatches == limits.max_dispatches, "DT_INIT reset dispatch budget");
+        } else if (mode == Mode::init_bad_return) {
+            require(result.exit.reason == cpu::Reason::fault && result.reason == "invalid_init_return" &&
+                    regs.rip == 0x802032 && regs.rsp == 0x7ffeffa8 && regs.fs == 0x60000000,
+                    "lost unbalanced DT_INIT frame");
         } else if (mode == Mode::init_fault) {
             require(result.exit.reason == cpu::Reason::fault && result.reason == "unknown_service" &&
                     result.exit.trap_pc == 0x80206a, "unexpected DT_INIT fault");
@@ -197,6 +202,10 @@ int main(int argc, char** argv) try {
     auto fault = bytes;
     fault.at(0x106a) = 0xcc; // Unregistered INT3 instead of the first initializer instruction.
     check(fault, Mode::init_fault);
+    fault.at(0x106a) = 0xc2; // RET 8 instead of the initializer body.
+    fault.at(0x106b) = 8;
+    fault.at(0x106c) = 0;
+    check(fault, Mode::init_bad_return);
     check(bytes, Mode::unresolved);
     std::stop_source stop;
     stop.request_stop();
