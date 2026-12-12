@@ -22,11 +22,11 @@ void check(const std::vector<uint8_t>& bytes, bool provide, Limits limits = {}, 
     loader::NativeDependency libc{"libc.prx", "libc", "libc", 0x101, 1, 0x209,
                                   loader::NativeStartup::stateless, {}};
     if (provide) libc.exports.push_back({"bzQExy189ZI", loader::SymbolKind::function, first});
-    auto plan = loader::plan_typed("eboot.bin", [&](std::string_view name)
-                                   -> std::optional<std::vector<uint8_t>> {
+    auto read = [&](std::string_view name) -> std::optional<std::vector<uint8_t>> {
         if (name == "eboot.bin") return bytes;
         return {};
-    }, {.native_dependencies = {libc}});
+    };
+    auto plan = loader::plan_typed("eboot.bin", read, {.native_dependencies = {libc}});
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     require(prefix.slot == 0x8062d0 && prefix.resume_pc == 0x802019 &&
@@ -76,6 +76,17 @@ void check(const std::vector<uint8_t>& bytes, bool provide, Limits limits = {}, 
     const auto& regs = result.exit.state;
     require(result.init_env_returned == resume, "unexpected init_env return state");
     if (resume) {
+        libc.exports.push_back({"8G2LB+A3rzg", loader::SymbolKind::function, first + 2});
+        const auto eager = loader::plan_typed("eboot.bin", read, {.native_dependencies = {libc}});
+        require(eager.blockers.empty() && eager.bindings.size() == 2 &&
+                eager.bindings[1].decision == loader::BindingDecision::bound,
+                "expected a bound callback import");
+        try {
+            verify_callback_prefix(eager, bytes);
+            throw std::runtime_error("accepted bound callback import");
+        } catch (const std::runtime_error& error) {
+            if (std::string_view(error.what()) != "native_callback_not_deferred") throw;
+        }
         const auto next = verify_callback_prefix(plan, bytes);
         require(next.slot == 0x8062d8 && next.resume_pc == 0x802021 &&
                 result.reason == "unresolved_call" && result.target == "8G2LB+A3rzg#D#E" &&

@@ -101,6 +101,11 @@ NativePrefix verify_callback_prefix(const loader::Plan& plan, std::span<const ui
     const auto first = verify_native_prefix(plan, file);
     const auto next = import_call(plan.modules.front(), file, 28);
     require(next.slot != first.slot, "native_callback_slot_alias");
+    const auto binding = std::ranges::find(plan.bindings, next.slot, &loader::Binding::target);
+    require(binding != plan.bindings.end() && binding->module == plan.modules.front().name &&
+            binding->type == 7 && binding->deferred &&
+            binding->decision == loader::BindingDecision::deferred,
+            "native_callback_not_deferred");
     return next;
 }
 
