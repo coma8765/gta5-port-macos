@@ -1,3 +1,4 @@
+#include "runtime/session.hpp"
 #include "ps5/cpu.hpp"
 #include "serialized.inc"
 
@@ -13,6 +14,7 @@
 #include <unistd.h>
 
 using namespace ps5::cpu;
+using namespace ps5::runtime;
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using Word = uint32_t;
@@ -64,6 +66,7 @@ void schedule(unsigned seed) {
             auto result = cpu->run(thread[i], 256 + random() % 4096, limit);
             require(result.state.fs == tls + i * page, "tls_base");
             if (result.reason == Reason::service) {
+                require(result.trap_pc == code + 77 && result.state.rip == code + 78, "schedule_trap");
                 require(result.state.rax == 101 + i && result.state.rsp == stack + (i + 1) * page,
                         "tls_or_stack");
                 done[i] = true;
@@ -116,26 +119,26 @@ void benchmark(bool full, unsigned contexts) {
         auto start = Clock::now();
         auto limit = start + 1s;
         std::array<unsigned, 2> observed{};
-        std::array<bool, 2> done{};
-        unsigned previous = contexts;
+        // serialized.S has separate INT3 sites for the callback and tick completion.
+        constexpr Trap finish{tick + 29, tick + 30}, callback{tick + 32, tick + 33};
+        constexpr Trap allowed[]{finish, callback};
+        Session session(*cpu, std::span(thread).first(contexts), 16384, 1024, limit);
         unsigned active = contexts;
-        switches = 0;
-        for (unsigned i = 0; active; i = (i + 1) % contexts) {
-            if (done[i]) continue;
-            if (previous != contexts && previous != i) ++switches;
-            previous = i;
-            auto result = cpu->run(thread[i], 16384, limit);
-            if (result.reason == Reason::budget) continue;
+        while (active) {
+            auto [id, result] = session.dispatch(allowed);
             require(result.reason == Reason::service, "tick_exit");
-            if (result.state.rsp == stack + (i + 1) * page) {
+            const unsigned i = id == thread[0] ? 0 : 1;
+            if (result.trap_pc == finish.pc) {
+                require(result.state.rsp == stack + (i + 1) * page, "tick_stack");
                 require(observed[i] == calls && result.state.rax == calls, "service_return");
-                done[i] = true;
+                session.retire(id);
                 --active;
             } else {
                 require(observed[i] < calls && result.state.rdi == observed[i], "service_order");
-                cpu->set_r11(thread[i], ++observed[i]);
+                cpu->set_r11(id, ++observed[i]);
             }
         }
+        switches = session.switches();
         double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         require(contexts == 1 ? switches == 0 : switches >= 2, "switch_count");
         if (operation == 0) {

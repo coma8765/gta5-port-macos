@@ -1,4 +1,5 @@
 """Exercise CPU comparison reporting without starting a native worker."""
+import json
 import signal
 import subprocess
 import sys
@@ -11,18 +12,27 @@ import run
 
 
 class Comparison(unittest.TestCase):
-    def compare(self, worker, timeouts, cancellation=2):
+    def compare(self, worker, timeouts, cancellation=2, p95=2):
         def execute(cmd, **kwargs):
             if tuple(cmd[1:]) in timeouts:
                 raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
             code = -signal.SIGSEGV if worker == "ps5_rosetta" and cmd[1] == "fault" else 0
-            return subprocess.CompletedProcess(cmd, code, b'{"batches":[{"p95_ms":2}]}', b"")
+            sample = dict(service_batch_us=4, batches=[dict(p50_ms=1, p95_ms=t) for t in (2, p95, 2)])
+            return subprocess.CompletedProcess(cmd, code, json.dumps(sample).encode(), b"")
 
         report = {}
         with patch.object(run, "ipc", return_value=5), patch.object(run, "cancel", return_value=cancellation), \
                 patch.object(subprocess, "run", side_effect=execute):
             run.compare(Path(worker), report)
         return report
+
+    def test_invalid_timing(self):
+        for value in (-1, float("nan"), float("inf"), False):
+            with self.subTest(value=value):
+                report = self.compare("ps5_unicorn", set(), p95=value)
+                self.assertEqual(report["reason"], "mapped_bench")
+                self.assertNotIn("timing", report)
+                json.dumps(report, allow_nan=False)
 
     def test_threads_timeout(self):
         report = self.compare("ps5_unicorn", {("threads",)})

@@ -1,4 +1,5 @@
 #include "ps5/cpu.hpp"
+#include <array>
 #include <cstdio>
 #include <stdexcept>
 #include <string_view>
@@ -83,6 +84,40 @@ static void permissions() {
     check(target, 4, 5, "execute_protected");
 }
 
+static void service_memory() {
+    auto cpu = unicorn();
+    auto& memory = cpu->memory();
+    constexpr uint64_t page = 4096, boundary = code + page;
+    constexpr std::array<uint8_t, 4> source{1, 2, 3, 4};
+    constexpr std::array<uint8_t, 4> sentinel{5, 6, 7, 8};
+    auto output = sentinel;
+    expect(memory.read(UINT64_MAX, {}) == CopyResult::ok &&
+           memory.write(UINT64_MAX, {}) == CopyResult::ok, "empty_copy");
+    expect(memory.read(UINT64_MAX - 2, output) == CopyResult::overflow && output == sentinel &&
+           memory.write(UINT64_MAX - 2, source) == CopyResult::overflow, "copy_overflow");
+
+    cpu->map(code, page, 6);
+    cpu->map(boundary + page, page, 6);
+    cpu->write(boundary - 2, std::span(sentinel).first(2));
+    expect(memory.read(boundary - 2, output) == CopyResult::unmapped && output == sentinel,
+           "partial_gap_read");
+    expect(memory.write(boundary - 2, source) == CopyResult::unmapped, "gap_write");
+    cpu->map(boundary, page, 4);
+    cpu->write(boundary, std::span(sentinel).last(2));
+    expect(memory.write(boundary - 2, source) == CopyResult::protected_access, "protected_write");
+    output.fill(0);
+    expect(memory.read(boundary - 2, output) == CopyResult::ok && output == sentinel,
+           "partial_guest_write");
+
+    constexpr uint64_t next = boundary + 2 * page;
+    cpu->map(next, page, 2);
+    expect(memory.write(next - 2, source) == CopyResult::ok, "cross_page_write");
+    expect(memory.read(next - 2, output) == CopyResult::protected_access && output == sentinel,
+           "partial_protected_read");
+    cpu->read(next - 2, output);
+    expect(output == source, "cross_page_bytes");
+}
+
 static double interrupt_loop() {
     auto cpu = unicorn();
     cpu->map(code, 4096, 5);
@@ -122,6 +157,7 @@ static double interrupt_loop() {
 int main() try {
     smoke();
     permissions();
+    service_memory();
     printf("{\"contexts_started\":2,\"cancellation_ms\":%.6f}\n", interrupt_loop());
 }
 catch (const std::runtime_error& error) {

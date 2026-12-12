@@ -14,9 +14,20 @@ struct Exit {
     Reason reason;
     Registers state;
     std::string detail;
+    uint64_t trap_pc{}; // Service instruction address, independent of the saved resume RIP.
+};
+enum class CopyResult { ok, overflow, unmapped, protected_access };
+// Borrowed by services while guest execution is paused. Validate the whole
+// range before copying in either direction. Empty ranges always succeed.
+struct GuestMemory {
+    virtual ~GuestMemory() = default;
+    [[nodiscard]] virtual CopyResult read(uint64_t address, std::span<uint8_t>) = 0;
+    [[nodiscard]] virtual CopyResult write(uint64_t address, std::span<const uint8_t>) = 0;
 };
 struct Engine {
     virtual ~Engine() = default;
+    virtual GuestMemory& memory() = 0;
+    // Privileged loader and diagnostic access. Never pass Engine to services.
     // Page-aligned guest mappings. ELF PF_R=4, PF_W=2, PF_X=1.
     virtual void map(uint64_t address, uint64_t size, unsigned flags) = 0;
     virtual void write(uint64_t address, std::span<const uint8_t>) = 0;

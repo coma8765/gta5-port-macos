@@ -1,24 +1,39 @@
 #pragma once
-#include "ps5/content.hpp"
+#include "ps5/cpu.hpp"
 
-#include <cstdint>
 #include <optional>
-#include <string>
 #include <vector>
 
 namespace ps5::runtime {
-// Only the original tools/fixtures test ABI is supported.
-enum class Fixture { A, B };
-struct Observation {
-    std::string service;
-    uint64_t resume_pc, stack_pointer, fs;
-    uint32_t eax;
-    std::optional<int32_t> caller_result;
-    unsigned service_tick, ticks;
-    bool operator==(const Observation&) const = default;
+struct Trap {
+    uint64_t pc, resume_pc;
 };
 
-using Bytes = std::vector<uint8_t>;
-Observation run_raw(Fixture, const Bytes& text, const Bytes& service_text);
-Observation run_loaded(Fixture, const content::Tree& app, const Bytes& library);
+struct Event {
+    unsigned thread;
+    cpu::Exit exit;
+};
+
+// The owner supplies the mapped engine and runnable contexts. Dispatch rotates
+// through them until a validated service, stop, fault or cancellation.
+class Session {
+    cpu::Engine& engine;
+    std::vector<unsigned> runnable;
+    uint64_t quantum;
+    unsigned max_ticks;
+    std::chrono::steady_clock::time_point deadline;
+    std::size_t next{};
+    std::optional<unsigned> previous;
+    unsigned changes{};
+    unsigned elapsed{};
+
+public:
+    Session(cpu::Engine&, std::span<const unsigned> threads, uint64_t quantum,
+            unsigned max_ticks, std::chrono::steady_clock::time_point deadline,
+            bool requires_parallel = false);
+    Event dispatch(std::span<const Trap> allowed = {}, uint64_t stop = 0);
+    void retire(unsigned thread);
+    unsigned switches() const { return changes; }
+    unsigned ticks() const { return elapsed; }
+};
 }

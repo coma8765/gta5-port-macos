@@ -12,8 +12,14 @@ from pathlib import Path
 TIMEOUTS = (TimeoutError, subprocess.TimeoutExpired)
 
 
+def duration(value):
+    if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+        raise ValueError("invalid duration")
+    return value
+
+
 def milliseconds(start):
-    return (time.perf_counter() - start) * 1000
+    return duration((time.perf_counter() - start) * 1000)
 
 
 def percentile(values, p):
@@ -89,14 +95,15 @@ def compare(exe, report):
         report.update(cold_p50_ms=percentile(launches, .5), cold_p95_ms=percentile(launches, .95))
     report["last_stage"] = "cold"
     try:
-        report["ipc_p50_us"] = ipc(exe)
+        report["ipc_p50_us"] = duration(ipc(exe))
     except (*TIMEOUTS, ValueError) as error:
         failures.append("ipc")
         report["ipc"] = "timeout" if isinstance(error, TIMEOUTS) else str(error)
     times = []
     try:
         for _ in range(100):
-            times.append(cancel(exe, rosetta))
+            elapsed = cancel(exe, rosetta)
+            times.append(None if elapsed is None else duration(elapsed))
     except (*TIMEOUTS, ValueError) as error:
         report["cancellation"] = "timeout" if isinstance(error, TIMEOUTS) else str(error)
     report["cancel_under_100ms"] = sum(t is not None and t <= 100 for t in times)
@@ -119,7 +126,18 @@ def compare(exe, report):
                 checks[mode] = result.stderr.decode().strip() or f"exit_{result.returncode}"
                 failures.append(f"{variant}_{mode}")
             elif mode == "bench":
-                checks.update(json.loads(result.stdout))
+                try:
+                    sample = json.loads(result.stdout)
+                    duration(sample["service_batch_us"])
+                    if len(sample["batches"]) != 3:
+                        raise ValueError("invalid batch count")
+                    for batch in sample["batches"]:
+                        duration(batch["p50_ms"])
+                        duration(batch["p95_ms"])
+                    checks.update(sample)
+                except (ValueError, KeyError, TypeError, OverflowError):
+                    checks[mode] = "invalid_worker_result"
+                    failures.append(f"{variant}_{mode}")
             else:
                 checks[mode] = "host_sigsegv" if expected else "pass"
         if variant == "mapped" and "batches" in checks:

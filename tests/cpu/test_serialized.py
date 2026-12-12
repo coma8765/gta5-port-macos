@@ -16,8 +16,9 @@ def worker(command, timeout):
         return b'{"contexts_started":2,"cancellation_ms":0.2}'
     if command[1] in ("bench", "bench-pair"):
         pair = command[1] == "bench-pair"
+        batch = dict(p50_ms=3, p95_ms=12 if pair else 8, switches=4000 if pair else 0)
         return json.dumps(dict(mode="serialized_pair" if pair else "single", contexts=2 if pair else 1,
-                               batches=[dict(p95_ms=12 if pair else 8, switches=4000 if pair else 0)] * 3))
+                               service_batch_us=5, batches=[batch] * 3))
     return b""
 
 
@@ -44,6 +45,24 @@ class SerializedReport(unittest.TestCase):
         self.assertEqual(report["baseline"]["timing"], "within_target")
         self.assertEqual(report["benchmark"]["timing"], "profile")
         self.assertEqual(report["worst_p95_ms"], 12)
+
+    def test_invalid_timing(self):
+        for value in (-1, float("nan"), float("inf"), False):
+            for field in ("p50_ms", "p95_ms", "service_batch_us"):
+                def invalid(command, timeout):
+                    result = worker(command, timeout)
+                    if command[-1] != "bench-pair":
+                        return result
+                    sample = json.loads(result)
+                    # A single bad middle batch can be hidden by max().
+                    target = sample if field == "service_batch_us" else sample["batches"][1]
+                    target[field] = value
+                    return json.dumps(sample)
+
+                with self.subTest(field=field, value=value):
+                    report = self.result(invalid, "fail", "invalid_worker_result", "baseline_complete")
+                    self.assertNotIn("timing", report)
+                    json.dumps(report, allow_nan=False)
 
     def test_prerequisites(self):
         self.result(FileNotFoundError(), "blocked", "missing_worker", "none")

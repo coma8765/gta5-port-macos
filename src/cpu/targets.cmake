@@ -33,7 +33,7 @@ add_custom_command(OUTPUT serialized.inc
     DEPENDS experiments/cpu/serialized.S experiments/cpu/tick.S VERBATIM)
 add_executable(ps5_serialized experiments/cpu/serialized.cpp "${CMAKE_BINARY_DIR}/serialized.inc")
 target_include_directories(ps5_serialized PRIVATE "${CMAKE_BINARY_DIR}")
-target_link_libraries(ps5_serialized PRIVATE ps5_cpu)
+target_link_libraries(ps5_serialized PRIVATE ps5_runtime)
 ps5_sign_cpu(ps5_serialized)
 if(BUILD_TESTING)
     add_test(NAME cpu_serialized COMMAND ps5_serialized 0)
