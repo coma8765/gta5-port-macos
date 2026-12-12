@@ -288,14 +288,16 @@ static void vectors() {
            result.state.rip == code + 9, "unqualified_division");
 }
 
-static void partial_page() {
-    constexpr uint64_t base = code + 4096, size = 32, end = base + size;
+static void partial_page(uint64_t size) {
+    constexpr uint64_t base = code + 4096;
+    const auto end = base + size;
     auto cpu = unicorn();
     cpu->map(code, 4096, 5);
     cpu->map_tail(base, size);
     constexpr uint8_t program[] = {
         0x48, 0x89, 0x07, 0xcc, // mov [rdi],rax
         0x48, 0x8b, 0x07, 0xcc, // mov rax,[rdi]
+        0xc5, 0xf8, 0x11, 0x07, 0xcc, // vmovups [rdi],xmm0
     };
     cpu->write(code, program);
     auto& mem = cpu->memory();
@@ -306,16 +308,31 @@ static void partial_page() {
     expect(mem.read(end - 4, word) != CopyResult::ok && word[0] == 0xff &&
            mem.write(end - 4, word) != CopyResult::ok &&
            mem.write(end, word) != CopyResult::ok, "tail_suffix_access");
+    constexpr uint64_t payload = 0x1122334455667788;
     auto run = [&](uint64_t pc, uint64_t address) {
-        auto thread = cpu->create({.rip = pc, .rax = 123, .rdi = address});
+        auto thread = cpu->create({.rip = pc, .rax = payload, .rdi = address});
         return cpu->run(thread, 4, Clock::now() + 1s);
     };
     expect(run(code + 4, end - 8).state.rax == 0, "tail_partial_copy");
     expect(run(code, end - 8).reason == Reason::service &&
-           mem.read(end - 8, word) == CopyResult::ok && word[0] == 123, "tail_guest_store");
-    word[0] = 77;
-    expect(mem.write(end - 8, word) == CopyResult::ok &&
-           run(code + 4, end - 8).state.rax == 77, "tail_guest_load");
+           mem.read(end - 8, word) == CopyResult::ok && std::bit_cast<uint64_t>(word) == payload,
+           "tail_guest_store");
+    const std::array<uint8_t, 8> original{1, 2, 3, 4, 5, 6, 7, 8};
+    expect(mem.write(end - 8, original) == CopyResult::ok, "tail_seed");
+    auto split = run(code, end - 4);
+    expect(split.reason == Reason::fault && split.detail == "write_protected" &&
+           split.fault_address == end && split.state.rip == code &&
+           mem.read(end - 8, word) == CopyResult::ok && word == original, "tail_split_write");
+    auto load = run(code + 4, end - 8);
+    expect(load.reason == Reason::service && load.state.rax == std::bit_cast<uint64_t>(original),
+           "tail_unaligned_load");
+    auto wide = run(code + 8, end - 8);
+    expect(wide.reason == Reason::fault && wide.detail == "write_protected" &&
+           wide.fault_address == end && mem.read(end - 8, word) == CopyResult::ok &&
+           word == original, "tail_split_vector_write");
+    auto denied_load = run(code + 4, end - 4);
+    expect(denied_load.reason == Reason::fault && denied_load.detail == "read_protected" &&
+           denied_load.fault_address == end && denied_load.state.rax == payload, "tail_split_load");
     auto denied = run(code, end);
     expect(denied.reason == Reason::fault && denied.detail == "write_protected" &&
            denied.fault_address == end, "tail_store_allowed");
@@ -323,7 +340,8 @@ static void partial_page() {
 
 int main() try {
     vectors();
-    partial_page();
+    partial_page(32);
+    partial_page(31);
     smoke();
     permissions();
     isolation();
