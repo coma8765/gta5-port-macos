@@ -43,4 +43,5 @@
     movl %r11d, %eax
     ret
 7:
+#define SERIALIZED_TICK
 #include "tick.S"

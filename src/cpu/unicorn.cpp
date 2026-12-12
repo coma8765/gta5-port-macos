@@ -135,7 +135,15 @@ public:
         auto result = uc_emu_start(engine.get(), regs.rip, stop ? stop : UINT64_MAX, 0, 0);
         check(uc_context_save(engine.get(), context));
         regs = state();
-        if (result != UC_ERR_OK) return {Reason::fault, regs, uc_strerror(result)};
+        switch (result) {
+        case UC_ERR_OK: break;
+        case UC_ERR_READ_UNMAPPED: return {Reason::fault, regs, "read_unmapped"};
+        case UC_ERR_READ_PROT: return {Reason::fault, regs, "read_protected"};
+        case UC_ERR_WRITE_PROT: return {Reason::fault, regs, "write_protected"};
+        case UC_ERR_FETCH_PROT: return {Reason::fault, regs, "execute_protected"};
+        case UC_ERR_INSN_INVALID: return {Reason::fault, regs, "invalid_instruction"};
+        default: return {Reason::fault, regs, uc_strerror(result)};
+        }
         if (reason == Reason::stopped && (!stop || regs.rip != stop))
             return {Reason::fault, regs, "unexpected_halt"};
         return {reason, regs, detail};

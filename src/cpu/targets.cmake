@@ -1,3 +1,8 @@
+if(BUILD_TESTING AND PS5_CPU)
+    add_test(NAME cpu_serialized_report COMMAND "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/tests/cpu/test_serialized.py")
+endif()
+
 if(NOT TARGET ps5_unicorn)
     return()
 endif()
