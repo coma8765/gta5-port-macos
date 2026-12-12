@@ -74,11 +74,16 @@ ctest --test-dir build -R 'runtime[.]draw|gpu[.]frames' -V
 build/experiments/gpu/gpu_frames build/draw --present
 ```
 
-Use only the generated fixtures in `build/draw`. The first test uses a recording
+The demo compares each complete fixture in `build/draw` with the corresponding
+embedded build output before creating its engine. The runtime test applies
+invalid command and fence mutations only to a verified in-memory copy.
+A failed draw cancels the session. The first test uses a recording
 renderer and needs no GPU. The second uses Metal without opening a window.
 The optional window shows the two verified readbacks in flip order. Each
 `presented` line requires both command completion and a drawable callback with
-a nonzero presentation time. Exit 77 indicates unavailable hardware or display.
+a positive presentation time within five seconds. The window processes events
+while waiting. A late callback cannot advance the frame count. Exit 77 indicates
+unavailable hardware or display.
 
 [draw.S](../../tools/fixtures/draw.S) builds two raw x86-64 variants. A adds
 40 and 2. B reads its TLS word and adds the value through a pointer at a
