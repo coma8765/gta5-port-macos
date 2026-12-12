@@ -1,20 +1,22 @@
-# 5D · First libc return
+# 5D · Libc startup returns
 
 [5C](STEP5C.md) established the transfer to libc. The first call can return
 under a narrow condition. The pinned PS5 library defines the imported function
-as a single x86-64 near return in execute-only text. The next call forwards
-the startup callback to `atexit`. Stop there before registering it.
+as a single x86-64 near return in execute-only text. The next two calls register
+the startup callback and the executable finalizer with `atexit`. The extended
+profile stops before the entry stub calls `DT_INIT`.
 
-## Identify the two calls
+## Identify the calls
 
 Follow each direct CALL in the [entry prefix](../../../src/runtime/native_startup.cpp)
-through its own PLT jump to the matching JUMP_SLOT relocation. The return
+through the corresponding PLT jump to the matching JUMP_SLOT relocation. The return
 addresses below are offsets from the relocated entry, independent of load bias.
 
 | CALL offset | Return offset | libc NID | Public name evidence |
 | --- | --- | --- | --- |
 | 20 | 25 | `bzQExy189ZI` | [`_init_env`](https://github.com/idc/ps4libdoc/blob/a71315e7f36e312ae71e9e3a92982e9ffbfc725f/system/common/lib/libc.sprx.json#L1871-L1874) |
 | 28 | 33 | `8G2LB+A3rzg` | [`atexit`](https://github.com/idc/ps4libdoc/blob/a71315e7f36e312ae71e9e3a92982e9ffbfc725f/system/common/lib/libc.sprx.json#L12838-L12841) |
+| 40 | 45 | `8G2LB+A3rzg` | [`atexit`](https://github.com/idc/ps4libdoc/blob/a71315e7f36e312ae71e9e3a92982e9ffbfc725f/system/common/lib/libc.sprx.json#L12838-L12841) |
 
 The names come from PS4LibDoc 9.00. Use them as labels only. Check the PS5
 import's module, library, versions, ABI and function kind independently.
@@ -46,7 +48,7 @@ oracle for the generated guest.
   RDI and issues the second CALL. At that boundary verify the guarded callback
   in RDI and the new stack word at the same stack depth.
 
-## Bounded result
+## Bounded result for `_init_env`
 
 Build in Release and use the [local runner](../../../README.md#step-5c-bounded-startup)
 with `--execute-init-env`. The original `--execute` mode keeps its first-call stop.
@@ -66,15 +68,84 @@ Five dispatches reached the unresolved second import with the expected guarded
 callback and caller frame. The runner verified the source digest after teardown.
 No callback was registered, no constructor ran and no graphics submission occurred.
 
-## What blocks the next return
+## Verify both `atexit` registrations
 
-[POSIX atexit](https://man7.org/linux/man-pages/man3/atexit.3p.html) suggests
-zero on successful registration, nonzero on failure and reverse callback
-order at normal termination. It leaves specific errors undefined. Verify
-the PS5 registration path, storage effects and failure result before
-implementing it. The current callback is a guarded guest trap. Establish
-its behavior at process exit separately.
+Static analysis of the pinned PS5 libc identified a protected 75-byte
+`atexit` export. It stores the callback from RDI in a kind-1 record with
+no argument or shared-object handle. The common helper prepends a 48-byte
+node to a list, using 64 static slots before requesting dynamic storage.
+Success returns zero. A null allocation returns `EAX = 0xffffffff` before
+linking a node. Registration can therefore succeed beyond the initial pool.
 
-An original guest should exercise multiple registrations, failure with
-unchanged state, normal exit order, cancellation and restart. Keep callback
-addresses in the session and never register guest code with host libc.
+The evidence applies to the digest-pinned library. The opt-in profile checks
+the unique protected function, its complete executable backing and absence of
+overlapping relocations. It resolves one additional PLT slot (402 remain
+deferred). The service checks each saved return PC, expected callback, slot
+and stub before registration. An original stub transfers the 32-bit result to
+EAX and performs a guest RET. A stop at each continuation checks the stack
+and return value before allowing the next instruction.
+
+Normal finalization walks from the head, marks each selected record inactive,
+calls kind-1 callbacks without arguments and unlinks the record. This agrees
+with [POSIX callback order](https://man7.org/linux/man-pages/man3/atexit.3p.html).
+The runtime models registrations in a per-session guest callback list.
+It never passes a guest address to host `atexit`. Generated guests exercise
+normal exit separately from bounded startup.
+
+At entry + 33, the caller loads the executable finalizer into RDI. The CALL at
++40 reuses the same PLT entry. Check both continuations and stop at +45 before
+the CALL to `DT_INIT`. Neither callback runs during registration.
+
+The [FreeBSD amd64 loader](https://github.com/freebsd/freebsd-src/blob/9c5a91f96994139211aa9900dcf98a358869a854/libexec/rtld-elf/amd64/rtld_start.S#L34-L41)
+passes an exit procedure in RSI and its [startup stub](https://github.com/freebsd/freebsd-src/blob/9c5a91f96994139211aa9900dcf98a358869a854/lib/csu/amd64/crt1_c.c#L48-L60)
+registers that procedure for cleanup. This suggests a role for the first
+callback. Its PS5 implementation remains unverified. The live runner supplies
+a synthetic guard and must stop before invoking it at exit.
+
+### Reproduction and limits
+
+Use the [Release build](../../../README.md#build-and-test), then run
+`ctest --test-dir build -R 'runtime[.](bounded|native_boundary|live_backing)' --output-on-failure`.
+The original generated guest checks EAX after each registration and checks
+a memory marker before exit. With 65 distinct callbacks and no extra storage,
+the last registration fails and the first 64 run in reverse order. With one
+extra record, all 65 run. The capacity is a controlled allocator input for
+this experiment, not a measured PS5 limit. The tests also reject a changed
+return slot, callback argument or stub, exercise cancellation and budget
+exhaustion, and repeat with a fresh session.
+
+The generated exit path uses a checked stack slot, a fresh CPU context per
+callback, shared guest memory and TLS, and the same session budget. A callback
+must return to the configured landing address with the expected stack.
+Nested registration during finalization, guest library unloading and concurrent
+exit are outside this profile. If the synthetic startup guard is reached,
+`guarded_exit_callback` ends the run without executing the guard. Teardown
+alone always discards callbacks. It never simulates normal process exit.
+
+For the pinned input, `--prepare-atexit` checks the additional binding without
+running the guest. `--execute-atexit` enables both registrations. The LEA forms
+an address in immutable executable text without reading it. The added CALL
+uses the already verified writable stack frame and the same readable PLT slot.
+No callback body, new TLS access or mixed-permission BSS page is needed.
+
+### Extended live result
+
+The Release build based on `79e4848` passed 44/44 tests with CPU enabled,
+including eight read-only private checks, and 15/15 with CPU disabled.
+
+| Mode | Verified stop | Dispatches | Single p95 (ms) | Paired p95 (ms) |
+| --- | --- | ---: | ---: | ---: |
+| `--execute` | `service_boundary` | 3 | 15.950 | 22.008 |
+| `--execute-init-env` | `unresolved_call` | 5 | 14.363 | 5.647 |
+| `--execute-atexit` | `before_dt_init` | 8 | 5.642 | 19.840 |
+
+All three runs verified the original digest after teardown. Each passed 14 controls,
+20 cold launches, 100 cancellations within 100 ms each and 100 seeded schedules.
+The numbers show worst batch p95 for generated workloads. Two paired runs exceeded
+16.67 ms. Real-time performance remains unqualified.
+
+Eight dispatches returned through entry +33 and +45 with success. Both
+registrations stayed in the session, no callbacks ran and the digest matched
+after teardown. The next blocker is the entry-owned `DT_INIT` routine. Before
+continuing, verify its initialization tables, traversal order, indirect targets
+and guest memory requirements. No constructor or graphics submission ran.
