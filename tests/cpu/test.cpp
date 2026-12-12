@@ -36,7 +36,8 @@ static void smoke() {
     expect(cpu->began_execution(), "missing_execution");
     expect(result.reason == Reason::budget && result.state.rip == code + 1, "one_instruction");
     result = cpu->run(id, 1, limit);
-    expect(result.reason == Reason::service && result.state.rip == code + 2, "service");
+    expect(result.reason == Reason::service && result.trap_pc == code + 1 &&
+           result.state.rip == code + 2, "service");
     cpu->set_r11(id, 42);
     result = cpu->run(id, 5, limit, code + 5);
     expect(result.reason == Reason::stopped && result.state.rax == 42, "service_return");
@@ -45,6 +46,7 @@ static void smoke() {
         auto thread = cpu->create({code + offset});
         result = cpu->run(thread, 16, limit);
         expect(result.reason == Reason::fault, "fault_or_mediation");
+        if (offset != 12) expect(result.trap_pc == code + offset, "rejected_trap_pc");
         if (offset == 6 || offset == 8) expect(result.detail == "unsupported_syscall", "syscall");
         if (offset == 10) expect(result.detail == "unsupported_interrupt", "interrupt");
         if (offset == 12) expect(result.detail == "invalid_instruction" &&
@@ -75,15 +77,61 @@ static void permissions() {
     };
     auto check = [&](uint64_t pc, unsigned flags, unsigned relaxed, const char* detail) {
         auto fault = probe(pc, flags);
-        expect(fault.reason == Reason::fault && fault.state.rip == pc && fault.detail == detail, detail);
+        expect(fault.reason == Reason::fault && fault.state.rip == pc &&
+               fault.fault_address == target && fault.detail == detail, detail);
         auto sentinel = probe(pc, relaxed);
         expect(sentinel.reason == Reason::service && sentinel.detail == "int3" &&
                sentinel.state.rip == pc + (pc == target ? 2 : 4), "permission_control");
     };
     check(code, 0, 4, "read_unmapped");
+    check(code + 4, 0, 6, "write_unmapped");
+    check(target, 0, 5, "execute_unmapped");
     check(code, 2, 6, "read_protected");
     check(code + 4, 4, 6, "write_protected");
     check(target, 4, 5, "execute_protected");
+}
+
+static void isolation() {
+    // The numeric address of a live host word confers no access. Even a
+    // guest page mapped at that address must have independent storage.
+    constexpr uint64_t sentinel = 0x1020304050607080;
+    volatile uint64_t host = sentinel;
+    const auto address = reinterpret_cast<uintptr_t>(&host);
+    const auto page = address & ~uint64_t{4095};
+    constexpr uint8_t program[] = {
+        0x48, 0x8b, 0x07, 0xcc, // mov rax, [rdi]; int3
+        0x48, 0x89, 0x07, 0xcc, // mov [rdi], rax; int3
+    };
+    auto cpu = unicorn();
+    cpu->map(code, 4096, 5);
+    cpu->write(code, program);
+    auto access = [&](uint64_t pc) {
+        auto id = cpu->create({.rip = pc, .rax = 42, .rdi = address});
+        return cpu->run(id, 4, Clock::now() + 1s);
+    };
+    for (auto pc : {code, code + 4}) {
+        auto fault = access(pc);
+        expect(fault.reason == Reason::fault && fault.state.rip == pc &&
+               fault.fault_address == address && host == sentinel, "host_address_access");
+    }
+    cpu->map(page, 4096, 6);
+    auto first = access(code);
+    expect(first.reason == Reason::service && !first.fault_address && first.state.rax == 0,
+           "guest_initial_storage");
+    expect(access(code + 4).reason == Reason::service && host == sentinel, "host_word_changed");
+    auto loaded = access(code);
+    expect(loaded.reason == Reason::service && loaded.state.rax == 42, "guest_storage");
+    cpu->cancel();
+    cpu.reset();
+
+    cpu = unicorn();
+    auto fresh = access(code);
+    expect(fresh.reason == Reason::fault && fresh.detail == "execute_unmapped" &&
+           fresh.fault_address == code, "stale_code_or_cancellation");
+    cpu->map(page, 4096, 6);
+    std::array<uint8_t, 8> bytes{};
+    cpu->read(address, bytes);
+    expect(bytes == std::array<uint8_t, 8>{} && host == sentinel, "stale_guest_storage");
 }
 
 static void service_memory() {
@@ -160,6 +208,7 @@ static double interrupt_loop() {
 int main() try {
     smoke();
     permissions();
+    isolation();
     service_memory();
     printf("{\"contexts_started\":2,\"cancellation_ms\":%.6f}\n", interrupt_loop());
 }

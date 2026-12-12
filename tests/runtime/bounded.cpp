@@ -84,10 +84,18 @@ int main(int argc, char** argv) {
 
     // Replace the redundant SysV hash tag with DT_INIT. GNU hash remains.
     elf[0x508] = 12;
+    auto invalid = run();
+    require(!invalid.executed && !invalid.dispatches &&
+            invalid.reason == "eboot.bin:invalid_initializer", "hash address accepted as code");
+    // A valid DT_INIT pointing to the executable entry must still be gated.
+    elf[0x510] = 0x80;
+    elf[0x511] = 0x12;
     auto init = run();
     require(!init.executed && !init.dispatches && init.reason == "unsupported_generated_abi",
             "initializer silently skipped");
     elf[0x508] = 4;
+    elf[0x510] = 0x30;
+    elf[0x511] = 0x02;
 
     // The provider overlaps the ELF. A setup error must not mask a stop
     // requested while the synchronous reader still owns control.

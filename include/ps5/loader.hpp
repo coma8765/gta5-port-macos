@@ -50,6 +50,8 @@ struct Binding {
     int64_t addend{};
     uint64_t offset{}; // original r_offset, even when bias + offset overflows
     BindingDecision decision{BindingDecision::rejected};
+    uint32_t symbol_index{}; // ELF r_info, scoped to the importing module
+    std::string_view kind_evidence; // static source label, empty when unknown
 };
 struct Plan {
     std::vector<Mapping> modules; // main first, segment offsets physical

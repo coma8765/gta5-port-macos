@@ -4,6 +4,8 @@ Build one macOS runtime for multiple PS5 games. ANIMAL WELL is the first private
 
 **Current milestone** — Two generated guest contexts can call a checked read service and resume through a guest return. Drawing variants of A and B submit synthetic commands, receive completed fences and flip distinct Metal frames. For ANIMAL WELL the highest verified milestone is read-only inspection.
 
+**Fork progress** — [5A and 5B evidence](STEP5AB.md) covers static provider comparisons and generated serialized startup. Private execution remains blocked by unresolved dependencies, eager writes and ABI assumptions.
+
 ### Next three parallel PRs
 
 Start each branch from the merged [Step 5 baseline](https://github.com/coma8765/gta5-port-macos/pull/13) or a later reviewed revision. See [task ownership and integration checks](PROCESS.md).

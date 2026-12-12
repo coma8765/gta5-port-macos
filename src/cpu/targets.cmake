@@ -32,7 +32,8 @@ add_custom_command(OUTPUT serialized.inc
     COMMAND /usr/bin/xxd -i serialized.bin serialized.inc
     DEPENDS experiments/cpu/serialized.S experiments/cpu/tick.S VERBATIM)
 add_executable(ps5_serialized experiments/cpu/serialized.cpp "${CMAKE_BINARY_DIR}/serialized.inc")
-target_include_directories(ps5_serialized PRIVATE "${CMAKE_BINARY_DIR}")
+target_include_directories(ps5_serialized PRIVATE "${CMAKE_BINARY_DIR}" "${CPU_INCLUDE}")
+target_compile_definitions(ps5_serialized PRIVATE PS5_CONFIGURATION="$<CONFIG>")
 target_link_libraries(ps5_serialized PRIVATE ps5_runtime)
 ps5_sign_cpu(ps5_serialized)
 if(BUILD_TESTING)

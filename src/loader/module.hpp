@@ -34,11 +34,25 @@ struct Symbol {
     uint8_t info, visibility;
 };
 
+struct CandidateStartup {
+    std::optional<Segment> tls;
+    std::optional<uint64_t> init, init_array;
+    uint64_t init_array_size;
+    bool unsupported_preinit;
+};
+
 struct Candidate {
     std::string dependency, path, reason, soname;
     uint16_t abi{};
     std::vector<std::string> dependencies;
     size_t exports{};
+    std::optional<CandidateStartup> startup; // Observed metadata only, even on rejected images.
+};
+
+// Adjacent vendor tags are observation only. Never used by the linker.
+struct ImportHint {
+    std::string suffix;
+    uint16_t module_bits, library_bits;
 };
 
 struct Module {
@@ -53,6 +67,11 @@ struct Module {
     std::string soname;
     uint16_t abi{}; // ELF OS ABI and ABI version, low byte first
     bool bind_now{}, versioned{}, has_initializers{};
+    // Virtual addresses before load bias. Array contents need relocation.
+    std::optional<uint64_t> init, init_array;
+    uint64_t init_array_size{};
+    std::map<std::string, ImportHint> import_hints;
+    bool unsupported_preinit{};
     std::vector<Symbol> symbols; // ELF symbol index order, including STN_UNDEF
     std::vector<Relocation> relocations;
     std::vector<Candidate> candidates; // paths considered for each DT_NEEDED

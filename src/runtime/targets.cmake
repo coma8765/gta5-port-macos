@@ -1,6 +1,6 @@
 add_library(ps5_runtime STATIC src/runtime/preflight.cpp src/runtime/startup.cpp)
 target_include_directories(ps5_runtime PUBLIC src)
-target_link_libraries(ps5_runtime PRIVATE ps5_content ps5_loader)
+target_link_libraries(ps5_runtime PRIVATE ps5_content PUBLIC ps5_loader)
 
 # The read-only CLI never registers an execution backend.
 add_executable(ps5run src/cli/main.cpp)
@@ -13,6 +13,7 @@ endif()
 
 if(TARGET ps5_cpu)
     target_sources(ps5_runtime PRIVATE src/runtime/bounded.cpp src/runtime/session.cpp src/services/read.cpp)
+    target_sources(ps5_runtime PRIVATE src/runtime/generated_startup.cpp)
     target_link_libraries(ps5_runtime PUBLIC ps5_cpu)
     target_sources(ps5_runtime PRIVATE src/runtime/draw.cpp)
     target_link_libraries(ps5_runtime PRIVATE ps5_gpu)
@@ -31,7 +32,14 @@ if(BUILD_TESTING)
     set(preflight_test "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/integration/preflight.py" "$<TARGET_FILE:ps5run>" "${FIXTURE_DIR}")
     add_test(NAME runtime.preflight COMMAND ${preflight_test})
+    add_executable(offers_test tests/integration/offers.cpp)
+    target_link_libraries(offers_test PRIVATE ps5_runtime)
+    set(offers_test_command "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/integration/offers.py" "$<TARGET_FILE:ps5run>" "$<TARGET_FILE:offers_test>")
+    add_test(NAME runtime.offers COMMAND ${offers_test_command} "${FIXTURE_DIR}/C")
     if(PS5_PRIVATE_IMAGE)
+        add_test(NAME private_offers COMMAND ${offers_test_command} "${PS5_PRIVATE_IMAGE}" private)
+        set_tests_properties(private_offers PROPERTIES LABELS private TIMEOUT 30)
         add_executable(backing_test tests/integration/backing.cpp)
         target_link_libraries(backing_test PRIVATE ps5_content ps5_loader)
         add_test(NAME private_backing COMMAND backing_test "${PS5_PRIVATE_IMAGE}")
@@ -55,6 +63,12 @@ if(BUILD_TESTING)
         add_test(NAME runtime.traps COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/integration/traps.py" "$<TARGET_FILE:traps_test>" "${FIXTURE_LLVM}")
         set_tests_properties(runtime.traps PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
+        add_executable(startup_test tests/cpu/startup.cpp)
+        target_link_libraries(startup_test PRIVATE ps5_runtime)
+        ps5_sign_cpu(startup_test)
+        add_test(NAME runtime.startup COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/cpu/startup.py" "$<TARGET_FILE:startup_test>" "${FIXTURE_LLVM}")
+        set_tests_properties(runtime.startup PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
 
         add_executable(indirect_test tests/integration/indirect.cpp)
         target_link_libraries(indirect_test PRIVATE ps5_loader ps5_cpu)

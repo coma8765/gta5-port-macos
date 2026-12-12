@@ -1,4 +1,5 @@
 #pragma once
+#include "ps5/loader.hpp"
 
 #include <filesystem>
 #include <string>
@@ -12,7 +13,8 @@ struct Report {
 };
 
 // A completed static check can still report startup blockers.
-Report preflight(const std::filesystem::path& source, Request request);
+Report preflight(const std::filesystem::path& source, Request request,
+                 const loader::LinkOptions& options = {});
 
 #ifdef __APPLE__
 // Private images are never sent to the generated execution harness.

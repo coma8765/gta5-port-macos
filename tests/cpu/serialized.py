@@ -1,6 +1,10 @@
 """Full serialized run, separate from CTest. Usage: python3 tests/cpu/serialized.py build"""
 import json
 import math
+import platform
+import re
+import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 import subprocess
 import sys
@@ -65,7 +69,8 @@ def measure(build):
         report["baseline"] = benchmark("bench", "single", 1)
         report["last_stage"] = "baseline_complete"
         pair = benchmark("bench-pair", "serialized_pair", 2)
-        report.update(benchmark=pair, worst_p95_ms=pair["worst_p95_ms"], timing=pair["timing"],
+        worst = max(report["baseline"], pair, key=lambda mode: mode["worst_p95_ms"])
+        report.update(benchmark=pair, worst_p95_ms=worst["worst_p95_ms"], timing=worst["timing"],
                       status="pass", reason="ok", last_stage="benchmark_complete")
     except FileNotFoundError:
         report.update(status="blocked", reason="missing_worker")
@@ -84,7 +89,51 @@ def measure(build):
     return report
 
 
+CONTROLS = {"cpu_control", "runtime.startup", "runtime.indirect", "runtime.session",
+            "runtime.read", "runtime.callable", "runtime.bounded", "runtime.traps"}
+
+
+def qualify(build):
+    """Require the controls from this build before assigning timing results."""
+    result = dict(schema_version=1, track="cpu", backend="unicorn", mode="serialized",
+                  scope="generated_only", parallel="unsupported", private_eligible=False,
+                  host=dict(architecture=platform.machine(), macos=platform.mac_ver()[0]),
+                  status="blocked", reason="missing_worker", last_stage="none")
+    try:
+        config = json.loads(subprocess.check_output([build / "ps5_serialized", "configuration"], timeout=5))
+        result["configuration"] = config
+        if (config["version"] != "2.1.4" or config["build"] != "Release"
+                or result["host"]["architecture"] != "arm64" or not result["host"]["macos"]):
+            result.update(reason="unsupported_configuration")
+            return result
+        result.update(last_stage="configuration_checked", reason="missing_controls")
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "controls.xml"
+            pattern = "^(" + "|".join(map(re.escape, sorted(CONTROLS))) + ")$"
+            run = subprocess.run(["ctest", "--test-dir", build, "-R", pattern, "--output-junit", path],
+                                 stdout=sys.stderr, timeout=120)
+            checks = {case.attrib["name"]: case.attrib["status"]
+                      for case in ET.parse(path).iter("testcase")}
+        result["controls"] = checks
+        if run.returncode or any(s not in ("run", "notrun", "disabled", "skipped") for s in checks.values()):
+            result.update(status="fail", reason="control_failed")
+            return result
+        if checks.keys() != CONTROLS or any(s != "run" for s in checks.values()):
+            return result
+        result.update(measure(build))
+        result["scope"] = "generated_only"
+        if result["status"] == "pass":
+            worst = max(result[key]["worst_p95_ms"] for key in ("baseline", "benchmark"))
+            result["real_time"] = ("within_target" if worst <= 10 else "profile_and_retest"
+                                   if worst <= 16.67 else "over_budget")
+    except (FileNotFoundError, PermissionError):
+        pass
+    except (subprocess.SubprocessError, ValueError, KeyError, TypeError, ET.ParseError, OSError):
+        result.update(status="fail", reason="qualification_failed")
+    return result
+
+
 if __name__ == "__main__":
-    result = measure(Path(sys.argv[1]).resolve())
+    result = qualify(Path(sys.argv[1]).resolve())
     print(json.dumps(result, indent=2))
     sys.exit({"pass": 0, "blocked": 77, "fail": 1}[result["status"]])

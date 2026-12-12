@@ -1,6 +1,7 @@
 #include "runtime/session.hpp"
 #include "ps5/cpu.hpp"
 #include "serialized.inc"
+#include <unicorn/unicorn.h>
 
 #include <algorithm>
 #include <array>
@@ -187,7 +188,12 @@ void benchmark(bool full, unsigned contexts) {
 int main(int argc, char** argv) try {
     if (argc != 2) return 2;
     std::string_view mode(argv[1]);
-    if (mode == "bench") benchmark(true, 1);
+    if (mode == "configuration") {
+        const auto version = uc_version(nullptr, nullptr);
+        printf(R"({"version":"%u.%u.%u","build":"%s","compiler":"%s","page_size":%d})" "\n",
+               version >> 24, (version >> 16) & 255, (version >> 8) & 255,
+               PS5_CONFIGURATION, __clang_version__, getpagesize());
+    } else if (mode == "bench") benchmark(true, 1);
     else if (mode == "bench-pair") benchmark(true, 2);
     else if (mode == "smoke") {
         benchmark(false, 1);

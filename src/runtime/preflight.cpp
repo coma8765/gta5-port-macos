@@ -107,7 +107,66 @@ void segment(Json& j, const loader::Segment& s) {
       << R"(,"flags":)" << s.flags << R"(,"align":)" << s.align << "}";
 }
 
-void mapping(Json& j, const loader::Mapping& image) {
+// Raw dynamic tag addresses are module-relative. Array entries need relocation
+// before their destinations can be validated by the runtime.
+void initializers(Json& j, const auto& m) {
+    j << R"({"init":)";
+    if (m.init) j << *m.init;
+    else j << "null";
+    j << R"(,"init_array":)";
+    if (m.init_array) j << *m.init_array;
+    else j << "null";
+    j << R"(,"init_array_size":)" << m.init_array_size << "}";
+}
+
+void requirements(Json& j, const loader::Mapping& image, const loader::Plan& plan) {
+    std::map<string_view, const loader::Module*> modules;
+    for (const auto& mapped : plan.modules) modules.emplace(mapped.name, &mapped.module);
+    std::map<string_view, string_view> selected;
+    for (const auto& c : image.module.candidates)
+        if (c.reason.empty()) selected.emplace(c.dependency, c.path);
+
+    // Only attribute a use to a dependency when the import explicitly says
+    // so or ELF lookup selected its export. Never guess from DT_NEEDED order.
+    std::map<string_view, std::vector<size_t>> uses, suffixes;
+    for (size_t i = 0; i < plan.bindings.size(); ++i) {
+        const auto& b = plan.bindings[i];
+        if (b.module != image.name) continue;
+        if (!image.module.import_hints.empty() && b.symbol.size() == 15)
+            suffixes[string_view(b.symbol).substr(11)].push_back(i);
+        if (b.required.module) uses[*b.required.module].push_back(i);
+        else if (b.selected && b.selected->source == loader::ProviderSource::guest &&
+                 b.selected->identity.module && b.provider != image.name)
+            uses[*b.selected->identity.module].push_back(i);
+    }
+    j.array(image.module.dependencies, [&](const auto& dep) {
+        j << R"({"dependency":)"; j.quote(dep);
+        if (auto it = image.module.import_hints.find(dep); it != image.module.import_hints.end()) {
+            const auto& hint = it->second;
+            j << R"(,"unverified_tag_correlation":{"suffix":)"; j.quote(hint.suffix);
+            j << R"(,"module_bits":)" << hint.module_bits << R"(,"library_bits":)" << hint.library_bits;
+            j << R"(,"bindings":)";
+            j.array(suffixes[hint.suffix], [&](size_t i) { j << i; });
+            j << "}";
+        }
+        j << R"(,"required_exports":)";
+        if (auto it = uses.find(dep); it != uses.end())
+            j.array(it->second, [&](size_t i) { j << i; });
+        else j << "null";
+        j << R"(,"selected_module":)";
+        if (auto it = selected.find(dep); it != selected.end()) {
+            j.quote(it->second);
+            const auto& m = *modules.at(it->second);
+            j << R"(,"tls":)" << (m.tls ? "true" : "false");
+            j << R"(,"initializers":)"; initializers(j, m);
+        } else {
+            j << R"(null,"tls":null,"initializers":null)";
+        }
+        j << "}";
+    });
+}
+
+void mapping(Json& j, const loader::Mapping& image, const loader::Plan& plan) {
     const auto& m = image.module;
     j << R"({"name":)"; j.quote(image.name);
     j << R"(,"module_kind":)"; j.quote(m.module_kind);
@@ -121,7 +180,9 @@ void mapping(Json& j, const loader::Mapping& image) {
     j << R"(,"tls":)";
     if (m.tls) segment(j, *m.tls);
     else j << "null";
+    j << R"(,"initializers":)"; initializers(j, m);
     j << R"(,"dependencies":)"; j.names(m.dependencies);
+    j << R"(,"dependency_requirements":)"; requirements(j, image, plan);
     j << R"(,"candidates":)";
     j.array(m.candidates, [&](const loader::Candidate& c) {
         j << R"({"dependency":)"; j.quote(c.dependency);
@@ -130,6 +191,14 @@ void mapping(Json& j, const loader::Mapping& image) {
         j << R"(,"selected":)" << (c.reason.empty() ? "true" : "false");
         j << R"(,"soname":)"; j.quote(c.soname);
         j << R"(,"dependencies":)"; j.names(c.dependencies);
+        j << R"(,"observed_startup":)";
+        if (c.startup) {
+            j << R"({"tls":)";
+            if (c.startup->tls) segment(j, *c.startup->tls);
+            else j << "null";
+            j << R"(,"initializers":)"; initializers(j, *c.startup);
+            j << R"(,"unsupported_preinit":)" << (c.startup->unsupported_preinit ? "true" : "false") << "}";
+        } else j << "null";
         j << R"(,"abi":)" << c.abi << R"(,"exports":)" << c.exports << "}";
     });
     j << R"(,"exports":)";
@@ -160,7 +229,7 @@ string_view decision(loader::BindingDecision d) {
     throw std::runtime_error("invalid_binding_decision");
 }
 
-void identity(Json& j, const loader::SymbolIdentity& id) {
+void identity(Json& j, const loader::SymbolIdentity& id, const loader::Binding* requirement = nullptr) {
     j << R"({"identifier":)";
     if (id.identifier.empty()) j << "null";
     else j.quote(id.identifier);
@@ -178,6 +247,17 @@ void identity(Json& j, const loader::SymbolIdentity& id) {
     case loader::SymbolKind::unknown: j << "null"; break;
     case loader::SymbolKind::function: j.quote("function"); break;
     case loader::SymbolKind::data: j.quote("data"); break;
+    }
+    if (requirement) {
+        j << R"(,"symbol_index":)" << requirement->symbol_index;
+        j << R"(,"evidence":{"identifier":)" << (id.identifier.empty() ? "null" : R"("dynsym")");
+        j << R"(,"abi":)" << (id.abi ? R"("e_ident")" : "null");
+        j << R"(,"module":)" << (id.module ? R"("import_descriptor")" : "null");
+        j << R"(,"version":)" << (id.version ? R"("import_descriptor")" : "null");
+        j << R"(,"kind":)";
+        if (requirement->kind_evidence.empty()) j << "null";
+        else j.quote(requirement->kind_evidence);
+        j << "}";
     }
     j << "}";
 }
@@ -210,7 +290,7 @@ void diagnostic(Json& j, const loader::Binding& b, BindingTables& tables) {
     if (b.type == 8) j << "null"; // Relative writes need no symbol.
     else {
         Json row;
-        identity(row, b.required);
+        identity(row, b.required, &b);
         j << tables.required.intern(std::move(row));
     }
     j << R"(,"selected":)";
@@ -227,12 +307,12 @@ void diagnostic(Json& j, const loader::Binding& b, BindingTables& tables) {
     // Unknown qualifiers are evidence gaps for unresolved lookups, not
     // additional constraints on successful unversioned ELF bindings.
     j << R"(,"missing_evidence":)";
-    if (b.reason == "unresolved_symbol") {
+    if (b.reason == "unresolved_symbol" || b.reason == "insufficient_import_evidence") {
         std::vector<std::string> missing{"provider"};
         if (b.required.identifier.empty()) missing.emplace_back("identifier");
-        if (!b.required.module) missing.emplace_back("module");
+        if (!b.required.module || b.required.module->empty()) missing.emplace_back("module");
         if (!b.required.abi) missing.emplace_back("abi");
-        if (!b.required.version) missing.emplace_back("version");
+        if (!b.required.version || b.required.version->empty()) missing.emplace_back("version");
         if (b.required.kind == loader::SymbolKind::unknown) missing.emplace_back("kind");
         Json row;
         row.names(missing);
@@ -251,6 +331,7 @@ void binding(Json& j, const loader::Binding& b, BindingTables& tables, BindingFo
     j << R"(,"symbol":)"; j.quote(b.symbol);
     j << R"(,"provider":)"; j.quote(b.provider);
     j << R"(,"reason":)"; j.quote(b.reason);
+    if (b.deferred) j << R"(,"policy":"stop_before_use")";
     if (b.reason == "relocation_target_overflow")
         j << R"(,"target":null,"offset":)" << b.offset;
     else j << R"(,"target":)" << b.target;
@@ -294,9 +375,10 @@ void bindings(Json& j, const loader::Plan& plan, BindingFormat format) {
     j << "}";
 }
 
-loader::Plan plan_tree(const content::Tree& tree, const std::string& entry) {
+loader::Plan plan_tree(const content::Tree& tree, const std::string& entry,
+                       const loader::LinkOptions& options = {}) {
     uint64_t remaining = 256u << 20;
-    return loader::plan(entry, [&](string_view path) -> std::optional<content::Bytes> {
+    return loader::plan_typed(entry, [&](string_view path) -> std::optional<content::Bytes> {
         auto item = tree.stat(path);
         if (!item) return std::nullopt;
         if (item->directory) throw std::runtime_error("not_regular_file");
@@ -304,17 +386,18 @@ loader::Plan plan_tree(const content::Tree& tree, const std::string& entry) {
             throw std::runtime_error("module_read_limit");
         remaining -= item->size;
         return tree.read(path, 0, item->size);
-    });
+    }, options);
 }
 
-void check(Json& j, const content::Tree& tree, const std::string& entry) {
-    auto plan = plan_tree(tree, entry);
+void check(Json& j, const content::Tree& tree, const std::string& entry,
+           const loader::LinkOptions& options) {
+    auto plan = plan_tree(tree, entry, options);
     plan.blockers.emplace_back("backend_unqualified");
     j << R"(,"status":"blocked","last_stage":"static_check","reason":)";
     j.quote(plan.blockers.front());
     j << R"(,"blockers":)"; j.names(plan.blockers);
     j << R"(,"modules":)";
-    j.array(plan.modules, [&](auto& image) { mapping(j, image); });
+    j.array(plan.modules, [&](auto& image) { mapping(j, image, plan); });
     j << R"(,"initialization":)"; j.names(plan.initialization);
     j << R"(,"bindings":)";
     // Retry only the binding suffix, including the final document delimiter.
@@ -332,7 +415,7 @@ void check(Json& j, const content::Tree& tree, const std::string& entry) {
 }
 }
 
-Report preflight(const std::filesystem::path& source, Request request) {
+Report preflight(const std::filesystem::path& source, Request request, const loader::LinkOptions& options) {
     string_view stage = "none";
     try {
         auto tree = content::open_tree(source);
@@ -346,7 +429,7 @@ Report preflight(const std::filesystem::path& source, Request request) {
             j << R"(,"track":"inspect","status":"pass","reason":"ok","last_stage":"identified"})";
         else {
             j << R"(,"track":"check")";
-            check(j, *tree, app.entry);
+            check(j, *tree, app.entry, options);
         }
         return {std::move(j.data), true};
     } catch (const std::exception& e) {

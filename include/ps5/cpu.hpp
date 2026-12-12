@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -14,7 +15,8 @@ struct Exit {
     Reason reason;
     Registers state;
     std::string detail;
-    uint64_t trap_pc{}; // Service instruction address, independent of the saved resume RIP.
+    uint64_t trap_pc{}; // Service or rejected trap site, independent of the saved resume RIP.
+    std::optional<uint64_t> fault_address{}; // Guest memory access, including a fault at zero.
 };
 enum class CopyResult { ok, overflow, unmapped, protected_access };
 // Borrowed by services while guest execution is paused. Validate the whole

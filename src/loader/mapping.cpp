@@ -37,6 +37,7 @@ void exports(Mapping& image) {
 }
 
 void validate(const Mapping& image, const Plan& plan) {
+    if (image.module.unsupported_preinit) throw std::runtime_error("unsupported_preinit_array");
     for (const auto& s : image.module.segments) {
         if (s.align && image.bias % s.align) throw std::runtime_error("misaligned_bias");
         if (s.vaddr + s.memsz > limit - image.bias) throw std::runtime_error("address_limit");
@@ -70,6 +71,8 @@ std::vector<Candidate> discover(Plan& plan, const std::string& dep, const Reader
                 auto bias = 0x50000000ull + (plan.modules.size()-1) * 0x10000000ull;
                 Mapping image{path, std::move(module), bias, {}, {}};
                 const auto& m = image.module;
+                c.startup = CandidateStartup{m.tls, m.init, m.init_array, m.init_array_size,
+                                             m.unsupported_preinit};
                 if (m.elf_type != 3) c.reason = "unsupported_library_type";
                 else if (!m.symbol_error.empty()) c.reason = m.symbol_error;
                 else if (m.versioned) c.reason = "unsupported_symbol_version";

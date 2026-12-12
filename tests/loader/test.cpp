@@ -40,6 +40,34 @@ int main() {
     check(plan.segments.size() == 1 && plan.segments.front().offset == 120);
     check(plan.entry == 16 && plan.segments.front().memsz == 8);
 
+    // PT_DYNAMIC and the initializer array share a file-backed RX page.
+    Bytes dynamic = elf;
+    dynamic.resize(272);
+    dynamic[56] = 2;
+    dynamic[72] = 176;
+    dynamic[96] = dynamic[104] = 96;
+    dynamic[120] = 2;
+    dynamic[128] = 184;
+    dynamic[136] = 24;
+    dynamic[152] = dynamic[160] = 64;
+    dynamic[184] = 12; dynamic[192] = 16;
+    dynamic[200] = 25; dynamic[208] = 88;
+    dynamic[216] = 27; dynamic[224] = 8;
+    auto initialized = inspect(dynamic);
+    check(initialized.init == 16 && initialized.init_array == 88 && initialized.init_array_size == 8);
+    dynamic[224] = 7;
+    reject(dynamic, "invalid_initializer_array");
+    dynamic[224] = 32;
+    reject(dynamic, "invalid_initializer_array");
+    dynamic[224] = 0;
+    check(!inspect(dynamic).init_array);
+    dynamic[216] = 12;
+    reject(dynamic, "duplicate_initializer_tag");
+    dynamic[216] = 0;
+    reject(dynamic, "missing_initializer_tag");
+    dynamic[192] = 112;
+    reject(dynamic, "invalid_initializer");
+
     // One segment physically follows the wrapper header at a different offset.
     Bytes wrapped(257);
     put(wrapped, 0, 0x1d3d154fu);

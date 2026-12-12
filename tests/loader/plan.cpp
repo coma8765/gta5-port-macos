@@ -406,6 +406,43 @@ static void check_typed_calls(const fs::path& root) {
     check_word(memory, 0x8033c8, 0x12d6); // original PLT trampoline
 }
 
+static void check_console_imports(const fs::path& root) {
+    // Give a generated PIE the console ELF type. Keep its ordinary dynamic
+    // symbols, so there is no implicit module or version evidence.
+    Files files{{"eboot.bin", load(root/"typed-strong")}};
+    auto& bytes = files.at("eboot.bin");
+    bytes.at(16) = 0x10;
+    bytes.at(17) = 0xfe;
+    SymbolIdentity id{"audio", 0, "1", SymbolKind::data, "optional"};
+    Provider provider{id, ProviderSource::runtime, 0x12340000};
+    auto missing = build(files, LinkOptions{{provider}, {}});
+    check(missing.bindings.size() == 3 && missing.blockers.size() == 3);
+    for (const auto& b : missing.bindings) {
+        rejected(b, "insufficient_import_evidence");
+        check(b.symbol_index == 1 && b.kind_evidence == "st_info");
+    }
+    for (auto partial : {SymbolIdentity{"audio", 0, {}, SymbolKind::data, "optional"},
+                         SymbolIdentity{{}, 0, "1", SymbolKind::data, "optional"}})
+        rejected(typed(files, partial, {provider}).bindings.at(0), "insufficient_import_evidence");
+    rejected(typed(files, id, {provider, provider}).bindings.at(0), "ambiguous_provider");
+    auto bound = typed(files, id, {provider});
+    auto memory = apply_plan(files, bound);
+    check_word(memory, 0x8033b0, 0x1233fffd);
+    check_word(memory, 0x8033b8, 0x12340000);
+    check_word(memory, 0x8033c0, 0x12340003);
+
+    bytes = load(root/"pointer");
+    bytes.at(16) = 0x10;
+    bytes.at(17) = 0xfe;
+    id.identifier = provider.identity.identifier = "other";
+    id.kind = SymbolKind::unknown;
+    rejected(typed(files, id, {provider}).bindings.at(0), "insufficient_import_evidence");
+    id.kind = SymbolKind::data;
+    auto explicit_kind = typed(files, id, {provider});
+    check(explicit_kind.bindings.at(0).kind_evidence == "import_descriptor");
+    check_word(apply_plan(files, explicit_kind), 0x803378, provider.address);
+}
+
 static void check_typed_data(const fs::path& root) {
     Files files{{"eboot.bin", load(root/"typed-weak")}};
     const SymbolIdentity required{"audio", 0, "1", SymbolKind::data, "optional"};
@@ -456,6 +493,7 @@ int main(int argc, char** argv) {
     check_pointer(extra);
     check_typed_calls(extra);
     check_typed_data(extra);
+    check_console_imports(extra);
     check_calls(extra/"calls");
     check_weak(extra/"calls");
     Files files{{"eboot.bin", load(fixtures/"A/eboot.bin")}};
