@@ -59,11 +59,49 @@ static void cancelled(DrawGuest& guest) {
     check(guest.session.dispatch().exit.reason == cpu::Reason::cancelled, "failed session resumed");
 }
 
+static void check_repeat(const std::filesystem::path& directory, bool advance) {
+    DrawGuest guest(directory, 'A');
+    // Replace the post-flip UD2 at +97 with a short jump back to +0.
+    guest.engine->write(guest.base + 97, std::array<uint8_t, 2>{0xeb, 0x9d});
+    unsigned expected = 7, submits = 0, flips = 0;
+    auto run = [&] {
+        return guest.run([&](const gpu::Triangle& draw, const gpu::ShaderPair&) {
+            ++submits;
+            check(draw.fence == expected, "wrong repeat submission");
+            return 0;
+        }, [&](unsigned fence) {
+            ++flips;
+            check(fence == expected, "wrong repeat flip");
+            return 0;
+        });
+    };
+    check(run() == 0 && submits == 1 && flips == 1, "first draw failed");
+    if (advance) {
+        expected = 8;
+        // Update the guest's fence comparison, flip argument and release value.
+        for (unsigned offset : {172u, 168u, 256u + 11*4})
+            guest.engine->write(guest.base + offset, std::array<uint8_t, 1>{8});
+        check(run() == 0 && submits == 2 && flips == 2, "next fence rejected");
+        return;
+    }
+    try {
+        run();
+        throw std::runtime_error("accepted repeated fence");
+    } catch (const gpu::Error& error) {
+        check(std::string_view(error.reason) == "stale_fence" && error.offset == 11,
+              "wrong repeated fence diagnostic");
+    }
+    check(submits == 1 && flips == 1, "stale draw reached renderer");
+    cancelled(guest);
+}
+
 int main(int argc, char** argv) try {
     check(argc == 2, "expected draw fixture directory");
     const std::filesystem::path directory = argv[1];
     check_deadline();
     check_fixtures(directory);
+    check_repeat(directory, false);
+    check_repeat(directory, true);
     unsigned submits = 0, flips = 0;
     auto run = [&](DrawGuest& guest, char variant, int submit_result = 0, int flip_result = 0) {
         const bool b = variant == 'B';

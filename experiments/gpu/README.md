@@ -103,7 +103,11 @@ build/experiments/gpu/gpu_frames build/draw --present
 
 The demo compares each complete fixture in `build/draw` with the corresponding
 embedded build output before creating its engine. The runtime test applies
-invalid command and fence mutations only to a verified in-memory copy.
+command and fence mutations only to a verified in-memory copy. Each
+session retains its queue across draw calls, including the last accepted
+fence and texture version. A test loops A back to its entry after the flip.
+Repeating fence 7 fails at release word 11 before the second renderer call.
+A separate session accepts fence 7 followed by 8.
 A failed draw cancels the session. The first test uses a recording
 renderer and needs no GPU. The second uses Metal without opening a window.
 The optional window shows the two verified readbacks in flip order. Each

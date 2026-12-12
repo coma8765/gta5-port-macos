@@ -32,7 +32,7 @@ failed:
 submit:
     int3
     // The scheduler returns the completed fence. Only flip that frame.
-    cmp $fence, %r11
+    cmp expected_fence(%rip), %r11
     jne failed
     mov flip_fence(%rip), %edi
     jmp flip
@@ -49,6 +49,7 @@ command_address: .quad base + (commands - _start)
 shader_address: .quad base + (shader - _start)
 texture_address: .quad base + (texture - _start)
 flip_fence: .long fence
+expected_fence: .quad fence
 
 .org 256
 commands:
