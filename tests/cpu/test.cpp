@@ -1,5 +1,6 @@
 #include "ps5/cpu.hpp"
 #include <array>
+#include <bit>
 #include <cstdio>
 #include <stdexcept>
 #include <string_view>
@@ -205,7 +206,116 @@ static double interrupt_loop() {
     return std::chrono::duration<double, std::milli>(end - request).count();
 }
 
+static void vectors() {
+    auto cpu = unicorn();
+    constexpr uint64_t data = code + 4096;
+    cpu->map(code, 4096, 5);
+    cpu->map(data, 4096, 6);
+    constexpr uint8_t program[] = {
+        0xc5, 0xfa, 0x10, 0x00,               // vmovss (%rax), %xmm0
+        0xc5, 0xfa, 0x10, 0x48, 0x04,         // vmovss 0x4(%rax), %xmm1
+        0xc5, 0xfa, 0x5e, 0xc9,               // vdivss %xmm1, %xmm0, %xmm1
+        0xc5, 0xfa, 0x11, 0x48, 0x10,         // vmovss %xmm1, 0x10(%rax)
+        0xc5, 0xfa, 0x58, 0xc1,               // vaddss %xmm1, %xmm0, %xmm0
+        0xc5, 0xfa, 0x11, 0x40, 0x14,         // vmovss %xmm0, 0x14(%rax)
+        0xc5, 0xfa, 0x2a, 0x40, 0x08,         // vcvtsi2ssl 0x8(%rax), %xmm0, %xmm0
+        0xc5, 0xfa, 0x11, 0x40, 0x18,         // vmovss %xmm0, 0x18(%rax)
+        0xc5, 0xfa, 0x2c, 0x50, 0x0c,         // vcvttss2si 0xc(%rax), %edx
+        0xc5, 0xf8, 0x28, 0xc8,               // vmovaps %xmm0, %xmm1
+        0xc5, 0xe8, 0x57, 0xd2,               // vxorps %xmm2, %xmm2, %xmm2
+        0xc4, 0xe3, 0x79, 0x21, 0xc1, 0x10,   // vinsertps $0x10, %xmm1, %xmm0, %xmm0
+        0xc4, 0xe3, 0x79, 0x21, 0xc1, 0x20,   // vinsertps $0x20, %xmm1, %xmm0, %xmm0
+        0xc4, 0xe3, 0x79, 0x21, 0xc1, 0x30,   // vinsertps $0x30, %xmm1, %xmm0, %xmm0
+        0xc5, 0xf8, 0x29, 0x40, 0x20,         // vmovaps %xmm0, 0x20(%rax)
+        0xc5, 0xf8, 0x58, 0x00,               // vaddps (%rax), %xmm0, %xmm0
+        0xc5, 0xf8, 0x11, 0x40, 0x30,         // vmovups %xmm0, 0x30(%rax)
+        0xc5, 0xfa, 0x6f, 0x40, 0x40,         // vmovdqu 0x40(%rax), %xmm0
+        0xc5, 0xf8, 0x5b, 0xc0,               // vcvtdq2ps %xmm0, %xmm0
+        0xc5, 0xfa, 0x7f, 0x40, 0x50,         // vmovdqu %xmm0, 0x50(%rax)
+        0xc5, 0xf9, 0x5b, 0xc0,               // vcvtps2dq %xmm0, %xmm0
+        0xc5, 0xfa, 0x7f, 0x40, 0x60,         // vmovdqu %xmm0, 0x60(%rax)
+        0xcc,                                 // int3
+    };
+    cpu->write(code, program);
+    using Words = std::array<uint32_t, 28>;
+    using Bytes = std::array<uint8_t, sizeof(Words)>;
+    auto bits = [](float f) { return std::bit_cast<uint32_t>(f); };
+    Words input{bits(7.5f), bits(2.5f), 4, bits(-5.75f)};
+    input[16] = 1;
+    input[17] = uint32_t(-2);
+    input[18] = 3;
+    input[19] = 42;
+    cpu->write(data, std::bit_cast<Bytes>(input));
+    auto thread = cpu->create({.rip = code, .rax = data});
+    auto limit = Clock::now() + 1s;
+    auto result = cpu->run(thread, 3, limit);
+    expect(result.reason == Reason::budget && result.state.rip == code + 13 &&
+           cpu->scalar_args(thread) == std::array{7.5f, 3.0f}, "vdivss_source_or_budget");
+    result = cpu->run(thread, 128, limit);
+    expect(result.reason == Reason::service && result.state.rdx == uint32_t(-5), "vcvttss2si");
+    Bytes bytes{};
+    cpu->read(data, bytes);
+    auto out = std::bit_cast<Words>(bytes);
+    expect(out[4] == bits(3) && out[5] == bits(10.5f) && out[6] == bits(4), "vex_scalar");
+    for (unsigned lane = 0; lane != 4; ++lane) {
+        expect(out[8 + lane] == bits(4) &&
+               out[12 + lane] == bits(4 + std::bit_cast<float>(input[lane])), "vex_pack");
+        expect(out[20 + lane] == bits(float(std::bit_cast<int32_t>(input[16 + lane]))) &&
+               out[24 + lane] == input[16 + lane], "vex_conversion");
+    }
+    // A service result updates just the selected saved context and low lane.
+    auto peer = cpu->create({.rip = code, .rax = data, .rdx = 81});
+    result = cpu->run(peer, 2, limit);
+    expect(result.reason == Reason::budget && result.state.rdx == 81, "rdx_context");
+    cpu->set_rax(peer, 123);
+    cpu->set_scalar_result(peer, 5.0f);
+    expect(cpu->scalar_args(peer) == std::array{5.0f, 2.5f} &&
+           cpu->scalar_args(thread)[1] == 4.0f, "scalar_saved_context");
+    result = cpu->run(peer, 1, limit);
+    expect(result.reason == Reason::budget && result.state.rax == 123 &&
+           cpu->scalar_args(peer) == std::array{5.0f, 2.0f}, "scalar_resume");
+    auto unsupported = cpu->create({.rip = code + 9});
+    result = cpu->run(unsupported, 1, limit);
+    expect(result.reason == Reason::fault && result.detail == "unsupported_vdivss" &&
+           result.state.rip == code + 9, "unqualified_division");
+}
+
+static void partial_page() {
+    constexpr uint64_t base = code + 4096, size = 32, end = base + size;
+    auto cpu = unicorn();
+    cpu->map(code, 4096, 5);
+    cpu->map_tail(base, size);
+    constexpr uint8_t program[] = {
+        0x48, 0x89, 0x07, 0xcc, // mov [rdi],rax
+        0x48, 0x8b, 0x07, 0xcc, // mov rax,[rdi]
+    };
+    cpu->write(code, program);
+    auto& mem = cpu->memory();
+    std::array<uint8_t, 8> word{1};
+    expect(mem.read(end - 8, word) == CopyResult::ok && word == std::array<uint8_t, 8>{},
+           "tail_zero");
+    word.fill(0xff);
+    expect(mem.read(end - 4, word) != CopyResult::ok && word[0] == 0xff &&
+           mem.write(end - 4, word) != CopyResult::ok &&
+           mem.write(end, word) != CopyResult::ok, "tail_suffix_access");
+    auto run = [&](uint64_t pc, uint64_t address) {
+        auto thread = cpu->create({.rip = pc, .rax = 123, .rdi = address});
+        return cpu->run(thread, 4, Clock::now() + 1s);
+    };
+    expect(run(code + 4, end - 8).state.rax == 0, "tail_partial_copy");
+    expect(run(code, end - 8).reason == Reason::service &&
+           mem.read(end - 8, word) == CopyResult::ok && word[0] == 123, "tail_guest_store");
+    word[0] = 77;
+    expect(mem.write(end - 8, word) == CopyResult::ok &&
+           run(code + 4, end - 8).state.rax == 77, "tail_guest_load");
+    auto denied = run(code, end);
+    expect(denied.reason == Reason::fault && denied.detail == "write_protected" &&
+           denied.fault_address == end, "tail_store_allowed");
+}
+
 int main() try {
+    vectors();
+    partial_page();
     smoke();
     permissions();
     isolation();
