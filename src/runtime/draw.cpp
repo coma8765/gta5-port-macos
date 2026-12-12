@@ -1,5 +1,5 @@
 #include "runtime/session.hpp"
-#include "gpu/commands.hpp"
+#include "gpu/queue.hpp"
 
 #include <bit>
 #include <stdexcept>
@@ -17,7 +17,8 @@ T snapshot(cpu::GuestMemory& memory, uint64_t address, const char* reason, size_
 }
 }
 
-int Session::dispatch_draw(Trap submit_site, Trap flip_site, const Submit& submit, const Flip& flip) {
+int Session::dispatch_draw(Trap submit_site, Trap flip_site, const Submit& submit,
+                           const Flip& flip, const PresentFrame& present) {
     if (runnable.size() != 1) throw std::logic_error("draw_requires_one_thread");
     auto service = [&](Trap site) {
         auto event = dispatch(std::array{site});
@@ -37,20 +38,30 @@ int Session::dispatch_draw(Trap submit_site, Trap flip_site, const Submit& submi
     auto args = request.exit.state;
     auto& memory = engine.memory();
     const auto words = snapshot<std::array<gpu::Word, 18>>(memory, args.rdi, "command_range", 0);
-    const auto shader = snapshot<std::array<gpu::Word, 2>>(memory, args.rax, "shader_range", 0);
+    const auto shader = snapshot<std::array<gpu::Word, 6>>(memory, args.rax, "shader_range", 0);
     const auto texture = snapshot<std::array<uint8_t, 16>>(memory, args.r11, "texture_range", 4);
     const gpu::Snapshot resources[]{{args.r11, texture}};
-    const auto triangle = gpu::decode_triangle({words, resources});
-    const auto gain = gpu::fragment_gain(shader);
-
-    if (int rc = submit(triangle, gain)) return rc;
+    const auto code = std::span(shader);
+    gpu::FrameQueue queue;
+    const auto& frame = queue.submit({words, resources}, code.last(3), code.first(3));
+    const auto& triangle = frame.draw;
+    if (int rc = submit(triangle, frame.shaders)) return rc;
+    queue.complete(triangle.fence);
     engine.set_r11(request.thread, triangle.fence);
     last_state.r11 = triangle.fence;
     auto display = service(flip_site);
     if (display.thread != request.thread || display.exit.state.rdi != triangle.fence)
-        throw gpu::Error{"flip_fence_mismatch", 11};
-    const int rc = flip(triangle.fence);
-    guard.succeeded = rc == 0;
-    return rc;
+        throw gpu::Error{"flip_fence_mismatch", triangle.fence_offset + 1};
+    const auto fence = triangle.fence;
+    if (int rc = flip(fence)) return rc;
+    queue.flip(fence);
+    if (present) {
+        if (int rc = present(fence)) return rc;
+        queue.presented(fence);
+    } else {
+        queue.discard(fence);
+    }
+    guard.succeeded = true;
+    return 0;
 }
 }

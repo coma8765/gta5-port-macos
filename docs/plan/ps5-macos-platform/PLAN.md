@@ -223,6 +223,8 @@ Reproduce startup with fixture A and inspect the private entry and its dependenc
 
 **First guest-submitted frame** — [Generated drawing variants of A and B](../../../experiments/gpu/README.md#generated-guest-frames) submit their own commands, shader literals and textures. The session checks guest ranges, snapshots the bytes for `ps5_gpu` and returns the completed fence before accepting a flip. The opt-in AppKit window presents the verified Metal readbacks. This experiment covers one synchronous submission per session.
 
+**Synthetic renderer coverage** — The [shader pair and queue tests](../../../experiments/gpu/README.md#synthetic-shader-pair-and-queue) cover split register updates, translated vertex data, fragment sampling, texture versions and separate completion, flip and presentation records. A and B still submit once per session. Capture, replay and presentation from a running game remain unverified.
+
 **Renderer work** — Extend coverage in separate changes while preserving the generated frame tests.
 
 1. **Decode commands.** Extend the verified packet reader in `src/gpu/commands.cpp`. Distinguish AGC library calls, command packets and display flips. Track queue order, register changes, indirect reads, address bounds, resource versions, tiling, formats and fences. Stop on unsupported operations with a packet offset. Use hand-built positive and negative cases for known fields and compare against independent recorded observations.

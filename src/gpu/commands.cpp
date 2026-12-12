@@ -1,6 +1,7 @@
 #include "gpu/commands.hpp"
 
 #include <algorithm>
+#include <bitset>
 #include <limits>
 
 namespace ps5::gpu {
@@ -106,36 +107,50 @@ std::vector<Packet> inspect(Submission input) {
 Triangle decode_triangle(Submission input) {
     auto stream = packets(input.words);
     const Memory memory(input.snapshots);
-    // One register block, one draw, one completion marker. Reject all other
-    // packet kinds and flags, even those retained for structural C1 inspection.
-    constexpr Word expected[] = {0x76, 0x2d, 0x49};
+    // Synthetic registers: clear, blend, texture low/high, linear RGBA8 tag.
+    std::array<Word, 5> registers{};
+    std::bitset<5> written;
+    std::size_t address_offset = 0;
     Triangle state{};
-    std::size_t stage = 0;
+    enum class Stage { setup, release, done };
+    auto stage = Stage::setup;
     for (auto& p : stream) {
-        if (stage >= std::size(expected) || p.opcode != expected[stage] ||
-            (input.words[p.offset] & 0xff))
+        const bool allowed = stage == Stage::setup ? (p.opcode == 0x76 || p.opcode == 0x2d)
+                                                    : stage == Stage::release && p.opcode == 0x49;
+        if (!allowed || (input.words[p.offset] & 0xff))
             throw Error{"unsupported_operation", p.offset};
         std::size_t budget = 0;
         validate(p, memory, budget);
         auto w = p.payload;
         if (p.opcode == 0x76) {
-            // Test registers: clear, blend, texture low/high, linear RGBA8 tag.
-            if (p.first_register != 0x2c00 || w.size() != 6 || w[2] > 1 || w[5] != 1)
-                throw Error{"unsupported_state", p.offset};
-            state.clear_rgba = w[1];
-            state.source_over = w[2];
-            memory.read(pointer(w.subspan(3)), state.texture, p.offset);
+            auto index = p.first_register - 0x2c00;
+            for (Word value : w.subspan(1)) {
+                if (index >= registers.size() || (index == 1 && value > 1) ||
+                    (index == 4 && value != 1))
+                    throw Error{"unsupported_state", p.offset};
+                if (index == 2 || index == 3) address_offset = p.offset;
+                registers[index] = value;
+                written.set(index++);
+            }
         } else if (p.opcode == 0x2d) {
+            if (!written.all()) throw Error{"incomplete_state", p.offset};
             if (w[0] != 3 || w[1] != 2) throw Error{"unsupported_draw", p.offset};
+            state.clear_rgba = registers[0];
+            state.source_over = registers[1];
+            // Only the final binding is consumed. Diagnose its last address write.
+            state.texture_address = pointer(std::span(registers).subspan(2));
+            memory.read(state.texture_address, state.texture, address_offset);
             state.count = w[0];
+            stage = Stage::release;
         } else {
             if (!w[0] || !std::ranges::all_of(w.subspan(1), [](Word v){ return v == 0; }))
                 throw Error{"unsupported_fence", p.offset};
             state.fence = w[0];
+            state.fence_offset = p.offset;
+            stage = Stage::done;
         }
-        ++stage;
     }
-    if (stage != std::size(expected)) throw Error{"incomplete_triangle", input.words.size()};
+    if (stage != Stage::done) throw Error{"incomplete_triangle", input.words.size()};
     return state;
 }
 }

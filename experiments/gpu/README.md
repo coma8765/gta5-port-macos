@@ -65,6 +65,33 @@ completion signal. It excludes the shared diagonal from frame comparison.
 Shader errors use zero-based word offsets within the shader, so a trailing
 instruction fails at word 2. Full programs and live submissions remain open.
 
+## Synthetic shader pair and queue
+
+Run `ctest --test-dir build -R 'gpu[.]synthetic' -V` with either CPU setting.
+Both tests run without a GPU. The encodings below belong to the generated
+fixtures. They provide no evidence of console shader or queue semantics.
+
+* `gpu.synthetic.pair` checks the translated vertex data and gain before
+  rasterization. Each vertex word contains four bytes from high to low
+  (EMIT opcode 1, XY mask 3, U, V). Each UV component is zero or one.
+  Three exports become Metal vertex buffer 0 with clip coordinates
+  (2U − 1, 1 − 2V) and the original UVs. The fragment stage appends
+  `0x020f0100` to the original literal move. This selects SAMPLE opcode 2,
+  RGBA mask 15, perspective interpolation 1 and texture slot 0. Errors
+  count words from zero within the offending stage.
+* `gpu.synthetic.queue` submits successive frames to one synchronous queue.
+  One frame can be outstanding. The queue owns the translated data and
+  16 texture bytes. Its texture version changes when the address or bytes
+  differ from the previous accepted binding. Fences must increase even
+  after discard. Completion, flip and confirmed presentation have separate
+  records. Headless retirement preserves the previous presentation record.
+
+The synthetic register block may span several writes before the single
+draw. The final values of all five registers must be present. A missing
+texture points to the last address write. Unsupported flags, formats and
+packet sequences stop at their packet header. Fence mismatches point to
+the release value. C1 inspection remains independent.
+
 ## Generated guest frames
 
 With the default Release test build and Unicorn installed, run from the repository root.
@@ -88,8 +115,9 @@ unavailable hardware or display.
 [draw.S](../../tools/fixtures/draw.S) builds two raw x86-64 variants. A adds
 40 and 2. B reads its TLS word and adds the value through a pointer at a
 different load address. Each checks its result before an INT3 submit. The
-fixture ABI uses RDI for 18 command words, RAX for two shader words and R11
-for 16 texture bytes. The session snapshots all three ranges before decoding.
+fixture ABI uses RDI for 18 command words, RAX for six shader words (fragment then
+vertex, three each) and R11 for 16 texture bytes. The session snapshots all
+three ranges before decoding.
 A successful synchronous draw returns its completed fence in R11. The guest
 checks that value, then requests a flip with the fence in RDI.
 
@@ -99,7 +127,7 @@ checks that value, then requests a flip with the fence in RDI.
 | B | 0.5 | 100, 200, 60 | 35, 70, 45 | 8 |
 
 The offscreen pixel tolerances above apply to both guests. Command offsets
-count words from the submission start. Shader offsets count from the shader
-start. This single-thread fixture protocol exercises the existing synthetic
+count words from the submission start. Shader offsets count from the start
+of each stage. This single-thread fixture protocol exercises the existing synthetic
 decoder. Console graphics APIs, renderer selection and live game frames
 remain separate work.

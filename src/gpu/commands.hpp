@@ -41,6 +41,8 @@ struct Triangle {
     bool source_over;
     Word count;
     Word fence;
+    Address texture_address;
+    std::size_t fence_offset; // release packet header, in words
 };
 Triangle decode_triangle(Submission input);
 }

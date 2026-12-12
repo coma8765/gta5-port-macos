@@ -8,12 +8,14 @@
 #include <stop_token>
 #include <vector>
 
-namespace ps5::gpu { struct Triangle; }
+namespace ps5::gpu { struct Triangle; struct ShaderPair; }
 
 namespace ps5::runtime {
 // A successful synthetic submit returns only after the renderer signals the fence.
-using Submit = std::function<int(const gpu::Triangle&, float)>;
+using Submit = std::function<int(const gpu::Triangle&, const gpu::ShaderPair&)>;
 using Flip = std::function<int(unsigned)>;
+// Only supply this callback when a confirmed drawable presentation is available.
+using PresentFrame = std::function<int(unsigned)>;
 
 struct PreparedStartup;
 struct AtexitSite;
@@ -58,7 +60,8 @@ public:
     Session& operator=(const Session&) = delete;
 
     Event dispatch(std::span<const Trap> allowed = {}, uint64_t stop = 0);
-    int dispatch_draw(Trap submit_site, Trap flip_site, const Submit&, const Flip&);
+    int dispatch_draw(Trap submit_site, Trap flip_site, const Submit&, const Flip&,
+                      const PresentFrame& = {});
     void register_read(Trap);
     void register_init_env(const PreparedStartup&);
     Event run_entry(std::span<const Trap>, const PreparedStartup&, std::stop_token);

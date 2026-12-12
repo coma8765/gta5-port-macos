@@ -14,12 +14,12 @@ int main() try {
     };
     const auto state = decode_triangle({words, snapshots});
     Readback frame{};
-    const Word full[]{0x7e0002ff, 0x3f800000};
-    const Word half[]{0x7e0002ff, 0x3f000000};
+    const Word full[]{0x7e0002ff, 0x3f800000, 0x020f0100};
+    const Word half[]{0x7e0002ff, 0x3f000000, 0x020f0100};
     // Reference RGB = round((128 * gain * texel + 127 * background) / 255).
-    if (int rc = check_draw(state, fragment_gain(full), {120, 40, 60, 255},
+    if (int rc = check_draw(state, translate_pair(triangle_vertex, full), {120, 40, 60, 255},
                             {20, 140, 60, 255}, {20, 40, 140, 255}, frame)) return rc;
-    return check_draw(state, fragment_gain(half), {65, 30, 45, 255},
+    return check_draw(state, translate_pair(triangle_vertex, half), {65, 30, 45, 255},
                       {15, 80, 45, 255}, {15, 30, 85, 255}, frame);
 } catch (const Error& error) {
     std::cerr << error.reason << " offset=" << error.offset << '\n';

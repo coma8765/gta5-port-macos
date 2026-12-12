@@ -63,6 +63,9 @@ shader:
     .float 0.5
 #endif
 
+    .long 0x020f0100 // Synthetic fragment sample
+    .long 0x01030000, 0x01030100, 0x01030001 // Synthetic vertex exports
+
 .org 4096
 texture:
 #ifdef DRAW_A

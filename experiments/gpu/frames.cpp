@@ -10,7 +10,8 @@ static int run(const std::filesystem::path& directory, const Present& present) {
     for (char variant : {'A', 'B'}) {
         const bool first = variant == 'A';
         DisplayFrame frame{variant};
-        auto submit = [&](const ps5::gpu::Triangle& state, float gain) {
+        auto submit = [&](const ps5::gpu::Triangle& state, const ps5::gpu::ShaderPair& pair) {
+            const auto gain = pair.gain;
             frame.fence = state.fence;
             frame.gain = gain;
             if (gain != (first ? 1.f : .5f) || state.fence != (first ? 7 : 8)) {
@@ -18,18 +19,22 @@ static int run(const std::filesystem::path& directory, const Present& present) {
                 return 1;
             }
             // Independent source-over expectations. B changes both texture and gain.
-            if (first) return check_draw(state, gain, {120, 40, 60, 255},
+            if (first) return check_draw(state, pair, {120, 40, 60, 255},
                 {20, 140, 60, 255}, {20, 40, 140, 255}, frame.rgba);
-            return check_draw(state, gain, {35, 70, 45, 255},
+            return check_draw(state, pair, {35, 70, 45, 255},
                 {15, 80, 45, 255}, {15, 30, 85, 255}, frame.rgba);
         };
         auto flip = [&](unsigned fence) {
             if (!fence || fence != frame.fence) return 1;
             ++flips;
             std::cout << "flip guest=" << variant << " fence=" << fence << '\n';
-            return present ? present(frame) : 0;
+            return 0;
         };
-        if (int rc = ps5::runtime::DrawGuest(directory, variant).run(submit, flip)) return rc;
+        ps5::runtime::PresentFrame display;
+        if (present) display = [&](unsigned fence) {
+            return fence == frame.fence ? present(frame) : 1;
+        };
+        if (int rc = ps5::runtime::DrawGuest(directory, variant).run(submit, flip, display)) return rc;
     }
     return flips == 2 ? 0 : 1;
 }

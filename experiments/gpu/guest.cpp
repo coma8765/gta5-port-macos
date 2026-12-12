@@ -37,7 +37,7 @@ DrawGuest::DrawGuest(const std::filesystem::path& directory, char variant)
       session(*engine, std::array{engine->create({.rip = base, .fs = variant == 'B' ? base + 128 : 0})},
               2, 32, std::chrono::steady_clock::now() + std::chrono::seconds(10)) {}
 
-int DrawGuest::run(const Submit& submit, const Flip& flip) {
-    return session.dispatch_draw({base + 64, base + 65}, {base + 96, base + 97}, submit, flip);
+int DrawGuest::run(const Submit& submit, const Flip& flip, const PresentFrame& present) {
+    return session.dispatch_draw({base + 64, base + 65}, {base + 96, base + 97}, submit, flip, present);
 }
 }
