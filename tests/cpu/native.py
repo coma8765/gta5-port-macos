@@ -54,6 +54,29 @@ def make_native(root, llvm, libc=False, constructors=False):
             lea {"exit_callback" if libc else "marker"}(%rip), %rdi
             call {"ExitHandlerXXXX@PLT" if libc else "check_marker"}
             call begin
+        .if {int(libc)}
+            mov %r14d, %edi
+            mov %r15, %rsi
+            xor %edx, %edx
+            call guest_main
+            ud2
+        guest_main:
+            cmp $1, %edi
+            jne bad_args
+            test %edx, %edx
+            jne bad_args
+            mov (%rsi), %rax
+            cmpb $'e', (%rax)
+            jne bad_args
+            cmpq $0, 8(%rsi)
+            jne bad_args
+            incl marker(%rip)
+            ud2
+        bad_args:
+            int3
+            # Keep exit_callback and begin at the same offsets in both variants.
+            .org 0x69, 0x90
+        .else
             mov marker(%rip), %eax
             int3
             ud2
@@ -72,6 +95,7 @@ def make_native(root, llvm, libc=False, constructors=False):
         check_marker:
             cmpl $0, (%rdi)
             jne fail
+        .endif
         exit_callback:
             ret
         begin:

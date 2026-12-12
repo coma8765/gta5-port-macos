@@ -20,19 +20,21 @@ void require(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
 }
 
-void reject_atexit(const loader::Plan& plan, const std::vector<uint8_t>& bytes,
-                   std::string_view expected) {
+template<class Verify>
+void reject(Verify verify, const loader::Plan& plan, const std::vector<uint8_t>& bytes,
+            std::string_view expected) {
     try {
-        verify_atexit_prefix(plan, bytes);
+        verify(plan, bytes);
     } catch (const std::runtime_error& error) {
         if (expected == error.what()) return;
         throw;
     }
-    throw std::runtime_error("accepted unverified atexit prefix");
+    throw std::runtime_error("accepted unverified entry prefix");
 }
 
 enum class Mode {
     unresolved, boundary, init_env, register_callbacks, dt_init, init_budget, init_fault, init_bad_return,
+    guest_main, main_budget,
     constructors, wrong_target, constructor_budget
 };
 
@@ -40,7 +42,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     const bool provide = mode != Mode::unresolved;
     const bool constructors = mode == Mode::constructors || mode == Mode::wrong_target ||
                               mode == Mode::constructor_budget;
-    const bool run_init = constructors || mode == Mode::dt_init || mode == Mode::init_budget ||
+    const bool run_main = mode == Mode::guest_main || mode == Mode::main_budget;
+    const bool run_init = constructors || run_main || mode == Mode::dt_init || mode == Mode::init_budget ||
                           mode == Mode::init_fault || mode == Mode::init_bad_return;
     const bool bind_exit = run_init || mode == Mode::register_callbacks;
     const bool resume = bind_exit || mode == Mode::init_env;
@@ -97,11 +100,11 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         // Entry starts at file offset 0x1000. Change one displacement at a time.
         auto bad = bytes;
         bad.at(0x1029) -= 16; // Second registration now calls the init_env PLT stub.
-        reject_atexit(plan, bad, "native_atexit_slot_mismatch");
+        reject(verify_atexit_prefix, plan, bad, "native_atexit_slot_mismatch");
         bad = bytes;
         bad.at(0x1024) = 0x88; // LEA now targets the writable marker at 0x8062b0.
         bad.at(0x1025) = 0x42;
-        reject_atexit(plan, bad, "native_text_unverified");
+        reject(verify_atexit_prefix, plan, bad, "native_text_unverified");
         try {
             verify_callback_prefix(plan, bytes);
             throw std::runtime_error("accepted bound callback import");
@@ -118,6 +121,18 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         const auto init = main.bias + main.module.init.value();
         require(init == 0x80206a && startup.constructors.empty(), "wrong DT_INIT ownership");
         startup.dt_init = DtInit{init, startup.entry.rip + 50};
+    }
+    if (run_main) {
+        startup.main_call = verify_main_call(plan, bytes);
+        require(startup.main_call->address == 0x802041 && startup.main_call->return_pc == 0x80203f,
+                "wrong main transfer");
+        auto bad = bytes;
+        bad.at(0x1034) ^= 8; // Change the register supplying argc.
+        reject(verify_main_call, plan, bad, "native_main_unverified");
+        bad = bytes;
+        bad.at(0x103b) = 0x71; // CALL into writable marker storage.
+        bad.at(0x103c) = 0x42;
+        reject(verify_main_call, plan, bad, "native_text_unverified");
     }
     if (constructors) {
         // Fixed .org offsets in the extended fixture. The PLT lives on a
@@ -151,9 +166,10 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         }
         return result.dispatches;
     }
-    const bool completed = mode == Mode::dt_init && !limits.cancel.stop_requested();
-    require(result.dt_init_returned == completed && word(0x8062b0) == (completed ? 1 : 0),
-            "wrong DT_INIT completion or marker");
+    const bool initialized = (mode == Mode::dt_init || run_main) && !limits.cancel.stop_requested();
+    const bool entered = mode == Mode::guest_main && !limits.cancel.stop_requested();
+    require(result.dt_init_returned == initialized && result.main_entered == entered &&
+            word(0x8062b0) == unsigned(initialized) + unsigned(entered), "wrong guest progress");
     const auto exit_slot = bind_exit ? on_exit_pc : lazy + !provide;
     require(word(prefix.slot) == (provide ? first : lazy) && word(0x8062d8) == exit_slot,
             "wrong PLT slots");
@@ -169,9 +185,14 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (run_init) {
         require(result.atexit_returns == 2 && !result.callbacks_returned,
                 "wrong registration count before DT_INIT");
-        if (mode == Mode::init_budget) {
+        if (mode == Mode::init_budget || mode == Mode::main_budget) {
             require(result.exit.reason == cpu::Reason::cancelled && result.reason == "dispatch_limit" &&
-                    result.dispatches == limits.max_dispatches, "DT_INIT reset dispatch budget");
+                    result.dispatches == limits.max_dispatches, "startup reset dispatch budget");
+        } else if (mode == Mode::guest_main) {
+            require(result.exit.reason == cpu::Reason::fault && result.reason == "invalid_instruction" &&
+                    regs.rip == 0x80205f && regs.rsp == 0x7ffeff98 && word(regs.rsp) == 0x80203f &&
+                    regs.rdi == 1 && regs.rsi == 0x7ffeffd8 && !regs.rdx && regs.fs == 0x60000000,
+                    "wrong guest main fault or call frame");
         } else if (mode == Mode::init_bad_return) {
             require(result.exit.reason == cpu::Reason::fault && result.reason == "invalid_init_return" &&
                     regs.rip == 0x802032 && regs.rsp == 0x7ffeffa8 && regs.fs == 0x60000000,
@@ -196,7 +217,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     }
     require(result.atexit_returns == 0, "unexpected atexit return");
     if (resume) {
-        reject_atexit(plan, bytes, "native_atexit_unbound");
+        reject(verify_atexit_prefix, plan, bytes, "native_atexit_unbound");
         const auto next = verify_callback_prefix(plan, bytes);
         require(next.slot == 0x8062d8 && next.resume_pc == 0x802021 &&
                 result.reason == "unresolved_call" && result.target == "8G2LB+A3rzg#D#E" &&
@@ -238,7 +259,9 @@ int main(int argc, char** argv) try {
     check(bytes, Mode::boundary);
     check(bytes, Mode::init_env);
     const auto prefix_ticks = check(bytes, Mode::register_callbacks);
-    check(bytes, Mode::dt_init);
+    const auto init_ticks = check(bytes, Mode::dt_init);
+    check(bytes, Mode::guest_main);
+    check(bytes, Mode::main_budget, {.max_dispatches = init_ticks});
     check(bytes, Mode::init_budget, {.max_dispatches = prefix_ticks});
     auto fault = bytes;
     fault.at(0x106a) = 0xcc; // Unregistered INT3 instead of the first initializer instruction.
@@ -253,9 +276,11 @@ int main(int argc, char** argv) try {
     check(bytes, Mode::boundary, {.cancel = stop.get_token()});
     check(bytes, Mode::register_callbacks, {.cancel = stop.get_token()});
     check(bytes, Mode::dt_init, {.cancel = stop.get_token()});
+    check(bytes, Mode::guest_main, {.cancel = stop.get_token()});
     check(bytes, Mode::init_env);
     check(bytes, Mode::register_callbacks);
     check(bytes, Mode::dt_init);
+    check(bytes, Mode::guest_main);
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

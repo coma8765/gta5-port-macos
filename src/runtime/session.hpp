@@ -51,6 +51,8 @@ class Session {
     bool returned{};
     services::ExitHandlers handlers;
     services::ConstructorServices constructor_services;
+    bool entered_main{};
+    unsigned main_services{};
     bool entered_init{}, finished_init{};
     unsigned completed_ctors{}, completed_services{};
     Event run_dt_init(Event, std::span<const Trap>, const PreparedStartup&, std::stop_token);
@@ -74,6 +76,8 @@ public:
     void register_read(Trap);
     void register_init_env(const PreparedStartup&);
     Event run_entry(std::span<const Trap>, const PreparedStartup&, std::stop_token);
+    bool main_entered() const { return entered_main; }
+    unsigned main_returns() const { return main_services; }
     bool dt_init_entered() const { return entered_init; }
     bool dt_init_returned() const { return finished_init; }
     unsigned constructors_returned() const { return completed_ctors; }

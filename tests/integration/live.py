@@ -19,7 +19,7 @@ def prepare(path, valid, mode="--prepare"):
         raise ValueError("invalid preparation report")
     if valid:
         expected = dict(last_stage="ready", reason="prepared", relative=2812, eager=5,
-                        plt=406, deferred={"--prepare": 403, "--prepare-atexit": 402, "--prepare-dt-init": 398}[mode], module="eboot.bin")
+                        plt=406, deferred={"--prepare": 403, "--prepare-atexit": 402, "--prepare-dt-init": 398, "--prepare-main": 398}[mode], module="eboot.bin")
         if any(report[k] != v for k, v in expected.items()):
             raise ValueError("unexpected startup plan")
     elif report["reason"] != "unsupported_source":
@@ -30,6 +30,7 @@ if len(sys.argv) == 3:
     prepare(Path(sys.argv[2]), True)
     prepare(Path(sys.argv[2]), True, "--prepare-atexit")
     prepare(Path(sys.argv[2]), True, "--prepare-dt-init")
+    prepare(Path(sys.argv[2]), True, "--prepare-main")
 else:
     with tempfile.TemporaryDirectory() as scratch:
         path = Path(scratch) / "other.ffpfsc"

@@ -53,6 +53,8 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             result.exit = {cpu::Reason::fault, {}, error.what()};
         }
         result.init_env_returned = session.init_env_returned();
+        result.main_entered = session.main_entered();
+        result.main_services = session.main_returns();
         result.dt_init_entered = session.dt_init_entered();
         result.dt_init_returned = session.dt_init_returned();
         result.constructors_returned = session.constructors_returned();
@@ -65,6 +67,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         if (result.dt_init_entered && !result.dt_init_returned) result.stage = "dt_init";
         if (result.exit.reason == cpu::Reason::service) boundary(engine, startup, result);
         else result.reason = result.exit.detail;
+        if (result.main_entered) result.stage = "main";
     };
     result.stage = "ready";
     auto interrupted = [&] {
