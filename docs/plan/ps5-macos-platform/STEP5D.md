@@ -172,3 +172,23 @@ The pinned run returned through all 144 constructors and 1,123 service calls
 in 15,343 dispatches. Execution stopped at entry +50 with the original caller
 stack restored. The source digest matched after teardown. The generated
 timing check exceeded the frame budget. Real-time performance remains open.
+
+## Reach main
+
+`--prepare-main` also verifies the argument setup and direct call into
+immutable executable text. `--execute-main` continues on the same guest
+thread after the return from DT_INIT. It checks argc, argv, null envp,
+the saved return PC, stack depth and FS before executing the body.
+
+The pinned guest enters main, clears a four-byte stack value and calls a
+helper that clears a 40-byte parameter block. Both memset calls must match
+the expected return PC, destination, fill byte and length. The helper writes
+the size into the first word. The next import is `sceNpGameIntentInitialize`
+(`m87BHxt-H60#L#M`). Verify the unresolved slot, caller PC, frame and complete
+parameter block at that boundary. No result is supplied for the import.
+The game loop, video output and rendering remain beyond this stop.
+
+The generated test takes a separate path. Its main checks arguments, changes
+a guest marker and faults deliberately. The test also rejects a changed
+argument source and a call into writable storage, and checks that the budget
+does not restart at the end of DT_INIT.

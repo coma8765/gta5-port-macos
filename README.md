@@ -87,13 +87,15 @@ build/ps5_live "$SOURCE" --prepare-atexit
 build/ps5_live "$SOURCE" --execute-atexit
 build/ps5_live "$SOURCE" --prepare-dt-init
 build/ps5_live "$SOURCE" --execute-dt-init
+build/ps5_live "$SOURCE" --prepare-main
+build/ps5_live "$SOURCE" --execute-main
 ```
 
 Preparation checks the source digest, provider set, entry instructions, mappings,
 relocation bytes, TLS and call traps without dispatch. All execution modes run
 generated CPU qualification before starting the guest. Run each without concurrent
 builds or tests. Ctrl-C cancels the attempt. The guest has five seconds and at
-most 16 dispatches for the early stops or 65,536 for constructor execution. Exit 0 requires successful preparation or the verified
+most 16 dispatches for the early stops or 65,536 for constructor or main execution. Exit 0 requires successful preparation or the verified
 boundary for the selected mode. Exit 1 indicates a failed check or earlier stop and 2 means
 invalid arguments. Qualification goes to stderr and the local JSON report to
 stdout. Neither CTest nor the static CLI starts the private guest.
@@ -116,6 +118,12 @@ Use `--prepare-dt-init` to validate the relocated tables without executing.
 `--execute-dt-init` runs the entry stub through all 144 constructors and stops
 on return to the caller. Expect `dt_init_returned` and `verified` to be true.
 See the [5D notes](docs/plan/ps5-macos-platform/STEP5D.md) for supported services.
+
+Use `--prepare-main` to verify the transfer from entry into main without dispatch.
+`--execute-main` continues through two checked stack fills and stops on the
+unresolved game-intent initialization call. Expect `main_entered` and
+`verified` to be true and `main_services` to equal 2. This is early startup
+inside main. The guest has yet to open video output.
 
 Generated tests exercise shared relocation and dispatch through dependency
 constructors, TLS and entry. Run `ctest --test-dir build -R 'runtime[.](bounded|gate|startup|native|traps|live)' -V`.
