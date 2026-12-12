@@ -51,13 +51,33 @@ static void boundary(const Result& result, uint64_t pc, const char* reason,
             result.caller_word == 0x5555555555555555, "read returned or modified guest state");
 }
 
+// Let Unicorn execute the CALL and RET, then fail restoring the caller.
+class RestoreFailure final : public cpu::Engine {
+    std::unique_ptr<cpu::Engine> cpu_ = cpu::unicorn();
+    unsigned runs{};
+public:
+    cpu::GuestMemory& memory() override { return cpu_->memory(); }
+    void map(uint64_t a, uint64_t n, unsigned flags) override { cpu_->map(a, n, flags); }
+    void write(uint64_t a, std::span<const uint8_t> data) override { cpu_->write(a, data); }
+    void read(uint64_t a, std::span<uint8_t> data) override { cpu_->read(a, data); }
+    unsigned create(cpu::Registers r) override { return cpu_->create(r); }
+    void set_r11(unsigned t, uint64_t v) override { cpu_->set_r11(t, v); }
+    bool began_execution() const override { return cpu_->began_execution(); }
+    void cancel() override { cpu_->cancel(); }
+    cpu::Exit run(unsigned thread, uint64_t budget, std::chrono::steady_clock::time_point deadline,
+                  uint64_t stop) override {
+        if (++runs == 3) throw std::runtime_error("restore_failed");
+        return cpu_->run(thread, budget, deadline, stop);
+    }
+};
+
 // A generated CALL through a typed slot, followed by a second, unresolved
 // CALL. Only a real RET can restore the stack and reach the second boundary.
 static void init_env_checks() {
-    enum class Case { valid, denied, version, collision, stack, opcode, slot };
+    enum class Case { valid, denied, version, collision, stack, opcode, slot, restore };
     auto run = [](Case test, Limits limits = {}) {
         constexpr uint64_t trap = 0x5000, next = 0x5010;
-        auto engine = cpu::unicorn();
+        auto engine = test == Case::restore ? std::make_unique<RestoreFailure>() : cpu::unicorn();
         engine->map(0x1000, 4096, 5);
         engine->map(0x2000, 8192, 6);
         engine->write(0x1000, Bytes{0xff, 0x15, 0xfa, 0x0f, 0, 0,   // call *0x2000
@@ -92,7 +112,7 @@ static void init_env_checks() {
                      std::chrono::steady_clock::now() + std::chrono::seconds(1));
         Word bytes{};
         engine->read(0x3ff8, bytes);
-        if (result.executed && !result.init_env_returned)
+        if (result.executed && !result.init_env_returned && test != Case::restore)
             require(std::bit_cast<uint64_t>(bytes) == 0x1006 && result.exit.state.rsp == 0x3ff8 &&
                     result.exit.state.rax == 0xabcdef, "failed service mutated guest state");
         return result;
@@ -106,6 +126,10 @@ static void init_env_checks() {
                 result.exit.state.rsi == 17, "invalid state after _init_env");
     };
     success();
+    auto fault = run(Case::restore, {.max_dispatches = 3});
+    require(fault.init_env_returned && fault.dispatches == 3 &&
+            fault.exit.reason == cpu::Reason::fault && fault.reason == "restore_failed",
+            "lost verified return after backend exception");
     require(run(Case::denied).reason == "service_boundary", "implicit _init_env registration");
     for (auto test : {Case::version, Case::collision}) {
         auto result = run(test);
