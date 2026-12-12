@@ -49,6 +49,22 @@ void write(cpu::Engine& engine, uint64_t address, std::span<const uint8_t> data)
 }
 }
 
+static NativePrefix import_call(const loader::Mapping& image, std::span<const uint8_t> file,
+                                size_t offset) {
+    const auto& m = image.module;
+    auto call = code(m, file, m.entry + offset, 5);
+    const uint64_t resume = m.entry + offset + 5;
+    const auto plt = relative(call, resume);
+    auto jump = code(m, file, plt, 6);
+    require(jump[0] == 0xff && jump[1] == 0x25, "native_plt_unverified");
+    const auto slot = relative(jump, plt + 6);
+    require(std::ranges::count_if(m.relocations, [&](const auto& r) {
+        return r.vaddr == slot && r.type == 7 && r.plt && !r.addend && r.symbol &&
+               r.symbol < m.symbols.size() && !m.symbols[r.symbol].name.empty();
+    }) == 1, "native_slot_unverified");
+    return {image.bias + slot, image.bias + resume};
+}
+
 NativePrefix verify_native_prefix(const loader::Plan& plan, std::span<const uint8_t> file) {
     verify_layout(plan);
     const auto& image = plan.modules.front();
@@ -70,16 +86,6 @@ NativePrefix verify_native_prefix(const loader::Plan& plan, std::span<const uint
     expect(13, {0x48, 0x89, 0xf3});            // Preserve RSI callback.
     expect(16, {0x4c, 0x8d, 0x7f, 8});         // argv = RDI + 8
     expect(20, {0xe8});
-    const uint64_t resume = m.entry + 25;
-    const auto plt = relative(entry.first(25), resume);
-    auto jump = code(m, file, plt, 6);
-    require(jump[0] == 0xff && jump[1] == 0x25, "native_plt_unverified");
-    const auto slot = relative(jump, plt + 6);
-    require(std::ranges::count_if(m.relocations, [&](const auto& r) {
-        return r.vaddr == slot && r.type == 7 && r.plt && !r.addend && r.symbol &&
-               r.symbol < m.symbols.size() && !m.symbols[r.symbol].name.empty();
-    }) == 1, "native_slot_unverified");
-
     // The entry stub forwards the callback and invokes DT_INIT itself.
     // Check ownership without treating any later call as qualified to run.
     expect(25, {0x48, 0x89, 0xdf});
@@ -88,7 +94,14 @@ NativePrefix verify_native_prefix(const loader::Plan& plan, std::span<const uint
     expect(40, {0xe8});
     expect(45, {0xe8});
     require(relative(entry, m.entry + entry.size()) == *m.init, "native_init_owner_unverified");
-    return {image.bias + slot, image.bias + resume};
+    return import_call(image, file, 20);
+}
+
+NativePrefix verify_callback_prefix(const loader::Plan& plan, std::span<const uint8_t> file) {
+    const auto first = verify_native_prefix(plan, file);
+    const auto next = import_call(plan.modules.front(), file, 28);
+    require(next.slot != first.slot, "native_callback_slot_alias");
+    return next;
 }
 
 uint64_t native_tls(cpu::Engine& engine, const loader::Plan& plan, uint64_t base) {

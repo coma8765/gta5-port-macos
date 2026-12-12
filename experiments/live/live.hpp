@@ -10,5 +10,5 @@ struct LiveReport {
     unsigned eager{}, relative{}, lazy{}, deferred{};
     bool verified{};
 };
-LiveReport live(const std::filesystem::path&, bool execute, Limits);
+LiveReport live(const std::filesystem::path&, bool execute, Limits, bool init_env = false);
 }

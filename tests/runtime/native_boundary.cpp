@@ -18,7 +18,7 @@ void require(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
 }
 
-void check(const std::vector<uint8_t>& bytes, bool provide, Limits limits = {}) {
+void check(const std::vector<uint8_t>& bytes, bool provide, Limits limits = {}, bool resume = false) {
     loader::NativeDependency libc{"libc.prx", "libc", "libc", 0x101, 1, 0x209,
                                   loader::NativeStartup::stateless, {}};
     if (provide) libc.exports.push_back({"bzQExy189ZI", loader::SymbolKind::function, first});
@@ -55,6 +55,11 @@ void check(const std::vector<uint8_t>& bytes, bool provide, Limits limits = {}) 
         require(engine->memory().read(address, data) == cpu::CopyResult::ok, "unreadable word");
         return std::bit_cast<uint64_t>(data);
     };
+    if (resume) {
+        startup.entry.rax = 0x5678;
+        startup.init_env = InitEnv{first, prefix.resume_pc};
+        engine->write(first + 1, std::array<uint8_t, 1>{0xc3});
+    }
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -69,6 +74,17 @@ void check(const std::vector<uint8_t>& bytes, bool provide, Limits limits = {}) 
     }
 
     const auto& regs = result.exit.state;
+    require(result.init_env_returned == resume, "unexpected init_env return state");
+    if (resume) {
+        const auto next = verify_callback_prefix(plan, bytes);
+        require(next.slot == 0x8062d8 && next.resume_pc == 0x802021 &&
+                result.reason == "unresolved_call" && result.target == "8G2LB+A3rzg#D#E" &&
+                result.exit.trap_pc == lazy && regs.rip == lazy + 1 &&
+                result.return_pc == next.resume_pc && result.caller_word == 0x5678 &&
+                regs.rsp == 0x7ffeff98 && regs.rdi == callbacks + 1 && regs.rax == 0x5678,
+                "wrong callback boundary");
+        return;
+    }
     auto pc = provide ? first : lazy;
     require(result.executed && result.stage == "boundary" && result.module == main.name &&
             result.reason == (provide ? "service_boundary" : "unresolved_call") &&
@@ -92,11 +108,12 @@ int main(int argc, char** argv) try {
     const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(input), {}};
     check(bytes, true, {.max_dispatches = 0});
     check(bytes, true);
+    check(bytes, true, {}, true);
     check(bytes, false);
     std::stop_source stop;
     stop.request_stop();
     check(bytes, true, {.cancel = stop.get_token()});
-    check(bytes, true);
+    check(bytes, true, {}, true);
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

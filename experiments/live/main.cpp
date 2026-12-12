@@ -47,6 +47,7 @@ void print(const ps5::runtime::LiveReport& report) {
         reason = "runtime_error";
     std::cout << std::boolalpha
               << R"({"schema_version":1,"track":"live","executed":)" << r.executed
+              << R"(,"init_env_returned":)" << r.init_env_returned
               << R"(,"verified":)" << report.verified
               << R"(,"last_stage":)" << std::quoted(r.stage)
               << R"(,"reason":)" << std::quoted(reason)
@@ -69,11 +70,11 @@ void print(const ps5::runtime::LiveReport& report) {
 
 int main(int argc, char** argv) {
     using namespace std::literals;
-    if (argc != 3 || (argv[2] != "--execute"sv && argv[2] != "--prepare"sv)) {
-        std::cerr << "usage: ps5_live IMAGE (--prepare|--execute)\n";
+    if (argc != 3 || (argv[2] != "--execute"sv && argv[2] != "--prepare"sv && argv[2] != "--execute-init-env"sv)) {
+        std::cerr << "usage: ps5_live IMAGE (--prepare|--execute|--execute-init-env)\n";
         return 2;
     }
-    bool execute = argv[2] == "--execute"sv;
+    bool execute = argv[2] != "--prepare"sv;
     std::signal(SIGINT, interrupt);
     if (execute && (!qualify() || interrupted)) {
         ps5::runtime::LiveReport blocked;
@@ -86,7 +87,8 @@ int main(int argc, char** argv) {
         while (!done.stop_requested() && !interrupted) std::this_thread::sleep_for(1ms);
         if (interrupted) cancel.request_stop();
     });
-    auto report = ps5::runtime::live(argv[1], execute, {16, 5s, cancel.get_token()});
+    auto report = ps5::runtime::live(argv[1], execute, {16, 5s, cancel.get_token()},
+                                     argv[2] == "--execute-init-env"sv);
     print(report);
     return std::cout && report.unchanged == true &&
            (execute ? report.verified : report.result.reason == "prepared") ? 0 : 1;
