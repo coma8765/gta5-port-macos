@@ -65,6 +65,15 @@ def make_typed(root, llvm):
             _start: ret
             call work@PLT
         """, *flags, "-z", mode)
+    assemble(root, llvm, "mixed", """
+        .text
+        .global _start
+        _start:
+            call work@PLT
+            ret
+        .data
+        .quad work
+    """, *flags, "-z", "now")
     assemble(root, llvm, "typed-strong", """
         .text
         .global _start
