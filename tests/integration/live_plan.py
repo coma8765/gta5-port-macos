@@ -37,3 +37,25 @@ for old, new in zip(baseline["bindings"], trial["bindings"]):
                 old["deferred"] == new["deferred"], "unexpected relocation change")
 require(changes == {("rejected", 1): 2, ("rejected", 6): 3, ("deferred", 7): 3},
         "unexpected profile changes")
+
+# Independent fixture expectations, including both references to the same
+# object. Pair each eager function with its own JUMP_SLOT by target address.
+expected = {
+    0x2a18048: (1, "P330P3dFF68#D#E", "libc.prx", "data", 0x61000000),
+    0x2a64018: (1, "P330P3dFF68#D#E", "libc.prx", "data", 0x61000000),
+    0x2a52618: (6, "f7uOxY9mM1U#C#D", "libkernel.prx", "data", 0x61001000),
+    0x2a52620: (6, "gQX+4GDQjpM#D#E", "libc.prx", "function", 0x70000001),
+    0x2a52690: (7, "gQX+4GDQjpM#D#E", "libc.prx", "function", 0x70000001),
+    0x2a52628: (6, "tIhsqj0qsFE#D#E", "libc.prx", "function", 0x70000002),
+    0x2a52698: (7, "tIhsqj0qsFE#D#E", "libc.prx", "function", 0x70000002),
+}
+for binding in trial["bindings"]:
+    if binding["target"] not in expected:
+        require(binding["type"] not in (1, 6), "unexpected eager target")
+        continue
+    require(binding["decision"] == "bound", "missing eager or PLT provider")
+    provider = trial["selected_providers"][binding["selected"]]
+    identity = provider["identity"]
+    require((binding["type"], binding["symbol"], identity["module"], identity["kind"],
+             provider["address"]) == expected.pop(binding["target"]), "wrong eager backing")
+require(not expected, "missing eager or PLT target")

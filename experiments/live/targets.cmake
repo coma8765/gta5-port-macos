@@ -6,9 +6,44 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         "${PROJECT_SOURCE_DIR}/tests/cpu/native.py" "$<TARGET_FILE:native_boundary_test>" "${FIXTURE_LLVM}")
     set_tests_properties(runtime.native_boundary PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
 
-    add_executable(ps5_live experiments/live/main.cpp experiments/live/start.cpp)
-    target_link_libraries(ps5_live PRIVATE ps5_runtime ps5_content)
+    add_executable(live_backing_test tests/runtime/live_backing.cpp)
+    target_include_directories(live_backing_test PRIVATE experiments/live)
+    target_link_libraries(live_backing_test PRIVATE ps5_runtime)
+    add_test(NAME runtime.live_backing COMMAND live_backing_test)
+
+    add_library(live_session STATIC experiments/live/start.cpp)
+    target_link_libraries(live_session PUBLIC ps5_runtime PRIVATE ps5_content)
+    target_include_directories(live_session PUBLIC experiments/live)
+    add_executable(live_limits_test tests/runtime/live_limits.cpp)
+    target_link_libraries(live_limits_test PRIVATE live_session)
+    add_test(NAME runtime.live_limits COMMAND live_limits_test)
+
+    add_executable(ps5_live experiments/live/main.cpp)
+    target_link_libraries(ps5_live PRIVATE live_session)
+    # A partial rebuild of the runner must also relink the worker and controls.
+    set(controls ps5_serialized cpu_test startup_test indirect_test session_test
+        ps5run bounded_test traps_test loader_plan_test native_startup_test
+        native_boundary_test live_backing_test live_limits_test)
+    set(stamp "${CMAKE_CURRENT_BINARY_DIR}/live_build.cpp")
+    set(archives "$<TARGET_FILE:live_session>;$<TARGET_FILE:ps5_runtime>;$<TARGET_FILE:ps5_cpu>;$<TARGET_FILE:ps5_loader>;$<TARGET_FILE:ps5_content>;${CPU_LIBRARY}")
+    add_custom_command(OUTPUT "${stamp}"
+        COMMAND "${CMAKE_COMMAND}" "-DOUTPUT=${stamp}" "-DCONFIG=$<CONFIG>"
+            "-DARCHIVES=${archives}" -P "${CMAKE_CURRENT_LIST_DIR}/build_id.cmake"
+        DEPENDS live_session ps5_runtime ps5_cpu ps5_loader ps5_content "${CPU_LIBRARY}"
+            "${CMAKE_CURRENT_LIST_DIR}/build_id.cmake" VERBATIM)
+    add_library(live_build_id OBJECT "${stamp}")
+    foreach(control IN LISTS controls ITEMS ps5_live)
+        target_link_libraries(${control} PRIVATE live_build_id)
+    endforeach()
+    add_dependencies(ps5_live ${controls})
+    # This regression builds two complete configurations in a temporary tree.
+    add_custom_target(live_rebuild_check
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/integration/live_rebuild.py"
+            "${UNICORN_ROOT}" "${FIXTURE_LLVM}" ${controls} VERBATIM)
+    target_include_directories(ps5_live PRIVATE "${CPU_INCLUDE}")
     target_compile_definitions(ps5_live PRIVATE
+        LIVE_CONFIG="$<CONFIG>"
+        LIVE_CONTROLS="$<JOIN:${controls},:>:ps5_live"
         LIVE_PYTHON="${Python3_EXECUTABLE}"
         LIVE_SCRIPT="${PROJECT_SOURCE_DIR}/tests/cpu/serialized.py"
         LIVE_BUILD="${CMAKE_BINARY_DIR}")

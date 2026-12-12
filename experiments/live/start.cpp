@@ -1,5 +1,5 @@
 #include "live.hpp"
-#include "profile.hpp"
+#include "backing.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/native_startup.hpp"
 #include "runtime/startup.hpp"
@@ -22,6 +22,16 @@ void require(bool condition, const char* reason) {
     if (!condition) throw std::runtime_error(reason);
 }
 
+struct Preparation {
+    Limits limits;
+    Clock::time_point deadline;
+
+    void check() const {
+        require(!limits.cancel.stop_requested(), "cancelled");
+        require(Clock::now() < deadline, "deadline");
+    }
+};
+
 std::string hash(const content::Bytes& bytes) {
     std::array<uint8_t, CC_SHA256_DIGEST_LENGTH> digest;
     require(bytes.size() <= UINT32_MAX, "image_limit");
@@ -37,9 +47,10 @@ std::string hash(const content::Bytes& bytes) {
 
 // Use only a file-backed constant from the pinned image. Its defining
 // library is evidence, never an executable mapping or a source of code.
-void provider_data(cpu::Engine& engine, const content::Tree& tree) {
+void provider_data(cpu::Engine& engine, const content::Tree& tree, const Preparation& prep) {
     constexpr auto path = "sce_module/libc.prx";
     auto bytes = tree.read(path, 0, tree.stat(path).value().size);
+    prep.check();
     auto lib = inspect(bytes, false);
     auto symbol = std::ranges::find(lib.symbols, "P330P3dFF68#D#A", &Symbol::name);
     require(lib.abi == 0x209 && lib.soname == "libc.prx" && symbol != lib.symbols.end() &&
@@ -59,13 +70,15 @@ void provider_data(cpu::Engine& engine, const content::Tree& tree) {
     engine.write(guard, canary);
 }
 
-void map_main(cpu::Engine& engine, const Mapping& main, std::span<const uint8_t> file) {
+void map_main(cpu::Engine& engine, const Mapping& main, std::span<const uint8_t> file,
+              const Preparation& prep) {
     // Deny the entire mixed BSS/PROT_NONE page. No instruction in the
     // verified prefix requires the BSS tail. Never widen permissions.
     const auto& segments = main.module.segments;
     require(segments.size() == 5 && segments.back().flags == 0, "unexpected_layout");
     auto inaccessible = segments.back().vaddr & ~(page - 1);
     for (const auto& s : segments) {
+        prep.check();
         if (!s.flags) continue;
         auto end = std::min(inaccessible, (s.vaddr + s.memsz + page - 1) & ~(page - 1));
         require(!(s.vaddr % page) && end > s.vaddr && end >= s.vaddr + s.filesz,
@@ -75,20 +88,25 @@ void map_main(cpu::Engine& engine, const Mapping& main, std::span<const uint8_t>
     }
 }
 
-void attempt(LiveReport& report, const content::Tree& tree, bool execute, Limits limits,
-             Clock::time_point deadline) {
+void attempt(LiveReport& report, const content::Tree& tree, bool execute,
+             const Preparation& prep) {
     auto& result = report.result;
+    prep.check();
     result.module = content::describe(tree).entry;
     require(result.module == "eboot.bin", "unexpected_entry");
+    prep.check();
     auto file = tree.read(result.module, 0, tree.stat(result.module).value().size);
     auto reader = [&](std::string_view name) -> std::optional<content::Bytes> {
+        prep.check();
         if (name == result.module) return file;
         auto item = tree.stat(name);
         if (!item || item->directory) return std::nullopt;
         return tree.read(name, 0, item->size);
     };
+    prep.check();
     auto plan = plan_typed(result.module, reader, profile());
     result.stage = "static_check";
+    prep.check();
     auto blockers = startup_blockers(plan);
     if (!blockers.empty()) {
         result.reason = blockers.front();
@@ -98,18 +116,24 @@ void attempt(LiveReport& report, const content::Tree& tree, bool execute, Limits
     auto prefix = verify_native_prefix(plan, file);
     require(plan.modules.size() == 1 && plan.initialization == std::vector{result.module},
             "unexpected_initializer");
+    prep.check();
     auto engine = cpu::unicorn();
     result.stage = "mapping";
-    map_main(*engine, plan.modules.front(), file);
-    provider_data(*engine, tree);
+    map_main(*engine, plan.modules.front(), file, prep);
+    prep.check();
+    provider_data(*engine, tree, prep);
     PreparedStartup startup;
+    prep.check();
     relocate(*engine, plan, startup, std::array<uint64_t, 2>{object, guard});
+    prep.check();
+    verify_eager_backing(plan, startup);
     for (const auto& [pc, binding] : startup.targets) {
         uint8_t opcode{};
         engine->read(pc, {&opcode, 1});
         require(opcode == 0xcc && binding->type == 7, "invalid_stop_trap");
     }
     for (const auto& b : plan.bindings) {
+        prep.check();
         std::array<uint8_t, 8> bytes;
         require(engine->memory().read(b.target, bytes) == cpu::CopyResult::ok, "slot_read_denied");
         auto value = std::bit_cast<uint64_t>(bytes);
@@ -129,19 +153,21 @@ void attempt(LiveReport& report, const content::Tree& tree, bool execute, Limits
     require(report.relative == 2812 && report.eager == 5 && report.lazy == 406 &&
             report.deferred == 403 && startup.targets.at(first)->target == prefix.slot,
             "unexpected_binding_set");
+    prep.check();
     engine->map(callbacks, page, 5);
     engine->write(callbacks, std::array<uint8_t, 2>{0xcc, 0xcc});
     engine->map(top - 2 * page, 2 * page, 6);
     auto fs = native_tls(*engine, plan, 0x60000000);
     startup.entry = native_entry(*engine, plan, file, std::array{result.module}, top,
                                  fs, callbacks, callbacks + 1);
+    prep.check();
     result.stage = "ready";
     require(!engine->began_execution(), "unexpected_dispatch");
     if (!execute) {
         result.reason = "prepared";
         return;
     }
-    run_prepared(*engine, startup, result, limits, deadline);
+    run_prepared(*engine, startup, result, prep.limits, prep.deadline);
     report.verified = result.executed && result.reason == "service_boundary" &&
         result.exit.trap_pc == first && result.exit.state.rip == first + 1 &&
         result.return_pc == prefix.resume_pc && result.target == startup.targets.at(first)->symbol;
@@ -152,22 +178,28 @@ void attempt(LiveReport& report, const content::Tree& tree, bool execute, Limits
 
 LiveReport live(const std::filesystem::path& source, bool execute, Limits limits) {
     auto start = Clock::now();
+    const Preparation prep{limits, start + std::clamp(limits.timeout, milliseconds::zero(),
+                                                       milliseconds(5000))};
     LiveReport report;
     auto& result = report.result;
     try {
+        prep.check();
         content::ImageFile file(source);
         std::string before;
         auto image = file.read([&](const auto& bytes) { before = hash(bytes); });
         try {
+            prep.check();
             require(before == "17d74b91f326a9e84ceb98f1d71020940da658ae3e545663508fb701498cfce3",
                     "unsupported_source");
             auto tree = content::image_tree(std::move(image));
-            attempt(report, *tree, execute, limits, start + std::min(limits.timeout, milliseconds(5000)));
+            attempt(report, *tree, execute, prep);
         } catch (const std::exception& error) {
             result.reason = error.what();
         }
+        // Once pinned, always recheck after teardown, even on interruption.
         file.read([&](const auto& bytes) { report.unchanged = hash(bytes) == before; });
         require(report.unchanged.value_or(false), "source_changed");
+        if (!execute && result.reason == "prepared") prep.check();
     } catch (const std::exception& error) {
         report.verified = false;
         result.reason = error.what();
