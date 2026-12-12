@@ -1,0 +1,176 @@
+#include "ps5/loader.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+
+using namespace ps5::loader;
+using Bytes = std::vector<uint8_t>;
+using Files = std::map<std::string, Bytes>;
+using Names = std::vector<std::string>;
+namespace fs = std::filesystem;
+
+static Bytes load(const fs::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) throw std::runtime_error("fixture missing");
+    return Bytes(std::istreambuf_iterator<char>(file), {});
+}
+
+static void check(bool ok, int line = __builtin_LINE()) {
+    if (!ok) throw std::runtime_error("loader plan check at line " + std::to_string(line));
+}
+
+static Plan build(const Files& files) {
+    return plan("eboot.bin", [&](std::string_view name) -> std::optional<Bytes> {
+        if (auto i = files.find(std::string(name)); i != files.end()) return i->second;
+        return std::nullopt;
+    }, {{"service", 0x12340000}});
+}
+
+static void blocked(const Files& files, std::string_view reason) {
+    auto p = build(files);
+    check(!p.blockers.empty());
+    if (p.blockers.front().find(reason) == std::string::npos) throw std::runtime_error(p.blockers.front());
+}
+
+// Apply a complete plan to sparse, initially unmapped test memory.
+static std::map<uint64_t, uint8_t> apply_plan(const Files& files, const Plan& p) {
+    for (const auto& reason : p.blockers) std::cerr << reason << '\n';
+    check(p.blockers.empty());
+    std::map<uint64_t, uint8_t> memory;
+    for (const auto& image : p.modules) {
+        const auto& source = files.at(image.name);
+        for (auto s : image.module.segments) {
+            check(s.filesz <= s.memsz);
+            for (size_t i = 0; i < s.memsz; ++i)
+                check(memory.emplace(image.bias + s.vaddr + i,
+                                     i < s.filesz ? source.at(s.offset+i) : 0).second);
+        }
+    }
+    for (const auto& b : p.bindings) {
+        if (b.deferred) continue;
+        check(b.reason.empty());
+        for (size_t i = 0; i < 8; ++i) memory.at(b.target+i) = b.value >> (8*i);
+    }
+    return memory;
+}
+
+int main(int argc, char** argv) {
+    check(argc == 3);
+    fs::path fixtures(argv[1]), extra(argv[2]);
+    Files files{{"eboot.bin", load(fixtures/"A/eboot.bin")}};
+    auto a = build(files);
+    auto memory = apply_plan(files, a);
+    check(a.modules.size() == 1 && !a.modules[0].bias && memory.at(0x400008) == 0xcc);
+    check(a.initialization == Names{"eboot.bin"} && a.bindings.empty());
+    files["eboot.bin"] = load(fixtures/"B/eboot.bin");
+    blocked(files, "missing_dependency:libfixture.so");
+    files["libfixture.so"] = load(fixtures/"B/libfixture.so");
+    auto b = build(files);
+    memory = apply_plan(files, b);
+    check(b.initialization == Names{"libfixture.so", "eboot.bin"});
+    check(b.modules.size() == 2 && b.modules[1].exports.at("fixture_error") == 0x50001252);
+    check(memory.at(0x50001252) == 0xb8 && memory.at(0x8012a8 + 17) == 0xcc);
+    auto& main = b.modules[0].module;
+    check(main.tls && main.tls->filesz == 4 && files.at("eboot.bin").at(main.tls->offset) == 4);
+    check(b.bindings.size() == 1 && b.bindings[0].target == 0x8033a8);
+    check(b.bindings[0].value == 0x8033b0 && memory.at(0x8033a8) == 0xb0 && memory.at(0x8033b0) == 9);
+
+    // Even a matching SONAME does not authorize an alternate file name.
+    auto alias = files;
+    for (auto& [path, data] : alias) {
+        std::string_view from = "libfixture.so", to = "fixture01.prx";
+        auto at = std::search(data.begin(), data.end(), from.begin(), from.end());
+        check(at != data.end() && from.size() == to.size());
+        std::copy(to.begin(), to.end(), at);
+    }
+    alias["fakelib/fixture01.sprx"] = alias.at("libfixture.so");
+    alias.erase("libfixture.so");
+    blocked(alias, "identity_mismatch:fakelib/fixture01.sprx");
+    auto& opaque = alias.at("fakelib/fixture01.sprx");
+    opaque.insert(opaque.begin(), 32, 0);
+    blocked(alias, "unsupported_wrapper:fakelib/fixture01.sprx");
+
+    auto broken = files;
+    auto& elf = broken.at("eboot.bin");
+    auto ph = main.elf_offset + 64;
+    // The first LOAD has both file and virtual offsets zero, but the PIE
+    // bias cannot satisfy a 16 MiB alignment requirement.
+    uint64_t align = 1u << 24;
+    std::memcpy(elf.data() + ph + 56 + 48, &align, 8);
+    blocked(broken, "misaligned_bias");
+    align = 4096;
+    std::memcpy(elf.data() + ph + 56 + 48, &align, 8);
+    elf[ph + 2*56 + 4] = 7;
+    blocked(broken, "unsupported_permissions");
+    elf[ph + 2*56 + 4] = 5;
+    elf[ph + 4*56 + 4] = 4;
+    blocked(broken, "invalid_relative");
+    elf[ph + 4*56 + 4] = 6;
+    elf[ph + 5*56 + 8] ^= 1;
+    blocked(broken, "segment_backing_mismatch");
+
+    files.erase("libfixture.so");
+    files["sce_module/libfixture.so"] = load(extra/"libfixture.so");
+    files["fakelib/child.so"] = load(extra/"child.so");
+    auto p = build(files);
+    memory = apply_plan(files, p);
+    check(p.initialization == Names{"fakelib/child.so", "sce_module/libfixture.so", "eboot.bin"});
+    auto child = p.modules.at(2);
+    auto last = child.module.segments.back();
+    check(last.memsz >= last.filesz + 128 && memory.at(child.bias + last.vaddr + last.memsz - 1) == 0);
+    check(p.bindings.size() == 5);
+    for (auto& r : p.bindings) {
+        if (r.symbol == "lazy") check(r.deferred && r.type == 7 && r.reason == "unresolved_symbol");
+        else if (r.symbol == "work") check(r.provider == child.name && r.value == child.exports.at("work"));
+        else if (r.symbol == "service") check(r.provider == "runtime" && r.value == 0x12340003);
+        else check(r.type == 8);
+    }
+    auto inventory = files;
+    auto& library = inventory.at("sce_module/libfixture.so");
+    library[7] = 9;
+    library[16] = 0x18;
+    library[17] = 0xfe;
+    blocked(inventory, "unsupported_library_type:sce_module/libfixture.so");
+    auto report = build(inventory);
+    check(report.modules.size() == 1);
+    const auto& candidate = report.modules.front().module.candidates.at(0);
+    check(candidate.abi == 9 && candidate.soname == "libfixture.so" && candidate.exports == 1);
+    check(candidate.dependencies == Names{"child.so"});
+    inventory.at("eboot.bin") = library;
+    blocked(inventory, "unsupported_elf");
+
+    auto& nested = files["fakelib/child.so"];
+    nested[8] ^= 1;
+    blocked(files, "abi_mismatch:fakelib/child.so");
+    nested[8] ^= 1;
+    files["child.so"] = nested;
+    blocked(files, "ambiguous_dependency");
+    files.erase("child.so");
+
+    // Locate both linker-produced RELA records independently of the loader.
+    auto& rels = child.module.relocations;
+    check(rels.size() == 2);
+    std::vector<Bytes::iterator> entries;
+    for (size_t i = 0; i < rels.size(); ++i) {
+        uint64_t info = (uint64_t(rels[i].symbol) << 32) | rels[i].type;
+        uint64_t words[] = {rels[i].vaddr, info, uint64_t(rels[i].addend)};
+        auto raw = reinterpret_cast<const uint8_t*>(words);
+        auto it = std::search(nested.begin(), nested.end(), raw, raw + sizeof words);
+        check(it != nested.end());
+        entries.push_back(it);
+    }
+    auto target = rels[0].vaddr + 1;
+    std::memcpy(&*entries[1], &target, sizeof target);
+    blocked(files, "overlapping_relocations");
+    target = UINT64_MAX;
+    std::memcpy(&*entries[1], &target, sizeof target);
+    blocked(files, "relocation_target_overflow");
+    std::memcpy(&*entries[1], &rels[1].vaddr, sizeof target);
+    entries[0][8] = 42;
+    entries[1][8] = 11;
+    blocked(files, "fakelib/child.so:unsupported_relocation:42:");
+}
