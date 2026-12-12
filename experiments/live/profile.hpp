@@ -8,7 +8,9 @@ inline constexpr uint64_t traps = 0x70000000, first = traps + 3, callbacks = tra
 inline constexpr uint64_t exit_trap = traps + 16;
 
 // No guest library initialization or TLS. Registration state belongs to Session.
-inline loader::LinkOptions profile(bool register_callbacks = false) {
+inline constexpr std::array constructor_nids{"1D0H2KNjshE", "8zTFvBIAIN8", "tsvEmnenz48", "YaHc3GS7y7g"};
+inline constexpr uint64_t service_base = traps + 32;
+inline loader::LinkOptions profile(bool register_callbacks = false, bool initialize = false) {
     using namespace loader;
     LinkOptions options;
     auto add = [&](std::string name, std::string module, std::string library,
@@ -31,6 +33,10 @@ inline loader::LinkOptions profile(bool register_callbacks = false) {
     if (register_callbacks)
         options.native_dependencies.back().exports.push_back(
             {"8G2LB+A3rzg", SymbolKind::function, exit_trap});
+    if (initialize)
+        for (size_t i = 0; i < constructor_nids.size(); ++i)
+            options.native_dependencies.back().exports.push_back(
+                {constructor_nids[i], SymbolKind::function, service_base + 2 * i});
     return options;
 }
 }
