@@ -35,16 +35,23 @@ and the exact image in the plan. Keep its reports local.
 ```sh
 build/ps5_live "$SOURCE" --prepare
 build/ps5_live "$SOURCE" --execute
+build/ps5_live "$SOURCE" --execute-init-env
 ```
 
 Preparation checks the source digest, provider set, entry instructions, mappings,
-relocation bytes, TLS and call traps without dispatch. Only `--execute` runs the
-generated CPU qualification and then starts the guest. Run it without concurrent
+relocation bytes, TLS and call traps without dispatch. Both execution modes run
+generated CPU qualification before starting the guest. Run each without concurrent
 builds or tests. Ctrl-C cancels the attempt. The guest has five seconds and at
-most 16 dispatches. Exit 0 requires a successful preparation or a verified first
-call, respectively. Exit 1 indicates a failed check or earlier stop and 2 means
+most 16 dispatches. Exit 0 requires successful preparation or the verified
+boundary for the selected mode. Exit 1 indicates a failed check or earlier stop and 2 means
 invalid arguments. Qualification goes to stderr and the local JSON report to
 stdout. Neither CTest nor the static CLI starts the private guest.
+
+The 5C mode `--execute` stops before the first service. The opt-in
+[5D mode](docs/plan/ps5-macos-platform/STEP5D.md) `--execute-init-env`
+checks the bundled libc definition, returns through the guest stack and stops at
+the unresolved `atexit` call. Expect `init_env_returned` and `verified` to be
+true with reason `unresolved_call`. No callback is registered or invoked.
 
 Generated tests exercise shared relocation and dispatch through dependency
 constructors, TLS and entry. Run `ctest --test-dir build -R 'runtime[.](bounded|gate|startup|native|traps|live)' -V`.

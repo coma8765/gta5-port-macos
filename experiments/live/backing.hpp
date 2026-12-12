@@ -6,6 +6,30 @@
 #include <stdexcept>
 
 namespace ps5::runtime::live_profile {
+// Establish the complete behavior of this definition from immutable text.
+// No guest library code is mapped or copied into the runtime stub.
+inline void verify_init_env(const loader::Module& lib, std::span<const uint8_t> bytes) {
+    using namespace loader;
+    constexpr auto name = "bzQExy189ZI#D#A";
+    auto fn = std::ranges::find(lib.symbols, name, &Symbol::name);
+    if (lib.abi != 0x209 || lib.soname != "libc.prx" ||
+        std::ranges::count(lib.symbols, name, &Symbol::name) != 1 ||
+        !fn->section || fn->section >= 0xff00 || fn->info != 0x12 ||
+        fn->visibility != 3 || fn->size != 1)
+        throw std::runtime_error("invalid_init_env_definition");
+    const auto pc = fn->value;
+    auto segment = std::ranges::find_if(lib.segments, [&](const Segment& s) {
+        return (s.flags & 3) == 1 && pc >= s.vaddr && pc - s.vaddr < s.filesz;
+    });
+    if (segment == lib.segments.end() || segment->offset > bytes.size() ||
+        segment->filesz > bytes.size() - segment->offset ||
+        bytes[segment->offset + (pc - segment->vaddr)] != 0xc3 ||
+        std::ranges::any_of(lib.relocations, [&](const Relocation& r) {
+            return r.vaddr <= pc && pc - r.vaddr < 8;
+        }))
+        throw std::runtime_error("invalid_init_env_body");
+}
+
 // Independent of the offered export list. The pinned main has two references
 // to the libc constant, a guard reference and two GOT/PLT pairs.
 inline void verify_eager_backing(const loader::Plan& plan, const PreparedStartup& startup) {
@@ -21,10 +45,10 @@ inline void verify_eager_backing(const loader::Plan& plan, const PreparedStartup
         {0x2a18048, 1, 5, "P330P3dFF68#D#E", "libc.prx", SymbolKind::data, object},
         {0x2a64018, 1, 5, "P330P3dFF68#D#E", "libc.prx", SymbolKind::data, object},
         {0x2a52618, 6, 7, "f7uOxY9mM1U#C#D", "libkernel.prx", SymbolKind::data, guard},
-        {0x2a52620, 6, 9, "gQX+4GDQjpM#D#E", "libc.prx", SymbolKind::function, first + 1},
-        {0x2a52690, 7, 9, "gQX+4GDQjpM#D#E", "libc.prx", SymbolKind::function, first + 1},
-        {0x2a52628, 6, 10, "tIhsqj0qsFE#D#E", "libc.prx", SymbolKind::function, first + 2},
-        {0x2a52698, 7, 10, "tIhsqj0qsFE#D#E", "libc.prx", SymbolKind::function, first + 2},
+        {0x2a52620, 6, 9, "gQX+4GDQjpM#D#E", "libc.prx", SymbolKind::function, traps + 1},
+        {0x2a52690, 7, 9, "gQX+4GDQjpM#D#E", "libc.prx", SymbolKind::function, traps + 1},
+        {0x2a52628, 6, 10, "tIhsqj0qsFE#D#E", "libc.prx", SymbolKind::function, traps + 2},
+        {0x2a52698, 7, 10, "tIhsqj0qsFE#D#E", "libc.prx", SymbolKind::function, traps + 2},
     };
     std::set<uint64_t> seen;
     for (const auto& b : plan.bindings) {

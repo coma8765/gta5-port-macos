@@ -3,10 +3,10 @@
 
 namespace ps5::runtime::live_profile {
 inline constexpr uint64_t page = 4096, object = 0x61000000, guard = object + page;
-inline constexpr uint64_t first = 0x70000000, callbacks = first + page, top = 0x7fff0000;
+inline constexpr uint64_t traps = 0x70000000, first = traps + 3, callbacks = traps + page, top = 0x7fff0000;
 
 // Closed provider set for this prefix only. None load guest libraries, run
-// constructors or consume TLS. Every call stops, including named exports.
+// constructors or consume TLS. Only the opt-in init_env mode may resume the first trap.
 inline loader::LinkOptions profile() {
     using namespace loader;
     LinkOptions options;
@@ -24,8 +24,8 @@ inline loader::LinkOptions profile() {
     add("libSceSaveDataDialog.native", "libSceSaveDataDialog", "libSceSaveDataDialog.native");
     add("libkernel", "libkernel", "libkernel", {{"f7uOxY9mM1U", SymbolKind::data, guard}});
     add("libc", "libc", "libc", {{"P330P3dFF68", SymbolKind::data, object},
-                                {"gQX+4GDQjpM", SymbolKind::function, first + 1},
-                                {"tIhsqj0qsFE", SymbolKind::function, first + 2},
+                                {"gQX+4GDQjpM", SymbolKind::function, traps + 1},
+                                {"tIhsqj0qsFE", SymbolKind::function, traps + 2},
                                 {"bzQExy189ZI", SymbolKind::function, first}});
     return options;
 }

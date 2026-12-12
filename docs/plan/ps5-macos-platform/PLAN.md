@@ -2,9 +2,9 @@
 
 Build one macOS runtime for multiple PS5 games. ANIMAL WELL is the first private integration fixture. Select behavior by capability and keep title-specific expectations in tests.
 
-**Current milestone** — Two generated guest contexts can call a checked read service and resume through a guest return. Drawing variants of A and B submit synthetic commands, receive completed fences and flip distinct Metal frames. ANIMAL WELL reached its first verified libc call in the [5C Live experiment](STEP5C.md). Execution stopped before the handler.
+**Current milestone** — Two generated guest contexts can call a checked read service and resume through a guest return. Drawing variants of A and B submit synthetic commands, receive completed fences and flip distinct Metal frames. ANIMAL WELL reached its first verified libc call in the [5C Live experiment](STEP5C.md). The [5D opt-in run](STEP5D.md) returned from `_init_env` and stopped before `atexit` registration.
 
-**Fork progress** — [5A and 5B evidence](STEP5AB.md) covers static provider comparisons and generated serialized startup. The no-provider baseline still blocks. The separate 5C profile qualifies only the transfer to the first import.
+**Fork progress** — [5A and 5B evidence](STEP5AB.md) covers static provider comparisons and generated serialized startup. The no-provider baseline still blocks. The 5C mode stops at the first import. The 5D mode checks the pinned definition before resuming through a second PLT transfer.
 
 ### Parallel workstreams
 

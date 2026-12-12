@@ -7,6 +7,36 @@ using namespace ps5::runtime;
 using namespace ps5::runtime::live_profile;
 
 int main() try {
+    Module lib;
+    lib.abi = 0x209;
+    lib.soname = "libc.prx";
+    lib.symbols.push_back({"bzQExy189ZI#D#A", 0x1001, 1, 1, 0x12, 3});
+    lib.segments.push_back({1, 0x1000, 2, 2, 1});
+    const std::array<uint8_t, 3> text{0, 0, 0xc3};
+    verify_init_env(lib, text);
+    auto invalid = [&](Module candidate, std::span<const uint8_t> bytes) {
+        try {
+            verify_init_env(candidate, bytes);
+        } catch (const std::runtime_error&) {
+            return;
+        }
+        throw std::runtime_error("invalid init_env accepted");
+    };
+    invalid(lib, std::span(text).first(2));
+    invalid(lib, std::array<uint8_t, 3>{0, 0, 0x90});
+    auto bad = lib;
+    bad.symbols.push_back(lib.symbols.front());
+    invalid(bad, text);
+    bad = lib;
+    bad.symbols.front().size = 2;
+    invalid(bad, text);
+    bad = lib;
+    bad.segments.front().flags = 7;
+    invalid(bad, text);
+    bad = lib;
+    bad.relocations.push_back({0xffa, 0, 8, 0, false});
+    invalid(bad, text);
+
     // No guest or CPU. Model a consistent plan where every relocation value
     // tracks its selected address, including when two providers are swapped.
     Plan plan;

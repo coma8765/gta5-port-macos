@@ -14,6 +14,9 @@ struct NativePrefix {
 // Read-only. Does not establish dependency availability or backend eligibility.
 NativePrefix verify_native_prefix(const loader::Plan&, std::span<const uint8_t> file);
 
+// Require the callback forwarding call to use its own lazy import.
+NativePrefix verify_callback_prefix(const loader::Plan&, std::span<const uint8_t> file);
+
 // Single thread, no guest TLS templates. Reserve a fresh page for the TCB.
 uint64_t native_tls(cpu::Engine&, const loader::Plan&, uint64_t base);
 

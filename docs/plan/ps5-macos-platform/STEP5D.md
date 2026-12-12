@@ -46,6 +46,26 @@ oracle for the generated guest.
   RDI and issues the second CALL. At that boundary verify the guarded callback
   in RDI and the new stack word at the same stack depth.
 
+## Bounded result
+
+Build in Release and use the [local runner](../../../README.md#step-5c-bounded-startup)
+with `--execute-init-env`. The original `--execute` mode keeps its first-call stop.
+The new mode checks the protected definition, reserves the byte after its trap for
+an original RET stub and checks the second PLT slot before entry. Neither the
+mixed-permission BSS tail nor guest TLS data is accessed by the added path.
+The only new guest instructions are the return, callback move, CALL and PLT jump.
+
+The combined build of [the guest](https://github.com/coma8765/gta5-port-macos/pull/22)
+and [the service](https://github.com/coma8765/gta5-port-macos/pull/23) with the live
+adapter passed 44/44 Release tests including eight read-only private checks and
+15/15 CPU-off tests. The execution gate passed 14 controls, 20 launches, 100
+cancellations and 100 schedules. Worst batch p95 was 6.478 ms single and
+6.114 ms paired for the synthetic tick. These timings do not measure game speed.
+
+Five dispatches reached the unresolved second import with the expected guarded
+callback and caller frame. The runner verified the source digest after teardown.
+No callback was registered, no constructor ran and no graphics submission occurred.
+
 ## What blocks the next return
 
 [POSIX atexit](https://man7.org/linux/man-pages/man3/atexit.3p.html) suggests

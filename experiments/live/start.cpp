@@ -52,6 +52,7 @@ void provider_data(cpu::Engine& engine, const content::Tree& tree, const Prepara
     auto bytes = tree.read(path, 0, tree.stat(path).value().size);
     prep.check();
     auto lib = inspect(bytes, false);
+    verify_init_env(lib, bytes);
     auto symbol = std::ranges::find(lib.symbols, "P330P3dFF68#D#A", &Symbol::name);
     require(lib.abi == 0x209 && lib.soname == "libc.prx" && symbol != lib.symbols.end() &&
             symbol->section && symbol->info == 0x11 && symbol->size == 4, "invalid_object");
@@ -88,7 +89,7 @@ void map_main(cpu::Engine& engine, const Mapping& main, std::span<const uint8_t>
     }
 }
 
-void attempt(LiveReport& report, const content::Tree& tree, bool execute,
+void attempt(LiveReport& report, const content::Tree& tree, bool execute, bool init_env,
              const Preparation& prep) {
     auto& result = report.result;
     prep.check();
@@ -160,6 +161,17 @@ void attempt(LiveReport& report, const content::Tree& tree, bool execute,
     auto fs = native_tls(*engine, plan, 0x60000000);
     startup.entry = native_entry(*engine, plan, file, std::array{result.module}, top,
                                  fs, callbacks, callbacks + 1);
+    const auto next = verify_callback_prefix(plan, file);
+    auto call = std::ranges::find_if(startup.targets, [&](const auto& item) {
+        return item.second->target == next.slot;
+    });
+    require(call != startup.targets.end() && call->second->deferred &&
+            call->second->symbol == "8G2LB+A3rzg#D#E", "unexpected_callback_import");
+    if (init_env) {
+        require(!startup.targets.contains(first + 1), "init_env_trap_collision");
+        engine->write(first + 1, std::array<uint8_t, 1>{0xc3});
+        startup.init_env = InitEnv{first, prefix.resume_pc};
+    }
     prep.check();
     result.stage = "ready";
     require(!engine->began_execution(), "unexpected_dispatch");
@@ -168,6 +180,16 @@ void attempt(LiveReport& report, const content::Tree& tree, bool execute,
         return;
     }
     run_prepared(*engine, startup, result, prep.limits, prep.deadline);
+    if (init_env) {
+        report.verified = result.executed && result.init_env_returned &&
+            result.reason == "unresolved_call" && result.exit.trap_pc == call->first &&
+            result.exit.state.rip == call->first + 1 && result.return_pc == next.resume_pc &&
+            result.target == call->second->symbol && result.exit.state.rdi == callbacks + 1 &&
+            result.exit.state.rsp == startup.entry.rsp - 48;
+        if (!report.verified && result.reason == "unresolved_call")
+            result.reason = "unexpected_boundary";
+        return;
+    }
     report.verified = result.executed && result.reason == "service_boundary" &&
         result.exit.trap_pc == first && result.exit.state.rip == first + 1 &&
         result.return_pc == prefix.resume_pc && result.target == startup.targets.at(first)->symbol;
@@ -176,7 +198,7 @@ void attempt(LiveReport& report, const content::Tree& tree, bool execute,
 }
 }
 
-LiveReport live(const std::filesystem::path& source, bool execute, Limits limits) {
+LiveReport live(const std::filesystem::path& source, bool execute, Limits limits, bool init_env) {
     auto start = Clock::now();
     const Preparation prep{limits, start + std::clamp(limits.timeout, milliseconds::zero(),
                                                        milliseconds(5000))};
@@ -192,7 +214,7 @@ LiveReport live(const std::filesystem::path& source, bool execute, Limits limits
             require(before == "17d74b91f326a9e84ceb98f1d71020940da658ae3e545663508fb701498cfce3",
                     "unsupported_source");
             auto tree = content::image_tree(std::move(image));
-            attempt(report, *tree, execute, prep);
+            attempt(report, *tree, execute, init_env, prep);
         } catch (const std::exception& error) {
             result.reason = error.what();
         }
