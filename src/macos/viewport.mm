@@ -94,7 +94,11 @@ using namespace std::chrono_literals;
     bool closed = !self.window.visible && !self.window.miniaturized;
     switch (presentation::poll(Clock::now(), _deadline, closed, pending, _presented->load())) {
         case Action::closed: return [self finish:@"window_closed"];
-        case Action::timeout: return [self finish:@"presentation_timeout"];
+        case Action::timeout:
+            fprintf(stderr, "presentation_timeout visible=%d occluded=%d minimized=%d command=%ld presented=%d\n",
+                    self.window.visible, !(self.window.occlusionState & NSWindowOcclusionStateVisible),
+                    self.window.miniaturized, _command ? (long)_command.status : -1L, _presented->load());
+            return [self finish:@"presentation_timeout"];
         case Action::credit: return [self finish:nil];
         case Action::wait: break;
         case Action::refresh:

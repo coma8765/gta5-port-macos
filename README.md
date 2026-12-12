@@ -34,7 +34,10 @@ With the CPU and tests enabled, **Prepare** checks a selected image without
 dispatch. Choose 5C or 5D and press **Launch** to opt into the corresponding
 [bounded experiment](#step-5c-bounded-startup). Run it without concurrent
 builds or tests. **Stop** interrupts the worker. Wait for it to exit before
-starting again. Closing the window requests cancellation. Reopen it from the
+starting again. When a stopped worker returns a report, the UI shows the stop
+request alongside the final reason and source integrity result. Check lists up
+to 12 additional blockers and counts any remaining ones.
+Closing the window requests cancellation. Reopen it from the
 Dock or with ⌘1 and use ⌘Q to quit. Keep reports local.
 
 The worker timer includes qualification. The final report shows guest timing,
@@ -43,7 +46,8 @@ dispatch count when available. Starting a source operation clears the sample
 viewport. The current private startup path has no graphics submission.
 
 **Draw** displays a labeled synthetic sample or a generated guest flip. The
-display test checks both gains, resizes, closes and reopens the window, draws
+display test waits for a visible window, checks both gains, resizes, interrupts
+a pending draw by closing and reopening the window, draws
 generated A and B when available, then repeats the first gain. A presentation
 requires command completion and a positive drawable timestamp. Exit 77 means
 the display or Metal device was unavailable. With `PS5_CPU=OFF`, inspection,

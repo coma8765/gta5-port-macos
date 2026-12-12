@@ -3,29 +3,6 @@
 #include "gpu/commands.hpp"
 #include "samples.hpp"
 
-static NSString *diagnostics(NSDictionary *report, NSString *error) {
-    if (!report) return error ?: @"Missing report";
-    NSMutableArray *lines = [NSMutableArray array];
-    NSDictionary *descriptor = report[@"descriptor"];
-    for (NSString *key in @[@"title", @"title_id", @"version", @"entry"]) {
-        if ([descriptor[key] length]) [lines addObject:descriptor[key]];
-    }
-    for (NSString *key in @[@"track", @"status", @"last_stage", @"reason", @"executed",
-                            @"verified", @"module", @"target", @"guest_pc", @"resume_pc",
-                            @"return_pc", @"init_env_returned", @"dispatch_count", @"elapsed_us",
-                            @"relative", @"eager", @"plt", @"deferred", @"source_unchanged"]) {
-        id value = report[key];
-        if (!value || value == NSNull.null) continue;
-        if ([key hasSuffix:@"_pc"]) value = [NSString stringWithFormat:@"0x%llx", [value unsignedLongLongValue]];
-        else if (CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) value = [value boolValue] ? @"yes" : @"no";
-        [lines addObject:[NSString stringWithFormat:@"%@  %@", key, value]];
-    }
-    NSString *blocker = [report[@"blockers"] firstObject];
-    if (blocker && ![blocker isEqual:report[@"reason"]]) [lines addObject:blocker];
-    if (error) [lines addObject:error];
-    return [lines componentsJoinedByString:@"\n"];
-}
-
 static NSString *draw(NSInteger index, DisplayFrame& frame) try {
     int rc;
 #ifdef LIVE_RUNNER
@@ -54,7 +31,9 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
     PS5Runner *_runner;
     NSURL *_source;
     BOOL _busy, _quitting;
+    NSObject *_activeSample;
     unsigned _submitted, _presented;
+    presentation::Clock::time_point _visibilityDeadline;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
@@ -136,20 +115,35 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
     [root addSubview:_caption];
     [self windowDidResize:notification];
     [self setBusy:NO];
-    [_window center];
-    [self showWindow:nil];
-    [NSApp activate];
-    if ([NSProcessInfo.processInfo.arguments containsObject:@"--smoke"]) {
+    BOOL smoke = [NSProcessInfo.processInfo.arguments containsObject:@"--smoke"];
+    if (smoke) {
         if (!_viewport.device || !NSScreen.mainScreen) {
             fprintf(stderr, "no_display_or_device\n");
             exit(77);
         }
         // Keep the display test visible when launched from another Space.
         _window.level = NSFloatingWindowLevel;
-        _window.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
+        _window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                      NSWindowCollectionBehaviorFullScreenAuxiliary;
-        [_window orderFrontRegardless];
+    }
+    [_window center];
+    [self showWindow:nil];
+    [NSApp activate];
+    if (smoke) {
+        _visibilityDeadline = presentation::Clock::now() + std::chrono::seconds(5);
+        [self waitForDisplay];
+    }
+}
+
+- (void)waitForDisplay {
+    if (_window.occlusionState & NSWindowOcclusionStateVisible) {
         [self performSelector:@selector(smoke) withObject:nil afterDelay:0.3];
+    } else if (presentation::Clock::now() < _visibilityDeadline) {
+        [_window orderFrontRegardless];
+        [self performSelector:@selector(waitForDisplay) withObject:nil afterDelay:0.1];
+    } else {
+        fprintf(stderr, "smoke_window_occluded\n");
+        exit(1);
     }
 }
 
@@ -168,8 +162,14 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
         if (_presented == _sample.numberOfItems + 1) exit(0);
         if (_presented == 1) [_window setContentSize:NSMakeSize(840, 560)];
         if (_presented == 2) {
+            // Close before the readback can return to the main queue.
+            [self drawSample:nil];
             [_window close];
             [self showWindow:nil];
+            if (_busy || !_viewport.hidden || _presented != 2) {
+                fprintf(stderr, "sample_survived_close\n");
+                exit(1);
+            }
         }
         [_sample selectItemAtIndex:_presented % _sample.numberOfItems];
         [_draw performClick:nil];
@@ -244,9 +244,9 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
         auto elapsed = std::chrono::duration<double>(presentation::Clock::now() - start);
         self->_details.string = [NSString stringWithFormat:@"%@\n\nWorker elapsed  %.0f s", operation, elapsed.count()];
     }];
-    [_runner run:worker arguments:args completion:^(NSDictionary *report, NSString *error) {
+    [_runner run:worker arguments:args completion:^(NSDictionary *report, NSString *error, BOOL stopRequested) {
         [timer invalidate];
-        self->_details.string = diagnostics(report, error);
+        self->_details.string = diagnostics(report, error, stopRequested);
         [self->_details scrollRangeToVisible:NSMakeRange(0, 0)];
         self->_status.stringValue = report[@"reason"] ?: error ?: @"Finished";
         [self setBusy:NO];
@@ -261,7 +261,15 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
-    [self stop:nil];
+    if (!_activeSample) {
+        [self stop:nil];
+        return;
+    }
+    _activeSample = nil;
+    [_viewport reset];
+    _caption.stringValue = @"No frame submitted";
+    _status.stringValue = @"Sample cancelled";
+    [self setBusy:NO];
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
@@ -279,18 +287,24 @@ static NSString *draw(NSInteger index, DisplayFrame& frame) try {
     NSString *name = _sample.titleOfSelectedItem;
     _status.stringValue = @"Validating readback…";
     _details.string = name;
-    unsigned number = ++_submitted;
+    NSObject *token = [NSObject new];
+    _activeSample = token;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         DisplayFrame frame{};
         NSString *error = draw(index, frame);
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->_activeSample != token) return;
+            unsigned number = ++self->_submitted;
             if (error) {
+                self->_activeSample = nil;
                 self->_status.stringValue = error;
                 [self setBusy:NO];
                 return;
             }
             self->_status.stringValue = @"Waiting for presentation…";
             [self->_viewport presentFrame:frame completion:^(NSString *failure) {
+                if (self->_activeSample != token) return;
+                self->_activeSample = nil;
                 if (!failure) {
                     ++self->_presented;
                     self->_caption.stringValue = [NSString stringWithFormat:@"%@   ·   Frame %u   ·   32 × 32", name, number];
