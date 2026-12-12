@@ -65,6 +65,29 @@ def make_typed(root, llvm):
             _start: ret
             call work@PLT
         """, *flags, "-z", mode)
+    # Keep _start preemptible so LLD retains a symbol-based relocation.
+    assemble(root, llvm, "defined", """
+        .text
+        .global _start
+        .type _start,@function
+        _start: ret
+        .data
+        .quad _start
+    """, "-shared", "-e", "_start")
+    assemble(root, llvm, "pointer", """
+        .text
+        .global _start
+        _start: ret
+        .data
+        .quad other
+    """, *flags)
+    assemble(root, llvm, "indirect", """
+        .text
+        .global _start
+        _start:
+            call *work@GOTPCREL(%rip)
+            ret
+    """, *flags)
     assemble(root, llvm, "mixed", """
         .text
         .global _start
