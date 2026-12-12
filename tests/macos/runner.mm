@@ -29,8 +29,8 @@ int main(int argc, char **argv) {
     if (argc == 2) return qualify(std::string_view(argv[1]) == "report");
     if (argc != 4) return 1;
     @autoreleasepool {
-        NSArray *prepare = @[@"--prepare", @"--prepare", @"--prepare-atexit", @"--prepare-dt-init"];
-        NSArray *launch = @[@"--execute", @"--execute-init-env", @"--execute-atexit", @"--execute-dt-init"];
+        NSArray *prepare = @[@"--prepare", @"--prepare", @"--prepare-atexit", @"--prepare-dt-init", @"--prepare-main"];
+        NSArray *launch = @[@"--execute", @"--execute-init-env", @"--execute-atexit", @"--execute-dt-init", @"--execute-main"];
         if (startupModes.size() != launch.count) return 1;
         for (size_t i = 0; i < startupModes.size(); ++i) {
             if (![prepare[i] isEqual:@(startupModes[i].prepare)] ||
@@ -39,6 +39,9 @@ int main(int argc, char **argv) {
         NSString *init = diagnostics(@{@"dt_init_returned": @YES, @"constructors_returned": @144}, nil, NO);
         if (![init containsString:@"dt_init_returned  yes"] ||
             ![init containsString:@"constructors_returned  144"]) return 1;
+        NSString *entry = diagnostics(@{@"main_entered": @YES, @"main_services": @2}, nil, NO);
+        if (![entry containsString:@"main_entered  yes"] ||
+            ![entry containsString:@"main_services  2"]) return 1;
         NSString *registration = diagnostics(@{@"reason": @"before_dt_init", @"atexit_returns": @2,
                                                 @"callbacks_returned": @0}, nil, NO);
         if (![registration containsString:@"atexit_returns  2"] ||
