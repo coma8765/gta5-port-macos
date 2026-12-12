@@ -10,17 +10,13 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "content"))
 from parity import pack
 
-executable, root = sys.argv[1], Path(sys.argv[2])
-expected = json.loads((Path(__file__).resolve().parents[2] / "tools/fixtures/expected.json").read_text())
-
-
 def require(condition, message):
     if not condition:
         raise ValueError(message)
 
 
 def report(command, source, code=0):
-    result = subprocess.run([executable, command, source, "--json"], stdout=subprocess.PIPE,
+    result = subprocess.run([sys.argv[1], command, source, "--json"], stdout=subprocess.PIPE,
                             timeout=30, check=False)
     require(result.returncode == code, f"{command} exit {result.returncode}")
     require(len(result.stdout) <= (16 << 20) + 1, "oversized report")
@@ -44,6 +40,14 @@ def check(source):
             and doc["deferred_calls"] == [i for i, b in enumerate(bindings) if b["deferred"]],
             "incomplete relocation partition")
     for b in bindings:
+        if "diagnostics" in doc:
+            index = b["diagnostic"]
+            require(type(index) is int and 0 <= index < len(doc["diagnostics"]), "diagnostic index")
+            row = doc["diagnostics"][index]
+            require("addend" in b and not row.keys() & b.keys(), "overlapping diagnostic")
+            b.update(row)
+        else:
+            require("diagnostic" not in b, "missing diagnostics table")
         require(type(b["addend"]) is int and -(1 << 63) <= b["addend"] < (1 << 63), "signed addend")
         if b["type"] == 8:
             require(b["decision"] == "relative" and b["required"] is None and b["selected"] is None
@@ -65,36 +69,6 @@ def check(source):
             else:
                 require(candidate["reason"], "unexplained rejection")
     return doc
-
-
-for name in ("A", "B"):
-    doc = check(root / name)
-    with tempfile.TemporaryDirectory() as scratch:
-        image = Path(scratch) / "application.dat"
-        image.write_bytes(pack(root / name, reverse=True))
-        require(check(image) == doc, "image and directory plans differ")
-    spec = expected[name]
-    main = doc["modules"][0]
-    require(doc["descriptor"]["test_nids"] == spec["calls"], "fixture metadata")
-    require(doc["blockers"] == ["backend_unqualified"], "unexpected loader blocker")
-    require(main["segments"] and all(main[k] == spec[k] for k in ("entry", "bias", "dependencies")),
-            "fixture layout")
-    require(doc["initialization"] == spec["dependencies"] + ["eboot.bin"], "initialization order")
-    if name == "A":
-        require(main["tls"] is None and not doc["bindings"], "unexpected TLS or relocation")
-    else:
-        require(main["tls"]["filesz"] == 4 and main["elf_offset"] == 256, "wrapper or TLS")
-        library = doc["modules"][1]
-        require(library["name"] == "libfixture.so" and main["candidates"][0]["selected"]
-                and any(e["name"] == "fixture_error" for e in library["exports"]), "library export")
-        binding, = doc["bindings"]
-        require(binding["type"] == 8 and binding["provider"] == "eboot.bin"
-                and not binding["reason"] and not binding["deferred"]
-                and binding["value"] == spec["bias"] + binding["addend"]
-                and binding["target"] >= spec["bias"] and binding["value"] == binding["target"] + 8,
-                "relative write")
-
-require(report("inspect", root / "absent", 1)["status"] == "fail", "missing input")
 
 
 def verify_image(source):
@@ -151,5 +125,36 @@ def appendix(source):
         verify_image(source)
 
 
-if len(sys.argv) == 4:
-    appendix(Path(sys.argv[3]))
+if __name__ == "__main__":
+    root = Path(sys.argv[2])
+    expected = json.loads((Path(__file__).resolve().parents[2] / "tools/fixtures/expected.json").read_text())
+    for name in ("A", "B"):
+        doc = check(root / name)
+        with tempfile.TemporaryDirectory() as scratch:
+            image = Path(scratch) / "application.dat"
+            image.write_bytes(pack(root / name, reverse=True))
+            require(check(image) == doc, "image and directory plans differ")
+        spec = expected[name]
+        main = doc["modules"][0]
+        require(doc["descriptor"]["test_nids"] == spec["calls"], "fixture metadata")
+        require(doc["blockers"] == ["backend_unqualified"], "unexpected loader blocker")
+        require(main["segments"] and all(main[k] == spec[k] for k in ("entry", "bias", "dependencies")),
+                "fixture layout")
+        require(doc["initialization"] == spec["dependencies"] + ["eboot.bin"], "initialization order")
+        if name == "A":
+            require(main["tls"] is None and not doc["bindings"], "unexpected TLS or relocation")
+        else:
+            require(main["tls"]["filesz"] == 4 and main["elf_offset"] == 256, "wrapper or TLS")
+            library = doc["modules"][1]
+            require(library["name"] == "libfixture.so" and main["candidates"][0]["selected"]
+                    and any(e["name"] == "fixture_error" for e in library["exports"]), "library export")
+            binding, = doc["bindings"]
+            require(binding["type"] == 8 and binding["provider"] == "eboot.bin"
+                    and not binding["reason"] and not binding["deferred"]
+                    and binding["value"] == spec["bias"] + binding["addend"]
+                    and binding["target"] >= spec["bias"] and binding["value"] == binding["target"] + 8,
+                    "relative write")
+
+    require(report("inspect", root / "absent", 1)["status"] == "fail", "missing input")
+    if len(sys.argv) == 4:
+        appendix(Path(sys.argv[3]))
