@@ -1,4 +1,5 @@
 #include "backing.hpp"
+#include "init.hpp"
 
 #include <iostream>
 
@@ -6,7 +7,73 @@ using namespace ps5::loader;
 using namespace ps5::runtime;
 using namespace ps5::runtime::live_profile;
 
+static void init_tables() {
+    using namespace ps5::cpu;
+    struct Tables : GuestMemory {
+        std::map<uint64_t, uint64_t> words;
+        CopyResult read(uint64_t address, std::span<uint8_t> bytes) override {
+            if (address % 8 || bytes.size() != 8) throw std::logic_error("bad table read");
+            if (!words.contains(address)) return CopyResult::unmapped;
+            std::ranges::copy(std::bit_cast<std::array<uint8_t, 8>>(words.at(address)), bytes.begin());
+            return CopyResult::ok;
+        }
+        CopyResult write(uint64_t, std::span<const uint8_t>) override {
+            throw std::logic_error("unexpected table write");
+        }
+    } tables;
+
+    constexpr uint64_t base = 0x40000000;
+    Mapping image;
+    image.bias = base;
+    image.module.init = 0x10;
+    image.module.entry = 0x70;
+    image.module.segments = {{0, 0, 0x1000, 0x2000, 1}};
+    auto& words = tables.words;
+    words[base + 0x2252640] = base + 0x70;
+    words[base + 0x2253310] = UINT64_MAX;
+    std::vector<uint64_t> expected;
+    for (unsigned i = 0; i < 144; ++i) {
+        words[base + 0x2253318 + 8 * i] = base + 0x100 + i;
+        expected.push_back(base + 0x100 + 143 - i);
+    }
+    if (verify_init_tables(image, tables) != expected)
+        throw std::runtime_error("wrong initializer order");
+
+    auto rejects = [&](std::string_view reason) {
+        try {
+            verify_init_tables(image, tables);
+        } catch (const std::runtime_error& error) {
+            if (reason == error.what()) return;
+            throw;
+        }
+        throw std::runtime_error("invalid initializer table accepted");
+    };
+    image.bias = base + 1;
+    rejects("invalid_init_layout");
+    image.bias = UINT64_MAX - 7;
+    rejects("invalid_init_layout");
+    image.bias = base;
+    words[base + 0x2252640] += 8;
+    rejects("unexpected_init_range");
+    words[base + 0x2252640] -= 8;
+    words[base + 0x2253310] = 0;
+    rejects("invalid_init_sentinel");
+    words[base + 0x2253310] = UINT64_MAX;
+    for (auto flags : {4, 7}) {
+        image.module.segments.front().flags = flags;
+        rejects("invalid_init_target");
+    }
+    image.module.segments.front().flags = 1;
+    for (auto pc : std::array<uint64_t, 4>{0, UINT64_MAX, base - 1, base + 0x1000}) {
+        words[base + 0x2253318] = pc;
+        rejects("invalid_init_target");
+    }
+    words.erase(base + 0x2253790);
+    rejects("init_table_read_denied");
+}
+
 int main() try {
+    init_tables();
     Module lib;
     lib.abi = 0x209;
     lib.soname = "libc.prx";

@@ -1,6 +1,7 @@
 #include "live.hpp"
 #include "services/atexit.hpp"
 #include "backing.hpp"
+#include "init.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/native_startup.hpp"
 #include "runtime/startup.hpp"
@@ -107,8 +108,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         return tree.read(name, 0, item->size);
     };
     prep.check();
-    const bool registration = mode == LiveMode::register_callbacks || mode == LiveMode::prepare_atexit;
-    auto plan = plan_typed(result.module, reader, profile(registration));
+    const bool initialize = mode == LiveMode::dt_init || mode == LiveMode::prepare_init;
+    const bool registration = initialize || mode == LiveMode::register_callbacks ||
+                              mode == LiveMode::prepare_atexit;
+    auto plan = plan_typed(result.module, reader, profile(registration, initialize));
     result.stage = "static_check";
     prep.check();
     auto blockers = startup_blockers(plan);
@@ -125,6 +128,15 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     result.stage = "mapping";
     map_main(*engine, plan.modules.front(), file, prep);
     prep.check();
+    if (initialize) {
+        const auto& image = plan.modules.front();
+        const auto& bss = image.module.segments.at(3);
+        const auto end = image.module.segments.back().vaddr;
+        const auto base = end & ~(page - 1);
+        require(bss.flags == 6 && bss.vaddr + bss.memsz <= end &&
+                bss.vaddr + bss.memsz > base, "invalid_bss_tail");
+        engine->map_tail(image.bias + base, bss.vaddr + bss.memsz - base);
+    }
     provider_data(*engine, tree, prep, registration);
     PreparedStartup startup;
     prep.check();
@@ -155,12 +167,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         }
     }
     require(report.relative == 2812 && report.eager == 5 && report.lazy == 406 &&
-            report.deferred == (registration ? 402 : 403) && startup.targets.at(first)->target == prefix.slot,
+            report.deferred == (initialize ? 398 : registration ? 402 : 403) && startup.targets.at(first)->target == prefix.slot,
             "unexpected_binding_set");
     prep.check();
     engine->map(callbacks, page, 5);
     engine->write(callbacks, std::array<uint8_t, 2>{0xcc, 0xcc});
-    engine->map(top - 2 * page, 2 * page, 6);
+    const auto stack_size = (initialize ? 64 : 2) * page;
+    engine->map(top - stack_size, stack_size, 6);
     auto fs = native_tls(*engine, plan, 0x60000000);
     startup.entry = native_entry(*engine, plan, file, std::array{result.module}, top,
                                  fs, callbacks, callbacks + 1);
@@ -187,6 +200,23 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         engine->write(first + 1, std::array<uint8_t, 1>{0xc3});
         startup.init_env = InitEnv{first, prefix.resume_pc};
     }
+    if (initialize) {
+        const auto& image = plan.modules.front();
+        const auto& text = image.module.segments.front();
+        require(text.flags == 1 && text.vaddr == 0, "unexpected_init_text");
+        DtInit init{image.bias + *image.module.init, startup.atexit->stop_pc + 5,
+                    image.bias + 0x62, image.bias, image.bias + text.filesz,
+                    verify_init_tables(image, engine->memory())};
+        for (size_t i = 0; i < constructor_nids.size(); ++i) {
+            const auto pc = service_base + 2 * i;
+            require(!startup.targets.contains(pc + 1) && startup.targets.contains(pc) &&
+                    startup.targets.at(pc)->symbol == std::string(constructor_nids[i]) + "#D#E",
+                    "unexpected_init_service");
+            engine->write(pc + 1, std::array<uint8_t, 1>{0xc3});
+            init.services.push_back(pc);
+        }
+        startup.dt_init = std::move(init);
+    }
     prep.check();
     result.stage = "ready";
     require(!engine->began_execution(), "unexpected_dispatch");
@@ -195,6 +225,15 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         return;
     }
     run_prepared(*engine, startup, result, prep.limits, prep.deadline);
+    if (initialize) {
+        report.verified = result.executed && result.dt_init_entered && result.dt_init_returned &&
+            result.reason == "dt_init_returned" && result.atexit_returns == 2 &&
+            result.constructors_returned == startup.dt_init->targets.size() &&
+            result.exit.state.rip == startup.dt_init->return_pc &&
+            result.exit.state.rsp == startup.entry.rsp - 40;
+        if (report.verified) result.stage = "dt_init";
+        return;
+    }
     if (registration) {
         report.verified = result.executed && result.init_env_returned && result.atexit_returns == 2 &&
             !result.callbacks_returned && result.reason == "before_dt_init" &&

@@ -50,6 +50,10 @@ void print(const ps5::runtime::LiveReport& report) {
               << R"(,"init_env_returned":)" << r.init_env_returned
               << R"(,"atexit_returns":)" << r.atexit_returns
               << R"(,"callbacks_returned":)" << r.callbacks_returned
+              << R"(,"dt_init_entered":)" << r.dt_init_entered
+              << R"(,"dt_init_returned":)" << r.dt_init_returned
+              << R"(,"constructors_returned":)" << r.constructors_returned
+              << R"(,"constructor_services":)" << r.constructor_services
               << R"(,"verified":)" << report.verified
               << R"(,"last_stage":)" << std::quoted(r.stage)
               << R"(,"reason":)" << std::quoted(reason)
@@ -77,11 +81,13 @@ int main(int argc, char** argv) {
     const std::string_view flag = argc == 3 ? argv[2] : "";
     if (flag == "--prepare") mode = LiveMode::prepare;
     else if (flag == "--prepare-atexit") mode = LiveMode::prepare_atexit;
+    else if (flag == "--prepare-dt-init") mode = LiveMode::prepare_init;
+    else if (flag == "--execute-dt-init") mode = LiveMode::dt_init;
     else if (flag == "--execute") mode = LiveMode::first_call;
     else if (flag == "--execute-init-env") mode = LiveMode::init_env;
     else if (flag == "--execute-atexit") mode = LiveMode::register_callbacks;
     else {
-        std::cerr << "usage: ps5_live IMAGE (--prepare|--prepare-atexit|--execute|--execute-init-env|--execute-atexit)\n";
+        std::cerr << "usage: ps5_live IMAGE (--prepare|--prepare-atexit|--execute|--execute-init-env|--execute-atexit|--prepare-dt-init|--execute-dt-init)\n";
         return 2;
     }
     bool execute = !preparation_only(mode);
@@ -97,7 +103,8 @@ int main(int argc, char** argv) {
         while (!done.stop_requested() && !interrupted) std::this_thread::sleep_for(1ms);
         if (interrupted) cancel.request_stop();
     });
-    auto report = ps5::runtime::live(argv[1], mode, {16, 5s, cancel.get_token()});
+    const unsigned budget = mode == LiveMode::dt_init ? 65536 : 16;
+    auto report = ps5::runtime::live(argv[1], mode, {budget, 5s, cancel.get_token()});
     print(report);
     return std::cout && report.unchanged == true &&
            (execute ? report.verified : report.result.reason == "prepared") ? 0 : 1;
