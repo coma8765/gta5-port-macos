@@ -1,4 +1,16 @@
-# Step 1B CPU comparison
+# CPU experiments
+
+## Serialized Unicorn diagnostics
+
+After building with Unicorn, run `python3 tests/cpu/serialized.py build` for the full comparison. The runner records the last completed stage and reason. Exit 77 indicates a blocked prerequisite. Exit 1 indicates a failed check. CTest covers smoke tests, fault controls and the report contract.
+
+* `build/ps5_serialized bench` runs the fixed workload in one context.
+* `build/ps5_serialized bench-pair` splits the same total work between two contexts with independent stacks and TLS. Each budget yield or service exit gives the other runnable context a turn. The switch count covers changes of guest context within ticks, summed across each 1,000-tick batch.
+* `build/ps5_serialized 42` replays scheduling seed 42. The full run covers seeds 0 through 99 and measures cancellation after both contexts have resumed and made progress.
+
+The diagnostic benchmark uses 16,384-instruction slices. The separate A/B session test deliberately uses two-instruction slices to force yields in tiny programs. See [integration evidence](../../docs/plan/ps5-macos-platform/STEP2.md) for the measured results.
+
+## Step 1B CPU comparison
 
 **Neither candidate qualifies for real input.** Keep Unicorn for single-threaded
 diagnostics. Test a backend with coherent guest atomics next, or serialize guest

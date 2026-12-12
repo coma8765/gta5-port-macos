@@ -54,6 +54,8 @@ struct Wrapper {
                     throw std::runtime_error("duplicate_record");
             }
             if (records.empty()) throw std::runtime_error("missing_records");
+        } else if (get<uint32_t>(file, 0) != 0x464c457f) {
+            throw std::runtime_error("unsupported_wrapper");
         }
     }
 
@@ -77,6 +79,51 @@ uint64_t translate(const Module& m, uint64_t addr, uint64_t size) {
     throw std::runtime_error("unbacked_address");
 }
 
+std::string string_at(Bytes strings, uint64_t index) {
+    if (index >= strings.size()) throw std::runtime_error("string_bounds");
+    auto name = strings.subspan(index, std::min<size_t>(256, strings.size() - index));
+    auto end = std::find(name.begin(), name.end(), 0);
+    if (end == name.end() || std::any_of(name.begin(), end, [](uint8_t c) {
+            return c < 0x20 || c > 0x7e;
+        }))
+        throw std::runtime_error("invalid_dynamic_string");
+    return std::string(name.begin(), end);
+}
+
+// No section headers required. A SysV hash has one chain per dynamic symbol.
+// For GNU hash, follow the final bucket to its end marker.
+size_t symbol_count(const Module& m, Bytes file, const std::map<uint64_t, uint64_t>& tags) {
+    constexpr size_t limit = 65536;
+    auto view = [&](uint64_t addr, uint64_t size) {
+        return range(file, translate(m, addr, size), size);
+    };
+    if (tags.contains(4)) {
+        auto addr = tags.at(4);
+        auto header = view(addr, 8);
+        auto buckets = get<uint32_t>(header, 0), count = get<uint32_t>(header, 4);
+        if (!buckets || buckets > limit || !count || count > limit)
+            throw std::runtime_error("invalid_hash");
+        view(addr, 8 + 4 * (buckets + count));
+        return count;
+    }
+    if (!tags.contains(0x6ffffef5)) throw std::runtime_error("missing_symbol_count");
+    auto addr = tags.at(0x6ffffef5);
+    auto header = view(addr, 16);
+    auto buckets = get<uint32_t>(header, 0), first = get<uint32_t>(header, 4);
+    auto bloom = get<uint32_t>(header, 8);
+    if (!buckets || buckets > limit || !first || first > limit || !bloom || bloom > limit)
+        throw std::runtime_error("invalid_gnu_hash");
+    addr += 16 + 8 * bloom;
+    auto table = view(addr, buckets * 4);
+    uint32_t last = 0;
+    for (size_t i = 0; i < table.size(); i += 4)
+        last = std::max(last, get<uint32_t>(table, i));
+    if (!last) return first;
+    for (size_t i = last; i >= first && i < limit; ++i)
+        if (get<uint32_t>(view(addr + 4 * (buckets + i - first), 4), 0) & 1) return i + 1;
+    throw std::runtime_error("invalid_gnu_hash");
+}
+
 void inventory(Module& m, Bytes file, Bytes dynamic) {
     if (dynamic.size() % 16 || dynamic.size() > 65536)
         throw std::runtime_error("invalid_dynamic");
@@ -94,28 +141,28 @@ void inventory(Module& m, Bytes file, Bytes dynamic) {
             throw std::runtime_error("missing_dynamic_tag");
         return range(file, translate(m, tags[address], tags[size]), tags[size]);
     };
-    if (!needed.empty()) {
-        auto strings = table(5, 10);
-        for (auto index : needed) {
-            if (index >= strings.size()) throw std::runtime_error("string_bounds");
-            auto name = strings.subspan(index, std::min<size_t>(256, strings.size() - index));
-            auto end = std::find(name.begin(), name.end(), 0);
-            if (end == name.end() || end == name.begin())
-                throw std::runtime_error("invalid_dependency");
-            std::string dep(name.begin(), end);
-            if (dep == "." || dep == ".." ||
-                dep.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_+.-") != dep.npos)
-                throw std::runtime_error("unsafe_dependency");
-            m.dependencies.push_back(dep);
-        }
+    m.bind_now = tags.contains(24) || (tags[30] & 8) || (tags[0x6ffffffb] & 1);
+    m.versioned = tags.contains(0x6ffffff0) || tags.contains(0x6ffffffc) || tags.contains(0x6ffffffe);
+    Bytes strings;
+    if (!needed.empty() || tags.contains(14) || tags.contains(6))
+        strings = table(5, 10);
+    if (tags.contains(14)) m.soname = string_at(strings, tags[14]);
+    for (auto index : needed) {
+        auto dep = string_at(strings, index);
+        if (dep.empty() || dep == "." || dep == ".." ||
+            dep.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_+.-") != dep.npos)
+            throw std::runtime_error("unsafe_dependency");
+        m.dependencies.push_back(dep);
     }
-    auto rela = [&](Bytes entries) {
+    auto rela = [&](Bytes entries, bool plt) {
         if (entries.size() % 24 || entries.size() > 24 * 65536)
             throw std::runtime_error("invalid_rela");
         for (size_t i = 0; i < entries.size(); i += 24) {
             auto target = get(entries, i);
             auto type = get<uint32_t>(entries, i+8);
             ++m.relocation_counts[type];
+            m.relocations.push_back({target, get<int64_t>(entries, i+16), type,
+                                     get<uint32_t>(entries, i+12), plt});
             if (type != 8) continue;
             if (get<uint32_t>(entries, i + 12) ||
                 !std::any_of(m.segments.begin(), m.segments.end(), [&](Segment seg) {
@@ -128,14 +175,32 @@ void inventory(Module& m, Bytes file, Bytes dynamic) {
     };
     if (tags.contains(7) || tags.contains(8)) {
         if (tags[9] != 24) throw std::runtime_error("invalid_rela_size");
-        rela(table(7, 8));
+        rela(table(7, 8), false);
     }
     if (tags.contains(23) || tags.contains(2)) {
         if (tags[20] != 7) throw std::runtime_error("unsupported_plt");
-        rela(table(23, 2));
+        rela(table(23, 2), true);
     }
     if (tags.contains(17) || tags.contains(36))
         throw std::runtime_error("unsupported_relocation_table");
+
+    // Retain the relocation inventory even if symbols cannot be interpreted.
+    // The mapping planner treats symbol_error as a startup blocker.
+    if (tags.contains(6)) {
+        try {
+            if (tags[11] != 24) throw std::runtime_error("invalid_syment");
+            auto count = symbol_count(m, file, tags);
+            auto symbols = range(file, translate(m, tags[6], count * 24), count * 24);
+            for (size_t i = 0; i < symbols.size(); i += 24) {
+                auto name = string_at(strings, get<uint32_t>(symbols, i));
+                m.symbols.push_back({name, get(symbols, i+8), get(symbols, i+16),
+                                     get<uint16_t>(symbols, i+6), symbols[i+4], symbols[i+5]});
+            }
+        } catch (const std::runtime_error& error) {
+            m.symbols.clear();
+            m.symbol_error = error.what();
+        }
+    }
 }
 }
 
@@ -143,9 +208,12 @@ Module inspect(Bytes file, bool main_program) {
     Wrapper wrapper(file);
     Bytes elf = wrapper.elf;
     auto type = get<uint16_t>(elf, 16);
+    // 0xfe18 was observed on nested libraries. Inventory only. The mapping
+    // planner requires ET_DYN before binding a dependency.
+    bool inventory_only = !main_program && type == 0xfe18;
     if (get<uint32_t>(elf, 0) != 0x464c457f || elf[4] != 2 || elf[5] != 1 ||
         elf[6] != 1 || get<uint16_t>(elf, 18) != 62 ||
-        (type != 2 && type != 3 && type != 0xfe10))
+        (type != 2 && type != 3 && type != 0xfe10 && !inventory_only))
         throw std::runtime_error("unsupported_elf");
     auto count = get<uint16_t>(elf, 56);
     if (!count || count > 256 || get<uint16_t>(elf, 54) != 56 ||
@@ -153,6 +221,7 @@ Module inspect(Bytes file, bool main_program) {
         throw std::runtime_error("invalid_phdr");
     auto headers = range(elf, get(elf, 32), count * 56);
     Module m;
+    m.abi = get<uint16_t>(elf, 7);
     m.entry = get(elf, 24);
     m.entry_size = file.size();
     m.elf_offset = wrapper.base;
@@ -167,7 +236,7 @@ Module inspect(Bytes file, bool main_program) {
         auto kind = get<uint32_t>(ph, 0);
         Segment seg{get(ph, 8), get(ph, 16), get(ph, 32), get(ph, 40), get<uint32_t>(ph, 4)};
         if (kind != 1 && kind != 2 && kind != 7) continue;
-        auto align = get(ph, 48);
+        auto align = seg.align = get(ph, 48);
         if (seg.memsz < seg.filesz || seg.memsz > (1ull << 30) ||
             seg.vaddr > (1ull << 47) - seg.memsz ||
             (align && (!std::has_single_bit(align) || seg.offset % align != seg.vaddr % align)))
@@ -190,10 +259,14 @@ Module inspect(Bytes file, bool main_program) {
     }
     if (m.segments.empty() || (main_program && !executable))
         throw std::runtime_error("invalid_entry");
-    if (m.tls && m.tls->filesz)
-        m.tls->offset = translate(m, m.tls->vaddr, m.tls->filesz);
-    if (dynamic)
-        inventory(m, file, range(file, translate(m, dynamic->vaddr, dynamic->filesz), dynamic->filesz));
+    auto physical = [&](Segment s) {
+        auto offset = translate(m, s.vaddr, s.filesz);
+        if (wrapper.records.empty() && offset - wrapper.base != s.offset)
+            throw std::runtime_error("segment_backing_mismatch");
+        return offset;
+    };
+    if (m.tls && m.tls->filesz) m.tls->offset = physical(*m.tls);
+    if (dynamic) inventory(m, file, range(file, physical(*dynamic), dynamic->filesz));
     return m;
 }
 }

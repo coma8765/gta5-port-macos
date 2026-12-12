@@ -1,6 +1,7 @@
 #pragma once
 #include "loader/module.hpp"
 #include <functional>
+#include <set>
 #include <string_view>
 
 namespace ps5::loader {
@@ -10,6 +11,9 @@ struct Mapping {
     Module module;
     uint64_t bias{};
     std::map<std::string, uint64_t> exports; // absolute guest addresses
+    std::set<std::string, std::less<>> functions; // validated STT_FUNC subset
+
+    std::optional<uint64_t> callable(std::string_view symbol) const;
 };
 struct Binding {
     std::string module, symbol, provider, reason;

@@ -13,8 +13,8 @@ if(TARGET ps5_unicorn AND EXISTS "${UNICORN_ROOT}/__init__.py")
     get_filename_component(unicorn_path "${UNICORN_ROOT}" DIRECTORY)
     add_test(NAME synthetic_startup COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/startup.py" "$<TARGET_FILE:ps5_startup>"
-        "${FIXTURE_DIR}" "${FIXTURE_LLVM}/llvm-readobj")
-    set_tests_properties(synthetic_startup PROPERTIES ENVIRONMENT "PYTHONPATH=${unicorn_path}" TIMEOUT 20)
+        "${FIXTURE_DIR}" "${FIXTURE_LLVM}/llvm-readobj" "$<TARGET_FILE:ps5_unicorn>")
+    set_tests_properties(synthetic_startup PROPERTIES ENVIRONMENT "PYTHONPATH=${unicorn_path}" TIMEOUT 20 SKIP_RETURN_CODE 77)
 elseif(PS5_CPU)
     message(WARNING "Synthetic execution requires the Unicorn 2.1.4 Python package. See README.md.")
 endif()
