@@ -18,7 +18,9 @@ struct Result {
     unsigned dispatches{};
     cpu::Exit exit{cpu::Reason::stopped, {}, {}};
     uint64_t elapsed_us{};
-    std::optional<uint64_t> caller_word;
+    // Selected function at a service boundary, required import at an unresolved call.
+    std::optional<loader::SymbolIdentity> target_identity;
+    std::optional<uint64_t> return_pc, caller_word;
 };
 
 // Trusted generated programs only. The synthetic ABI assumes a single plain
