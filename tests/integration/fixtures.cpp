@@ -144,4 +144,81 @@ Observation run_loaded(Fixture fixture, const content::Tree& app, const Bytes& l
         install(*engine, tls_base, tls->memsz, rw, contents(executable, *tls));
     return execute(*engine, fixture, main.bias + main.module.entry, target);
 }
+
+void run_read(const content::Tree& app, ReadCase scenario) {
+    using namespace loader;
+    constexpr uint64_t stub = 0x50000000;
+    constexpr uint8_t code[]{0xcc, 0x4c, 0x89, 0xd8, 0xc3}; // int3; mov %r11, %rax; ret
+    auto metadata = content::describe(app);
+    require(metadata.entry == "eboot.bin" && metadata.test_nids == std::vector<std::string>{"test.read"},
+            "expected read fixture");
+    auto entry_file = app.stat(metadata.entry);
+    require(entry_file && !entry_file->directory && entry_file->size <= 65536, "invalid C executable");
+    auto elf = app.read(metadata.entry, 0, entry_file->size);
+    LinkOptions options;
+    options.providers.push_back({{{}, 0, {}, SymbolKind::function, "fixture_read"},
+                                 ProviderSource::runtime, stub});
+    auto plan = plan_typed(metadata.entry, [&](std::string_view name) -> std::optional<Bytes> {
+        if (name == metadata.entry) return elf;
+        return std::nullopt;
+    }, options);
+    if (!plan.blockers.empty()) throw std::runtime_error(plan.blockers.front());
+    require(plan.modules.size() == 1 && plan.bindings.size() == 1, "unexpected C plan");
+    const auto& binding = plan.bindings.front();
+    require(binding.decision == BindingDecision::bound && binding.type == 6 &&
+            binding.required.kind == SymbolKind::function && binding.symbol == "fixture_read" &&
+            binding.selected && binding.selected->source == ProviderSource::runtime &&
+            binding.value == stub, "missing runtime read binding");
+
+    auto engine = cpu::unicorn();
+    const auto& main = plan.modules.front();
+    for (const auto& s : main.module.segments)
+        if (s.memsz) install(*engine, main.bias + s.vaddr, s.memsz, s.flags, contents(elf, s));
+    write_value(*engine, binding.target, binding.value);
+    install(*engine, stub, sizeof(code), rx, code);
+    engine->map(0x60000000, page, rw);
+    write_value(*engine, 0x60000fff, uint8_t{0x55});
+
+    const auto entry = main.bias + main.module.entry;
+    const auto stop = entry + 512; // C.S success label, after all five guest returns
+    const auto stack = Stack{}.pointer;
+    engine->map((stack & ~(page - 1)) - page, 2 * page, rw);
+    // C first tries handle - 2. The next complete run must reject both cancelled handles.
+    const uint64_t handle = scenario == ReadCase::cancel ? 7 : 9;
+    std::array threads{engine->create({.rip = entry, .rsp = stack, .rdi = handle}),
+                       engine->create({.rip = entry, .rsp = stack - page, .rdi = handle + 1})};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    // One quantum covers the guest instructions between consecutive service exits.
+    Session session(*engine, threads, 128, scenario == ReadCase::cancel ? 6 : 16, deadline);
+    if (scenario != ReadCase::unregistered) session.register_read({stub, stub + 1});
+    auto file = app.stat("input.bin");
+    require(file && !file->directory && file->size == 5, "invalid read input");
+    auto input = app.read("input.bin", 0, 5);
+    session.preopen(handle, input);
+    session.preopen(handle + 1, input);
+
+    for (unsigned i = 0; i < threads.size(); ++i) {
+        auto [thread, exit] = session.run_services(stop);
+        if (scenario == ReadCase::unregistered) {
+            require(exit.reason == cpu::Reason::fault && exit.detail == "unknown_service" &&
+                    exit.trap_pc == stub, "unregistered read dispatched");
+            return;
+        }
+        if (scenario == ReadCase::cancel) {
+            require(exit.reason == cpu::Reason::cancelled && exit.detail == "dispatch_limit" &&
+                    thread == threads[1] && session.switches() == 5, "expected cancellation");
+            for (auto sp : {stack, stack - page}) {
+                std::array<uint8_t, 3> prefix{};
+                engine->read(sp - 15, prefix);
+                require(prefix == std::array<uint8_t, 3>{'A', 'B', 'C'}, "missing read before cancel");
+            }
+            return;
+        }
+        require(exit.reason == cpu::Reason::stopped && exit.state.rip == stop &&
+                exit.state.rax == 42 && exit.state.rsp == stack - i * page &&
+                thread == threads[i], "C caller failed: " + exit.detail);
+        session.retire(thread);
+    }
+    require(session.ticks() == 12 && session.switches() == 11, "unexpected C call schedule");
+}
 }

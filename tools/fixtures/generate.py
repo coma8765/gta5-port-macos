@@ -17,32 +17,42 @@ def generate(root, tools):
     def run(name, *args):
         return subprocess.check_output([tools[name], *args], cwd=root, text=True)
 
-    for name in ("A", "B", "service"):
+    for name in ("A", "B", "C", "service"):
         run("clang", "-target", "x86_64-unknown-none-elf", "-c", HERE / (name + ".S"),
             "-o", name + ".o")
     run("ld.lld", "-Ttext=0x400000", "-o", "A.elf", "A.o")
     (root / "B").mkdir(exist_ok=True)
     run("ld.lld", "-shared", "-soname", "libfixture.so", "-o", "B/libfixture.so", "service.o")
     run("ld.lld", "-pie", "-o", "B.elf", "B.o", "B/libfixture.so")
+    run("ld.lld", "-shared", "-e", "_start", "-o", "C.elf", "C.o")
     run("llvm-objcopy", "-O", "binary", "-j", ".text", "B/libfixture.so", "service.bin")
     # Same implementation and SONAME, different dynamic export. Keep service.bin intact.
     run("clang", "-target", "x86_64-unknown-none-elf", "-Dfixture_error=wrong_export",
         "-c", HERE / "service.S", "-o", "wrong.o")
     run("ld.lld", "-shared", "-soname", "libfixture.so", "-o", "wrong.so", "wrong.o")
     expected = json.loads((HERE / "expected.json").read_text())
+    # C checks its own results and runs only through the mapped session.
+    expected["C"] = {"entry": 0x1280, "calls": ["test.read"]}
     outputs = ["service.bin", "B/libfixture.so", "wrong.so"]
     for name, spec in expected.items():
         elf = name + ".elf"
         info = run("llvm-readobj", "--file-headers", "--program-headers", "--relocations",
-                   "--needed-libs", elf)
+                   "--needed-libs", "--dyn-symbols", elf)
         checks = ["Format: elf64-x86-64", f"Entry: 0x{spec['entry']:X}\n", "Type: PT_LOAD"]
         if name == "B":
             checks.extend(["R_X86_64_RELATIVE", "Type: PT_TLS", "libfixture.so"])
+        if name == "C":
+            checks.extend(["R_X86_64_GLOB_DAT fixture_read 0x0", "Type: Function"])
+            if info.count("R_X86_64_") != 1:
+                raise ValueError(info)
         if not all(item in info for item in checks):
             raise ValueError(info)
         run("llvm-objcopy", "-O", "binary", "-j", ".text", elf, name + ".bin")
         app = root / name
         (app / "sce_sys").mkdir(parents=True, exist_ok=True)
+        if name == "C":
+            (app / "input.bin").write_bytes(b"ABCDE")
+            outputs.append("C/input.bin")
         (app / "sce_sys/param.json").write_text(json.dumps({"entry": "eboot.bin",
                                                             "test_nids": spec["calls"]}))
         data = (root / elf).read_bytes()

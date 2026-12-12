@@ -1,5 +1,6 @@
 #pragma once
 #include "ps5/cpu.hpp"
+#include "services/read.hpp"
 
 #include <optional>
 #include <vector>
@@ -27,6 +28,8 @@ class Session {
     cpu::Registers last_state{};
     unsigned changes{};
     unsigned elapsed{};
+    std::vector<Trap> read_traps;
+    services::Files files;
 
 public:
     Session(cpu::Engine&, std::span<const unsigned> threads, uint64_t quantum,
@@ -36,6 +39,9 @@ public:
     Session& operator=(const Session&) = delete;
 
     Event dispatch(std::span<const Trap> allowed = {}, uint64_t stop = 0);
+    void register_read(Trap);
+    void preopen(uint64_t handle, std::vector<uint8_t> data);
+    Event run_services(uint64_t stop = 0);
     void retire(unsigned thread);
     unsigned switches() const { return changes; }
     unsigned ticks() const { return elapsed; }
