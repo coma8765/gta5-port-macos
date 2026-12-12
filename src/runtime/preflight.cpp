@@ -223,7 +223,13 @@ void diagnostic(Json& j, const loader::Binding& b, BindingTables& tables) {
     } else j << "null";
 }
 
-void binding(Json& j, const loader::Binding& b, BindingTables& tables, bool compact) {
+enum class BindingFormat { full, compact, shared_addend };
+
+void addend(Json& j, const loader::Binding& b) {
+    j << R"("addend":)" << std::to_string(b.addend) << ",";
+}
+
+void binding(Json& j, const loader::Binding& b, BindingTables& tables, BindingFormat format) {
     j << R"({"module":)"; j.quote(b.module);
     j << R"(,"symbol":)"; j.quote(b.symbol);
     j << R"(,"provider":)"; j.quote(b.provider);
@@ -232,11 +238,12 @@ void binding(Json& j, const loader::Binding& b, BindingTables& tables, bool comp
         j << R"(,"target":null,"offset":)" << b.offset;
     else j << R"(,"target":)" << b.target;
     j << R"(,"type":)" << b.type
-      << R"(,"value":)" << b.value << R"(,"deferred":)" << (b.deferred ? "true" : "false")
-      << R"(,"addend":)" << std::to_string(b.addend) << ",";
-    if (compact) {
+      << R"(,"value":)" << b.value << R"(,"deferred":)" << (b.deferred ? "true" : "false") << ",";
+    if (format != BindingFormat::shared_addend) addend(j, b);
+    if (format != BindingFormat::full) {
         Json row;
         row << "{";
+        if (format == BindingFormat::shared_addend) addend(row, b);
         diagnostic(row, b, tables);
         row << "}";
         j << R"("diagnostic":)" << tables.diagnostics.intern(std::move(row));
@@ -246,7 +253,7 @@ void binding(Json& j, const loader::Binding& b, BindingTables& tables, bool comp
     j << "}";
 }
 
-void bindings(Json& j, const loader::Plan& plan, bool compact) {
+void bindings(Json& j, const loader::Plan& plan, BindingFormat format) {
     // Both lists index bindings in loader order, preserving repeated symbols
     // without duplicating records against the report size limit.
     BindingTables tables;
@@ -254,7 +261,7 @@ void bindings(Json& j, const loader::Plan& plan, bool compact) {
     size_t index = 0;
     j.array(plan.bindings, [&](const loader::Binding& b) {
         (b.deferred ? deferred : startup).push_back(index++);
-        binding(j, b, tables, compact);
+        binding(j, b, tables, format);
     });
     j << R"(,"required_identities":)"; tables.required.emit(j);
     j << R"(,"selected_providers":)"; tables.selected.emit(j);
@@ -263,7 +270,7 @@ void bindings(Json& j, const loader::Plan& plan, bool compact) {
     j.array(startup, [&](size_t i) { j << i; });
     j << R"(,"deferred_calls":)";
     j.array(deferred, [&](size_t i) { j << i; });
-    if (compact) {
+    if (format != BindingFormat::full) {
         j << R"(,"diagnostics":)";
         tables.diagnostics.emit(j);
     }
@@ -291,12 +298,16 @@ void check(Json& j, const content::Tree& tree, const std::string& entry) {
     j << R"(,"bindings":)";
     // Retry only the binding suffix, including the final document delimiter.
     const auto start = j.data.size();
-    try {
-        bindings(j, plan, false);
-    } catch (const ReportLimit&) {
-        j.data.resize(start);
-        bindings(j, plan, true);
+    for (auto format : {BindingFormat::full, BindingFormat::compact}) {
+        try {
+            bindings(j, plan, format);
+            return;
+        } catch (const ReportLimit&) {
+            j.data.resize(start);
+        }
     }
+    // Repeated addends can save enough space for long symbol names.
+    bindings(j, plan, BindingFormat::shared_addend);
 }
 }
 
