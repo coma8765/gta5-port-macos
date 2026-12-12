@@ -58,6 +58,6 @@ struct Plan {
 };
 Plan plan_typed(std::string entry, const Reader&, const LinkOptions&);
 Plan plan(std::string entry, const Reader&);
-// Legacy addresses can satisfy only unversioned ELF STT_NOTYPE non-call uses.
+// Legacy matches are diagnostic only. Use plan_typed for runtime bindings.
 Plan plan(std::string entry, const Reader&, const std::map<std::string, uint64_t>& services);
 }
