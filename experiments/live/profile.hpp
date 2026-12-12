@@ -1,5 +1,6 @@
 #pragma once
 #include "ps5/loader.hpp"
+#include "services/game_intent.hpp"
 
 namespace ps5::runtime::live_profile {
 inline constexpr uint64_t page = 4096, object = 0x61000000, guard = object + page;
@@ -10,7 +11,9 @@ inline constexpr uint64_t exit_trap = traps + 16;
 // No guest library initialization or TLS. Registration state belongs to Session.
 inline constexpr std::array constructor_nids{"1D0H2KNjshE", "8zTFvBIAIN8", "tsvEmnenz48", "YaHc3GS7y7g"};
 inline constexpr uint64_t service_base = traps + 32;
-inline loader::LinkOptions profile(bool register_callbacks = false, bool initialize = false) {
+inline constexpr uint64_t intent_trap = service_base + 2 * constructor_nids.size();
+inline loader::LinkOptions profile(bool register_callbacks = false, bool initialize = false,
+                                   bool intent = false) {
     using namespace loader;
     LinkOptions options;
     auto add = [&](std::string name, std::string module, std::string library,
@@ -21,8 +24,12 @@ inline loader::LinkOptions profile(bool register_callbacks = false, bool initial
     for (auto name : {"libSceAgcDriver", "libSceAgc", "libSceUserService",
                       "libSceNpUniversalDataSystem", "libSceNgs2", "libSceAudioOut",
                       "libSceSysmodule", "libSceSystemService", "libSceVideoOut",
-                      "libSceNpGameIntent", "libScePad", "libSceCommonDialog", "libSceRtc"})
+                      "libSceNpGameIntent", "libScePad", "libSceCommonDialog", "libSceRtc"}) {
         add(name, name, name);
+        if (intent && std::string_view(name) == "libSceNpGameIntent")
+            options.native_dependencies.back().exports.push_back(
+                {services::game_intent_nid, SymbolKind::function, intent_trap});
+    }
     add("libSceSaveData.native", "libSceSaveData_native", "libSceSaveData_native");
     add("libSceSaveDataDialog.native", "libSceSaveDataDialog", "libSceSaveDataDialog.native");
     add("libkernel", "libkernel", "libkernel", {{"f7uOxY9mM1U", SymbolKind::data, guard}});

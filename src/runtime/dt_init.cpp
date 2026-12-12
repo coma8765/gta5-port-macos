@@ -127,7 +127,42 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         throw std::runtime_error("invalid_main_frame");
     entered_main = true;
     while (!stopped(main.return_pc)) {
-        if (main_services == main.zero_fills.size() || !serve(regs.rsp)) return event;
+        if (main_services < main.zero_fills.size()) {
+            if (!serve(regs.rsp)) return event;
+            ++main_services;
+            continue;
+        }
+        if (!main.intent || returned_intent || event.exit.reason != cpu::Reason::service ||
+            event.exit.trap_pc != main.intent->trap_pc) return event;
+
+        const auto& site = *main.intent;
+        const auto& binding = *startup.targets.at(site.trap_pc);
+        const auto before = event.exit.state;
+        std::array<uint8_t, 8> slot{};
+        std::array<uint8_t, 2> stub{};
+        if (!services::game_intent_binding(binding, site.trap_pc) ||
+            before.fs != caller.fs || before.rsp != site.rsp || (before.rsp & 15) != 8 ||
+            before.rsp >= regs.rsp || before.rdi != site.parameter ||
+            stack_word(engine, before.rsp) != site.return_pc ||
+            !service_call(engine, init, site.return_pc, binding.target) ||
+            engine.memory().read(binding.target, slot) != cpu::CopyResult::ok ||
+            std::bit_cast<uint64_t>(slot) != site.trap_pc ||
+            engine.memory().read(site.trap_pc, stub) != cpu::CopyResult::ok ||
+            stub != std::array<uint8_t, 2>{0xcc, 0xc3})
+            throw std::runtime_error("invalid_game_intent_call");
+        if (cancel.stop_requested() || elapsed == max_ticks ||
+            std::chrono::steady_clock::now() >= deadline) return dispatch({}, site.return_pc);
+
+        const auto status = game_intent.initialize(engine.memory(), before.rdi);
+        engine.set_rax(event.thread, status);
+        last_state.rax = status;
+        event = dispatch({}, site.return_pc);
+        if (event.exit.reason != cpu::Reason::stopped) return event;
+        const auto& after = event.exit.state;
+        if (after.rip != site.return_pc || after.rsp != before.rsp + 8 ||
+            after.fs != caller.fs || after.rax != status)
+            throw std::runtime_error("invalid_game_intent_return");
+        returned_intent = true;
         ++main_services;
     }
     if (event.exit.state.rsp != caller.rsp) throw std::runtime_error("invalid_main_return");

@@ -8,7 +8,8 @@ int main() {
     cancelled.request_stop();
     for (auto mode : {LiveMode::prepare, LiveMode::prepare_atexit, LiveMode::first_call,
                       LiveMode::init_env, LiveMode::register_callbacks, LiveMode::prepare_init, LiveMode::dt_init,
-                      LiveMode::prepare_main, LiveMode::guest_main}) {
+                      LiveMode::prepare_main, LiveMode::guest_main,
+                      LiveMode::prepare_intent, LiveMode::game_intent}) {
         for (bool expired : {false, true}) {
             Limits limits;
             if (expired) limits.timeout = std::chrono::milliseconds::zero();

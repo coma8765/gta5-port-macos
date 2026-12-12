@@ -192,3 +192,47 @@ The generated test takes a separate path. Its main checks arguments, changes
 a guest marker and faults deliberately. The test also rejects a changed
 argument source and a call into writable storage, and checks that the budget
 does not restart at the end of DT_INIT.
+
+## Initialize game intent
+
+The opt-in `--prepare-game-intent` profile binds one additional function,
+leaving 397 deferred slots. `--execute-game-intent` continues on the same
+thread and budget as main. The earlier modes keep their original stops.
+
+### Evidence and limits
+
+The pinned caller passes a pointer in RDI to a 40-byte block containing a
+little-endian 64-bit size followed by 32 zero bytes. It saves EAX as a
+signed 32-bit status. Its negative and nonnegative branches converge before
+the next import, so reaching that import alone cannot establish success.
+The [fpPS4 declaration](https://github.com/red-prig/fpPS4/blob/04cefd43e6fddd1ab033e7980cd356d14c964905/src/np/ps4_libscenpgameintent.pas#L17-L21)
+independently matches the observed parameter layout.
+
+For null input before initialization, the model returns `0x80553804`
+and remains uninitialized. See the [obSCEne hardware report](https://github.com/project-oops/obSCEne/blob/de5efc406319ade18df00654025494804405a7fb/reports/hardware/report-20261018-gt-census.log#L820-L823)
+and [AnyPS5's account of the probe](https://github.com/boykopovar/AnyPS5/blob/2f808686237f1e1cdbc5b2ccee739d85bcaa114f/docs/dev/debt/libSceNpGameIntent.md).
+
+The supported non-null record initializes offline state owned by one session
+and returns zero without changing the record. This is a compatibility model.
+No independent hardware measurement of the valid call was available.
+Unreadable records, other sizes, nonzero reserved bytes and duplicate
+initialization stop locally. No shell, online service or intent delivery
+is implemented.
+
+### Verification
+
+Check the selected provider, import slot, guest trap, direct call through
+the PLT, argument pointer and stack frame before initialization. Validate
+the guest RET and status before counting a return. A generated guest checks
+both status values and exercises wrong-site, malformed-record and budget
+stops. Service tests check failed reads, initialization state and isolation.
+
+The live check requires the saved status to be zero, the record to remain
+unchanged and the next import to be `sceVideoOutOpen` (`Up36PTk687E#K#L`).
+Check its slot, caller PC, stack and four register arguments (255, 0, 0, 0).
+The video service stays unresolved.
+
+The qualified pinned run observed 144 constructor returns, 1,123 constructor
+service returns and three main service returns in 15,361 dispatches.
+The source digest matched after teardown. Generated workload timing exceeded
+the frame budget, so real-time performance remains unqualified.

@@ -1,5 +1,6 @@
 #include "runtime/bounded.hpp"
 #include "constructor_services.hpp"
+#include "services/game_intent.hpp"
 #include "runtime/generated_startup.hpp"
 
 #include <bit>
@@ -365,6 +366,32 @@ int main(int argc, char** argv) {
     init_env_checks();
     atexit_checks();
     constructor_service_checks();
+    {
+        auto intent_cpu = cpu::unicorn();
+        intent_cpu->map(0x2000, 4096, 6);
+        auto& memory = intent_cpu->memory();
+        services::GameIntent intent;
+        auto reject = [&](uint64_t address, std::string_view reason) {
+            try {
+                intent.initialize(memory, address);
+            } catch (const std::runtime_error& error) {
+                if (reason == error.what()) return;
+                throw;
+            }
+            throw std::runtime_error("unexpected game-intent success");
+        };
+        reject(0x3000 - 39, "game_intent_unreadable");
+        reject(0x2000, "unsupported_game_intent_parameters");
+        std::array<uint8_t, 40> record{}, after{};
+        record[0] = 40;
+        intent_cpu->write(0x2000, record);
+        if (intent.initialize(memory, 0) != 0x80553804u || intent.initialize(memory, 0x2000) ||
+            memory.read(0x2000, after) != cpu::CopyResult::ok || after != record)
+            throw std::runtime_error("game-intent state or parameter mutation");
+        reject(0x2000, "game_intent_already_initialized");
+        if (services::GameIntent{}.initialize(memory, 0x2000))
+            throw std::runtime_error("game-intent state leaked between sessions");
+    }
     boundary(first, service, "service_boundary", "one");
     auto other = options;
     other.providers.front().identity.module = "two";
