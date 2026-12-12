@@ -126,6 +126,76 @@ void mapping(Json& j, const loader::Mapping& image) {
     j << "}}";
 }
 
+string_view decision(loader::BindingDecision d) {
+    using D = loader::BindingDecision;
+    switch (d) {
+    case D::relative: return "relative";
+    case D::bound: return "bound";
+    case D::weak_zero: return "weak_zero";
+    case D::deferred: return "deferred";
+    case D::rejected: return "rejected";
+    }
+    throw std::runtime_error("invalid_binding_decision");
+}
+
+void identity(Json& j, const loader::SymbolIdentity& id) {
+    j << R"({"identifier":)";
+    if (id.identifier.empty()) j << "null";
+    else j.quote(id.identifier);
+    j << R"(,"module":)";
+    if (id.module) j.quote(*id.module);
+    else j << "null";
+    j << R"(,"abi":)";
+    if (id.abi) j << *id.abi;
+    else j << "null";
+    j << R"(,"version":)";
+    if (id.version) j.quote(*id.version);
+    else j << "null";
+    j << R"(,"kind":)";
+    switch (id.kind) {
+    case loader::SymbolKind::unknown: j << "null"; break;
+    case loader::SymbolKind::function: j.quote("function"); break;
+    case loader::SymbolKind::data: j.quote("data"); break;
+    }
+    j << "}";
+}
+
+void binding(Json& j, const loader::Binding& b) {
+    j << R"({"module":)"; j.quote(b.module);
+    j << R"(,"symbol":)"; j.quote(b.symbol);
+    j << R"(,"provider":)"; j.quote(b.provider);
+    j << R"(,"reason":)"; j.quote(b.reason);
+    j << R"(,"target":)" << b.target << R"(,"type":)" << b.type
+      << R"(,"value":)" << b.value << R"(,"deferred":)" << (b.deferred ? "true" : "false")
+      << R"(,"addend":)" << std::to_string(b.addend) << R"(,"decision":)";
+    j.quote(decision(b.decision));
+    j << R"(,"required":)";
+    if (b.type == 8) j << "null"; // Relative writes need no symbol.
+    else identity(j, b.required);
+    j << R"(,"selected":)";
+    if (b.selected) {
+        j << R"({"source":)";
+        j.quote(b.selected->source == loader::ProviderSource::guest ? "guest" : "runtime");
+        j << R"(,"address":)" << b.selected->address << R"(,"identity":)";
+        identity(j, b.selected->identity);
+        j << "}";
+    } else j << "null";
+
+    // Unknown qualifiers are evidence gaps for unresolved lookups, not
+    // additional constraints on successful unversioned ELF bindings.
+    std::vector<std::string> missing;
+    if (b.reason == "unresolved_symbol") {
+        missing.emplace_back("provider");
+        if (b.required.identifier.empty()) missing.emplace_back("identifier");
+        if (!b.required.module) missing.emplace_back("module");
+        if (!b.required.abi) missing.emplace_back("abi");
+        if (!b.required.version) missing.emplace_back("version");
+        if (b.required.kind == loader::SymbolKind::unknown) missing.emplace_back("kind");
+    }
+    j << R"(,"missing_evidence":)"; j.names(missing);
+    j << "}";
+}
+
 void check(Json& j, const content::Tree& tree, const std::string& entry) {
     uint64_t remaining = 256u << 20;
     auto plan = loader::plan(entry, [&](string_view path) -> std::optional<content::Bytes> {
@@ -145,14 +215,18 @@ void check(Json& j, const content::Tree& tree, const std::string& entry) {
     j.array(plan.modules, [&](auto& image) { mapping(j, image); });
     j << R"(,"initialization":)"; j.names(plan.initialization);
     j << R"(,"bindings":)";
+    // Both lists index bindings in loader order, preserving repeated symbols
+    // without duplicating records against the report size limit.
+    std::vector<size_t> startup, deferred;
+    size_t index = 0;
     j.array(plan.bindings, [&](const loader::Binding& b) {
-        j << R"({"module":)"; j.quote(b.module);
-        j << R"(,"symbol":)"; j.quote(b.symbol);
-        j << R"(,"provider":)"; j.quote(b.provider);
-        j << R"(,"reason":)"; j.quote(b.reason);
-        j << R"(,"target":)" << b.target << R"(,"type":)" << b.type
-          << R"(,"value":)" << b.value << R"(,"deferred":)" << (b.deferred ? "true" : "false") << "}";
+        (b.deferred ? deferred : startup).push_back(index++);
+        binding(j, b);
     });
+    j << R"(,"startup_writes":)";
+    j.array(startup, [&](size_t i) { j << i; });
+    j << R"(,"deferred_calls":)";
+    j.array(deferred, [&](size_t i) { j << i; });
 }
 }
 
