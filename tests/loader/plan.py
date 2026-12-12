@@ -55,7 +55,48 @@ def make_calls(root, llvm):
     """, "-pie", "-z", "now", "libfixture.so")
 
 
+def make_typed(root, llvm):
+    # One dynamic import at index 1, with no DT_NEEDED fallback.
+    flags = ("-pie", "-E", "--unresolved-symbols=ignore-all")
+    for mode in ("now", "lazy"):
+        assemble(root, llvm, mode, """
+            .text
+            .global _start
+            _start: ret
+            call work@PLT
+        """, *flags, "-z", mode)
+    assemble(root, llvm, "typed-strong", """
+        .text
+        .global _start
+        _start: ret
+        .type optional,@object
+        .data
+        .quad optional - 3, optional, optional + 3
+    """, *flags)
+
+    # LLD folds undefined weak references here. Change STB_GLOBAL to STB_WEAK
+    # after linking to retain all three R_X86_64_64 records.
+    weak = bytearray((root / "typed-strong").read_bytes())
+    shoff, = struct.unpack_from("<Q", weak, 40)
+    count, = struct.unpack_from("<H", weak, 60)
+    dynsym, = (struct.unpack_from("<Q", weak, h + 24)[0]
+               for h in range(shoff, shoff + 64 * count, 64)
+               if struct.unpack_from("<I", weak, h + 4)[0] == 11)
+    info = dynsym + 24 + 4
+    assert weak[info] == 0x11
+    weak[info] = 0x21
+    (root / "typed-weak").write_bytes(weak)
+
+    # Redirect just the negative-addend write. The writable LOAD ends at
+    # 0x33c8, and the ELF header is mapped read-only.
+    rela = weak.index(struct.pack("<QQq", 0x33b0, (1 << 32) | 1, -3))
+    for name, target in (("readonly", 0), ("cross-end", 0x33c1), ("overflow", 2**64 - 1)):
+        struct.pack_into("<Q", weak, rela, target)
+        (root / name).write_bytes(weak)
+
+
 def generate(root, llvm):
+    make_typed(root, llvm)
     calls = root / "calls"
     calls.mkdir()
     make_calls(calls, llvm)
