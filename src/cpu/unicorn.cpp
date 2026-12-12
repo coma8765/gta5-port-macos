@@ -2,8 +2,8 @@
 #include "vex.hpp"
 #include <unicorn/unicorn.h>
 
+#include <algorithm>
 #include <atomic>
-#include <cstring>
 #include <map>
 #include <sys/sysctl.h>
 #include <stdexcept>
@@ -89,6 +89,7 @@ class Unicorn final : public Engine {
     static void instruction(uc_engine* uc, uint64_t pc, uint32_t size, void* arg) {
         auto& self = *static_cast<Unicorn*>(arg);
         self.instruction_pc = pc;
+        self.saved_start.reset();
         if (self.checkpoint && pc == self.checkpoint) self.halt(Reason::stopped);
         else if (!self.remaining) self.halt(Reason::budget);
         else if (self.cancelled.load(std::memory_order_relaxed))
@@ -157,36 +158,41 @@ public:
 
     GuestMemory& memory() override { return checked; }
 
-    // One final BSS fragment shares a page with a no-access segment. Back
-    // only the valid bytes. Unicorn splits wide MMIO operations into words.
-    std::vector<uint8_t> tail;
-    uint64_t tail_base{};
+    // Check the original access before MMIO-style alignment or splitting.
+    // Unicorn still reports some vector stores as separate writes. Preserve
+    // up to one 64-byte operand across fragments of the same instruction.
+    uint64_t tail_end{};
+    std::array<uint8_t, 64> saved{};
+    std::optional<uint64_t> saved_start;
 
-    bool tail_access(uint64_t offset, unsigned width, const char* reason) {
-        if (width <= 8 && offset < tail.size() && width <= tail.size() - offset) return true;
-        if (!fault_address) fault_address = tail_base + offset;
-        halt(Reason::fault, reason);
-        return false;
+    static void tail_access(uc_engine* uc, uc_mem_type type, uint64_t address, int width,
+                            int64_t, void* arg) {
+        auto& self = *static_cast<Unicorn*>(arg);
+        // uc_emu_stop can finish the current store, including the valid
+        // prefix of a rejected operand. Snapshot that prefix first.
+        if (type == UC_MEM_WRITE && address < self.tail_end && !self.saved_start) {
+            const auto count = self.tail_end - address;
+            if (count > self.saved.size() ||
+                uc_mem_read(uc, address, self.saved.data(), count) != UC_ERR_OK) {
+                self.halt(Reason::fault, "tail_snapshot_failed");
+                return;
+            }
+            self.saved_start = address;
+        }
+        if (address < self.tail_end && uint64_t(width) <= self.tail_end - address) return;
+        if (!self.fault_address) self.fault_address = std::max(address, self.tail_end);
+        self.halt(Reason::fault, type == UC_MEM_WRITE ? "write_protected" : "read_protected");
     }
 
     void map_tail(uint64_t address, uint64_t size) override {
-        if (!tail.empty() || address % 4096 || address > UINT64_MAX - 4096 || !size || size >= 4096)
+        if (tail_end || address % 4096 || address > UINT64_MAX - 4096 || !size || size >= 4096)
             throw std::invalid_argument("invalid_tail");
-        tail_base = address;
-        tail.resize(size);
-        auto load = [](uc_engine*, uint64_t offset, unsigned width, void* arg) -> uint64_t {
-            auto& self = *static_cast<Unicorn*>(arg);
-            uint64_t value{};
-            if (self.tail_access(offset, width, "read_protected"))
-                std::memcpy(&value, self.tail.data() + offset, width);
-            return value;
-        };
-        auto store = [](uc_engine*, uint64_t offset, unsigned width, uint64_t value, void* arg) {
-            auto& self = *static_cast<Unicorn*>(arg);
-            if (self.tail_access(offset, width, "write_protected"))
-                std::memcpy(self.tail.data() + offset, &value, width);
-        };
-        check(uc_mmio_map(engine.get(), address, 4096, load, this, store, this));
+        tail_end = address + size;
+        check(uc_mem_map(engine.get(), address, 4096, UC_PROT_READ | UC_PROT_WRITE));
+        uc_hook hook;
+        check(uc_hook_add(engine.get(), &hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                          reinterpret_cast<void*>(tail_access), this,
+                          tail_end > saved.size() ? tail_end - saved.size() : 0, address + 4095));
         checked.record(address, size, 6);
     }
 
@@ -258,8 +264,11 @@ public:
         checkpoint = stop;
         reason = Reason::stopped;
         fault_address.reset();
+        saved_start.reset();
         detail = "";
         auto result = uc_emu_start(engine.get(), regs.rip, UINT64_MAX, 0, 0);
+        if (saved_start && fault_address)
+            check(uc_mem_write(engine.get(), *saved_start, saved.data(), tail_end - *saved_start));
         check(uc_context_save(engine.get(), context));
         regs = state();
         switch (result) {
