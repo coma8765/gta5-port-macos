@@ -33,6 +33,7 @@ struct Provider {
 };
 
 struct LinkOptions {
+    // Runtime offers only. Guest providers come from validated mapped exports.
     std::vector<Provider> providers;
     // Keyed by importing Mapping::name and ELF symbol index.
     std::map<std::pair<std::string, uint32_t>, SymbolIdentity> imports;
@@ -47,6 +48,7 @@ struct Binding {
     SymbolIdentity required;
     std::optional<Provider> selected;
     int64_t addend{};
+    uint64_t offset{}; // original r_offset, even when bias + offset overflows
     BindingDecision decision{BindingDecision::rejected};
 };
 struct Plan {
@@ -55,6 +57,5 @@ struct Plan {
     std::vector<std::string> initialization, blockers;
 };
 Plan plan_typed(std::string entry, const Reader&, const LinkOptions&);
-Plan plan(std::string entry, const Reader&,
-          const std::map<std::string, uint64_t>& services = {});
+Plan plan(std::string entry, const Reader&);
 }
