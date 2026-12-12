@@ -1,10 +1,12 @@
 # Step 2 integration evidence
 
-On 2026-12-12, the macOS 26.7.3 arm64 Release build with Apple Clang 21 and Unicorn 2.1.4 passed all 23 tests, including four opt-in private checks. A separate build without the private image and with `PS5_CPU=OFF` passed all 11 tests. The host runs included Metal. Restricted environments can skip hardware tests when cache queries or a Metal device are unavailable. The original Python startup test trapped under that restriction, so it now checks the signed worker first.
+On 2026-12-12, the macOS 26.7.3 arm64 Release build with Apple Clang 21 and Unicorn 2.1.4 passed all 25 tests, including four opt-in private checks. A separate build without the private image and with `PS5_CPU=OFF` passed all 12 tests. The host runs included Metal. Restricted environments can skip hardware tests when cache queries or a Metal device are unavailable. The original Python startup test trapped under that restriction, so it now checks the signed worker first.
 
 ## Content and preflight
 
-For each generated guest, the directory and image returned identical descriptors, listings, file bytes, SHA-256 hashes and process plans. The tests vary stream placement, order, filename and compression. They exercise malformed images, escaping symlinks, invalid metadata and traversal. The isolated content suite also passed with address and undefined behavior sanitizers.
+For each generated guest, the directory and image returned identical descriptors, listings, file bytes, SHA-256 hashes and process plans. The tests vary stream placement, order, filename and compression. They exercise malformed images, escaping symlinks, invalid metadata and traversal. The reader checks the active allocation bitmap, including system and root allocations. Flipping the allocation bit for the metadata cluster now fails with `exfat_free_cluster`. Zero-length empty directories and benign vendor extensions pass. Unknown critical secondary entries and truncated filenames still fail. The isolated content suite also passed with address and undefined behavior sanitizers.
+
+The `runtime.callable` regression substitutes an object for a function while preserving the provider name and symbol name. Both an eager ELF call in preflight and the synthetic B dispatcher reject the object with `incompatible_callable`. The dispatcher checks before creating an engine. The loader tests also cover missing strong references, present weak definitions and missing weak references with and without an addend.
 
 The [appendix](PLAN.md#appendix--first-private-compatibility-fixture) image matched its hash before and after the run. The read-only checks covered both boot checksums, all 2,899 PFSC blocks, the logical exFAT digest, 26 files, six directories, metadata and the canonical entry digest. All five loadable segments matched the backup at different physical offsets. Only the opt-in comparison test reads the backup.
 
@@ -22,15 +24,17 @@ Use `ps5run check` as described in the [build instructions](../../../README.md) 
 
 Raw and loader-backed A → B → A matched at each service exit with EAX 42, 13 and 42. B observed −22 after calling the library export. Replacing the export failed before CPU creation. A still passed after that failure.
 
-Serialized Unicorn passed seeds 0–99 with 200,000 locked increments per seed, payload 12,345 and distinct TLS values 101 and 102. The integrated run passed 20 cold launches (p95 17.44 ms) and 100 cancellations after loop progress (maximum 0.0056 ms from request to return). The synthetic tick benchmark includes budget yields and 64 service round trips. Peak memory was 5,423,104 bytes and the service-only batch took 46.98 µs.
+The CPU permission tests require the expected guest PC and fault class. Relaxed controls must reach an INT3 sentinel. The serialized report tests check schema fields for success, unavailable hosts, missing workers, worker failures and timeouts.
 
-| Batch after 100 warmups | p50 ms | p95 ms |
-| --- | ---: | ---: |
-| 1 | 11.083 | 12.228 |
-| 2 | 11.351 | 12.469 |
-| 3 | 11.403 | 12.464 |
+Serialized Unicorn passed seeds 0–99 with 200,000 locked increments per seed, payload 12,345 and distinct TLS values 101 and 102. The integrated run passed 20 cold launches (p95 30.19 ms) and 100 cancellations after both contexts resumed and made progress (maximum 0.00121 ms from cancellation request to return). The pair split the same fixed workload, including 64 service round trips. Peak memory for the pair was 5,455,872 bytes and the service-only batch took 42.95 µs.
 
-The worst integrated p95 exceeded the provisional 10 ms target. Isolated runs varied from 5.31 to 15.19 ms. Profiling showed instruction hooks and flag handling among the costs. Keep exact bounds and diagnostic-only status. Replay one seed with `build/ps5_serialized 42`.
+| Batch after 100 warmups | Single p50 / p95 ms | Pair p50 / p95 ms | Pair switches per 1,000 ticks |
+| --- | ---: | ---: | ---: |
+| 1 | 5.243 / 5.486 | 5.179 / 5.341 | 117,000 |
+| 2 | 5.293 / 5.484 | 5.176 / 5.314 | 117,000 |
+| 3 | 5.251 / 5.447 | 5.182 / 5.389 | 117,000 |
+
+The integrated retest ran without concurrent builds. A separate component run during development recorded worst p95 values of 15.12 ms for one context and 8.99 ms for two. The sampled pair run reached 14.26 ms. A three-second profile showed frequent Unicorn exit checks, flag computation and instruction hook calls. The unprofiled pair met the provisional 10 ms target in both runs. Variance precludes a speedup claim. Keep exact bounds and diagnostic-only status. Replay one seed with `build/ps5_serialized 42`.
 
 The separate Step 1 comparison again failed locked increments with parallel engines. Rosetta again failed TLS and code placement and lacks guest isolation. Neither mode qualifies for real input. No result here establishes real-game performance or complete host-call mediation.
 

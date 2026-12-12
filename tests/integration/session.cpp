@@ -47,27 +47,31 @@ Observation compare(const std::filesystem::path& root, Fixture fixture) {
     return loaded;
 }
 
-void reject_wrong_export(const std::filesystem::path& root) {
-    auto files = ps5::content::open_tree(root);
+void reject_export(const std::filesystem::path& root, const Bytes& wrong, std::string_view expected) {
     auto app = ps5::content::open_tree(root / "B");
-    auto wrong = read(*files, "wrong.so");
     try {
         run_loaded(Fixture::B, *app, wrong);
     } catch (const std::runtime_error& error) {
-        if (std::string_view(error.what()) == "missing fixture_error export") return;
+        if (std::string_view(error.what()) == expected) return;
         throw;
     }
-    throw std::runtime_error("accepted wrong.so as a provider of fixture_error");
+    throw std::runtime_error("accepted invalid library as a provider of fixture_error");
 }
 }
 
 int main(int argc, char** argv) try {
-    check(argc == 2, "expected synthetic fixture root");
+    check(argc == 2 || argc == 3, "expected synthetic fixture root");
     const std::filesystem::path root = argv[1];
+    if (argc == 3) {
+        auto provider = ps5::content::open_tree(argv[2]);
+        reject_export(root, read(*provider, "object.so"), "incompatible_callable");
+        return 0;
+    }
     auto first = compare(root, Fixture::A);
     compare(root, Fixture::B);
     check(compare(root, Fixture::A) == first, "session state leaked from B");
-    reject_wrong_export(root);
+    auto files = ps5::content::open_tree(root);
+    reject_export(root, read(*files, "wrong.so"), "missing fixture_error export");
     check(compare(root, Fixture::A) == first, "failed load contaminated next session");
     return 0;
 } catch (const std::runtime_error& error) {

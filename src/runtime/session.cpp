@@ -128,9 +128,10 @@ Observation run_loaded(Fixture fixture, const content::Tree& app, const Bytes& l
                 executable[24 + nid.size()] == 0, "wrapper service mismatch");
         const auto& lib = plan.modules.back();
         require(lib.name == dependency && lib.bias == 0x50000000, "unexpected fixture library");
-        auto symbol = lib.exports.find("fixture_error");
-        require(symbol != lib.exports.end(), "missing fixture_error export");
-        target = symbol->second;
+        require(lib.exports.contains("fixture_error"), "missing fixture_error export");
+        auto symbol = lib.callable("fixture_error");
+        require(symbol.has_value(), "incompatible_callable");
+        target = *symbol;
     }
     require(plan.bindings.size() == (b ? 1 : 0), "unexpected fixture relocation count");
     for (const auto& binding : plan.bindings)
