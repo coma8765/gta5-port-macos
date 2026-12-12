@@ -15,6 +15,8 @@ ctest --test-dir build --output-on-failure
 
 With the prerequisites installed, the default suite needs no network, game files or public captures. For an existing wheel installation set `-DUNICORN_ROOT=/path/to/site-packages/unicorn`. Use `-DPS5_CPU=OFF` for static inspection and GPU tests alone. A missing Unicorn package omits its tests. Check the configure output and CTest test list before interpreting a run.
 
+See [5A and 5B evidence](docs/plan/ps5-macos-platform/STEP5AB.md) for the import correlations, remaining private blockers and generated CPU qualification. Run the serialized experiment without concurrent builds or tests.
+
 ## Reproduce the experiments
 
 * **Fixtures** — `ctest --test-dir build -R fixture_digests -V` rebuilds in a fresh directory, checks ELF properties with llvm-readobj and compares every generated payload and manifest by SHA-256. See `build/fixtures/hashes.json`.

@@ -63,6 +63,7 @@ class Unicorn final : public Engine {
     bool started{};
     Clock::time_point deadline;
     uint64_t remaining{}, instruction_pc{};
+    std::optional<uint64_t> fault_address;
     Reason reason{};
     const char* detail = "";
 
@@ -105,6 +106,11 @@ class Unicorn final : public Engine {
         static_cast<Unicorn*>(arg)->halt(Reason::fault, "unsupported_syscall");
     }
 
+    static bool invalid_access(uc_engine*, uc_mem_type, uint64_t address, int, int64_t, void* arg) {
+        static_cast<Unicorn*>(arg)->fault_address = address;
+        return false; // Never map or retry an access from the fault handler.
+    }
+
     Registers state() const {
         auto read = [&](int id) {
             uint64_t value{};
@@ -129,6 +135,8 @@ public:
         uc_hook hook;
         check(uc_hook_add(raw, &hook, UC_HOOK_CODE, reinterpret_cast<void*>(instruction), this, 1, 0));
         check(uc_hook_add(raw, &hook, UC_HOOK_INTR, reinterpret_cast<void*>(interrupt), this, 1, 0));
+        check(uc_hook_add(raw, &hook, UC_HOOK_MEM_INVALID,
+                          reinterpret_cast<void*>(invalid_access), this, 1, 0));
         for (int op : {UC_X86_INS_SYSCALL, UC_X86_INS_SYSENTER})
             check(uc_hook_add(raw, &hook, UC_HOOK_INSN, reinterpret_cast<void*>(syscall), this, 1, 0, op));
         initial = snapshot();
@@ -180,22 +188,26 @@ public:
         deadline = limit;
         remaining = budget;
         reason = Reason::stopped;
+        fault_address.reset();
         detail = "";
         auto result = uc_emu_start(engine.get(), regs.rip, stop ? stop : UINT64_MAX, 0, 0);
         check(uc_context_save(engine.get(), context));
         regs = state();
         switch (result) {
         case UC_ERR_OK: break;
-        case UC_ERR_READ_UNMAPPED: return {Reason::fault, regs, "read_unmapped"};
-        case UC_ERR_READ_PROT: return {Reason::fault, regs, "read_protected"};
-        case UC_ERR_WRITE_PROT: return {Reason::fault, regs, "write_protected"};
-        case UC_ERR_FETCH_PROT: return {Reason::fault, regs, "execute_protected"};
+        case UC_ERR_READ_UNMAPPED: return {Reason::fault, regs, "read_unmapped", 0, fault_address};
+        case UC_ERR_WRITE_UNMAPPED: return {Reason::fault, regs, "write_unmapped", 0, fault_address};
+        case UC_ERR_FETCH_UNMAPPED: return {Reason::fault, regs, "execute_unmapped", 0, fault_address};
+        case UC_ERR_READ_PROT: return {Reason::fault, regs, "read_protected", 0, fault_address};
+        case UC_ERR_WRITE_PROT: return {Reason::fault, regs, "write_protected", 0, fault_address};
+        case UC_ERR_FETCH_PROT: return {Reason::fault, regs, "execute_protected", 0, fault_address};
         case UC_ERR_INSN_INVALID: return {Reason::fault, regs, "invalid_instruction"};
         default: return {Reason::fault, regs, uc_strerror(result)};
         }
         if (reason == Reason::stopped && (!stop || regs.rip != stop))
             return {Reason::fault, regs, "unexpected_halt"};
-        return {reason, regs, detail, reason == Reason::service ? instruction_pc : 0};
+        return {reason, regs, detail,
+                reason == Reason::service || reason == Reason::fault ? instruction_pc : 0};
     }
 
     bool began_execution() const override { return started; }

@@ -128,13 +128,17 @@ void inventory(Module& m, Bytes file, Bytes dynamic) {
     if (dynamic.size() % 16 || dynamic.size() > 65536)
         throw std::runtime_error("invalid_dynamic");
     std::map<uint64_t, uint64_t> tags;
-    std::vector<uint64_t> needed;
+    std::vector<size_t> needed;
     for (size_t i = 0; ; i += 16) {
         if (i == dynamic.size()) throw std::runtime_error("unterminated_dynamic");
         auto tag = get(dynamic, i), value = get(dynamic, i + 8);
         if (!tag) break;
-        if (tag == 1) needed.push_back(value);
-        else tags[tag] = value;
+        if (tag == 1) needed.push_back(i);
+        else {
+            if ((tag == 12 || tag == 25 || tag == 27 || tag == 32 || tag == 33) && tags.contains(tag))
+                throw std::runtime_error("duplicate_initializer_tag");
+            tags[tag] = value;
+        }
     }
     auto table = [&](int address, int size) {
         if (!tags.contains(address) || !tags.contains(size))
@@ -144,18 +148,51 @@ void inventory(Module& m, Bytes file, Bytes dynamic) {
     // DT_INIT, DT_INIT_ARRAY and DT_PREINIT_ARRAY (including size tags).
     m.has_initializers = tags.contains(12) || tags.contains(25) || tags.contains(27) ||
                          tags.contains(32) || tags.contains(33);
+    // DT_INIT is a code address. DT_INIT_ARRAY is a range of pointers
+    // whose final values can only be checked after applying relocations.
+    if (tags.contains(12)) {
+        m.init = tags.at(12);
+        if (!std::any_of(m.segments.begin(), m.segments.end(), [&](const Segment& s) {
+                return (s.flags & 1) && *m.init >= s.vaddr && *m.init - s.vaddr < s.filesz;
+            }))
+            throw std::runtime_error("invalid_initializer");
+    }
+    if (tags.contains(25) != tags.contains(27))
+        throw std::runtime_error("missing_initializer_tag");
+    if (tags.contains(25) && tags.at(27)) {
+        m.init_array = tags.at(25);
+        m.init_array_size = tags.at(27);
+        if (m.init_array_size % 8 || m.init_array_size > 65536 ||
+            !std::any_of(m.segments.begin(), m.segments.end(), [&](const Segment& s) {
+                return (s.flags & 4) && *m.init_array >= s.vaddr && s.memsz >= m.init_array_size &&
+                       *m.init_array - s.vaddr <= s.memsz - m.init_array_size;
+            }))
+            throw std::runtime_error("invalid_initializer_array");
+    }
+    m.unsupported_preinit = tags.contains(32) != tags.contains(33) || (tags.contains(33) && tags.at(33));
     m.bind_now = tags.contains(24) || (tags[30] & 8) || (tags[0x6ffffffb] & 1);
     m.versioned = tags.contains(0x6ffffff0) || tags.contains(0x6ffffffc) || tags.contains(0x6ffffffe);
     Bytes strings;
     if (!needed.empty() || tags.contains(14) || tags.contains(6))
         strings = table(5, 10);
     if (tags.contains(14)) m.soname = string_at(strings, tags[14]);
-    for (auto index : needed) {
-        auto dep = string_at(strings, index);
+    for (auto offset : needed) {
+        auto dep = string_at(strings, get(dynamic, offset + 8));
         if (dep.empty() || dep == "." || dep == ".." ||
             dep.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_+.-") != dep.npos)
             throw std::runtime_error("unsafe_dependency");
         m.dependencies.push_back(dep);
+        // Observed DT_NEEDED / module / library triples. Preserve only
+        // single-letter ID correlations and raw middle bits. Neither tag
+        // adjacency nor the encoding establishes a binding or a version.
+        if (m.elf_type == 0xfe10 && dynamic.size() - offset >= 48 &&
+            get(dynamic, offset + 16) == 0x61000045 && get(dynamic, offset + 32) == 0x61000049) {
+            auto mod = get(dynamic, offset + 24), lib = get(dynamic, offset + 40);
+            if ((mod >> 48) < 26 && (lib >> 48) < 26) {
+                std::string suffix{'#', char('A' + (lib >> 48)), '#', char('A' + (mod >> 48))};
+                m.import_hints.emplace(dep, ImportHint{suffix, uint16_t(mod >> 32), uint16_t(lib >> 32)});
+            }
+        }
     }
     auto rela = [&](Bytes entries, bool plt) {
         if (entries.size() % 24 || entries.size() > 24 * 65536)

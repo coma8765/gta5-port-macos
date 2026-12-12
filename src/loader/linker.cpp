@@ -91,6 +91,8 @@ std::string requirements(const Mapping& image, const Import& use,
     id.identifier = sym.name;
     id.abi = image.module.abi;
     id.kind = use.called ? SymbolKind::function : kind(sym);
+    if (use.called) b.kind_evidence = "JUMP_SLOT";
+    else if (id.kind != SymbolKind::unknown) b.kind_evidence = "st_info";
     if (use.called && kind(sym) == SymbolKind::data) return "incompatible_callable";
 
     if (!use.qualifiers) return {};
@@ -98,8 +100,10 @@ std::string requirements(const Mapping& image, const Import& use,
     id.module = extra.module;
     id.version = extra.version;
     if (extra.abi && extra.abi != id.abi) return "abi_mismatch";
-    if (id.kind == SymbolKind::unknown) id.kind = extra.kind;
-    else if (extra.kind != SymbolKind::unknown && extra.kind != id.kind)
+    if (id.kind == SymbolKind::unknown) {
+        id.kind = extra.kind;
+        if (id.kind != SymbolKind::unknown) b.kind_evidence = "import_descriptor";
+    } else if (extra.kind != SymbolKind::unknown && extra.kind != id.kind)
         return incompatible(id.kind);
     return {};
 }
@@ -196,6 +200,17 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
         return "legacy_provider_untyped";
     if (!conflict.empty()) return conflict;
     if (offers != providers->end()) {
+        // Native console imports need independent constraints. A candidate's
+        // own descriptor cannot supply missing requirements for its lookup.
+        if (!sym.section && (m.elf_type == 0xfe10 || m.module_kind == "self")) {
+            const auto& need = b.required;
+            if (!need.module || need.module->empty() || !need.version || need.version->empty() ||
+                need.kind == SymbolKind::unknown) {
+                b.deferred = r.type == 7 && r.plt && !m.bind_now;
+                if (b.deferred) b.decision = BindingDecision::deferred;
+                return "insufficient_import_evidence";
+            }
+        }
         std::span<const Offer> candidates = offers->second;
         // STV_PROTECTED binds locally only for references in the defining image.
         if (sym.section && visibility == 3) {
@@ -238,6 +253,7 @@ void link(Plan& plan, const LinkOptions& options, const LegacyServices& services
             Binding b;
             b.module = image.name;
             b.type = r.type;
+            b.symbol_index = r.symbol;
             b.reason = resolve(image, imports, valid ? &providers : nullptr, services, r, b);
             if (b.reason.empty() || b.deferred) {
                 auto next = writes.lower_bound(b.target);

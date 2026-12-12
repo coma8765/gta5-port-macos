@@ -27,6 +27,23 @@ int main(int argc, char** argv) try {
                         backup.begin() + b.offset))
             throw std::runtime_error("segment_backing_mismatch");
     }
+    // Check the diagnostic correlation independently of the linker's
+    // selected scope. A matching prefix is never a complete symbol match.
+    auto candidate = ps5::loader::inspect(file("sce_module/libc.prx"), false);
+    unsigned partial = 0, absent = 0;
+    for (const auto& r : actual.relocations) {
+        if (r.type != 1 && r.type != 6) continue;
+        const auto& name = actual.symbols.at(r.symbol).name;
+        unsigned matches = 0;
+        for (const auto& symbol : candidate.symbols) {
+            if (!symbol.section) continue;
+            if (symbol.name == name) throw std::runtime_error("unexpected_full_match");
+            if (symbol.name.starts_with(name.substr(0, 11))) ++matches;
+        }
+        if (matches == 1 && name.ends_with("#D#E")) ++partial;
+        if (!matches && name.ends_with("#C#D")) ++absent;
+    }
+    if (partial != 4 || absent != 1) throw std::runtime_error("candidate_correlation_changed");
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

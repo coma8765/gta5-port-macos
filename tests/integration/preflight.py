@@ -49,11 +49,22 @@ def check(source):
         else:
             require("diagnostic" not in b, "missing diagnostics table")
         require(type(b["addend"]) is int and -(1 << 63) <= b["addend"] < (1 << 63), "signed addend")
+        if b["deferred"]:
+            require(b["policy"] == "stop_before_use" and b["type"] == 7
+                    and b["decision"] == "deferred", "unsafe deferred call")
+        else:
+            require("policy" not in b, "deferred policy on eager write")
         if b["type"] == 8:
             require(b["decision"] == "relative" and b["required"] is None and b["selected"] is None
                     and b["missing_evidence"] is None, "relative identity")
         elif b["reason"] == "unresolved_symbol":
             identity = doc["required_identities"][b["required"]]
+            require(identity["symbol_index"] > 0 and identity["evidence"]["identifier"] == "dynsym"
+                    and identity["evidence"]["abi"] == "e_ident", "symbol provenance")
+            require({k for k, v in identity["evidence"].items() if v is None}
+                    == {k for k in identity["evidence"] if identity[k] is None}, "identity evidence")
+            if b["deferred"]:
+                require(identity["evidence"]["kind"] == "JUMP_SLOT", "callability evidence")
             require(identity["identifier"] == b["symbol"] and b["symbol"]
                     and b["selected"] is None and not b["provider"], "unresolved provider")
             unknown = {k for k in ("module", "abi", "version", "kind") if identity[k] is None}
@@ -63,6 +74,15 @@ def check(source):
         require(dict(counts) == module["relocation_counts"], "incomplete bindings")
         require({c["dependency"] for c in module["candidates"]} == set(module["dependencies"]),
                 "incomplete dependency decisions")
+        require([d["dependency"] for d in module["dependency_requirements"]] == module["dependencies"],
+                "incomplete dependency requirements")
+        for dep in module["dependency_requirements"]:
+            if dep["selected_module"] is None:
+                require(dep["tls"] is None and dep["initializers"] is None, "guessed dependency state")
+            else:
+                mapped = next(m for m in doc["modules"] if m["name"] == dep["selected_module"])
+                require(dep["tls"] == (mapped["tls"] is not None)
+                        and dep["initializers"] == mapped["initializers"], "dependency startup state")
         for candidate in module["candidates"]:
             if candidate["selected"]:
                 require(not candidate["reason"] and candidate["path"] in names, "unmapped selection")
@@ -94,8 +114,19 @@ def appendix(source):
         for key, value in fields.items():
             require(main[key] == value, f"appendix {key}")
         require(len(main["segments"]) == 5 and len(main["dependencies"]) == 17, "appendix layout")
+        require(all(d["selected_module"] is None and d["required_exports"] is None
+                    for d in main["dependency_requirements"]), "unsupported dependency attribution")
         require(len(doc["modules"]) == 1 and not any(c["selected"] for c in main["candidates"]),
                 "rejected dependency in graph")
+        require(main["initializers"] == {"init": 16, "init_array": None, "init_array_size": 0},
+                "main initializer metadata")
+        groups = {d["dependency"]: d["unverified_tag_correlation"]["bindings"]
+                  for d in main["dependency_requirements"]}
+        require(sorted(i for group in groups.values() for i in group) ==
+                [i for i, b in enumerate(doc["bindings"]) if b["type"] != 8], "suffix partition")
+        require({dep: sum(i in doc["startup_writes"] for i in group)
+                 for dep, group in groups.items() if set(group).intersection(doc["startup_writes"])}
+                == {"libkernel.prx": 1, "libc.prx": 4}, "unexpected eager correlations")
         candidates = {c["path"]: c for c in main["candidates"]}
         require(Counter(c["reason"] for c in candidates.values()) == {
             "missing_dependency": 14, "unsupported_wrapper": 2, "unsupported_library_type": 1
@@ -103,6 +134,11 @@ def appendix(source):
         require(doc["reason"] == "eboot.bin:unsupported_wrapper:fakelib/libSceAgcDriver.sprx",
                 "first blocker")
         libc = candidates["sce_module/libc.prx"]
+        observed = libc["observed_startup"]
+        require(observed["tls"] and observed["initializers"]["init"] is not None and
+                observed["unsupported_preinit"] and
+                all(c["observed_startup"] is None for c in candidates.values() if c != libc),
+                "rejected startup metadata")
         require(libc["soname"] == "libc.prx" and libc["exports"] == 2922 and
                 libc["dependencies"] == ["libkernel.prx", "libSceLibcInternal.prx", "libSceSysmodule.prx"],
                 "candidate inventory")

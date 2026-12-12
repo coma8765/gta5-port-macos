@@ -63,6 +63,30 @@ class SerializedReport(unittest.TestCase):
             self.assertNotIn("timing", report)
             json.dumps(report, allow_nan=False)
 
+    def test_qualification_gate(self):
+        config = dict(version="2.1.4", build="Release", page_size=16384, compiler="test")
+        for status, expected in (("run", "pass"), ("notrun", "blocked"), ("fail", "fail")):
+            def controls(command, **kwargs):
+                rows = "".join(f'<testcase name="{name}" status="{status}"/>'
+                               for name in serialized.CONTROLS)
+                command[-1].write_text(f"<testsuite>{rows}</testsuite>")
+                return subprocess.CompletedProcess(command, int(status == "fail"))
+
+            with self.subTest(status=status), patch("platform.machine", return_value="arm64"), \
+                    patch("platform.mac_ver", return_value=("26", (), "")), \
+                    patch("subprocess.check_output", return_value=json.dumps(config)), \
+                    patch("subprocess.run", side_effect=controls), \
+                    patch("serialized.measure", return_value=dict(status="pass", reason="ok",
+                          baseline={"worst_p95_ms": 17}, benchmark={"worst_p95_ms": 8})) as measure:
+                report = serialized.qualify(Path("build"))
+                self.assertEqual(report["status"], expected)
+                self.assertFalse(report["private_eligible"])
+                if expected == "pass":
+                    self.assertEqual(report["real_time"], "over_budget")
+                else:
+                    measure.assert_not_called()
+                    self.assertNotIn("real_time", report)
+
     def test_invalid_timing(self):
         for value in (-1, float("nan"), float("inf"), False):
             for field in ("p50_ms", "p95_ms", "service_batch_us"):
