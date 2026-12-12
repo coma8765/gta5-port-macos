@@ -3,7 +3,7 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     target_link_libraries(native_boundary_test PRIVATE ps5_runtime)
     ps5_sign_cpu(native_boundary_test)
     add_test(NAME runtime.native_boundary COMMAND "${Python3_EXECUTABLE}" -B
-        "${PROJECT_SOURCE_DIR}/tests/cpu/native.py" "$<TARGET_FILE:native_boundary_test>" "${FIXTURE_LLVM}")
+        "${PROJECT_SOURCE_DIR}/tests/cpu/native.py" "$<TARGET_FILE:native_boundary_test>" "${FIXTURE_LLVM}" --libc)
     set_tests_properties(runtime.native_boundary PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77)
 
     add_executable(live_backing_test tests/runtime/live_backing.cpp)
