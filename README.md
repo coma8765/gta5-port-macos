@@ -1,6 +1,6 @@
 # PS5 platform experiments for macOS
 
-The [platform plan](docs/plan/ps5-macos-platform/PLAN.md) now has a read-only application tree, a static process planner, a synthetic Unicorn runtime and offline Metal tests. Only generated guests execute. The private compatibility fixture remains blocked.
+The [platform plan](docs/plan/ps5-macos-platform/PLAN.md) now has a read-only application tree, a static process planner, a synthetic Unicorn runtime and generated Metal frames. Only generated guests execute. The private compatibility fixture remains blocked.
 
 ## Build and test
 
@@ -73,7 +73,7 @@ Static lookup alone cannot establish how guest code uses a pointer. The CPU-enab
 * **Session** runs one or more guest contexts in round-robin order on one Unicorn engine. It enforces a deadline and dispatch limit, rejects workloads requiring parallel execution, and accepts only registered single-byte INT3 sites with the expected resume PC. The tests compare independent raw and mapped A → B → A runs with a fresh engine per session. The one-page segments, service targets and two-instruction quantum belong to the test harness.
 * **Service memory** uses `cpu::GuestMemory` while execution is paused. Reads and writes check the entire range against guest permissions before copying. Empty copies succeed. The read handler advances the session’s virtual file cursor only after a successful copy. Loader initialization and diagnostics retain privileged engine access.
 * **Synthetic read** — `ctest --test-dir build -R runtime.read -V` runs [C](tools/fixtures/C.S) from a directory and a nested image. Two serialized contexts call `fixture_read` through a relocated GOT slot. The test ABI passes a virtual handle in RDI, destination in R11 and length in RAX. The INT3 stub moves the result from R11 to RAX and executes RET. The caller checks its stack, exact bytes, short read, EOF, invalid handle (−9) and failed copy (−14). Restart rejects the cancelled session’s handles. Only the test harness registers this stub and preopens `input.bin`. PS5 service compatibility remains unverified.
-* **Graphics** verifies the C1 structure separately from the synthetic draw. The [offscreen Metal test](experiments/gpu/README.md#synthetic-fragment-test) translates one literal move into an RGB multiplier and checks two blended frames, clear colors and fence order. Full shader translation, backend selection and live graphics remain open.
+* **Graphics** verifies the C1 structure separately from the synthetic draw. The [offscreen Metal test](experiments/gpu/README.md#synthetic-fragment-test) translates one literal move into an RGB multiplier and checks two blended frames, clear colors and fence order. The [generated guest demo](experiments/gpu/README.md#generated-guest-frames) checks two guest submissions and optionally presents both frames with `build/experiments/gpu/gpu_frames build/draw --present`. Full shader translation, backend selection and live graphics remain open.
 
 See the [integration evidence](docs/plan/ps5-macos-platform/STEP2.md) for results and remaining blockers.
 

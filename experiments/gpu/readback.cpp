@@ -1,0 +1,43 @@
+#include "readback.hpp"
+#include <cstdlib>
+#include <iostream>
+
+using namespace ps5::gpu;
+
+int render(const Triangle& state, float gain, unsigned side, std::span<uint8_t> clear,
+           std::span<uint8_t> frame);
+
+int check_draw(const Triangle& state, float gain, Pixel top_left,
+               Pixel top_right, Pixel bottom_left, Readback& frame) {
+    constexpr unsigned side = 32;
+    Readback clear{};
+    if (int rc = render(state, gain, side, clear, frame)) return rc;
+
+    // Top-left right triangle. Skip the diagonal to avoid edge tie rules.
+    constexpr Pixel background{20, 40, 60, 255};
+    unsigned interior = 0;
+    for (unsigned y = 0; y < side; ++y) {
+        for (unsigned x = 0; x < side; ++x) {
+            bool inside = x + y + 1 < side;
+            Pixel expected = background;
+            if (inside) {
+                ++interior;
+                expected = x >= side/2 ? top_right : y >= side/2 ? bottom_left : top_left;
+            }
+            for (unsigned c = 0; c < 4; ++c) {
+                auto i = (side*y+x)*4+c;
+                if (clear[i] != background[c] || (x+y+1 != side &&
+                    std::abs(frame[i] - expected[c]) > (inside ? 1 : 0))) {
+                    std::cerr << "pixel_mismatch gain=" << gain << " x=" << x
+                              << " y=" << y << " channel=" << c
+                              << " clear=" << int(clear[i]) << " frame=" << int(frame[i])
+                              << " expected=" << expected[c] << '\n';
+                    return 1;
+                }
+            }
+        }
+    }
+    std::cout << "synthetic Metal RGBA8 clear=" << side*side << " interior=" << interior
+              << " fence=" << state.fence << " gain=" << gain << '\n';
+    return 0;
+}
