@@ -3,6 +3,7 @@
 #include "services/init_env.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
@@ -38,7 +39,7 @@ void Session::register_init_env(const PreparedStartup& startup) {
     init_env = {pc, it->second->target, ret};
 }
 
-Event Session::run_entry(std::span<const Trap> allowed) {
+Event Session::run_init_env(std::span<const Trap> allowed) {
     auto event = dispatch(allowed);
     if (!init_env || returned || event.exit.reason != cpu::Reason::service ||
         event.exit.trap_pc != init_env->pc) return event;
@@ -62,7 +63,92 @@ Event Session::run_entry(std::span<const Trap> allowed) {
         after.fs != before.fs || after.rax != before.rax || after.rdi != before.rdi ||
         after.rsi != before.rsi || after.r11 != before.r11) return reject();
     returned = true;
-    return dispatch(allowed);
+    return event;
+}
+
+Event Session::run_entry(std::span<const Trap> allowed, const PreparedStartup& startup) {
+    const auto* site = startup.atexit ? &*startup.atexit : nullptr;
+    uint64_t slot{};
+    if (site) {
+        auto it = startup.targets.find(site->trap_pc);
+        if (runnable.size() != 1 || !site->trap_pc || site->trap_pc > (1ull << 47) - services::atexit_stub.size() ||
+            !site->stop_pc || site->calls.empty() || (site->normal_exit && !site->landing) ||
+            it == startup.targets.end() || !it->second ||
+            !services::atexit_binding(*it->second, site->trap_pc))
+            throw std::invalid_argument("invalid_atexit_binding");
+        auto next_trap = startup.targets.upper_bound(site->trap_pc);
+        if (next_trap != startup.targets.end() &&
+            next_trap->first < site->trap_pc + services::atexit_stub.size())
+            throw std::invalid_argument("atexit_trap_collision");
+        slot = it->second->target;
+    }
+    if (init_env) {
+        auto first = run_init_env(allowed);
+        if (!returned) return first;
+    }
+    if (!site) return dispatch(allowed);
+
+    auto event = dispatch(allowed, site->stop_pc);
+    auto reject = [&](const char* reason) {
+        engine.cancel();
+        event.exit.reason = cpu::Reason::fault;
+        event.exit.detail = reason;
+        return event;
+    };
+    while (event.exit.reason == cpu::Reason::service && event.exit.trap_pc == site->trap_pc) {
+        if (registrations >= site->calls.size()) return reject("unexpected_atexit_call");
+        const auto [ret, callback] = site->calls[registrations];
+        const auto before = event.exit.state;
+        if (!ret || ret >= (1ull << 47) || callback >= (1ull << 47) ||
+            startup.targets.contains(ret) || (ret >= site->trap_pc && ret - site->trap_pc < services::atexit_stub.size()) ||
+            !services::atexit_call(engine.memory(), before, slot, ret, callback))
+            return reject("invalid_atexit_call");
+
+        const auto status = handlers.add(callback, site->allocation_limit);
+        engine.set_r11(event.thread, status);
+        event = dispatch({}, ret);
+        if (event.exit.reason != cpu::Reason::stopped) return event;
+        const auto& after = event.exit.state;
+        if (after.rip != ret || after.rsp != before.rsp + 8 || after.fs != before.fs ||
+            after.rax != status) return reject("invalid_atexit_return");
+        ++registrations;
+        if (ret == site->stop_pc) break;
+        event = dispatch(allowed, site->stop_pc);
+    }
+    if (event.exit.reason != cpu::Reason::stopped) return event;
+    if (event.exit.state.rip != site->stop_pc || registrations != site->calls.size())
+        return reject("incomplete_atexit_sequence");
+    if (site->normal_exit) return finish_exit(event, *site);
+    event.exit.detail = "before_dt_init";
+    return event;
+}
+
+// Generated normal exit only. Keep the original session budget and TLS.
+// Each callback gets a fresh context and a checked guest return slot.
+Event Session::finish_exit(Event event, const AtexitSite& site) {
+    const auto sp = event.exit.state.rsp, fs = event.exit.state.fs;
+    auto landing = std::bit_cast<std::array<uint8_t, 8>>(site.landing);
+    while (handlers.size()) {
+        if (elapsed == max_ticks || Clock::now() >= deadline)
+            return dispatch({}, site.landing);
+        const auto callback = handlers.take_last();
+        if (callback == site.guard) {
+            event.exit.detail = "guarded_exit_callback";
+            return event;
+        }
+        if (callback == site.landing || sp < 8 || sp % 16 ||
+            engine.memory().write(sp - 8, landing) != cpu::CopyResult::ok)
+            throw std::runtime_error("invalid_exit_frame");
+        runnable.front() = engine.create({callback, sp - 8, fs});
+        event = dispatch({}, site.landing);
+        if (event.exit.reason != cpu::Reason::stopped) return event;
+        const auto& after = event.exit.state;
+        if (after.rip != site.landing || after.rsp != sp || after.fs != fs)
+            throw std::runtime_error("invalid_callback_return");
+        ++invoked;
+    }
+    event.exit.detail = "normal_exit";
+    return event;
 }
 
 void Session::preopen(uint64_t handle, std::vector<uint8_t> data) {

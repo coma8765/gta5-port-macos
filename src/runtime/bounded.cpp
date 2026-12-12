@@ -43,9 +43,9 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         Session session(engine, std::array{thread}, 4, limits.max_dispatches - result.dispatches,
                         deadline);
         try {
-            if (!result.in_initializer && startup.init_env) {
-                session.register_init_env(startup);
-                result.exit = session.run_entry(traps).exit;
+            if (!result.in_initializer && (startup.init_env || startup.atexit)) {
+                if (startup.init_env) session.register_init_env(startup);
+                result.exit = session.run_entry(traps, startup).exit;
             } else {
                 result.exit = session.dispatch(traps, stop).exit;
             }
@@ -53,6 +53,8 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             result.exit = {cpu::Reason::fault, {}, error.what()};
         }
         result.init_env_returned = session.init_env_returned();
+        result.atexit_returns = session.atexit_returns();
+        result.callbacks_run = session.callbacks_run();
         result.dispatches += session.ticks();
         result.executed = engine.began_execution();
         if (result.executed) result.stage = result.in_initializer ? "initializer" : "execution";

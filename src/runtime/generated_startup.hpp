@@ -14,6 +14,17 @@ struct InitEnv {
     uint64_t trap_pc, return_pc;
 };
 
+// Verified CALL continuations and their permitted callback addresses.
+// Normal exit is only qualified for generated guests with a return landing.
+struct AtexitSite {
+    uint64_t trap_pc;
+    std::vector<std::pair<uint64_t, uint64_t>> calls;
+    uint64_t stop_pc;
+    bool normal_exit{};
+    uint64_t landing{}, guard{};
+    size_t allocation_limit{64};
+};
+
 // The loader plan must outlive the prepared startup and its dispatch.
 struct PreparedStartup {
     cpu::Registers entry;
@@ -21,6 +32,7 @@ struct PreparedStartup {
     uint64_t landing{};
     std::map<uint64_t, const loader::Binding*> targets;
     std::optional<InitEnv> init_env;
+    std::optional<AtexitSite> atexit;
 };
 
 // Apply a checked plan to already mapped modules. The owner must separately
