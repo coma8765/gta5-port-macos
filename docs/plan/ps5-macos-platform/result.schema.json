@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Step 1 experiment result",
+  "type": "object",
+  "required": ["schema_version", "track", "status", "reason", "last_stage"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "track": {"type": "string", "minLength": 1},
+    "status": {"enum": ["pass", "fail", "blocked"]},
+    "reason": {"type": "string", "minLength": 1},
+    "last_stage": {"type": "string", "minLength": 1}
+  }
+}
