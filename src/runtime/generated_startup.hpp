@@ -1,12 +1,26 @@
 #pragma once
 #include "ps5/cpu.hpp"
-#include <map>
-#include <vector>
+#include "ps5/loader.hpp"
 
 namespace ps5::runtime {
+// The loader plan must outlive the prepared startup and its dispatch.
+struct PreparedStartup {
+    cpu::Registers entry;
+    std::vector<uint64_t> constructors;
+    uint64_t landing{};
+    std::map<uint64_t, const loader::Binding*> targets;
+};
+
+// Apply a checked plan to already mapped modules. The owner must separately
+// verify backing storage and ABI for every runtime data provider it admits.
+void relocate(cpu::Engine&, const loader::Plan&, PreparedStartup&,
+              std::span<const uint64_t> verified_data = {});
+
 // Generated ELF qualification only. Supply a fresh engine and immutable inputs.
-// Discard the engine on failure. No private ABI, service or lazy binding support.
+// Discard the engine on failure. No private ABI or service emulation.
 using GeneratedImages = std::map<std::string, std::vector<uint8_t>, std::less<>>;
+PreparedStartup prepare_generated(cpu::Engine&, const loader::Plan&, const GeneratedImages&,
+                                  std::span<const std::string> argv);
 unsigned start_generated(cpu::Engine&, const GeneratedImages&, std::span<const std::string> argv,
                          std::chrono::steady_clock::time_point deadline);
 }

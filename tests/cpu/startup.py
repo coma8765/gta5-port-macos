@@ -58,6 +58,47 @@ with tempfile.TemporaryDirectory() as scratch:
         .section .tbss,"awT",@nobits
         .zero 4
     """, "-pie", "-Ttext=0x2000", "first.so")
+    # A dependency DT_INIT writes TLS before the main array. The entry
+    # verifies those effects and the shared process ABI before its lazy call.
+    assemble(root, llvm, "bounded", """
+        .text
+        .global _start
+        _start:
+            cmpq %rsp, %rdi
+            jne fail
+            cmpq $1, (%rdi)
+            jne fail
+            call *lookup@GOTPCREL(%rip)
+            cmp $42, %eax
+            jne fail
+            pushq $123
+            jmp invoke
+        fail: ud2
+        second:
+            cmpl $5, %fs:4
+            jne fail
+            movl $42, %fs:4
+            ret
+        .org 256
+        invoke: call work@PLT
+            ud2
+        .section .init_array,"aw",@init_array
+        .quad second
+        .section .tdata,"awT",@progbits
+        .long 3
+        .section .tbss,"awT",@nobits
+        .zero 4
+    """, "-pie", "-E", "-Ttext=0x2000", "first.so", "-z", "lazy",
+        "--unresolved-symbols=ignore-all")
+    library(root, llvm, "early.so", """
+        .text
+        .global first, lookup
+        .type first,@function
+        first: call early@PLT
+            ud2
+        .type lookup,@function
+        lookup: ret
+    """, "-init", "first", "-soname", "first.so", "-z", "lazy")
     assemble(root, llvm, "invalid", """
         .text
         .global _start

@@ -14,6 +14,7 @@ struct Limits {
 
 struct Result {
     bool executed{};
+    bool in_initializer{};
     std::string stage{"preflight"}, module, target, reason;
     unsigned dispatches{};
     cpu::Exit exit{cpu::Reason::stopped, {}, {}};
@@ -23,8 +24,12 @@ struct Result {
     std::optional<uint64_t> return_pc, caller_word;
 };
 
-// Trusted generated programs only. The synthetic ABI assumes a single plain
-// ELF with no initializers or TLS. Never route external CLI inputs here.
+struct PreparedStartup;
+// One dispatch budget and absolute deadline cover all constructors and entry.
+void run_prepared(cpu::Engine&, const PreparedStartup&, Result&, Limits,
+                  std::chrono::steady_clock::time_point deadline);
+
+// Trusted generated ELF programs only. Never route external CLI inputs here.
 Result run_generated(std::string entry, const loader::Reader&, const loader::LinkOptions&,
                      Limits = {});
 }
