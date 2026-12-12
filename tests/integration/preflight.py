@@ -155,6 +155,11 @@ if __name__ == "__main__":
                     and binding["target"] >= spec["bias"] and binding["value"] == binding["target"] + 8,
                     "relative write")
 
+    # Only the synthetic execution harness registers the read provider.
+    doc = check(root / "C")
+    require(doc["blockers"] == ["eboot.bin:unresolved_symbol:6:fixture_read", "backend_unqualified"]
+            and not doc["selected_providers"], "fixture read leaked into static preflight")
+
     require(report("inspect", root / "absent", 1)["status"] == "fail", "missing input")
     if len(sys.argv) == 4:
         appendix(Path(sys.argv[3]))

@@ -18,6 +18,29 @@ Session::Session(cpu::Engine& engine, std::span<const unsigned> threads, uint64_
         throw std::invalid_argument("duplicate_thread");
 }
 
+void Session::register_read(Trap trap) {
+    if (std::any_of(read_traps.begin(), read_traps.end(),
+                    [&](Trap existing) { return existing.pc == trap.pc; }))
+        throw std::invalid_argument("duplicate_trap");
+    read_traps.push_back(trap);
+}
+
+void Session::preopen(uint64_t handle, std::vector<uint8_t> data) {
+    files.preopen(handle, std::move(data));
+}
+
+Event Session::run_services(uint64_t stop) {
+    for (;;) {
+        auto event = dispatch(read_traps, stop);
+        if (event.exit.reason != cpu::Reason::service) return event;
+        // Synthetic read ABI only. The guest stub moves R11 to RAX and executes RET.
+        const auto& args = event.exit.state;
+        auto result = files.read(engine.memory(), args.rdi, args.r11, args.rax);
+        engine.set_r11(event.thread, static_cast<uint64_t>(result));
+        last_state.r11 = static_cast<uint64_t>(result);
+    }
+}
+
 void Session::retire(unsigned thread) {
     auto it = std::find(runnable.begin(), runnable.end(), thread);
     if (it == runnable.end()) throw std::invalid_argument("unknown_thread");

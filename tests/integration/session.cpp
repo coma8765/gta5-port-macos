@@ -122,35 +122,24 @@ void dispatch_controls() {
     throw std::runtime_error("accepted parallel execution");
 }
 
-// In-memory file double for the service boundary. Commit the cursor only after copy-out.
-struct File {
-    std::array<uint8_t, 5> bytes{10, 11, 12, 13, 14};
-    size_t position = 1;
-
-    ps5::cpu::CopyResult read(ps5::cpu::GuestMemory& memory, uint64_t address) {
-        auto remaining = std::span(bytes).subspan(position);
-        auto result = memory.write(address, remaining);
-        if (result == ps5::cpu::CopyResult::ok) position += remaining.size();
-        return result;
-    }
-};
-
 void rejected_copy() {
     using namespace ps5::cpu;
     auto engine = unicorn();
     constexpr uint64_t page = 4096;
     engine->map(page, page, 6);
-    File file;
+    ps5::services::Files files;
+    files.preopen(7, {10, 11, 12, 13, 14});
     auto& memory = engine->memory();
-    check(file.read(memory, 2 * page - 2) == CopyResult::unmapped && file.position == 1,
-          "gap advanced file");
+    check(files.read(memory, 7, UINT64_MAX, 0) == 0, "empty read");
+    check(files.read(memory, 7, page, 1) == 1, "first byte");
+    check(files.read(memory, 7, UINT64_MAX, 4) == -14, "overflow");
+    check(files.read(memory, 7, 2 * page - 2, 4) == -14, "gap");
     engine->map(2 * page, page, 4);
-    check(file.read(memory, 2 * page - 2) == CopyResult::protected_access && file.position == 1,
-          "read-only page advanced file");
+    check(files.read(memory, 7, 2 * page - 2, 4) == -14, "read-only page");
     std::array<uint8_t, 4> bytes{};
     check(memory.read(2 * page - 2, bytes) == CopyResult::ok &&
           bytes == std::array<uint8_t, 4>{}, "partial file copy");
-    check(file.read(memory, page) == CopyResult::ok && file.position == 5 &&
+    check(files.read(memory, 7, page, UINT64_MAX) == 4 &&
           memory.read(page, bytes) == CopyResult::ok &&
           bytes == std::array<uint8_t, 4>{11, 12, 13, 14}, "file retry");
 }
@@ -204,6 +193,17 @@ void reject_export(const std::filesystem::path& root, const Bytes& wrong, std::s
 }
 
 int main(int argc, char** argv) try {
+    if (argc == 4 && std::string_view(argv[2]) == "--read") {
+        auto directory = ps5::content::open_tree(std::filesystem::path(argv[1]) / "C");
+        auto image = ps5::content::open_tree(argv[3]);
+        auto before = compare(argv[1], Fixture::A);
+        run_read(*directory, ReadCase::complete);
+        run_read(*image, ReadCase::cancel);
+        run_read(*image, ReadCase::complete);
+        run_read(*directory, ReadCase::unregistered);
+        check(compare(argv[1], Fixture::A) == before, "C contaminated next session");
+        return 0;
+    }
     check(argc == 2 || argc == 3, "expected synthetic fixture root");
     const std::filesystem::path root = argv[1];
     if (argc == 3) {

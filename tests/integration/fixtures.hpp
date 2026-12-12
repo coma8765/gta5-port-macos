@@ -19,6 +19,8 @@ struct Observation {
 };
 
 using Bytes = std::vector<uint8_t>;
+enum class ReadCase { complete, cancel, unregistered };
+void run_read(const content::Tree&, ReadCase);
 Observation run_raw(Fixture, const Bytes& text, const Bytes& service_text);
 Observation run_loaded(Fixture, const content::Tree& app, const Bytes& library);
 }
