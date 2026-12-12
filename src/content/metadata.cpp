@@ -1,0 +1,179 @@
+#include "internal.hpp"
+
+#include <charconv>
+#include <map>
+
+namespace ps5::content {
+namespace {
+[[noreturn]] void invalid() { throw std::runtime_error("invalid_metadata"); }
+
+struct Value {
+    char kind = 0;
+    std::string text;
+    std::map<std::string, Value, std::less<>> object;
+    std::vector<Value> array;
+
+    const Value* get(std::string_view key) const {
+        if (kind != '{') invalid();
+        auto it = object.find(key);
+        return it == object.end() ? nullptr : &it->second;
+    }
+    const std::string& string() const {
+        if (kind != '"' || text.empty() || text.find('\0') != text.npos) invalid();
+        return text;
+    }
+    std::string field(std::string_view key, std::string fallback = {}) const {
+        auto child = get(key);
+        return child ? child->string() : fallback;
+    }
+};
+
+// Bounded param.json reader. Reject duplicate keys after decoding escapes,
+// including when one spelling of an entry path is hidden behind a Unicode escape.
+class Parser {
+    std::string_view in;
+    size_t nodes = 0;
+
+    char pop() {
+        if (in.empty()) invalid();
+        char c = in.front();
+        in.remove_prefix(1);
+        return c;
+    }
+    bool take(std::string_view s) {
+        if (!in.starts_with(s)) return false;
+        in.remove_prefix(s.size());
+        return true;
+    }
+    void space() {
+        while (!in.empty() && std::string_view(" \r\n\t").find(in.front()) != in.npos) pop();
+    }
+    void digits() {
+        size_t n = in.find_first_not_of("0123456789");
+        if (!n) invalid();
+        in.remove_prefix(std::min(n, in.size()));
+    }
+    unsigned hex() {
+        auto s = in.substr(0, 4);
+        unsigned n;
+        if (s.size() != 4 || std::from_chars(s.data(), s.data()+4, n, 16).ptr != s.data()+4)
+            invalid();
+        in.remove_prefix(4);
+        return n;
+    }
+    std::string string() {
+        if (pop() != '"') invalid();
+        std::string out;
+        while (!take("\"")) {
+            unsigned char c = pop();
+            if (c < 32) invalid();
+            if (c == '\\') {
+                if (take("u")) {
+                    auto code = hex();
+                    if (code >= 0xd800 && code <= 0xdfff) {
+                        if (code > 0xdbff || !take("\\u")) invalid();
+                        auto low = hex();
+                        if (low < 0xdc00 || low > 0xdfff) invalid();
+                        code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
+                    }
+                    detail::utf8(out, code);
+                } else {
+                    auto i = std::string_view("\"\\/bfnrt").find(pop());
+                    if (i == in.npos) invalid();
+                    out += "\"\\/\b\f\n\r\t"[i];
+                }
+            } else if (c < 128) {
+                out += char(c);
+            } else {
+                if (c < 0xc2 || c > 0xf4) invalid();
+                int count = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+                unsigned code = c & (63 >> count);
+                for (int i = 0; i < count; ++i) {
+                    unsigned char next = pop();
+                    if ((next & 0xc0) != 0x80) invalid();
+                    code = (code << 6) | (next & 63);
+                }
+                if ((count == 2 && code < 0x800) || (count == 3 && code < 0x10000) ||
+                    (code >= 0xd800 && code <= 0xdfff) || code > 0x10ffff) invalid();
+                detail::utf8(out, code);
+            }
+        }
+        return out;
+    }
+    Value value(unsigned depth) {
+        space();
+        if (depth > 32 || ++nodes > 16384 || in.empty()) invalid();
+        Value result;
+        result.kind = in.front();
+        if (take("{")) {
+            space();
+            if (take("}")) return result;
+            do {
+                space();
+                auto key = string();
+                space();
+                if (!take(":") || !result.object.emplace(key, value(depth+1)).second) invalid();
+                space();
+            } while (take(","));
+            if (!take("}")) invalid();
+        } else if (take("[")) {
+            space();
+            if (take("]")) return result;
+            do {
+                result.array.push_back(value(depth+1));
+                space();
+            } while (take(","));
+            if (!take("]")) invalid();
+        } else if (result.kind == '"') {
+            result.text = string();
+        } else if (!take("true") && !take("false") && !take("null")) {
+            take("-");
+            if (!take("0")) digits();
+            if (take(".")) digits();
+            if (take("e") || take("E")) {
+                if (!take("+")) take("-");
+                digits();
+            }
+        }
+        return result;
+    }
+public:
+    explicit Parser(std::string_view bytes) : in(bytes) {}
+    Value parse() {
+        take("\xef\xbb\xbf");
+        auto result = value(0);
+        space();
+        if (!in.empty()) invalid();
+        return result;
+    }
+};
+}
+
+Application describe(const Tree& tree) {
+    constexpr std::string_view path = "sce_sys/param.json";
+    auto info = tree.stat(path);
+    if (!info) throw std::runtime_error("missing_metadata");
+    if (info->directory || !info->size || info->size > (1 << 20)) invalid();
+    auto raw = tree.read(path, 0, info->size);
+    auto data = Parser({reinterpret_cast<const char*>(raw.data()), raw.size()}).parse();
+    Application app;
+    app.entry = data.field("entry", "eboot.bin");
+    app.title_id = data.field("titleId");
+    app.version = data.field("contentVersion");
+    if (auto localized = data.get("localizedParameters")) {
+        auto language = localized->field("defaultLanguage");
+        auto selected = localized->get(language);
+        if (language.empty() || !selected || !selected->get("titleName")) invalid();
+        app.title = selected->field("titleName");
+    }
+    if (auto nids = data.get("test_nids")) {
+        if (nids->kind != '[') invalid();
+        for (const auto& nid : nids->array) app.test_nids.push_back(nid.string());
+    }
+    detail::validate(app.entry);
+    auto entry = tree.stat(app.entry);
+    if (!entry) throw std::runtime_error("missing_entry");
+    if (entry->directory || !entry->size) throw std::runtime_error("invalid_entry");
+    return app;
+}
+}
