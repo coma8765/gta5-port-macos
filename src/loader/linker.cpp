@@ -108,12 +108,13 @@ std::string requirements(const Mapping& image, const Import& use,
     return {};
 }
 
-std::string select(std::span<const Offer> offers, const Import& use, Binding& b) {
+std::string select(std::span<const Offer> offers, const Import& use, bool native_import, Binding& b) {
     if (offers.empty()) return "invalid_provider_source";
     const auto& need = b.required;
     // Ordinary ELF interposition fixes the first definition before checking
     // its type. Explicit module or version requirements filter the full scope.
-    if (offers.front().image && !need.module && !need.version) offers = offers.first(1);
+    if (!native_import && offers.front().image && !need.module && !need.version)
+        offers = offers.first(1);
     const Offer* match = nullptr;
     bool module = false, abi = false, version = false;
     bool unknown_kind = false, invalid_address = false;
@@ -150,6 +151,11 @@ std::string select(std::span<const Offer> offers, const Import& use, Binding& b)
     // Data competes in untyped lookup, but cannot alone satisfy a potentially called slot.
     if (untyped_got && !match->image && match->provider.identity.kind == SymbolKind::data)
         return "incompatible_callable";
+    // A native candidate must pass every known constraint before a lazy call
+    // may defer. The candidate itself cannot supply missing import evidence.
+    if (native_import && (!need.module || need.module->empty() || !need.version ||
+                          need.version->empty() || need.kind == SymbolKind::unknown))
+        return "insufficient_import_evidence";
     b.selected = match->provider;
     b.provider = match->image ? match->image->name : "runtime";
     b.value = b.selected->address;
@@ -199,18 +205,14 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
     if (offers == providers->end() && services.contains(b.symbol))
         return "legacy_provider_untyped";
     if (!conflict.empty()) return conflict;
-    if (offers != providers->end()) {
-        // Native console imports need independent constraints. A candidate's
-        // own descriptor cannot supply missing requirements for its lookup.
-        if (!sym.section && (m.elf_type == 0xfe10 || m.module_kind == "self")) {
-            const auto& need = b.required;
-            if (!need.module || need.module->empty() || !need.version || need.version->empty() ||
-                need.kind == SymbolKind::unknown) {
-                b.deferred = r.type == 7 && r.plt && !m.bind_now;
-                if (b.deferred) b.decision = BindingDecision::deferred;
-                return "insufficient_import_evidence";
-            }
+    auto unresolved = [&](std::string reason) {
+        if (r.type == 7 && r.plt && !m.bind_now) {
+            b.deferred = true;
+            b.decision = BindingDecision::deferred;
         }
+        return reason;
+    };
+    if (offers != providers->end()) {
         std::span<const Offer> candidates = offers->second;
         // STV_PROTECTED binds locally only for references in the defining image.
         if (sym.section && visibility == 3) {
@@ -219,14 +221,15 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
             if (own == candidates.end()) return "unresolved_symbol";
             candidates = {own, 1};
         }
-        if (auto reason = select(candidates, *use, b); !reason.empty()) return reason;
+        const bool native = !sym.section && (m.elf_type == 0xfe10 || m.module_kind == "self");
+        auto reason = select(candidates, *use, native, b);
+        if (reason == "insufficient_import_evidence") return unresolved(reason);
+        if (!reason.empty()) return reason;
     } else if (!sym.section && (sym.info >> 4) == 2) {
         b.provider = "undefined_weak";
         b.decision = BindingDecision::weak_zero;
     } else {
-        b.deferred = r.type == 7 && r.plt && !m.bind_now;
-        if (b.deferred) b.decision = BindingDecision::deferred;
-        return "unresolved_symbol";
+        return unresolved("unresolved_symbol");
     }
     if (r.type == 1) b.value += uint64_t(r.addend);
     return {};

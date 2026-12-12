@@ -10,7 +10,7 @@
 
 namespace ps5::runtime {
 namespace {
-constexpr uint64_t page = 4096, top = 0x7fff0000, tls = 0x60000000, landing = 0x70000000;
+constexpr uint64_t page = 4096;
 constexpr unsigned rw = 6, rx = 5;
 using Word = std::array<uint8_t, 8>;
 static_assert(std::endian::native == std::endian::little);
@@ -24,7 +24,23 @@ void store(cpu::Engine& engine, uint64_t address, uint64_t value) {
             "startup_write_denied");
 }
 
-uint64_t arguments(cpu::Engine& engine, std::span<const std::string> argv) {
+// The engine rejects overlapping mappings. Keep the same page-rounded
+// intervals for first-fit placement of the synthetic process's own pages.
+struct Layout {
+    std::map<uint64_t, uint64_t> ranges;
+
+    uint64_t reserve(uint64_t base, uint64_t size) {
+        for (auto [start, end] : ranges) {
+            if (base + size <= start) break;
+            base = std::max(base, end);
+        }
+        require(base <= (1ull << 47) - size, "startup_address_limit");
+        ranges.emplace(base, base + size);
+        return base;
+    }
+};
+
+uint64_t arguments(cpu::Engine& engine, std::span<const std::string> argv, uint64_t top) {
     // Lower page reserved for call frames. Empty envp and AT_NULL follow argv.
     engine.map(top - 2 * page, 2 * page, rw);
     require(argv.size() <= 128, "argument_limit");
@@ -45,26 +61,51 @@ uint64_t arguments(cpu::Engine& engine, std::span<const std::string> argv) {
 }
 
 std::vector<uint64_t> constructors(cpu::Engine& engine, const loader::Plan& plan) {
+    std::map<std::string_view, const loader::Mapping*> images;
+    std::map<uint64_t, const loader::Binding*> writes;
+    for (const auto& image : plan.modules) images.emplace(image.name, &image);
+    for (const auto& b : plan.bindings) writes.emplace(b.target, &b);
+
     std::vector<uint64_t> calls;
+    auto append = [&](const loader::Mapping& owner, uint64_t address) {
+        require(calls.size() < 128, "initializer_limit");
+        require(std::ranges::any_of(owner.module.segments, [&](auto s) {
+            const auto base = owner.bias + s.vaddr;
+            return (s.flags & 1) && address >= base && address - base < s.filesz;
+        }), "invalid_initializer");
+        calls.push_back(address);
+    };
     for (const auto& name : plan.initialization) {
-        const auto& image = *std::find_if(plan.modules.begin(), plan.modules.end(),
-                                         [&](const auto& m) { return m.name == name; });
+        const auto& image = *images.at(name);
         const auto& m = image.module;
-        auto append = [&](uint64_t address) {
-            require(calls.size() < 128, "initializer_limit");
-            require(std::any_of(m.segments.begin(), m.segments.end(), [&](auto s) {
-                const auto base = image.bias + s.vaddr;
-                return (s.flags & 1) && address >= base && address - base < s.filesz;
-            }), "invalid_initializer");
-            calls.push_back(address);
-        };
-        if (m.init) append(image.bias + *m.init);
+        if (m.init) append(image, image.bias + *m.init);
         if (!m.init_array) continue;
         for (uint64_t offset = 0; offset < m.init_array_size; offset += 8) {
+            const auto slot = image.bias + *m.init_array + offset;
             Word bytes{};
-            require(engine.memory().read(image.bias + *m.init_array + offset, bytes)
-                    == cpu::CopyResult::ok, "initializer_read_denied");
-            append(std::bit_cast<uint64_t>(bytes));
+            require(engine.memory().read(slot, bytes) == cpu::CopyResult::ok,
+                    "initializer_read_denied");
+            const auto address = std::bit_cast<uint64_t>(bytes);
+            // Partial writes must not turn a symbol relocation into an
+            // apparently unrelocated pointer. Each binding writes 8 bytes.
+            auto it = writes.lower_bound(slot >= 7 ? slot - 7 : 0);
+            if (it == writes.end() || it->first >= slot + 8) {
+                append(image, address);
+                continue;
+            }
+            const auto& b = *it->second;
+            require(b.target == slot && b.value == address, "invalid_initializer");
+            if (b.decision == loader::BindingDecision::relative) {
+                append(image, address);
+                continue;
+            }
+            require(b.decision == loader::BindingDecision::bound && b.selected &&
+                    b.selected->source == loader::ProviderSource::guest &&
+                    b.selected->identity.kind == loader::SymbolKind::function &&
+                    b.selected->address == address, "invalid_initializer");
+            const auto& owner = *images.at(b.provider);
+            require(owner.callable(b.symbol) == address, "invalid_initializer");
+            append(owner, address);
         }
     }
     return calls;
@@ -83,6 +124,7 @@ unsigned start_generated(cpu::Engine& engine, const GeneratedImages& files,
     if (auto blockers = startup_blockers(plan); !blockers.empty())
         throw std::runtime_error(blockers.front());
     const auto& main = plan.modules.front();
+    Layout layout;
     uint64_t remaining = 16u << 20;
     for (const auto& image : plan.modules) {
         const auto& m = image.module;
@@ -99,6 +141,7 @@ unsigned start_generated(cpu::Engine& engine, const GeneratedImages& files,
             remaining -= size;
             // Shared pages are rejected by the engine, never widened to RWX.
             engine.map(base, size, s.flags);
+            layout.ranges.emplace(base, base + size);
             engine.write(address, file.subspan(s.offset, s.filesz));
             if (s.memsz > s.filesz)
                 engine.write(address + s.filesz, std::vector<uint8_t>(s.memsz - s.filesz));
@@ -111,7 +154,7 @@ unsigned start_generated(cpu::Engine& engine, const GeneratedImages& files,
     uint64_t fs = 0;
     if (auto t = main.module.tls) {
         require(t->memsz <= page && t->align <= page, "unsupported_startup_tls");
-        fs = tls;
+        fs = layout.reserve(0x60000000, page);
         std::vector<uint8_t> block(t->memsz);
         // Copy the relocated template. The tbss tail is zero even when its
         // virtual range overlaps bytes belonging to another ELF section.
@@ -119,11 +162,13 @@ unsigned start_generated(cpu::Engine& engine, const GeneratedImages& files,
         engine.map(fs, page, rw);
         engine.write(fs, block);
     }
-    const auto sp = arguments(engine, argv);
+    const auto stack = layout.reserve(0x7fff0000 - 2 * page, 2 * page);
+    const auto sp = arguments(engine, argv, stack + 2 * page);
     const auto calls = constructors(engine, plan);
     // Synthetic ABI uses fresh registers for each call and entry. Only memory,
     // including the TLS block, survives a constructor's successful return.
-    engine.map(landing, page, rx);
+    const auto landing = calls.empty() ? 0 : layout.reserve(0x70000000, page);
+    if (landing) engine.map(landing, page, rx);
     for (auto address : calls) {
         store(engine, sp - 8, landing);
         auto thread = engine.create({address, sp - 8, fs});
@@ -134,6 +179,7 @@ unsigned start_generated(cpu::Engine& engine, const GeneratedImages& files,
         require(exit.state.rip == landing && exit.state.rsp == sp && exit.state.fs == fs,
                 "invalid_initializer_return");
     }
+    require(std::chrono::steady_clock::now() < deadline, "startup_deadline");
     return engine.create({main.bias + main.module.entry, sp, fs, 0, sp});
 }
 }

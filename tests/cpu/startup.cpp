@@ -67,13 +67,18 @@ int main(int argc, char** argv) try {
     require(result.reason == cpu::Reason::service && result.trap_pc == entry + 7 &&
             result.state.rax == 42 && result.state.rsp == sp, "relocated call failed");
 
-    auto rejects = [&](std::string_view expected) {
+    auto rejects = [&](std::string_view expected, bool expired = false) {
         auto fresh = cpu::unicorn();
         try {
-            start_generated(*fresh, files, args, Clock::now() + std::chrono::seconds(1));
+            start_generated(*fresh, files, args, Clock::now() + std::chrono::seconds(expired ? 0 : 1));
         } catch (const std::runtime_error& error) {
-            if (error.what() == expected) return;
-            throw;
+            if (error.what() != expected) throw;
+            // Unicorn allocates consecutive IDs starting at zero. No earlier
+            // initializer may get a context before every slot is validated.
+            if (expected == "invalid_initializer")
+                require(!fresh->began_execution() && fresh->create({}) == 0,
+                        "initializer context created before validation");
+            return;
         }
         throw std::runtime_error("invalid initializer reached entry");
     };
@@ -81,6 +86,34 @@ int main(int argc, char** argv) try {
     rejects("initializer_failed:unknown_service");
     files["main"] = load(root / "invalid");
     rejects("invalid_initializer");
+    for (auto name : {"object", "interior"}) {
+        files["main"] = load(root / name);
+        rejects("invalid_initializer");
+    }
+    files["main"] = load(root / "spin");
+    rejects("initializer_failed:dispatch_limit");
+    rejects("initializer_failed:deadline", true);
+
+    for (auto name : {"a.so", "b.so", "c.so"}) files[name] = load(root / name);
+    auto launch = [&](const char* name, uint64_t trap) {
+        files["main"] = load(root / name);
+        engine = cpu::unicorn();
+        auto limit = Clock::now() + std::chrono::seconds(1);
+        auto id = start_generated(*engine, files, args, limit);
+        Session run(*engine, std::array{id}, 16, 8, limit);
+        auto exit = run.dispatch(std::array{Trap{trap, trap + 1}}).exit;
+        require(exit.reason == cpu::Reason::service && exit.trap_pc == trap, "wrong entry trap");
+        return exit.state;
+    };
+    auto two = launch("two", 0x802006);
+    require(two.rax == 42 && two.fs == 0x60003000 && pointer(two.fs) == 0x8051f0,
+            "wrong TLS placement, relocation or initializer order");
+    auto three = launch("three", 0x7ffef000);
+    require(!three.fs && three.rsp == 0x7fff3fb0 && pointer(three.rsp) == 2,
+            "stack collided with the main image");
+    require(engine->memory().read(0x70003000, block) == cpu::CopyResult::unmapped,
+            "unexpected return page without initializers");
+    rejects("startup_deadline", true);
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     throw;

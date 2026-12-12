@@ -206,3 +206,33 @@ with tempfile.TemporaryDirectory() as scratch:
             or hidden["selected"] is not None or hidden["missing_evidence"] is not None
             or doc["evidence_sets"]):
         raise ValueError(hidden)
+
+
+# Distinct imports share provenance and stop policy, but retain their own
+# ELF symbol indices and relocation decisions. Read the indices from .rela.plt.
+with tempfile.TemporaryDirectory() as scratch:
+    app = Path(scratch)
+    (app / "sce_sys").mkdir()
+    (app / "sce_sys/param.json").write_text("{}")
+    count = 41000
+    calls = "".join(f"call work{i}@PLT\n" for i in range(count))
+    assemble(app, Path(sys.argv[2]), "eboot.bin", ".text\n.global _start\n_start:\n" + calls + "ret\n",
+             "-shared", "-e", "_start")
+    doc = check_preflight(app)
+    if (doc["deferred_calls"] != list(range(count)) or doc["startup_writes"]
+            or len(doc["required_identities"]) != count or len(doc["provenance"]) != 1
+            or doc["blockers"] != ["backend_unqualified"]):
+        raise ValueError("incomplete distinct lazy imports")
+    elf = (app / "eboot.bin").read_bytes()
+    shoff, = struct.unpack_from("<Q", elf, 40)
+    sections, = struct.unpack_from("<H", elf, 60)
+    offset, = [struct.unpack_from("<Q", elf, h + 24)[0]
+               for h in range(shoff, shoff + sections * 64, 64)
+               if struct.unpack_from("<I", elf, h + 4)[0] == 4]  # SHT_RELA
+    for i, binding in enumerate(doc["bindings"]):
+        target, info, addend = struct.unpack_from("<QQq", elf, offset + i * 24)
+        required = doc["required_identities"][binding["required"]]
+        if (binding["target"] != target + doc["modules"][0]["bias"] or binding["addend"] != addend
+                or required["symbol_index"] != info >> 32 or binding["reason"] != "unresolved_symbol"
+                or binding["symbol"] != f"work{i}"):
+            raise ValueError("lost distinct lazy import")

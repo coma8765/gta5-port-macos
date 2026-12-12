@@ -65,14 +65,30 @@ class SerializedReport(unittest.TestCase):
 
     def test_qualification_gate(self):
         config = dict(version="2.1.4", build="Release", page_size=16384, compiler="test")
-        for status, expected in (("run", "pass"), ("notrun", "blocked"), ("fail", "fail")):
+        cases = [
+            (0, "run", "run", "", "pass", "ok"),
+            (0, "skipped", "run", "", "blocked", "missing_controls"),
+            (0, "notrun", "run", "", "blocked", "missing_controls"),
+            (8, "notrun", "run", "", "blocked", "missing_controls"),
+            (8, "notrun", "fail", "", "fail", "control_failed"),
+            (8, "notrun", "run", "<failure/>", "fail", "control_failed"),
+            (0, "notrun", "run", "<error/>", "fail", "control_failed"),
+            (8, "run", "run", "", "fail", "control_failed"),
+            (1, "notrun", "run", "", "fail", "control_failed"),
+            (1, None, None, "", "fail", "qualification_failed"),
+        ]
+        for code, startup, cpu, detail, expected, reason in cases:
             def controls(command, **kwargs):
-                rows = "".join(f'<testcase name="{name}" status="{status}"/>'
-                               for name in serialized.CONTROLS)
-                command[-1].write_text(f"<testsuite>{rows}</testsuite>")
-                return subprocess.CompletedProcess(command, int(status == "fail"))
+                if startup is not None:
+                    statuses = {"runtime.startup": startup, "cpu_control": cpu}
+                    rows = "".join(f'<testcase name="{name}" status="{statuses.get(name, "run")}">'
+                                   f'{detail if name == "cpu_control" else ""}</testcase>'
+                                   for name in serialized.CONTROLS)
+                    command[-1].write_text(f"<testsuite>{rows}</testsuite>")
+                return subprocess.CompletedProcess(command, code)
 
-            with self.subTest(status=status), patch("platform.machine", return_value="arm64"), \
+            with self.subTest(code=code, startup=startup, cpu=cpu, detail=detail), \
+                    patch("platform.machine", return_value="arm64"), \
                     patch("platform.mac_ver", return_value=("26", (), "")), \
                     patch("subprocess.check_output", return_value=json.dumps(config)), \
                     patch("subprocess.run", side_effect=controls), \
@@ -80,6 +96,7 @@ class SerializedReport(unittest.TestCase):
                           baseline={"worst_p95_ms": 17}, benchmark={"worst_p95_ms": 8})) as measure:
                 report = serialized.qualify(Path("build"))
                 self.assertEqual(report["status"], expected)
+                self.assertEqual(report["reason"], reason)
                 self.assertFalse(report["private_eligible"])
                 if expected == "pass":
                     self.assertEqual(report["real_time"], "over_budget")
