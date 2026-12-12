@@ -13,6 +13,8 @@ namespace ps5::runtime {
 using Submit = std::function<int(const gpu::Triangle&, float)>;
 using Flip = std::function<int(unsigned)>;
 
+struct PreparedStartup;
+
 struct Trap {
     uint64_t pc, resume_pc;
 };
@@ -37,6 +39,9 @@ class Session {
     unsigned elapsed{};
     std::vector<Trap> read_traps;
     services::Files files;
+    struct InitEnvSite { uint64_t pc, slot, return_pc; };
+    std::optional<InitEnvSite> init_env;
+    bool returned{};
 
 public:
     Session(cpu::Engine&, std::span<const unsigned> threads, uint64_t quantum,
@@ -48,6 +53,9 @@ public:
     Event dispatch(std::span<const Trap> allowed = {}, uint64_t stop = 0);
     int dispatch_draw(Trap submit_site, Trap flip_site, const Submit&, const Flip&);
     void register_read(Trap);
+    void register_init_env(const PreparedStartup&);
+    Event run_entry(std::span<const Trap>);
+    bool init_env_returned() const { return returned; }
     void preopen(uint64_t handle, std::vector<uint8_t> data);
     Event run_services(uint64_t stop = 0);
     void retire(unsigned thread);

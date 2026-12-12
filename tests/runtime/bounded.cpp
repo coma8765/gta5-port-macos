@@ -1,4 +1,7 @@
 #include "runtime/bounded.hpp"
+#include "runtime/generated_startup.hpp"
+
+#include <bit>
 
 #include <CommonCrypto/CommonDigest.h>
 #include <array>
@@ -46,6 +49,84 @@ static void boundary(const Result& result, uint64_t pc, const char* reason,
     require(state.rsp == stack - 24 && result.return_pc == 0x8012ac &&
             state.rax == 3 && state.rdi == stack - 2 && state.r11 == stack - 15 &&
             result.caller_word == 0x5555555555555555, "read returned or modified guest state");
+}
+
+// A generated CALL through a typed slot, followed by a second, unresolved
+// CALL. Only a real RET can restore the stack and reach the second boundary.
+static void init_env_checks() {
+    enum class Case { valid, denied, version, collision, stack, opcode, slot };
+    auto run = [](Case test, Limits limits = {}) {
+        constexpr uint64_t trap = 0x5000, next = 0x5010;
+        auto engine = cpu::unicorn();
+        engine->map(0x1000, 4096, 5);
+        engine->map(0x2000, 8192, 6);
+        engine->write(0x1000, Bytes{0xff, 0x15, 0xfa, 0x0f, 0, 0,   // call *0x2000
+                                    0xff, 0x15, 0xfc, 0x0f, 0, 0}); // call *0x2008
+        engine->map(trap, 4096, 5);
+        engine->write(trap, Bytes{0xcc, uint8_t(test == Case::opcode ? 0x90 : 0xc3)});
+        engine->write(next, Bytes{0xcc});
+        using Word = std::array<uint8_t, 8>;
+        engine->write(0x2000, std::bit_cast<Word>(trap));
+        engine->write(0x2008, std::bit_cast<Word>(next));
+
+        loader::Binding first;
+        first.symbol = "bzQExy189ZI#B#C";
+        first.required = {"libc.prx", 0x209, "257/1", loader::SymbolKind::function, first.symbol};
+        first.selected = loader::Provider{first.required, loader::ProviderSource::runtime, trap};
+        first.decision = loader::BindingDecision::bound;
+        first.type = 7;
+        first.value = trap;
+        first.target = test == Case::slot ? 0x2008 : 0x2000;
+        if (test == Case::version) first.selected->identity.version = "257/2";
+        loader::Binding second;
+        second.deferred = true;
+        second.symbol = "later";
+        PreparedStartup startup;
+        startup.entry = {.rip = 0x1000, .rsp = 0x4000, .rax = 0xabcdef, .rdi = 9,
+                         .r11 = 13, .rsi = 17};
+        startup.targets = {{trap, &first}, {next, &second}};
+        if (test == Case::collision) startup.targets.emplace(trap + 1, &second);
+        if (test != Case::denied) startup.init_env = InitEnv{trap, test == Case::stack ? 0x1007u : 0x1006u};
+        Result result;
+        run_prepared(*engine, startup, result, limits,
+                     std::chrono::steady_clock::now() + std::chrono::seconds(1));
+        Word bytes{};
+        engine->read(0x3ff8, bytes);
+        if (result.executed && !result.init_env_returned)
+            require(std::bit_cast<uint64_t>(bytes) == 0x1006 && result.exit.state.rsp == 0x3ff8 &&
+                    result.exit.state.rax == 0xabcdef, "failed service mutated guest state");
+        return result;
+    };
+    auto success = [&] {
+        auto result = run(Case::valid);
+        require(result.init_env_returned && result.reason == "unresolved_call" &&
+                result.target == "later" && result.return_pc == 0x100c &&
+                result.exit.state.rsp == 0x3ff8 && result.exit.state.rax == 0xabcdef &&
+                result.exit.state.rdi == 9 && result.exit.state.r11 == 13 &&
+                result.exit.state.rsi == 17, "invalid state after _init_env");
+    };
+    success();
+    require(run(Case::denied).reason == "service_boundary", "implicit _init_env registration");
+    for (auto test : {Case::version, Case::collision}) {
+        auto result = run(test);
+        require(!result.executed && result.reason == "invalid_init_env_binding",
+                "unsafe _init_env binding");
+    }
+    for (auto test : {Case::stack, Case::opcode, Case::slot}) {
+        auto result = run(test);
+        require(!result.init_env_returned && result.reason == "invalid_init_env_return",
+                "unsafe _init_env return");
+    }
+    for (unsigned budget : {1, 2}) {
+        auto limit = run(Case::valid, {.max_dispatches = budget});
+        require(limit.reason == "dispatch_limit" && limit.dispatches == budget &&
+                limit.init_env_returned == (budget == 2), "_init_env reset budget");
+    }
+    std::stop_source stop;
+    stop.request_stop();
+    auto cancelled = run(Case::valid, {.cancel = stop.get_token()});
+    require(!cancelled.executed && cancelled.reason == "cancelled", "cancelled _init_env ran");
+    success();
 }
 
 int main(int argc, char** argv) {
@@ -119,6 +200,7 @@ int main(int argc, char** argv) {
 
     auto first = run();
     if (first.reason == "unicorn_host_cache_unavailable") return 77;
+    init_env_checks();
     boundary(first, service, "service_boundary", "one");
     auto other = options;
     other.providers.front().identity.module = "two";
