@@ -23,11 +23,18 @@ static void check(bool ok, int line = __builtin_LINE()) {
     if (!ok) throw std::runtime_error("loader plan check at line " + std::to_string(line));
 }
 
-static Plan build(const Files& files) {
-    return plan("eboot.bin", [&](std::string_view name) -> std::optional<Bytes> {
+static Plan build(const Files& files, const LinkOptions& options) {
+    return plan_typed("eboot.bin", [&](std::string_view name) -> std::optional<Bytes> {
         if (auto i = files.find(std::string(name)); i != files.end()) return i->second;
         return std::nullopt;
-    }, {{"service", 0x12340000}});
+    }, options);
+}
+
+static Plan build(const Files& files) {
+    LinkOptions options;
+    options.providers.push_back({{{}, 0, {}, SymbolKind::function, "service"},
+                                 ProviderSource::runtime, 0x12340000});
+    return build(files, options);
 }
 
 static void blocked(const Files& files, std::string_view reason) {
@@ -104,10 +111,7 @@ static Plan typed(const Files& files, const SymbolIdentity& required, std::vecto
     LinkOptions options;
     options.imports[{"eboot.bin", 1}] = required;
     options.providers = std::move(providers);
-    return plan_typed("eboot.bin", [&](std::string_view name) -> std::optional<Bytes> {
-        if (name == "eboot.bin") return files.at("eboot.bin");
-        return std::nullopt;
-    }, options);
+    return build(files, options);
 }
 
 static void check_word(const std::map<uint64_t, uint8_t>& memory, uint64_t target, uint64_t expected) {
@@ -118,13 +122,35 @@ static void check_word(const std::map<uint64_t, uint8_t>& memory, uint64_t targe
 static void rejected(const Binding& b, std::string_view reason) {
     check(b.decision == BindingDecision::rejected && !b.deferred);
     check(!b.selected && b.provider.empty() && b.value == 0);
-    check(!b.reason.empty() && (reason.empty() || b.reason == reason));
+    check(b.reason == reason);
 }
 
 static void check_typed_calls(const fs::path& root) {
     Files files{{"eboot.bin", load(root/"now")}};
     const SymbolIdentity required{"audio", 0, "1", SymbolKind::function, "work"};
     const Provider match{required, ProviderSource::runtime, 0x123456789abc};
+    auto invalid = [&](const LinkOptions& options, std::string_view reason) {
+        auto p = build(files, options);
+        check(std::any_of(p.blockers.begin(), p.blockers.end(), [&](const auto& blocker) {
+            return blocker.find(reason) != std::string::npos;
+        }));
+        for (const auto& b : p.bindings) check(!b.selected);
+    };
+    LinkOptions stale;
+    stale.providers = {match};
+    stale.imports[{"eboot.bin", 99}] = required;
+    invalid(stale, "invalid_import_metadata");
+    stale.imports.clear();
+    stale.imports[{"eboot.bin", 1}] = required;
+    stale.imports.at({"eboot.bin", 1}).identifier = "renamed";
+    invalid(stale, "invalid_import_metadata");
+
+    LinkOptions spoof;
+    spoof.imports[{"eboot.bin", 1}] = required;
+    spoof.providers = {match};
+    spoof.providers.front().source = ProviderSource::guest;
+    invalid(spoof, "invalid_provider_source");
+
     auto other = match;
     other.address = 0x43210000;
     auto reject = [&](std::vector<Provider> offers, std::string_view reason) {
@@ -160,10 +186,30 @@ static void check_typed_calls(const fs::path& root) {
     collision({"audio", 1, "1", SymbolKind::function, "work"}, "abi_mismatch");
     collision({"audio", 0, "2", SymbolKind::function, "work"}, "version_mismatch");
     collision({"audio", 0, "1", SymbolKind::data, "work"}, "incompatible_callable");
-    collision({{}, 0, "1", SymbolKind::function, "work"}, {});
-    collision({"audio", {}, "1", SymbolKind::function, "work"}, {});
-    collision({"audio", 0, {}, SymbolKind::function, "work"}, {});
-    collision({"audio", 0, "1", SymbolKind::unknown, "work"}, {});
+    collision({{}, 0, "1", SymbolKind::function, "work"}, "module_mismatch");
+    collision({"audio", {}, "1", SymbolKind::function, "work"}, "abi_mismatch");
+    collision({"audio", 0, {}, SymbolKind::function, "work"}, "version_mismatch");
+    collision({"audio", 0, "1", SymbolKind::unknown, "work"}, "incompatible_callable");
+
+    // The call constrains both uses of the same STT_NOTYPE import.
+    files["eboot.bin"] = load(root/"mixed");
+    auto untyped = required;
+    untyped.kind = SymbolKind::unknown;
+    auto data = match;
+    data.identity.kind = SymbolKind::data;
+    data.address = 0x43210000;
+    auto mixed = typed(files, untyped, {data, match});
+    auto writes = apply_plan(files, mixed);
+    check(mixed.bindings.size() == 2);
+    for (const auto& binding : mixed.bindings) {
+        check(binding.symbol == "work" && binding.decision == BindingDecision::bound);
+        check(binding.selected && binding.selected->identity.kind == SymbolKind::function);
+        check(binding.selected->address == match.address);
+        check((binding.type == 1 && binding.target == 0x803420) ||
+              (binding.type == 7 && binding.target == 0x802418));
+    }
+    check_word(writes, 0x803420, match.address);
+    check_word(writes, 0x802418, match.address);
 
     files["eboot.bin"] = load(root/"lazy");
     auto p = typed(files, required, {});
@@ -209,6 +255,7 @@ static void check_typed_data(const fs::path& root) {
         auto p = typed(files, required, {});
         check(p.blockers.size() == 1 && p.bindings.size() == 3);
         check(p.bindings[0].addend == -3);
+        if (name == "overflow") check(p.bindings[0].offset == UINT64_MAX);
         rejected(p.bindings[0], name == "overflow" ? "relocation_target_overflow" : "invalid_relocation_target");
         check(p.bindings[1].decision == BindingDecision::weak_zero);
         check(p.bindings[2].decision == BindingDecision::weak_zero);
