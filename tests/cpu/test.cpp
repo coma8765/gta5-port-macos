@@ -99,7 +99,8 @@ static void service_memory() {
     cpu->map(code, page, 6);
     cpu->map(boundary + page, page, 6);
     cpu->write(boundary - 2, std::span(sentinel).first(2));
-    expect(memory.read(boundary - 2, output) == CopyResult::unmapped && output == sentinel,
+    output = source;
+    expect(memory.read(boundary - 2, output) == CopyResult::unmapped && output == source,
            "partial_gap_read");
     expect(memory.write(boundary - 2, source) == CopyResult::unmapped, "gap_write");
     cpu->map(boundary, page, 4);

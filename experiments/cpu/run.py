@@ -132,8 +132,8 @@ def compare(exe, report):
                     if len(sample["batches"]) != 3:
                         raise ValueError("invalid batch count")
                     for batch in sample["batches"]:
-                        duration(batch["p50_ms"])
-                        duration(batch["p95_ms"])
+                        if duration(batch["p50_ms"]) > duration(batch["p95_ms"]):
+                            raise ValueError("inverted percentiles")
                     checks.update(sample)
                 except (ValueError, KeyError, TypeError, OverflowError):
                     checks[mode] = "invalid_worker_result"

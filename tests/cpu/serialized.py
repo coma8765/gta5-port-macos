@@ -24,14 +24,15 @@ def measure(build):
     def benchmark(command, mode, contexts):
         result = json.loads(run("ps5_serialized", command, timeout=180))
         batches = result["batches"]
-        if (result["mode"] != mode or result["contexts"] != contexts or len(batches) != 3
-                or any((b["switches"] != 0 if contexts == 1 else b["switches"] < 2000)
-                       for b in batches)):
-            raise ValueError("unexpected benchmark mode or switch count")
+        if result["mode"] != mode or result["contexts"] != contexts or len(batches) != 3:
+            raise ValueError("unexpected benchmark mode or batch count")
         duration(result["service_batch_us"])
         for batch in batches:
-            duration(batch["p50_ms"])
-            duration(batch["p95_ms"])
+            switches = batch["switches"]
+            if type(switches) is not int or (switches != 0 if contexts == 1 else switches < 2000):
+                raise ValueError("invalid switch count")
+            if duration(batch["p50_ms"]) > duration(batch["p95_ms"]):
+                raise ValueError("inverted percentiles")
         worst = max(batch["p95_ms"] for batch in batches)
         result.update(worst_p95_ms=worst, timing="within_target" if worst <= 10 else
                       "profile" if worst <= 16.67 else "over_budget")

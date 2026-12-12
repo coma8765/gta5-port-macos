@@ -5,12 +5,89 @@
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
+#include <type_traits>
 
 namespace {
 using namespace ps5::runtime;
 
 void check(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+static_assert(!std::is_copy_constructible_v<Session> && !std::is_copy_assignable_v<Session>);
+
+using Clock = std::chrono::steady_clock;
+namespace cpu = ps5::cpu;
+
+struct LateEngine final : cpu::Engine {
+    explicit LateEngine(cpu::Reason result) : result(result) {}
+    cpu::Reason result;
+    bool cancelled{};
+
+    cpu::Exit run(unsigned, uint64_t, Clock::time_point deadline, uint64_t) override {
+        std::this_thread::sleep_until(deadline);
+        return {result, {.rip = 0x401234, .rax = 42}, result == cpu::Reason::service ? "int3" : "",
+                0x401233};
+    }
+    void cancel() override { cancelled = true; }
+
+    cpu::GuestMemory& memory() override { throw std::logic_error("unexpected memory access"); }
+    void map(uint64_t, uint64_t, unsigned) override { throw std::logic_error("unexpected map"); }
+    void write(uint64_t, std::span<const uint8_t>) override { throw std::logic_error("unexpected write"); }
+    void read(uint64_t, std::span<uint8_t>) override { throw std::logic_error("unexpected read"); }
+    unsigned create(cpu::Registers) override { throw std::logic_error("unexpected create"); }
+    void set_r11(unsigned, uint64_t) override { throw std::logic_error("unexpected set_r11"); }
+};
+
+void late_exits() {
+    constexpr Trap allowed[]{{0x401233, 0x401234}};
+    for (auto reason : {cpu::Reason::service, cpu::Reason::stopped}) {
+        LateEngine engine(reason);
+        Session session(engine, std::array{7u, 8u}, 10, 2,
+                        Clock::now() + std::chrono::milliseconds(30));
+        auto [thread, exit] = session.dispatch(allowed, reason == cpu::Reason::stopped ? 0x401234 : 0);
+        check(engine.cancelled && exit.reason == cpu::Reason::cancelled && exit.detail == "deadline" &&
+              thread == 7 && exit.state.rip == 0x401234 && exit.state.rax == 42, "late exit");
+    }
+}
+
+void scheduling_controls() {
+    using cpu::Reason;
+    constexpr uint64_t base = 0x400000;
+    constexpr uint8_t program[]{0x90, 0xcc, 0xcc}; // nop, int3, int3
+    constexpr Trap allowed[]{{base + 1, base + 2}, {base + 2, base + 3}};
+    for (unsigned limit : {0u, 1u, 10u}) {
+        auto engine = cpu::unicorn();
+        engine->map(base, 4096, 5);
+        engine->write(base, program);
+        auto first = engine->create({base});
+        auto second = engine->create({base + 1});
+        auto deadline = Clock::now() + std::chrono::seconds(1);
+        Session session(*engine, std::array{first, second}, limit == 1 ? 1 : 2, limit, deadline);
+        if (limit < 2) {
+            auto [thread, exit] = session.dispatch(allowed);
+            check(exit.reason == Reason::cancelled && exit.detail == "dispatch_limit" &&
+                  session.ticks() == limit && thread == first &&
+                  exit.state.rip == (limit ? base + 1 : 0), "dispatch limit context");
+            continue;
+        }
+
+        try {
+            Session invalid(*engine, std::array{first, first, second}, 2, limit, deadline);
+            throw std::runtime_error("accepted duplicate thread");
+        } catch (const std::invalid_argument& error) {
+            check(std::string_view(error.what()) == "duplicate_thread", "wrong schedule error");
+        }
+        auto event = session.dispatch(allowed);
+        check(event.thread == first && event.exit.reason == Reason::service, "first context");
+        session.retire(first);
+        for (auto trap : allowed) {
+            event = session.dispatch(allowed);
+            check(event.thread == second && event.exit.reason == Reason::service &&
+                  event.exit.trap_pc == trap.pc, "retired context ran again");
+        }
+    }
 }
 
 void dispatch_controls() {
@@ -134,6 +211,8 @@ int main(int argc, char** argv) try {
         reject_export(root, read(*provider, "object.so"), "incompatible_callable");
         return 0;
     }
+    late_exits();
+    scheduling_controls();
     dispatch_controls();
     rejected_copy();
     auto first = compare(root, Fixture::A);

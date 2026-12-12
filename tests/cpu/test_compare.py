@@ -27,7 +27,8 @@ class Comparison(unittest.TestCase):
         return report
 
     def test_invalid_timing(self):
-        for value in (-1, float("nan"), float("inf"), False):
+        # 0.5 ms is below the worker double's 1 ms median.
+        for value in (-1, float("nan"), float("inf"), False, 0.5):
             with self.subTest(value=value):
                 report = self.compare("ps5_unicorn", set(), p95=value)
                 self.assertEqual(report["reason"], "mapped_bench")

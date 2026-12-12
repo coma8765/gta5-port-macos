@@ -24,6 +24,7 @@ class Session {
     std::chrono::steady_clock::time_point deadline;
     std::size_t next{};
     std::optional<unsigned> previous;
+    cpu::Registers last_state{};
     unsigned changes{};
     unsigned elapsed{};
 
@@ -31,6 +32,9 @@ public:
     Session(cpu::Engine&, std::span<const unsigned> threads, uint64_t quantum,
             unsigned max_ticks, std::chrono::steady_clock::time_point deadline,
             bool requires_parallel = false);
+    Session(const Session&) = delete;
+    Session& operator=(const Session&) = delete;
+
     Event dispatch(std::span<const Trap> allowed = {}, uint64_t stop = 0);
     void retire(unsigned thread);
     unsigned switches() const { return changes; }
