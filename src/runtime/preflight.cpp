@@ -3,6 +3,7 @@
 #include "ps5/content.hpp"
 #include "ps5/loader.hpp"
 
+#include <map>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -160,25 +161,51 @@ void identity(Json& j, const loader::SymbolIdentity& id) {
     j << "}";
 }
 
-void binding(Json& j, const loader::Binding& b) {
+// Map keys own the serialized objects. Their addresses are stable across
+// insertions, so the report can emit each object once in first-use order.
+struct Table {
+    std::map<std::string, size_t> indices;
+    std::vector<string_view> rows;
+
+    size_t intern(Json row) {
+        auto [it, inserted] = indices.try_emplace(std::move(row.data), rows.size());
+        if (inserted) rows.push_back(it->first);
+        return it->second;
+    }
+
+    void emit(Json& j) const {
+        j.array(rows, [&](string_view row) { j << row; });
+    }
+};
+
+void binding(Json& j, const loader::Binding& b, Table& required, Table& selected) {
     j << R"({"module":)"; j.quote(b.module);
     j << R"(,"symbol":)"; j.quote(b.symbol);
     j << R"(,"provider":)"; j.quote(b.provider);
     j << R"(,"reason":)"; j.quote(b.reason);
-    j << R"(,"target":)" << b.target << R"(,"type":)" << b.type
+    j << R"(,"offset":)" << b.offset << R"(,"target":)";
+    if (b.reason == "relocation_target_overflow") j << "null";
+    else j << b.target;
+    j << R"(,"type":)" << b.type
       << R"(,"value":)" << b.value << R"(,"deferred":)" << (b.deferred ? "true" : "false")
       << R"(,"addend":)" << std::to_string(b.addend) << R"(,"decision":)";
     j.quote(decision(b.decision));
     j << R"(,"required":)";
     if (b.type == 8) j << "null"; // Relative writes need no symbol.
-    else identity(j, b.required);
+    else {
+        Json row;
+        identity(row, b.required);
+        j << required.intern(std::move(row));
+    }
     j << R"(,"selected":)";
     if (b.selected) {
-        j << R"({"source":)";
-        j.quote(b.selected->source == loader::ProviderSource::guest ? "guest" : "runtime");
-        j << R"(,"address":)" << b.selected->address << R"(,"identity":)";
-        identity(j, b.selected->identity);
-        j << "}";
+        Json row;
+        row << R"({"source":)";
+        row.quote(b.selected->source == loader::ProviderSource::guest ? "guest" : "runtime");
+        row << R"(,"address":)" << b.selected->address << R"(,"identity":)";
+        identity(row, b.selected->identity);
+        row << "}";
+        j << selected.intern(std::move(row));
     } else j << "null";
 
     // Unknown qualifiers are evidence gaps for unresolved lookups, not
@@ -217,12 +244,15 @@ void check(Json& j, const content::Tree& tree, const std::string& entry) {
     j << R"(,"bindings":)";
     // Both lists index bindings in loader order, preserving repeated symbols
     // without duplicating records against the report size limit.
+    Table required, selected;
     std::vector<size_t> startup, deferred;
     size_t index = 0;
     j.array(plan.bindings, [&](const loader::Binding& b) {
         (b.deferred ? deferred : startup).push_back(index++);
-        binding(j, b);
+        binding(j, b, required, selected);
     });
+    j << R"(,"required_identities":)"; required.emit(j);
+    j << R"(,"selected_providers":)"; selected.emit(j);
     j << R"(,"startup_writes":)";
     j.array(startup, [&](size_t i) { j << i; });
     j << R"(,"deferred_calls":)";

@@ -49,7 +49,7 @@ def check(source):
             require(b["decision"] == "relative" and b["required"] is None and b["selected"] is None
                     and not b["missing_evidence"], "relative identity")
         elif b["reason"] == "unresolved_symbol":
-            identity = b["required"]
+            identity = doc["required_identities"][b["required"]]
             require(identity["identifier"] == b["symbol"] and b["symbol"]
                     and b["selected"] is None and not b["provider"], "unresolved provider")
             unknown = {k for k in ("module", "abi", "version", "kind") if identity[k] is None}
@@ -146,7 +146,7 @@ def appendix(source):
                 and pair[0]["symbol"] == pair[1]["symbol"]
                 and len({b["target"] for b in unresolved}) == 5, "distinct required writes")
         require(len(calls) == 406 and all(b["decision"] == "deferred" and b["type"] == 7
-                and b["required"]["kind"] == "function" for b in calls), "deferred calls")
+                and doc["required_identities"][b["required"]]["kind"] == "function" for b in calls), "deferred calls")
     finally:
         verify_image(source)
 

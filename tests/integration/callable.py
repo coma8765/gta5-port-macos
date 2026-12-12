@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,10 @@ from parity import pack
 
 
 def report(app):
-    return json.loads(subprocess.check_output([sys.argv[1], "check", app, "--json"], timeout=5))
+    raw = subprocess.check_output([sys.argv[1], "check", app, "--json"], timeout=10)
+    if len(raw) > (16 << 20) + 1:
+        raise ValueError("oversized report")
+    return json.loads(raw)
 
 
 def check(app, expected):
@@ -22,7 +26,8 @@ def check(app, expected):
     call, = [b for b in doc["bindings"] if b["symbol"] == "work" and b["type"] == 7]
     if call["reason"] != expected or call["deferred"]:
         raise ValueError(call)
-    if call["required"]["identifier"] != "work" or call["required"]["kind"] != "function":
+    required = doc["required_identities"][call["required"]]
+    if required["identifier"] != "work" or required["kind"] != "function":
         raise ValueError(call)
     if expected:
         if call["decision"] != "rejected" or call["selected"] is not None:
@@ -32,7 +37,7 @@ def check(app, expected):
     elif doc["blockers"] != ["backend_unqualified"] or call["provider"] != "libfixture.so":
         raise ValueError(doc["blockers"])
     else:
-        selected = call["selected"]
+        selected = doc["selected_providers"][call["selected"]]
         if (call["decision"] != "bound" or selected["source"] != "guest"
                 or selected["address"] != call["value"] or call["missing_evidence"]
                 or selected["identity"] != dict(identifier="work", module="libfixture.so",
@@ -78,7 +83,7 @@ with tempfile.TemporaryDirectory() as scratch:
     writes = [doc["bindings"][i] for i in doc["startup_writes"]]
     lazy, = [doc["bindings"][i] for i in doc["deferred_calls"]]
     if (lazy["symbol"] != "lazy" or lazy["decision"] != "deferred"
-            or lazy["required"]["kind"] != "function" or not lazy["deferred"]
+            or doc["required_identities"][lazy["required"]]["kind"] != "function" or not lazy["deferred"]
             or lazy["reason"] != "unresolved_symbol" or lazy["selected"] is not None):
         raise ValueError(lazy)
     weak, = [b for b in writes if b["symbol"] == "absent"]
@@ -88,9 +93,55 @@ with tempfile.TemporaryDirectory() as scratch:
     first, second = sorted((b for b in writes if b["symbol"] == "missing"), key=lambda b: b["target"])
     if second["target"] != first["target"] + 8 or [first["addend"], second["addend"]] != [-3, 5]:
         raise ValueError(writes)
+    if first["required"] != second["required"]:
+        raise ValueError("duplicate required identity")
+    required = doc["required_identities"][first["required"]]
     for b in (first, second):
         if (b["decision"] != "rejected" or b["reason"] != "unresolved_symbol"
-                or b["selected"] is not None or b["required"]["identifier"] != "missing"
-                or b["required"]["kind"] is not None or "kind" not in b["missing_evidence"]
+                or b["selected"] is not None or required["identifier"] != "missing"
+                or required["kind"] is not None or "kind" not in b["missing_evidence"]
                 or "provider" not in b["missing_evidence"]):
+            raise ValueError(b)
+
+    # Locate the sole JUMP_SLOT by its ELF64 r_offset and low r_info word.
+    elf = app / "eboot.bin"
+    data = bytearray(elf.read_bytes())
+    key = struct.pack("<QI", lazy["target"] - doc["modules"][0]["bias"], 7)
+    if data.count(key) != 1:
+        raise ValueError("ambiguous JUMP_SLOT fixture")
+    offset = (1 << 64) - 1
+    struct.pack_into("<Q", data, data.index(key), offset)
+    elf.write_bytes(data)
+    overflow, = [b for b in report(app)["bindings"] if b["symbol"] == "lazy"]
+    if (overflow["reason"] != "relocation_target_overflow" or overflow["decision"] != "rejected"
+            or overflow["target"] is not None or overflow["offset"] != offset):
+        raise ValueError(overflow)
+
+
+with tempfile.TemporaryDirectory() as scratch:
+    app = Path(scratch)
+    (app / "sce_sys").mkdir()
+    (app / "sce_sys/param.json").write_text("{}")
+    assemble(app, Path(sys.argv[2]), "eboot.bin", """
+        .text
+        .global _start
+        .type _start,@function
+        _start: ret
+        .data
+        .rept 50000
+        .quad _start
+        .endr
+    """, "-shared", "-e", "_start")
+    doc = report(app)
+    required, = doc["required_identities"]
+    selected, = doc["selected_providers"]
+    writes = doc["bindings"]
+    if (required["identifier"] != "_start" or selected["identity"]["identifier"] != "_start"
+            or len(writes) != 50000 or doc["startup_writes"] != list(range(50000))
+            or doc["deferred_calls"] or doc["blockers"] != ["backend_unqualified"]):
+        raise ValueError("incomplete repeated binding inventory")
+    for i, b in enumerate(writes):
+        if (b["decision"] != "bound" or b["required"] != 0 or b["selected"] != 0
+                or b["value"] != selected["address"] or b["addend"] != 0
+                or b["target"] != writes[0]["target"] + 8 * i):
             raise ValueError(b)
