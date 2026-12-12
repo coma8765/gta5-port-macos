@@ -42,16 +42,22 @@ def generate(root, tools):
         if name == "B":
             checks.extend(["R_X86_64_RELATIVE", "Type: PT_TLS", "libfixture.so"])
         if name == "C":
-            checks.extend(["R_X86_64_GLOB_DAT fixture_read 0x0", "Type: Function"])
+            checks.append("R_X86_64_GLOB_DAT fixture_read 0x0")
             if info.count("R_X86_64_") != 1:
                 raise ValueError(info)
+            symbols = info.partition("DynamicSymbols [")[2].split("Symbol {")[1:]
+            records = [symbol.partition("}")[0] for symbol in symbols]
+            imports = [record for record in records if "Name: fixture_read (" in record]
+            if (len(imports) != 1 or "Type: Function (" not in imports[0]
+                    or "Section: Undefined (" not in imports[0]):
+                raise ValueError("expected fixture_read to be an undefined function")
         if not all(item in info for item in checks):
             raise ValueError(info)
         run("llvm-objcopy", "-O", "binary", "-j", ".text", elf, name + ".bin")
         app = root / name
         (app / "sce_sys").mkdir(parents=True, exist_ok=True)
         if name == "C":
-            (app / "input.bin").write_bytes(b"ABCDE")
+            (app / "input.bin").write_bytes(b"ABCDEVWXYZ")
             outputs.append("C/input.bin")
         (app / "sce_sys/param.json").write_text(json.dumps({"entry": "eboot.bin",
                                                             "test_nids": spec["calls"]}))

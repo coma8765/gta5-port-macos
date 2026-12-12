@@ -192,25 +192,32 @@ void run_read(const content::Tree& app, ReadCase scenario) {
     Session session(*engine, threads, 128, scenario == ReadCase::cancel ? 6 : 16, deadline);
     if (scenario != ReadCase::unregistered) session.register_read({stub, stub + 1});
     auto file = app.stat("input.bin");
-    require(file && !file->directory && file->size == 5, "invalid read input");
-    auto input = app.read("input.bin", 0, 5);
-    session.preopen(handle, input);
-    session.preopen(handle + 1, input);
+    require(file && !file->directory && file->size == 10, "invalid read input");
+    session.preopen(handle, app.read("input.bin", 0, 5));
+    session.preopen(handle + 1, app.read("input.bin", 5, 5));
+    // Make the first request valid so an accidental dispatch would modify guest memory.
+    if (scenario == ReadCase::unregistered) session.preopen(handle - 2, {'A', 'B', 'C'});
 
     for (unsigned i = 0; i < threads.size(); ++i) {
         auto [thread, exit] = session.run_services(stop);
         if (scenario == ReadCase::unregistered) {
             require(exit.reason == cpu::Reason::fault && exit.detail == "unknown_service" &&
-                    exit.trap_pc == stub, "unregistered read dispatched");
+                    exit.trap_pc == stub && thread == threads[0] && exit.state.rdi == handle - 2 &&
+                    exit.state.r11 == stack - 15, "unexpected unregistered read fault");
+            std::array<uint8_t, 3> destination{};
+            engine->read(stack - 15, destination);
+            require(destination == std::array<uint8_t, 3>{0x55, 0x55, 0x55},
+                    "unregistered read modified guest memory");
             return;
         }
         if (scenario == ReadCase::cancel) {
             require(exit.reason == cpu::Reason::cancelled && exit.detail == "dispatch_limit" &&
                     thread == threads[1] && session.switches() == 5, "expected cancellation");
-            for (auto sp : {stack, stack - page}) {
+            constexpr std::array<uint8_t, 3> expected[] = {{'A', 'B', 'C'}, {'V', 'W', 'X'}};
+            for (unsigned j = 0; j < threads.size(); ++j) {
                 std::array<uint8_t, 3> prefix{};
-                engine->read(sp - 15, prefix);
-                require(prefix == std::array<uint8_t, 3>{'A', 'B', 'C'}, "missing read before cancel");
+                engine->read(stack - j * page - 15, prefix);
+                require(prefix == expected[j], "wrong read before cancel");
             }
             return;
         }

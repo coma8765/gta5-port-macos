@@ -14,8 +14,11 @@
     jne .Lfailed
 .endm
 
-.macro check_buffer bytes
-    movabs $\bytes, %rcx
+.macro check_buffer odd, even
+    movabs $\odd, %rcx
+    movabs $\even, %rdx
+    test $1, %r13
+    cmovz %rdx, %rcx
     cmp %rcx, (%rsp)
     jne .Lfailed
 .endm
@@ -30,7 +33,7 @@ _start:
     sub $2, %rdi             # Previous session's handle on restart
     lea 1(%rsp), %r11
     read_checked 3, -9
-    check_buffer 0x5555555555555555
+    check_buffer 0x5555555555555555, 0x5555555555555555
 
     mov %r13, %rdi
     mov $0x60000fff, %r11d    # Last writable byte before an unmapped page
@@ -40,15 +43,15 @@ _start:
 
     lea 1(%rsp), %r11
     read_checked 3, 3
-    check_buffer 0x5555555543424155   # ABC, cursor unchanged by failed copy
+    check_buffer 0x5555555543424155, 0x5555555558575655   # ABC or VWX
 
     lea 4(%rsp), %r11
     read_checked 4, 2
-    check_buffer 0x5555454443424155   # ABCDE, short read leaves both suffix bytes
+    check_buffer 0x5555454443424155, 0x55555a5958575655   # ABCDE or VWXYZ
 
     lea 6(%rsp), %r11
     read_checked 1, 0
-    check_buffer 0x5555454443424155
+    check_buffer 0x5555454443424155, 0x55555a5958575655
     cmp %r13, %rdi
     jne .Lfailed
     add $16, %rsp
