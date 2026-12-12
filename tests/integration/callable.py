@@ -39,7 +39,7 @@ def check(app, expected):
     else:
         selected = doc["selected_providers"][call["selected"]]
         if (call["decision"] != "bound" or selected["source"] != "guest"
-                or selected["address"] != call["value"] or call["missing_evidence"]
+                or selected["address"] != call["value"] or call["missing_evidence"] is not None
                 or selected["identity"] != dict(identifier="work", module="libfixture.so",
                                                 abi=0, version=None, kind="function")):
             raise ValueError(call)
@@ -88,7 +88,7 @@ with tempfile.TemporaryDirectory() as scratch:
         raise ValueError(lazy)
     weak, = [b for b in writes if b["symbol"] == "absent"]
     if (weak["decision"] != "weak_zero" or weak["addend"] != -3
-            or weak["value"] != 0xfffffffffffffffd or weak["missing_evidence"]):
+            or weak["value"] != 0xfffffffffffffffd or weak["missing_evidence"] is not None):
         raise ValueError(weak)
     first, second = sorted((b for b in writes if b["symbol"] == "missing"), key=lambda b: b["target"])
     if second["target"] != first["target"] + 8 or [first["addend"], second["addend"]] != [-3, 5]:
@@ -97,10 +97,11 @@ with tempfile.TemporaryDirectory() as scratch:
         raise ValueError("duplicate required identity")
     required = doc["required_identities"][first["required"]]
     for b in (first, second):
+        evidence = doc["evidence_sets"][b["missing_evidence"]]
         if (b["decision"] != "rejected" or b["reason"] != "unresolved_symbol"
                 or b["selected"] is not None or required["identifier"] != "missing"
-                or required["kind"] is not None or "kind" not in b["missing_evidence"]
-                or "provider" not in b["missing_evidence"]):
+                or required["kind"] is not None or "kind" not in evidence
+                or "provider" not in evidence):
             raise ValueError(b)
 
     # Locate the sole JUMP_SLOT by its ELF64 r_offset and low r_info word.
@@ -118,30 +119,51 @@ with tempfile.TemporaryDirectory() as scratch:
         raise ValueError(overflow)
 
 
-with tempfile.TemporaryDirectory() as scratch:
-    app = Path(scratch)
-    (app / "sce_sys").mkdir()
-    (app / "sce_sys/param.json").write_text("{}")
-    assemble(app, Path(sys.argv[2]), "eboot.bin", """
+def repeated(app, symbol, count):
+    assemble(app, Path(sys.argv[2]), "eboot.bin", f"""
         .text
         .global _start
         .type _start,@function
         _start: ret
         .data
-        .rept 50000
-        .quad _start
+        .rept {count}
+        .quad {symbol}
         .endr
     """, "-shared", "-e", "_start")
     doc = report(app)
     required, = doc["required_identities"]
-    selected, = doc["selected_providers"]
     writes = doc["bindings"]
-    if (required["identifier"] != "_start" or selected["identity"]["identifier"] != "_start"
-            or len(writes) != 50000 or doc["startup_writes"] != list(range(50000))
-            or doc["deferred_calls"] or doc["blockers"] != ["backend_unqualified"]):
+    if (required["identifier"] != symbol or len(writes) != count
+            or doc["startup_writes"] != list(range(count)) or doc["deferred_calls"]):
         raise ValueError("incomplete repeated binding inventory")
     for i, b in enumerate(writes):
-        if (b["decision"] != "bound" or b["required"] != 0 or b["selected"] != 0
-                or b["value"] != selected["address"] or b["addend"] != 0
-                or b["target"] != writes[0]["target"] + 8 * i):
+        if (b["required"] != 0 or b["symbol"] != symbol or b["type"] != 1 or b["addend"] != 0
+                or "offset" in b or b["target"] != writes[0]["target"] + 8 * i):
+            raise ValueError(b)
+    return doc
+
+
+with tempfile.TemporaryDirectory() as scratch:
+    app = Path(scratch)
+    (app / "sce_sys").mkdir()
+    (app / "sce_sys/param.json").write_text("{}")
+    doc = repeated(app, "_start", 50000)
+    selected, = doc["selected_providers"]
+    if (selected["identity"]["identifier"] != "_start" or doc["evidence_sets"]
+            or doc["blockers"] != ["backend_unqualified"]):
+        raise ValueError("unexpected repeated binding metadata")
+    for b in doc["bindings"]:
+        if (b["decision"] != "bound" or b["selected"] != 0
+                or b["value"] != selected["address"] or b["missing_evidence"] is not None):
+            raise ValueError(b)
+
+    doc = repeated(app, "missing", 60000)
+    evidence, = doc["evidence_sets"]
+    blocker = "eboot.bin:unresolved_symbol:1:missing"
+    if (set(evidence) != {"provider", "module", "version", "kind"} or doc["selected_providers"]
+            or doc["blockers"] != [blocker] * 60000 + ["backend_unqualified"]):
+        raise ValueError("incomplete unresolved binding evidence or blockers")
+    for b in doc["bindings"]:
+        if (b["decision"] != "rejected" or b["reason"] != "unresolved_symbol"
+                or b["selected"] is not None or b["missing_evidence"] != 0):
             raise ValueError(b)
