@@ -1,14 +1,39 @@
 # A PS5 compatibility platform for macOS
 
-**Status** — Proposed for review. See [delivery and ownership](PROCESS.md) for the approval and delegation workflow.
+**Status** — Step 1 merged in [PR #2, reviewed at `ddd4a51`](https://github.com/coma8765/gta5-port-macos/pull/2/commits/ddd4a5180afc1ebe9db0667f2d3385093f482cba2ae4f89cbb480b56bc89e4f3). The next batch is proposed for review. See [delivery and ownership](PROCESS.md).
 
 Build one macOS application that can inspect, launch and report compatibility for different PS5 games. Start with a user-mode runtime on Apple silicon. Run the guest program, implement the PS5 services it calls, and translate its graphics and audio work to macOS. Use ANIMAL WELL as the first real test of that path. A second program must exercise the same runtime from the beginning.
 
-**First milestone** — Measure two CPU execution paths, decode a real driver submission offline and attempt the first guest service call. Run these experiments in parallel with the minimum content reader. Defer the full launcher until the team can explain what blocks live execution and rendering.
+**Next milestone** — Produce a validated guest process layout for the synthetic programs and a complete account of what prevents the first real application from starting. Keep the private image read-only. Its first live service call is a later milestone that requires a qualified CPU backend.
+
+### What Step 1 established
+
+The clean Release build passed all 11 CTest checks, including the private inventory regression. The full CPU comparison runs separately. Both candidates failed correctness or isolation checks despite meeting the synthetic timing target.
+
+| Evidence | Decision |
+| --- | --- |
+| Synthetic A → B → A reached service exits. B resolved its library export and the caller observed −22 | Preserve this regression and add independent execution of the raw routines |
+| Concurrent Unicorn engines lost locked increments in shared memory | Keep the parallel configuration disqualified. Test serialized scheduling separately |
+| Rosetta failed the TLS and code placement probes and lacks guest isolation | Keep it as a synthetic comparison only |
+| The C1 decoder parsed 18 packets and rejected missing state and truncation | Continue offline rendering work. A live game submission remains unobserved |
+| The image inspector found five loadable segments and 17 direct dependencies using root-only lookup | Extend discovery into subdirectories before classifying dependencies as absent |
+
+### Next batch and exit criteria
+
+Run four independent workstreams against the same reviewed code. They advance the existing roadmap. The integration owner combines the results in `ps5_runtime`.
+
+| Workstream | Deliverable for this batch | Evidence required |
+| --- | --- | --- |
+| `ps5_content` · Step 2 | Nested read-only application tree | Directory and image sources return identical metadata and file hashes for A and B. Distinguish unsupported paths from absent files |
+| `ps5_loader` · Step 3 | Per-module mappings, imports, exports, relocations, TLS and initialization order | Apply both synthetic layouts in test memory. Inventory every dependency and relocation in the appendix, with the module, symbol or operation for each startup blocker |
+| `ps5_cpu` · Step 4 | One Unicorn engine with independently saved guest thread contexts | Pass the serialized scheduling checks in Step 4 and report parallel execution separately |
+| `ps5_gpu` · Step 6 offline work | Reusable command decoder and one offscreen rendering test | Reproduce the C1 checks and compare an original clear and textured triangle against expected pixels. Report which stages still use synthetic inputs |
+
+**Integration check** — From a clean build, reproduce A → B → A through the shared loader and session. For the private image, emit a read-only preflight report with the proposed layout, binding decisions and unresolved work. Mark the title blocked if any required startup binding, mapping or CPU qualification is missing. Offline graphics can progress independently of startup.
 
 ## 1. Starting point and scope
 
-The project starts without a runner, build system or test suite. Initial measurements used arm64 macOS 26.7.3 with Apple Clang 21, CMake 4.5 and a discoverable Metal compiler.
+The reviewed baseline includes CMake, CTest, `ps5_startup`, content and loader libraries, and standalone CPU and GPU experiments. Initial measurements used arm64 macOS 26.7.3 with Apple Clang 21, CMake 4.5 and a discoverable Metal compiler.
 
 The [PS5 hardware specifications](https://blog.playstation.com/2020/03/18/unveiling-new-details-of-playstation-5-hardware-technical-specs/) describe an x86-64 CPU and an RDNA 2-based GPU. Plan for three distinct translation problems on this Mac.
 
@@ -73,7 +98,7 @@ ps5run run "$SOURCE" --user local
 
 ### Step 1 — Test the highest risks in parallel
 
-Set up CMake, CTest, output exclusions and a small result schema. Start the four tracks below immediately. Work on the complete reader, loader and backend integration in steps 2–4 can overlap. Do not make CPU or graphics experiments wait for the private image.
+Retain the following protocol for reproducing the Step 1 experiments and comparing future backends. The CPU and graphics experiments run independently of the private image.
 
 #### 1A. Generate two independent guest programs
 
@@ -111,12 +136,12 @@ Use release builds with the same guest bytes and required checks enabled. Verify
 
 Implement the smallest reusable parts of steps 2 and 3 needed to read the canonical entry, inspect its dependency graph and initialize a guest stack. Begin with fixture A. With a qualified backend, attempt the local entry under a five-second deadline and stop at the first service boundary, unsupported relocation, missing startup dependency or fault. Record the exact reason without inventing successful service returns. A CPU isolation failure blocks the live attempt only.
 
-**Milestone review** — Deliver a CPU comparison with a decision for each candidate, the independent graphics decode and missing-data test, reproducible A/B fixtures and the first startup result. Distinguish a measured failure from a test that could not run. If both execution paths fail, prioritize another backend. If state decoding fails, resolve that evidence gap before expanding the renderer. Defer UI investment while either path lacks a viable design.
+**Milestone review** — Record observed failures separately from tests that could not run. Both original CPU configurations failed. The next experiment changes how guest threads share one engine. If this cannot preserve the required behavior, evaluate another backend with the same fixtures. Defer the launcher until both startup and graphics have viable paths.
 
 ### Step 2 — Open multiple content sources without modifying them
 
-1. Implement `src/content/directory.cpp`, `src/content/app_descriptor.cpp` and `tests/content/directory_test.cpp`. Support a local tree first. Validate paths, metadata and entry points. Reject ambiguous matches, escaping symlinks and traversal.
-2. Add `src/content/pfs.cpp` and `src/content/pfsc.cpp`. Follow the outer filesystem’s directory and extent records to a nested stream. Derive block geometry from headers, check all offset arithmetic and validate the terminal index entry. Support stored blocks and bounded [zlib](https://zlib.net/manual.html) streams first. Reject unknown codecs explicitly. Use a bounded block cache.
+1. Extend `src/content/directory.cpp` and `src/content/image.cpp` behind one read-only tree interface. Add nested listing and lookup, bounded reads and a shared application descriptor. Validate paths, metadata and entry points. Reject ambiguous matches, escaping symlinks and traversal.
+2. Reuse the existing PFS and PFSC readers. Follow directory and extent records to a nested stream, derive geometry from headers and validate offsets including the terminal index entry. Preserve stored blocks and bounded [zlib](https://zlib.net/manual.html) decoding. Reject unknown codecs explicitly. Add a bounded block cache for repeated reads.
 3. Expose the logical volume through `src/content/exfat.cpp`. Follow the [exFAT specification](https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification) for boot geometry, checksums, directory sets, UTF-16 names, contiguous extents and FAT chains. Limit reads to declared file and volume lengths. Test truncation, cycles, duplicate names, invalid sizes and cross-block reads. Use [MkPFS](https://github.com/PSBrew/MkPFS) as an independent format reference.
 4. Test identical generated content as a directory and as an image. Vary the outer filename, stream position, file order and compression mix. Keep other nested filesystems behind the same source contract.
 
@@ -124,14 +149,20 @@ Implement the smallest reusable parts of steps 2 and 3 needed to read the canoni
 
 ### Step 3 — Build a loader and dependency inventory
 
-1. In `src/loader/{module,elf,wrapper}.cpp`, distinguish plain ELF from supported wrappers. Validate wrapper records and map each usable segment to its actual backing range. An embedded ELF signature alone cannot establish a valid file mapping. Report missing, opaque or unsupported segments with their module identity.
+1. Extend `src/loader/module.cpp` and the inventory in `src/loader/startup.cpp`. Preserve the plain ELF and wrapper checks. Validate each segment against its actual backing range. Report missing, opaque or unsupported segments with their module identity.
 2. In `src/loader/{mapping,linker}.cpp`, plan guest mappings independently of host pages. Validate machine type, load bias, entry, alignment, sizes, overlap and protections. Describe zero-fill ranges and thread-local storage (TLS) in the mapping plan. Use [ELF program headers](https://gabi.xinuos.com/elf/07-pheader.html) and [dynamic linking tables](https://gabi.xinuos.com/elf/08-dynamic.html) even when section headers are absent.
 3. Inventory direct and transitive dependencies, imports, exports and relocations. Match imports against the export and service descriptors supplied by the runtime. Return binding records and explicit unresolved entries. Distinguish unresolved startup requirements from deferred calls. Do not substitute backup files or similar names automatically.
-4. Add `tests/loader/` cases for shared libraries, rebasing, BSS, permissions, TLS, missing modules, unsupported relocations and a wrapper whose physical offsets differ from ELF offsets.
+4. Add `tests/loader/` cases for shared libraries, rebasing, BSS, permissions, TLS, missing modules, unsupported relocations and a wrapper whose physical offsets differ from ELF offsets. Test a nested module with mismatched ABI and a transitive dependency with multiple unsupported relocation types. Preserve encounter order when reporting the first blocker.
 
 **Pass when** `check` produces stable module graphs for both fixtures, relocations land at expected guest addresses, and a broken module fails before execution. The local image should produce the dependency inventory in the appendix or a precise discrepancy.
 
 ### Step 4 — Integrate the selected CPU path and session lifecycle
+
+**First experiment** — Use one Unicorn engine and a shared guest address space. Save separate register state, stacks and TLS bases for two guest threads. Yield at bounded instruction counts and service exits. Keep scheduling policy in the runtime. Run A and B both as raw routines with independently initialized inputs and through the loader, comparing service exits and caller results.
+
+Across 100 reproducible scheduling seeds, require exactly 200,000 locked increments per run, the expected published payload and distinct TLS values after switches. Record a failing seed for replay. Repeat the Step 1B cancellation and timing tests with scheduling overhead included. Confirm that the loop starts before measuring interruption.
+
+Report serialized and parallel results independently. Retain the concurrent atomicity failure as a regression case. A serialized pass qualifies only that diagnostic mode. Before any real execution, verify the selected mode's memory isolation, service and system-call mediation, fault handling and cancellation, plus every required startup binding. If a workload requires unsupported concurrency, stop with that reason.
 
 1. Promote only the tested functionality from step 1B. Define `include/ps5/cpu.hpp` around guest memory, register state, bounded execution and explicit exits for service calls, faults, cancellation and budget exhaustion. Report available capabilities at startup. Keep engine-specific types private to `src/cpu/`.
 2. Connect the loader plan, CPU and deterministic clock in `src/runtime/session.cpp`. Add `src/cli/main.cpp` for inspection, checking and headless execution. Keep instruction tracing optional. Preserve a diagnostic backend for reproducible failures when feasible.
@@ -185,11 +216,10 @@ Run `inspect` and `check` on the new source. Compare its required modules, reloc
 
 ## 4. Effort and uncertainty
 
-These are rough engineering allocations for one experienced developer per workstream, with overlap across workstreams. Re-estimate after step 1. The estimates cover an initial working subset and assume a usable existing CPU engine. A custom translator, broad compatibility and full game completion are outside these ranges.
+These are the original planning ranges for one experienced developer per workstream, with overlap across workstreams. They assume a usable existing CPU engine. That assumption remains unproven. Re-estimate execution work after the serialized experiment. A custom translator, broad compatibility and full game completion are outside these ranges.
 
 | Work | Person-weeks | Main uncertainty |
 | --- | --- | --- |
-| First experiments, fixtures and minimal startup attempt | 3–6 | Ability to map code, mediate execution and interpret captured state |
 | Complete the initial content and loader subset | 2–5 | Wrapper variants, dependencies and relocations |
 | CPU integration and initial services | 6–16+ | Thread semantics, TLS, correctness, performance and missing imports |
 | Graphics through one live frame | 12–40+ | Packet semantics, shader variants, resource formats and synchronization |
@@ -222,5 +252,7 @@ hexdump -C -s 0x60000 -n 48 "$SOURCE"
 | Executable metadata | Wrapper with 12 records. Little-endian x86-64 ELF64 header at `+0x1a0`, type `0xfe10`, entry value `0x70`, 14 program headers and five `PT_LOAD` segments |
 | Loader regression | All five loadable ranges match the corresponding bytes of the separate ELF backup in this image. Their physical offsets differ. Select the canonical entry and validate mappings from its records |
 | Linker baseline | 17 direct `DT_NEEDED` entries. Main executable relocation counts by numeric type are 2 × type 1, 3 × type 6, 406 × type 7 and 2,812 × type 8 |
+
+**Next private check** — Account for all 3,223 main executable relocations and classify all 17 direct dependencies. Report transitive dependencies separately. The root lookup stopped at `libSceAgcDriver.prx`. Inspect candidates under `sce_module/` and `fakelib/`, including `fakelib/libSceAgcDriver.sprx`. Verify identity, version, ABI and required exports before proposing a binding. A similar filename alone is insufficient.
 
 The dependencies include kernel and C runtime services, AGC graphics, video output, NGS2 and audio output, input, save data, user and system services. Treat these names as inventory. Determine the necessary behavior from the actual calls. The image also contains `fakelib/`, `sce_module/`, `ampr_emu.index` and backup files. Their presence does not prove that the application can boot or that every dependency is available.
