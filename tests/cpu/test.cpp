@@ -43,6 +43,14 @@ static void smoke() {
     result = cpu->run(id, 5, limit, code + 5);
     expect(result.reason == Reason::stopped && result.state.rax == 42, "service_return");
 
+    // Reuse a cached block with a different stop in its interior.
+    auto warm = cpu->create({code});
+    expect(cpu->run(warm, 4, limit).reason == Reason::service, "warm_service");
+    auto replay = cpu->create({code});
+    result = cpu->run(replay, 4, limit, code + 1);
+    expect(result.reason == Reason::stopped && result.state.rip == code + 1, "cached_stop");
+    expect(cpu->run(replay, 4, limit).reason == Reason::service, "resume_cached_stop");
+
     for (auto offset : {6, 8, 10, 12}) {
         auto thread = cpu->create({code + offset});
         result = cpu->run(thread, 16, limit);

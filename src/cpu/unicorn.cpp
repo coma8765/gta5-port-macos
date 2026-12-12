@@ -83,10 +83,14 @@ class Unicorn final : public Engine {
         uc_emu_stop(engine.get());
     }
 
+    // A new stop can lie inside a block cached on an earlier dispatch.
+    // Unicorn's translation-time end address alone misses those stops.
+    uint64_t checkpoint{};
     static void instruction(uc_engine* uc, uint64_t pc, uint32_t size, void* arg) {
         auto& self = *static_cast<Unicorn*>(arg);
         self.instruction_pc = pc;
-        if (!self.remaining) self.halt(Reason::budget);
+        if (self.checkpoint && pc == self.checkpoint) self.halt(Reason::stopped);
+        else if (!self.remaining) self.halt(Reason::budget);
         else if (self.cancelled.load(std::memory_order_relaxed))
             self.halt(Reason::cancelled, "cancelled");
         else if ((--self.remaining & 1023) == 0 && Clock::now() >= self.deadline)
@@ -251,10 +255,11 @@ public:
         if (!budget) return {Reason::budget, regs, {}};
         deadline = limit;
         remaining = budget;
+        checkpoint = stop;
         reason = Reason::stopped;
         fault_address.reset();
         detail = "";
-        auto result = uc_emu_start(engine.get(), regs.rip, stop ? stop : UINT64_MAX, 0, 0);
+        auto result = uc_emu_start(engine.get(), regs.rip, UINT64_MAX, 0, 0);
         check(uc_context_save(engine.get(), context));
         regs = state();
         switch (result) {
