@@ -12,11 +12,33 @@ namespace ps5::loader {
 struct Segment {
     uint64_t offset, vaddr, filesz, memsz;
     uint32_t flags;
+    uint64_t align{};
 };
 
 struct Relative {
     uint64_t vaddr;
     int64_t addend;
+};
+
+struct Relocation {
+    uint64_t vaddr;
+    int64_t addend;
+    uint32_t type, symbol;
+    bool plt;
+};
+
+struct Symbol {
+    std::string name;
+    uint64_t value, size;
+    uint16_t section;
+    uint8_t info, visibility;
+};
+
+struct Candidate {
+    std::string dependency, path, reason, soname;
+    uint16_t abi{};
+    std::vector<std::string> dependencies;
+    size_t exports{};
 };
 
 struct Module {
@@ -28,6 +50,13 @@ struct Module {
     std::vector<std::string> dependencies;
     std::map<uint32_t, size_t> relocation_counts;
     std::vector<Relative> relative;
+    std::string soname;
+    uint16_t abi{}; // ELF OS ABI and ABI version, low byte first
+    bool bind_now{}, versioned{};
+    std::vector<Symbol> symbols; // ELF symbol index order, including STN_UNDEF
+    std::vector<Relocation> relocations;
+    std::vector<Candidate> candidates; // paths considered for each DT_NEEDED
+    std::string symbol_error;
 };
 
 // Minimal synthetic process stack. argc, argv terminator, envp terminator,
