@@ -58,9 +58,53 @@ static std::map<uint64_t, uint8_t> apply_plan(const Files& files, const Plan& p)
     return memory;
 }
 
+static void check_calls(const fs::path& root) {
+    Files files{{"eboot.bin", load(root/"eboot.bin")}, {"libfixture.so", load(root/"libfixture.so")}};
+    auto p = build(files);
+    check(p.blockers.empty() && p.modules.at(0).module.bind_now);
+    check(p.bindings.size() == 1 && p.bindings[0].type == 7 && p.bindings[0].symbol == "work");
+    check(p.bindings[0].value == p.modules.at(1).exports.at("work"));
+    check(p.modules[1].callable("work") == p.bindings[0].value);
+    check(p.modules[1].callable("fixture_error") == p.modules[1].exports.at("fixture_error"));
+    files["libfixture.so"] = load(root/"object.so");
+    blocked(files, "incompatible_callable:7:work");
+    auto rejected = build(files);
+    const auto& provider = rejected.modules.at(1);
+    check(provider.exports.contains("fixture_error") && !provider.callable("fixture_error"));
+    const auto& failure = rejected.bindings.at(0);
+    check(!provider.callable("work") && !failure.deferred);
+    check(failure.provider.empty() && failure.value == 0);
+    files["libfixture.so"] = load(root/"text-object.so");
+    blocked(files, "incompatible_callable:7:work");
+    files["libfixture.so"] = load(root/"data-function.so");
+    blocked(files, "unsupported_export:libfixture.so");
+}
+
+static void check_weak(const fs::path& root) {
+    Files files{{"eboot.bin", load(root/"weak")}, {"libfixture.so", load(root/"libfixture.so")}};
+    for (bool present : {false, true}) {
+        if (present) files["libfixture.so"] = load(root/"object.so");
+        auto p = build(files);
+        apply_plan(files, p);
+        auto value = present ? p.modules.at(1).exports.at("optional") : 0;
+        check(p.bindings.size() == 2);
+        check(p.bindings[0].type == 6 && p.bindings[0].value == value);
+        check(p.bindings[1].type == 1 && p.bindings[1].value == value + 3);
+        for (const auto& b : p.bindings) {
+            check(b.symbol == "optional" && !b.deferred && b.reason.empty());
+            check(b.provider == (present ? "libfixture.so" : "undefined_weak"));
+        }
+    }
+    files["eboot.bin"] = load(root/"strong");
+    files["libfixture.so"] = load(root/"libfixture.so");
+    blocked(files, "unresolved_symbol:6:optional");
+}
+
 int main(int argc, char** argv) {
     check(argc == 3);
     fs::path fixtures(argv[1]), extra(argv[2]);
+    check_calls(extra/"calls");
+    check_weak(extra/"calls");
     Files files{{"eboot.bin", load(fixtures/"A/eboot.bin")}};
     auto a = build(files);
     auto memory = apply_plan(files, a);
