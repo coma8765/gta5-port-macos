@@ -44,7 +44,7 @@ def check(source):
             index = b["diagnostic"]
             require(type(index) is int and 0 <= index < len(doc["diagnostics"]), "diagnostic index")
             row = doc["diagnostics"][index]
-            require("addend" in b and not row.keys() & b.keys(), "overlapping diagnostic")
+            require(not row.keys() & b.keys(), "overlapping diagnostic")
             b.update(row)
         else:
             require("diagnostic" not in b, "missing diagnostics table")

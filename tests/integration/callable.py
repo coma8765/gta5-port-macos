@@ -120,7 +120,7 @@ with tempfile.TemporaryDirectory() as scratch:
         raise ValueError(overflow)
 
 
-def repeated(app, symbol, count, *, compact=False, varying=False):
+def repeated(app, symbol, count, *, encoding="full", varying=False):
     assemble(app, Path(sys.argv[2]), "eboot.bin", f"""
         .text
         .global _start
@@ -139,15 +139,17 @@ def repeated(app, symbol, count, *, compact=False, varying=False):
     if (required["identifier"] != symbol or len(writes) != count
             or doc["startup_writes"] != list(range(count)) or doc["deferred_calls"]):
         raise ValueError("incomplete repeated binding inventory")
-    if compact:
+    if encoding != "full":
         diagnostic, = doc["diagnostics"]
-        if diagnostic != dict(decision="rejected", required=0, selected=None,
-                              missing_evidence=0):
+        expected = dict(decision="rejected", required=0, selected=None, missing_evidence=0)
+        if encoding == "shared_addend":
+            expected["addend"] = 0
+        if diagnostic != expected:
             raise ValueError(diagnostic)
     elif "diagnostics" in doc:
         raise ValueError("unexpected compact report")
     for i, b in enumerate(writes):
-        if compact and b["diagnostic"] != 0:
+        if encoding != "full" and b["diagnostic"] != 0:
             raise ValueError(b)
         if b["required"] != 0 or b["addend"] != (i if varying else 0):
             raise ValueError(b)
@@ -171,13 +173,14 @@ with tempfile.TemporaryDirectory() as scratch:
                 or b["value"] != selected["address"] or b["missing_evidence"] is not None):
             raise ValueError(b)
 
-    for symbol, count, compact, varying in (
-        ("missing", 60000, False, False),
-        ("optional_handler", 60000, True, False),
-        ("optional_handler", 60000, True, True),
-        ("missing", 65536, True, False),
+    for symbol, count, encoding, varying in (
+        ("missing", 60000, "full", False),
+        ("optional_handler", 60000, "compact", False),
+        ("optional_handler", 60000, "compact", True),
+        ("missing", 65536, "compact", False),
+        ("optional_handleroptional_handler", 65536, "shared_addend", False),
     ):
-        doc = repeated(app, symbol, count, compact=compact, varying=varying)
+        doc = repeated(app, symbol, count, encoding=encoding, varying=varying)
         evidence, = doc["evidence_sets"]
         blocker = f"eboot.bin:unresolved_symbol:1:{symbol}"
         if (set(evidence) != {"provider", "module", "version", "kind"} or doc["selected_providers"]
