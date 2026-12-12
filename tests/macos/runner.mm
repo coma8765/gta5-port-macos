@@ -29,8 +29,8 @@ int main(int argc, char **argv) {
     if (argc == 2) return qualify(std::string_view(argv[1]) == "report");
     if (argc != 4) return 1;
     @autoreleasepool {
-        NSArray *prepare = @[@"--prepare", @"--prepare", @"--prepare-atexit", @"--prepare-dt-init", @"--prepare-main"];
-        NSArray *launch = @[@"--execute", @"--execute-init-env", @"--execute-atexit", @"--execute-dt-init", @"--execute-main"];
+        NSArray *prepare = @[@"--prepare", @"--prepare", @"--prepare-atexit", @"--prepare-dt-init", @"--prepare-main", @"--prepare-game-intent"];
+        NSArray *launch = @[@"--execute", @"--execute-init-env", @"--execute-atexit", @"--execute-dt-init", @"--execute-main", @"--execute-game-intent"];
         if (startupModes.size() != launch.count) return 1;
         for (size_t i = 0; i < startupModes.size(); ++i) {
             if (![prepare[i] isEqual:@(startupModes[i].prepare)] ||
@@ -81,6 +81,8 @@ int main(int argc, char **argv) {
 #endif
         }
 
+        NSString *intent = diagnostics(@{@"executed": @YES, @"game_intent_returned": @YES}, nil, NO);
+        if (![intent containsString:@"Game-intent initialization returned"]) return 1;
         NSDictionary *partial = @{@"executed": @YES, @"reason": @"constructor_fault",
             @"dt_init_entered": @YES, @"dt_init_returned": @NO, @"constructors_returned": @3,
             @"constructor_services": @7, @"guest_pc": @4096, @"source_unchanged": @NO};

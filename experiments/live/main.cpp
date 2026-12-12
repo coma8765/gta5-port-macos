@@ -55,6 +55,7 @@ void print(const ps5::runtime::LiveReport& report) {
               << R"(,"constructors_returned":)" << r.constructors_returned
               << R"(,"constructor_services":)" << r.constructor_services
               << R"(,"main_entered":)" << r.main_entered
+              << R"(,"game_intent_returned":)" << r.game_intent_returned
               << R"(,"main_services":)" << r.main_services
               << R"(,"verified":)" << report.verified
               << R"(,"last_stage":)" << std::quoted(r.stage)
@@ -87,11 +88,13 @@ int main(int argc, char** argv) {
     else if (flag == "--execute-dt-init") mode = LiveMode::dt_init;
     else if (flag == "--prepare-main") mode = LiveMode::prepare_main;
     else if (flag == "--execute-main") mode = LiveMode::guest_main;
+    else if (flag == "--prepare-game-intent") mode = LiveMode::prepare_intent;
+    else if (flag == "--execute-game-intent") mode = LiveMode::game_intent;
     else if (flag == "--execute") mode = LiveMode::first_call;
     else if (flag == "--execute-init-env") mode = LiveMode::init_env;
     else if (flag == "--execute-atexit") mode = LiveMode::register_callbacks;
     else {
-        std::cerr << "usage: ps5_live IMAGE (--prepare|--prepare-atexit|--execute|--execute-init-env|--execute-atexit|--prepare-dt-init|--execute-dt-init|--prepare-main|--execute-main)\n";
+        std::cerr << "usage: ps5_live IMAGE (--prepare|--prepare-atexit|--execute|--execute-init-env|--execute-atexit|--prepare-dt-init|--execute-dt-init|--prepare-main|--execute-main|--prepare-game-intent|--execute-game-intent)\n";
         return 2;
     }
     bool execute = !preparation_only(mode);
@@ -107,7 +110,8 @@ int main(int argc, char** argv) {
         while (!done.stop_requested() && !interrupted) std::this_thread::sleep_for(1ms);
         if (interrupted) cancel.request_stop();
     });
-    const unsigned budget = (mode == LiveMode::dt_init || mode == LiveMode::guest_main) ? 65536 : 16;
+    const unsigned budget = (mode == LiveMode::dt_init || mode == LiveMode::guest_main ||
+                             mode == LiveMode::game_intent) ? 65536 : 16;
     auto report = ps5::runtime::live(argv[1], mode, {budget, 5s, cancel.get_token()});
     print(report);
     return std::cout && report.unchanged == true &&

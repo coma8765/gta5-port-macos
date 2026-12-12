@@ -9,29 +9,39 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "loader"))
 from plan import assemble, library
 
 
-def libc_imports(data):
-    # Use the two spare DT_NEEDED slots for the native descriptors. Both
-    # reference the string "libc" in the dynamically linked string table.
+def native_imports(data, intent):
+    # Per module, keep DT_NEEDED and repurpose two extra dependency slots
+    # for the module and library descriptors using the same string offset.
     phoff, = struct.unpack_from("<Q", data, 32)
     count, = struct.unpack_from("<H", data, 56)
     dynamic, = (struct.unpack_from("<Q", data, h + 8)[0]
                 for h in range(phoff, phoff + count * 56, 56)
                 if struct.unpack_from("<I", data, h)[0] == 2)
-    assert all(struct.unpack_from("<Q", data, dynamic + i * 16)[0] == 1 for i in range(3))
-    offset, = struct.unpack_from("<Q", data, dynamic + 24)
-    struct.pack_into("<QQ", data, dynamic + 16, 0x61000045, 4 << 48 | 0x101 << 32 | offset)
-    struct.pack_into("<QQ", data, dynamic + 32, 0x61000049, 3 << 48 | 1 << 32 | offset)
+    descriptors = [(4, 3)]
+    if intent:
+        descriptors.extend([(12, 11), (11, 10)])
+    for i, (module, library_id) in enumerate(descriptors):
+        base = dynamic + 48 * i
+        assert all(struct.unpack_from("<Q", data, base + j * 16)[0] == 1 for j in range(3))
+        offset, = struct.unpack_from("<Q", data, base + 24)
+        struct.pack_into("<QQ", data, base + 16, 0x61000045, module << 48 | 0x101 << 32 | offset)
+        struct.pack_into("<QQ", data, base + 32, 0x61000049, library_id << 48 | 1 << 32 | offset)
     for symbol, nid in ((b"FirstImportXXXX", b"bzQExy189ZI#D#E"),
                         (b"ExitHandlerXXXX", b"8G2LB+A3rzg#D#E"),
-                        (b"FillServiceXXXX", b"8zTFvBIAIN8#D#E")):
+                        (b"FillServiceXXXX", b"8zTFvBIAIN8#D#E"),
+                        (b"GameIntentXXXXX", b"m87BHxt-H60#L#M"),
+                        (b"VideoOpenXXXXXX", b"Up36PTk687E#K#L")):
         data = data.replace(symbol, nid)
     return data
 
 
-def make_native(root, llvm, libc=False, constructors=False):
+def make_native(root, llvm, libc=False, constructors=False, intent=False):
     flags = []
     if libc:
         deps = ("libc.prx", "libc", "spare")
+        if intent:
+            deps += ("libSceNpGameIntent.prx", "libSceNpGameIntent", "spare2",
+                     "libSceVideoOut.prx", "libSceVideoOut", "spare3")
         for dep in deps:
             library(root, llvm, dep, ".text\nret")
         flags = ["--no-as-needed", *deps]
@@ -151,8 +161,21 @@ def make_native(root, llvm, libc=False, constructors=False):
             xor %esi, %esi
             mov $5, %edx
             call FillServiceXXXX@PLT
+        .if {int(intent)}
+            mov $0x62000040, %edi
+            movq $40, (%rdi)
+            .org 0x138, 0x90
+            call GameIntentXXXXX@PLT
+            cmp 0x62000070, %eax
+            jne fail
+            mov $255, %edi
+            .org 0x150, 0x90
+            call VideoOpenXXXXXX@PLT
+            ud2
+        .else
             add $8, %rsp
             ret
+        .endif
         .else
             incl marker(%rip)
             ret
@@ -167,7 +190,7 @@ def make_native(root, llvm, libc=False, constructors=False):
     data = bytearray(path.read_bytes())
     struct.pack_into("<H", data, 7, 0x209)
     struct.pack_into("<H", data, 16, 0xfe10)
-    path.write_bytes(libc_imports(data) if libc else data)
+    path.write_bytes(native_imports(data, intent) if libc else data)
 
 
 if __name__ == "__main__":
@@ -180,4 +203,7 @@ if __name__ == "__main__":
         if status == 0 and libc:
             make_native(root, Path(sys.argv[2]), libc=True, constructors=True)
             status = subprocess.call([*command, "--constructors"])
+        if status == 0 and libc:
+            make_native(root, Path(sys.argv[2]), libc=True, constructors=True, intent=True)
+            status = subprocess.call([*command, "--intent"])
         sys.exit(status)

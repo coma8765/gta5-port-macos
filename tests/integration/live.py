@@ -13,13 +13,14 @@ def prepare(path, valid, mode="--prepare"):
     report = json.loads(proc.stdout)
     if (proc.returncode != (0 if valid else 1) or report["executed"] is not False or
             report["dispatch_count"] or report["atexit_returns"] or report["callbacks_returned"] or
-            report["verified"] is not False or
+            report["verified"] is not False or report["game_intent_returned"] or
             report["source_unchanged"] is not True or hashlib.sha256(path.read_bytes()).digest() != before or
             any(report[k] is not None for k in ("guest_pc", "resume_pc", "return_pc", "target"))):
         raise ValueError("invalid preparation report")
     if valid:
         expected = dict(last_stage="ready", reason="prepared", relative=2812, eager=5,
-                        plt=406, deferred={"--prepare": 403, "--prepare-atexit": 402, "--prepare-dt-init": 398, "--prepare-main": 398}[mode], module="eboot.bin")
+                        plt=406, deferred={"--prepare": 403, "--prepare-atexit": 402, "--prepare-dt-init": 398, "--prepare-main": 398,
+                                           "--prepare-game-intent": 397}[mode], module="eboot.bin")
         if any(report[k] != v for k, v in expected.items()):
             raise ValueError("unexpected startup plan")
     elif report["reason"] != "unsupported_source":
@@ -31,6 +32,7 @@ if len(sys.argv) == 3:
     prepare(Path(sys.argv[2]), True, "--prepare-atexit")
     prepare(Path(sys.argv[2]), True, "--prepare-dt-init")
     prepare(Path(sys.argv[2]), True, "--prepare-main")
+    prepare(Path(sys.argv[2]), True, "--prepare-game-intent")
 else:
     with tempfile.TemporaryDirectory() as scratch:
         path = Path(scratch) / "other.ffpfsc"

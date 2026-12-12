@@ -27,9 +27,13 @@ inline constexpr size_t native_argument_limit = 128;
 struct MainZeroFill {
     uint64_t return_pc, destination, length;
 };
+struct GameIntentCall {
+    uint64_t trap_pc, return_pc, rsp, parameter;
+};
 struct MainCall {
     uint64_t address, return_pc;
     std::vector<MainZeroFill> zero_fills{};
+    std::optional<GameIntentCall> intent{};
 };
 MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);
 

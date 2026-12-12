@@ -108,11 +108,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         return tree.read(name, 0, item->size);
     };
     prep.check();
-    const bool enter_main = mode == LiveMode::prepare_main || mode == LiveMode::guest_main;
+    const bool intent = mode == LiveMode::prepare_intent || mode == LiveMode::game_intent;
+    const bool enter_main = intent || mode == LiveMode::prepare_main || mode == LiveMode::guest_main;
     const bool initialize = enter_main || mode == LiveMode::dt_init || mode == LiveMode::prepare_init;
     const bool registration = initialize || mode == LiveMode::register_callbacks ||
                               mode == LiveMode::prepare_atexit;
-    auto plan = plan_typed(result.module, reader, profile(registration, initialize));
+    auto plan = plan_typed(result.module, reader, profile(registration, initialize, intent));
     result.stage = "static_check";
     prep.check();
     auto blockers = startup_blockers(plan);
@@ -168,7 +169,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         }
     }
     require(report.relative == 2812 && report.eager == 5 && report.lazy == 406 &&
-            report.deferred == (initialize ? 398 : registration ? 402 : 403) && startup.targets.at(first)->target == prefix.slot,
+            report.deferred == (intent ? 397 : initialize ? 398 : registration ? 402 : 403) &&
+            startup.targets.at(first)->target == prefix.slot,
             "unexpected_binding_set");
     prep.check();
     engine->map(callbacks, page, 5);
@@ -225,6 +227,16 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                 {image.bias + 0x18e36, frame - 25092, 4},
                 {image.bias + 0x1907c, frame - 48, 40},
             };
+            if (intent) {
+                const auto it = startup.targets.find(intent_trap);
+                require(it != startup.targets.end() && !startup.targets.contains(intent_trap + 1) &&
+                        it->second->target == image.bias + 0x2252870 &&
+                        it->second->symbol == "m87BHxt-H60#L#M" &&
+                        services::game_intent_binding(*it->second, intent_trap), "unexpected_intent_import");
+                engine->write(intent_trap + 1, std::array<uint8_t, 1>{0xc3});
+                startup.main_call->intent = GameIntentCall{intent_trap, image.bias + 0x18e54,
+                                                           frame - 25120 - 8, frame - 48};
+            }
         }
     }
     prep.check();
@@ -243,13 +255,24 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         expected.front() = expected.size();
         report.verified = result.dt_init_returned && result.main_entered &&
             result.constructors_returned == startup.dt_init->targets.size() &&
-            result.main_services == 2 && result.reason == "unresolved_call" &&
-            trap != startup.targets.end() && regs.rip == trap->first + 1 &&
-            trap->second->target == plan.modules.front().bias + 0x2252870 &&
-            result.target == "m87BHxt-H60#L#M" &&
-            result.return_pc == startup.main_call->address + 0x54 &&
-            regs.rsp == frame - 25120 - 8 && regs.rdi == frame - 48 &&
-            engine->memory().read(regs.rdi, params) == cpu::CopyResult::ok && params == expected;
+            result.game_intent_returned == intent && result.main_services == (intent ? 3 : 2) &&
+            result.reason == "unresolved_call" && trap != startup.targets.end() &&
+            regs.rip == trap->first + 1 && regs.rsp == frame - 25120 - 8 &&
+            engine->memory().read(frame - 48, params) == cpu::CopyResult::ok && params == expected;
+        if (report.verified && intent) {
+            // Main stores the returned status before calling sceVideoOutOpen.
+            std::array<uint8_t, 4> status{};
+            report.verified = trap->second->target == plan.modules.front().bias + 0x2252878 &&
+                trap->second->required.module == "libSceVideoOut.prx" &&
+                result.target == "Up36PTk687E#K#L" && result.return_pc == startup.main_call->address + 0x7e &&
+                regs.rdi == 255 && !regs.rsi && !regs.rdx && !regs.rcx &&
+                engine->memory().read(frame - 25100, status) == cpu::CopyResult::ok &&
+                std::bit_cast<uint32_t>(status) == 0;
+        } else if (report.verified) {
+            report.verified = trap->second->target == plan.modules.front().bias + 0x2252870 &&
+                result.target == "m87BHxt-H60#L#M" &&
+                result.return_pc == startup.main_call->address + 0x54 && regs.rdi == frame - 48;
+        }
         if (!report.verified && result.reason == "unresolved_call")
             result.reason = "unexpected_boundary";
         return;

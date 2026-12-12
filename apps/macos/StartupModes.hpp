@@ -14,4 +14,5 @@ inline constexpr std::array startupModes{
     StartupMode{"5D · Register atexit · Before DT_INIT", "--prepare-atexit", "--execute-atexit"},
     StartupMode{"5D · Execute DT_INIT", "--prepare-dt-init", "--execute-dt-init"},
     StartupMode{"5D · Enter main", "--prepare-main", "--execute-main"},
+    StartupMode{"5D · Initialize game intent", "--prepare-game-intent", "--execute-game-intent"},
 };

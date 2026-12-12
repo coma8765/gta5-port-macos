@@ -53,6 +53,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             result.exit = {cpu::Reason::fault, {}, error.what()};
         }
         result.init_env_returned = session.init_env_returned();
+        result.game_intent_returned = session.game_intent_returned();
         result.main_entered = session.main_entered();
         result.main_services = session.main_returns();
         result.dt_init_entered = session.dt_init_entered();

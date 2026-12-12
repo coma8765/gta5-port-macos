@@ -3,6 +3,7 @@
 #include "ps5/cpu.hpp"
 #include "services/read.hpp"
 #include "services/constructors.hpp"
+#include "services/game_intent.hpp"
 #include "services/atexit.hpp"
 
 #include <functional>
@@ -51,6 +52,8 @@ class Session {
     bool returned{};
     services::ExitHandlers handlers;
     services::ConstructorServices constructor_services;
+    services::GameIntent game_intent;
+    bool returned_intent{};
     bool entered_main{};
     unsigned main_services{};
     bool entered_init{}, finished_init{};
@@ -76,6 +79,7 @@ public:
     void register_read(Trap);
     void register_init_env(const PreparedStartup&);
     Event run_entry(std::span<const Trap>, const PreparedStartup&, std::stop_token);
+    bool game_intent_returned() const { return returned_intent; }
     bool main_entered() const { return entered_main; }
     unsigned main_returns() const { return main_services; }
     bool dt_init_entered() const { return entered_init; }

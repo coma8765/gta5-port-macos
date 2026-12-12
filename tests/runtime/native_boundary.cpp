@@ -14,6 +14,7 @@ using namespace ps5::runtime;
 namespace {
 constexpr uint64_t first = 0x70000000, on_exit_pc = first + 16;
 constexpr uint64_t fill_pc = first + 32, scratch = 0x62000000;
+constexpr uint64_t intent_pc = first + 40, params = scratch + 64;
 constexpr uint64_t callbacks = first + 4096, lazy = 0x71000000;
 
 void require(bool ok, const char* reason) {
@@ -36,12 +37,16 @@ enum class Mode {
     unresolved, boundary, init_env, register_callbacks, dt_init, init_budget, init_fault,
     init_bad_return, guest_main, main_budget, main_return, main_bad_return,
     bad_argc, bad_argv, bad_terminator,
-    constructors, wrong_target, constructor_budget, main_fills, wrong_fill
+    constructors, wrong_target, constructor_budget, main_fills, wrong_fill,
+    intent, null_intent, intent_budget, bad_reserved, wrong_intent_site
 };
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const bool fills = mode == Mode::main_fills || mode == Mode::wrong_fill;
+    const bool intent = mode == Mode::intent || mode == Mode::null_intent ||
+                        mode == Mode::intent_budget || mode == Mode::bad_reserved || mode == Mode::wrong_intent_site;
+    const uint32_t expected_status = mode == Mode::null_intent ? 0x80553804u : 0;
+    const bool fills = intent || mode == Mode::main_fills || mode == Mode::wrong_fill;
     const bool constructors = fills || mode == Mode::constructors || mode == Mode::wrong_target ||
                               mode == Mode::constructor_budget;
     const bool corrupt = mode == Mode::bad_argc || mode == Mode::bad_argv || mode == Mode::bad_terminator;
@@ -62,11 +67,19 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         if (name == "eboot.bin") return bytes;
         return {};
     };
-    auto plan = loader::plan_typed("eboot.bin", read, {.native_dependencies = {libc}});
+    loader::LinkOptions options{.native_dependencies = {libc}};
+    if (intent) {
+        options.native_dependencies.push_back({"libSceNpGameIntent.prx", "libSceNpGameIntent",
+            "libSceNpGameIntent", 0x101, 1, 0x209, loader::NativeStartup::stateless,
+            {{"m87BHxt-H60", loader::SymbolKind::function, intent_pc}}});
+        options.native_dependencies.push_back({"libSceVideoOut.prx", "libSceVideoOut", "libSceVideoOut",
+            0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
+    }
+    auto plan = loader::plan_typed("eboot.bin", read, options);
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -164,6 +177,17 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
             startup.main_call->zero_fills = {{0x802115, scratch + 17, 3}, {0x802126, scratch + 26, 5}};
         }
     }
+    if (intent) {
+        engine->write(intent_pc + 1, std::array<uint8_t, 1>{0xc3});
+        // The guest writes only the size. Test the final byte of the reserved range.
+        if (mode == Mode::bad_reserved) engine->write(params + 39, std::array<uint8_t, 1>{1});
+        startup.main_call->intent = GameIntentCall{intent_pc, 0x80213d, 0x7ffeff88, params};
+        if (mode == Mode::wrong_intent_site) ++startup.main_call->intent->return_pc;
+        if (mode == Mode::null_intent) {
+            startup.main_call->intent->parameter = 0;
+            engine->write(scratch + 0x70, std::bit_cast<std::array<uint8_t, 4>>(expected_status));
+        }
+    }
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -172,7 +196,30 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         require(result.dt_init_entered && result.dt_init_returned == both &&
                 result.constructors_returned == (both ? 2 : 1) && result.constructor_services == 1 &&
                 word(scratch) == (both ? 0x2211 : 0x11), "wrong constructor order or service count");
-        if (fills) {
+        if (intent) {
+            const auto& regs = result.exit.state;
+            const bool returned = mode == Mode::intent || mode == Mode::null_intent;
+            require(result.main_entered && result.game_intent_returned == returned &&
+                    result.main_services == (returned ? 3 : 2) && regs.rsp == 0x7ffeff88 &&
+                    word(params) == 40, "wrong game-intent progress");
+            if (mode == Mode::intent_budget) {
+                require(result.exit.reason == cpu::Reason::cancelled && result.reason == "dispatch_limit" &&
+                        result.dispatches == limits.max_dispatches && regs.rip == intent_pc + 1,
+                        "game-intent budget reset");
+            } else if (returned) {
+                require(result.exit.reason == cpu::Reason::service && result.reason == "unresolved_call" &&
+                        result.target == "Up36PTk687E#K#L" && result.target_identity &&
+                        result.target_identity->module == "libSceVideoOut.prx" &&
+                        result.return_pc == 0x802155 && regs.rax == expected_status && regs.rdi == 255 &&
+                        result.exit.trap_pc == lazy && regs.rip == lazy + 1, "wrong video boundary");
+            } else {
+                require(result.exit.reason == cpu::Reason::fault && result.exit.trap_pc == intent_pc &&
+                        regs.rdi == params && word(regs.rsp) == 0x80213d &&
+                        result.reason == (mode == Mode::bad_reserved ? "unsupported_game_intent_parameters"
+                                                                     : "invalid_game_intent_call"),
+                        "unexpected game-intent rejection");
+            }
+        } else if (fills) {
             const bool valid = mode == Mode::main_fills;
             require(result.main_entered && result.main_services == (valid ? 2 : 1) &&
                     result.exit.reason == (valid ? cpu::Reason::stopped : cpu::Reason::fault) &&
@@ -286,10 +333,22 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
 }
 
 int main(int argc, char** argv) try {
-    if (argc != 2 && !(argc == 3 && std::string_view(argv[2]) == "--constructors")) return 2;
+    if (argc != 2 && argc != 3) return 2;
     std::ifstream input(argv[1], std::ios::binary);
     const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(input), {}};
+    if (argc == 3 && std::string_view(argv[2]) == "--intent") {
+        check(bytes, Mode::bad_reserved);
+        const auto at_call = check(bytes, Mode::wrong_intent_site);
+        check(bytes, Mode::intent_budget, {.max_dispatches = at_call});
+        auto null_argument = bytes;
+        null_argument.at(0x1136) = 0x31; // xor edi,edi in the padding before CALL
+        null_argument.at(0x1137) = 0xff;
+        check(null_argument, Mode::null_intent);
+        check(bytes, Mode::intent);
+        return 0;
+    }
     if (argc == 3) {
+        if (std::string_view(argv[2]) != "--constructors") return 2;
         const auto before_second = check(bytes, Mode::wrong_target);
         check(bytes, Mode::constructor_budget, {.max_dispatches = before_second});
         check(bytes, Mode::constructors);

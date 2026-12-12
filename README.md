@@ -62,6 +62,7 @@ dispatch. The default 5C mode stops at the first import. Choose the first 5D
 mode to return from `_init_env`, or **Register atexit** for the extended
 preparation checks and the stop before `DT_INIT`. Choose **Execute DT_INIT** to run through
 the constructor table or **Enter main** to reach game-intent initialization.
+Choose **Initialize game intent** to run the offline model and stop before video output.
 Press **Launch** to opt into
 the selected [bounded experiment](#step-5c-bounded-startup). The report counts
 `atexit_returns` and `callbacks_returned` separately. Run it without concurrent
@@ -117,6 +118,8 @@ build/ps5_live "$SOURCE" --prepare-dt-init
 build/ps5_live "$SOURCE" --execute-dt-init
 build/ps5_live "$SOURCE" --prepare-main
 build/ps5_live "$SOURCE" --execute-main
+build/ps5_live "$SOURCE" --prepare-game-intent
+build/ps5_live "$SOURCE" --execute-game-intent
 ```
 
 Preparation checks the source digest, provider set, entry instructions, mappings,
@@ -152,6 +155,13 @@ Use `--prepare-main` to verify the transfer from entry into main without dispatc
 unresolved game-intent initialization call. Expect `main_entered` and
 `verified` to be true and `main_services` to equal 2. This is early startup
 inside main. The guest has yet to open video output.
+
+Use `--prepare-game-intent` to check the additional binding without execution.
+`--execute-game-intent` allows one session-local initialization and checks
+the next unresolved call to `sceVideoOutOpen`. Expect `game_intent_returned`
+and `verified` to be true, with three `main_services` returns. Verification
+covers guest execution and the stop. The successful return is an offline
+model with [documented evidence and limits](docs/plan/ps5-macos-platform/STEP5D.md#initialize-game-intent).
 
 Generated tests exercise shared relocation and dispatch through dependency
 constructors, TLS and entry. Run `ctest --test-dir build -R 'runtime[.](bounded|gate|startup|native|traps|live)' -V`.
