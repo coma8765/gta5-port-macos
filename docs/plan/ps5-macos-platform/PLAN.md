@@ -148,8 +148,6 @@ Reproduce startup with fixture A and inspect the private entry and its dependenc
 
 ### Step 3 — Build a loader and dependency inventory
 
-Use the [Step 3 runbook](STEP3-RUNBOOK.md) for the lead prompt, parallel assignments, integration order and test commands.
-
 1. Preserve the existing ELF and wrapper readers, physical segment backing, mapping checks, TLS plans and dependency order. Keep unsupported or opaque candidates unbound. Treat constructor order as a plan until initialization is tested.
 2. Replace the name-only runtime service map in `include/ps5/loader.hpp` with descriptors carrying the required and offered module, symbol identifier, ABI, version and function or data kind where known. Keep host callbacks out of the loader. Return a guest binding or a precise reason. Preserve ordinary unversioned ELF lookup for the existing synthetic cases.
 3. In `src/loader/linker.cpp`, test two providers with the same identifier. Vary one qualifier at a time. Reject ambiguous or incompatible candidates and never satisfy a call with a data export. Keep weak, strong and deferred cases distinct.
