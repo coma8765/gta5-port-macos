@@ -1,0 +1,87 @@
+#include "live.hpp"
+
+#include <cerrno>
+#include <csignal>
+#include <iomanip>
+#include <iostream>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+
+extern char** environ;
+namespace {
+volatile std::sig_atomic_t interrupted;
+void interrupt(int) { interrupted = 1; }
+
+// Keep qualification outside the guest deadline. Use this build's tests,
+// never a cached pass file. Leave stdout exclusively for the local report.
+bool qualify() {
+    std::string python = LIVE_PYTHON, script = LIVE_SCRIPT, build = LIVE_BUILD;
+    char* args[] = {python.data(), script.data(), build.data(), nullptr};
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions)) return false;
+    pid_t child{};
+    bool started = !posix_spawn_file_actions_adddup2(&actions, STDERR_FILENO, STDOUT_FILENO) &&
+        !posix_spawn(&child, python.c_str(), &actions, nullptr, args, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (!started) return false;
+    int status{};
+    while (waitpid(child, &status, 0) < 0)
+        if (errno != EINTR) return false;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+void print(const ps5::runtime::LiveReport& report) {
+    const auto& r = report.result;
+    auto number = [](std::optional<uint64_t> n) { return n ? std::to_string(*n) : "null"; };
+    auto reason = r.reason;
+    if (reason.empty() || reason.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_:.#+/-") != reason.npos)
+        reason = "runtime_error";
+    std::cout << std::boolalpha
+              << R"({"schema_version":1,"track":"live","executed":)" << r.executed
+              << R"(,"verified":)" << report.verified
+              << R"(,"last_stage":)" << std::quoted(r.stage)
+              << R"(,"reason":)" << std::quoted(reason)
+              << R"(,"module":)" << std::quoted(r.module)
+              << R"(,"relative":)" << report.relative << R"(,"eager":)" << report.eager
+              << R"(,"plt":)" << report.lazy << R"(,"deferred":)" << report.deferred
+              << R"(,"dispatch_count":)" << r.dispatches
+              << R"(,"elapsed_us":)" << r.elapsed_us
+              << R"(,"source_unchanged":)" << (report.unchanged ? (*report.unchanged ? "true" : "false") : "null")
+              << R"(,"guest_pc":)" << (r.executed ? std::to_string(r.exit.trap_pc ?
+                  r.exit.trap_pc : r.exit.state.rip) : "null")
+              << R"(,"resume_pc":)" << (r.target.empty() ? "null" : std::to_string(r.exit.state.rip))
+              << R"(,"return_pc":)" << number(r.return_pc)
+              << R"(,"target":)";
+    if (r.target.empty()) std::cout << "null";
+    else std::cout << std::quoted(r.target);
+    std::cout << "}\n" << std::flush;
+}
+}
+
+int main(int argc, char** argv) {
+    using namespace std::literals;
+    if (argc != 3 || (argv[2] != "--execute"sv && argv[2] != "--prepare"sv)) {
+        std::cerr << "usage: ps5_live IMAGE (--prepare|--execute)\n";
+        return 2;
+    }
+    bool execute = argv[2] == "--execute"sv;
+    std::signal(SIGINT, interrupt);
+    if (execute && (!qualify() || interrupted)) {
+        ps5::runtime::LiveReport blocked;
+        blocked.result.reason = interrupted ? "cancelled" : "backend_unqualified";
+        print(blocked);
+        return 1;
+    }
+    std::stop_source cancel;
+    std::jthread monitor([&](std::stop_token done) {
+        while (!done.stop_requested() && !interrupted) std::this_thread::sleep_for(1ms);
+        if (interrupted) cancel.request_stop();
+    });
+    auto report = ps5::runtime::live(argv[1], execute, {16, 5s, cancel.get_token()});
+    print(report);
+    return std::cout && report.unchanged == true &&
+           (execute ? report.verified : report.result.reason == "prepared") ? 0 : 1;
+}
