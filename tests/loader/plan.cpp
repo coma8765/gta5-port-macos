@@ -162,7 +162,7 @@ static void check_legacy(const Files& files, const fs::path& root) {
         auto failure = plan("eboot.bin", reader(input), services);
         check(failure.blockers.size() == 1 && failure.bindings.size() == 1);
         const auto& b = failure.bindings.front();
-        check(b.symbol == symbol && b.type == type);
+        check(b.symbol == symbol && b.type == type && b.required.kind == SymbolKind::unknown);
         rejected(b, "legacy_provider_untyped");
     };
     legacy_address("indirect", "work", 6);
