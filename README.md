@@ -33,7 +33,8 @@ Try `build/fixtures/A` and press **Check** to see the static launch blockers.
 With the CPU and tests enabled, **Prepare** checks a selected image without
 dispatch. The default 5C mode stops at the first import. Choose the first 5D
 mode to return from `_init_env`, or **Register atexit** for the extended
-preparation checks and the stop before `DT_INIT`. Press **Launch** to opt into
+preparation checks and the stop before `DT_INIT`. Choose **Execute DT_INIT** to run through
+the constructor table. Press **Launch** to opt into
 the selected [bounded experiment](#step-5c-bounded-startup). The report counts
 `atexit_returns` and `callbacks_returned` separately. Run it without concurrent
 builds or tests. **Stop** interrupts the worker. Wait for it to exit before

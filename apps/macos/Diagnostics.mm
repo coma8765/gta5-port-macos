@@ -38,7 +38,9 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
     for (NSString *key in @[@"track", @"status", @"last_stage", @"reason", @"executed",
                             @"verified", @"module", @"target", @"guest_pc", @"resume_pc",
                             @"return_pc", @"init_env_returned", @"atexit_returns",
-                            @"callbacks_returned", @"dispatch_count", @"elapsed_us",
+                            @"callbacks_returned", @"dt_init_entered", @"dt_init_returned",
+                            @"constructors_returned", @"constructor_services",
+                            @"dispatch_count", @"elapsed_us",
                             @"relative", @"eager", @"plt", @"deferred", @"source_unchanged"]) {
         id value = report[key];
         if (!value || value == NSNull.null) continue;
