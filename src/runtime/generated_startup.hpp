@@ -3,10 +3,15 @@
 #include "ps5/loader.hpp"
 
 namespace ps5::runtime {
+struct Constructor {
+    uint64_t address;
+    std::string_view owner;
+};
+
 // The loader plan must outlive the prepared startup and its dispatch.
 struct PreparedStartup {
     cpu::Registers entry;
-    std::vector<uint64_t> constructors;
+    std::vector<Constructor> constructors;
     uint64_t landing{};
     std::map<uint64_t, const loader::Binding*> targets;
 };
