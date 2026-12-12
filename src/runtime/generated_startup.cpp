@@ -73,6 +73,18 @@ std::vector<uint64_t> constructors(cpu::Engine& engine, const loader::Plan& plan
             const auto base = owner.bias + s.vaddr;
             return (s.flags & 1) && address >= base && address - base < s.filesz;
         }), "invalid_initializer");
+        // Direct and relative targets can lack a dynamic symbol. Reject
+        // known object storage unless a validated function starts here too.
+        const auto offset = address - owner.bias;
+        const bool data = std::ranges::any_of(owner.module.symbols, [&](const auto& sym) {
+            return sym.section && sym.section < 0xff00 && (sym.info & 15) == 1 &&
+                   (offset == sym.value || (offset > sym.value && offset - sym.value < sym.size));
+        });
+        if (data) {
+            require(std::ranges::any_of(owner.functions, [&](const auto& name) {
+                return owner.callable(name) == address;
+            }), "invalid_initializer");
+        }
         calls.push_back(address);
     };
     for (const auto& name : plan.initialization) {

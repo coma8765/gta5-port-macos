@@ -92,6 +92,35 @@ with tempfile.TemporaryDirectory() as scratch:
             .quad _start, {slot}
         """, "-shared", "-e", "_start")
 
+    # PIE binds the local array slot with R_X86_64_RELATIVE. Keep the
+    # dynamic definition visible for both that path and direct DT_INIT.
+    for kind in ("object", "function"):
+        source = f"""
+            .text
+            .global _start, candidate
+            _start:
+                movl marker(%rip), %eax
+                int3
+            .type candidate,@{kind}
+            candidate:
+                incl marker(%rip)
+                ret
+            .data
+            marker: .long 41
+        """
+        flags = ("-pie", "-E", "-Ttext=0x2000")
+        if kind == "object":
+            assemble(root, llvm, "direct-alias", source + """
+                .global alias
+                .set alias, candidate
+                .type alias,@function
+            """, *flags, "-init", "candidate")
+        assemble(root, llvm, "direct-" + kind, source, *flags, "-init", "candidate")
+        assemble(root, llvm, "relative-" + kind, source + """
+            .section .init_array,"aw",@init_array
+            .quad candidate
+        """, *flags)
+
     for name in ("a.so", "c.so"):
         library(root, llvm, name, ".text\nret")
     library(root, llvm, "b.so", """

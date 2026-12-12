@@ -86,7 +86,7 @@ int main(int argc, char** argv) try {
     rejects("initializer_failed:unknown_service");
     files["main"] = load(root / "invalid");
     rejects("invalid_initializer");
-    for (auto name : {"object", "interior"}) {
+    for (auto name : {"object", "interior", "direct-object", "relative-object"}) {
         files["main"] = load(root / name);
         rejects("invalid_initializer");
     }
@@ -105,6 +105,8 @@ int main(int argc, char** argv) try {
         require(exit.reason == cpu::Reason::service && exit.trap_pc == trap, "wrong entry trap");
         return exit.state;
     };
+    for (auto name : {"relative-function", "direct-function", "direct-alias"})
+        require(launch(name, 0x802006).rax == 42, "local initializer did not run exactly once");
     auto two = launch("two", 0x802006);
     require(two.rax == 42 && two.fs == 0x60003000 && pointer(two.fs) == 0x8051f0,
             "wrong TLS placement, relocation or initializer order");
