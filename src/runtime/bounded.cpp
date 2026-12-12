@@ -65,11 +65,13 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         return true;
     };
     const auto& entry = startup.entry;
+    const auto main_module = result.module;
     // Fresh registers for each call. Only memory, including the TLS block,
     // survives a constructor's successful return.
-    for (auto address : startup.constructors) {
+    for (auto [address, owner] : startup.constructors) {
         result.in_initializer = true;
         if (interrupted()) return {};
+        result.module = owner;
         const auto ret = std::bit_cast<std::array<uint8_t, 8>>(startup.landing);
         if (engine.memory().write(entry.rsp - 8, ret) != cpu::CopyResult::ok)
             throw std::runtime_error("startup_write_denied");
@@ -80,6 +82,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             throw std::runtime_error("invalid_initializer_return");
     }
     if (interrupted()) return {};
+    result.module = main_module;
     result.in_initializer = false;
     auto thread = engine.create(entry);
     if (handoff) return thread;
