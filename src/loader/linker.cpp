@@ -170,10 +170,14 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
     b.addend = r.addend;
     std::string conflict;
     const Import* use = nullptr;
+    bool native = false;
     if (r.type != 8 && r.symbol && r.symbol < m.symbols.size()) {
-        b.symbol = m.symbols[r.symbol].name;
+        const auto& sym = m.symbols[r.symbol];
+        b.symbol = sym.name;
         use = &imports.at({image.name, r.symbol});
-        conflict = requirements(image, *use, r, b);
+        native = !sym.section && (m.elf_type == 0xfe10 || m.module_kind == "self");
+        if (native && (sym.visibility & 3)) conflict = "unsupported_import_visibility";
+        else conflict = requirements(image, *use, r, b);
     }
     if (r.vaddr > UINT64_MAX - image.bias) return "relocation_target_overflow";
     b.target = image.bias + r.vaddr;
@@ -212,7 +216,6 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
         }
         return reason;
     };
-    const bool native = !sym.section && (m.elf_type == 0xfe10 || m.module_kind == "self");
     if (offers != providers->end()) {
         std::span<const Offer> candidates = offers->second;
         // STV_PROTECTED binds locally only for references in the defining image.
