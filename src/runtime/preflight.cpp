@@ -3,6 +3,7 @@
 #include "ps5/content.hpp"
 #include "ps5/loader.hpp"
 
+#include <map>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -11,12 +12,16 @@ namespace ps5::runtime {
 namespace {
 using std::string_view;
 
+struct ReportLimit : std::length_error {
+    ReportLimit() : std::length_error("report_limit") {}
+};
+
 // Buffer the entire document so a limit failure never publishes partial JSON.
 struct Json {
     std::string data;
 
     Json& operator<<(string_view text) {
-        if (text.size() > (16u << 20) - data.size()) throw std::length_error("report_limit");
+        if (text.size() > (16u << 20) - data.size()) throw ReportLimit();
         data.append(text);
         return *this;
     }
@@ -126,6 +131,152 @@ void mapping(Json& j, const loader::Mapping& image) {
     j << "}}";
 }
 
+string_view decision(loader::BindingDecision d) {
+    using D = loader::BindingDecision;
+    switch (d) {
+    case D::relative: return "relative";
+    case D::bound: return "bound";
+    case D::weak_zero: return "weak_zero";
+    case D::deferred: return "deferred";
+    case D::rejected: return "rejected";
+    }
+    throw std::runtime_error("invalid_binding_decision");
+}
+
+void identity(Json& j, const loader::SymbolIdentity& id) {
+    j << R"({"identifier":)";
+    if (id.identifier.empty()) j << "null";
+    else j.quote(id.identifier);
+    j << R"(,"module":)";
+    if (id.module) j.quote(*id.module);
+    else j << "null";
+    j << R"(,"abi":)";
+    if (id.abi) j << *id.abi;
+    else j << "null";
+    j << R"(,"version":)";
+    if (id.version) j.quote(*id.version);
+    else j << "null";
+    j << R"(,"kind":)";
+    switch (id.kind) {
+    case loader::SymbolKind::unknown: j << "null"; break;
+    case loader::SymbolKind::function: j.quote("function"); break;
+    case loader::SymbolKind::data: j.quote("data"); break;
+    }
+    j << "}";
+}
+
+// Map keys own the serialized objects. Their addresses are stable across
+// insertions, so the report can emit each object once in first-use order.
+struct Table {
+    std::map<std::string, size_t> indices;
+    std::vector<string_view> rows;
+
+    size_t intern(Json row) {
+        auto [it, inserted] = indices.try_emplace(std::move(row.data), rows.size());
+        if (inserted) rows.push_back(it->first);
+        return it->second;
+    }
+
+    void emit(Json& j) const {
+        j.array(rows, [&](string_view row) { j << row; });
+    }
+};
+
+struct BindingTables {
+    Table required, selected, evidence, diagnostics;
+};
+
+void diagnostic(Json& j, const loader::Binding& b, BindingTables& tables) {
+    j << R"("decision":)";
+    j.quote(decision(b.decision));
+    j << R"(,"required":)";
+    if (b.type == 8) j << "null"; // Relative writes need no symbol.
+    else {
+        Json row;
+        identity(row, b.required);
+        j << tables.required.intern(std::move(row));
+    }
+    j << R"(,"selected":)";
+    if (b.selected) {
+        Json row;
+        row << R"({"source":)";
+        row.quote(b.selected->source == loader::ProviderSource::guest ? "guest" : "runtime");
+        row << R"(,"address":)" << b.selected->address << R"(,"identity":)";
+        identity(row, b.selected->identity);
+        row << "}";
+        j << tables.selected.intern(std::move(row));
+    } else j << "null";
+
+    // Unknown qualifiers are evidence gaps for unresolved lookups, not
+    // additional constraints on successful unversioned ELF bindings.
+    j << R"(,"missing_evidence":)";
+    if (b.reason == "unresolved_symbol") {
+        std::vector<std::string> missing{"provider"};
+        if (b.required.identifier.empty()) missing.emplace_back("identifier");
+        if (!b.required.module) missing.emplace_back("module");
+        if (!b.required.abi) missing.emplace_back("abi");
+        if (!b.required.version) missing.emplace_back("version");
+        if (b.required.kind == loader::SymbolKind::unknown) missing.emplace_back("kind");
+        Json row;
+        row.names(missing);
+        j << tables.evidence.intern(std::move(row));
+    } else j << "null";
+}
+
+enum class BindingFormat { full, compact, shared_addend };
+
+void addend(Json& j, const loader::Binding& b) {
+    j << R"("addend":)" << std::to_string(b.addend) << ",";
+}
+
+void binding(Json& j, const loader::Binding& b, BindingTables& tables, BindingFormat format) {
+    j << R"({"module":)"; j.quote(b.module);
+    j << R"(,"symbol":)"; j.quote(b.symbol);
+    j << R"(,"provider":)"; j.quote(b.provider);
+    j << R"(,"reason":)"; j.quote(b.reason);
+    if (b.reason == "relocation_target_overflow")
+        j << R"(,"target":null,"offset":)" << b.offset;
+    else j << R"(,"target":)" << b.target;
+    j << R"(,"type":)" << b.type
+      << R"(,"value":)" << b.value << R"(,"deferred":)" << (b.deferred ? "true" : "false") << ",";
+    if (format != BindingFormat::shared_addend) addend(j, b);
+    if (format != BindingFormat::full) {
+        Json row;
+        row << "{";
+        if (format == BindingFormat::shared_addend) addend(row, b);
+        diagnostic(row, b, tables);
+        row << "}";
+        j << R"("diagnostic":)" << tables.diagnostics.intern(std::move(row));
+    } else {
+        diagnostic(j, b, tables);
+    }
+    j << "}";
+}
+
+void bindings(Json& j, const loader::Plan& plan, BindingFormat format) {
+    // Both lists index bindings in loader order, preserving repeated symbols
+    // without duplicating records against the report size limit.
+    BindingTables tables;
+    std::vector<size_t> startup, deferred;
+    size_t index = 0;
+    j.array(plan.bindings, [&](const loader::Binding& b) {
+        (b.deferred ? deferred : startup).push_back(index++);
+        binding(j, b, tables, format);
+    });
+    j << R"(,"required_identities":)"; tables.required.emit(j);
+    j << R"(,"selected_providers":)"; tables.selected.emit(j);
+    j << R"(,"evidence_sets":)"; tables.evidence.emit(j);
+    j << R"(,"startup_writes":)";
+    j.array(startup, [&](size_t i) { j << i; });
+    j << R"(,"deferred_calls":)";
+    j.array(deferred, [&](size_t i) { j << i; });
+    if (format != BindingFormat::full) {
+        j << R"(,"diagnostics":)";
+        tables.diagnostics.emit(j);
+    }
+    j << "}";
+}
+
 void check(Json& j, const content::Tree& tree, const std::string& entry) {
     uint64_t remaining = 256u << 20;
     auto plan = loader::plan(entry, [&](string_view path) -> std::optional<content::Bytes> {
@@ -145,14 +296,18 @@ void check(Json& j, const content::Tree& tree, const std::string& entry) {
     j.array(plan.modules, [&](auto& image) { mapping(j, image); });
     j << R"(,"initialization":)"; j.names(plan.initialization);
     j << R"(,"bindings":)";
-    j.array(plan.bindings, [&](const loader::Binding& b) {
-        j << R"({"module":)"; j.quote(b.module);
-        j << R"(,"symbol":)"; j.quote(b.symbol);
-        j << R"(,"provider":)"; j.quote(b.provider);
-        j << R"(,"reason":)"; j.quote(b.reason);
-        j << R"(,"target":)" << b.target << R"(,"type":)" << b.type
-          << R"(,"value":)" << b.value << R"(,"deferred":)" << (b.deferred ? "true" : "false") << "}";
-    });
+    // Retry only the binding suffix, including the final document delimiter.
+    const auto start = j.data.size();
+    for (auto format : {BindingFormat::full, BindingFormat::compact}) {
+        try {
+            bindings(j, plan, format);
+            return;
+        } catch (const ReportLimit&) {
+            j.data.resize(start);
+        }
+    }
+    // Repeated addends can save enough space for long symbol names.
+    bindings(j, plan, BindingFormat::shared_addend);
 }
 }
 
@@ -167,12 +322,11 @@ Report preflight(const std::filesystem::path& source, Request request) {
         j << R"({"schema_version":1,"executed":false,"descriptor":)";
         descriptor(j, app);
         if (request == Request::inspect)
-            j << R"(,"track":"inspect","status":"pass","reason":"ok","last_stage":"identified")";
+            j << R"(,"track":"inspect","status":"pass","reason":"ok","last_stage":"identified"})";
         else {
             j << R"(,"track":"check")";
             check(j, *tree, app.entry);
         }
-        j << "}";
         return {std::move(j.data), true};
     } catch (const std::exception& e) {
         // Only stable error codes belong in reports, never host paths.

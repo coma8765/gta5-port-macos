@@ -4,6 +4,7 @@
 #include <set>
 
 namespace ps5::loader {
+
 namespace {
 bool writable(const Module& m, uint64_t target) {
     return std::any_of(m.segments.begin(), m.segments.end(), [&](Segment s) {
@@ -12,67 +13,216 @@ bool writable(const Module& m, uint64_t target) {
     });
 }
 
-bool add(uint64_t base, int64_t delta, uint64_t& value) {
-    if (delta < 0 && uint64_t(0) - uint64_t(delta) > base) return false;
-    if (delta > 0 && uint64_t(delta) > UINT64_MAX - base) return false;
-    value = base + uint64_t(delta);
+SymbolKind kind(const Symbol& symbol) {
+    switch (symbol.info & 15) {
+    case 1: return SymbolKind::data;
+    case 2: return SymbolKind::function;
+    default: return SymbolKind::unknown;
+    }
+}
+
+struct Offer {
+    Provider provider;
+    const Mapping* image;
+    bool valid_address{true};
+};
+using Scope = std::map<std::string, std::vector<Offer>>;
+
+Scope scope(const Plan& plan, const LinkOptions& options) {
+    Scope result;
+    for (const auto& image : plan.modules) {
+        for (auto& provider : guest_exports(image))
+            result[provider.identity.identifier].push_back({std::move(provider), &image});
+    }
+    // Only the mapped ELF graph can supply guest exports. Keep an empty
+    // bucket for a forged source so it cannot trigger weak or lazy fallback.
+    for (const auto& provider : options.providers) {
+        auto& offers = result[provider.identity.identifier];
+        if (provider.source == ProviderSource::runtime)
+            offers.push_back({provider, nullptr, valid_runtime_address(plan, provider)});
+    }
+    return result;
+}
+
+std::string incompatible(SymbolKind required) {
+    return required == SymbolKind::function ? "incompatible_callable" : "incompatible_data";
+}
+
+struct Import {
+    const Symbol* symbol{};
+    bool called{}, got{};
+    const SymbolIdentity* qualifiers{};
+};
+
+using Imports = std::map<std::pair<std::string, uint32_t>, Import>;
+
+// Collect uses before resolving any write. A later JUMP_SLOT establishes
+// callability for GOT and absolute references to the same ELF symbol too.
+Imports collect_imports(const Plan& plan) {
+    Imports imports;
+    for (const auto& image : plan.modules) {
+        const auto& symbols = image.module.symbols;
+        for (const auto& r : image.module.relocations) {
+            if (r.type == 8 || !r.symbol || r.symbol >= symbols.size()) continue;
+            auto& use = imports[{image.name, r.symbol}];
+            use.symbol = &symbols[r.symbol];
+            if (r.type == 6) use.got = true;
+            if (r.type == 7) use.called = true;
+        }
+    }
+    return imports;
+}
+
+bool qualify(Imports& imports, const LinkOptions& options) {
+    for (const auto& [key, id] : options.imports) {
+        auto it = imports.find(key);
+        if (it == imports.end() || it->second.symbol->section || id.identifier.empty() ||
+            id.identifier != it->second.symbol->name)
+            return false;
+        it->second.qualifiers = &id;
+    }
     return true;
 }
 
-using Services = std::map<std::string, uint64_t>;
+std::string requirements(const Mapping& image, const Import& use,
+                         const Relocation& r, Binding& b) {
+    const auto& sym = image.module.symbols[r.symbol];
+    auto& id = b.required;
+    id.identifier = sym.name;
+    id.abi = image.module.abi;
+    id.kind = use.called ? SymbolKind::function : kind(sym);
+    if (use.called && kind(sym) == SymbolKind::data) return "incompatible_callable";
 
-std::string resolve(const Plan& plan, const Mapping& image, const Services& services,
-                    const Relocation& r, Binding& b) {
+    if (!use.qualifiers) return {};
+    const auto& extra = *use.qualifiers;
+    id.module = extra.module;
+    id.version = extra.version;
+    if (extra.abi && extra.abi != id.abi) return "abi_mismatch";
+    if (id.kind == SymbolKind::unknown) id.kind = extra.kind;
+    else if (extra.kind != SymbolKind::unknown && extra.kind != id.kind)
+        return incompatible(id.kind);
+    return {};
+}
+
+std::string select(std::span<const Offer> offers, const Import& use, Binding& b) {
+    if (offers.empty()) return "invalid_provider_source";
+    const auto& need = b.required;
+    // Ordinary ELF interposition fixes the first definition before checking
+    // its type. Explicit module or version requirements filter the full scope.
+    if (offers.front().image && !need.module && !need.version) offers = offers.first(1);
+    const Offer* match = nullptr;
+    bool module = false, abi = false, version = false;
+    bool unknown_kind = false, invalid_address = false;
+    for (const auto& offer : offers) {
+        const auto& id = offer.provider.identity;
+        if (need.module && id.module != need.module) continue;
+        module = true;
+        if (id.abi != need.abi) continue;
+        abi = true;
+        if (need.version && id.version != need.version) continue;
+        version = true;
+        if (!offer.image && id.kind == SymbolKind::unknown) {
+            unknown_kind = true;
+            continue;
+        }
+        if (need.kind != SymbolKind::unknown && id.kind != need.kind) continue;
+        if (!offer.valid_address) {
+            invalid_address = true;
+            continue;
+        }
+        if (match) return "ambiguous_provider";
+        match = &offer;
+    }
+    // Report the furthest satisfied qualifier independently of input order.
+    if (!module) return "module_mismatch";
+    if (!abi) return "abi_mismatch";
+    if (!version) return "version_mismatch";
+    const bool untyped_got = use.got && need.kind == SymbolKind::unknown;
+    if (!match) {
+        if (invalid_address) return "invalid_provider_address";
+        if (unknown_kind && need.kind != SymbolKind::function) return "unknown_provider_kind";
+        return untyped_got ? "incompatible_callable" : incompatible(need.kind);
+    }
+    // Data competes in untyped lookup, but cannot alone satisfy a potentially called slot.
+    if (untyped_got && !match->image && match->provider.identity.kind == SymbolKind::data)
+        return "incompatible_callable";
+    b.selected = match->provider;
+    b.provider = match->image ? match->image->name : "runtime";
+    b.value = b.selected->address;
+    b.decision = BindingDecision::bound;
+    return {};
+}
+
+std::string resolve(const Mapping& image, const Imports& imports, const Scope* providers,
+                    const LegacyServices& services, const Relocation& r, Binding& b) {
     const auto& m = image.module;
-    if (r.symbol && r.symbol < m.symbols.size()) b.symbol = m.symbols[r.symbol].name;
+    b.offset = r.vaddr;
+    b.addend = r.addend;
+    std::string conflict;
+    const Import* use = nullptr;
+    if (r.type != 8 && r.symbol && r.symbol < m.symbols.size()) {
+        b.symbol = m.symbols[r.symbol].name;
+        use = &imports.at({image.name, r.symbol});
+        conflict = requirements(image, *use, r, b);
+    }
     if (r.vaddr > UINT64_MAX - image.bias) return "relocation_target_overflow";
     b.target = image.bias + r.vaddr;
     if (r.type != 1 && r.type != 6 && r.type != 7 && r.type != 8)
         return "unsupported_relocation";
-    if (!writable(m, r.vaddr)) return "invalid_relocation_target";
-    if (r.type == 8) { // R_X86_64_RELATIVE
+    if (b.target > UINT64_MAX - 7 || !writable(m, r.vaddr)) return "invalid_relocation_target";
+    // Stored values use modulo 2^64 arithmetic, independently of write bounds.
+    if (r.type == 8) {
         b.provider = image.name;
-        if (!add(image.bias, r.addend, b.value)) return "relocation_overflow";
+        b.value = image.bias + uint64_t(r.addend);
+        b.decision = BindingDecision::relative;
         return {};
     }
-    if (r.symbol >= m.symbols.size() || b.symbol.empty()) return "invalid_symbol";
+    if (!providers) return "invalid_import_metadata";
+    if (!use || b.symbol.empty()) return "invalid_symbol";
     if (m.versioned) return "unsupported_symbol_version";
     const auto& sym = m.symbols[r.symbol];
+    // STV_INTERNAL and STV_HIDDEN definitions cannot use another image's export.
+    const auto visibility = sym.visibility & 3;
+    if (sym.section && (visibility == 1 || visibility == 2)) return "unsupported_local_definition";
     if ((sym.info & 15) > 2 || ((sym.info >> 4) != 1 && (sym.info >> 4) != 2))
         return "unsupported_symbol";
-    // Synthetic unversioned ELF scope in breadth-first dependency order.
-    for (const auto& provider : plan.modules) {
-        if (auto it = provider.exports.find(b.symbol); it != provider.exports.end()) {
-            // JUMP_SLOT is a call even when the import has no declared type.
-            // Function addresses loaded through GOT and absolute relocations
-            // require the same executable backing as direct PLT calls.
-            if ((r.type == 7 || (sym.info & 15) == 2) && !provider.callable(b.symbol))
-                return "incompatible_callable";
-            b.provider = provider.name;
-            b.value = it->second;
-            break;
+    const auto offers = providers->find(b.symbol);
+    // Guest exports precede runtime offers. A definition without a guest
+    // match cannot be supplied by a service or deferred to lazy lookup.
+    if (sym.section && (offers == providers->end() || offers->second.empty() ||
+                        !offers->second.front().image))
+        return "unresolved_symbol";
+    if (offers == providers->end() && services.contains(b.symbol))
+        return "legacy_provider_untyped";
+    if (!conflict.empty()) return conflict;
+    if (offers != providers->end()) {
+        std::span<const Offer> candidates = offers->second;
+        // STV_PROTECTED binds locally only for references in the defining image.
+        if (sym.section && visibility == 3) {
+            auto own = std::find_if(candidates.begin(), candidates.end(),
+                                    [&](const Offer& offer) { return offer.image == &image; });
+            if (own == candidates.end()) return "unresolved_symbol";
+            candidates = {own, 1};
         }
+        if (auto reason = select(candidates, *use, b); !reason.empty()) return reason;
+    } else if (!sym.section && (sym.info >> 4) == 2) {
+        b.provider = "undefined_weak";
+        b.decision = BindingDecision::weak_zero;
+    } else {
+        b.deferred = r.type == 7 && r.plt && !m.bind_now;
+        if (b.deferred) b.decision = BindingDecision::deferred;
+        return "unresolved_symbol";
     }
-    if (b.provider.empty()) {
-        if (auto it = services.find(b.symbol); it != services.end()) {
-            b.provider = "runtime";
-            b.value = it->second;
-        } else if (!sym.section && (sym.info >> 4) == 2) {
-            // SHN_UNDEF + STB_WEAK supplies S = 0 after normal lookup.
-            // R_X86_64_64 still adds A below, GLOB_DAT and JUMP_SLOT use S.
-            b.provider = "undefined_weak";
-            b.value = 0;
-        } else {
-            b.deferred = r.type == 7 && r.plt && !m.bind_now;
-            return "unresolved_symbol";
-        }
-    }
-    if (r.type == 1 && !add(b.value, r.addend, b.value)) return "relocation_overflow";
+    if (r.type == 1) b.value += uint64_t(r.addend);
     return {};
 }
 }
 
-void link(Plan& plan, const std::map<std::string, uint64_t>& services) {
+void link(Plan& plan, const LinkOptions& options, const LegacyServices& services) {
+    auto imports = collect_imports(plan);
+    const bool valid = qualify(imports, options);
+    if (!valid) plan.blockers.push_back("invalid_import_metadata");
+    const auto providers = valid ? scope(plan, options) : Scope{};
     for (const auto& image : plan.modules) {
         // Emit failures in breadth-first module order, then DT_NEEDED and
         // relocation order within each module. Candidate paths are diagnostic
@@ -88,13 +238,17 @@ void link(Plan& plan, const std::map<std::string, uint64_t>& services) {
             Binding b;
             b.module = image.name;
             b.type = r.type;
-            b.reason = resolve(plan, image, services, r, b);
+            b.reason = resolve(image, imports, valid ? &providers : nullptr, services, r, b);
             if (b.reason.empty() || b.deferred) {
                 auto next = writes.lower_bound(b.target);
                 if ((next != writes.end() && *next - b.target < 8) ||
                     (next != writes.begin() && b.target - *std::prev(next) < 8)) {
                     b.reason = "overlapping_relocations";
                     b.deferred = false;
+                    b.decision = BindingDecision::rejected;
+                    b.selected.reset();
+                    b.provider.clear();
+                    b.value = 0;
                 } else {
                     writes.insert(next, b.target);
                 }

@@ -3,6 +3,7 @@
 #include <functional>
 #include <set>
 #include <string_view>
+#include <utility>
 
 namespace ps5::loader {
 using Reader = std::function<std::optional<std::vector<uint8_t>>(std::string_view)>;
@@ -15,17 +16,48 @@ struct Mapping {
 
     std::optional<uint64_t> callable(std::string_view symbol) const;
 };
+enum class SymbolKind { unknown, function, data };
+struct SymbolIdentity {
+    std::optional<std::string> module;
+    std::optional<uint16_t> abi; // Same encoding as Module::abi. Zero is a known ABI.
+    std::optional<std::string> version;
+    SymbolKind kind{SymbolKind::unknown};
+    std::string identifier;
+};
+
+enum class ProviderSource { guest, runtime };
+struct Provider {
+    SymbolIdentity identity;
+    ProviderSource source{ProviderSource::runtime};
+    uint64_t address{}; // absolute guest address
+};
+
+struct LinkOptions {
+    // Runtime offers only. Guest providers come from validated mapped exports.
+    std::vector<Provider> providers;
+    // Keyed by importing Mapping::name and ELF symbol index.
+    std::map<std::pair<std::string, uint32_t>, SymbolIdentity> imports;
+};
+
+enum class BindingDecision { relative, bound, weak_zero, deferred, rejected };
 struct Binding {
     std::string module, symbol, provider, reason;
     uint64_t target{}, value{}; // absolute 64-bit relocation write
     uint32_t type{};
     bool deferred{};
+    SymbolIdentity required;
+    std::optional<Provider> selected;
+    int64_t addend{};
+    uint64_t offset{}; // original r_offset, even when bias + offset overflows
+    BindingDecision decision{BindingDecision::rejected};
 };
 struct Plan {
     std::vector<Mapping> modules; // main first, segment offsets physical
     std::vector<Binding> bindings;
     std::vector<std::string> initialization, blockers;
 };
-Plan plan(std::string entry, const Reader&,
-          const std::map<std::string, uint64_t>& services = {});
+Plan plan_typed(std::string entry, const Reader&, const LinkOptions&);
+Plan plan(std::string entry, const Reader&);
+// Legacy matches are diagnostic only. Use plan_typed for runtime bindings.
+Plan plan(std::string entry, const Reader&, const std::map<std::string, uint64_t>& services);
 }

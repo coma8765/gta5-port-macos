@@ -55,7 +55,116 @@ def make_calls(root, llvm):
     """, "-pie", "-z", "now", "libfixture.so")
 
 
+def first_symbol_info(data):
+    shoff, = struct.unpack_from("<Q", data, 40)
+    count, = struct.unpack_from("<H", data, 60)
+    dynsym, = (struct.unpack_from("<Q", data, h + 24)[0]
+               for h in range(shoff, shoff + 64 * count, 64)
+               if struct.unpack_from("<I", data, h + 4)[0] == 11)
+    return dynsym + 24 + 4
+
+
+def make_typed(root, llvm):
+    # One dynamic import at index 1, with no DT_NEEDED fallback.
+    flags = ("-pie", "-E", "--unresolved-symbols=ignore-all")
+    for mode in ("now", "lazy"):
+        assemble(root, llvm, mode, """
+            .text
+            .global _start
+            _start: ret
+            call work@PLT
+        """, *flags, "-z", mode)
+    start = """
+        .text
+        .global _start
+        .type _start,@function
+        _start: ret
+    """
+    library(root, llvm, "entry.so", start)
+    # Keep _start preemptible so LLD retains a symbol-based relocation.
+    for name, visibility, deps in (("hidden", 2, ()), ("hidden-guest", 2, ("--no-as-needed", "entry.so")),
+                                   ("protected.so", 3, ("-soname", "protected.so"))):
+        assemble(root, llvm, name, start + """
+            .data
+            .quad _start
+        """, "-shared", "-e", "_start", *deps)
+        image = bytearray((root / name).read_bytes())
+        # Change visibility after linking to preserve the same R_X86_64_64.
+        info = first_symbol_info(image)
+        assert image[info:info+2] == bytes((0x12, 0))
+        if name == "hidden":
+            (root / "defined").write_bytes(image)
+            image[info + 1] = 1  # STV_INTERNAL
+            (root / "internal").write_bytes(image)
+        image[info + 1] = visibility
+        (root / name).write_bytes(image)
+
+    library(root, llvm, "external.so", """
+        .text
+        ret
+        .data
+        .quad _start
+    """)
+    assemble(root, llvm, "protected-entry", start, "-shared", "-e", "_start",
+             "--no-as-needed", "protected.so", "external.so")
+
+    assemble(root, llvm, "pointer", """
+        .text
+        .global _start
+        _start: ret
+        .data
+        .quad other
+    """, *flags)
+    assemble(root, llvm, "indirect", """
+        .text
+        .global _start
+        _start:
+            call *work@GOTPCREL(%rip)
+            ret
+    """, *flags)
+    assemble(root, llvm, "got-data", """
+        .text
+        .global _start
+        _start:
+            mov work@GOTPCREL(%rip), %rax
+            ret
+    """, *flags)
+    assemble(root, llvm, "mixed", """
+        .text
+        .global _start
+        _start:
+            call work@PLT
+            ret
+        .data
+        .quad work
+    """, *flags, "-z", "now")
+    assemble(root, llvm, "typed-strong", """
+        .text
+        .global _start
+        _start: ret
+        .type optional,@object
+        .data
+        .quad optional - 3, optional, optional + 3
+    """, *flags)
+
+    # LLD folds undefined weak references here. Change STB_GLOBAL to STB_WEAK
+    # after linking to retain all three R_X86_64_64 records.
+    weak = bytearray((root / "typed-strong").read_bytes())
+    info = first_symbol_info(weak)
+    assert weak[info] == 0x11
+    weak[info] = 0x21
+    (root / "typed-weak").write_bytes(weak)
+
+    # Redirect just the negative-addend write. The writable LOAD ends at
+    # 0x33c8, and the ELF header is mapped read-only.
+    rela = weak.index(struct.pack("<QQq", 0x33b0, (1 << 32) | 1, -3))
+    for name, target in (("readonly", 0), ("cross-end", 0x33c1), ("overflow", 2**64 - 1)):
+        struct.pack_into("<Q", weak, rela, target)
+        (root / name).write_bytes(weak)
+
+
 def generate(root, llvm):
+    make_typed(root, llvm)
     calls = root / "calls"
     calls.mkdir()
     make_calls(calls, llvm)

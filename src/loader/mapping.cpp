@@ -124,13 +124,46 @@ void initialize(Plan& plan) {
 }
 }
 
+bool valid_runtime_address(const Plan& plan, const Provider& provider) {
+    if (provider.address >= limit) return false;
+    if (provider.identity.kind != SymbolKind::function) return true;
+    // Runtime stubs can live outside the ELF images, but cannot override NX.
+    for (const auto& image : plan.modules) {
+        if (provider.address < image.bias) continue;
+        auto offset = provider.address - image.bias;
+        for (const auto& s : image.module.segments)
+            if (!(s.flags & 1) && offset >= s.vaddr && offset - s.vaddr < s.memsz)
+                return false;
+    }
+    return true;
+}
+
 std::optional<uint64_t> Mapping::callable(std::string_view symbol) const {
     auto it = functions.find(symbol);
     if (it == functions.end()) return std::nullopt;
     return exports.at(*it);
 }
 
-Plan plan(std::string entry, const Reader& read, const std::map<std::string, uint64_t>& services) {
+std::vector<Provider> guest_exports(const Mapping& image) {
+    std::vector<Provider> result;
+    const auto& m = image.module;
+    for (const auto& sym : m.symbols) {
+        if (!visible(sym)) continue;
+        auto it = image.exports.find(sym.name);
+        if (it == image.exports.end()) continue;
+        SymbolIdentity id;
+        id.identifier = sym.name;
+        if (!m.soname.empty()) id.module = m.soname;
+        id.abi = m.abi;
+        if (image.callable(sym.name)) id.kind = SymbolKind::function;
+        else if ((sym.info & 15) == 1) id.kind = SymbolKind::data;
+        result.push_back({std::move(id), ProviderSource::guest, it->second});
+    }
+    return result;
+}
+
+static Plan build_plan(std::string entry, const Reader& read, const LinkOptions& options,
+                       const LegacyServices& services) {
     Plan result;
     try {
         auto data = read(entry);
@@ -183,8 +216,20 @@ Plan plan(std::string entry, const Reader& read, const std::map<std::string, uin
             candidates.insert(candidates.end(), found.begin(), found.end());
         }
     }
-    link(result, services);
+    link(result, options, services);
     initialize(result);
     return result;
+}
+
+Plan plan_typed(std::string entry, const Reader& read, const LinkOptions& options) {
+    return build_plan(std::move(entry), read, options, {});
+}
+
+Plan plan(std::string entry, const Reader& read, const LegacyServices& services) {
+    return build_plan(std::move(entry), read, {}, services);
+}
+
+Plan plan(std::string entry, const Reader& read) {
+    return plan_typed(std::move(entry), read, {});
 }
 }

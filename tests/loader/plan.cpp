@@ -23,11 +23,22 @@ static void check(bool ok, int line = __builtin_LINE()) {
     if (!ok) throw std::runtime_error("loader plan check at line " + std::to_string(line));
 }
 
-static Plan build(const Files& files) {
-    return plan("eboot.bin", [&](std::string_view name) -> std::optional<Bytes> {
+static Reader reader(const Files& files) {
+    return [&files](std::string_view name) -> std::optional<Bytes> {
         if (auto i = files.find(std::string(name)); i != files.end()) return i->second;
         return std::nullopt;
-    }, {{"service", 0x12340000}});
+    };
+}
+
+static Plan build(const Files& files, const LinkOptions& options) {
+    return plan_typed("eboot.bin", reader(files), options);
+}
+
+static Plan build(const Files& files) {
+    LinkOptions options;
+    options.providers.push_back({{{}, 0, {}, SymbolKind::function, "service"},
+                                 ProviderSource::runtime, 0x12340000});
+    return build(files, options);
 }
 
 static void blocked(const Files& files, std::string_view reason) {
@@ -100,9 +111,351 @@ static void check_weak(const fs::path& root) {
     blocked(files, "unresolved_symbol:6:optional");
 }
 
+static Plan typed(const Files& files, const SymbolIdentity& required, std::vector<Provider> providers) {
+    LinkOptions options;
+    options.imports[{"eboot.bin", 1}] = required;
+    options.providers = std::move(providers);
+    return build(files, options);
+}
+
+static void check_word(const std::map<uint64_t, uint8_t>& memory, uint64_t target, uint64_t expected) {
+    for (unsigned i = 0; i < 8; ++i)
+        check(memory.at(target+i) == uint8_t(expected >> (8*i)));
+}
+
+static void rejected(const Binding& b, std::string_view reason) {
+    check(b.decision == BindingDecision::rejected && !b.deferred);
+    check(!b.selected && b.provider.empty() && b.value == 0);
+    check(b.reason == reason);
+}
+
+static void check_legacy(const Files& files, const fs::path& root) {
+    const std::map<std::string, uint64_t> services{{"service", 0x12340000}, {"work", 0x43210000},
+                                                   {"other", 0x43210000}};
+    auto p = plan("eboot.bin", reader(files), services);
+    check(p.blockers.size() == 1);
+    const auto& child = p.modules.at(2);
+    check(child.name == "fakelib/child.so");
+    int service = 0, calls = 0, addresses = 0;
+    for (const auto& b : p.bindings) {
+        if (b.symbol == "service") {
+            ++service;
+            check(b.module == child.name && b.type == 1 && b.addend == 3);
+            rejected(b, "legacy_provider_untyped");
+        } else if (b.symbol == "work") {
+            calls += b.type == 7;
+            addresses += b.type == 1;
+            check(b.selected && b.selected->source == ProviderSource::guest);
+            check(b.provider == child.name && b.value == child.exports.at("work"));
+            check(b.decision == BindingDecision::bound && !b.deferred);
+        }
+    }
+    check(service == 1 && calls == 1 && addresses == 1);
+
+    Files imports{{"eboot.bin", load(root/"now")}};
+    auto empty = plan("eboot.bin", reader(imports), {});
+    check(empty.blockers.size() == 1 && empty.bindings.size() == 1);
+    rejected(empty.bindings.front(), "unresolved_symbol");
+
+    auto legacy_address = [&](const char* fixture, const char* symbol, unsigned type) {
+        Files input{{"eboot.bin", load(root/fixture)}};
+        auto failure = plan("eboot.bin", reader(input), services);
+        check(failure.blockers.size() == 1 && failure.bindings.size() == 1);
+        const auto& b = failure.bindings.front();
+        check(b.symbol == symbol && b.type == type && b.required.kind == SymbolKind::unknown);
+        rejected(b, "legacy_provider_untyped");
+    };
+    legacy_address("indirect", "work", 6);
+    legacy_address("pointer", "other", 1);
+
+    for (bool mixed : {false, true}) {
+        if (mixed) imports["eboot.bin"] = load(root/"mixed");
+        auto failure = plan("eboot.bin", reader(imports), services);
+        check(failure.bindings.size() == (mixed ? 2u : 1u));
+        check(failure.blockers.size() == failure.bindings.size());
+        int jumps = 0;
+        for (const auto& b : failure.bindings) {
+            check(b.symbol == "work" && (b.type == 7 || b.type == 1));
+            jumps += b.type == 7;
+            rejected(b, "legacy_provider_untyped");
+        }
+        check(jumps == 1);
+    }
+}
+
+static void check_defined(const fs::path& root) {
+    Files files{{"eboot.bin", load(root/"defined")}};
+    auto normal = build(files, {});
+    auto memory = apply_plan(files, normal);
+    check(normal.bindings.size() == 1);
+    const auto& b = normal.bindings.front();
+    check(b.symbol == "_start" && b.type == 1 && b.target == 0x803330);
+    check(b.selected && b.selected->source == ProviderSource::guest && b.provider == "eboot.bin");
+    check_word(memory, b.target, 0x801288);
+
+    const SymbolIdentity override_id{"audio", 0, "1", SymbolKind::function, "_start"};
+    auto invalid = typed(files, override_id, {{override_id, ProviderSource::runtime, 0x12340000}});
+    check(!invalid.blockers.empty() && invalid.bindings.size() == 1);
+    rejected(invalid.bindings.front(), "invalid_import_metadata");
+
+    LinkOptions options;
+    options.providers.push_back({{{}, 0, {}, SymbolKind::function, "_start"},
+                                 ProviderSource::runtime, 0x12340000});
+    for (auto name : {"hidden", "internal"}) {
+        files["eboot.bin"] = load(root/name);
+        auto local = build(files, options);
+        check(!local.modules.at(0).exports.contains("_start"));
+        check(local.blockers.size() == 1 && local.bindings.size() == 1);
+        check(local.bindings.front().symbol == "_start" && local.bindings.front().type == 1);
+        rejected(local.bindings.front(), "unsupported_local_definition");
+    }
+
+    files["eboot.bin"] = load(root/"hidden-guest");
+    files["entry.so"] = load(root/"entry.so");
+    auto guest = build(files, {});
+    check(guest.modules.size() == 2 && guest.modules[0].module.dependencies == Names{"entry.so"});
+    check(!guest.modules[0].exports.contains("_start"));
+    check(guest.modules[1].name == "entry.so" && guest.modules[1].callable("_start"));
+    check(guest.bindings.size() == 1);
+    const auto& relocation = guest.bindings.front();
+    check(relocation.module == "eboot.bin" && relocation.symbol == "_start" && relocation.type == 1);
+    check(guest.blockers == Names{"eboot.bin:unsupported_local_definition:1:_start"});
+    rejected(relocation, "unsupported_local_definition");
+}
+
+static void check_protected(const fs::path& root) {
+    Files files{{"eboot.bin", load(root/"protected-entry")},
+                {"protected.so", load(root/"protected.so")},
+                {"external.so", load(root/"external.so")}};
+    auto p = build(files, {});
+    auto memory = apply_plan(files, p);
+    check(p.modules.size() == 3 && p.bindings.size() == 2);
+    const auto& entry = p.modules[0];
+    const auto& library = p.modules[1];
+    check(entry.name == "eboot.bin" && library.name == "protected.so");
+    check(entry.exports.at("_start") != library.exports.at("_start"));
+    for (const auto& b : p.bindings) {
+        check(b.module == library.name || b.module == "external.so");
+        const auto& expected = b.module == library.name ? library : entry;
+        check(b.symbol == "_start" && b.type == 1 && b.decision == BindingDecision::bound);
+        check(b.selected && b.selected->source == ProviderSource::guest && b.provider == expected.name);
+        check_word(memory, b.target, expected.exports.at("_start"));
+    }
+    check(p.bindings[0].module != p.bindings[1].module);
+}
+
+static void check_got(const fs::path& root) {
+    Files files{{"eboot.bin", load(root/"indirect")}};
+    const Provider data{{{}, 0, {}, SymbolKind::data, "work"}, ProviderSource::runtime, 0x12340000};
+    const Provider function{{{}, 0, {}, SymbolKind::function, "work"}, ProviderSource::runtime, 0x43210000};
+    auto failure = build(files, LinkOptions{{data}, {}});
+    check(failure.blockers.size() == 1 && failure.bindings.size() == 1);
+    check(failure.bindings.front().symbol == "work" && failure.bindings.front().type == 6);
+    rejected(failure.bindings.front(), "incompatible_callable");
+
+    auto bound = [&](const Plan& p, const Provider& expected) {
+        auto memory = apply_plan(files, p);
+        check(p.bindings.size() == 1);
+        const auto& b = p.bindings.front();
+        check(b.symbol == "work" && b.type == 6 && b.target == 0x802340);
+        check(b.decision == BindingDecision::bound && b.selected && b.selected->source == ProviderSource::runtime);
+        check(b.selected->identity.kind == expected.identity.kind && b.selected->address == expected.address);
+        check_word(memory, b.target, expected.address);
+    };
+    bound(build(files, LinkOptions{{function}, {}}), function);
+
+    // The NOTYPE GLOB_DAT load alone gives no evidence of the required kind.
+    files["eboot.bin"] = load(root/"got-data");
+    bound(typed(files, data.identity, {data}), data);
+    for (const auto& offers : {std::vector{function, data}, std::vector{data, function}}) {
+        bound(typed(files, function.identity, offers), function);
+        bound(typed(files, data.identity, offers), data);
+
+        auto invalid = offers;
+        for (auto& offer : invalid)
+            if (offer.identity.kind == SymbolKind::data) offer.address = 1ull << 47;
+        bound(build(files, LinkOptions{invalid, {}}), function);
+
+        auto ambiguous = build(files, LinkOptions{offers, {}});
+        check(ambiguous.blockers.size() == 1 && ambiguous.bindings.size() == 1);
+        const auto& b = ambiguous.bindings.front();
+        check(b.symbol == "work" && b.type == 6 && b.required.kind == SymbolKind::unknown);
+        rejected(b, "ambiguous_provider");
+    }
+}
+
+static void check_pointer(const fs::path& root) {
+    Files files{{"eboot.bin", load(root/"pointer")}};
+    const SymbolIdentity required{{}, 0, {}, SymbolKind::unknown, "other"};
+    const Provider unknown{required, ProviderSource::runtime, 0x12340000};
+    auto failure = typed(files, required, {unknown});
+    check(failure.blockers.size() == 1 && failure.bindings.size() == 1);
+    rejected(failure.bindings.front(), "unknown_provider_kind");
+
+    const Provider data{{{}, 0, {}, SymbolKind::data, "other"}, ProviderSource::runtime, 0x43210000};
+    for (const auto& offers : {std::vector{unknown, data}, std::vector{data, unknown}}) {
+        auto p = typed(files, required, offers);
+        auto memory = apply_plan(files, p);
+        check(p.bindings.size() == 1);
+        const auto& b = p.bindings.front();
+        check(b.symbol == "other" && b.type == 1 && b.target == 0x803378);
+        check(b.required.kind == SymbolKind::unknown && b.decision == BindingDecision::bound);
+        check(b.selected && b.selected->identity.kind == SymbolKind::data && b.selected->address == data.address);
+        check_word(memory, b.target, data.address);
+    }
+}
+
+static void check_typed_calls(const fs::path& root) {
+    Files files{{"eboot.bin", load(root/"now")}};
+    const SymbolIdentity required{"audio", 0, "1", SymbolKind::function, "work"};
+    const Provider match{required, ProviderSource::runtime, 0x123456789abc};
+    auto invalid = [&](const LinkOptions& options, std::string_view reason) {
+        auto p = build(files, options);
+        check(std::any_of(p.blockers.begin(), p.blockers.end(), [&](const auto& blocker) {
+            return blocker.find(reason) != std::string::npos;
+        }));
+        for (const auto& b : p.bindings) check(!b.selected);
+    };
+    LinkOptions stale;
+    stale.providers = {match};
+    stale.imports[{"eboot.bin", 99}] = required;
+    invalid(stale, "invalid_import_metadata");
+    stale.imports.clear();
+    stale.imports[{"eboot.bin", 1}] = required;
+    stale.imports.at({"eboot.bin", 1}).identifier = "renamed";
+    invalid(stale, "invalid_import_metadata");
+
+    LinkOptions spoof;
+    spoof.imports[{"eboot.bin", 1}] = required;
+    spoof.providers = {match};
+    spoof.providers.front().source = ProviderSource::guest;
+    invalid(spoof, "invalid_provider_source");
+
+    auto other = match;
+    other.address = 0x43210000;
+    auto reject = [&](std::vector<Provider> offers, std::string_view reason) {
+        auto p = typed(files, required, offers);
+        check(p.blockers.size() == 1 && p.bindings.size() == 1);
+        const auto& b = p.bindings.front();
+        check(b.target == 0x802398 && b.type == 7 && b.symbol == "work");
+        rejected(b, reason);
+    };
+    reject({}, "unresolved_symbol");
+    reject({match, other}, "ambiguous_provider");
+    reject({other, match}, "ambiguous_provider");
+
+    // Change one qualifier at a time. A mismatched offer must neither win
+    // by insertion order nor make the unique matching offer ambiguous.
+    auto collision = [&](SymbolIdentity identity, std::string_view reason, uint64_t address = 0x43210000) {
+        other.address = address;
+        other.identity = identity;
+        reject({other}, reason);
+        for (bool first : {false, true}) {
+            auto p = typed(files, required, first ? std::vector{match, other} : std::vector{other, match});
+            auto memory = apply_plan(files, p);
+            check(p.bindings.size() == 1);
+            const auto& b = p.bindings.front();
+            check(b.decision == BindingDecision::bound && !b.deferred && b.selected);
+            check(b.required.module == "audio" && b.required.abi == 0 && b.required.version == "1");
+            check(b.required.identifier == "work" && b.required.kind == SymbolKind::function);
+            check(b.selected->source == ProviderSource::runtime && b.selected->address == match.address);
+            check(b.target == 0x802398 && b.type == 7 && b.addend == 0);
+            check_word(memory, 0x802398, 0x123456789abc);
+        }
+    };
+    collision({"video", 0, "1", SymbolKind::function, "work"}, "module_mismatch");
+    collision({"audio", 1, "1", SymbolKind::function, "work"}, "abi_mismatch");
+    collision({"audio", 0, "2", SymbolKind::function, "work"}, "version_mismatch");
+    collision({"audio", 0, "1", SymbolKind::data, "work"}, "incompatible_callable");
+    collision({{}, 0, "1", SymbolKind::function, "work"}, "module_mismatch");
+    collision({"audio", {}, "1", SymbolKind::function, "work"}, "abi_mismatch");
+    collision({"audio", 0, {}, SymbolKind::function, "work"}, "version_mismatch");
+    collision({"audio", 0, "1", SymbolKind::unknown, "work"}, "incompatible_callable");
+
+    // The writable GOT slot and the first address above the guest range.
+    collision(required, "invalid_provider_address", 0x802398);
+    collision(required, "invalid_provider_address", 1ull << 47);
+
+    // The call constrains both uses of the same STT_NOTYPE import.
+    files["eboot.bin"] = load(root/"mixed");
+    auto untyped = required;
+    untyped.kind = SymbolKind::unknown;
+    auto data = match;
+    data.identity.kind = SymbolKind::data;
+    data.address = 0x43210000;
+    auto mixed = typed(files, untyped, {data, match});
+    auto writes = apply_plan(files, mixed);
+    check(mixed.bindings.size() == 2);
+    for (const auto& binding : mixed.bindings) {
+        check(binding.symbol == "work" && binding.decision == BindingDecision::bound);
+        check(binding.selected && binding.selected->identity.kind == SymbolKind::function);
+        check(binding.selected->address == match.address);
+        check((binding.type == 1 && binding.target == 0x803420) ||
+              (binding.type == 7 && binding.target == 0x802418));
+    }
+    check_word(writes, 0x803420, match.address);
+    check_word(writes, 0x802418, match.address);
+
+    files["eboot.bin"] = load(root/"lazy");
+    auto p = typed(files, required, {});
+    auto memory = apply_plan(files, p);
+    check(p.bindings.size() == 1);
+    const auto& b = p.bindings.front();
+    check(b.deferred && b.decision == BindingDecision::deferred && !b.selected);
+    check(b.target == 0x8033c8 && b.type == 7 && b.reason == "unresolved_symbol");
+    check_word(memory, 0x8033c8, 0x12d6); // original PLT trampoline
+}
+
+static void check_typed_data(const fs::path& root) {
+    Files files{{"eboot.bin", load(root/"typed-weak")}};
+    const SymbolIdentity required{"audio", 0, "1", SymbolKind::data, "optional"};
+    const Provider data{required, ProviderSource::runtime, 0x12340000};
+    for (bool present : {false, true}) {
+        auto p = typed(files, required, present ? std::vector{data} : std::vector<Provider>{});
+        auto memory = apply_plan(files, p);
+        check(p.bindings.size() == 3);
+        for (int i = 0; i < 3; ++i) {
+            const auto& b = p.bindings[i];
+            check(b.type == 1 && b.symbol == "optional" && b.addend == (i-1)*3);
+            check(b.target == 0x8033b0ull + 8*i && !b.deferred && b.selected.has_value() == present);
+            check(b.decision == (present ? BindingDecision::bound : BindingDecision::weak_zero));
+        }
+        check_word(memory, 0x8033b0, present ? 0x1233fffd : 0xfffffffffffffffdull);
+        check_word(memory, 0x8033b8, present ? 0x12340000 : 0);
+        check_word(memory, 0x8033c0, present ? 0x12340003 : 3);
+    }
+
+    files["eboot.bin"] = load(root/"typed-strong");
+    auto function = data;
+    function.identity.kind = SymbolKind::function;
+    for (bool offered : {false, true}) {
+        auto p = typed(files, required, offered ? std::vector{function} : std::vector<Provider>{});
+        check(p.bindings.size() == 3 && !p.blockers.empty());
+        for (const auto& b : p.bindings)
+            rejected(b, offered ? "incompatible_data" : "unresolved_symbol");
+    }
+
+    for (std::string name : {"readonly", "cross-end", "overflow"}) {
+        files["eboot.bin"] = load(root/name);
+        auto p = typed(files, required, {});
+        check(p.blockers.size() == 1 && p.bindings.size() == 3);
+        check(p.bindings[0].addend == -3);
+        if (name == "overflow") check(p.bindings[0].offset == UINT64_MAX);
+        rejected(p.bindings[0], name == "overflow" ? "relocation_target_overflow" : "invalid_relocation_target");
+        check(p.bindings[1].decision == BindingDecision::weak_zero);
+        check(p.bindings[2].decision == BindingDecision::weak_zero);
+    }
+}
+
 int main(int argc, char** argv) {
     check(argc == 3);
     fs::path fixtures(argv[1]), extra(argv[2]);
+    check_protected(extra);
+    check_defined(extra);
+    check_got(extra);
+    check_pointer(extra);
+    check_typed_calls(extra);
+    check_typed_data(extra);
     check_calls(extra/"calls");
     check_weak(extra/"calls");
     Files files{{"eboot.bin", load(fixtures/"A/eboot.bin")}};
@@ -160,6 +513,7 @@ int main(int argc, char** argv) {
     files.erase("libfixture.so");
     files["sce_module/libfixture.so"] = load(extra/"libfixture.so");
     files["fakelib/child.so"] = load(extra/"child.so");
+    check_legacy(files, extra);
     auto p = build(files);
     memory = apply_plan(files, p);
     check(p.initialization == Names{"fakelib/child.so", "sce_module/libfixture.so", "eboot.bin"});
@@ -169,9 +523,15 @@ int main(int argc, char** argv) {
     check(p.bindings.size() == 5);
     for (auto& r : p.bindings) {
         if (r.symbol == "lazy") check(r.deferred && r.type == 7 && r.reason == "unresolved_symbol");
-        else if (r.symbol == "work") check(r.provider == child.name && r.value == child.exports.at("work"));
-        else if (r.symbol == "service") check(r.provider == "runtime" && r.value == 0x12340003);
-        else check(r.type == 8);
+        else if (r.symbol == "work") {
+            check(r.provider == child.name && r.value == child.exports.at("work"));
+            check_word(memory, r.target, child.exports.at("work"));
+        } else if (r.symbol == "service") {
+            check(r.provider == "runtime" && r.value == 0x12340003);
+            check(r.selected && r.selected->source == ProviderSource::runtime);
+            check(r.selected->identity.kind == SymbolKind::function && r.selected->address == 0x12340000);
+            check_word(memory, r.target, 0x12340003);
+        } else check(r.type == 8);
     }
     auto inventory = files;
     auto& library = inventory.at("sce_module/libfixture.so");

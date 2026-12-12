@@ -2,5 +2,8 @@
 #include "ps5/loader.hpp"
 
 namespace ps5::loader {
-void link(Plan&, const std::map<std::string, uint64_t>& services);
+using LegacyServices = std::map<std::string, uint64_t>;
+bool valid_runtime_address(const Plan&, const Provider&);
+void link(Plan&, const LinkOptions&, const LegacyServices&);
+std::vector<Provider> guest_exports(const Mapping&);
 }
