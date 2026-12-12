@@ -1,4 +1,6 @@
 #include "runtime/session.hpp"
+#include "runtime/generated_startup.hpp"
+#include "services/init_env.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -23,6 +25,44 @@ void Session::register_read(Trap trap) {
                     [&](Trap existing) { return existing.pc == trap.pc; }))
         throw std::invalid_argument("duplicate_trap");
     read_traps.push_back(trap);
+}
+
+void Session::register_init_env(const PreparedStartup& startup) {
+    const auto [pc, ret] = startup.init_env.value();
+    const auto it = startup.targets.find(pc);
+    if (init_env || runnable.size() != 1 || !pc || pc >= (1ull << 47) - 1 ||
+        !ret || ret >= (1ull << 47) || ret == pc + 1 || startup.targets.contains(ret) ||
+        startup.targets.contains(pc + 1) || it == startup.targets.end() || !it->second ||
+        !services::init_env_binding(*it->second, pc))
+        throw std::invalid_argument("invalid_init_env_binding");
+    init_env = {pc, it->second->target, ret};
+}
+
+Event Session::run_entry(std::span<const Trap> allowed) {
+    auto event = dispatch(allowed);
+    if (!init_env || returned || event.exit.reason != cpu::Reason::service ||
+        event.exit.trap_pc != init_env->pc) return event;
+
+    auto reject = [&] {
+        engine.cancel();
+        event.exit.reason = cpu::Reason::fault;
+        event.exit.detail = "invalid_init_env_return";
+        return event;
+    };
+    auto before = event.exit.state;
+    if (!services::init_env(engine.memory(), before, init_env->slot, init_env->return_pc))
+        return reject();
+
+    // Stop at the caller before any further instruction. Keep the same
+    // context, deadline and dispatch budget for both RET and continuation.
+    event = dispatch({}, init_env->return_pc);
+    if (event.exit.reason != cpu::Reason::stopped) return event;
+    const auto& after = event.exit.state;
+    if (after.rip != init_env->return_pc || after.rsp != before.rsp + 8 ||
+        after.fs != before.fs || after.rax != before.rax || after.rdi != before.rdi ||
+        after.rsi != before.rsi || after.r11 != before.r11) return reject();
+    returned = true;
+    return dispatch(allowed);
 }
 
 void Session::preopen(uint64_t handle, std::vector<uint8_t> data) {

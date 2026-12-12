@@ -12,7 +12,8 @@ if(APPLE)
 endif()
 
 if(TARGET ps5_cpu)
-    target_sources(ps5_runtime PRIVATE src/runtime/bounded.cpp src/runtime/session.cpp src/services/read.cpp)
+    target_sources(ps5_runtime PRIVATE src/runtime/bounded.cpp src/runtime/session.cpp src/services/read.cpp
+        src/services/init_env.cpp)
     target_sources(ps5_runtime PRIVATE src/runtime/generated_startup.cpp)
     target_link_libraries(ps5_runtime PUBLIC ps5_cpu)
     target_sources(ps5_runtime PRIVATE src/runtime/draw.cpp)

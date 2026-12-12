@@ -8,12 +8,19 @@ struct Constructor {
     std::string_view owner;
 };
 
+// The owner verifies the call site, reserves the byte following the trap
+// and writes RET there. Omission retains stop-before-handler behavior.
+struct InitEnv {
+    uint64_t trap_pc, return_pc;
+};
+
 // The loader plan must outlive the prepared startup and its dispatch.
 struct PreparedStartup {
     cpu::Registers entry;
     std::vector<Constructor> constructors;
     uint64_t landing{};
     std::map<uint64_t, const loader::Binding*> targets;
+    std::optional<InitEnv> init_env;
 };
 
 // Apply a checked plan to already mapped modules. The owner must separately

@@ -15,6 +15,7 @@ struct Limits {
 struct Result {
     bool executed{};
     bool in_initializer{};
+    bool init_env_returned{};
     std::string stage{"preflight"}, module, target, reason;
     unsigned dispatches{};
     cpu::Exit exit{cpu::Reason::stopped, {}, {}};
