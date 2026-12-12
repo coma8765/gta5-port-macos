@@ -10,5 +10,9 @@ struct LiveReport {
     unsigned eager{}, relative{}, lazy{}, deferred{};
     bool verified{};
 };
-LiveReport live(const std::filesystem::path&, bool execute, Limits, bool init_env = false);
+enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks };
+inline bool preparation_only(LiveMode mode) {
+    return mode == LiveMode::prepare || mode == LiveMode::prepare_atexit;
+}
+LiveReport live(const std::filesystem::path&, LiveMode, Limits);
 }

@@ -5,9 +5,10 @@ namespace ps5::runtime::live_profile {
 inline constexpr uint64_t page = 4096, object = 0x61000000, guard = object + page;
 inline constexpr uint64_t traps = 0x70000000, first = traps + 3, callbacks = traps + page, top = 0x7fff0000;
 
-// Closed provider set for this prefix only. None load guest libraries, run
-// constructors or consume TLS. Only the opt-in init_env mode may resume the first trap.
-inline loader::LinkOptions profile() {
+inline constexpr uint64_t exit_trap = traps + 16;
+
+// No guest library initialization or TLS. Registration state belongs to Session.
+inline loader::LinkOptions profile(bool register_callbacks = false) {
     using namespace loader;
     LinkOptions options;
     auto add = [&](std::string name, std::string module, std::string library,
@@ -27,6 +28,9 @@ inline loader::LinkOptions profile() {
                                 {"gQX+4GDQjpM", SymbolKind::function, traps + 1},
                                 {"tIhsqj0qsFE", SymbolKind::function, traps + 2},
                                 {"bzQExy189ZI", SymbolKind::function, first}});
+    if (register_callbacks)
+        options.native_dependencies.back().exports.push_back(
+            {"8G2LB+A3rzg", SymbolKind::function, exit_trap});
     return options;
 }
 }

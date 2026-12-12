@@ -48,6 +48,8 @@ void print(const ps5::runtime::LiveReport& report) {
     std::cout << std::boolalpha
               << R"({"schema_version":1,"track":"live","executed":)" << r.executed
               << R"(,"init_env_returned":)" << r.init_env_returned
+              << R"(,"atexit_returns":)" << r.atexit_returns
+              << R"(,"callbacks_run":)" << r.callbacks_run
               << R"(,"verified":)" << report.verified
               << R"(,"last_stage":)" << std::quoted(r.stage)
               << R"(,"reason":)" << std::quoted(reason)
@@ -70,11 +72,19 @@ void print(const ps5::runtime::LiveReport& report) {
 
 int main(int argc, char** argv) {
     using namespace std::literals;
-    if (argc != 3 || (argv[2] != "--execute"sv && argv[2] != "--prepare"sv && argv[2] != "--execute-init-env"sv)) {
-        std::cerr << "usage: ps5_live IMAGE (--prepare|--execute|--execute-init-env)\n";
+    using ps5::runtime::LiveMode;
+    LiveMode mode;
+    const std::string_view flag = argc == 3 ? argv[2] : "";
+    if (flag == "--prepare") mode = LiveMode::prepare;
+    else if (flag == "--prepare-atexit") mode = LiveMode::prepare_atexit;
+    else if (flag == "--execute") mode = LiveMode::first_call;
+    else if (flag == "--execute-init-env") mode = LiveMode::init_env;
+    else if (flag == "--execute-atexit") mode = LiveMode::register_callbacks;
+    else {
+        std::cerr << "usage: ps5_live IMAGE (--prepare|--prepare-atexit|--execute|--execute-init-env|--execute-atexit)\n";
         return 2;
     }
-    bool execute = argv[2] != "--prepare"sv;
+    bool execute = !preparation_only(mode);
     std::signal(SIGINT, interrupt);
     if (execute && (!qualify() || interrupted)) {
         ps5::runtime::LiveReport blocked;
@@ -87,8 +97,7 @@ int main(int argc, char** argv) {
         while (!done.stop_requested() && !interrupted) std::this_thread::sleep_for(1ms);
         if (interrupted) cancel.request_stop();
     });
-    auto report = ps5::runtime::live(argv[1], execute, {16, 5s, cancel.get_token()},
-                                     argv[2] == "--execute-init-env"sv);
+    auto report = ps5::runtime::live(argv[1], mode, {16, 5s, cancel.get_token()});
     print(report);
     return std::cout && report.unchanged == true &&
            (execute ? report.verified : report.result.reason == "prepared") ? 0 : 1;

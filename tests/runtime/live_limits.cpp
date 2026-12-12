@@ -6,13 +6,14 @@ using namespace ps5::runtime;
 int main() {
     std::stop_source cancelled;
     cancelled.request_stop();
-    for (bool execute : {false, true}) {
+    for (auto mode : {LiveMode::prepare, LiveMode::prepare_atexit, LiveMode::first_call,
+                      LiveMode::init_env, LiveMode::register_callbacks}) {
         for (bool expired : {false, true}) {
             Limits limits;
             if (expired) limits.timeout = std::chrono::milliseconds::zero();
             else limits.cancel = cancelled.get_token();
             // A limit already reached must win over even the first open.
-            auto report = live("missing-source", execute, limits);
+            auto report = live("missing-source", mode, limits);
             const auto& r = report.result;
             if (r.reason != (expired ? "deadline" : "cancelled") || r.executed ||
                 r.dispatches || report.verified || report.unchanged.has_value()) {

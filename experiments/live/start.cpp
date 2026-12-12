@@ -1,4 +1,5 @@
 #include "live.hpp"
+#include "services/atexit.hpp"
 #include "backing.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/native_startup.hpp"
@@ -47,12 +48,13 @@ std::string hash(const content::Bytes& bytes) {
 
 // Use only a file-backed constant from the pinned image. Its defining
 // library is evidence, never an executable mapping or a source of code.
-void provider_data(cpu::Engine& engine, const content::Tree& tree, const Preparation& prep) {
+void provider_data(cpu::Engine& engine, const content::Tree& tree, const Preparation& prep, bool registration) {
     constexpr auto path = "sce_module/libc.prx";
     auto bytes = tree.read(path, 0, tree.stat(path).value().size);
     prep.check();
     auto lib = inspect(bytes, false);
     verify_init_env(lib, bytes);
+    if (registration) verify_atexit_definition(lib, bytes);
     auto symbol = std::ranges::find(lib.symbols, "P330P3dFF68#D#A", &Symbol::name);
     require(lib.abi == 0x209 && lib.soname == "libc.prx" && symbol != lib.symbols.end() &&
             symbol->section && symbol->info == 0x11 && symbol->size == 4, "invalid_object");
@@ -89,7 +91,7 @@ void map_main(cpu::Engine& engine, const Mapping& main, std::span<const uint8_t>
     }
 }
 
-void attempt(LiveReport& report, const content::Tree& tree, bool execute, bool init_env,
+void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
              const Preparation& prep) {
     auto& result = report.result;
     prep.check();
@@ -105,7 +107,8 @@ void attempt(LiveReport& report, const content::Tree& tree, bool execute, bool i
         return tree.read(name, 0, item->size);
     };
     prep.check();
-    auto plan = plan_typed(result.module, reader, profile());
+    const bool registration = mode == LiveMode::register_callbacks || mode == LiveMode::prepare_atexit;
+    auto plan = plan_typed(result.module, reader, profile(registration));
     result.stage = "static_check";
     prep.check();
     auto blockers = startup_blockers(plan);
@@ -122,7 +125,7 @@ void attempt(LiveReport& report, const content::Tree& tree, bool execute, bool i
     result.stage = "mapping";
     map_main(*engine, plan.modules.front(), file, prep);
     prep.check();
-    provider_data(*engine, tree, prep);
+    provider_data(*engine, tree, prep, registration);
     PreparedStartup startup;
     prep.check();
     relocate(*engine, plan, startup, std::array<uint64_t, 2>{object, guard});
@@ -152,7 +155,7 @@ void attempt(LiveReport& report, const content::Tree& tree, bool execute, bool i
         }
     }
     require(report.relative == 2812 && report.eager == 5 && report.lazy == 406 &&
-            report.deferred == 403 && startup.targets.at(first)->target == prefix.slot,
+            report.deferred == (registration ? 402 : 403) && startup.targets.at(first)->target == prefix.slot,
             "unexpected_binding_set");
     prep.check();
     engine->map(callbacks, page, 5);
@@ -161,13 +164,25 @@ void attempt(LiveReport& report, const content::Tree& tree, bool execute, bool i
     auto fs = native_tls(*engine, plan, 0x60000000);
     startup.entry = native_entry(*engine, plan, file, std::array{result.module}, top,
                                  fs, callbacks, callbacks + 1);
-    const auto next = verify_callback_prefix(plan, file);
+    NativePrefix next{};
+    if (registration) {
+        const auto verified = verify_atexit_prefix(plan, file);
+        next = {verified.slot, verified.first_return};
+        require(startup.targets.at(exit_trap)->target == next.slot, "unexpected_atexit_slot");
+        engine->write(exit_trap, services::atexit_stub);
+        startup.atexit = AtexitSite{exit_trap, {{next.resume_pc, callbacks + 1},
+                                               {verified.init_pc, verified.callback}},
+                                    verified.init_pc};
+        startup.atexit->guard = callbacks + 1;
+    } else {
+        next = verify_callback_prefix(plan, file);
+    }
     auto call = std::ranges::find_if(startup.targets, [&](const auto& item) {
         return item.second->target == next.slot;
     });
-    require(call != startup.targets.end() && call->second->deferred &&
+    require(call != startup.targets.end() && call->second->deferred == !registration &&
             call->second->symbol == "8G2LB+A3rzg#D#E", "unexpected_callback_import");
-    if (init_env) {
+    if (registration || mode == LiveMode::init_env) {
         require(!startup.targets.contains(first + 1), "init_env_trap_collision");
         engine->write(first + 1, std::array<uint8_t, 1>{0xc3});
         startup.init_env = InitEnv{first, prefix.resume_pc};
@@ -175,12 +190,22 @@ void attempt(LiveReport& report, const content::Tree& tree, bool execute, bool i
     prep.check();
     result.stage = "ready";
     require(!engine->began_execution(), "unexpected_dispatch");
-    if (!execute) {
+    if (preparation_only(mode)) {
         result.reason = "prepared";
         return;
     }
     run_prepared(*engine, startup, result, prep.limits, prep.deadline);
-    if (init_env) {
+    if (registration) {
+        report.verified = result.executed && result.init_env_returned && result.atexit_returns == 2 &&
+            !result.callbacks_run && result.reason == "before_dt_init" &&
+            result.exit.reason == cpu::Reason::stopped &&
+            result.exit.state.rip == startup.atexit->stop_pc &&
+            result.exit.state.rsp == startup.entry.rsp - 40 && result.exit.state.rax == 0;
+        if (report.verified) result.stage = "boundary";
+        else if (result.reason == "before_dt_init") result.reason = "unexpected_boundary";
+        return;
+    }
+    if (mode == LiveMode::init_env) {
         report.verified = result.executed && result.init_env_returned &&
             result.reason == "unresolved_call" && result.exit.trap_pc == call->first &&
             result.exit.state.rip == call->first + 1 && result.return_pc == next.resume_pc &&
@@ -198,7 +223,7 @@ void attempt(LiveReport& report, const content::Tree& tree, bool execute, bool i
 }
 }
 
-LiveReport live(const std::filesystem::path& source, bool execute, Limits limits, bool init_env) {
+LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limits) {
     auto start = Clock::now();
     const Preparation prep{limits, start + std::clamp(limits.timeout, milliseconds::zero(),
                                                        milliseconds(5000))};
@@ -214,14 +239,14 @@ LiveReport live(const std::filesystem::path& source, bool execute, Limits limits
             require(before == "17d74b91f326a9e84ceb98f1d71020940da658ae3e545663508fb701498cfce3",
                     "unsupported_source");
             auto tree = content::image_tree(std::move(image));
-            attempt(report, *tree, execute, init_env, prep);
+            attempt(report, *tree, mode, prep);
         } catch (const std::exception& error) {
             result.reason = error.what();
         }
         // Once pinned, always recheck after teardown, even on interruption.
         file.read([&](const auto& bytes) { report.unchanged = hash(bytes) == before; });
         require(report.unchanged.value_or(false), "source_changed");
-        if (!execute && result.reason == "prepared") prep.check();
+        if (preparation_only(mode) && result.reason == "prepared") prep.check();
     } catch (const std::exception& error) {
         report.verified = false;
         result.reason = error.what();

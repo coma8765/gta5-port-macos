@@ -30,6 +30,26 @@ inline void verify_init_env(const loader::Module& lib, std::span<const uint8_t> 
         throw std::runtime_error("invalid_init_env_body");
 }
 
+// The enclosing image digest pins both the wrapper and its registration
+// helper. Check that the inspected definition still names the traced extent.
+inline void verify_atexit_definition(const loader::Module& lib, std::span<const uint8_t> bytes) {
+    using namespace loader;
+    constexpr auto name = "8G2LB+A3rzg#D#A";
+    auto fn = std::ranges::find(lib.symbols, name, &Symbol::name);
+    if (lib.abi != 0x209 || lib.soname != "libc.prx" ||
+        std::ranges::count(lib.symbols, name, &Symbol::name) != 1 ||
+        !fn->section || fn->section >= 0xff00 || fn->info != 0x12 ||
+        fn->visibility != 3 || fn->size != 75 ||
+        std::ranges::any_of(lib.relocations, [&](const Relocation& r) {
+            return r.vaddr < fn->value ? fn->value - r.vaddr < 8 : r.vaddr - fn->value < fn->size;
+        }) ||
+        !std::ranges::any_of(lib.segments, [&](const Segment& s) {
+            return (s.flags & 3) == 1 && s.offset <= bytes.size() &&
+                   s.filesz <= bytes.size() - s.offset && s.filesz >= fn->size &&
+                   fn->value >= s.vaddr && fn->value - s.vaddr <= s.filesz - fn->size;
+        })) throw std::runtime_error("invalid_atexit_definition");
+}
+
 // Independent of the offered export list. The pinned main has two references
 // to the libc constant, a guard reference and two GOT/PLT pairs.
 inline void verify_eager_backing(const loader::Plan& plan, const PreparedStartup& startup) {
