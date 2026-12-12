@@ -165,7 +165,48 @@ def make_typed(root, llvm):
         (root / name).write_bytes(weak)
 
 
+def make_native(root, llvm):
+    # Ask LLD for six DT_NEEDED strings and slots. Reuse the second and
+    # third slots in each triple as native module/library descriptors.
+    deps = ("audio.prx", "AudioModule", "AudioLibrary", "time.prx", "TimeModule", "TimeLibrary")
+    for dep in deps:
+        library(root, llvm, dep, ".text\nret")
+    assemble(root, llvm, "native", """
+        .text
+        .global _start
+        _start:
+            call PrintNumberXXXX@PLT
+            call CurrentTimeXXXX@PLT
+            ret
+        .type SharedValueXXXX,@object
+        .data
+        .quad SharedValueXXXX, SharedValueXXXX, PrintNumberXXXX
+    """, "-pie", "-E", "--unresolved-symbols=ignore-all", "-z", "lazy", "--no-as-needed", *deps)
+    data = bytearray((root / "native").read_bytes())
+    struct.pack_into("<H", data, 16, 0xfe10)
+    phoff, = struct.unpack_from("<Q", data, 32)
+    count, = struct.unpack_from("<H", data, 56)
+    dynamic, = (struct.unpack_from("<Q", data, h + 8)[0]
+                for h in range(phoff, phoff + count * 56, 56)
+                if struct.unpack_from("<I", data, h)[0] == 2)
+    needed = [dynamic + i * 16 for i in range(6)]
+    assert all(struct.unpack_from("<Q", data, pos)[0] == 1 for pos in needed)
+    for base, mod, lib in ((0, 4, 3), (3, 2, 0)):
+        for slot, tag, key, version in ((1, 0x61000045, mod, 0x0102), (2, 0x61000049, lib, 7)):
+            pos = needed[base + slot]
+            offset, = struct.unpack_from("<Q", data, pos + 8)
+            struct.pack_into("<QQ", data, pos, tag, key << 48 | version << 32 | offset)
+    for name, suffix in ((b"PrintNumber", b"#D#E"), (b"SharedValue", b"#D#E"), (b"CurrentTime", b"#A#C")):
+        assert name + b"XXXX" in data
+        data = data.replace(name + b"XXXX", name + suffix)
+    (root / "native").write_bytes(data)
+    (root / "native-bad").write_bytes(data.replace(b"CurrentTime#A#C", b"CurrentTime#A#E"))
+    struct.pack_into("<H", data, needed[4] + 14, 4)
+    (root / "native-duplicate").write_bytes(data)
+
+
 def generate(root, llvm):
+    make_native(root, llvm)
     make_typed(root, llvm)
     calls = root / "calls"
     calls.mkdir()

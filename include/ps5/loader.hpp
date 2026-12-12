@@ -32,11 +32,30 @@ struct Provider {
     uint64_t address{}; // absolute guest address
 };
 
+// Explicit replacement modules for a bounded native start. They supply no
+// guest TLS or constructors. Missing functions may only stop at a lazy PLT
+// boundary. Data storage and function traps are provided by the runtime.
+enum class NativeStartup { unknown, stateless };
+struct NativeExport {
+    std::string nid;
+    SymbolKind kind{SymbolKind::unknown};
+    uint64_t address{};
+};
+struct NativeDependency {
+    std::string dependency, module, library;
+    uint16_t module_bits{}, library_bits{}, abi{};
+    NativeStartup startup{NativeStartup::unknown};
+    std::vector<NativeExport> exports;
+};
+
 struct LinkOptions {
     // Runtime offers only. Guest providers come from validated mapped exports.
     std::vector<Provider> providers;
     // Keyed by importing Mapping::name and ELF symbol index.
     std::map<std::pair<std::string, uint32_t>, SymbolIdentity> imports;
+    // An all-runtime profile for one native main image. Cannot be combined
+    // with unscoped offers or hand-written import overrides.
+    std::vector<NativeDependency> native_dependencies;
 };
 
 enum class BindingDecision { relative, bound, weak_zero, deferred, rejected };
@@ -57,6 +76,7 @@ struct Plan {
     std::vector<Mapping> modules; // main first, segment offsets physical
     std::vector<Binding> bindings;
     std::vector<std::string> initialization, blockers;
+    std::set<std::string> stateless_dependencies; // validated runtime profiles
 };
 Plan plan_typed(std::string entry, const Reader&, const LinkOptions&);
 Plan plan(std::string entry, const Reader&);

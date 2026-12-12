@@ -406,6 +406,68 @@ static void check_typed_calls(const fs::path& root) {
     check_word(memory, 0x8033c8, 0x12d6); // original PLT trampoline
 }
 
+static void check_native_profile(const fs::path& root) {
+    Files files{{"eboot.bin", load(root/"native")}};
+    const auto baseline = build(files, {});
+    check(!baseline.blockers.empty() && baseline.stateless_dependencies.empty());
+    LinkOptions options;
+    options.native_dependencies = {
+        {"audio.prx", "AudioModule", "AudioLibrary", 0x0102, 7, 0, NativeStartup::stateless,
+         {{"PrintNumber", SymbolKind::function, 0x60000000}, {"SharedValue", SymbolKind::data, 0x62000000}}},
+        {"time.prx", "TimeModule", "TimeLibrary", 0x0102, 7, 0, NativeStartup::stateless, {}}};
+    auto plan = build(files, options);
+    auto memory = apply_plan(files, plan);
+    check(plan.modules.size() == 1 && plan.initialization == Names{"eboot.bin"});
+    check(plan.stateless_dependencies == std::set<std::string>{"audio.prx", "time.prx"});
+    check(plan.bindings.size() == 5);
+    for (const auto& b : plan.bindings) {
+        check(b.required.version == "258/7" && b.required.abi == 0);
+        if (b.symbol == "CurrentTime#A#C") {
+            check(b.deferred && !b.selected && b.required.module == "time.prx");
+            check(b.type == 7 && b.target == 0x803598 && b.required.kind == SymbolKind::function);
+        } else {
+            check(!b.deferred && b.required.module == "audio.prx");
+            check(b.selected && b.selected->source == ProviderSource::runtime);
+            check(b.selected->identity.identifier == b.symbol && b.selected->identity.kind == b.required.kind);
+        }
+    }
+    check_word(memory, 0x803560, 0x62000000);
+    check_word(memory, 0x803568, 0x62000000);
+    check_word(memory, 0x803570, 0x60000000);
+    check_word(memory, 0x803590, 0x60000000);
+
+    auto reject = [&](auto change, std::string_view error) {
+        auto trial = options;
+        change(trial.native_dependencies[0]);
+        auto result = build(files, trial);
+        check(!result.blockers.empty() && result.blockers.front() == error);
+    };
+    reject([](auto& d) { ++d.abi; }, "abi_mismatch");
+    reject([](auto& d) { d.module = "Other"; }, "module_mismatch");
+    reject([](auto& d) { d.library = "Other"; }, "module_mismatch");
+    reject([](auto& d) { ++d.module_bits; }, "version_mismatch");
+    reject([](auto& d) { ++d.library_bits; }, "version_mismatch");
+    reject([](auto& d) { d.startup = NativeStartup::unknown; }, "unsupported_native_startup");
+    reject([](auto& d) { d.exports.push_back(d.exports.at(0)); }, "ambiguous_provider");
+    reject([](auto& d) { d.exports.at(0).address = 0x803570; }, "invalid_provider_address");
+    reject([](auto& d) { d.exports.at(0).kind = SymbolKind::data; },
+           "eboot.bin:incompatible_callable:1:PrintNumber#D#E");
+    reject([](auto& d) { d.exports.pop_back(); }, "eboot.bin:unresolved_symbol:1:SharedValue#D#E");
+
+    auto mixed = options;
+    mixed.providers.push_back(*plan.bindings.front().selected);
+    check(build(files, mixed).blockers.at(0) == "mixed_native_providers");
+    auto partial = options;
+    partial.native_dependencies.pop_back();
+    check(build(files, partial).blockers.at(0) == "missing_native_dependency");
+    partial.native_dependencies.push_back(partial.native_dependencies.at(0));
+    check(build(files, partial).blockers.at(0) == "ambiguous_dependency");
+    files.at("eboot.bin") = load(root/"native-bad");
+    check(build(files, options).blockers.at(0) == "unknown_native_suffix");
+    files.at("eboot.bin") = load(root/"native-duplicate");
+    check(build(files, options).blockers.at(0) == "ambiguous_native_tags");
+}
+
 static void check_console_lazy(const fs::path& root) {
     Files files{{"eboot.bin", load(root/"calls/lazy")},
                 {"libfixture.so", load(root/"calls/libfixture.so")}};
@@ -529,6 +591,7 @@ int main(int argc, char** argv) {
     check_pointer(extra);
     check_typed_calls(extra);
     check_typed_data(extra);
+    check_native_profile(extra);
     check_console_lazy(extra);
     check_console_imports(extra);
     check_calls(extra/"calls");
