@@ -80,7 +80,7 @@ enum class Mode {
     max_name_length, second_allocate, second_label, second_map,
     repeat_owner, repeat_length, wrong_repeat_output,
     first_surface_fill, second_surface_fill, wrong_surface_length,
-    nested_surface_fill, surface_map, wrong_buffer_count, wrong_shader_thunk
+    nested_surface_fill, surface_map, wrong_buffer_count, wrong_shader_thunk, wrong_fill_byte
 };
 
 namespace submixer {
@@ -1185,8 +1185,11 @@ constexpr uint64_t post_label = extra + 0xbc0, post_output = extra + 0xbf0, post
 constexpr uint64_t small_record = extra + 0xb60, large_record = extra + 0xc40;
 constexpr char post_name[] = "fixture8_64KB";
 constexpr uint64_t frequency_pc = first + 138, status_output = extra + 0xd80;
-using ExtraGuards = std::array<uint8_t, status_output + 136 + 8 - extra>;
-constexpr std::array<PlatformCall, 74> calls{{
+constexpr uint64_t status_pc = first + 140, byte_record = extra + 0xe20;
+constexpr PlatformCall status_call{Service::system_status, status_pc, 0x8040a5, attribute_rsp, status_output};
+constexpr PlatformCall byte_fill{Service::fill, fill_pc, 0x8040e5, attribute_rsp, byte_record, 255, 64};
+using ExtraGuards = std::array<uint8_t, byte_record + 64 + 8 - extra>;
+constexpr std::array<PlatformCall, 76> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1261,6 +1264,8 @@ constexpr std::array<PlatformCall, 74> calls{{
     {Service::copy, copy_pc, 0x804045, attribute_rsp, post_base, large_record, 264},
     {Service::copy, copy_pc, 0x804065, attribute_rsp, post_base + 512, small_record, 40},
     {Service::counter_frequency, frequency_pc, 0x804085, attribute_rsp, 0},
+    status_call,
+    byte_fill,
 }};
 
 unsigned returns(Mode mode) {
@@ -1285,6 +1290,7 @@ unsigned returns(Mode mode) {
     case Mode::second_surface_fill: return 16;
     case Mode::wrong_shader_thunk:
     case Mode::nested_surface_fill: return 17;
+    case Mode::wrong_fill_byte: return 17 + 1; // Take status, then reject the fill.
     // Skip the two large allocations. Only the setter and clear return.
     case Mode::wrong_buffer_count: return 17 + 2;
     // Keep both large surface mappings in one session.
@@ -1326,6 +1332,21 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         std::fill_n(third.begin() + 88, 8, 0);
         engine.write(third_physical - 8, third);
     }
+    for (unsigned i = 0; i < std::min(count, 9u); ++i)
+        if (i < 3 || i >= 7) engine.write(calls[i].trap_pc + 1, std::array<uint8_t, 1>{0xc3});
+    if (count == returns(Mode::wrong_fill_byte)) {
+        // Route straight from the nested clear to the status call. No surface allocations.
+        engine.write(bad_group, std::array<uint8_t, 1>{3});
+        engine.write(status_pc + 1, std::array<uint8_t, 1>{0xc3});
+        engine.map(extra, 4096, 6);
+        ExtraGuards guards;
+        guards.fill(0xa5);
+        engine.write(extra, guards);
+        sites.insert(sites.end(), calls.begin(), calls.begin() + returns(Mode::nested_surface_fill));
+        sites.push_back(status_call);
+        sites.push_back(byte_fill);
+        return;
+    }
     const bool invalid_group = count == returns(Mode::wrong_buffer_count);
     if (count >= 17) engine.write(bad_group, std::array<uint8_t, 1>{uint8_t(invalid_group)});
     if (count == calls.size() || invalid_group) {
@@ -1350,11 +1371,10 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         engine.write(compare_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.write(shader_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.write(frequency_pc + 1, std::array<uint8_t, 1>{0xc3});
+        engine.write(status_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.map(extra, 4096, 6);
         engine.write(extra, guards);
     }
-    for (unsigned i = 0; i < std::min(count, 9u); ++i)
-        if (i < 3 || i >= 7) engine.write(calls[i].trap_pc + 1, std::array<uint8_t, 1>{0xc3});
     if (invalid_group) {
         sites.insert(sites.end(), calls.begin(), calls.begin() + returns(Mode::nested_surface_fill));
         // Only the setter, descriptor clear and rejected registration.
@@ -1429,9 +1449,21 @@ void verify_shader_boundary(const Result& result, cpu::Engine& engine) {
     engine.read(shader_thunk + 33 + displacement, jump);
     require(jump == std::array<uint8_t, 2>{0xff, 0x25}, "wrong shader PLT jump");
     require(result.reason == "unresolved_call" && result.exit.trap_pc == lazy &&
-            result.target == "rPo6tV8D9bM#J#K" && result.target_identity->module == "libSceSystemService.prx" &&
-            result.return_pc == 0x8040a5 && regs.rsp == attribute_rsp && regs.rax == 1596300209ULL &&
-            regs.rdi == status_output, "wrong deferred SystemService call after counter frequency");
+            result.target == "Vo5V8KAwCmk#J#K" && result.target_identity->module == "libSceSystemService.prx" &&
+            result.return_pc == 0x804105 && regs.rsp == attribute_rsp && regs.rax == byte_record,
+            "wrong deferred splash call after byte fill");
+}
+
+void verify_bad_fill(const Result& result, cpu::GuestMemory& memory) {
+    const auto& regs = result.exit.state;
+    ExtraGuards expected, actual{};
+    expected.fill(0xa5);
+    std::fill_n(expected.begin() + (status_output - extra), 136, 0);
+    require(result.exit.reason == cpu::Reason::fault && result.reason == "unexpected_main_memset" &&
+            result.exit.trap_pc == fill_pc && regs.rip == fill_pc + 1 && !regs.rax &&
+            regs.rdi == byte_record && regs.rsi == 254 && regs.rdx == 64 &&
+            memory.read(extra, actual) == cpu::CopyResult::ok && actual == expected,
+            "wrong pinned-byte rejection or changed output");
 }
 
 void verify_post_shader(cpu::Engine& engine, ExtraGuards& expected) {
@@ -1488,6 +1520,8 @@ void verify_post_registration(const Result& result, cpu::Engine& engine) {
     const auto handle_bytes = std::bit_cast<std::array<uint8_t, 8>>(shader_header);
     std::copy(handle_bytes.begin(), handle_bytes.end(), expected.begin() + (shader_output - extra));
     verify_post_shader(engine, expected);
+    std::fill_n(expected.begin() + (status_output - extra), 136, 0);
+    std::fill_n(expected.begin() + (byte_record - extra), 64, 0xff);
     require(memory.read(extra, actual) == cpu::CopyResult::ok && actual == expected,
             "wrong post-registration mapping, staging copy, clears, driver outputs or guards");
     std::array<uint8_t, 1> byte{};
@@ -2192,12 +2226,15 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                                                                     direct::calls[8].trap_pc});
         options.native_dependencies.push_back({"libSceSystemService.prx", "libSceSystemService", "libSceSystemService",
             0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
+        if (mode == Mode::surface_map || mode == Mode::wrong_fill_byte)
+            options.native_dependencies.back().exports.push_back({"rPo6tV8D9bM", loader::SymbolKind::function,
+                                                                    direct::status_pc});
     }
     auto plan = loader::plan_typed("eboot.bin", read, options);
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 54 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 55 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -2432,8 +2469,9 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                 word(scratch) == (both ? 0x2211 : 0x11), "wrong constructor order or service count");
         if (video) {
             const auto& regs = result.exit.state;
-            const auto expected_rsp = (mode == Mode::surface_map || mode == Mode::wrong_buffer_count ||
-                                       mode == Mode::wrong_shader_thunk) ? direct::attribute_rsp :
+            const bool outer_frame = mode == Mode::surface_map || mode == Mode::wrong_buffer_count ||
+                                     mode == Mode::wrong_shader_thunk || mode == Mode::wrong_fill_byte;
+            const auto expected_rsp = outer_frame ? direct::attribute_rsp :
                                       direct_calls >= 16 ? direct::nested_rsp : 0x7ffeff88;
             require(result.main_entered && result.game_intent_returned && regs.rsp == expected_rsp,
                     "wrong VideoOut frame");
@@ -2480,7 +2518,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                         require(engine->memory().read(copy_output - 2, actual) == cpu::CopyResult::ok &&
                                 actual == expected, "wrong memcpy extent or contents");
                         if (sysmodule) {
-                            if (mode == Mode::wrong_shader_thunk) direct::verify_bad_thunk(result, *engine);
+                            if (mode == Mode::wrong_fill_byte) direct::verify_bad_fill(result, engine->memory());
+                            else if (mode == Mode::wrong_shader_thunk) direct::verify_bad_thunk(result, *engine);
                             else if (mode == Mode::wrong_buffer_count) direct::verify_bad_group(result, *engine);
                             else if (mode == Mode::wrong_surface_length) direct::verify_surface(mode, result, engine->memory());
                             else if (protection_calls) protection::verify(mode, result, *engine);
@@ -2867,6 +2906,7 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::nested_surface_fill);
         check(bytes, Mode::wrong_buffer_count);
         check(bytes, Mode::wrong_shader_thunk);
+        check(bytes, Mode::wrong_fill_byte);
         check(bytes, Mode::surface_map);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
