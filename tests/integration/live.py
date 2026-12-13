@@ -55,6 +55,10 @@ DEFERRED = {
     "--prepare-display-buffers": 354,
     "--prepare-display-attributes": 353,
     "--prepare-register-buffers": 352,
+    "--prepare-stream-label": 352,
+    "--prepare-stream-map": 352,
+    "--prepare-stream-views": 352,
+    "--prepare-static-data": 352,
 }
 
 

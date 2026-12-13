@@ -31,7 +31,11 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      surface_label, surface_map,
                      surface_registration, second_surface,
                      video_attribute, video_entries,
-                     video_buffers };
+                     video_buffers,
+                     stream_allocate, stream_label,
+                     stream_map, stream_clear,
+                     stream_records, stream_views,
+                     static_map, static_copy };
 }
 
 enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
@@ -66,7 +70,11 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_surface_map, surface_label, surface_map,
                       prepare_display_buffers, surface_registration, second_surface,
                       prepare_display_attributes, video_attribute, video_entries,
-                      prepare_register_buffers, video_buffers , count };
+                      prepare_register_buffers, video_buffers,
+                      prepare_stream_label, stream_allocate, stream_label,
+                      prepare_stream_map, stream_map, stream_clear,
+                      prepare_stream_views, stream_records, stream_views,
+                      prepare_static_data, static_map, static_copy , count };
 
 // A CLI flag selects one link profile. Grouped executions include the
 // preceding N commands in the same group, each in a fresh session.
@@ -280,6 +288,22 @@ inline constexpr LiveOption options[] = {
 
     {"--prepare-register-buffers", LiveMode::prepare_register_buffers, Through::video_buffers},
     {"--execute-register-buffers", LiveMode::video_buffers, Through::video_buffers},
+
+    {"--prepare-stream-label", LiveMode::prepare_stream_label, Through::stream_label},
+    {"--execute-stream-allocate", LiveMode::stream_allocate, Through::stream_allocate},
+    {"--execute-stream-label", LiveMode::stream_label, Through::stream_label, 1},
+
+    {"--prepare-stream-map", LiveMode::prepare_stream_map, Through::stream_clear},
+    {"--execute-stream-mapping", LiveMode::stream_map, Through::stream_map},
+    {"--execute-stream-map", LiveMode::stream_clear, Through::stream_clear, 1},
+
+    {"--prepare-stream-views", LiveMode::prepare_stream_views, Through::stream_views},
+    {"--execute-stream-records", LiveMode::stream_records, Through::stream_records},
+    {"--execute-stream-views", LiveMode::stream_views, Through::stream_views, 1},
+
+    {"--prepare-static-data", LiveMode::prepare_static_data, Through::static_copy},
+    {"--execute-static-map", LiveMode::static_map, Through::static_map},
+    {"--execute-static-data", LiveMode::static_copy, Through::static_copy, 1},
 };
 
 static_assert([] {

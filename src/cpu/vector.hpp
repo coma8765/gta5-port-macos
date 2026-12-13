@@ -50,7 +50,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                           UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
                           UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
                           UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
-    enum class Kind { load, store, to_gpr, xor_bits, equal, add, maximum, shift, and_not,
+    enum class Kind { load, store, to_gpr, xor_bits, equal, add, maximum, shift_left, shift_right, and_not,
                       broadcast, from_gpr, insert, extract, shuffle, bit_and, subtract };
     Kind kind;
     unsigned length = wide ? 32 : 16;
@@ -69,7 +69,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (lhs || wide) return {};
         kind = direct ? Kind::from_gpr : Kind::load;
         length = 4;
-    } else if (map == 2 && pp == 1 && opcode == 0x58 && relative && !w && !wide) {
+    } else if (map == 2 && pp == 1 && opcode == 0x58 && !direct && !w && !wide) {
         if (lhs) return {};
         kind = Kind::broadcast;
         length = 4;
@@ -94,8 +94,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::add;
     } else if (map == 1 && pp == 1 && opcode == 0xdf && !wide && direct) {
         kind = Kind::and_not;
-    } else if (map == 2 && pp == 1 && !wide && !w && relative && (opcode == 0x3f || opcode == 0x47)) {
-        kind = opcode == 0x3f ? Kind::maximum : Kind::shift;
+    } else if (map == 2 && pp == 1 && !wide && !w && relative && (opcode == 0x3f || opcode == 0x47 || opcode == 0x45)) {
+        kind = opcode == 0x3f ? Kind::maximum : opcode == 0x47 ? Kind::shift_left : Kind::shift_right;
     } else return delegate;
 
     const unsigned displacement = relative || mod == 2 ? 4 : mod == 1 ? 1 : 0;
@@ -153,7 +153,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             case Kind::equal: value[i] = x[i] == rhs[i] ? UINT32_MAX : 0; break;
             case Kind::add: value[i] = x[i] + rhs[i]; break;
             case Kind::maximum: value[i] = std::max(x[i], rhs[i]); break;
-            case Kind::shift: value[i] = rhs[i] >= 32 ? 0 : x[i] << rhs[i]; break;
+            case Kind::shift_right: value[i] = rhs[i] >= 32 ? 0 : x[i] >> rhs[i]; break;
+            case Kind::shift_left: value[i] = rhs[i] >= 32 ? 0 : x[i] << rhs[i]; break;
             case Kind::subtract: value[i] = x[i] - rhs[i]; break;
             case Kind::bit_and: value[i] = x[i] & rhs[i]; break;
             case Kind::and_not: value[i] = ~x[i] & rhs[i]; break;

@@ -7,6 +7,10 @@ namespace ps5::runtime::live_profile {
 inline constexpr uint64_t surface_size = 30 * 17 * 65536;
 inline constexpr uint64_t first_color_offset = 4194304 + 65536;
 
+inline constexpr uint64_t stream_offset = first_color_offset + 2 * surface_size;
+inline constexpr uint64_t stream_size = 38 * 65536;
+inline constexpr uint64_t static_address = services::DirectMemory::base + stream_offset + stream_size;
+
 inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t bias,
                     uint64_t frame, auto activate) {
     const auto save = bias + 0x2d77670;
@@ -184,6 +188,48 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
     if (through >= Through::video_buffers)
         calls.push_back({Service::video_buffers, activate(Through::video_buffers, 0x2252910, "rKBUtgRrtbk#K#L"),
                          bias + 0x1add3, frame - 920, frame - 160, frame - 88});
+    if (through >= Through::stream_allocate)
+        calls.push_back({Service::direct_allocate, user_trap + 76, bias + 0x1a105, allocation - 136,
+                         allocation - 56, 65536, stream_size});
+    if (through >= Through::stream_label)
+        calls.push_back({Service::direct_label, user_trap + 78, bias + 0x1a14f, allocation - 136,
+                         allocation - 48, bias + 0x21f1df1, 32});
+    if (through >= Through::stream_map)
+        calls.push_back({Service::direct_map, user_trap + 80, bias + 0x1a173, allocation - 136,
+                         allocation - 64, 65536, stream_size, allocation - 48});
+    auto clear_view = [&] {
+        calls.push_back({Service::fill, service_base + 2, bias + 0x1bf50, frame - 1112, frame - 1048, 0, 40});
+    };
+    auto describe_views = [&] {
+        for (int i = 0; i < 2; ++i) {
+            calls.push_back({Service::default_owner, user_trap + 82, bias + 0x30c54,
+                             frame - 1192, frame - 996, 0, 0, bias + 0x22ae0});
+            calls.push_back({Service::max_name_length, user_trap + 84, bias + 0x2f5bf,
+                             local - 8, local + 28, 0, 0, bias + 0x22a60});
+        }
+    };
+    if (through >= Through::stream_clear) clear_view();
+    if (through >= Through::stream_records) clear_view();
+    if (through >= Through::stream_views) {
+        describe_views();
+        calls.push_back({Service::copy, user_trap + 10, bias + 0x1af01, frame - 920,
+                         frame - 352, bias + 0x21f4590, 192});
+    }
+    if (through >= Through::static_map) {
+        calls.push_back({Service::direct_allocate, user_trap + 76, bias + 0x1a105, allocation - 136,
+                         allocation - 56, 65536, 65536});
+        calls.push_back({Service::direct_label, user_trap + 78, bias + 0x1a14f, allocation - 136,
+                         allocation - 48, bias + 0x21f1df1, 32});
+        calls.push_back({Service::direct_map, user_trap + 80, bias + 0x1a173, allocation - 136,
+                         allocation - 64, 65536, 65536, allocation - 48});
+    }
+    if (through >= Through::static_copy) {
+        clear_view();
+        clear_view();
+        describe_views();
+        calls.push_back({Service::copy, user_trap + 10, bias + 0x1aff9, frame - 920,
+                         static_address, frame - 352, 192});
+    }
 }
 
 inline bool verify_records(cpu::Engine& engine, const Result& result, Through through,
@@ -271,6 +317,43 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::stream_records:
+        return next("libSceAgcDriver.prx", "F0ZXt5q0ZTA#A#B", 0x2252a78, 0x30c54, frame - 1192) &&
+               r.rdi == frame - 996;
+    case Through::stream_views: {
+        std::array<uint8_t, 192> original{};
+        return next("libkernel.prx", "B+vc2AO2Zrc#C#D", 0x2252770, 0x1a105, frame - 1064) &&
+               r.rdi == 65536 && r.rsi == 65536 && r.rdx == 12 && r.rcx == frame - 984 &&
+               memory.read(bias + 0x21f4590, original) == cpu::CopyResult::ok && read(frame - 352, original);
+    }
+    case Through::static_map:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x1bf50, frame - 1112) &&
+               r.rdi == frame - 1048 && !r.rsi && r.rdx == 40 && read(bias + 0x2d77640, static_address) &&
+               engine.gpu_readable(static_address, 65536) && read(frame - 1064, graphics + 36);
+    case Through::static_copy: {
+        std::array<uint8_t, 192> original{};
+        return next("libc.prx", "Q3VBxCXhUHs#D#E", 0x2252680, 0xf86, frame - 968) &&
+               r.rdi == frame - 592 && r.rsi == bias + 0x2264030 + 628 * 48 && r.rdx == 48 &&
+               memory.read(bias + 0x21f4590, original) == cpu::CopyResult::ok && read(static_address, original);
+    }
+    case Through::stream_allocate:
+        return next("libc.prx", "xEszJVGpybs#D#E", 0x2252778, 0x1a14f, frame - 1064) &&
+               r.rdi == frame - 976 && r.rsi == 32 && r.rdx == bias + 0x21f1df1 &&
+               r.rcx == 4 && r.r8 == stream_size / 1024 && !(r.rax & 255) &&
+               read(frame - 984, stream_offset);
+    case Through::stream_label:
+        return next("libkernel.prx", "NcaWUxfMNIQ#C#D", 0x2252780, 0x1a173, frame - 1064) &&
+               r.rdi == frame - 992 && r.rsi == stream_size && r.rdx == 50 && !r.rcx &&
+               r.r8 == stream_offset && r.r9 == 65536 && read(r.rsp + 8, frame - 976) &&
+               read(r.rdi, uint64_t{});
+    case Through::stream_map:
+    case Through::stream_clear: {
+        constexpr uint64_t address = services::DirectMemory::base + stream_offset;
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x1bf50, frame - 1112) &&
+               r.rdi == frame - 1048 && !r.rsi && r.rdx == 40 && read(bias + 0x2d77638, address) &&
+               engine.gpu_readable(address, stream_size) &&
+               read(frame - 1064, graphics + (through == Through::stream_map ? 4 : 20));
+    }
     case Through::video_buffers:
         return next("libkernel.prx", "B+vc2AO2Zrc#C#D", 0x2252770, 0x1a105, frame - 1064) &&
                r.rdi == 2490368 && r.rsi == 65536 && r.rdx == 12 && r.rcx == frame - 984 &&
