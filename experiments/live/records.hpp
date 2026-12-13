@@ -27,6 +27,8 @@ inline constexpr uint64_t image_workspace = image_data + 112896;
 inline constexpr uint64_t scanline_bytes = (800 * 4 + 1) * 540;
 inline constexpr uint64_t pixel_address = image_workspace + ((scanline_bytes + 15) & ~uint64_t{15});
 inline constexpr uint64_t input_address = shader_code + 65536;
+inline constexpr uint64_t texture_address = input_address + 65536;
+inline constexpr uint64_t texture_size = 28 * 65536;
 
 inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t bias,
                     uint64_t frame, auto activate) {
@@ -428,6 +430,16 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
         if (through >= Through::texture_layout)
             calls.push_back({Service::fill, service_base + 2, bias + 0x47fb3, frame - 1656,
                              frame - 1280, 0, 848});
+        if (through >= Through::texture_map) {
+            calls.push_back({Service::direct_allocate, user_trap + 76, bias + 0x1a105, frame - 360,
+                             frame - 280, 65536, texture_size});
+            calls.push_back({Service::direct_label, user_trap + 78, bias + 0x1a14f, frame - 360,
+                             frame - 272, bias + 0x21f1df1, 32});
+            calls.push_back({Service::direct_map, user_trap + 80, bias + 0x1a173, frame - 360,
+                             frame - 288, 65536, texture_size, frame - 272});
+            calls.push_back({Service::fill, service_base + 2, bias + 0x47fb3,
+                             frame - 1608, frame - 1112, 0, 848});
+        }
     }
 }
 
@@ -524,9 +536,14 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::texture_map:
+        return next("libc.prx", "Q3VBxCXhUHs#D#E", 0x2252680, 0x1ce0f, frame - 216) &&
+               r.rdi == texture_address && r.rsi == pixel_address && r.rdx == 3200 &&
+               engine.gpu_readable(texture_address, texture_size) &&
+               read(frame - 188, uint32_t{832}) && read(frame - 192, uint32_t{0});
     case Through::texture_layout:
         return next("libkernel.prx", "B+vc2AO2Zrc#C#D", 0x2252770, 0x1a105, frame - 360) &&
-               r.rdi == 28 * 65536 && r.rsi == 65536 && r.rdx == 12 && r.rcx == frame - 280 &&
+               r.rdi == texture_size && r.rsi == 65536 && r.rdx == 12 && r.rcx == frame - 280 &&
                result.allocation == pixel_address;
     case Through::image_release:
         return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x47fb3, frame - 1656) &&
