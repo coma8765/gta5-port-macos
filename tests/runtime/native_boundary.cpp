@@ -62,7 +62,8 @@ enum class Mode {
     sampler_query, sampler_allocate, sampler_create, wrong_sampler_output,
     submixer_copy, submixer_query, submixer_allocate, submixer_create, wrong_submixer_options,
     rack_info, voice_handle, wrong_voice_output, first_voice, all_voices, bad_voice_command,
-    reverb_query, reverb_allocate, reverb_create, reverb_voice
+    reverb_query, reverb_allocate, reverb_create, reverb_voice,
+    reverb_setup, reverb_copy, reverb_params, reverb_run, bad_reverb_event
 };
 
 namespace submixer {
@@ -271,6 +272,15 @@ namespace reverb {
 constexpr uint64_t output = scratch + 0x2b0, workspace = 0x50011270;
 constexpr uint64_t voice = scratch + 0x720, command = scratch + 0x820;
 constexpr std::array<uint32_t, 6> setup{24, 0x20010000, 2, 2, 0, 0};
+constexpr uint64_t source = scratch + 0x900, params = scratch + 0x980, event = scratch + 0xa00;
+constexpr uint64_t run_pc = first + 74;
+constexpr std::array<uint32_t, 2> header{96, 0x20010001};
+
+constexpr auto parameters() {
+    std::array<uint8_t, 88> bytes{};
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<uint8_t>(i + 1);
+    return bytes;
+}
 
 unsigned returns(Mode mode) {
     switch (mode) {
@@ -278,6 +288,11 @@ unsigned returns(Mode mode) {
     case Mode::reverb_allocate: return 2;
     case Mode::reverb_create: return 3;
     case Mode::reverb_voice: return 4;
+    case Mode::reverb_setup: return 5;
+    case Mode::reverb_copy: return 6;
+    case Mode::reverb_params:
+    case Mode::bad_reverb_event: return 7;
+    case Mode::reverb_run: return 8;
     default: return 0;
     }
 }
@@ -295,6 +310,62 @@ void prepare(Mode mode, cpu::Engine& engine, std::vector<PlatformCall>& calls) {
     calls.push_back({Service::rack_create, rack_create_pc, 0x8025a5, 0x7ffeff88, output, ngs2_output, 8193});
     if (mode == Mode::reverb_create) return;
     calls.push_back({Service::voice_handle, submixer::voice_pc, 0x8025d5, 0x7ffeff88, voice, 0});
+    if (mode == Mode::reverb_voice) return;
+
+    engine.write(source, parameters());
+    std::array<uint8_t, 104> record;
+    record.fill(0xa5);
+    engine.write(params, record);
+    engine.write(params, std::bit_cast<std::array<uint8_t, 8>>(header));
+    calls.push_back({Service::voice_control, submixer::control_pc, 0x802605, 0x7ffeff88, command, 0x3000});
+    if (mode == Mode::reverb_setup) return;
+    calls.push_back({Service::copy, copy_pc, 0x802635, 0x7ffeff88, params + 8, source, 88});
+    if (mode == Mode::reverb_copy) return;
+    calls.push_back({Service::voice_control, submixer::control_pc, 0x802665, 0x7ffeff88, params, 0x3000});
+    std::array<uint32_t, 4> play{2, 1024, 1, 0xa5a5a5a5};
+    if (mode == Mode::bad_reverb_event) play[2] = 0;
+    engine.write(event, std::bit_cast<std::array<uint8_t, 16>>(play));
+    if (mode == Mode::reverb_params) return;
+    engine.write(run_pc + 1, std::array<uint8_t, 1>{0xc3});
+    calls.push_back({Service::voice_run, run_pc, 0x802695, 0x7ffeff88, event, 0x3000, 1});
+}
+
+void verify_control(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    const auto& regs = result.exit.state;
+    constexpr auto payload = parameters();
+    constexpr auto id = std::bit_cast<std::array<uint8_t, 8>>(header);
+    std::array<uint8_t, 104> expected, actual;
+    expected.fill(0xa5);
+    std::copy(id.begin(), id.end(), expected.begin());
+    if (returns(mode) >= 6) std::copy(payload.begin(), payload.end(), expected.begin() + 8);
+    require(memory.read(params, actual) == cpu::CopyResult::ok && expected == actual,
+            "wrong reverb parameter payload or extent");
+    if (mode == Mode::bad_reverb_event) {
+        require(result.exit.reason == cpu::Reason::fault && result.reason == "unsupported_ngs2_voice_event" &&
+                result.exit.trap_pc == run_pc && regs.rip == run_pc + 1 &&
+                regs.rdi == 0x3000 && regs.rsi == event && regs.rdx == 1, "wrong reverb event rejection");
+        return;
+    }
+    require(result.exit.reason == cpu::Reason::service && result.target_identity, "missing reverb service");
+    if (mode == Mode::reverb_params) {
+        require(result.reason == "unresolved_call" && result.target == "AbYvTOZ8Pts#G#H" &&
+                result.target_identity->module == "libSceNgs2.prx" && result.return_pc == 0x802695 &&
+                result.exit.trap_pc == lazy && regs.rip == lazy + 1 && regs.rax == 0 &&
+                regs.rdi == 0x3000 && regs.rsi == event && regs.rdx == 1, "wrong voice run boundary");
+    } else if (mode == Mode::reverb_copy) {
+        require(result.reason == "service_boundary" && result.target == "uu94irFOGpA#G#H" &&
+                result.target_identity->module == "libSceNgs2.prx" && result.return_pc == 0x802665 &&
+                result.exit.trap_pc == submixer::control_pc && regs.rip == submixer::control_pc + 1 &&
+                regs.rax == params + 8 && regs.rdi == 0x3000 && regs.rsi == params, "wrong parameter control boundary");
+    } else {
+        const bool playing = mode == Mode::reverb_run;
+        require(result.reason == "service_boundary" && result.target == "Q3VBxCXhUHs#D#E" &&
+                result.target_identity->module == "libc.prx" && result.return_pc == (playing ? 0x8026c5 : 0x802635) &&
+                result.exit.trap_pc == copy_pc && regs.rip == copy_pc + 1 && regs.rax == 0 &&
+                regs.rdi == (playing ? scratch + 0xc00 : params + 8) &&
+                regs.rsi == (playing ? scratch + 0xb00 : source) && regs.rdx == (playing ? 184 : 88),
+                "wrong reverb memcpy boundary");
+    }
 }
 
 void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
@@ -312,11 +383,14 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
                actual == std::bit_cast<decltype(actual)>(expected);
     };
     require(result.ngs2_handle == 1 && result.sampler_handle == 2 && result.submixer_handle == 3 &&
-            result.rack_info_returned && result.voice_controls == 5 && result.voice_returns == 5u + found &&
+            result.rack_info_returned && result.voice_returns == 5u + found &&
+            result.voice_controls == 5u + (returns(mode) >= 5) + (returns(mode) >= 7) &&
+            result.voice_playing == (mode == Mode::reverb_run) &&
             result.reverb_handle.has_value() == created && (!created || result.reverb_handle == 4) &&
             guarded(output, created ? 4 : guard) && guarded(voice, found ? 0x3000 : guard),
             "wrong reverb rack or voice handle");
 
+    if (returns(mode) >= 5) return verify_control(mode, result, memory);
     const auto& regs = result.exit.state;
     auto boundary = [&](const char* target, uint64_t pc, uint64_t resume) {
         return result.exit.reason == cpu::Reason::service && result.reason == "service_boundary" &&
@@ -572,12 +646,15 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         if (submixer::controls(submixer_mode) || mode == Mode::bad_voice_command)
             options.native_dependencies.back().exports.push_back({"uu94irFOGpA", loader::SymbolKind::function,
                                                                     submixer::control_pc});
+        if (mode == Mode::reverb_run || mode == Mode::bad_reverb_event)
+            options.native_dependencies.back().exports.push_back({"AbYvTOZ8Pts", loader::SymbolKind::function,
+                                                                    reverb::run_pc});
     }
     auto plan = loader::plan_typed("eboot.bin", read, options);
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 20 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 21 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -1141,6 +1218,12 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::reverb_allocate);
         check(bytes, Mode::reverb_create);
         check(bytes, Mode::reverb_voice);
+        check(bytes, Mode::reverb_setup);
+        check(bytes, Mode::reverb_copy);
+        check(bytes, Mode::reverb_params);
+        check(bytes, Mode::reverb_run);
+        check(bytes, Mode::bad_reverb_event);
+        check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);
         check(bytes, Mode::submixer_create);

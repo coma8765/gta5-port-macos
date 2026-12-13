@@ -51,7 +51,8 @@ def native_imports(data, intent, video, user, pad):
                         (b"RackCreateXXXXX", b"cLV4aiT9JpA#G#H"),
                         (b"RackGetInfoXXXX", b"M4LYATRhRUE#G#H"),
                         (b"GetVoiceHandleX", b"MwmHz8pAdAo#G#H"),
-                        (b"VoiceControlXXX", b"uu94irFOGpA#G#H")):
+                        (b"VoiceControlXXX", b"uu94irFOGpA#G#H"),
+                        (b"VoiceRunXXXXXXX", b"AbYvTOZ8Pts#G#H")):
         data = data.replace(symbol, nid)
     return data
 
@@ -423,6 +424,33 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov $0x62000820, %esi
             .org 0x600, 0x90
             call VoiceControlXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov $0x62000988, %edi
+            mov $0x62000900, %esi
+            mov $88, %edx
+            .org 0x630, 0x90
+            call CopyServiceXXXX@PLT
+            cmp $0x62000988, %rax
+            jne fail
+            mov 0x62000720, %rdi
+            lea -8(%rax), %rsi
+            .org 0x660, 0x90
+            call VoiceControlXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov 0x62000720, %rdi
+            mov $0x62000a00, %esi
+            mov $1, %edx
+            .org 0x690, 0x90
+            call VoiceRunXXXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov $0x62000c00, %edi
+            mov $0x62000b00, %esi
+            mov $184, %edx
+            .org 0x6c0, 0x90
+            call CopyServiceXXXX@PLT
         .endif
         .endif
         .endif
