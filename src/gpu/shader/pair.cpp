@@ -19,9 +19,8 @@ Emit decode_emit(Word word, std::size_t offset) {
     return {float(u), float(v)};
 }
 
-Sample decode_sample(std::span<const Word> code) {
-    if (code.size() < 2) throw Error{"truncated_shader", 0};
-    const auto gain = fragment_gain(code.first(2));
+Sample decode_sample(std::span<const Word> code) try {
+    const auto gain = fragment_gain(code.size() < 2 ? code : code.first(2));
     if (code.size() == 2) throw Error{"truncated_shader", 2};
     const auto word = code[2];
     ColorOp op;
@@ -36,10 +35,13 @@ Sample decode_sample(std::span<const Word> code) {
     if ((word & 255) != 0) throw Error{"unsupported_texture_slot", 2};
     if (code.size() > 3) throw Error{"unsupported_shader", 3};
     return {gain, op};
+} catch (Error& e) {
+    e.at_word("fragment", code);
+    throw;
 }
 }
 
-ShaderPair translate_pair(std::span<const Word> vertex, std::span<const Word> fragment) {
+ShaderPair translate_pair(std::span<const Word> vertex, std::span<const Word> fragment) try {
     ShaderPair result{};
     for (std::size_t i = 0; i < result.vertices.size(); ++i) {
         if (i == vertex.size()) throw Error{"truncated_vertex", i};
@@ -51,5 +53,8 @@ ShaderPair translate_pair(std::span<const Word> vertex, std::span<const Word> fr
     result.gain = sample.gain;
     result.color_op = sample.color_op;
     return result;
+} catch (Error& e) {
+    if (!e.stage) e.at_word("vertex", vertex);
+    throw;
 }
 }

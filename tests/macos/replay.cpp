@@ -58,6 +58,28 @@ int main() {
                        "Recorded events", "Submit → Complete → Flip → Presented"})
         check(text.find(field) != std::string::npos);
 
+    SubmissionCapture snapshot{Origin::live, 17, 9, first.submit_pc,
+        {first.commands_address, {first.commands.begin(), first.commands.end()}},
+        {first.shader_address + 12, {first.shader.begin() + 3, first.shader.end()}},
+        {first.shader_address, {first.shader.begin(), first.shader.begin() + 3}},
+        {{first.texture_address, {first.texture.begin(), first.texture.end()}}}};
+    write_file(encode_submission(snapshot));
+    const auto single = Replay::load(path);
+    check(single.submission == snapshot && single.frames.size() == 1 &&
+          single.frames.front().draw.texture == first.texture);
+    const auto detail = single.diagnostics(0);
+    for (auto field : {"Offline replay", "Submission 9", "Recorded source   live", "Queue 17",
+                       "No recorded completion or presentation"})
+        check(detail.find(field) != std::string::npos);
+    snapshot.commands.words[7] = 0xc001ff00;
+    write_file(encode_submission(snapshot));
+    try {
+        Replay::load(path);
+        check(false);
+    } catch (const Error& e) {
+        check(e.operation == 0xc001ff00 && e.word_address == first.commands_address + 28);
+    }
+
     last.shader[2] |= 1;
     write_file(encode_capture(input)); // Valid checksum, invalid final shader.
     try {

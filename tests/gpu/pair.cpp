@@ -69,4 +69,6 @@ int main() {
     rejects(triangle_vertex, code, "invalid_gain", 1);
     fragment[0] = 0x7e0202ff;
     rejects(triangle_vertex, code, "unsupported_destination", 0);
+    fragment[0] = 0xffffffff;
+    rejects(triangle_vertex, code.first(1), "unsupported_shader", 0);
 }

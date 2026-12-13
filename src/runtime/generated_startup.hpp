@@ -1,5 +1,7 @@
 #pragma once
 #include "runtime/native_startup.hpp"
+#include "runtime/graphics.hpp"
+#include <functional>
 #include "ps5/loader.hpp"
 
 namespace ps5::runtime {
@@ -34,6 +36,14 @@ struct DtInit {
     std::vector<uint64_t> services;
 };
 
+// The startup owner must verify the binding and CALL continuation before
+// registering an ABI adapter. The bridge stops at the first matching submit.
+struct GraphicsSite {
+    uint64_t trap_pc, return_pc;
+    const loader::Binding* binding;
+    std::function<SubmissionRanges(const cpu::Registers&)> ranges;
+};
+
 // The loader plan must outlive the prepared startup and its dispatch.
 struct PreparedStartup {
     cpu::Registers entry;
@@ -44,6 +54,8 @@ struct PreparedStartup {
     std::optional<AtexitSite> atexit;
     std::optional<DtInit> dt_init;
     std::optional<MainCall> main_call;
+    gpu::Origin origin{gpu::Origin::generated};
+    std::optional<GraphicsSite> graphics;
     std::vector<uint64_t> argument_record; // Prepared argc, argv pointers and null terminator.
 };
 

@@ -1,4 +1,6 @@
 #include "live.hpp"
+#include "../gpu/diagnostics.hpp"
+#include "../gpu/save.hpp"
 
 #include <cerrno>
 #include <csignal>
@@ -38,7 +40,7 @@ bool qualify() {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-void print(const ps5::runtime::LiveReport& report) {
+void print(const ps5::runtime::LiveReport& report, const char* file_status = "none") {
     const auto& r = report.result;
     auto number = [](std::optional<uint64_t> n) { return n ? std::to_string(*n) : "null"; };
     auto reason = r.reason;
@@ -75,6 +77,24 @@ void print(const ps5::runtime::LiveReport& report) {
               << R"(,"target":)";
     if (r.target.empty()) std::cout << "null";
     else std::cout << std::quoted(r.target);
+    const char* status = r.graphics_error ? "rejected" : r.submission ? "decoded" : "not_reached";
+    std::cout << R"(,"graphics_submission":)" << std::quoted(status)
+              << R"(,"capture_file":)" << std::quoted(file_status);
+    if (r.submission) {
+        const auto& capture = *r.submission;
+        std::cout << R"(,"graphics_source":)" << std::quoted(
+                      capture.origin == ps5::gpu::Origin::live ? "live" : "generated")
+                  << R"(,"queue_id":)" << capture.queue_id
+                  << R"(,"sequence":)" << capture.sequence
+                  << R"(,"submit_pc":)" << capture.submit_pc
+                  << R"(,"command_words":)" << capture.commands.words.size()
+                  << R"(,"resource_count":)" << capture.resources.size();
+    }
+    if (r.graphics_error) {
+        std::cout << R"(,"graphics_error":{"mode":"runtime")";
+        ps5::gpu::diagnostic_fields(std::cout, *r.graphics_error);
+        std::cout << "}";
+    }
     std::cout << "}\n" << std::flush;
 }
 }
@@ -83,7 +103,8 @@ int main(int argc, char** argv) {
     using namespace std::literals;
     using ps5::runtime::LiveMode;
     LiveMode mode;
-    const std::string_view flag = argc == 3 ? argv[2] : "";
+    const bool capture = argc == 5 && std::string_view(argv[3]) == "--capture-submission";
+    const std::string_view flag = (argc == 3 || capture) ? argv[2] : "";
     if (flag == "--prepare") mode = LiveMode::prepare;
     else if (flag == "--prepare-atexit") mode = LiveMode::prepare_atexit;
     else if (flag == "--prepare-dt-init") mode = LiveMode::prepare_init;
@@ -100,10 +121,11 @@ int main(int argc, char** argv) {
     else if (flag == "--execute-init-env") mode = LiveMode::init_env;
     else if (flag == "--execute-atexit") mode = LiveMode::register_callbacks;
     else {
-        std::cerr << "usage: ps5_live IMAGE (--prepare|--prepare-atexit|--execute|--execute-init-env|--execute-atexit|--prepare-dt-init|--execute-dt-init|--prepare-main|--execute-main|--prepare-game-intent|--execute-game-intent|--prepare-video-out|--execute-video-out|--prepare-user-service|--execute-user-service)\n";
+        std::cerr << "usage: ps5_live IMAGE (--prepare|--prepare-atexit|--execute|--execute-init-env|--execute-atexit|--prepare-dt-init|--execute-dt-init|--prepare-main|--execute-main|--prepare-game-intent|--execute-game-intent|--prepare-video-out|--execute-video-out|--prepare-user-service|--execute-user-service) [--capture-submission NEW_FILE]\n";
         return 2;
     }
     bool execute = !preparation_only(mode);
+    if (capture && !execute) return 2;
     std::signal(SIGINT, interrupt);
     if (execute && (!qualify() || interrupted)) {
         ps5::runtime::LiveReport blocked;
@@ -120,7 +142,17 @@ int main(int argc, char** argv) {
                              mode == LiveMode::game_intent || mode == LiveMode::video_out ||
                              mode == LiveMode::user_service) ? 65536 : 16;
     auto report = ps5::runtime::live(argv[1], mode, {budget, 5s, cancel.get_token()});
-    print(report);
+    const char* file_status = "none";
+    if (capture && report.result.submission) {
+        try {
+            ps5::gpu::save_capture(argv[4], ps5::gpu::encode_submission(*report.result.submission));
+            file_status = "saved";
+        } catch (const std::runtime_error& error) {
+            print(report, error.what());
+            return 1;
+        }
+    }
+    print(report, file_status);
     return std::cout && report.unchanged == true &&
            (execute ? report.verified : report.result.reason == "prepared") ? 0 : 1;
 }

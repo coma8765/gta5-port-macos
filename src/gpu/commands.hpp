@@ -1,6 +1,7 @@
 #pragma once
 #include <ps5/gpu.hpp>
 #include <array>
+#include <optional>
 #include <vector>
 
 namespace ps5::gpu {
@@ -11,6 +12,16 @@ struct Error {
     std::size_t offset;
     Address address = 0;
     std::size_t bytes = 0;
+    const char* stage = nullptr;
+    std::optional<Word> operation{};
+    std::optional<std::size_t> draw_index{};
+    Address submit_pc = 0;
+    Word queue_id = 0;
+    std::optional<Address> word_address{};
+
+    // Keep the faulting resource range separate from the instruction location.
+    void at_word(const char* where, std::span<const Word> words);
+    void locate(Address commands, Address vertex, Address fragment);
 };
 
 // Ordered observations only. Uninterpreted packet payloads are opaque.

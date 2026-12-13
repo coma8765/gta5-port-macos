@@ -2,6 +2,8 @@
 /out/
 /.cache/
 /captures/
+*.ps5s
+*.ps5g
 /reports/
 /assets/
 *.ffpfsc

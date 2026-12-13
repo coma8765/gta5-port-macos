@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps5/cpu.hpp"
+#include "gpu/submission.hpp"
 #include "ps5/loader.hpp"
 
 #include <stop_token>
@@ -29,6 +30,8 @@ struct Result {
     // Selected function at a service boundary, required import at an unresolved call.
     std::optional<loader::SymbolIdentity> target_identity;
     std::optional<uint64_t> return_pc, caller_word;
+    std::optional<gpu::SubmissionCapture> submission;
+    std::optional<gpu::Error> graphics_error;
 };
 
 struct PreparedStartup;

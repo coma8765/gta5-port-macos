@@ -3,8 +3,26 @@
 #include <algorithm>
 #include <bitset>
 #include <limits>
+#include <string_view>
 
 namespace ps5::gpu {
+void Error::at_word(const char* where, std::span<const Word> words) {
+    stage = where;
+    if (offset < words.size()) operation = words[offset];
+}
+
+void Error::locate(Address commands, Address vertex, Address fragment) {
+    if (!stage || !operation) return;
+    const std::string_view name(stage);
+    Address base;
+    if (name == "packet") base = commands;
+    else if (name == "vertex") base = vertex;
+    else if (name == "fragment") base = fragment;
+    else return;
+    if (offset <= (std::numeric_limits<Address>::max() - base) / sizeof(Word))
+        word_address = base + offset * sizeof(Word);
+}
+
 namespace {
 void check_range(Address address, std::size_t bytes, std::size_t offset) {
     if (bytes && bytes - 1 > std::numeric_limits<Address>::max() - address)
@@ -14,7 +32,7 @@ void check_range(Address address, std::size_t bytes, std::size_t offset) {
 class Memory {
     std::vector<Snapshot> ranges;
 public:
-    explicit Memory(std::span<const Snapshot> input) {
+    explicit Memory(std::span<const Snapshot> input) try {
         if (input.size() > 65536) throw Error{"snapshot_limit", 0};
         for (auto range : input) {
             if (range.data.empty()) continue;
@@ -27,6 +45,9 @@ public:
             if (ranges[i].address - prev.address < prev.data.size())
                 throw Error{"overlapping_snapshot", 0, ranges[i].address};
         }
+    } catch (Error& e) {
+        e.stage = "resource";
+        throw;
     }
 
     void read(Address address, std::span<uint8_t> out, std::size_t offset) const {
@@ -46,18 +67,14 @@ public:
     }
 };
 
-std::vector<Packet> packets(std::span<const Word> words) {
-    if (words.size() > 65536) throw Error{"invalid_count", 0};
-    std::vector<Packet> result;
-    for (std::size_t i = 0; i < words.size();) {
-        const Word header = words[i];
-        if ((header >> 30) != 3) throw Error{"expected_type3", i};
-        const auto length = 2 + ((header >> 16) & 0x3fff);
-        if (length > words.size() - i) throw Error{"truncated_packet", i};
-        result.push_back({i, (header >> 8) & 0xff, words.subspan(i + 1, length - 1)});
-        i += length;
-    }
-    return result;
+Packet next_packet(std::span<const Word> words, std::size_t& cursor) {
+    const auto offset = cursor;
+    const Word header = words[offset];
+    if ((header >> 30) != 3) throw Error{"expected_type3", offset};
+    const auto length = 2 + ((header >> 16) & 0x3fff);
+    if (length > words.size() - offset) throw Error{"truncated_packet", offset};
+    cursor += length;
+    return {offset, (header >> 8) & 0xff, words.subspan(offset + 1, length - 1)};
 }
 
 Address pointer(std::span<const Word> words) {
@@ -96,16 +113,22 @@ void validate(Packet& p, const Memory& memory, std::size_t& budget) {
 }
 }
 
-std::vector<Packet> inspect(Submission input) {
-    auto stream = packets(input.words);
+std::vector<Packet> inspect(Submission input) try {
+    if (input.words.size() > 65536) throw Error{"invalid_count", 0, 0, 0, "metadata"};
+    std::vector<Packet> stream;
+    for (std::size_t cursor = 0; cursor < input.words.size();)
+        stream.push_back(next_packet(input.words, cursor));
     const Memory memory(input.snapshots);
     std::size_t budget = 65536 * sizeof(Word); // bound repeated table expansion
     for (auto& p : stream) validate(p, memory, budget);
     return stream;
+} catch (Error& e) {
+    if (!e.stage) e.at_word("packet", input.words);
+    throw;
 }
 
-Triangle decode_triangle(Submission input) {
-    auto stream = packets(input.words);
+Triangle decode_triangle(Submission input) try {
+    if (input.words.size() > 65536) throw Error{"invalid_count", 0, 0, 0, "metadata"};
     const Memory memory(input.snapshots);
     // Synthetic registers: clear, blend, texture low/high, linear RGBA8 tag.
     std::array<Word, 5> registers{};
@@ -114,7 +137,9 @@ Triangle decode_triangle(Submission input) {
     Triangle state{};
     enum class Stage { setup, release, done };
     auto stage = Stage::setup;
-    for (auto& p : stream) {
+    // Validate each operation before parsing any later packet header.
+    for (std::size_t cursor = 0; cursor < input.words.size();) {
+        auto p = next_packet(input.words, cursor);
         const bool allowed = stage == Stage::setup ? (p.opcode == 0x76 || p.opcode == 0x2d)
                                                     : stage == Stage::release && p.opcode == 0x49;
         if (!allowed || (input.words[p.offset] & 0xff))
@@ -152,5 +177,8 @@ Triangle decode_triangle(Submission input) {
     }
     if (stage != Stage::done) throw Error{"incomplete_triangle", input.words.size()};
     return state;
+} catch (Error& e) {
+    if (!e.stage) e.at_word("packet", input.words);
+    throw;
 }
 }

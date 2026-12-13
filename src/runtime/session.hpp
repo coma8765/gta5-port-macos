@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu/capture.hpp"
+#include "gpu/submission.hpp"
 #include "ps5/cpu.hpp"
 #include "services/read.hpp"
 #include "services/constructors.hpp"
@@ -48,7 +49,9 @@ class Session {
     std::vector<Trap> read_traps;
     services::Files files;
     gpu::FrameQueue draw_queue;
+    gpu::Word submission_count{};
     std::optional<gpu::Capture> recording;
+    std::optional<gpu::SubmissionCapture> latest_submission;
     struct InitEnvSite { uint64_t pc, slot, return_pc; };
     std::optional<InitEnvSite> init_env;
     bool returned{};
@@ -80,6 +83,8 @@ public:
     // Opt in before first dispatch. Only successfully retired draws are visible.
     void start_capture(gpu::Word queue_id);
     const gpu::Capture& capture() const;
+    // While recording, retain the latest complete copy even if decoding failed.
+    const auto& last_submission() const { return latest_submission; }
     int dispatch_draw(Trap submit_site, Trap flip_site, const Submit&, const Flip&,
                       const PresentFrame& = {});
     void register_read(Trap);

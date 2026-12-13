@@ -51,7 +51,9 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
                             @"callbacks_returned", @"dt_init_entered", @"dt_init_returned",
                             @"constructors_returned", @"constructor_services",
                             @"main_entered", @"main_services", @"game_intent_returned", @"video_out_handle", @"user_service_priority",
-                            @"dispatch_count", @"elapsed_us",
+                            @"graphics_submission", @"graphics_source", @"queue_id",
+                            @"sequence", @"submit_pc", @"command_words", @"resource_count",
+                            @"graphics_error", @"capture_file", @"dispatch_count", @"elapsed_us",
                             @"relative", @"eager", @"plt", @"deferred", @"source_unchanged"]) {
         id value = report[key];
         if (!value || value == NSNull.null) continue;

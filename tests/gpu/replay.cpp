@@ -64,7 +64,10 @@ int main() {
             replay(copy, [](const Frame&) -> int { throw std::runtime_error("partial replay"); });
         } catch (const Error& e) {
             check(reason == e.reason && offset == e.offset);
-            return;
+            check(e.stage != nullptr);
+            if (e.draw_index)
+                check(*e.draw_index == 2 && e.queue_id == 17 && e.submit_pc == copy.draws.back().submit_pc);
+            return e;
         }
         throw std::runtime_error("invalid capture accepted");
     };
@@ -85,13 +88,29 @@ int main() {
             d.texture[byte] ^= 1;
         }, "snapshot_conflict", 2);
     }
-    rejects([](auto&, auto& d){ d.texture_address += 16; }, "missing_range", 0);
-    rejects([](auto&, auto& d){ d.texture_version = 1; }, "texture_version_mismatch", 2);
-    rejects([](auto&, auto& d){ d = record(8); }, "stale_fence", 11);
+    auto fault = rejects([](auto&, auto& d){ d.texture_address += 16; }, "missing_range", 0);
+    check(fault.address == 0x100002000 && fault.bytes == 16 && fault.word_address == 0x1100);
+    fault = rejects([](auto&, auto& d){ d.texture_version = 1; }, "texture_version_mismatch", 2);
+    check(std::string_view(fault.stage) == "metadata" && !fault.operation && !fault.word_address);
+    for (Word tail : {0u, 0xffff4900u}) {
+        fault = rejects([&](auto&, auto& d){
+            d.commands[7] = 0xc001ff00;
+            d.commands[10] = tail;
+        }, "unsupported_operation", 7);
+        check(fault.draw_index == 2 && std::string_view(fault.stage) == "packet");
+        check(fault.operation == 0xc001ff00 && fault.word_address == 0x111c);
+    }
+    fault = rejects([](auto&, auto& d){ d = record(8); }, "stale_fence", 11);
+    check(fault.operation == 8 && fault.word_address == 0x112c);
     rejects([](auto&, auto& d){ d.commands[8] = 4; }, "unsupported_draw", 7);
-    rejects([](auto&, auto& d){ d.shader[2] |= 1; }, "unsupported_texture_slot", 2);
-    rejects([](auto&, auto& d){ d.shader[4] = 0; }, "unsupported_vertex_opcode", 1);
-    rejects([](auto&, auto& d){ std::swap(d.sync[1], d.sync[2]); }, "invalid_sync_order", 9);
+    fault = rejects([](auto&, auto& d){ d.shader[2] |= 1; }, "unsupported_texture_slot", 2);
+    check(fault.draw_index == 2 && std::string_view(fault.stage) == "fragment");
+    check(fault.operation == 0x020f0101 && fault.word_address == 0x1150);
+    fault = rejects([](auto&, auto& d){ d.shader[4] = 0; }, "unsupported_vertex_opcode", 1);
+    check(fault.draw_index == 2 && std::string_view(fault.stage) == "vertex");
+    check(fault.operation == 0 && fault.word_address == 0x1158);
+    fault = rejects([](auto&, auto& d){ std::swap(d.sync[1], d.sync[2]); }, "invalid_sync_order", 9);
+    check(std::string_view(fault.stage) == "sync" && !fault.operation && !fault.word_address);
     rejects([](auto&, auto& d){ d.sync[3].kind = SyncKind::flip; }, "invalid_sync_order", 11);
     for (unsigned i = 0; i < 4; ++i)
         rejects([i](auto&, auto& d){ ++d.sync[i].fence; }, "sync_fence_mismatch", 8 + i);

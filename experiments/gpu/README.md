@@ -174,6 +174,55 @@ values and cache counts. Headless runs check completion and flip separately.
 Only the optional window confirms drawable presentation. All inputs are
 synthetic and provide no live-game frame evidence.
 
+## Graphics submission bridge
+
+Record the first generated submission and check the same bytes without a
+guest or window. The diagnostic command skips Metal initialization.
+
+```sh
+mkdir -p captures
+run=$(mktemp -d captures/submission.XXXXXX)
+build/experiments/gpu/gpu_record build/draw A "$run/a.ps5s" --submission > "$run/guest.rgba"
+build/experiments/gpu/gpu_replay "$run/a.ps5s" --diagnose
+build/experiments/gpu/gpu_replay "$run/a.ps5s" > "$run/offline.rgba"
+cmp "$run/guest.rgba" "$run/offline.rgba"
+```
+
+The runtime checks all ranges and copies guest memory before decoding.
+With recording enabled, `Session::last_submission()` retains a complete copy
+even when the decoder rejects it. A failed read leaves no partial snapshot.
+PS5S contains one submission, so replay cannot establish prior queue state,
+completion, flip or presentation. Use PS5G for generated frame histories.
+
+The bounded startup owner can register a `GraphicsSite` after verifying its
+import binding, trap, CALL continuation and argument layout. At the matching
+service, the runtime snapshots the explicit ranges and stops after the first
+decode attempt. It never acknowledges a fence or resumes the guest there.
+The current live path initializes the user service and stops before
+`scePadInit`. It has no verified submission site. Adding `--capture-submission NEW_FILE` to an execution mode
+therefore reports `graphics_submission=not_reached` and creates no file.
+Once a site is registered, a complete observation can be saved even on
+decode failure. Keep these files private. The writer refuses existing paths.
+
+Both formats support `--diagnose`. The JSON reports offline replay, recorded
+source, queue, one-based sequence and submit PC. Decode order is packet,
+vertex, then fragment. On failure, inspect the stage, zero-based word offset,
+raw operation and guest word address, plus the Type 3 opcode or missing
+resource range when available. File source tags are claims. A file marked
+live cannot establish live execution or earn presentation credit.
+
+### PS5S version 1
+
+All integers are little endian. The 32-byte header contains ASCII `PS5S`,
+32-bit version, origin (1 generated, 2 live), queue ID and sequence,
+64-bit submit PC and 32-bit resource count. Commands, vertex, fragment
+and resources follow in order. Each has a 64-bit guest address, a 32-bit
+count and inline data. Counts measure 32-bit words for commands and shaders,
+bytes for resources. Absent shader stages have zero address and count.
+A trailing CRC32 covers all preceding bytes. Disjoint ranges, aligned word
+buffers, at most 65,536 words per buffer, 256 resources and 4 MiB total
+bound the copy. The decoder supports the existing test protocol only.
+
 ## Generated submission capture and offline replay
 
 Use a Release test build with Unicorn to record A, B or M. The replay
