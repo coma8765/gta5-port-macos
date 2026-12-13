@@ -145,6 +145,10 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
     if (through >= Through::sync_limit)
         calls.push_back({Service::max_name_length, user_trap + 84, bias + 0x30260,
                          local - 8, local + 28, 0, 0, bias + 0x22a60});
+    if (through >= Through::layout_clear)
+        calls.push_back({Service::fill, service_base + 2, bias + 0x2e604, frame - 2024, frame - 2000, 0, 848});
+    if (through >= Through::layout_reset)
+        calls.push_back({Service::fill, service_base + 2, bias + 0x47fb3, frame - 2392, frame - 2000, 0, 848});
 }
 
 inline bool verify_records(cpu::Engine& engine, const Result& result, Through through,
@@ -231,6 +235,12 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::layout_clear:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x47fb3, frame - 2392) &&
+               r.rdi == frame - 2000 && !r.rsi && r.rdx == 848 && read(r.rdi, std::array<uint8_t, 848>{});
+    case Through::layout_reset:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x47fb3, frame - 2616) &&
+               r.rdi == frame - 2024 && !r.rsi && r.rdx == 848 && read(frame - 720, uint32_t{});
     case Through::sync_limit:
         return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x2e604, frame - 2024) &&
                r.rdi == frame - 2000 && !r.rsi && r.rdx == 848 &&

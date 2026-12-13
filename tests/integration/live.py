@@ -49,6 +49,7 @@ DEFERRED = {
     "--prepare-name-limit": 354,
     "--prepare-sync-buffer": 354,
     "--prepare-sync-registration": 354,
+    "--prepare-surface-layout": 354,
 }
 
 

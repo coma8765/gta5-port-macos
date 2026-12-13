@@ -25,7 +25,8 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      default_owner,
                      max_name_length,
                      sync_allocate, sync_label, sync_map,
-                     sync_owner, sync_limit };
+                     sync_owner, sync_limit,
+                     layout_clear, layout_reset };
 }
 
 enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
@@ -54,7 +55,8 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_owner, default_owner,
                       prepare_name_limit, max_name_length,
                       prepare_sync_buffer, sync_allocate, sync_label, sync_map,
-                      prepare_sync_registration, sync_owner, sync_limit , count };
+                      prepare_sync_registration, sync_owner, sync_limit,
+                      prepare_surface_layout, layout_clear, layout_reset , count };
 
 // A CLI flag selects one link profile. Grouped executions include the
 // preceding N commands in the same group, each in a fresh session.
@@ -245,6 +247,10 @@ inline constexpr LiveOption options[] = {
     {"--prepare-sync-registration", LiveMode::prepare_sync_registration, Through::sync_limit},
     {"--execute-sync-owner", LiveMode::sync_owner, Through::sync_owner},
     {"--execute-sync-registration", LiveMode::sync_limit, Through::sync_limit, 1},
+
+    {"--prepare-surface-layout", LiveMode::prepare_surface_layout, Through::layout_reset},
+    {"--execute-layout-clear", LiveMode::layout_clear, Through::layout_clear},
+    {"--execute-surface-layout", LiveMode::layout_reset, Through::layout_reset, 1},
 };
 
 static_assert([] {
