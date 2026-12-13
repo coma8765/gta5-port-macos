@@ -225,6 +225,30 @@ void integer_lanes() {
     arithmetic({0xc5, 0xf9, 0x70, 0xd1, 0xb1}, {31, 0, 33, 32}, "VPSHUFD pair swap");
 }
 
+void packed_xor() {
+    const Words narrow{UINT32_MAX, 0x8000001e, 0, 42};
+    const Words wide{UINT32_MAX, 0x8000001e, 0, 42, 4, 4, 4, 12};
+    arithmetic({0xc5, 0xf9, 0xef, 0xd1}, narrow, "VPXOR XMM upper clearing");
+    arithmetic({0xc5, 0xf5, 0xef, 0xd0}, wide, "VPXOR YMM register");
+    arithmetic({0xc5, 0xed, 0xef, 0xd2}, {}, "VPXOR YMM self");
+    arithmetic({0xc5, 0xf9, 0xef, 0x15, 0x0a, 0x10, 0, 0}, narrow, "VPXOR relative");
+    arithmetic({0xc4, 0xe1, 0x7d, 0xef, 0x52, 0x20}, wide, "VPXOR base and displacement");
+
+    // The same address admits one 16-byte load but no 32-byte load.
+    auto cpu = program({
+        0xc5, 0xf9, 0xef, 0x02, // vpxor (%rdx), %xmm0, %xmm0
+        0xc5, 0xfd, 0xef, 0x02, // vpxor (%rdx), %ymm0, %ymm0
+        0xcc,
+    });
+    constexpr auto end = data + page - 16;
+    cpu->write(end, std::array<uint8_t, 16>{1, 2, 3, 4});
+    const auto id = cpu->create({.rip = code, .rdx = end});
+    const auto result = run(*cpu, id);
+    check(result.reason == Reason::fault && result.detail == "read_unmapped" &&
+          result.state.rip == code + 4 && result.fault_address == end, "VPXOR operand width");
+    check(std::bit_cast<uint32_t>(cpu->scalar_args(id)[0]) == 0x04030201, "VPXOR partial load");
+}
+
 void broadcast_indirect() {
     auto cpu = program({
         0xc4, 0xe2, 0x79, 0x58, 0x07, // vpbroadcastd (%rdi), %xmm0
@@ -378,6 +402,7 @@ int main() try {
     }
     scalar_moves();
     integer_lanes();
+    packed_xor();
     broadcast_indirect();
     dword_loads();
     insert_extract();
