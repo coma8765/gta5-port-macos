@@ -88,6 +88,7 @@ DEFERRED = {
     "--prepare-image-inflate": 342,
     "--prepare-image-pixels": 342,
     "--prepare-image-release": 342,
+    "--prepare-texture-layout": 342,
 }
 
 
