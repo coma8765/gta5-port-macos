@@ -200,6 +200,8 @@ Reproduce startup with fixture A and inspect the private entry and its dependenc
 
 #### 5D. Implement services as the guest reaches them
 
+Use the [parallel service plan](../parallel-platform-services/PLAN.md) to inventory imports, assign stub policies and develop service families concurrently. Activate each reviewed handler at its observed guest boundary.
+
 1. Reproduce the first identified service boundary from 5C in an original fixture. Establish its ABI, errors, memory effects and return behavior independently. Use [shadPS4 kernel behavior](https://github.com/shadps4-emu/shadPS4/tree/main/src/core/libraries/kernel) only as a hypothesis. Verify PS5 layouts and semantics separately.
 2. Extend the session-owned registry in `src/runtime/session.*` and typed handlers in `src/services/`. Use checked guest memory and virtual resources. Add memory, clock, threading or event services as observed. Reject unknown calls before side effects.
 3. Test success and error returns in guest code, unchanged state on failure, cancellation and restart. Rerun A/B/C and the bounded start. Keep each service independently reviewable.
