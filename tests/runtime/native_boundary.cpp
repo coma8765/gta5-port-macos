@@ -22,6 +22,8 @@ constexpr uint64_t pad_init_pc = first + 46, initial_user_pc = first + 48, pad_o
 constexpr uint64_t user_output = scratch + 0x90;
 constexpr uint64_t pad_info_pc = first + 52, info_output = scratch + 0x100;
 constexpr uint64_t copy_pc = first + 54, copy_output = scratch + 0x140;
+constexpr uint64_t sysmodule_pc = first + 56, ngs2_pc = first + 58, malloc_pc = first + 60;
+constexpr uint64_t ngs2_output = scratch + 0x180;
 constexpr uint64_t callbacks = first + 4096, lazy = 0x71000000;
 
 void require(bool ok, const char* reason) {
@@ -50,12 +52,51 @@ enum class Mode {
     user, bad_priority, wrong_user_site, user_budget,
     pad, wrong_pad_site, wrong_user_output, protected_output, bad_pad_config, pad_budget,
     pad_info, wrong_info_output, protected_info, info_budget,
-    copy, wrong_copy_source, wrong_copy_length, protected_copy
+    copy, wrong_copy_source, wrong_copy_length, protected_copy,
+    sysmodule, bad_sysmodule_id, ngs2_query, bad_ngs2_options, wrong_ngs2_output
 };
+
+void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    const auto& regs = result.exit.state;
+    std::array<uint8_t, 72> expected, actual;
+    expected.fill(0xa5);
+    if (mode == Mode::ngs2_query) {
+        std::fill_n(expected.begin() + 8, 56, 0);
+        expected[16] = 0x92; // little-endian 65682 at record offset 8
+        expected[18] = 1;
+    }
+    require(memory.read(ngs2_output - 8, actual) == cpu::CopyResult::ok && actual == expected,
+            "wrong NGS2 query contents or extent");
+    if (mode == Mode::bad_sysmodule_id) {
+        require(result.exit.reason == cpu::Reason::fault && result.reason == "unsupported_sysmodule_id" &&
+                result.exit.trap_pc == sysmodule_pc && regs.rip == sysmodule_pc + 1 &&
+                regs.rdi == 12 && regs.rax == copy_output, "wrong Sysmodule rejection");
+    } else if (mode == Mode::sysmodule) {
+        require(result.exit.reason == cpu::Reason::service && result.reason == "unresolved_call" &&
+                result.target == "pgFAiLR5qT4#G#H" && result.target_identity &&
+                result.target_identity->module == "libSceNgs2.prx" && result.return_pc == 0x8022ad &&
+                result.exit.trap_pc == lazy && regs.rip == lazy + 1 && regs.rax == 0 &&
+                regs.rdi == 0 && regs.rsi == ngs2_output, "wrong NGS2 query boundary");
+    } else if (mode == Mode::ngs2_query) {
+        require(result.exit.reason == cpu::Reason::service && result.reason == "service_boundary" &&
+                result.target == "gQX+4GDQjpM#D#E" && result.target_identity &&
+                result.target_identity->module == "libc.prx" && result.return_pc == 0x8022d5 &&
+                result.exit.trap_pc == malloc_pc && regs.rip == malloc_pc + 1 &&
+                regs.rax == 0 && regs.rdi == 65682, "wrong malloc boundary after NGS2 query");
+    } else {
+        const bool options = mode == Mode::bad_ngs2_options;
+        require(result.exit.reason == cpu::Reason::fault && result.exit.trap_pc == ngs2_pc &&
+                result.reason == (options ? "unsupported_ngs2_options" : "invalid_platform_call") &&
+                regs.rip == ngs2_pc + 1 && regs.rdi == unsigned(options) && regs.rsi == ngs2_output &&
+                regs.rax == 0, "wrong NGS2 query rejection");
+    }
+}
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const bool copy = mode == Mode::copy || mode == Mode::wrong_copy_source ||
+    const bool ngs2 = mode == Mode::ngs2_query || mode == Mode::bad_ngs2_options || mode == Mode::wrong_ngs2_output;
+    const bool sysmodule = ngs2 || mode == Mode::sysmodule || mode == Mode::bad_sysmodule_id;
+    const bool copy = sysmodule || mode == Mode::copy || mode == Mode::wrong_copy_source ||
                       mode == Mode::wrong_copy_length || mode == Mode::protected_copy;
     const bool info = copy || mode == Mode::pad_info || mode == Mode::wrong_info_output ||
                       mode == Mode::protected_info || mode == Mode::info_budget;
@@ -87,6 +128,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (bind_exit) libc.exports.push_back({"8G2LB+A3rzg", loader::SymbolKind::function, on_exit_pc});
     if (constructors) libc.exports.push_back({"8zTFvBIAIN8", loader::SymbolKind::function, fill_pc});
     if (copy) libc.exports.push_back({"Q3VBxCXhUHs", loader::SymbolKind::function, copy_pc});
+    if (ngs2) libc.exports.push_back({"gQX+4GDQjpM", loader::SymbolKind::function, malloc_pc});
     auto read = [&](std::string_view name) -> std::optional<std::vector<uint8_t>> {
         if (name == "eboot.bin") return bytes;
         return {};
@@ -121,12 +163,20 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                                                                     pad_info_pc});
         options.native_dependencies.push_back({"libSceSysmodule.prx", "libSceSysmodule", "libSceSysmodule",
             0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
+        if (sysmodule)
+            options.native_dependencies.back().exports.push_back({"g8cM39EUZ6o", loader::SymbolKind::function,
+                                                                    sysmodule_pc});
+        options.native_dependencies.push_back({"libSceNgs2.prx", "libSceNgs2", "libSceNgs2",
+            0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
+        if (ngs2)
+            options.native_dependencies.back().exports.push_back({"pgFAiLR5qT4", loader::SymbolKind::function,
+                                                                    ngs2_pc});
     }
     auto plan = loader::plan_typed("eboot.bin", read, options);
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 12 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 14 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -281,6 +331,19 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
             }
         }
     }
+    if (sysmodule) {
+        auto& calls = startup.main_call->calls;
+        engine->write(sysmodule_pc + 1, std::array<uint8_t, 1>{0xc3});
+        calls.push_back({Service::sysmodule, sysmodule_pc, 0x80228d, 0x7ffeff88, 0});
+        std::array<uint8_t, 72> guard;
+        guard.fill(0xa5);
+        engine->write(ngs2_output - 8, guard);
+        if (ngs2) {
+            engine->write(ngs2_pc + 1, std::array<uint8_t, 1>{0xc3});
+            calls.push_back({Service::ngs2_query, ngs2_pc, 0x8022ad, 0x7ffeff88, ngs2_output});
+            if (mode == Mode::wrong_ngs2_output) ++calls.back().output;
+        }
+    }
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -298,10 +361,13 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                 const bool opened = info || mode == Mode::pad;
                 const bool queried = opened || mode == Mode::pad_budget || mode == Mode::bad_pad_config;
                 const bool returned = copy || mode == Mode::pad_info;
-                const bool copied = mode == Mode::copy;
+                const bool copied = sysmodule || mode == Mode::copy;
+                const bool loaded = ngs2 || mode == Mode::sysmodule;
+                const bool sized = mode == Mode::ngs2_query;
+                const unsigned count = 6 + initialized + queried + opened + returned + copied + loaded + sized;
                 require(result.user_service_priority == 700 && result.pad_initialized == initialized &&
                         result.pad_info_returned == returned && result.copied == copied &&
-                        result.main_services == unsigned(6 + initialized + queried + opened + returned + copied) &&
+                        result.ngs2_loaded == loaded && result.ngs2_queried == sized && result.main_services == count &&
                         word(user_output) == (queried ? 0xa5a5a5a500000001ull : 0xa5a5a5a5a5a5a5a5ull),
                         "wrong platform state or user output extent");
                 if (info) {
@@ -319,7 +385,9 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                         if (!copied) expected.fill(0xa5);
                         require(engine->memory().read(copy_output - 2, actual) == cpu::CopyResult::ok &&
                                 actual == expected, "wrong memcpy extent or contents");
-                        if (copied) {
+                        if (sysmodule) {
+                            verify_ngs2(mode, result, engine->memory());
+                        } else if (copied) {
                             require(result.exit.reason == cpu::Reason::service && result.reason == "unresolved_call" &&
                                     result.target == "g8cM39EUZ6o#I#J" && result.target_identity &&
                                     result.target_identity->module == "libSceSysmodule.prx" &&
@@ -596,6 +664,16 @@ int main(int argc, char** argv) try {
         bad = bytes;
         std::copy(text.begin(), text.end(), bad.begin() + 0x1251); // MOV EDI, text address
         check(bad, Mode::protected_copy);
+        check(bytes, Mode::sysmodule);
+        bad = bytes;
+        ++bad.at(0x1281); // Load module 12 instead of 11.
+        check(bad, Mode::bad_sysmodule_id);
+        check(bytes, Mode::ngs2_query);
+        bad = bytes;
+        ++bad.at(0x1299); // Non-null options.
+        check(bad, Mode::bad_ngs2_options);
+        check(bytes, Mode::wrong_ngs2_output);
+        check(bytes, Mode::ngs2_query);
         check(bytes, Mode::copy);
         check(bytes, Mode::pad_info);
         check(bytes, Mode::pad);

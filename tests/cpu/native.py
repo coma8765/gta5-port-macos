@@ -25,7 +25,7 @@ def native_imports(data, intent, video, user, pad):
     if user:
         descriptors.append((13, 12))
     if pad:
-        descriptors.append((9, 8))
+        descriptors.extend([(9, 8), (7, 6)])
     for i, (module, library_id) in enumerate(descriptors):
         base = dynamic + 48 * i
         assert all(struct.unpack_from("<Q", data, base + j * 16)[0] == 1 for j in range(3))
@@ -43,7 +43,9 @@ def native_imports(data, intent, video, user, pad):
                         (b"PadOpenXXXXXXXX", b"xk0AcarP3V4#M#N"),
                         (b"ControllerInfoX", b"gjP9-KQzoUk#M#N"),
                         (b"CopyServiceXXXX", b"Q3VBxCXhUHs#D#E"),
-                        (b"SysmoduleLoadXX", b"g8cM39EUZ6o#I#J")):
+                        (b"SysmoduleLoadXX", b"g8cM39EUZ6o#I#J"),
+                        (b"Ngs2QueryXXXXXX", b"pgFAiLR5qT4#G#H"),
+                        (b"MallocServiceXX", b"gQX+4GDQjpM#D#E")):
         data = data.replace(symbol, nid)
     return data
 
@@ -60,7 +62,8 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
         if user:
             deps += ("libScePad.prx", "libScePad", "spare5")
         if pad:
-            deps += ("libSceSysmodule.prx", "libSceSysmodule", "spare6")
+            deps += ("libSceSysmodule.prx", "libSceSysmodule", "spare6",
+                     "libSceNgs2.prx", "libSceNgs2", "spare7")
         for dep in deps:
             library(root, llvm, dep, ".text\nret")
         flags = ["--no-as-needed", *deps]
@@ -255,9 +258,24 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             jne fail
             cmpb $1, 12(%rax)
             jne fail
+            .org 0x280, 0x90
             mov $11, %edi
             .org 0x288, 0x90
             call SysmoduleLoadXX@PLT
+            test %eax, %eax
+            jne fail
+            .org 0x298, 0x90
+            mov $0, %edi
+            mov $0x62000180, %esi
+            .org 0x2a8, 0x90
+            call Ngs2QueryXXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov 0x62000188, %rdi
+            cmp $65682, %rdi
+            jne fail
+            .org 0x2d0, 0x90
+            call MallocServiceXX@PLT
         .endif
         .endif
         .endif
