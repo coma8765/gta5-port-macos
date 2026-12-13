@@ -20,6 +20,8 @@ struct Result {
     unsigned main_services{};
     std::optional<uint64_t> allocation, ngs2_handle;
     std::optional<uint64_t> sampler_handle;
+    bool reverb_queried{};
+    std::optional<uint64_t> reverb_handle;
     bool rack_info_returned{};
     unsigned voice_returns{}, voice_controls{};
     bool sampler_queried{}, submixer_queried{};

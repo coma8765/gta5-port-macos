@@ -25,7 +25,8 @@ inline constexpr uint64_t user_trap = video_trap + 2;
 // Each extension includes all earlier startup imports.
 enum class Through { first_call, callbacks, constructors, game_intent, video_out, user_service, pad_init, initial_user, pad_open, pad_info, copy, sysmodule, ngs2_query, allocate, ngs2_create,
                      sampler_query, sampler_allocate, sampler_create,
-                     mix_copy, mix_query, mix_allocate, mix_create, rack_info, voice, control, voices };
+                     mix_copy, mix_query, mix_allocate, mix_create, rack_info, voice, control, voices,
+                     reverb_query, reverb_allocate, reverb_create, reverb_voice };
 
 // Only for the existing 0x209, module 257/library 1 dependencies below.
 // Unlisted functions stay on the deferred diagnostic path.

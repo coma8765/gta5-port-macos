@@ -60,11 +60,25 @@ class Session {
     services::ConstructorServices constructor_services;
     services::Heap heap;
     services::Ngs2 ngs2;
-    std::optional<uint64_t> last_allocation, returned_system, returned_sampler;
+    std::optional<uint64_t> last_allocation, returned_system;
     bool returned_info{};
     unsigned looked_up{}, configured{};
-    bool returned_sampler_query{}, returned_submixer_query{};
-    std::optional<uint64_t> returned_submixer;
+    struct RackStatus {
+        uint64_t id, size, handle;
+        bool queried{};
+        std::optional<uint64_t> returned{};
+    };
+    using Audio = services::Ngs2;
+    std::array<RackStatus, 3> racks{{
+        {Audio::sampler_id, Audio::sampler_buffer_size, Audio::sampler_handle},
+        {Audio::submixer_id, Audio::submixer_buffer_size, Audio::submixer_handle},
+        {Audio::reverb_id, Audio::reverb_buffer_size, Audio::reverb_handle},
+    }};
+    RackStatus& rack(uint64_t id) {
+        for (auto& item : racks) if (item.id == id) return item;
+        throw std::runtime_error("unsupported_ngs2_rack");
+    }
+    uint64_t allocation_size{};
     services::Sysmodule modules;
     bool returned_load{}, returned_query{};
     services::Pad pad;
@@ -103,13 +117,15 @@ public:
     Event run_entry(std::span<const Trap>, const PreparedStartup&, std::stop_token);
     std::optional<uint64_t> allocation() const { return last_allocation; }
     std::optional<uint64_t> ngs2_handle() const { return returned_system; }
-    std::optional<uint64_t> sampler_handle() const { return returned_sampler; }
-    std::optional<uint64_t> submixer_handle() const { return returned_submixer; }
-    bool submixer_queried() const { return returned_submixer_query; }
+    std::optional<uint64_t> sampler_handle() const { return racks[0].returned; }
+    std::optional<uint64_t> submixer_handle() const { return racks[1].returned; }
+    bool submixer_queried() const { return racks[1].queried; }
+    bool reverb_queried() const { return racks[2].queried; }
+    std::optional<uint64_t> reverb_handle() const { return racks[2].returned; }
     bool rack_info_returned() const { return returned_info; }
     unsigned voice_returns() const { return looked_up; }
     unsigned voice_controls() const { return configured; }
-    bool sampler_queried() const { return returned_sampler_query; }
+    bool sampler_queried() const { return racks[0].queried; }
     bool ngs2_loaded() const { return returned_load && modules.ngs2_loaded(); }
     bool ngs2_queried() const { return returned_query; }
     bool pad_info_returned() const { return returned_pad_info; }
