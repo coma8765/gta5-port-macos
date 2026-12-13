@@ -1,5 +1,7 @@
 #include "services/pad.hpp"
 
+#include <array>
+
 using namespace ps5;
 
 namespace {
@@ -49,10 +51,24 @@ void binding_checks(std::string symbol, bool (*matches)(const loader::Binding&, 
 
 int main() {
     binding_checks("hv1luiJrqQM#M#N", services::pad_init_binding);
+    binding_checks("xk0AcarP3V4#M#N", services::pad_open_binding);
     services::Pad pad, other;
+    rejects("pad_not_initialized", [&] { pad.open(1, 0, 0, 0); });
     check(!pad.initialized());
     check(pad.initialize() == 0 && pad.initialized());
     rejects("pad_already_initialized", [&] { pad.initialize(); });
     check(pad.initialized() && !other.initialized());
     check(other.initialize() == 0);
+    for (auto args : {std::array<uint64_t, 4>{0, 0, 0, 0}, {2, 0, 0, 0},
+                      {1, 1, 0, 0}, {1, 0, 1, 0}, {1, 0, 0, UINT64_MAX}}) {
+        rejects("unsupported_pad_configuration", [&] {
+            pad.open(args[0], args[1], args[2], args[3]);
+        });
+        check(!pad.connected(1));
+    }
+    check(pad.open(1, 0, 0, 0) == 1);
+    rejects("pad_already_open", [&] { pad.open(1, 0, 0, 0); });
+    check(pad.connected(1) && !other.connected(1));
+    check(!pad.connected(0) && !pad.connected(2) && !pad.connected(0x100000001));
+    check(other.open(1, 0, 0, 0) == 1);
 }
