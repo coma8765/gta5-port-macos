@@ -63,7 +63,11 @@ void binding_checks() {
     b.symbol = b.required.identifier = b.selected->identity.identifier = "MwmHz8pAdAo#B#A";
     check(services::ngs2_voice_handle_binding(b, trap));
     check(!services::ngs2_rack_info_binding(b, trap));
+    b.symbol = b.required.identifier = b.selected->identity.identifier = "uu94irFOGpA#B#A";
+    check(services::ngs2_voice_control_binding(b, trap));
+    check(!services::ngs2_voice_handle_binding(b, trap));
     b.required.module = "libSceAudioOut.prx";
+    check(!services::ngs2_voice_control_binding(b, trap));
     check(!services::ngs2_voice_handle_binding(b, trap));
     check(!services::ngs2_rack_info_binding(b, trap));
     check(!services::ngs2_rack_create_binding(b, trap));
@@ -255,7 +259,30 @@ void create_checks() {
     check(system.voice_handle(mem, 2, 255, result) == 0 && word(result) == 0x10ff);
     check(voice() == 0 && word(result) == 0x2004);
     check(mem.bytes[result - 1] == 0xa5 && mem.bytes[result + 8] == 0xa5);
+    constexpr auto command = result + 32;
+    put(command, uint64_t{0x20000000} << 32 | 16);
+    put(command + 8, 2);
+    auto control = [&] { return system.voice_control(mem, 0x2000, command); };
+    fails("invalid_ngs2_voice", [&] { system.voice_control(mem, 0x1000, command); });
+    fails("invalid_ngs2_voice", [&] { system.voice_control(mem, 0x2005, command); });
+    fails("ngs2_command_unreadable", [&] { system.voice_control(mem, 0x2000, result + 218); });
+    for (size_t i = 0; i < 16; ++i) {
+        mem.bytes[command + i] ^= 1;
+        fails("unsupported_ngs2_voice_command", control);
+        mem.bytes[command + i] ^= 1;
+    }
+    mem.bytes[mix_info + 168] ^= 1;
+    fails("invalid_ngs2_voice_backing", control);
+    mem.bytes[mix_info + 168] ^= 1;
+    const auto before_control = mem.bytes;
+    for (size_t i = 0; i < 5; ++i) {
+        check(system.submixer_channels(i) == 0);
+        check(system.voice_control(mem, 0x2000 + i, command) == 0);
+        check(system.submixer_channels(i) == 2 && mem.bytes == before_control);
+    }
     Ngs2 fresh;
+    check(fresh.submixer_channels(0) == 0);
+    fails("invalid_ngs2_rack", [&] { fresh.voice_control(mem, 0x2000, command); });
     fails("invalid_ngs2_rack", [&] { fresh.voice_handle(mem, 3, 0, result); });
     check(!fresh.lookup_rack(2));
     fails("invalid_ngs2_system", [&] { fresh.rack_create(mem, 1, 4096, 0, context, rack_output); });
