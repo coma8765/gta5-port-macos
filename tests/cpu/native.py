@@ -92,6 +92,7 @@ def native_imports(data, intent, video, user, pad):
                         (b"SystemStatusXXX", b"rPo6tV8D9bM#J#K"),
                         (b"OperatorNewXXXX", b"fJnpuVVBbKk#D#E"),
                         (b"PadConstructXXX", b"dGYo9mE8K2A#D#E"),
+                        (b"PadLaunchXXXXXX", b"xZqiZvmcp9k#D#E"),
                         (b"HideSplashXXXXX", b"Vo5V8KAwCmk#J#K")):
         data = data.replace(symbol, nid)
     return data
@@ -1544,6 +1545,21 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov $0x62002e80, %edi
             .org 0x2130, 0x90
             call PadConstructXXX@PLT
+            mov $0x62002e80, %edi
+            movabs $0xa5a5a5a5a5a5a5a5, %rcx
+            cmp (%rdi), %rcx
+            jne fail
+            cmpq $0, 8(%rdi)
+            je fail
+            cmpq $0, 16(%rdi)
+            je fail
+            cmpb $0, 24(%rdi)
+            jne fail
+            lea thread_vtable(%rip), %rcx
+            mov %rcx, (%rdi)
+            mov $0x62002ec0, %esi
+            .org 0x2180, 0x90
+            call PadLaunchXXXXXX@PLT
             .org 0x2200, 0x90
             call HideSplashXXXXX@PLT
         .endif
@@ -1594,6 +1610,13 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             jne fail
             mov -16(%rbp), %rax
             leave
+            ret
+            .org 0x2900, 0x90
+        thread_vtable:
+            .quad 0x804920
+            .org 0x2920, 0x90
+        child_entry:
+            xor %eax, %eax
             ret
         .endif
         .data
