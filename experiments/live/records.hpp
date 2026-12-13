@@ -73,10 +73,24 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
     if (through >= Through::uds_register)
         calls.push_back({Service::uds_register, activate(Through::uds_register, 0x2252720, "tpFJ8LIKvPw#F#G"),
                          bias + 0x16014, sp_uds, 0});
+    const auto graphics = bias + 0x2d74320;
+    if (through >= Through::graphics_zero)
+        calls.push_back({Service::fill, service_base + 2, bias + 0x1a9b8, frame - 920, graphics + 1720, 0, 128});
+    if (through >= Through::graphics_reset)
+        calls.push_back({Service::fill, service_base + 2, bias + 0x1a9d2, frame - 920, graphics + 1592, 0, 128});
+    if (through >= Through::protect_write) {
+        const auto protect = activate(Through::protect_write, 0x22531a8, "vSMAm3cxYTY#C#D");
+        calls.push_back({Service::protect_data, protect, bias + 0x21c41, frame - 952,
+                         bias + 0x2254000, 18, 0x4c40});
+        if (through >= Through::protect_read)
+            calls.push_back({Service::protect_data, protect, bias + 0x21c6b, frame - 952,
+                             bias + 0x225c000, 17, 0x69b0});
+    }
 }
 
-inline bool verify_records(cpu::GuestMemory& memory, const Result& result, Through through,
+inline bool verify_records(cpu::Engine& engine, const Result& result, Through through,
                            uint64_t bias, uint64_t frame) {
+    auto& memory = engine.memory();
     const auto& r = result.exit.state;
     auto next = [&](std::string_view module, std::string_view symbol, uint64_t slot, uint64_t ret, uint64_t sp) {
         return result.target_identity && result.target_identity->module == module && result.target == symbol &&
@@ -104,7 +118,27 @@ inline bool verify_records(cpu::GuestMemory& memory, const Result& result, Throu
     if (result.uds_registered != (through >= Through::uds_register) ||
         (through >= Through::uds_context && !read(bias + 0x2271ce4, uint32_t{1})) ||
         (through >= Through::uds_handle && !read(bias + 0x2271ce0, uint32_t{1}))) return false;
+    const auto graphics = bias + 0x2d74320;
+    if (through >= Through::graphics_zero && !read(graphics + 1720, std::array<uint8_t, 128>{})) return false;
+    if (through >= Through::graphics_reset &&
+        (!read(graphics + 1592, std::array<uint8_t, 128>{}) || !read(graphics, uint32_t{1}))) return false;
+    if (through >= Through::protect_write && !engine.gpu_readable(bias + 0x2254000, 0x8000)) return false;
+    if (through >= Through::protect_read && !engine.gpu_readable(bias + 0x225c000, 0x8000)) return false;
     switch (through) {
+    case Through::graphics_zero:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x1a9d2, frame - 920) &&
+               r.rdi == graphics + 1592 && !r.rsi && r.rdx == 128;
+    case Through::graphics_reset:
+        return next("libkernel.prx", "vSMAm3cxYTY#C#D", 0x22531a8, 0x21c41, frame - 952) &&
+               r.rdi == bias + 0x2254000 && r.rsi == 0x4c40 && r.rdx == 18;
+    case Through::protect_write:
+        return next("libkernel.prx", "vSMAm3cxYTY#C#D", 0x22531a8, 0x21c6b, frame - 952) &&
+               r.rdi == bias + 0x225c000 && r.rsi == 0x69b0 && r.rdx == 17;
+    case Through::protect_read:
+        return next("libSceAgc.prx", "23LRUSvYu1M#B#C", 0x2252c10, 0x21c82, frame - 952) &&
+               r.rdi == bias + 0x2d77734 && r.rsi == 13 &&
+               read(r.rdi, std::array<uint32_t, 8>{0, 1});
+
     case Through::uds_module:
         return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x15f66, frame - 72) &&
                r.rdi == frame - 24 && !r.rsi && r.rdx == 16;

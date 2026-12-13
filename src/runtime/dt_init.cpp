@@ -3,6 +3,7 @@
 #include "services/format.hpp"
 #include "services/mount.hpp"
 #include "services/save_stat.hpp"
+#include "services/protection.hpp"
 #include "services/memory.hpp"
 #include "services/ngs2.hpp"
 #include "runtime/generated_startup.hpp"
@@ -464,6 +465,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::uds_register:
             if (!run(services::uds_register_context_binding, [&](const auto& args) {
                 return uds.register_context(args.rdi, args.rsi, args.rdx);
+            })) return event;
+            break;
+        case Service::protect_data:
+            if (!run(services::mprotect_binding, [&](const auto& args) {
+                if (args.rdi != call.output || args.rsi != call.length || args.rdx != call.source)
+                    throw std::runtime_error("invalid_platform_call");
+                return services::protect_data(engine, args.rdi, args.rsi, args.rdx);
             })) return event;
             break;
         default: throw std::runtime_error("unsupported_platform_service");
