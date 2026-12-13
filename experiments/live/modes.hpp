@@ -1,0 +1,225 @@
+#pragma once
+#include <array>
+#include <cstddef>
+#include <stdexcept>
+#include <string_view>
+
+namespace ps5::runtime {
+namespace live_profile {
+enum class Through { first_call, callbacks, constructors, game_intent, video_out, user_service, pad_init, initial_user, pad_open, pad_info, copy, sysmodule, ngs2_query, allocate, ngs2_create,
+                     sampler_query, sampler_allocate, sampler_create,
+                     mix_copy, mix_query, mix_allocate, mix_create, rack_info, voice, control, voices,
+                     reverb_query, reverb_allocate, reverb_create, reverb_voice,
+                     reverb_setup, parameter_copy, parameters, voice_run,
+                     master_copy, master_query, master_alloc, master_create, master_voices, first_route, first_play, routes, master_setup, output, output_play, outputs,
+                     attr_init, attr_stack, thread_create, attr_destroy, audio_zero, audio_copy, save_zero, save_name,
+                     dialog_module, save_user, save_data, common_dialog, save_dialog, mount_zero,
+                     save_mount, format, save_stat, save_unmount,
+                     uds_module, uds_zero, uds_initialize, uds_user, uds_context, uds_handle, uds_register,
+                     graphics_zero, graphics_reset, protect_write, protect_read,
+                     agc_init };
+}
+
+enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
+                      prepare_main, guest_main, prepare_intent, game_intent, prepare_video, video_out,
+                      prepare_user, user_service, prepare_pad, pad_init,
+                      prepare_initial, initial_user, prepare_open, pad_open,
+                      prepare_info, pad_info, prepare_copy, copy,
+                      prepare_module, sysmodule, prepare_query, ngs2_query,
+                      prepare_allocate, allocate, prepare_create, ngs2_create,
+                      prepare_sampler, sampler_query, sampler_allocate, sampler_create,
+                      prepare_mix, mix_copy, mix_query, mix_allocate, mix_create,
+                      prepare_voices, rack_info, voice, control, voices,
+                      prepare_reverb, reverb_query, reverb_allocate, reverb_create, reverb_voice,
+                      prepare_run, reverb_setup, parameter_copy, parameters, voice_run,
+                      prepare_mastering, master_copy, master_query, master_alloc, master_create, prepare_routing, master_voices, first_route, first_play, routes, prepare_outputs, master_setup, output, output_play, outputs,
+                      prepare_threads, attr_init, attr_stack, thread_create, attr_destroy, prepare_records, audio_zero, audio_copy, save_zero, save_name,
+                      prepare_save_user, dialog_module, save_user, prepare_dialogs, save_data, common_dialog, save_dialog, mount_zero,
+                      prepare_missing, save_mount, format, save_stat, save_unmount,
+                      prepare_universal, uds_module, uds_zero, uds_initialize, uds_user, prepare_registration, uds_context, uds_handle, uds_register,
+                      prepare_graphics, graphics_zero, graphics_reset, protect_write, protect_read,
+                      prepare_agc, agc_init , count };
+
+// A CLI flag selects one link profile. Grouped executions include the
+// preceding N commands in the same group, each in a fresh session.
+struct LiveOption {
+    std::string_view flag;
+    LiveMode mode;
+    live_profile::Through through;
+    unsigned prefixes{};
+    constexpr bool prepares() const { return flag.starts_with("--prepare"); }
+};
+
+namespace live_profile {
+inline constexpr LiveOption options[] = {
+    {"--prepare", LiveMode::prepare, Through::first_call},
+
+    {"--prepare-atexit", LiveMode::prepare_atexit, Through::callbacks},
+    {"--execute", LiveMode::first_call, Through::first_call},
+    {"--execute-init-env", LiveMode::init_env, Through::first_call},
+    {"--execute-atexit", LiveMode::register_callbacks, Through::callbacks},
+
+    {"--prepare-dt-init", LiveMode::prepare_init, Through::constructors},
+    {"--execute-dt-init", LiveMode::dt_init, Through::constructors},
+
+    {"--prepare-main", LiveMode::prepare_main, Through::constructors},
+    {"--execute-main", LiveMode::guest_main, Through::constructors},
+
+    {"--prepare-game-intent", LiveMode::prepare_intent, Through::game_intent},
+    {"--execute-game-intent", LiveMode::game_intent, Through::game_intent},
+
+    {"--prepare-video-out", LiveMode::prepare_video, Through::video_out},
+    {"--execute-video-out", LiveMode::video_out, Through::video_out},
+
+    {"--prepare-user-service", LiveMode::prepare_user, Through::user_service},
+    {"--execute-user-service", LiveMode::user_service, Through::user_service},
+
+    {"--prepare-pad-init", LiveMode::prepare_pad, Through::pad_init},
+    {"--execute-pad-init", LiveMode::pad_init, Through::pad_init},
+
+    {"--prepare-initial-user", LiveMode::prepare_initial, Through::initial_user},
+    {"--execute-initial-user", LiveMode::initial_user, Through::initial_user},
+
+    {"--prepare-pad-open", LiveMode::prepare_open, Through::pad_open},
+    {"--execute-pad-open", LiveMode::pad_open, Through::pad_open},
+
+    {"--prepare-pad-info", LiveMode::prepare_info, Through::pad_info},
+    {"--execute-pad-info", LiveMode::pad_info, Through::pad_info},
+
+    {"--prepare-copy", LiveMode::prepare_copy, Through::copy},
+    {"--execute-copy", LiveMode::copy, Through::copy},
+
+    {"--prepare-sysmodule", LiveMode::prepare_module, Through::sysmodule},
+    {"--execute-sysmodule", LiveMode::sysmodule, Through::sysmodule},
+
+    {"--prepare-ngs2-query", LiveMode::prepare_query, Through::ngs2_query},
+    {"--execute-ngs2-query", LiveMode::ngs2_query, Through::ngs2_query},
+
+    {"--prepare-allocate", LiveMode::prepare_allocate, Through::allocate},
+    {"--execute-allocate", LiveMode::allocate, Through::allocate},
+
+    {"--prepare-ngs2-create", LiveMode::prepare_create, Through::ngs2_create},
+    {"--execute-ngs2-create", LiveMode::ngs2_create, Through::ngs2_create},
+
+    {"--prepare-sampler", LiveMode::prepare_sampler, Through::sampler_create},
+    {"--execute-sampler-query", LiveMode::sampler_query, Through::sampler_query},
+    {"--execute-sampler-allocate", LiveMode::sampler_allocate, Through::sampler_allocate, 1},
+    {"--execute-sampler", LiveMode::sampler_create, Through::sampler_create, 2},
+
+    {"--prepare-submixer", LiveMode::prepare_mix, Through::mix_create},
+    {"--execute-submixer-copy", LiveMode::mix_copy, Through::mix_copy},
+    {"--execute-submixer-query", LiveMode::mix_query, Through::mix_query, 1},
+    {"--execute-submixer-allocate", LiveMode::mix_allocate, Through::mix_allocate, 2},
+    {"--execute-submixer", LiveMode::mix_create, Through::mix_create, 3},
+
+    {"--prepare-voices", LiveMode::prepare_voices, Through::voices},
+    {"--execute-rack-info", LiveMode::rack_info, Through::rack_info},
+    {"--execute-voice", LiveMode::voice, Through::voice, 1},
+    {"--execute-voice-control", LiveMode::control, Through::control, 2},
+    {"--execute-voices", LiveMode::voices, Through::voices, 3},
+
+    {"--prepare-reverb", LiveMode::prepare_reverb, Through::reverb_voice},
+    {"--execute-reverb-query", LiveMode::reverb_query, Through::reverb_query},
+    {"--execute-reverb-allocate", LiveMode::reverb_allocate, Through::reverb_allocate, 1},
+    {"--execute-reverb-create", LiveMode::reverb_create, Through::reverb_create, 2},
+    {"--execute-reverb", LiveMode::reverb_voice, Through::reverb_voice, 3},
+
+    {"--prepare-voice-run", LiveMode::prepare_run, Through::voice_run},
+    {"--execute-reverb-setup", LiveMode::reverb_setup, Through::reverb_setup},
+    {"--execute-parameter-copy", LiveMode::parameter_copy, Through::parameter_copy, 1},
+    {"--execute-parameters", LiveMode::parameters, Through::parameters, 2},
+    {"--execute-voice-run", LiveMode::voice_run, Through::voice_run, 3},
+
+    {"--prepare-mastering", LiveMode::prepare_mastering, Through::master_create},
+    {"--execute-master-copy", LiveMode::master_copy, Through::master_copy},
+    {"--execute-master-query", LiveMode::master_query, Through::master_query, 1},
+    {"--execute-master-alloc", LiveMode::master_alloc, Through::master_alloc, 2},
+    {"--execute-mastering", LiveMode::master_create, Through::master_create, 3},
+
+    {"--prepare-routing", LiveMode::prepare_routing, Through::routes},
+    {"--execute-master-voices", LiveMode::master_voices, Through::master_voices},
+    {"--execute-first-route", LiveMode::first_route, Through::first_route, 1},
+    {"--execute-first-play", LiveMode::first_play, Through::first_play, 2},
+    {"--execute-routing", LiveMode::routes, Through::routes, 3},
+
+    {"--prepare-outputs", LiveMode::prepare_outputs, Through::outputs},
+    {"--execute-master-setup", LiveMode::master_setup, Through::master_setup},
+    {"--execute-output", LiveMode::output, Through::output, 1},
+    {"--execute-output-play", LiveMode::output_play, Through::output_play, 2},
+    {"--execute-outputs", LiveMode::outputs, Through::outputs, 3},
+
+    {"--prepare-threads", LiveMode::prepare_threads, Through::attr_destroy},
+    {"--execute-attr-init", LiveMode::attr_init, Through::attr_init},
+    {"--execute-attr-stack", LiveMode::attr_stack, Through::attr_stack, 1},
+    {"--execute-thread-create", LiveMode::thread_create, Through::thread_create, 2},
+    {"--execute-threads", LiveMode::attr_destroy, Through::attr_destroy, 3},
+
+    {"--prepare-records", LiveMode::prepare_records, Through::save_name},
+    {"--execute-audio-zero", LiveMode::audio_zero, Through::audio_zero},
+    {"--execute-audio-copy", LiveMode::audio_copy, Through::audio_copy, 1},
+    {"--execute-save-zero", LiveMode::save_zero, Through::save_zero, 2},
+    {"--execute-records", LiveMode::save_name, Through::save_name, 3},
+
+    {"--prepare-save-user", LiveMode::prepare_save_user, Through::save_user},
+    {"--execute-dialog-module", LiveMode::dialog_module, Through::dialog_module},
+    {"--execute-save-user", LiveMode::save_user, Through::save_user, 1},
+
+    {"--prepare-dialogs", LiveMode::prepare_dialogs, Through::mount_zero},
+    {"--execute-save-data", LiveMode::save_data, Through::save_data},
+    {"--execute-common-dialog", LiveMode::common_dialog, Through::common_dialog, 1},
+    {"--execute-save-dialog", LiveMode::save_dialog, Through::save_dialog, 2},
+    {"--execute-dialogs", LiveMode::mount_zero, Through::mount_zero, 3},
+
+    {"--prepare-missing", LiveMode::prepare_missing, Through::save_unmount},
+    {"--execute-save-mount", LiveMode::save_mount, Through::save_mount},
+    {"--execute-format", LiveMode::format, Through::format, 1},
+    {"--execute-save-stat", LiveMode::save_stat, Through::save_stat, 2},
+    {"--execute-missing", LiveMode::save_unmount, Through::save_unmount, 3},
+
+    {"--prepare-universal", LiveMode::prepare_universal, Through::uds_user},
+    {"--execute-uds-module", LiveMode::uds_module, Through::uds_module},
+    {"--execute-uds-zero", LiveMode::uds_zero, Through::uds_zero, 1},
+    {"--execute-uds-initialize", LiveMode::uds_initialize, Through::uds_initialize, 2},
+    {"--execute-universal", LiveMode::uds_user, Through::uds_user, 3},
+
+    {"--prepare-registration", LiveMode::prepare_registration, Through::uds_register},
+    {"--execute-uds-context", LiveMode::uds_context, Through::uds_context},
+    {"--execute-uds-handle", LiveMode::uds_handle, Through::uds_handle, 1},
+    {"--execute-registration", LiveMode::uds_register, Through::uds_register, 2},
+
+    {"--prepare-graphics", LiveMode::prepare_graphics, Through::protect_read},
+    {"--execute-graphics-zero", LiveMode::graphics_zero, Through::graphics_zero},
+    {"--execute-graphics-reset", LiveMode::graphics_reset, Through::graphics_reset, 1},
+    {"--execute-protect-write", LiveMode::protect_write, Through::protect_write, 2},
+    {"--execute-graphics", LiveMode::protect_read, Through::protect_read, 3},
+
+    {"--prepare-agc", LiveMode::prepare_agc, Through::agc_init},
+    {"--execute-agc", LiveMode::agc_init, Through::agc_init},
+};
+
+static_assert([] {
+    if (std::size(options) != static_cast<size_t>(LiveMode::count)) return false;
+    for (size_t i = 0; i < std::size(options); ++i) {
+        const auto& entry = options[i];
+        if (static_cast<size_t>(entry.mode) != i || entry.prefixes > 3 ||
+            (!entry.prepares() && !entry.flag.starts_with("--execute"))) return false;
+        if (entry.prefixes && (!i || entry.prepares() || options[i - 1].prepares() ||
+                               options[i - 1].prefixes + 1 != entry.prefixes)) return false;
+        for (size_t j = 0; j < i; ++j)
+            if (options[j].flag == entry.flag) return false;
+    }
+    return true;
+}());
+
+inline constexpr auto ordered_modes = [] {
+    std::array<LiveMode, std::size(options)> modes{};
+    for (size_t i = 0; i < modes.size(); ++i) modes[i] = options[i].mode;
+    return modes;
+}();
+}
+inline constexpr const LiveOption& live_option(LiveMode mode) {
+    if (static_cast<size_t>(mode) >= std::size(live_profile::options)) throw std::invalid_argument("invalid_live_mode");
+    return live_profile::options[static_cast<size_t>(mode)];
+}
+inline constexpr bool preparation_only(LiveMode mode) { return live_option(mode).prepares(); }
+}

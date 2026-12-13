@@ -51,29 +51,7 @@ int main() {
     }
     std::stop_source cancelled;
     cancelled.request_stop();
-    for (auto mode : {LiveMode::prepare, LiveMode::prepare_atexit, LiveMode::first_call,
-                      LiveMode::init_env, LiveMode::register_callbacks, LiveMode::prepare_init, LiveMode::dt_init,
-                      LiveMode::prepare_main, LiveMode::guest_main,
-                      LiveMode::prepare_intent, LiveMode::game_intent,
-                      LiveMode::prepare_video, LiveMode::video_out,
-                      LiveMode::prepare_user, LiveMode::user_service, LiveMode::prepare_pad, LiveMode::pad_init,
-                      LiveMode::prepare_initial, LiveMode::initial_user, LiveMode::prepare_open, LiveMode::pad_open,
-                      LiveMode::prepare_info, LiveMode::pad_info, LiveMode::prepare_copy, LiveMode::copy,
-                      LiveMode::prepare_module, LiveMode::sysmodule, LiveMode::prepare_query, LiveMode::ngs2_query,
-                      LiveMode::prepare_allocate, LiveMode::allocate, LiveMode::prepare_create, LiveMode::ngs2_create,
-                      LiveMode::prepare_sampler, LiveMode::sampler_query, LiveMode::sampler_allocate, LiveMode::sampler_create,
-                      LiveMode::prepare_mix, LiveMode::mix_copy, LiveMode::mix_query, LiveMode::mix_allocate, LiveMode::mix_create,
-                      LiveMode::prepare_voices, LiveMode::rack_info, LiveMode::voice, LiveMode::control, LiveMode::voices,
-                      LiveMode::prepare_reverb, LiveMode::reverb_query, LiveMode::reverb_allocate,
-                      LiveMode::reverb_create, LiveMode::reverb_voice, LiveMode::prepare_run,
-                      LiveMode::reverb_setup, LiveMode::parameter_copy, LiveMode::parameters, LiveMode::voice_run,
-                      LiveMode::prepare_mastering, LiveMode::master_copy, LiveMode::master_query, LiveMode::master_alloc, LiveMode::master_create, LiveMode::prepare_routing, LiveMode::master_voices, LiveMode::first_route, LiveMode::first_play, LiveMode::routes, LiveMode::prepare_outputs, LiveMode::master_setup, LiveMode::output, LiveMode::output_play, LiveMode::outputs,
-                      LiveMode::prepare_threads, LiveMode::attr_init, LiveMode::attr_stack, LiveMode::thread_create, LiveMode::attr_destroy, LiveMode::prepare_records, LiveMode::audio_zero, LiveMode::audio_copy, LiveMode::save_zero, LiveMode::save_name,
-                      LiveMode::prepare_save_user, LiveMode::dialog_module, LiveMode::save_user, LiveMode::prepare_dialogs, LiveMode::save_data, LiveMode::common_dialog, LiveMode::save_dialog, LiveMode::mount_zero,
-                      LiveMode::prepare_missing, LiveMode::save_mount, LiveMode::format, LiveMode::save_stat, LiveMode::save_unmount,
-                      LiveMode::prepare_universal, LiveMode::uds_module, LiveMode::uds_zero, LiveMode::uds_initialize, LiveMode::uds_user, LiveMode::prepare_registration, LiveMode::uds_context, LiveMode::uds_handle, LiveMode::uds_register,
-                      LiveMode::prepare_graphics, LiveMode::graphics_zero, LiveMode::graphics_reset, LiveMode::protect_write, LiveMode::protect_read,
-                      LiveMode::prepare_agc, LiveMode::agc_init}) {
+    for (auto mode : ps5::runtime::live_profile::ordered_modes) {
         for (bool expired : {false, true}) {
             Limits limits;
             if (expired) limits.timeout = std::chrono::milliseconds::zero();
