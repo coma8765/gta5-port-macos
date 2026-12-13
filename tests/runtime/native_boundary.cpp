@@ -60,12 +60,15 @@ enum class Mode {
     sysmodule, bad_sysmodule_id, ngs2_query, bad_ngs2_options, wrong_ngs2_output,
     allocate, wrong_allocation_length, ngs2_create, wrong_handle_output,
     sampler_query, sampler_allocate, sampler_create, wrong_sampler_output,
-    submixer_copy, submixer_query, submixer_allocate, submixer_create, wrong_submixer_options
+    submixer_copy, submixer_query, submixer_allocate, submixer_create, wrong_submixer_options,
+    rack_info, voice_handle, wrong_voice_output
 };
 
 namespace submixer {
 constexpr uint64_t source = scratch + 0x400, options = scratch + 0x500;
 constexpr uint64_t output = scratch + 0x2a0, workspace = 0x50011160;
+constexpr uint64_t info_pc = first + 68, voice_pc = first + 70;
+constexpr uint64_t info_output = scratch + 0x600, voice_output = scratch + 0x700;
 
 unsigned returns(Mode mode) {
     switch (mode) {
@@ -74,6 +77,9 @@ unsigned returns(Mode mode) {
     case Mode::submixer_allocate:
     case Mode::wrong_submixer_options: return 3;
     case Mode::submixer_create: return 4;
+    case Mode::rack_info:
+    case Mode::wrong_voice_output: return 5;
+    case Mode::voice_handle: return 6;
     default: return 0;
     }
 }
@@ -109,11 +115,62 @@ void prepare(Mode mode, cpu::Engine& engine, std::vector<PlatformCall>& calls) {
     if (mode == Mode::submixer_allocate) return;
     calls.push_back({Service::rack_create, rack_create_pc, 0x802475, 0x7ffeff88, output, ngs2_output, 8192, options});
     if (mode == Mode::wrong_submixer_options) ++calls.back().options;
+    if (returns(mode) < 5) return;
+
+    std::array<uint8_t, 280> sentinels;
+    sentinels.fill(0xa5);
+    engine.write(info_output - 8, sentinels);
+    engine.write(info_pc + 1, std::array<uint8_t, 1>{0xc3});
+    calls.push_back({Service::rack_info, info_pc, 0x8024a5, 0x7ffeff88, info_output, 0, 232});
+    if (mode == Mode::rack_info) return;
+    engine.write(voice_pc + 1, std::array<uint8_t, 1>{0xc3});
+    calls.push_back({Service::voice_handle, voice_pc, 0x8024d5, 0x7ffeff88, voice_output, 0});
+    if (mode == Mode::wrong_voice_output) ++calls.back().output;
+}
+
+void verify_voice(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    constexpr uint32_t guard = 0xa5a5a5a5;
+    constexpr std::array<uint32_t, 58> info{
+        0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, // empty name
+        3,0, workspace,0,262,0, 0,0,0,0,0,0,0,0,0,0, guard,guard, 1,0,
+        1,8192,3,64,512,5,40,1,1,8,10,2,0,0,1};
+    std::array<uint32_t, 70> expected;
+    expected.fill(guard);
+    std::copy(info.begin(), info.end(), expected.begin() + 2);
+    const bool returned = mode == Mode::voice_handle;
+    if (returned) {
+        expected[66] = 0x2000; // first voice handle at offset 8 + 0x100
+        expected[67] = 0;
+    }
+    std::array<uint8_t, 280> actual{};
+    require(result.submixer_handle == 3 && result.rack_info_returned && result.voice_returns == unsigned(returned) &&
+            memory.read(info_output - 8, actual) == cpu::CopyResult::ok &&
+            actual == std::bit_cast<decltype(actual)>(expected), "wrong rack information or voice handle extent");
+    const auto& regs = result.exit.state;
+    if (returned) {
+        require(result.exit.reason == cpu::Reason::service && result.reason == "unresolved_call" &&
+                result.target == "uu94irFOGpA#G#H" && result.target_identity &&
+                result.target_identity->module == "libSceNgs2.prx" && result.return_pc == 0x802505 &&
+                result.exit.trap_pc == lazy && regs.rip == lazy + 1 && regs.rax == 0 &&
+                regs.rdi == 0x2000 && regs.rsi == scratch + 0x800, "wrong voice control boundary");
+    } else {
+        require(regs.rax == 0 && regs.rdi == 3 && regs.rsi == 0 && regs.rdx == voice_output,
+                "wrong voice handle arguments");
+        if (mode == Mode::wrong_voice_output) {
+            require(result.exit.reason == cpu::Reason::fault && result.reason == "invalid_platform_call" &&
+                    result.exit.trap_pc == voice_pc && regs.rip == voice_pc + 1, "wrong voice output rejection");
+        } else {
+            require(result.exit.reason == cpu::Reason::service && result.reason == "unresolved_call" &&
+                    result.target == "MwmHz8pAdAo#G#H" && result.target_identity &&
+                    result.target_identity->module == "libSceNgs2.prx" && result.return_pc == 0x8024d5 &&
+                    result.exit.trap_pc == lazy && regs.rip == lazy + 1, "wrong voice handle boundary");
+        }
+    }
 }
 
 void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
     const auto& regs = result.exit.state;
-    const bool queried = returns(mode) >= 2, allocated = returns(mode) >= 3, created = returns(mode) == 4;
+    const bool queried = returns(mode) >= 2, allocated = returns(mode) >= 3, created = returns(mode) >= 4;
     constexpr uint64_t guard = 0xa5a5a5a5a5a5a5a5ull;
     constexpr auto option = option_bytes();
     std::array<uint8_t, 202> copied{};
@@ -134,6 +191,8 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
             memory.read(ngs2_handle - 8, actual) == cpu::CopyResult::ok &&
             actual == std::bit_cast<decltype(actual)>(handles), "wrong submixer handle extent");
 
+    if (returns(mode) >= 5) return verify_voice(mode, result, memory);
+    require(!result.rack_info_returned && !result.voice_returns, "unexpected voice service return");
     if (created) {
         require(result.submixer_handle == 3 && result.exit.reason == cpu::Reason::service &&
                 result.reason == "unresolved_call" && result.target == "M4LYATRhRUE#G#H" &&
@@ -385,12 +444,18 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         if (rack_create)
             options.native_dependencies.back().exports.push_back({"cLV4aiT9JpA", loader::SymbolKind::function,
                                                                     rack_create_pc});
+        if (submixer_calls >= 5)
+            options.native_dependencies.back().exports.push_back({"M4LYATRhRUE", loader::SymbolKind::function,
+                                                                    submixer::info_pc});
+        if (mode == Mode::voice_handle || mode == Mode::wrong_voice_output)
+            options.native_dependencies.back().exports.push_back({"MwmHz8pAdAo", loader::SymbolKind::function,
+                                                                    submixer::voice_pc});
     }
     auto plan = loader::plan_typed("eboot.bin", read, options);
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 18 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 20 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -941,6 +1006,10 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::submixer_allocate);
         check(bytes, Mode::submixer_create);
         check(bytes, Mode::wrong_submixer_options);
+        check(bytes, Mode::rack_info);
+        check(bytes, Mode::voice_handle);
+        check(bytes, Mode::wrong_voice_output);
+        check(bytes, Mode::voice_handle);
         check(bytes, Mode::submixer_create);
         check(bytes, Mode::sampler_create);
         check(bytes, Mode::ngs2_create);

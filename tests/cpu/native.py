@@ -49,7 +49,9 @@ def native_imports(data, intent, video, user, pad):
                         (b"Ngs2CreateXXXXX", b"koBbCMvOKWw#G#H"),
                         (b"RackQueryXXXXXX", b"0eFLVCfWVds#G#H"),
                         (b"RackCreateXXXXX", b"cLV4aiT9JpA#G#H"),
-                        (b"RackGetInfoXXXX", b"M4LYATRhRUE#G#H")):
+                        (b"RackGetInfoXXXX", b"M4LYATRhRUE#G#H"),
+                        (b"GetVoiceHandleX", b"MwmHz8pAdAo#G#H"),
+                        (b"VoiceControlXXX", b"uu94irFOGpA#G#H")):
         data = data.replace(symbol, nid)
     return data
 
@@ -357,6 +359,23 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov $232, %edx
             .org 0x4a0, 0x90
             call RackGetInfoXXXX@PLT
+            test %eax, %eax
+            jne fail
+            cmpl $5, 0x620006a4
+            jne fail
+            mov 0x62000640, %rdi
+            xor %esi, %esi
+            mov $0x62000700, %edx
+            .org 0x4d0, 0x90
+            call GetVoiceHandleX@PLT
+            test %eax, %eax
+            jne fail
+            mov 0x62000700, %rdi
+            cmp $0x2000, %rdi
+            jne fail
+            mov $0x62000800, %esi
+            .org 0x500, 0x90
+            call VoiceControlXXX@PLT
         .endif
         .endif
         .endif
