@@ -569,6 +569,17 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return args.rax; // The setter has a void return convention.
             })) return event;
             break;
+        case Service::video_buffers:
+            if (!run(services::video_buffers_binding, [&](const auto& args) {
+                if (args.rcx != call.output || args.r9 != call.source)
+                    throw std::runtime_error("invalid_video_buffers");
+                return video_buffers.register_buffers(engine.memory(), video_out, args.rdi, args.rsi,
+                    args.rdx, args.rcx, args.r8, args.r9, uint32_t(stack_word(engine, args.rsp + 8)),
+                    stack_word(engine, args.rsp + 16), [&](uint64_t address, uint64_t size) {
+                        return direct_memory.mapped(address, size) && engine.gpu_readable(address, size);
+                    });
+            })) return event;
+            break;
         default: throw std::runtime_error("unsupported_platform_service");
         }
     }

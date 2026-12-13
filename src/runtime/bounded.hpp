@@ -28,6 +28,7 @@ struct Result {
     bool voice_playing{};
     std::optional<uint32_t> thread_status;
     bool agc_initialized{};
+    bool video_buffers_registered{};
     bool uds_registered{};
     bool save_data_initialized{}, common_initialized{}, save_dialog_initialized{}, save_dialog_loaded{};
     unsigned play_events{};

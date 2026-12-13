@@ -34,12 +34,16 @@ NSString *startupDescription(NSString *launchFlag) {
     if ([launchFlag isEqual:@"--execute-direct"]) return @"Allocate, label and map a GPU-readable 4 MiB command buffer.";
     if ([launchFlag isEqual:@"--execute-buffers"]) return @"Check the two command records before the driver owner query.";
     if ([launchFlag isEqual:@"--execute-sync-buffer"]) return @"Check driver registration and a separate 64 KiB synchronization buffer.";
+    if ([launchFlag isEqual:@"--execute-display-buffers"]) return @"Check two separate 4K tiled mappings and stop at the attribute request.";
+    if ([launchFlag isEqual:@"--execute-display-attributes"]) return @"Check the 80-byte attribute record and the pair of guest buffer descriptors.";
+    if ([launchFlag isEqual:@"--execute-register-buffers"]) return @"Register both tiled surfaces with the virtual output. No frames are presented.";
     return @"Run to the selected startup boundary.";
 }
 
 // Report only observed progress, even if the selected mode aimed further.
 static NSString *progress(NSDictionary *report) {
     if (![report[@"executed"] isEqual:@YES]) return nil;
+    if ([report[@"video_buffers_registered"] isEqual:@YES]) return @"Two video buffers registered";
     if ([report[@"agc_initialized"] isEqual:@YES]) return @"AGC version 13 initialized";
     if ([report[@"uds_registered"] isEqual:@YES]) return @"Local UDS context registered";
     if ([report[@"save_dialog_initialized"] isEqual:@YES]) return @"Offline save services initialized";
@@ -100,7 +104,7 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
                             @"pad_initialized", @"initial_user", @"pad_handle", @"pad_info_returned", @"copied", @"ngs2_loaded", @"ngs2_queried", @"allocation", @"ngs2_handle", @"sampler_handle", @"sampler_queried",
                             @"submixer_handle", @"submixer_queried", @"rack_info_returned", @"voice_returns", @"voice_controls",
                             @"reverb_handle", @"mastering_handle", @"play_events", @"thread_status",
-                            @"agc_initialized", @"uds_registered", @"save_dialog_loaded", @"save_data_initialized", @"common_initialized", @"save_dialog_initialized",
+                            @"video_buffers_registered", @"agc_initialized", @"uds_registered", @"save_dialog_loaded", @"save_data_initialized", @"common_initialized", @"save_dialog_initialized",
                             @"verified_prefixes", @"prefix_dispatches", @"provider", @"slot",
                             @"dispatch_count", @"elapsed_us",
                             @"relative", @"eager", @"plt", @"deferred", @"source_unchanged"]) {

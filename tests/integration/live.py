@@ -54,6 +54,7 @@ DEFERRED = {
     "--prepare-surface-map": 354,
     "--prepare-display-buffers": 354,
     "--prepare-display-attributes": 353,
+    "--prepare-register-buffers": 352,
 }
 
 
@@ -64,7 +65,7 @@ def prepare(path, valid, mode="--prepare"):
     if (proc.returncode != (0 if valid else 1) or report["executed"] is not False or
             report["dispatch_count"] or report["atexit_returns"] or report["callbacks_returned"] or
             report["verified"] is not False or report["game_intent_returned"] or
-            report["agc_initialized"] or report["uds_registered"] or report["thread_status"] is not None or report["save_data_initialized"] or
+            report["video_buffers_registered"] or report["agc_initialized"] or report["uds_registered"] or report["thread_status"] is not None or report["save_data_initialized"] or
             report["save_dialog_initialized"] or report["common_initialized"] or report["save_dialog_loaded"] or
             report["pad_initialized"] or report["provider"] or
             report["source_unchanged"] is not True or hashlib.sha256(path.read_bytes()).digest() != before or

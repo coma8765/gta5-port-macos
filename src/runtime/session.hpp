@@ -5,6 +5,7 @@
 #include "services/constructors.hpp"
 #include "services/game_intent.hpp"
 #include "services/video_out.hpp"
+#include "services/video_buffers.hpp"
 #include "services/user_service.hpp"
 #include "services/pad.hpp"
 #include "services/sysmodule.hpp"
@@ -101,6 +102,7 @@ class Session {
     services::UserService user_service;
     bool returned_user_service{};
     services::VideoOut video_out;
+    services::VideoBuffers video_buffers;
     std::optional<uint32_t> returned_video_handle;
     services::GameIntent game_intent;
     bool returned_intent{};
@@ -145,6 +147,9 @@ public:
     unsigned voice_returns() const { return looked_up; }
     unsigned voice_controls() const { return configured; }
     bool sampler_queried() const { return racks[0].queried; }
+    bool video_buffers_registered() const {
+        return returned_video_handle && video_buffers.lookup(*returned_video_handle);
+    }
     bool agc_initialized() const { return agc.initialized(); }
     bool uds_registered() const { return uds.registered(); }
     bool save_data_initialized() const { return dialogs.save_data_initialized(); }

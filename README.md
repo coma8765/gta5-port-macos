@@ -235,7 +235,18 @@ mapping. Graphics memory and allocation offsets belong to the session.
 `--execute-buffers` checks both command records. `--execute-owner` and
 `--execute-name-limit` follow the registration error path.
 `--execute-sync-buffer` verifies a separate 64 KiB mapping and its first
-guest write.
+guest write. `--execute-sync-registration` repeats the owner and name
+checks and reaches the start of the first tiled surface calculation.
+
+Use `--execute-surface-layout`, `--execute-surface-allocate` and
+`--execute-surface-map` to inspect sizing, allocation and mapping of
+the first 3840 × 2160 surface. It occupies 30 × 17 complete 64 KiB tiles.
+`--execute-display-buffers` repeats the sequence for the second surface.
+`--execute-display-attributes` follows the guest through the 80-byte
+attribute setter and checks both 32-byte descriptors. The launcher also
+offers `--execute-register-buffers`. It checks both backing allocations
+against the open port and reports `video_buffers_registered` only after
+publishing the pair in the current session.
 
 These modes stop at a service boundary. They open no host audio device and
 present no frames. See the [static inventory](tools/inventory.md) for a

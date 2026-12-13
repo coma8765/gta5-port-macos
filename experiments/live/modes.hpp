@@ -30,7 +30,8 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      surface_size, surface_allocate,
                      surface_label, surface_map,
                      surface_registration, second_surface,
-                     video_attribute, video_entries };
+                     video_attribute, video_entries,
+                     video_buffers };
 }
 
 enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
@@ -64,7 +65,8 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_surface_allocate, surface_size, surface_allocate,
                       prepare_surface_map, surface_label, surface_map,
                       prepare_display_buffers, surface_registration, second_surface,
-                      prepare_display_attributes, video_attribute, video_entries , count };
+                      prepare_display_attributes, video_attribute, video_entries,
+                      prepare_register_buffers, video_buffers , count };
 
 // A CLI flag selects one link profile. Grouped executions include the
 // preceding N commands in the same group, each in a fresh session.
@@ -275,6 +277,9 @@ inline constexpr LiveOption options[] = {
     {"--prepare-display-attributes", LiveMode::prepare_display_attributes, Through::video_entries},
     {"--execute-video-attribute", LiveMode::video_attribute, Through::video_attribute},
     {"--execute-display-attributes", LiveMode::video_entries, Through::video_entries, 1},
+
+    {"--prepare-register-buffers", LiveMode::prepare_register_buffers, Through::video_buffers},
+    {"--execute-register-buffers", LiveMode::video_buffers, Through::video_buffers},
 };
 
 static_assert([] {
