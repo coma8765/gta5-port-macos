@@ -54,4 +54,6 @@ inline constexpr std::array startupModes{
     StartupMode{"5D · Initialize application storage", "--prepare-application-storage", "--execute-application-storage"},
     StartupMode{"5D · Start guest workers", "--prepare-worker-group", "--execute-worker-group"},
     StartupMode{"5D · Read image header", "--prepare-image-header", "--execute-image-header"},
+    StartupMode{"5D · Inflate scanlines", "--prepare-image-inflate", "--execute-image-inflate"},
+    StartupMode{"5D · Decode RGBA pixels", "--prepare-image-pixels", "--execute-image-pixels"},
 };
