@@ -1,6 +1,7 @@
 #include "runtime/bounded.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/native_startup.hpp"
+#include "services/heap.hpp"
 
 #include <algorithm>
 #include <array>
@@ -53,15 +54,17 @@ enum class Mode {
     pad, wrong_pad_site, wrong_user_output, protected_output, bad_pad_config, pad_budget,
     pad_info, wrong_info_output, protected_info, info_budget,
     copy, wrong_copy_source, wrong_copy_length, protected_copy,
-    sysmodule, bad_sysmodule_id, ngs2_query, bad_ngs2_options, wrong_ngs2_output
+    sysmodule, bad_sysmodule_id, ngs2_query, bad_ngs2_options, wrong_ngs2_output,
+    allocate, wrong_allocation_length
 };
 
 void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
     const auto& regs = result.exit.state;
     std::array<uint8_t, 72> expected, actual;
     expected.fill(0xa5);
-    if (mode == Mode::ngs2_query) {
+    if (result.ngs2_queried) {
         std::fill_n(expected.begin() + 8, 56, 0);
+        if (mode == Mode::allocate) expected[11] = 0x50; // guest stored 0x50000000
         expected[16] = 0x92; // little-endian 65682 at record offset 8
         expected[18] = 1;
     }
@@ -77,6 +80,21 @@ void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
                 result.target_identity->module == "libSceNgs2.prx" && result.return_pc == 0x8022ad &&
                 result.exit.trap_pc == lazy && regs.rip == lazy + 1 && regs.rax == 0 &&
                 regs.rdi == 0 && regs.rsi == ngs2_output, "wrong NGS2 query boundary");
+    } else if (mode == Mode::allocate) {
+        std::array<uint8_t, 1> last{};
+        require(result.allocation == 0x50000000 &&
+                memory.read(*result.allocation + 65681, last) == cpu::CopyResult::ok && last[0] == 0x5a,
+                "wrong malloc address or inaccessible workspace");
+        require(result.exit.reason == cpu::Reason::service && result.reason == "unresolved_call" &&
+                result.target == "koBbCMvOKWw#G#H" && result.target_identity &&
+                result.target_identity->module == "libSceNgs2.prx" && result.return_pc == 0x802305 &&
+                result.exit.trap_pc == lazy && regs.rip == lazy + 1 && regs.rax == *result.allocation &&
+                regs.rdi == 0 && regs.rsi == ngs2_output && regs.rdx == scratch + 0x280,
+                "wrong NGS2 create boundary");
+    } else if (mode == Mode::wrong_allocation_length) {
+        require(result.exit.reason == cpu::Reason::fault && result.reason == "invalid_platform_call" &&
+                result.exit.trap_pc == malloc_pc && regs.rip == malloc_pc + 1 &&
+                regs.rax == 0 && regs.rdi == 65682, "wrong malloc rejection");
     } else if (mode == Mode::ngs2_query) {
         require(result.exit.reason == cpu::Reason::service && result.reason == "service_boundary" &&
                 result.target == "gQX+4GDQjpM#D#E" && result.target_identity &&
@@ -94,7 +112,9 @@ void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const bool ngs2 = mode == Mode::ngs2_query || mode == Mode::bad_ngs2_options || mode == Mode::wrong_ngs2_output;
+    const bool allocate = mode == Mode::allocate || mode == Mode::wrong_allocation_length;
+    const bool ngs2 = allocate || mode == Mode::ngs2_query ||
+                      mode == Mode::bad_ngs2_options || mode == Mode::wrong_ngs2_output;
     const bool sysmodule = ngs2 || mode == Mode::sysmodule || mode == Mode::bad_sysmodule_id;
     const bool copy = sysmodule || mode == Mode::copy || mode == Mode::wrong_copy_source ||
                       mode == Mode::wrong_copy_length || mode == Mode::protected_copy;
@@ -176,7 +196,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 14 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 15 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -344,6 +364,13 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
             if (mode == Mode::wrong_ngs2_output) ++calls.back().output;
         }
     }
+    if (allocate) {
+        engine->map(services::Heap::base, services::Heap::capacity, 6);
+        engine->write(malloc_pc + 1, std::array<uint8_t, 1>{0xc3});
+        auto& calls = startup.main_call->calls;
+        calls.push_back({Service::allocate, malloc_pc, 0x8022d5, 0x7ffeff88, 0, 0, 65682});
+        if (mode == Mode::wrong_allocation_length) ++calls.back().length;
+    }
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -363,11 +390,13 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                 const bool returned = copy || mode == Mode::pad_info;
                 const bool copied = sysmodule || mode == Mode::copy;
                 const bool loaded = ngs2 || mode == Mode::sysmodule;
-                const bool sized = mode == Mode::ngs2_query;
-                const unsigned count = 6 + initialized + queried + opened + returned + copied + loaded + sized;
+                const bool sized = allocate || mode == Mode::ngs2_query;
+                const bool allocated = mode == Mode::allocate;
+                const unsigned count = 6 + initialized + queried + opened + returned + copied + loaded + sized + allocated;
                 require(result.user_service_priority == 700 && result.pad_initialized == initialized &&
                         result.pad_info_returned == returned && result.copied == copied &&
-                        result.ngs2_loaded == loaded && result.ngs2_queried == sized && result.main_services == count &&
+                        result.ngs2_loaded == loaded && result.ngs2_queried == sized &&
+                        result.allocation.has_value() == allocated && result.main_services == count &&
                         word(user_output) == (queried ? 0xa5a5a5a500000001ull : 0xa5a5a5a5a5a5a5a5ull),
                         "wrong platform state or user output extent");
                 if (info) {
@@ -673,6 +702,9 @@ int main(int argc, char** argv) try {
         ++bad.at(0x1299); // Non-null options.
         check(bad, Mode::bad_ngs2_options);
         check(bytes, Mode::wrong_ngs2_output);
+        check(bytes, Mode::allocate);
+        check(bytes, Mode::wrong_allocation_length);
+        check(bytes, Mode::allocate);
         check(bytes, Mode::ngs2_query);
         check(bytes, Mode::copy);
         check(bytes, Mode::pad_info);
