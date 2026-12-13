@@ -264,6 +264,15 @@ checks the subsequent callback registration and returns to the main
 function. `--execute-frequency` verifies that the guest stores the
 modeled 1,596,300,209 Hz counter rate before requesting system status.
 
+Use `--execute-worker-group` to check all sixteen startup handoffs. Workers
+pause after signaling their parent. `--execute-image-header` checks the
+first in-memory image header. `--execute-image-inflate` compares the
+guest's scanlines with zlib. `--execute-image-pixels` reapplies the PNG
+filters to the decoded RGBA8 pixels and checks every row. The resource
+profiles raise the single-context instruction quantum to 4,096 after
+resource allocation and the pixel profile raises it to 16,384 after
+pixel allocation. The five-second and 65,536-dispatch limits still apply.
+
 These modes stop at a service boundary. They open no host audio device and
 present no frames. See the [static inventory](tools/inventory.md) for a
 reproducible list of the VideoOut profile's callable and deferred imports.

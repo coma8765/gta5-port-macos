@@ -46,6 +46,8 @@ NSString *startupDescription(NSString *launchFlag) {
     if ([launchFlag isEqual:@"--execute-application-storage"]) return @"Verify the registered allocator and its application storage clear.";
     if ([launchFlag isEqual:@"--execute-worker-group"]) return @"Verify the startup handshake and distinct stacks of sixteen parked workers.";
     if ([launchFlag isEqual:@"--execute-image-header"]) return @"Check the first image header and stop at the realloc request.";
+    if ([launchFlag isEqual:@"--execute-image-inflate"]) return @"Verify guest inflation of the first image against zlib.";
+    if ([launchFlag isEqual:@"--execute-image-pixels"]) return @"Verify the first decoded image against all 540 filtered scanlines.";
     return @"Run to the selected startup boundary.";
 }
 
