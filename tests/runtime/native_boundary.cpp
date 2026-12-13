@@ -61,7 +61,8 @@ enum class Mode {
     allocate, wrong_allocation_length, ngs2_create, wrong_handle_output,
     sampler_query, sampler_allocate, sampler_create, wrong_sampler_output,
     submixer_copy, submixer_query, submixer_allocate, submixer_create, wrong_submixer_options,
-    rack_info, voice_handle, wrong_voice_output, first_voice, all_voices, bad_voice_command
+    rack_info, voice_handle, wrong_voice_output, first_voice, all_voices, bad_voice_command,
+    reverb_query, reverb_allocate, reverb_create, reverb_voice
 };
 
 namespace submixer {
@@ -266,7 +267,84 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 }
 }
 
+namespace reverb {
+constexpr uint64_t output = scratch + 0x2b0, workspace = 0x50011270;
+constexpr uint64_t voice = scratch + 0x720, command = scratch + 0x820;
+constexpr std::array<uint32_t, 6> setup{24, 0x20010000, 2, 2, 0, 0};
+
+unsigned returns(Mode mode) {
+    switch (mode) {
+    case Mode::reverb_query: return 1;
+    case Mode::reverb_allocate: return 2;
+    case Mode::reverb_create: return 3;
+    case Mode::reverb_voice: return 4;
+    default: return 0;
+    }
+}
+
+void prepare(Mode mode, cpu::Engine& engine, std::vector<PlatformCall>& calls) {
+    std::array<uint8_t, 24> guard;
+    guard.fill(0xa5);
+    engine.write(output - 8, guard);
+    engine.write(voice - 8, guard);
+    engine.write(command, std::bit_cast<decltype(guard)>(setup));
+    calls.push_back({Service::rack_query, rack_query_pc, 0x802535, 0x7ffeff88, ngs2_output, 8193});
+    if (mode == Mode::reverb_query) return;
+    calls.push_back({Service::allocate, malloc_pc, 0x802565, 0x7ffeff88, 0, 0, 198});
+    if (mode == Mode::reverb_allocate) return;
+    calls.push_back({Service::rack_create, rack_create_pc, 0x8025a5, 0x7ffeff88, output, ngs2_output, 8193});
+    if (mode == Mode::reverb_create) return;
+    calls.push_back({Service::voice_handle, submixer::voice_pc, 0x8025d5, 0x7ffeff88, voice, 0});
+}
+
+void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    const bool allocated = returns(mode) >= 2, created = returns(mode) >= 3, found = returns(mode) >= 4;
+    constexpr uint64_t guard = 0xa5a5a5a5a5a5a5a5ull;
+    const std::array<uint64_t, 9> context{guard, allocated ? workspace : 0, 198, 0, 0, 0, 0, 0, guard};
+    std::array<uint8_t, 72> bytes{};
+    require(result.reverb_queried && result.allocation == (allocated ? workspace : submixer::workspace) &&
+            memory.read(ngs2_output - 8, bytes) == cpu::CopyResult::ok &&
+            bytes == std::bit_cast<decltype(bytes)>(context), "wrong reverb workspace");
+    auto guarded = [&](uint64_t address, uint64_t value) {
+        const std::array<uint64_t, 3> expected{guard, value, guard};
+        std::array<uint8_t, 24> actual{};
+        return memory.read(address - 8, actual) == cpu::CopyResult::ok &&
+               actual == std::bit_cast<decltype(actual)>(expected);
+    };
+    require(result.ngs2_handle == 1 && result.sampler_handle == 2 && result.submixer_handle == 3 &&
+            result.rack_info_returned && result.voice_controls == 5 && result.voice_returns == 5u + found &&
+            result.reverb_handle.has_value() == created && (!created || result.reverb_handle == 4) &&
+            guarded(output, created ? 4 : guard) && guarded(voice, found ? 0x3000 : guard),
+            "wrong reverb rack or voice handle");
+
+    const auto& regs = result.exit.state;
+    auto boundary = [&](const char* target, uint64_t pc, uint64_t resume) {
+        return result.exit.reason == cpu::Reason::service && result.reason == "service_boundary" &&
+               result.target == target && result.target_identity &&
+               result.target_identity->module == (pc == malloc_pc ? "libc.prx" : "libSceNgs2.prx") &&
+               result.exit.trap_pc == pc && regs.rip == pc + 1 && result.return_pc == resume;
+    };
+    if (found) {
+        std::array<uint8_t, 24> actual{};
+        require(boundary("uu94irFOGpA#G#H", submixer::control_pc, 0x802605) && regs.rax == 0 &&
+                regs.rdi == 0x3000 && regs.rsi == command && memory.read(command, actual) == cpu::CopyResult::ok &&
+                actual == std::bit_cast<decltype(actual)>(setup), "wrong reverb voice setup boundary");
+    } else if (created) {
+        require(boundary("MwmHz8pAdAo#G#H", submixer::voice_pc, 0x8025d5) && regs.rax == 0 &&
+                regs.rdi == 4 && regs.rsi == 0 && regs.rdx == voice, "wrong reverb voice lookup boundary");
+    } else if (allocated) {
+        require(boundary("cLV4aiT9JpA#G#H", rack_create_pc, 0x8025a5) && regs.rax == workspace &&
+                regs.rdi == 1 && regs.rsi == 8193 && regs.rdx == 0 && regs.rcx == ngs2_output &&
+                regs.r8 == output, "wrong reverb rack create boundary");
+    } else {
+        require(boundary("gQX+4GDQjpM#D#E", malloc_pc, 0x802565) && regs.rax == 0 && regs.rdi == 198,
+                "wrong reverb malloc boundary");
+    }
+}
+}
+
 void verify_sampler(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    if (reverb::returns(mode)) return reverb::verify(mode, result, memory);
     if (submixer::returns(mode)) return submixer::verify(mode, result, memory);
     const auto& regs = result.exit.state;
     const bool allocated = mode != Mode::sampler_query;
@@ -390,7 +468,9 @@ void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const auto submixer_calls = submixer::returns(mode);
+    const auto reverb_calls = reverb::returns(mode);
+    const auto submixer_mode = reverb_calls ? Mode::all_voices : mode;
+    const auto submixer_calls = submixer::returns(submixer_mode);
     const bool rack_create = submixer_calls || mode == Mode::sampler_create || mode == Mode::wrong_sampler_output;
     const bool rack_allocate = rack_create || mode == Mode::sampler_allocate;
     const bool rack_query = rack_allocate || mode == Mode::sampler_query;
@@ -489,7 +569,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         if (submixer_calls >= 6 || mode == Mode::wrong_voice_output)
             options.native_dependencies.back().exports.push_back({"MwmHz8pAdAo", loader::SymbolKind::function,
                                                                     submixer::voice_pc});
-        if (submixer::controls(mode) || mode == Mode::bad_voice_command)
+        if (submixer::controls(submixer_mode) || mode == Mode::bad_voice_command)
             options.native_dependencies.back().exports.push_back({"uu94irFOGpA", loader::SymbolKind::function,
                                                                     submixer::control_pc});
     }
@@ -699,7 +779,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
             if (mode == Mode::wrong_sampler_output) ++calls.back().output;
         }
     }
-    if (submixer_calls) submixer::prepare(mode, *engine, startup.main_call->calls);
+    if (submixer_calls) submixer::prepare(submixer_mode, *engine, startup.main_call->calls);
+    if (reverb_calls) reverb::prepare(mode, *engine, startup.main_call->calls);
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -725,7 +806,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                 const bool sampler = submixer_calls || mode == Mode::sampler_create;
                 const unsigned count = 6 + initialized + queried + opened + returned +
                                        copied + loaded + sized + allocated + created +
-                                       rack_query + rack_allocate + sampler + submixer_calls;
+                                       rack_query + rack_allocate + sampler + submixer_calls + reverb_calls;
                 require(result.user_service_priority == 700 && result.pad_initialized == initialized &&
                         result.pad_info_returned == returned && result.copied == copied &&
                         result.ngs2_loaded == loaded && result.ngs2_queried == sized &&
@@ -1056,6 +1137,10 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::first_voice);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::bad_voice_command);
+        check(bytes, Mode::reverb_query);
+        check(bytes, Mode::reverb_allocate);
+        check(bytes, Mode::reverb_create);
+        check(bytes, Mode::reverb_voice);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);
         check(bytes, Mode::submixer_create);
