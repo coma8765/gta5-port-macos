@@ -51,7 +51,14 @@ void binding_checks() {
     b.symbol = b.required.identifier = b.selected->identity.identifier = "koBbCMvOKWw#B#A";
     check(services::ngs2_create_binding(b, trap));
     check(!services::ngs2_query_binding(b, trap));
+    b.symbol = b.required.identifier = b.selected->identity.identifier = "0eFLVCfWVds#B#A";
+    check(services::ngs2_rack_query_binding(b, trap));
+    check(!services::ngs2_rack_create_binding(b, trap));
+    b.symbol = b.required.identifier = b.selected->identity.identifier = "cLV4aiT9JpA#B#A";
+    check(services::ngs2_rack_create_binding(b, trap));
+    check(!services::ngs2_rack_query_binding(b, trap));
     b.required.module = "libSceAudioOut.prx";
+    check(!services::ngs2_rack_create_binding(b, trap));
     check(!services::ngs2_create_binding(b, trap));
 }
 
@@ -116,7 +123,50 @@ void create_checks() {
     check(std::all_of(mem.bytes.begin() + info + 136, mem.bytes.begin() + info + 136 + 65536,
                       [](auto byte) { return byte == 0; }));
     reject(0, context, output, "ngs2_already_created");
+    constexpr uint64_t rack_work = 66001, rack_info = 66008, rack_output = 88;
+    mem.bytes.resize(rack_work + Ngs2::sampler_buffer_size + 1, 0xa5);
+    auto fails = [&](std::string_view reason, auto invoke) {
+        const auto before = mem.bytes;
+        try {
+            invoke();
+        } catch (const std::runtime_error& e) {
+            check(e.what() == reason && mem.bytes == before);
+            return;
+        }
+        throw std::runtime_error("missing sampler diagnostic");
+    };
+    fails("unsupported_ngs2_rack", [&] { Ngs2::rack_query(mem, 4097, 0, context); });
+    fails("unsupported_ngs2_rack", [&] { Ngs2::rack_query(mem, 4096, 1, context); });
+    check(Ngs2::rack_query(mem, 4096, 0, context) == 0);
+    check(!word(context) && word(context + 8) == 4278 && word(context + 56) == 0x12345678);
+    auto sampler = [&] { return system.rack_create(mem, 1, 4096, 0, context, rack_output); };
+    put(context, work + 8);
+    fails("ngs2_buffer_overlap", sampler);
+    put(context, rack_work);
+    put(context + 8, 4277);
+    fails("invalid_ngs2_workspace", sampler);
+    put(context + 8, 4278);
+    fails("invalid_ngs2_system", [&] { system.rack_create(mem, 9, 4096, 0, context, rack_output); });
+    fails("unsupported_ngs2_rack", [&] { system.rack_create(mem, 1, 4096, 1, context, rack_output); });
+    mem.protected_address = info + 104;
+    fails("ngs2_workspace_unwritable", sampler);
+    mem.protected_address = rack_output;
+    fails("ngs2_output_unwritable", sampler);
+    mem.protected_address = 0;
+    check(!system.lookup_rack(2) && !word(info + 104));
+    check(sampler() == 0 && word(rack_output) == 2 && word(output) == 1);
+    const auto* rack = system.lookup_rack(2);
+    check(rack && rack->owner == 1 && rack->buffer.workspace == rack_work && rack->voices == 256);
+    check(word(info + 104) == 1 && word(rack_info + 16) == 2 && word(rack_info + 88) == 1);
+    check(word(rack_info + 96) == uint64_t{4096} << 32);
+    check(mem.bytes[rack_info - 1] == 0xa5 && mem.bytes[rack_info + 4264] == 0xa5);
+    for (unsigned i = 0; i < 256; ++i)
+        check(word(rack_info + 168 + 16 * i) == rack->first_voice + i &&
+              word(rack_info + 176 + 16 * i) == 0);
+    fails("ngs2_rack_already_created", sampler);
     Ngs2 fresh;
+    check(!fresh.lookup_rack(2));
+    fails("invalid_ngs2_system", [&] { fresh.rack_create(mem, 1, 4096, 0, context, rack_output); });
     check(!fresh.lookup(1));
     mem.bytes = original;
     check(fresh.create(mem, 0, context, output) == 0 && fresh.lookup(1));
