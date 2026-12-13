@@ -9,6 +9,7 @@
 #include "services/shader.hpp"
 #include "services/counter.hpp"
 #include "services/system_status.hpp"
+#include "services/thread_pad.hpp"
 #include "services/user_service.hpp"
 #include "services/pad.hpp"
 #include "services/sysmodule.hpp"
@@ -109,6 +110,7 @@ class Session {
     services::Shader shaders;
     services::Counter counter;
     services::SystemStatus system_status;
+    services::ThreadPad thread_pad;
     std::optional<uint32_t> returned_video_handle;
     services::GameIntent game_intent;
     bool returned_intent{};

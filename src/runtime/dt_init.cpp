@@ -368,6 +368,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             returned_query = true;
             break;
+        case Service::thread_pad_construct:
+            if (!run(services::thread_pad_construct_binding, [&](const auto& args) {
+                if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                thread_pad.construct(engine.memory(), args.rdi);
+                return args.rax;
+            })) return event;
+            break;
         case Service::operator_new:
         case Service::callback_allocate:
         case Service::allocate:
