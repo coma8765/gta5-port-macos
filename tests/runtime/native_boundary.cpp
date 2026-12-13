@@ -1193,14 +1193,15 @@ constexpr uint64_t new_pc = first + 150, new_slot = extra + 0xe70, thread_pad = 
 constexpr uint64_t construct_pc = first + 152, thread_output = extra + 0xec0;
 constexpr uint64_t thread_vtable = 0x804900, child_entry = 0x804920;
 constexpr uint64_t launch_pc = first + 154, child_fs = 0x68000000, child_stack = 0x68002000;
-constexpr uint64_t child_rsp = 0x68042000 - 8, release_rsp = child_rsp - 16, release_return = 0x804935;
+constexpr uint64_t child_rsp = 0x68042000 - 8, release_rsp = child_rsp - 16, release_return = 0x804945;
 constexpr uint64_t parent_marker = extra + 0xed0, release_pc = first + 156;
 constexpr uint64_t child_self = thread_pad + 88, destroy_pc = first + 158;
 constexpr PlatformCall construct_call{Service::thread_pad_construct, construct_pc, 0x804135, attribute_rsp, thread_pad};
 constexpr PlatformCall launch_call{Service::thread_pad_launch, launch_pc, 0x804185, attribute_rsp,
                                    thread_pad, thread_output, child_entry};
-using ExtraGuards = std::array<uint8_t, child_self + 16 - extra>;
-constexpr std::array<PlatformCall, 81> calls{{
+constexpr uint64_t output_stride = 40, worker_stride = 0x50000;
+using ExtraGuards = std::array<uint8_t, child_self + output_stride + 16 - extra>;
+constexpr std::array<PlatformCall, 85> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1280,6 +1281,11 @@ constexpr std::array<PlatformCall, 81> calls{{
     {Service::operator_new, new_pc, 0x804105, attribute_rsp, 0, 0, 16},
     construct_call, launch_call,
     {Service::thread_pad_release, release_pc, release_return, release_rsp, thread_pad},
+    {Service::thread_pad_destroy, destroy_pc, 0x8041b5, attribute_rsp, thread_pad},
+    construct_call,
+    {Service::thread_pad_launch, launch_pc, launch_call.return_pc, attribute_rsp,
+     thread_pad, thread_output + output_stride, child_entry},
+    {Service::thread_pad_release, release_pc, release_return, release_rsp + worker_stride, thread_pad},
     {Service::thread_pad_destroy, destroy_pc, 0x8041b5, attribute_rsp, thread_pad},
 }};
 
@@ -1601,26 +1607,29 @@ void verify_thread_pad(cpu::GuestMemory& memory, ExtraGuards& expected) {
     std::copy(vptr.begin(), vptr.end(), object);
     std::fill_n(object + 8, 16, 0);
     object[24] = 1;
-    // Both RETs completed, but the child must park before its first
-    // post-release instruction can change the marker at parent_marker + 1.
-    expected[parent_marker - extra] = 1;
-    const auto handle = std::bit_cast<std::array<uint8_t, 8>>(child_fs);
-    std::copy(handle.begin(), handle.end(), expected.begin() + (thread_output - extra));
-    std::copy(handle.begin(), handle.end(), expected.begin() + (child_self - extra));
+    // After each handshake only the parent may execute its marker.
     std::array<uint8_t, 8> slot{};
-    require(memory.read(child_fs, slot) == cpu::CopyResult::ok && slot == handle &&
-            memory.read(release_rsp, slot) == cpu::CopyResult::ok &&
-            std::bit_cast<uint64_t>(slot) == release_return &&
-            memory.read(release_rsp + 8, slot) == cpu::CopyResult::ok &&
-            std::bit_cast<uint64_t>(slot) == child_rsp &&
-            memory.read(child_stack, slot) == cpu::CopyResult::ok &&
-            memory.read(child_stack - 8, slot) == cpu::CopyResult::unmapped,
-            "wrong child TLS, release frame, initial stack or guard");
-    std::array<uint8_t, 3> code{};
+    for (uint64_t i = 0; i < 2; ++i) {
+        const auto output = i * output_stride;
+        const auto worker = i * worker_stride;
+        expected[parent_marker + output - extra] = 1;
+        const auto handle = std::bit_cast<std::array<uint8_t, 8>>(child_fs + worker);
+        std::copy(handle.begin(), handle.end(), expected.begin() + (thread_output + output - extra));
+        std::copy(handle.begin(), handle.end(), expected.begin() + (child_self + output - extra));
+        require(memory.read(child_fs + worker, slot) == cpu::CopyResult::ok && slot == handle &&
+                memory.read(release_rsp + worker, slot) == cpu::CopyResult::ok &&
+                std::bit_cast<uint64_t>(slot) == release_return &&
+                memory.read(release_rsp + worker + 8, slot) == cpu::CopyResult::ok &&
+                std::bit_cast<uint64_t>(slot) == child_rsp + worker &&
+                memory.read(child_stack + worker, slot) == cpu::CopyResult::ok &&
+                memory.read(child_stack + worker - 8, slot) == cpu::CopyResult::unmapped,
+                "wrong child TLS, release frame, initial stack or guard");
+    }
+    std::array<uint8_t, 2> code{};
     require(memory.read(thread_vtable, slot) == cpu::CopyResult::ok &&
             std::bit_cast<uint64_t>(slot) == child_entry &&
             memory.read(child_entry, code) == cpu::CopyResult::ok &&
-            code == std::array<uint8_t, 3>{0x54, 0x64, 0x48} &&
+            code == std::array<uint8_t, 2>{0x54, 0xe8} &&
             memory.write(thread_vtable, slot) == cpu::CopyResult::protected_access &&
             memory.write(child_entry, code) == cpu::CopyResult::protected_access,
             "wrong thread pad vtable or mutable child entry");
