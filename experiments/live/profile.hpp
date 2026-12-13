@@ -25,6 +25,7 @@
 #include "services/save_stat.hpp"
 #include "services/format.hpp"
 #include "services/strings.hpp"
+#include "services/compare.hpp"
 
 namespace ps5::runtime::live_profile {
 inline constexpr uint64_t page = 4096, object = 0x61000000, guard = object + page;
@@ -139,6 +140,8 @@ inline constexpr std::array adapters{
             user_trap + 86, services::video_attribute_binding},
     Adapter{Through::video_buffers, "libSceVideoOut", services::video_buffers_nid,
             user_trap + 88, services::video_buffers_binding},
+    Adapter{Through::first_name, "libc", services::strcmp_nid,
+            user_trap + 90, services::strcmp_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {
