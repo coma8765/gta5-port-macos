@@ -1,4 +1,4 @@
-#include "macos/guest_tiles.hpp"
+#include "macos/guest_surface.hpp"
 
 #include <algorithm>
 #include <string_view>
@@ -71,6 +71,10 @@ int main() {
     source[last + 0x4e00] = 0xff; // (3712, 2160)
     source[last + 0xf0fc] = 0xff; // (3839, 2175)
     source.back() = 0xff;
-    if (detile_rgba8(frame) != expected)
+    const GuestSurface detached(frame);
+    std::fill(source.begin(), source.end(), 0);
+    const auto linear = detached.frame();
+    if (linear.format != PixelFormat::rgba8 || linear.width != 3840 || linear.height != 2160 ||
+        linear.pitch_bytes != 15360 || !std::ranges::equal(linear.pixels, expected))
         throw std::runtime_error("incorrect RGBA bytes, tile addressing or padding");
 }

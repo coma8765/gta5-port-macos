@@ -1,12 +1,13 @@
 #pragma once
 
+#include "macos/guest_tiles.hpp"
 #include "macos/guest_window.hpp"
 #include "ps5/cpu.hpp"
 
 #include <vector>
 
 namespace ps5::macos {
-// For a completed linear render target only. Buffer registration and flip
+// For a completed render target only. Buffer registration and flip
 // ordering remain the caller's responsibility. Capture while the guest is
 // paused so no live guest pointer crosses into AppKit or Metal.
 class GuestSurface {
@@ -29,6 +30,12 @@ public:
                 throw std::runtime_error("guest_surface_read_denied");
         }
     }
+
+    // A tiled snapshot must include all physical tiles, even the rows
+    // outside the visible region. Present only the decoded visible rows.
+    explicit GuestSurface(const TiledFrame& frame)
+        : width_(frame.width), height_(frame.height), format_(PixelFormat::rgba8),
+          pixels_(detile_rgba8(frame)) {}
 
     LinearFrame frame() const & { return {width_, height_, width_ * 4, format_, pixels_}; }
     LinearFrame frame() const && = delete;
