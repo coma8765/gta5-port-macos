@@ -151,6 +151,8 @@ inline constexpr std::array adapters{
             user_trap + 94, services::counter_frequency_binding},
     Adapter{Through::system_status, "libSceSystemService", services::system_status_nid,
             user_trap + 96, services::system_status_binding},
+    Adapter{Through::operator_new, "libc", services::operator_new_nid,
+            user_trap + 98, services::operator_new_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

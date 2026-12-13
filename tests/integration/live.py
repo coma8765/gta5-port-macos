@@ -74,6 +74,7 @@ DEFERRED = {
     "--prepare-resource-tables": 348,
     "--prepare-callback-allocation": 348,
     "--prepare-application-storage": 348,
+    "--prepare-operator-new": 347,
 }
 
 

@@ -16,6 +16,7 @@ inline constexpr uint64_t shader_code = shader_header + 65536;
 
 inline constexpr uint64_t resource_workspace = services::Heap::base + 0x11430;
 inline constexpr uint64_t application_storage = resource_workspace + 1804320;
+inline constexpr uint64_t first_worker_data = application_storage + 4634048;
 inline constexpr uint64_t resource_table = 0x2272580 + 680;
 inline constexpr uint64_t resource_bytes = 256 * 7048;
 inline constexpr uint64_t second_table = resource_table + 1806212;
@@ -341,6 +342,9 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
         if (through >= Through::application_storage)
             calls.push_back({Service::bulk_zero, service_base + 2, bias + 0x15f573, frame + 104,
                              application_storage, 0, 4634048});
+        if (through >= Through::operator_new)
+            calls.push_back({Service::operator_new, activate(Through::operator_new, 0x2253288, "fJnpuVVBbKk#D#E"),
+                             bias + 0x168259, frame - 88, 0, 0, 16});
     }
 }
 
@@ -437,6 +441,10 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::operator_new:
+        return next("libc.prx", "dGYo9mE8K2A#D#E", 0x2253290, 0x16831d, frame - 200) &&
+               r.rdi == frame - 88 && result.allocation == first_worker_data &&
+               read(first_worker_data, uint32_t{}) && read(first_worker_data + 8, bias + 0x159540);
     case Through::application_storage:
         return next("libc.prx", "fJnpuVVBbKk#D#E", 0x2253288, 0x168259, frame - 88) &&
                r.rdi == 16 && result.allocation == application_storage &&
