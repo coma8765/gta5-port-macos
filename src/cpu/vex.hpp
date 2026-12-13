@@ -1,6 +1,6 @@
 #pragma once
 
-#include "vector.hpp"
+#include "bmi.hpp"
 
 #include <array>
 #include <cfenv>
@@ -49,6 +49,7 @@ inline VectorStep correct_vex(uc_engine* uc, auto& memory, uint64_t pc, uint32_t
         if (!correct_divide(uc, pc, op)) return {0, {}, "unsupported_vdivss"};
         return delegate;
     }
+    if (op[0] == 0xc4 && op[3] == 0xf7) return bmi_step(uc, memory, pc, size);
     return vector_step(uc, memory, pc, size);
 }
 }
