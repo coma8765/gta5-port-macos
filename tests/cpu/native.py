@@ -1423,6 +1423,81 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov $0x620025f0, %edi
             .org 0x1eb0, 0x90
             call driver_tail
+            cmp $0x8a6c9018, %eax
+            jne fail
+            mov $0x62002b40, %edi
+            .org 0x1ed0, 0x90
+            call length_tail
+            cmp $0x8a6c9018, %eax
+            jne fail
+            mov $0x62002b60, %edi
+            xor %esi, %esi
+            mov $64, %edx
+            .org 0x1ef0, 0x90
+            call FillServiceXXXX@PLT
+            cmp $0x62002b60, %rax
+            jne fail
+            mov $65536, %edi
+            mov $65536, %esi
+            mov $12, %edx
+            mov %rsp, %rcx
+            .org 0x1f20, 0x90
+            call KernelDirectXXX@PLT
+            test %eax, %eax
+            jne fail
+            cmpq $0x4660000, (%rsp)
+            jne fail
+            mov $0x62002bc0, %edi
+            mov $32, %esi
+            mov $0x620017a0, %edx
+            mov $8, %ecx
+            mov $64, %r8d
+            xor %eax, %eax
+            .org 0x1f60, 0x90
+            call DirectLabelXXXX@PLT
+            cmp $13, %eax
+            jne fail
+            mov $0x62002bf0, %edi
+            mov $65536, %esi
+            mov $50, %edx
+            xor %ecx, %ecx
+            mov (%rsp), %r8
+            mov $65536, %r9d
+            movq $0x62002bc0, (%rsp)
+            .org 0x1fa0, 0x90
+            call DirectMapXXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            cmpq $0x56660000, 0x62002bf0
+            jne fail
+            mov $0x62002c10, %edi
+            xor %esi, %esi
+            mov $8, %edx
+            .org 0x1fd0, 0x90
+            call FillServiceXXXX@PLT
+            mov $0x62002c40, %edi
+            xor %esi, %esi
+            mov $264, %edx
+            .org 0x1ff0, 0x90
+            call FillServiceXXXX@PLT
+            cmp $0x62002c40, %rax
+            jne fail
+            cmpb $0, (%rax)
+            jne fail
+            cmpb $0, 263(%rax)
+            jne fail
+            movb $0x31, (%rax)
+            movb $0x75, 263(%rax)
+            mov 0x62002bf0, %rdi
+            mov %rax, %rsi
+            mov $264, %edx
+            .org 0x2040, 0x90
+            call CopyServiceXXXX@PLT
+            lea 512(%rax), %rdi
+            mov $0x62002b60, %esi
+            mov $40, %edx
+            .org 0x2060, 0x90
+            call CopyServiceXXXX@PLT
         .endif
         .endif
         .endif
