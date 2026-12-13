@@ -66,7 +66,8 @@ enum class Mode {
     reverb_setup, reverb_copy, reverb_params, reverb_run, bad_reverb_event,
     mastering_copy, mastering_query, mastering_allocate, mastering_create, mastering_voices,
     first_route, first_play, all_routes,
-    first_master_setup, master_setups, first_output, first_master_play, all_outputs
+    first_master_setup, master_setups, first_output, first_master_play, all_outputs,
+    attr_init, attr_stack, thread_create, attr_destroy
 };
 
 namespace submixer {
@@ -657,7 +658,87 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 }
 }
 
+namespace threading {
+constexpr uint64_t slot = outputs::attribute, thread = scratch + 0xe10, name = scratch + 0xe40;
+constexpr uint64_t entry = 0x802a78, zero_target = scratch + 0xe80;
+constexpr std::array<PlatformCall, 4> calls{{
+    {Service::attr_init, first + 76, 0x802a85, 0x7ffeff88, slot},
+    {Service::attr_stack, first + 78, 0x802ab5, 0x7ffeff88, slot, 0, 262144},
+    {Service::thread_create, first + 80, 0x802af5, 0x7ffeff88, thread, slot, entry, name},
+    {Service::attr_destroy, first + 82, 0x802b25, 0x7ffeff88, slot},
+}};
+
+unsigned returns(Mode mode) {
+    switch (mode) {
+    case Mode::attr_init: return 1;
+    case Mode::attr_stack: return 2;
+    case Mode::thread_create: return 3;
+    case Mode::attr_destroy: return 4;
+    default: return 0;
+    }
+}
+
+void bind_services(unsigned count, loader::NativeDependency& kernel) {
+    constexpr std::array ids{"nsYoNRywwNg", "UTXzJbWhhTE", "6UgtwV+0zb4", "62KCwEMmzcM"};
+    for (unsigned i = 0; i < count; ++i)
+        kernel.exports.push_back({ids[i], loader::SymbolKind::function, calls[i].trap_pc});
+}
+
+void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sites) {
+    std::array<uint8_t, 112> guard;
+    guard.fill(0xa5);
+    engine.write(slot - 8, std::span(guard).first(48));
+    engine.write(name, std::array<uint8_t, 7>{'w','o','r','k','e','r',0});
+    engine.write(zero_target, guard);
+    for (unsigned i = 0; i < count; ++i) {
+        engine.write(calls[i].trap_pc + 1, std::array<uint8_t, 1>{0xc3});
+        sites.push_back(calls[i]);
+    }
+}
+
+void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    constexpr uint64_t guard = 0xa5a5a5a5a5a5a5a5ull;
+    constexpr uint32_t eagain = 0x80020023;
+    const bool attempted = returns(mode) >= 3, destroyed = mode == Mode::attr_destroy;
+    // Both sides of the attribute and the unused thread output stay guarded.
+    // The guest stores only the four-byte create status before destroying the attribute.
+    const std::array<uint64_t, 6> expected{guard, destroyed ? 0u : 1u, guard, guard, guard,
+                                           attempted ? 0xa5a5a5a500000000ull | eagain : guard};
+    std::array<uint8_t, 48> actual{};
+    require(result.thread_status.has_value() == attempted && (!attempted || result.thread_status == eagain) &&
+            memory.read(slot - 8, actual) == cpu::CopyResult::ok &&
+            actual == std::bit_cast<decltype(actual)>(expected), "wrong thread status or output extent");
+    const auto& regs = result.exit.state;
+    require(result.voice_returns == 9 && result.voice_controls == 19 && result.play_events == 9 &&
+            result.exit.reason == cpu::Reason::service && result.target_identity &&
+            regs.rip == result.exit.trap_pc + 1, "wrong thread service frame");
+    if (destroyed) {
+        std::array<uint8_t, 112> destination{};
+        require(result.reason == "service_boundary" && result.target == "8zTFvBIAIN8#D#E" &&
+                result.target_identity->module == "libc.prx" && result.exit.trap_pc == fill_pc &&
+                result.return_pc == 0x802b55 && regs.rax == 0 && regs.rdi == zero_target &&
+                regs.rsi == 0 && regs.rdx == 112 && memory.read(zero_target, destination) == cpu::CopyResult::ok &&
+                std::ranges::all_of(destination, [](auto b) { return b == 0xa5; }), "wrong post-thread memset");
+        return;
+    }
+    require(result.reason == "unresolved_call" && result.target_identity->module == "libkernel.prx" &&
+            result.exit.trap_pc == lazy, "wrong deferred kernel boundary");
+    if (mode == Mode::attr_init) {
+        require(result.target == "UTXzJbWhhTE#C#D" && result.return_pc == 0x802ab5 &&
+                regs.rax == 0 && regs.rdi == slot && regs.rsi == 262144, "wrong stack request");
+    } else if (mode == Mode::attr_stack) {
+        require(result.target == "6UgtwV+0zb4#C#D" && result.return_pc == 0x802af5 &&
+                regs.rax == 0 && regs.rdi == thread && regs.rsi == slot && regs.rdx == entry &&
+                regs.rcx == 0 && regs.r8 == name, "wrong create arguments");
+    } else {
+        require(result.target == "62KCwEMmzcM#C#D" && result.return_pc == 0x802b25 &&
+                regs.rax == eagain && regs.rdi == slot, "wrong attribute destroy boundary");
+    }
+}
+}
+
 void verify_sampler(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    if (threading::returns(mode)) return threading::verify(mode, result, memory);
     if (outputs::returns(mode)) return outputs::verify(mode, result, memory);
     if (mastering::returns(mode)) return mastering::verify(mode, result, memory);
     if (reverb::returns(mode)) return reverb::verify(mode, result, memory);
@@ -784,7 +865,9 @@ void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const auto output_calls = outputs::returns(mode);
+    const auto thread_calls = threading::returns(mode);
+    const auto output_mode = thread_calls ? Mode::all_outputs : mode;
+    const auto output_calls = outputs::returns(output_mode) + thread_calls;
     const auto mastering_mode = output_calls ? Mode::all_routes : mode;
     const auto mastering_calls = mastering::returns(mastering_mode);
     const auto reverb_mode = mastering_calls ? Mode::reverb_run : mode;
@@ -897,12 +980,13 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                                                                     reverb::run_pc});
         options.native_dependencies.push_back({"libkernel.prx", "libkernel", "libkernel",
             0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
+        threading::bind_services(thread_calls, options.native_dependencies.back());
     }
     auto plan = loader::plan_typed("eboot.bin", read, options);
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 22 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 25 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -1110,7 +1194,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (submixer_calls) submixer::prepare(submixer_mode, *engine, startup.main_call->calls);
     if (reverb_calls) reverb::prepare(reverb_mode, *engine, startup.main_call->calls);
     if (mastering_calls) mastering::prepare(mastering_mode, *engine, startup.main_call->calls);
-    if (output_calls) outputs::prepare(mode, *engine, startup.main_call->calls);
+    if (output_calls) outputs::prepare(output_mode, *engine, startup.main_call->calls);
+    if (thread_calls) threading::prepare(thread_calls, *engine, startup.main_call->calls);
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -1494,6 +1579,10 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::first_output);
         check(bytes, Mode::first_master_play);
         check(bytes, Mode::all_outputs);
+        check(bytes, Mode::attr_init);
+        check(bytes, Mode::attr_stack);
+        check(bytes, Mode::thread_create);
+        check(bytes, Mode::attr_destroy);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);

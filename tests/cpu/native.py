@@ -53,7 +53,10 @@ def native_imports(data, intent, video, user, pad):
                         (b"GetVoiceHandleX", b"MwmHz8pAdAo#G#H"),
                         (b"VoiceControlXXX", b"uu94irFOGpA#G#H"),
                         (b"VoiceRunXXXXXXX", b"AbYvTOZ8Pts#G#H"),
-                        (b"PthreadAttrInit", b"nsYoNRywwNg#C#D")):
+                        (b"PthreadAttrInit", b"nsYoNRywwNg#C#D"),
+                        (b"ThreadStackSize", b"UTXzJbWhhTE#C#D"),
+                        (b"ThreadCreateXXX", b"6UgtwV+0zb4#C#D"),
+                        (b"ThreadDestroyXX", b"62KCwEMmzcM#C#D")):
         data = data.replace(symbol, nid)
     return data
 
@@ -567,8 +570,45 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             cmp $3, %r12d
             jb master_output
             mov $0x62000e00, %edi
+            jmp attr_call
+            .org 0xa78, 0x90
+        worker_entry:
+            ud2
+        attr_call:
             .org 0xa80, 0x90
             call PthreadAttrInit@PLT
+            test %eax, %eax
+            jne fail
+            mov $0x62000e00, %edi
+            cmpq $1, (%rdi)
+            jne fail
+            mov $262144, %esi
+            .org 0xab0, 0x90
+            call ThreadStackSize@PLT
+            test %eax, %eax
+            jne fail
+            mov $0x62000e10, %edi
+            mov $0x62000e00, %esi
+            lea worker_entry(%rip), %rdx
+            xor %ecx, %ecx
+            mov $0x62000e40, %r8d
+            .org 0xaf0, 0x90
+            call ThreadCreateXXX@PLT
+            mov %eax, 0x62000e20
+            cmp $0x80020023, %eax
+            jne fail
+            mov $0x62000e00, %edi
+            .org 0xb20, 0x90
+            call ThreadDestroyXX@PLT
+            test %eax, %eax
+            jne fail
+            cmpq $0, 0x62000e00
+            jne fail
+            mov $0x62000e80, %edi
+            xor %esi, %esi
+            mov $112, %edx
+            .org 0xb50, 0x90
+            call FillServiceXXXX@PLT
         .endif
         .endif
         .endif
