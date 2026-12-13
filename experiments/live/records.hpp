@@ -11,6 +11,9 @@ inline constexpr uint64_t stream_offset = first_color_offset + 2 * surface_size;
 inline constexpr uint64_t stream_size = 38 * 65536;
 inline constexpr uint64_t static_address = services::DirectMemory::base + stream_offset + stream_size;
 
+inline constexpr uint64_t shader_header = static_address + 65536;
+inline constexpr uint64_t shader_code = shader_header + 65536;
+
 inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t bias,
                     uint64_t frame, auto activate) {
     const auto save = bias + 0x2d77670;
@@ -246,6 +249,22 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
             for (unsigned pass = 0; pass < 2; ++pass)
                 for (auto offset : {0, 1, 14}) check_name(offset, 0x21f3efe);
         }
+        auto upload = [&](uint64_t ret, uint64_t dst, uint64_t src, uint64_t size) {
+            calls.push_back({Service::direct_allocate, user_trap + 76, bias + 0x1a105, allocation - 136,
+                             allocation - 56, 65536, 65536});
+            calls.push_back({Service::direct_label, user_trap + 78, bias + 0x1a14f, allocation - 136,
+                             allocation - 48, bias + 0x21f1df1, 32});
+            calls.push_back({Service::direct_map, user_trap + 80, bias + 0x1a173, allocation - 136,
+                             allocation - 64, 65536, 65536, allocation - 48});
+            calls.push_back({Service::copy, user_trap + 10, bias + ret, frame - 920, dst, bias + src, size});
+        };
+        if (through >= Through::shader_header) {
+            upload(0x1b0a2, shader_header, 0x1c83a20, 0x178);
+            check_name(0, 0x21f13f2);
+            check_name(1, 0x21f13f2);
+        }
+        if (through >= Through::shader_code)
+            upload(0x1b101, shader_code, 0x1c83700, 0x320);
     }
 }
 
@@ -334,6 +353,22 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::shader_header:
+    case Through::shader_code: {
+        std::array<uint8_t, 0x178> header{};
+        if (!engine.gpu_readable(shader_header, 65536) || !read(frame - 848, shader_header) ||
+            memory.read(bias + 0x1c83a20, header) != cpu::CopyResult::ok || !read(shader_header, header))
+            return false;
+        if (through == Through::shader_header)
+            return next("libkernel.prx", "B+vc2AO2Zrc#C#D", 0x2252770, 0x1a105, frame - 1064) &&
+                   r.rdi == 65536 && r.rsi == 65536 && r.rdx == 12 && r.rcx == frame - 984 &&
+                   read(frame - 856, uint64_t{0x320});
+        std::array<uint8_t, 0x320> code{};
+        return next("libSceAgc.prx", "f3dg2CSgRKY#B#C", 0x2252e28, 0x1b122, frame - 920) &&
+               r.rdi == graphics + 11424 && r.rsi == shader_header && r.rdx == shader_code &&
+               engine.gpu_readable(shader_code, 65536) && read(frame - 864, shader_code) &&
+               memory.read(bias + 0x1c83700, code) == cpu::CopyResult::ok && read(shader_code, code);
+    }
     case Through::first_name:
         return next("libc.prx", "Ovb2dSJOAuE#D#E", 0x2252918, 0x1c580, frame - 1096) &&
                r.rdi == bias + 0x1c83f98 && r.rsi == bias + 0x21f13f2;
