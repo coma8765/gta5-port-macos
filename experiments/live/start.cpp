@@ -110,6 +110,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     prep.check();
     const auto through = [&] {
         switch (mode) {
+        case LiveMode::sampler_query: return Through::sampler_query;
+        case LiveMode::sampler_allocate: return Through::sampler_allocate;
+        case LiveMode::prepare_sampler: case LiveMode::sampler_create: return Through::sampler_create;
         case LiveMode::prepare_allocate: case LiveMode::allocate: return Through::allocate;
         case LiveMode::prepare_create: case LiveMode::ngs2_create: return Through::ngs2_create;
         case LiveMode::prepare_module: case LiveMode::sysmodule: return Through::sysmodule;
@@ -137,7 +140,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool query = through >= Through::ngs2_query;
     const bool allocate = through >= Through::allocate;
     const bool create = through >= Through::ngs2_create;
-    const unsigned extra = pad + initial + opened + info + copy + module + query + create;
+    const bool sampler = through >= Through::sampler_query;
+    const bool sampler_alloc = through >= Through::sampler_allocate;
+    const bool sampler_create = through >= Through::sampler_create;
+    const unsigned extra = pad + initial + opened + info + copy + module + query + create + sampler + sampler_create;
     const bool user = through >= Through::user_service;
     const bool video = through >= Through::video_out;
     const bool intent = through >= Through::game_intent;
@@ -286,7 +292,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                 if (user) {
                     const auto sp = inner_frame - 48 - 8;
                     auto activate = [&](Through step, uint64_t offset, std::string_view symbol) {
-                        const auto& adapter = adapters.at(unsigned(step) - unsigned(Through::user_service));
+                        auto entry = std::ranges::find(adapters, step, &Adapter::since);
+                        require(entry != adapters.end(), "missing_platform_adapter");
+                        const auto& adapter = *entry;
                         const auto pc = adapter.trap;
                         const auto slot = startup.targets.find(pc);
                         require(adapter.since == step && slot != startup.targets.end() &&
@@ -324,6 +332,14 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                     if (create) calls.push_back({Service::ngs2_create,
                         activate(Through::ngs2_create, 0x22527b8, "koBbCMvOKWw#G#H"), image.bias + 0x16a4a,
                         audio_sp, image.bias + 0x2272500, inner_frame - 72});
+                    if (sampler) calls.push_back({Service::rack_query,
+                        activate(Through::sampler_query, 0x22527c0, "0eFLVCfWVds#G#H"), image.bias + 0x16a74,
+                        audio_sp, inner_frame - 72, services::Ngs2::sampler_id});
+                    if (sampler_alloc) calls.push_back({Service::allocate, allocation_trap, image.bias + 0x16a95,
+                        audio_sp, 0, 0, services::Ngs2::sampler_buffer_size});
+                    if (sampler_create) calls.push_back({Service::rack_create,
+                        activate(Through::sampler_create, 0x22527c8, "cLV4aiT9JpA#G#H"), image.bias + 0x16ad0,
+                        audio_sp, image.bias + 0x2272508, inner_frame - 72, services::Ngs2::sampler_id});
                 }
             }
         }
@@ -344,14 +360,15 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         expected.front() = expected.size();
         report.verified = result.dt_init_returned && result.main_entered &&
             result.constructors_returned == startup.dt_init->targets.size() &&
+            result.sampler_queried == sampler && result.sampler_handle.has_value() == sampler_create &&
             result.allocation.has_value() == allocate && result.ngs2_handle.has_value() == create &&
             result.ngs2_loaded == module && result.ngs2_queried == query &&
             result.pad_info_returned == info && result.copied == copy &&
             result.pad_initialized == pad && result.initial_user.has_value() == initial &&
             result.pad_handle.has_value() == opened &&
             result.game_intent_returned == intent && result.user_service_priority.has_value() == user &&
-            result.main_services == unsigned(2 + intent + 2 * video + user + extra + allocate) &&
-            result.reason == (query && !allocate ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
+            result.main_services == unsigned(2 + intent + 2 * video + user + startup.main_call->calls.size()) &&
+            result.reason == ((query && !allocate) || (sampler && !sampler_alloc) || sampler_create ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
             regs.rip == trap->first + 1 && result.video_out_handle.has_value() == video &&
             engine->memory().read(frame - 48, params) == cpu::CopyResult::ok && params == expected;
         if (report.verified && intent) {
@@ -392,11 +409,40 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             }
             if (copy) {
                 std::array<uint8_t, 152> source{}, destination{};
-                report.verified = report.verified && regs.rsp == inner_frame - 752 - 8 &&
+                report.verified = report.verified && regs.rsp == inner_frame - 752 - 8 - (sampler_create ? 32 : 0) &&
                     engine->memory().read(inner_frame + 512, source) == cpu::CopyResult::ok &&
                     engine->memory().read(bias + 0x2272600, destination) == cpu::CopyResult::ok &&
                     destination == source;
-                if (allocate) {
+                if (sampler) {
+                    constexpr auto size = services::Ngs2::sampler_buffer_size;
+                    constexpr auto workspace = services::Heap::base + 0x100a0;
+                    std::array<uint8_t, 56> buffer{};
+                    const std::array<uint64_t, 7> layout{sampler_alloc ? workspace : 0, size};
+                    auto handle = [&](uint64_t address, uint64_t expected_handle) {
+                        std::array<uint8_t, 8> data{};
+                        return engine->memory().read(address, data) == cpu::CopyResult::ok &&
+                            std::bit_cast<uint64_t>(data) == expected_handle;
+                    };
+                    report.verified = report.verified && result.ngs2_handle == 1 && handle(bias + 0x2272500, 1) &&
+                        result.allocation == (sampler_alloc ? workspace : services::Heap::base) &&
+                        engine->memory().read(inner_frame - 72, buffer) == cpu::CopyResult::ok &&
+                        std::bit_cast<std::array<uint64_t, 7>>(buffer) == layout && word(inner_frame - 708, 0);
+                    if (sampler_create) {
+                        report.verified = report.verified && result.sampler_handle == 2 && handle(bias + 0x2272508, 2) &&
+                            regs.rdi == inner_frame - 272 && regs.rsi == bias + 0x21f42b0 && regs.rdx == 200 &&
+                            result.slot == bias + 0x2252680 && services::memcpy_binding(*trap->second, trap->first) &&
+                            result.target == "Q3VBxCXhUHs#D#E" && result.return_pc == bias + 0x17268;
+                    } else if (sampler_alloc) {
+                        report.verified = report.verified && regs.rdi == 1 && regs.rsi == 4096 && !regs.rdx &&
+                            regs.rcx == inner_frame - 72 && regs.r8 == bias + 0x2272508 &&
+                            result.slot == bias + 0x22527c8 && trap->second->required.module == "libSceNgs2.prx" &&
+                            result.target == "cLV4aiT9JpA#G#H" && result.return_pc == bias + 0x16ad0;
+                    } else {
+                        report.verified = report.verified && regs.rdi == size && result.slot == bias + 0x2252690 &&
+                            services::malloc_binding(*trap->second, allocation_trap) &&
+                            result.target == "gQX+4GDQjpM#D#E" && result.return_pc == bias + 0x16a95;
+                    }
+                } else if (allocate) {
                     std::array<uint8_t, 56> buffer{};
                     constexpr std::array<uint64_t, 7> layout{services::Heap::base, services::Ngs2::system_buffer_size};
                     report.verified = report.verified && result.allocation == services::Heap::base &&
@@ -531,7 +577,30 @@ LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limit
             require(before == "17d74b91f326a9e84ceb98f1d71020940da658ae3e545663508fb701498cfce3",
                     "unsupported_source");
             auto tree = content::image_tree(std::move(image));
-            attempt(report, *tree, mode, prep);
+            // A grouped checkpoint verifies each shorter prefix in a fresh
+            // session before advancing. The whole operation shares the same
+            // pinned image, dispatch allowance and absolute deadline.
+            auto remaining = limits;
+            if (mode == LiveMode::sampler_create || mode == LiveMode::sampler_allocate) {
+                for (auto prefix : {LiveMode::sampler_query, LiveMode::sampler_allocate}) {
+                    if (mode == prefix) break;
+                    LiveReport previous;
+                    attempt(previous, *tree, prefix, {remaining, prep.deadline});
+                    if (!previous.verified) {
+                        previous.verified_prefixes = report.verified_prefixes;
+                        previous.prefix_dispatches = report.prefix_dispatches;
+                        report = std::move(previous);
+                        break;
+                    }
+                    require(previous.result.dispatches < remaining.max_dispatches, "dispatch_limit");
+                    remaining.max_dispatches -= previous.result.dispatches;
+                    report.prefix_dispatches += previous.result.dispatches;
+                    ++report.verified_prefixes;
+                    prep.check();
+                }
+            }
+            if (report.result.reason.empty())
+                attempt(report, *tree, mode, {remaining, prep.deadline});
         } catch (const std::exception& error) {
             result.reason = error.what();
         }

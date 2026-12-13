@@ -56,6 +56,8 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         result.init_env_returned = session.init_env_returned();
         result.allocation = session.allocation();
         result.ngs2_handle = session.ngs2_handle();
+        result.sampler_handle = session.sampler_handle();
+        result.sampler_queried = session.sampler_queried();
         result.ngs2_loaded = session.ngs2_loaded();
         result.ngs2_queried = session.ngs2_queried();
         result.pad_info_returned = session.pad_info_returned();

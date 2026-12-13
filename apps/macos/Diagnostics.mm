@@ -18,12 +18,14 @@ NSString *startupDescription(NSString *launchFlag) {
     if ([launchFlag isEqual:@"--execute-ngs2-query"]) return @"Return the workspace size and stop before allocation.";
     if ([launchFlag isEqual:@"--execute-allocate"]) return @"Allocate the workspace on the guest heap and stop before system creation.";
     if ([launchFlag isEqual:@"--execute-ngs2-create"]) return @"Create a silent system and stop at the sampler query.";
+    if ([launchFlag isEqual:@"--execute-sampler"]) return @"Verify the sampler workspace and create a silent rack.";
     return @"Run to the selected startup boundary.";
 }
 
 // Report only observed progress, even if the selected mode aimed further.
 static NSString *progress(NSDictionary *report) {
     if (![report[@"executed"] isEqual:@YES]) return nil;
+    if ([report[@"sampler_handle"] isKindOfClass:NSNumber.class]) return @"Silent sampler created";
     if ([report[@"ngs2_handle"] isKindOfClass:NSNumber.class]) return @"Silent system created";
     if ([report[@"allocation"] isKindOfClass:NSNumber.class]) return @"Guest workspace allocated";
     if ([report[@"ngs2_queried"] isEqual:@YES]) return @"Workspace size returned";
@@ -71,7 +73,7 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
                             @"callbacks_returned", @"dt_init_entered", @"dt_init_returned",
                             @"constructors_returned", @"constructor_services",
                             @"main_entered", @"main_services", @"game_intent_returned", @"video_out_handle", @"user_service_priority",
-                            @"pad_initialized", @"initial_user", @"pad_handle", @"pad_info_returned", @"copied", @"ngs2_loaded", @"ngs2_queried", @"allocation", @"ngs2_handle", @"provider", @"slot",
+                            @"pad_initialized", @"initial_user", @"pad_handle", @"pad_info_returned", @"copied", @"ngs2_loaded", @"ngs2_queried", @"allocation", @"ngs2_handle", @"sampler_handle", @"verified_prefixes", @"prefix_dispatches", @"provider", @"slot",
                             @"dispatch_count", @"elapsed_us",
                             @"relative", @"eager", @"plt", @"deferred", @"source_unchanged"]) {
         id value = report[key];

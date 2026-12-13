@@ -23,7 +23,8 @@ inline constexpr uint64_t video_trap = intent_trap + 2;
 inline constexpr uint64_t user_trap = video_trap + 2;
 
 // Each extension includes all earlier startup imports.
-enum class Through { first_call, callbacks, constructors, game_intent, video_out, user_service, pad_init, initial_user, pad_open, pad_info, copy, sysmodule, ngs2_query, allocate, ngs2_create };
+enum class Through { first_call, callbacks, constructors, game_intent, video_out, user_service, pad_init, initial_user, pad_open, pad_info, copy, sysmodule, ngs2_query, allocate, ngs2_create,
+                     sampler_query, sampler_allocate, sampler_create };
 
 // Only for the existing 0x209, module 257/library 1 dependencies below.
 // Unlisted functions stay on the deferred diagnostic path.
@@ -55,16 +56,18 @@ inline constexpr std::array adapters{
     Adapter{Through::allocate, "libc", services::malloc_nid, allocation_trap, services::malloc_binding},
     Adapter{Through::ngs2_create, "libSceNgs2", services::ngs2_create_nid,
             user_trap + 18, services::ngs2_create_binding},
+    Adapter{Through::sampler_query, "libSceNgs2", services::ngs2_rack_query_nid,
+            user_trap + 20, services::ngs2_rack_query_binding},
+    Adapter{Through::sampler_create, "libSceNgs2", services::ngs2_rack_create_nid,
+            user_trap + 22, services::ngs2_rack_create_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
-    unsigned next = unsigned(Through::user_service);
     for (const auto& a : entries) {
-        if (unsigned(a.since) != next++) return false;
         if (!a.matches || a.nid.size() != 11 || a.module.empty() ||
             a.trap < user_trap || a.trap >= callbacks - 1) return false;
         for (const auto& b : entries) {
             if (&a == &b) continue;
-            if ((a.module == b.module && a.nid == b.nid) ||
+            if (a.since == b.since || (a.module == b.module && a.nid == b.nid) ||
                 (a.trap <= b.trap + 1 && b.trap <= a.trap + 1)) return false;
         }
     }
