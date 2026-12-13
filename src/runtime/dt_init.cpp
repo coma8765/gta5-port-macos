@@ -129,8 +129,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     if (!init.address || init.return_pc != caller.rip + 5 || caller.rsp < 48 ||
         caller.rsp % 16 || !startup.constructors.empty() || !returned)
         throw std::runtime_error("invalid_dt_init_entry");
+    bool pending_boundary{};
     auto stopped = [&](uint64_t pc) {
-        event = dispatch(traps, pc);
+        if (!pending_boundary) event = dispatch(traps, pc);
+        pending_boundary = false;
         if (event.exit.reason != cpu::Reason::stopped) return false;
         if (event.exit.state.rip != pc || event.exit.state.fs != caller.fs)
             throw std::runtime_error("invalid_init_checkpoint");
@@ -156,7 +158,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
              (regs.rdi < init.text_begin || regs.rdi >= init.text_end)))
             throw std::runtime_error("invalid_constructor_call");
         if (fill && (ret != fill->return_pc || regs.rdi != fill->destination ||
-                     (value != 0 && value != 255) || regs.rsi != value ||
+                     regs.rsi != value ||
                      regs.rdx != fill->length)) throw std::runtime_error("unexpected_main_memset");
         if (cancel.stop_requested() || elapsed == max_ticks ||
             std::chrono::steady_clock::now() >= deadline) {
@@ -261,6 +263,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (stopped(main.return_pc)) throw std::runtime_error("missing_main_memset");
         if (site && (event.exit.trap_pc != site->trap_pc || event.exit.state.rsp != site->rsp))
             throw std::runtime_error("invalid_platform_call");
+        if (site && site->source != 0 && site->source != 255)
+            throw std::runtime_error("unexpected_main_memset");
         if (!serve(regs.rsp, &fill, site ? site->source : 0)) return false;
         ++main_services;
         return true;
@@ -579,6 +583,39 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return guest_threads.attr_destroy(engine.memory(), args.rdi);
             })) return event;
             break;
+        case Service::fill_run: {
+            // A variable count of adjacent memset calls from the same site.
+            // Every invocation must advance within a single bounded region.
+            if (!call.output || !call.length || call.length > 4096 ||
+                call.output > UINT64_MAX - call.length || call.source > UINT8_MAX ||
+                !call.options || call.options > call.length)
+                throw std::runtime_error("invalid_fill_run");
+            uint64_t cursor = call.output;
+            unsigned completed{};
+            for (;;) {
+                if (stopped(main.return_pc)) throw std::runtime_error("missing_main_memset");
+                const auto& a = event.exit.state;
+                if (event.exit.reason != cpu::Reason::service) return event;
+                if (event.exit.trap_pc != call.trap_pc || a.rsp != call.rsp ||
+                    stack_word(engine, a.rsp) != call.return_pc) {
+                    if (!completed) throw std::runtime_error("invalid_fill_run");
+                    // Leave the already dispatched next call to its own
+                    // handler, or report it as the final service boundary.
+                    pending_boundary = true;
+                    break;
+                }
+                if (a.rdi < cursor || a.rdi >= call.output + call.length ||
+                    a.rsi > call.source || !a.rdx || a.rdx > call.options ||
+                    a.rdx > call.output + call.length - a.rdi)
+                    throw std::runtime_error("invalid_fill_run");
+                const MainZeroFill fill{call.return_pc, a.rdi, a.rdx};
+                cursor = a.rdi + a.rdx;
+                if (!serve(regs.rsp, &fill, a.rsi)) return event;
+                if (completed++) ++repeated_fills;
+                ++main_services;
+            }
+            break;
+        }
         case Service::fill:
             if (!main_fill({call.return_pc, call.output, call.length}, &call)) return event;
             break;

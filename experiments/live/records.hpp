@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <zlib.h>
 #include "mastering.hpp"
 
 namespace ps5::runtime::live_profile {
@@ -394,6 +395,25 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
             calls.push_back({Service::allocate, allocation_trap, bias + 0x16a235, frame - 6200,
                              0, 0, scanline_bytes});
         }
+        if (through >= Through::image_inflate) {
+            // Each dynamic DEFLATE block builds a code-length table,
+            // followed by literal/length and distance tables.
+            auto table = [&](uint64_t address) {
+                calls.push_back({Service::fill, service_base + 2, bias + 0x19997a, frame - 9112,
+                                 frame - 9040, 0, 68});
+                calls.push_back({Service::fill, service_base + 2, bias + 0x19998d, frame - 9112,
+                                 address, 0, 1024});
+            };
+            for (unsigned i = 0; i < 3; ++i) {
+                calls.push_back({Service::fill, service_base + 2, bias + 0x199df5, frame - 8872,
+                                 frame - 8800, 0, 19});
+                table(frame - 8300);
+                calls.push_back({Service::fill_run, service_base + 2, bias + 0x19a075, frame - 8872,
+                                 frame - 8768, 15, 318, 138});
+                table(frame - 6052);
+                table(frame - 4032);
+            }
+        }
     }
 }
 
@@ -490,6 +510,19 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::image_inflate: {
+        if (!next("libc.prx", "tIhsqj0qsFE#D#E", 0x2252698, 0x193003, frame - 1992) ||
+            r.rdi != image_data || result.allocation != image_workspace ||
+            !read(frame - 1856, uint32_t{scanline_bytes})) return false;
+        // Check the guest's output independently. Never write reference
+        // pixels to the guest, to a display, or to the filesystem.
+        std::vector<uint8_t> compressed(112888), expected(scanline_bytes), actual(scanline_bytes);
+        uLongf size = expected.size();
+        return memory.read(bias + 0xb78800 + 62, compressed) == cpu::CopyResult::ok &&
+               uncompress(expected.data(), &size, compressed.data(), compressed.size()) == Z_OK &&
+               size == actual.size() && memory.read(image_workspace, actual) == cpu::CopyResult::ok &&
+               actual == expected;
+    }
     case Through::image_workspace:
         return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x199df5, frame - 8872) &&
                r.rdi == frame - 8800 && !r.rsi && r.rdx == 19 &&

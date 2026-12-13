@@ -85,6 +85,7 @@ DEFERRED = {
     "--prepare-image-header": 343,
     "--prepare-image-data": 342,
     "--prepare-image-workspace": 342,
+    "--prepare-image-inflate": 342,
 }
 
 
