@@ -222,7 +222,16 @@ public:
         return channels_.at(index);
     }
 
+    using ReverbParameters = std::array<uint8_t, 88>;
+    uint32_t reverb_input_channels() const { return reverb_inputs_; }
+    uint32_t reverb_output_channels() const { return reverb_outputs_; }
+    const std::optional<ReverbParameters>& reverb_parameters() const { return reverb_parameters_; }
+
     uint32_t voice_control(cpu::GuestMemory& memory, uint64_t handle, uint64_t command) {
+        if (const auto* rack = lookup_rack(reverb_handle); rack && handle == rack->first_voice) {
+            checked_voice(memory, checked_rack(memory, reverb_handle), 0);
+            return configure_reverb(memory, command);
+        }
         const auto& rack = checked_rack(memory, submixer_handle);
         if (handle < rack.first_voice || handle - rack.first_voice >= rack.voices)
             throw std::runtime_error("invalid_ngs2_voice");
@@ -245,6 +254,38 @@ public:
 
 private:
     std::array<uint32_t, submixer_voices> channels_{};
+    uint32_t reverb_inputs_{}, reverb_outputs_{};
+    std::optional<ReverbParameters> reverb_parameters_;
+
+    // AnyPS5 Ngs2Types.hpp:643-675, src/Voice.cpp:1229-1245. Store the
+    // terminal I3DL2 parameter block verbatim. No processing or rendering.
+    uint32_t configure_reverb(cpu::GuestMemory& memory, uint64_t command) {
+        std::array<uint8_t, 8> header{};
+        if (!command || command > UINT64_MAX - 8 ||
+            memory.read(command, header) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_command_unreadable");
+        const auto words = std::bit_cast<std::array<uint32_t, 2>>(header);
+        if (words == std::array<uint32_t, 2>{24, 0x20010000}) {
+            std::array<uint8_t, 16> payload{};
+            if (memory.read(command + 8, payload) != cpu::CopyResult::ok)
+                throw std::runtime_error("ngs2_command_unreadable");
+            const auto setup = std::bit_cast<std::array<uint32_t, 4>>(payload);
+            if (setup != std::array<uint32_t, 4>{2, 2, 0, 0})
+                throw std::runtime_error("unsupported_ngs2_voice_command");
+            reverb_inputs_ = setup[0];
+            reverb_outputs_ = setup[1];
+            reverb_parameters_.reset();
+        } else if (words == std::array<uint32_t, 2>{96, 0x20010001}) {
+            if (!reverb_inputs_) throw std::runtime_error("ngs2_reverb_not_configured");
+            ReverbParameters params{};
+            if (memory.read(command + 8, params) != cpu::CopyResult::ok)
+                throw std::runtime_error("ngs2_command_unreadable");
+            reverb_parameters_ = params;
+        } else {
+            throw std::runtime_error("unsupported_ngs2_voice_command");
+        }
+        return 0;
+    }
 
     static std::array<uint8_t, 8> checked_voice(cpu::GuestMemory& memory, const Rack& rack, uint64_t index) {
         const auto base = (rack.buffer.workspace + 7) & ~uint64_t{7};

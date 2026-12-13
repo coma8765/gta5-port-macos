@@ -301,7 +301,35 @@ void create_checks() {
     fails("invalid_ngs2_voice_index", [&] { system.voice_handle(mem, 4, 1, result); });
     fails("ngs2_rack_already_created", reverb);
     check(system.submixer_channels(4) == 2);
+    constexpr uint64_t setup = result + 100, params = result + 128;
+    put(setup, uint64_t{0x20010000} << 32 | 24);
+    put(setup + 8, uint64_t{2} << 32 | 2);
+    put(setup + 16, 0);
+    put(params, uint64_t{0x20010001} << 32 | 96);
+    for (unsigned i = 0; i != 88; ++i) mem.bytes[params + 8 + i] = i;
+    auto configure = [&] { return system.voice_control(mem, 0x3000, setup); };
+    auto apply = [&] { return system.voice_control(mem, 0x3000, params); };
+    fails("ngs2_reverb_not_configured", apply);
+    for (size_t i = 0; i != 24; ++i) {
+        mem.bytes[setup + i] ^= 1;
+        fails("unsupported_ngs2_voice_command", configure);
+        mem.bytes[setup + i] ^= 1;
+    }
+    check(system.reverb_input_channels() == 0 && !system.reverb_parameters());
+    const auto before_reverb = mem.bytes;
+    check(configure() == 0 && system.reverb_input_channels() == 2 && system.reverb_output_channels() == 2);
+    check(apply() == 0 && system.reverb_parameters() && before_reverb == mem.bytes);
+    const auto saved = *system.reverb_parameters();
+    mem.bytes[params + 8] = 99;
+    for (unsigned i = 0; i != 88; ++i) check(saved[i] == i);
+    const auto truncated = mem.bytes.size() - 95;
+    put(truncated, uint64_t{0x20010001} << 32 | 96);
+    fails("ngs2_command_unreadable", [&] { system.voice_control(mem, 0x3000, truncated); });
+    check(system.reverb_parameters() == saved);
+    check(configure() == 0 && !system.reverb_parameters());
+
     Ngs2 fresh;
+    check(!fresh.reverb_parameters() && fresh.reverb_output_channels() == 0);
     check(!fresh.lookup_rack(4));
     check(fresh.submixer_channels(0) == 0);
     fails("invalid_ngs2_rack", [&] { fresh.voice_control(mem, 0x2000, command); });
