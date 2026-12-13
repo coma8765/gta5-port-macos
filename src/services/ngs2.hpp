@@ -58,6 +58,13 @@ inline bool ngs2_voice_handle_binding(const loader::Binding& binding, uint64_t t
            runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_voice_handle_nid);
 }
 
+// sceNgs2VoiceControl(uintptr_t, const VoiceParamHeader*), ngs2.cpp:192-194,460.
+inline constexpr auto ngs2_voice_control_nid = "uu94irFOGpA";
+inline bool ngs2_voice_control_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_voice_control_nid);
+}
+
 class Ngs2 {
 public:
     // Silent workspace model. Reserve system metadata and 32 float channels
@@ -200,16 +207,48 @@ public:
                           uint64_t output) const {
         const auto& rack = checked_rack(memory, handle);
         if (index >= rack.voices) throw std::runtime_error("invalid_ngs2_voice_index");
+        const auto voice = checked_voice(memory, rack, index);
+        write_result(memory, output, voice);
+        return 0;
+    }
+
+    uint32_t submixer_channels(size_t index) const {
+        return channels_.at(index);
+    }
+
+    uint32_t voice_control(cpu::GuestMemory& memory, uint64_t handle, uint64_t command) {
+        const auto& rack = checked_rack(memory, submixer_handle);
+        if (handle < rack.first_voice || handle - rack.first_voice >= rack.voices)
+            throw std::runtime_error("invalid_ngs2_voice");
+        const auto index = handle - rack.first_voice;
+        checked_voice(memory, rack, index);
+
+        // AnyPS5 Ngs2Types.hpp at the revision above, lines 115,470-474,636-641.
+        // One terminal setup command. Record the I/O configuration without
+        // starting a voice, rendering samples or submitting audio.
+        std::array<uint8_t, 16> bytes{};
+        if (!command || memory.read(command, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_command_unreadable");
+        const auto words = std::bit_cast<std::array<uint32_t, 4>>(bytes);
+        // The first word packs uint16_t size and int16_t next (zero).
+        if (words != std::array<uint32_t, 4>{16, 0x20000000, 2, 0})
+            throw std::runtime_error("unsupported_ngs2_voice_command");
+        channels_[index] = words[2];
+        return 0;
+    }
+
+private:
+    std::array<uint32_t, submixer_voices> channels_{};
+
+    static std::array<uint8_t, 8> checked_voice(cpu::GuestMemory& memory, const Rack& rack, uint64_t index) {
         const auto base = (rack.buffer.workspace + 7) & ~uint64_t{7};
         std::array<uint8_t, 8> voice{};
         if (memory.read(base + 168 + 16 * index, voice) != cpu::CopyResult::ok ||
             std::bit_cast<uint64_t>(voice) != rack.first_voice + index)
             throw std::runtime_error("invalid_ngs2_voice_backing");
-        write_result(memory, output, voice);
-        return 0;
+        return voice;
     }
 
-private:
     const Rack& checked_rack(cpu::GuestMemory& memory, uint64_t handle) const {
         const auto* rack = lookup_rack(handle);
         if (!rack || !lookup(rack->owner)) throw std::runtime_error("invalid_ngs2_rack");
