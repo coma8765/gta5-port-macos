@@ -1666,6 +1666,7 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
         invalid_late_case:
             cmpb $5, 0x62001e20
             je thread_construct_args
+            ja fill_run_start
             jmp callback_begin
         recycle_allocation:
             mov $16, %edi
@@ -1695,7 +1696,32 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             jne fail
             movb $0x62, (%rax)
             movb $0x94, 112887(%rax)
-            jmp next_allocation
+        fill_run_start:
+            mov $1, %r12d
+            mov $0x62002f40, %r13d
+            mov $3, %r14d
+        fill_run_args:
+            mov %r13, %rdi
+            mov %r12d, %esi
+            mov %r14d, %edx
+            .org 0x2ab0, 0x90
+            call FillServiceXXXX@PLT
+            cmp %r13, %rax
+            jne fail
+            inc %r12d
+            cmp $3, %r12d
+            ja next_allocation
+            je fill_run_last
+            mov $0x62002f48, %r13d
+            mov $4, %r14d
+            cmpb $6, 0x62001e20
+            jne fill_run_args
+            mov $0x62002f5d, %r13d
+            jmp fill_run_args
+        fill_run_last:
+            mov $0x62002f5a, %r13d
+            mov $6, %r14d
+            jmp fill_run_args
         .endif
         .data
         marker: .long 0
