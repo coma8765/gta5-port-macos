@@ -164,8 +164,14 @@ class Unicorn final : public Engine {
             self.halt(Reason::cancelled, "deadline");
         else {
             self.started = true;
-            if ((size == 3 || size == 4) && !correct_vex(uc, self.checked, pc, size))
-                self.halt(Reason::fault, "unsupported_vdivss");
+            const auto step = correct_vex(uc, self.checked, pc, size);
+            if (step.next) {
+                if (uc_reg_write(uc, UC_X86_REG_RIP, &step.next) != UC_ERR_OK)
+                    self.halt(Reason::fault, "invalid_instruction");
+            } else if (step.detail) {
+                self.fault_address = step.fault;
+                self.halt(Reason::fault, step.detail);
+            }
         }
     }
 

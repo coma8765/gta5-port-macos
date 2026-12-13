@@ -155,13 +155,99 @@ void boundary(bool store, unsigned suffix) {
         check(std::bit_cast<uint32_t>(cpu->scalar_args(id)[0]) == 0, "partial load changed XMM0");
 }
 
+void scalar_moves() {
+    auto cpu = program({
+        0x49, 0x89, 0xd7,                   // mov %rdx, %r15
+        0x48, 0x89, 0xfd,                   // mov %rdi, %rbp
+        0xc5, 0xfd, 0x76, 0xc0,             // vpcmpeqd %ymm0, %ymm0, %ymm0
+        0xc4, 0xc1, 0x7a, 0x7e, 0x47, 0x14, // vmovq 20(%r15), %xmm0
+        0xc5, 0xfc, 0x11, 0x47, 0x00,       // vmovups %ymm0, 0(%rdi)
+        0xc5, 0xf9, 0x7e, 0xc1,             // vmovd %xmm0, %ecx
+        0xc4, 0xc1, 0xf9, 0x6e, 0x4f, 0x14, // vmovq 20(%r15), %xmm1 (W=1)
+        0xc5, 0xf9, 0xd6, 0x4d, 0xbc,       // vmovq %xmm1, -68(%rbp)
+        0xcc,
+    });
+    constexpr auto in = data + page - 8, out = data + 256;
+    const std::array<uint8_t, 8> bytes{0x10, 0x20, 0x30, 0xff, 0x55, 0x66, 0x77, 0x88};
+    cpu->write(in, bytes);
+    auto marker = pattern(27);
+    cpu->write(out - 76, marker);
+    auto id = cpu->create({.rip = code, .rdi = out, .rdx = in - 20, .rcx = UINT64_MAX});
+    auto step = run(*cpu, id, 4);
+    check(step.reason == Reason::budget && step.state.rip == code + 16, "VEX3 length or budget");
+    auto result = run(*cpu, id, 5);
+    check(result.reason == Reason::service && result.state.rcx == 0xff302010, "VMOVD zero extension");
+    Ymm expected{};
+    std::copy(bytes.begin(), bytes.end(), expected.begin());
+    std::copy(bytes.begin(), bytes.end(), marker.begin() + 8);
+    check(read(*cpu, out) == expected, "VMOVQ load must clear remaining lanes");
+    check(read(*cpu, out - 76) == marker, "VMOVQ store width or signed displacement");
+}
+
+using Words = std::array<uint32_t, 8>;
+void arithmetic(std::initializer_list<uint8_t> instruction, Words expected, const char* message) {
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x02,       // vmovdqu (%rdx), %ymm0
+        0xc5, 0xfe, 0x6f, 0x4a, 0x20, // vmovdqu 32(%rdx), %ymm1
+        0xc5, 0xfe, 0x6f, 0x52, 0x40, // vmovdqu 64(%rdx), %ymm2
+    });
+    cpu->write(code + 14, {instruction.begin(), instruction.size()});
+    cpu->write(code + 14 + instruction.size(),
+               std::array<uint8_t, 6>{0xc5, 0xfc, 0x11, 0x57, 0x00, 0xcc});
+    cpu->write(data, std::bit_cast<Ymm>(Words{UINT32_MAX, 0x80000001, 32, 11, 1, 2, 3, 4}));
+    cpu->write(data + 32, std::bit_cast<Ymm>(Words{0, 31, 32, 33, 5, 6, 7, 8}));
+    cpu->write(data + 64, pattern(121));
+    const auto id = cpu->create({.rip = code, .rdi = data + 128, .rdx = data});
+    const auto result = run(*cpu, id, 6);
+    check(result.reason == Reason::service && read(*cpu, data + 128) == std::bit_cast<Ymm>(expected),
+          message);
+}
+
+void integer_lanes() {
+    // RIP-relative operands point at data+32. Every destination starts dirty.
+    const Words sum{UINT32_MAX, 0x80000020, 64, 44};
+    arithmetic({0xc5, 0xf9, 0xfe, 0xd1}, sum, "VPADDD register");
+    arithmetic({0xc5, 0xf9, 0xfe, 0x15, 0x0a, 0x10, 0, 0}, sum, "VPADDD relative");
+    arithmetic({0xc4, 0xe2, 0x79, 0x3f, 0x15, 0x09, 0x10, 0, 0},
+               {UINT32_MAX, 0x80000001, 32, 33}, "VPMAXUD unsigned");
+    arithmetic({0xc5, 0xf9, 0x76, 0xd1}, {0, 0, UINT32_MAX, 0}, "VPCMPEQD XMM");
+    arithmetic({0xc4, 0xe2, 0x79, 0x47, 0x15, 0x09, 0x10, 0, 0},
+               {UINT32_MAX, 0x80000000, 0, 0}, "VPSLLVD shift bounds");
+    arithmetic({0xc5, 0xf9, 0xdf, 0xd1}, {0, 30, 0, 32}, "VPANDN operand order");
+    arithmetic({0xc5, 0xf1, 0xfe, 0xd1}, {0, 62, 64, 66}, "VPADDD vvvv");
+    arithmetic({0xc5, 0xf9, 0xfe, 0xd0}, {0xfffffffe, 2, 64, 22}, "VPADDD wrap");
+}
+
+void vector_faults() {
+    // A RIP-relative VEX3 source has only its first eight bytes mapped.
+    auto cpu = program({0xc4, 0xe2, 0x79, 0x3f, 0x15, 0xef, 0x1f, 0, 0, 0xcc});
+    auto id = cpu->create({.rip = code});
+    auto result = run(*cpu, id);
+    check(result.reason == Reason::fault && result.detail == "read_unmapped" &&
+          result.state.rip == code && result.fault_address == data + page - 8, "VEX3 checked source");
+
+    auto store = program({0xc5, 0xf9, 0xd6, 0x07, 0xcc}); // vmovq %xmm0, (%rdi)
+    auto original = pattern(15);
+    store->write(data + page - 32, original);
+    id = store->create({.rip = code, .rdi = data + page - 4});
+    result = run(*store, id);
+    check(result.reason == Reason::fault && result.detail == "write_unmapped" &&
+          result.fault_address == data + page - 4 && read(*store, data + page - 32) == original,
+          "partial VMOVQ store");
+}
+
 void unsupported() {
-    // VMOVDQU with a reserved VEX.vvvv field.
-    auto cpu = program({0xc5, 0xf6, 0x6f, 0x02, 0xcc});
-    auto id = cpu->create({.rip = code, .rdx = data});
-    const auto result = run(*cpu, id);
-    check(result.reason == Reason::fault && result.detail == "invalid_instruction" &&
-          result.state.rip == code, "reserved VEX encoding accepted");
+    auto invalid = [](std::initializer_list<uint8_t> bytes) {
+        auto cpu = program(bytes);
+        auto id = cpu->create({.rip = code, .rdx = data});
+        const auto result = run(*cpu, id);
+        check(result.reason == Reason::fault && result.detail == "invalid_instruction" &&
+              result.state.rip == code, "reserved VEX encoding accepted");
+    };
+    invalid({0xc5, 0xf6, 0x6f, 0x02, 0xcc});       // VMOVDQU reserved vvvv
+    invalid({0xc4, 0xe1, 0x72, 0x7e, 0x02, 0xcc}); // VMOVQ reserved vvvv
+    invalid({0xc4, 0xe1, 0x7e, 0x7e, 0x02, 0xcc}); // VMOVQ reserved L
+    invalid({0xc5, 0xfd, 0x7e, 0xc1, 0xcc});       // VMOVD reserved L
 }
 }
 
@@ -174,6 +260,9 @@ int main() try {
         boundary(store, 0);
         boundary(store, store ? 4 : 2);
     }
+    scalar_moves();
+    integer_lanes();
+    vector_faults();
     unsupported();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
