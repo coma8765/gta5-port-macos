@@ -237,6 +237,8 @@ Reproduce startup with fixture A and inspect the private entry and its dependenc
 
 #### Step 6 Live. Present a frame from a running game
 
+**Generated video output** — [Guest V](../../../experiments/gpu/README.md#generated-video-output) opens the Step 5D virtual port, registers two 32×32 RGBA8 buffers and flips three guest-written frames through the shared Metal viewport. Tests distinguish headless completion from confirmed presentation. Registration and flips use a synthetic protocol. The game has yet to reach those calls.
+
 **[6 Live UI](../../../README.md#step-6-live-ui)** — The persistent macOS app runs inspection and bounded startup through the CLI workers. It shares a Metal viewport with the generated frame experiment. Sample presentations and startup reports are separate. The game frame milestone remains open.
 
 Once 5D reaches a graphics submission, record the queue, guest PC, buffer ranges, resource snapshots and synchronization order privately. Replay the submission offscreen and isolate the first missing or divergent state. With 6B verified, trace a fresh live draw through buffer registration, display flip and presentation.

@@ -28,6 +28,11 @@ open build/apps/macos/ps5_ui.app
 build/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui --smoke
 ```
 
+The [generated video output demo](experiments/gpu/README.md#generated-video-output)
+uses the same Metal viewport to display three guest-written frames from
+two registered buffers. Run `build/experiments/gpu/gpu_video --present`
+with CPU support and tests enabled.
+
 **Open Capture…** below the viewport loads a [PS5G capture](experiments/gpu/README.md#generated-submission-capture-and-offline-replay)
 for offline replay. Use **Previous**, **Next** or the slider to select a frame.
 The caption tracks the last confirmed display. The details panel shows the
