@@ -1,15 +1,20 @@
 #pragma once
 
+#include "ps5/cpu.hpp"
 #include "services/libc_binding.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <iterator>
 #include <map>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace ps5::services {
 inline constexpr auto malloc_nid = "gQX+4GDQjpM";
+// https://github.com/claimore22/ps5rs/blob/6122a08e05bebf74f997358fa6ed3138e11fedeb/data/stubs/by_library/libc.txt#L1656
+inline constexpr auto realloc_nid = "Y7aJ1uydPMo";
 inline constexpr auto free_nid = "tIhsqj0qsFE";
 // _Znwm: scalar operator new(size_t), distinct from aligned and nothrow forms.
 // https://github.com/claimore22/ps5rs/blob/6122a08e05bebf74f997358fa6ed3138e11fedeb/data/stubs/by_library/libc.txt#L1985
@@ -17,6 +22,10 @@ inline constexpr auto operator_new_nid = "fJnpuVVBbKk";
 
 inline bool malloc_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, malloc_nid);
+}
+
+inline bool realloc_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, realloc_nid);
 }
 
 inline bool free_binding(const loader::Binding& binding, uint64_t trap) {
@@ -72,6 +81,33 @@ public:
             return address;
         }
         return 0;
+    }
+
+    // https://pubs.opengroup.org/onlinepubs/9799919799/functions/realloc.html
+    // Only positive sizes. Reserve a distinct replacement and keep the old
+    // block live until the checked prefix transfer has committed.
+    uint64_t realloc(cpu::GuestMemory& memory, uint64_t pointer, uint64_t size) {
+        if (!size) throw std::runtime_error("unsupported_realloc_zero");
+        if (!pointer) return malloc(size);
+        const auto old = live_.find(pointer);
+        if (old == live_.end()) throw std::runtime_error("invalid_heap_realloc");
+        const auto replacement = malloc(size);
+        if (!replacement) return 0;
+        try {
+            const auto count = std::min(old->second, size);
+            if (count) {
+                std::vector<uint8_t> bytes(count);
+                if (memory.read(pointer, bytes) != cpu::CopyResult::ok)
+                    throw std::runtime_error("realloc_read_denied");
+                if (memory.write(replacement, bytes) != cpu::CopyResult::ok)
+                    throw std::runtime_error("realloc_write_denied");
+            }
+        } catch (...) {
+            free(replacement);
+            throw;
+        }
+        free(pointer);
+        return replacement;
     }
 
     // https://eel.is/c++draft/new.delete.single
