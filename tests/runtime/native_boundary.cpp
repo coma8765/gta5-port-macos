@@ -1193,9 +1193,10 @@ constexpr uint64_t construct_pc = first + 152, thread_output = extra + 0xec0;
 constexpr uint64_t thread_vtable = 0x804900, child_entry = 0x804920;
 constexpr uint64_t launch_pc = first + 154, child_fs = 0x68000000, child_stack = 0x68002000;
 constexpr uint64_t child_rsp = 0x68042000 - 8, release_rsp = child_rsp - 16, release_return = 0x804935;
-constexpr uint64_t parent_marker = extra + 0xed0;
-using ExtraGuards = std::array<uint8_t, parent_marker + 8 - extra>;
-constexpr std::array<PlatformCall, 79> calls{{
+constexpr uint64_t parent_marker = extra + 0xed0, release_pc = first + 156;
+constexpr uint64_t child_self = thread_pad + 88;
+using ExtraGuards = std::array<uint8_t, child_self + 16 - extra>;
+constexpr std::array<PlatformCall, 80> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1275,6 +1276,7 @@ constexpr std::array<PlatformCall, 79> calls{{
     {Service::operator_new, new_pc, 0x804105, attribute_rsp, 0, 0, 16},
     {Service::thread_pad_construct, construct_pc, 0x804135, attribute_rsp, thread_pad},
     {Service::thread_pad_launch, launch_pc, 0x804185, attribute_rsp, thread_pad, thread_output, child_entry},
+    {Service::thread_pad_release, release_pc, release_return, release_rsp, thread_pad},
 }};
 
 unsigned returns(Mode mode) {
@@ -1384,6 +1386,7 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         engine.write(new_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.write(construct_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.write(launch_pc + 1, std::array<uint8_t, 1>{0xc3});
+        engine.write(release_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.write(status_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.map(extra, 4096, 6);
         engine.write(extra, guards);
@@ -1514,13 +1517,13 @@ void verify_shader_boundary(const Result& result, cpu::Engine& engine) {
     std::array<uint8_t, 1> end{};
     require(result.allocation == allocated && engine.memory().read(allocated + 15, end) == cpu::CopyResult::ok &&
             end[0] == 0x29, "wrong scalar new result or inaccessible object");
-    require(result.reason == "unresolved_call" && result.exit.trap_pc == lazy + 1 &&
-            result.target == "a-z7wxuYO2E#D#E" && result.target_identity->module == "libc.prx" &&
-            result.return_pc == release_return && regs.rsp == release_rsp && regs.rdi == thread_pad &&
-            regs.fs == child_fs && regs.rax == child_fs, "wrong child release boundary");
+    require(result.reason == "unresolved_call" && result.exit.trap_pc == lazy &&
+            result.target == "gjLRZgfb3i0#D#E" && result.target_identity->module == "libc.prx" &&
+            result.return_pc == 0x8041b5 && regs.rsp == attribute_rsp && regs.rdi == thread_pad &&
+            regs.fs == 0x60000000, "wrong parent thread pad destructor boundary");
     std::array<uint8_t, 8> frame{};
     require(engine.memory().read(attribute_rsp, frame) == cpu::CopyResult::ok &&
-            std::bit_cast<uint64_t>(frame) == 0x804185, "parent launch frame lost while waiting");
+            std::bit_cast<uint64_t>(frame) == result.return_pc, "missing parent destructor frame");
 }
 
 void verify_bad_fill(const Result& result, cpu::GuestMemory& memory) {
@@ -1565,10 +1568,13 @@ void verify_thread_pad(cpu::GuestMemory& memory, ExtraGuards& expected) {
     auto object = expected.begin() + (thread_pad - extra);
     std::copy(vptr.begin(), vptr.end(), object);
     std::copy(tokens.begin(), tokens.end(), object + 8);
-    object[24] = 0;
-    // Neither caller may have run its post-call marker yet.
+    object[24] = 1;
+    // Both RETs completed, but the child must park before its first
+    // post-release instruction can change the marker at parent_marker + 1.
+    expected[parent_marker - extra] = 1;
     const auto handle = std::bit_cast<std::array<uint8_t, 8>>(child_fs);
     std::copy(handle.begin(), handle.end(), expected.begin() + (thread_output - extra));
+    std::copy(handle.begin(), handle.end(), expected.begin() + (child_self - extra));
     std::array<uint8_t, 8> slot{};
     require(memory.read(child_fs, slot) == cpu::CopyResult::ok && slot == handle &&
             memory.read(release_rsp, slot) == cpu::CopyResult::ok &&
@@ -2168,9 +2174,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     const auto save_calls = saves::returns(uds_calls ? Mode::save_unmount : mode);
     const auto dialog_calls = dialogs::returns(save_calls ? Mode::save_dialog : mode);
     const auto record_mode = dialog_calls ? Mode::strlcpy : mode;
-    // Two callback returns, less the parent launch still waiting on the child.
     const auto record_calls = records::returns(record_mode) + dialog_calls + save_calls + uds_calls +
-                              protection_calls + direct_calls + (mode == Mode::surface_map ? 1 : 0);
+                              protection_calls + direct_calls + (mode == Mode::surface_map ? 2 : 0);
     const auto thread_calls = threading::returns(record_calls ? Mode::attr_destroy : mode);
     const auto output_mode = thread_calls ? Mode::all_outputs : mode;
     const auto output_calls = outputs::returns(output_mode) + thread_calls + record_calls;
@@ -2226,6 +2231,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         libc.exports.push_back({"fJnpuVVBbKk", loader::SymbolKind::function, direct::new_pc});
         libc.exports.push_back({"dGYo9mE8K2A", loader::SymbolKind::function, direct::construct_pc});
         libc.exports.push_back({"xZqiZvmcp9k", loader::SymbolKind::function, direct::launch_pc});
+        libc.exports.push_back({"a-z7wxuYO2E", loader::SymbolKind::function, direct::release_pc});
     }
     if (direct_calls >= 2)
         libc.exports.push_back({"xEszJVGpybs", loader::SymbolKind::function, direct::calls[1].trap_pc});
@@ -2349,7 +2355,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
     const auto entry_binding = std::ranges::find(plan.bindings, prefix.slot, &loader::Binding::target);
     const auto exit_binding = std::ranges::find(plan.bindings, prefix.slot + 8, &loader::Binding::target);
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 60 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 61 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             entry_binding != plan.bindings.end() && exit_binding != plan.bindings.end() &&
             entry_binding->deferred == !provide && exit_binding->deferred == !bind_exit &&
             exit_binding->symbol == "8G2LB+A3rzg#D#E",
@@ -2616,8 +2622,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
             const auto& regs = result.exit.state;
             const bool outer_frame = mode == Mode::surface_map || mode == Mode::wrong_buffer_count ||
                                      mode == Mode::wrong_shader_thunk || mode == Mode::wrong_fill_byte;
-            const auto expected_rsp = mode == Mode::surface_map ? direct::release_rsp :
-                                      mode == Mode::wrong_callback_slot ? direct::callback_rsp :
+            const auto expected_rsp = mode == Mode::wrong_callback_slot ? direct::callback_rsp :
                                       outer_frame ? direct::attribute_rsp :
                                       direct_calls >= 16 ? direct::nested_rsp : 0x7ffeff88;
             require(result.main_entered && result.game_intent_returned && regs.rsp == expected_rsp,
