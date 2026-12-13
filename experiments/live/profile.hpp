@@ -27,7 +27,8 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      sampler_query, sampler_allocate, sampler_create,
                      mix_copy, mix_query, mix_allocate, mix_create, rack_info, voice, control, voices,
                      reverb_query, reverb_allocate, reverb_create, reverb_voice,
-                     reverb_setup, parameter_copy, parameters, voice_run };
+                     reverb_setup, parameter_copy, parameters, voice_run,
+                     master_copy, master_query, master_alloc, master_create, master_voices, first_route, first_play, routes, master_setup, output, output_play, outputs };
 
 // Only for the existing 0x209, module 257/library 1 dependencies below.
 // Unlisted functions stay on the deferred diagnostic path.

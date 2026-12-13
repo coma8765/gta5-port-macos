@@ -84,6 +84,9 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
               << R"(,"reverb_queried":)" << r.reverb_queried
               << R"(,"reverb_handle":)" << number(r.reverb_handle)
               << R"(,"voice_playing":)" << r.voice_playing
+              << R"(,"mastering_queried":)" << r.mastering_queried
+              << R"(,"mastering_handle":)" << number(r.mastering_handle)
+              << R"(,"play_events":)" << r.play_events
               << R"(,"main_services":)" << r.main_services
               << R"(,"verified":)" << report.verified
               << R"(,"last_stage":)" << std::quoted(r.stage)
@@ -187,6 +190,21 @@ int main(int argc, char** argv) {
         {"--execute-parameter-copy", LiveMode::parameter_copy},
         {"--execute-parameters", LiveMode::parameters},
         {"--execute-voice-run", LiveMode::voice_run},
+        {"--prepare-mastering", LiveMode::prepare_mastering},
+        {"--execute-master-copy", LiveMode::master_copy},
+        {"--execute-master-query", LiveMode::master_query},
+        {"--execute-master-alloc", LiveMode::master_alloc},
+        {"--execute-mastering", LiveMode::master_create},
+        {"--prepare-routing", LiveMode::prepare_routing},
+        {"--execute-master-voices", LiveMode::master_voices},
+        {"--execute-first-route", LiveMode::first_route},
+        {"--execute-first-play", LiveMode::first_play},
+        {"--execute-routing", LiveMode::routes},
+        {"--prepare-outputs", LiveMode::prepare_outputs},
+        {"--execute-master-setup", LiveMode::master_setup},
+        {"--execute-output", LiveMode::output},
+        {"--execute-output-play", LiveMode::output_play},
+        {"--execute-outputs", LiveMode::outputs},
     };
     const auto option = std::ranges::find(options, flag, &Option::flag);
     if (option == std::end(options)) {

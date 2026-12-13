@@ -333,6 +333,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return ngs2.voice_run(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
             playing = ngs2.voice_playing(call.source);
+            ++play_count;
             break;
         default: throw std::runtime_error("unsupported_platform_service");
         }
