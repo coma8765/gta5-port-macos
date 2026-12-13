@@ -25,6 +25,7 @@ inline constexpr uint64_t second_table = resource_table + 1806212;
 inline constexpr uint64_t image_data = first_worker_data + 16 * 16;
 inline constexpr uint64_t image_workspace = image_data + 112896;
 inline constexpr uint64_t scanline_bytes = (800 * 4 + 1) * 540;
+inline constexpr uint64_t pixel_address = image_workspace + ((scanline_bytes + 15) & ~uint64_t{15});
 inline constexpr uint64_t input_address = shader_code + 65536;
 
 inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t bias,
@@ -326,7 +327,7 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
                              frame + 600, bias + 0x2264030 + 179 * 48, 48});
         if (through >= Through::resource_allocation)
             calls.push_back({Service::allocate, allocation_trap, bias + 0x58dd, frame + 248,
-                             0, 0, 1804320, 0, true});
+                             0, 0, 1804320, 0, 4096});
         if (through >= Through::bulk_copy)
             calls.push_back({Service::bulk_copy, user_trap + 10, bias + 0x428e, frame + 536,
                              bias + resource_table + 4, resource_workspace + 32, resource_bytes});
@@ -413,6 +414,11 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
                 table(frame - 6052);
                 table(frame - 4032);
             }
+        }
+        if (through >= Through::image_pixels) {
+            calls.push_back({Service::deallocate, free_trap, bias + 0x193003, frame - 1992, image_data});
+            calls.push_back({Service::allocate, allocation_trap, bias + 0x16a235, frame - 2584,
+                             0, 0, 800 * 540 * 4, 0, 16384});
         }
     }
 }
@@ -510,6 +516,38 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::image_pixels: {
+        if (!next("libc.prx", "tIhsqj0qsFE#D#E", 0x2252698, 0x19326a, frame - 1992) ||
+            r.rdi != image_workspace || result.allocation != pixel_address) return false;
+        // Reapply the PNG filters to guest-produced RGBA8. Read-only
+        // comparison against the scanlines at the point of their release.
+        // https://www.w3.org/TR/png-3/#9Filters
+        std::array<uint8_t, 3200> prior{}, row{};
+        std::array<uint8_t, 3201> scanline{};
+        for (size_t y = 0; y < 540; ++y) {
+            if (memory.read(image_workspace + y * scanline.size(), scanline) != cpu::CopyResult::ok ||
+                memory.read(pixel_address + y * row.size(), row) != cpu::CopyResult::ok) return false;
+            for (size_t x = 0; x < row.size(); ++x) {
+                const int a = x < 4 ? 0 : row[x - 4], b = prior[x], c = x < 4 ? 0 : prior[x - 4];
+                int prediction{};
+                switch (scanline[0]) {
+                case 0: break;
+                case 1: prediction = a; break;
+                case 2: prediction = b; break;
+                case 3: prediction = (a + b) / 2; break;
+                case 4: {
+                    const auto da = std::abs(b - c), db = std::abs(a - c), dc = std::abs(a + b - 2 * c);
+                    prediction = da <= db && da <= dc ? a : db <= dc ? b : c;
+                    break;
+                }
+                default: return false;
+                }
+                if (uint8_t(row[x] - prediction) != scanline[x + 1]) return false;
+            }
+            prior = row;
+        }
+        return true;
+    }
     case Through::image_inflate: {
         if (!next("libc.prx", "tIhsqj0qsFE#D#E", 0x2252698, 0x193003, frame - 1992) ||
             r.rdi != image_data || result.allocation != image_workspace ||

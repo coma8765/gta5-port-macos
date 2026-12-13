@@ -48,7 +48,7 @@ struct PlatformCall {
     uint64_t trap_pc, return_pc, rsp, output;
     uint64_t source{}, length{}, options{};
     // Opt-in only after the service and its guest RET have been verified.
-    bool batch_after_return{};
+    unsigned batch_after_return{};
 };
 struct MainCall {
     uint64_t address, return_pc;
