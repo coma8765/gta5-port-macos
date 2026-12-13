@@ -24,7 +24,8 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      first_clear, first_copy, second_clear, second_copy,
                      default_owner,
                      max_name_length,
-                     sync_allocate, sync_label, sync_map };
+                     sync_allocate, sync_label, sync_map,
+                     sync_owner, sync_limit };
 }
 
 enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
@@ -52,7 +53,8 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_buffers, first_clear, first_copy, second_clear, second_copy,
                       prepare_owner, default_owner,
                       prepare_name_limit, max_name_length,
-                      prepare_sync_buffer, sync_allocate, sync_label, sync_map , count };
+                      prepare_sync_buffer, sync_allocate, sync_label, sync_map,
+                      prepare_sync_registration, sync_owner, sync_limit , count };
 
 // A CLI flag selects one link profile. Grouped executions include the
 // preceding N commands in the same group, each in a fresh session.
@@ -239,6 +241,10 @@ inline constexpr LiveOption options[] = {
     {"--execute-sync-allocate", LiveMode::sync_allocate, Through::sync_allocate},
     {"--execute-sync-label", LiveMode::sync_label, Through::sync_label, 1},
     {"--execute-sync-buffer", LiveMode::sync_map, Through::sync_map},
+
+    {"--prepare-sync-registration", LiveMode::prepare_sync_registration, Through::sync_limit},
+    {"--execute-sync-owner", LiveMode::sync_owner, Through::sync_owner},
+    {"--execute-sync-registration", LiveMode::sync_limit, Through::sync_limit, 1},
 };
 
 static_assert([] {

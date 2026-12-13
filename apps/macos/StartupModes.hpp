@@ -40,4 +40,6 @@ inline constexpr std::array startupModes{
     StartupMode{"5D · Read AGC register defaults", "--prepare-defaults", "--execute-defaults"},
     StartupMode{"5D · Query driver registration", "--prepare-driver", "--execute-driver"},
     StartupMode{"5D · Map graphics memory", "--prepare-direct", "--execute-direct"},
+    StartupMode{"5D · Prepare command records", "--prepare-buffers", "--execute-buffers"},
+    StartupMode{"5D · Map synchronization memory", "--prepare-sync-buffer", "--execute-sync-buffer"},
 };

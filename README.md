@@ -232,6 +232,10 @@ The remaining 32 missing pairs still hit an unmapped guard page.
 first request for direct graphics memory. `--execute-direct` verifies a
 4 MiB allocation, its formatted label and the resulting non-executable
 mapping. Graphics memory and allocation offsets belong to the session.
+`--execute-buffers` checks both command records. `--execute-owner` and
+`--execute-name-limit` follow the registration error path.
+`--execute-sync-buffer` verifies a separate 64 KiB mapping and its first
+guest write.
 
 These modes stop at a service boundary. They open no host audio device and
 present no frames. See the [static inventory](tools/inventory.md) for a
