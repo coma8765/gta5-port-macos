@@ -642,6 +642,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         default: throw std::runtime_error("unsupported_platform_service");
         }
+        if (call.batch_after_return) {
+            // A single runnable context needs no rotation during long guest
+            // loops. All service traps, checkpoints and the absolute deadline
+            // still apply. Never reset the session dispatch count.
+            if (runnable.size() != 1) throw std::runtime_error("invalid_batch_schedule");
+            quantum = 4096;
+        }
     }
     if (!stopped(main.return_pc)) return event;
     if (event.exit.state.rsp != caller.rsp) throw std::runtime_error("invalid_main_return");

@@ -1263,7 +1263,7 @@ constexpr std::array<PlatformCall, 76> calls{{
     {Service::fill, fill_pc, 0x803ff5, attribute_rsp, large_record, 0, 264},
     {Service::copy, copy_pc, 0x804045, attribute_rsp, post_base, large_record, 264},
     {Service::copy, copy_pc, 0x804065, attribute_rsp, post_base + 512, small_record, 40},
-    {Service::counter_frequency, frequency_pc, 0x804085, attribute_rsp, 0},
+    {Service::counter_frequency, frequency_pc, 0x804085, attribute_rsp, 0, 0, 0, 0, true},
     status_call,
     byte_fill,
 }};

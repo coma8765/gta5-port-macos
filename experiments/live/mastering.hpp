@@ -76,7 +76,8 @@ struct Mastering {
         }();
         if ((through < Through::audio_zero && !read(frame - 688, options)) || result.mastering_queried != queried ||
             result.mastering_handle.has_value() != created ||
-            result.allocation != (allocated ? workspace : services::Heap::base + 0x11270) ||
+            (through < Through::resource_allocation &&
+             result.allocation != (allocated ? workspace : services::Heap::base + 0x11270)) ||
             (created && (result.mastering_handle != 5 || !read(bias + 0x2272528, uint64_t{5}))) ||
             (queried && through < Through::audio_zero && !read(frame - 72, std::array<uint64_t, 7>{allocated ? workspace : 0, 230}))) return false;
 
