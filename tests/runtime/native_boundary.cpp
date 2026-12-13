@@ -80,7 +80,7 @@ enum class Mode {
     max_name_length, second_allocate, second_label, second_map,
     repeat_owner, repeat_length, wrong_repeat_output,
     first_surface_fill, second_surface_fill, wrong_surface_length,
-    nested_surface_fill, surface_map, wrong_buffer_count, wrong_shader_thunk, wrong_fill_byte
+    nested_surface_fill, surface_map, wrong_buffer_count, wrong_shader_thunk, wrong_fill_byte, wrong_callback_slot
 };
 
 namespace submixer {
@@ -1289,6 +1289,7 @@ unsigned returns(Mode mode) {
     case Mode::wrong_surface_length: return 15;
     case Mode::second_surface_fill: return 16;
     case Mode::wrong_shader_thunk:
+    case Mode::wrong_callback_slot:
     case Mode::nested_surface_fill: return 17;
     case Mode::wrong_fill_byte: return 17 + 1; // Take status, then reject the fill.
     // Skip the two large allocations. Only the setter and clear return.
@@ -1402,6 +1403,53 @@ void verify_video_attribute(cpu::GuestMemory& memory) {
     std::copy(buffers.begin(), buffers.end(), expected.begin() + (descriptors - guard_start));
     require(memory.read(guard_start, actual) == cpu::CopyResult::ok && actual == expected,
             "wrong fourth allocation, driver outputs, VideoOut attributes, descriptors or guards");
+}
+
+constexpr uint64_t callback_rsp = attribute_rsp - 32, callback_size = 4634048;
+constexpr uint64_t callback_result = 0x50011430; // After the five aligned workspace allocations.
+
+PlatformCall callback_site(cpu::Engine& engine, const loader::Plan& plan) {
+    // The eager import and the existing PLT must resolve to the same trap.
+    const auto eager = std::ranges::find_if(plan.bindings, [](const auto& binding) {
+        return binding.type == 6 && binding.symbol == "gQX+4GDQjpM#D#E";
+    });
+    require(eager != plan.bindings.end() && !eager->deferred && eager->value == malloc_pc &&
+            eager->decision == loader::BindingDecision::bound, "missing eager callback allocator");
+    std::array<uint8_t, 20> code{};
+    engine.read(0x804840, code);
+    constexpr std::array<uint8_t, 13> suffix{
+        0x48, 0x8b, 0x80, 0x88, 0x02, 0, 0, 0x48, 0x8b, 0x7d, 0xf8, 0xff, 0xd0};
+    require(code[0] == 0x48 && code[1] == 0x8b && code[2] == 0x05 &&
+            std::equal(suffix.begin(), suffix.end(), code.begin() + 7), "wrong callback instruction sequence");
+    const auto disp = std::bit_cast<int32_t>(std::array{code[3], code[4], code[5], code[6]});
+    const uint64_t global = 0x804847LL + disp;
+    return {Service::callback_allocate, malloc_pc, 0x804854, callback_rsp, global, global + 8,
+            callback_size, eager->target};
+}
+
+void verify_callback(const PlatformCall& site, const Result& result, cpu::GuestMemory& memory,
+                     bool rejected) {
+    auto word = [&](uint64_t address) {
+        std::array<uint8_t, 8> bytes{};
+        require(memory.read(address, bytes) == cpu::CopyResult::ok, "unreadable allocator callback word");
+        return std::bit_cast<uint64_t>(bytes);
+    };
+    require(word(site.output) == site.source && word(site.source + 648) == malloc_pc &&
+            word(site.options) == malloc_pc, "wrong allocator callback table or eager slot");
+    const auto stored = word(site.source + 656);
+    if (rejected) {
+        const auto& regs = result.exit.state;
+        require(result.exit.reason == cpu::Reason::fault && result.reason == "invalid_platform_call" &&
+                result.exit.trap_pc == malloc_pc && regs.rsp == callback_rsp && regs.rdi == callback_size &&
+                word(regs.rsp) == site.return_pc && word(regs.rsp + 16) == callback_size &&
+                !stored && result.allocation == mastering::workspace, "wrong eager slot rejection");
+        return;
+    }
+    std::array<uint8_t, 1> byte{};
+    require(stored == callback_result && result.allocation == stored &&
+            memory.read(stored, byte) == cpu::CopyResult::ok && byte[0] == 0x53 &&
+            memory.read(stored + callback_size - 1, byte) == cpu::CopyResult::ok && byte[0] == 0x97,
+            "wrong stored indirect allocation or accessible extent");
 }
 
 void prepare_bad_thunk(cpu::Engine& engine, std::vector<PlatformCall>& sites) {
@@ -2061,7 +2109,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     const auto save_calls = saves::returns(uds_calls ? Mode::save_unmount : mode);
     const auto dialog_calls = dialogs::returns(save_calls ? Mode::save_dialog : mode);
     const auto record_mode = dialog_calls ? Mode::strlcpy : mode;
-    const auto record_calls = records::returns(record_mode) + dialog_calls + save_calls + uds_calls + protection_calls + direct_calls;
+    const auto record_calls = records::returns(record_mode) + dialog_calls + save_calls + uds_calls +
+                              protection_calls + direct_calls + (mode == Mode::surface_map);
     const auto thread_calls = threading::returns(record_calls ? Mode::attr_destroy : mode);
     const auto output_mode = thread_calls ? Mode::all_outputs : mode;
     const auto output_calls = outputs::returns(output_mode) + thread_calls + record_calls;
@@ -2111,7 +2160,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (bind_exit) libc.exports.push_back({"8G2LB+A3rzg", loader::SymbolKind::function, on_exit_pc});
     if (constructors) libc.exports.push_back({"8zTFvBIAIN8", loader::SymbolKind::function, fill_pc});
     if (copy) libc.exports.push_back({"Q3VBxCXhUHs", loader::SymbolKind::function, copy_pc});
-    if (ngs2) libc.exports.push_back({"gQX+4GDQjpM", loader::SymbolKind::function, malloc_pc});
+    if (pad) libc.exports.push_back({"gQX+4GDQjpM", loader::SymbolKind::function, malloc_pc});
     if (mode == Mode::surface_map)
         libc.exports.push_back({"Ovb2dSJOAuE", loader::SymbolKind::function, direct::compare_pc});
     if (direct_calls >= 2)
@@ -2234,10 +2283,12 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 55 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
-            plan.bindings[0].target == prefix.slot &&
-            plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
-            plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
+    const auto entry_binding = std::ranges::find(plan.bindings, prefix.slot, &loader::Binding::target);
+    const auto exit_binding = std::ranges::find(plan.bindings, prefix.slot + 8, &loader::Binding::target);
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 56 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+            entry_binding != plan.bindings.end() && exit_binding != plan.bindings.end() &&
+            entry_binding->deferred == !provide && exit_binding->deferred == !bind_exit &&
+            exit_binding->symbol == "8G2LB+A3rzg#D#E",
             "unexpected native imports");
 
     auto engine = cpu::unicorn();
@@ -2269,7 +2320,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         engine->write(first + 1, std::array<uint8_t, 1>{0xc3});
     }
     if (bind_exit) {
-        require(plan.blockers.empty() && plan.bindings[1].decision == loader::BindingDecision::bound,
+        require(plan.blockers.empty() && exit_binding->decision == loader::BindingDecision::bound,
                 "expected a bound callback import");
         const auto verified = verify_atexit_prefix(plan, bytes);
         require(verified.slot == prefix.slot + 8 && verified.callback == 0x802069 &&
@@ -2452,6 +2503,22 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (uds_calls) uds::prepare(uds_calls, *engine, startup.main_call->calls);
     if (protection_calls) protection::prepare(protection_calls, *engine, startup.main_call->calls);
     if (direct_calls) direct::prepare(direct_calls, *engine, startup.main_call->calls);
+    std::optional<PlatformCall> callback;
+    if (mode == Mode::surface_map || mode == Mode::wrong_callback_slot) {
+        callback = direct::callback_site(*engine, plan);
+        auto& sites = startup.main_call->calls;
+        if (mode == Mode::wrong_callback_slot) {
+            // Skip the two full-size surfaces and reject a mismatched eager slot.
+            engine->write(direct::bad_group, std::array<uint8_t, 1>{4});
+            auto wrong = *callback;
+            wrong.options += 8;
+            sites.push_back(wrong);
+        } else {
+            const auto fill = std::ranges::find(sites, direct::byte_fill.return_pc, &PlatformCall::return_pc);
+            require(fill != sites.end(), "missing callback predecessor");
+            sites.insert(fill + 1, *callback);
+        }
+    }
     if (mode == Mode::wrong_shader_thunk) direct::prepare_bad_thunk(*engine, startup.main_call->calls);
     if (mode == Mode::wrong_repeat_output || mode == Mode::wrong_surface_length) {
         auto rejected = direct::calls[direct_calls];
@@ -2462,6 +2529,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    if (callback) direct::verify_callback(*callback, result, engine->memory(), mode == Mode::wrong_callback_slot);
     if (constructors) {
         const bool both = fills || mode == Mode::constructors;
         require(result.dt_init_entered && result.dt_init_returned == both &&
@@ -2471,7 +2539,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
             const auto& regs = result.exit.state;
             const bool outer_frame = mode == Mode::surface_map || mode == Mode::wrong_buffer_count ||
                                      mode == Mode::wrong_shader_thunk || mode == Mode::wrong_fill_byte;
-            const auto expected_rsp = outer_frame ? direct::attribute_rsp :
+            const auto expected_rsp = mode == Mode::wrong_callback_slot ? direct::callback_rsp :
+                                      outer_frame ? direct::attribute_rsp :
                                       direct_calls >= 16 ? direct::nested_rsp : 0x7ffeff88;
             require(result.main_entered && result.game_intent_returned && regs.rsp == expected_rsp,
                     "wrong VideoOut frame");
@@ -2518,7 +2587,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                         require(engine->memory().read(copy_output - 2, actual) == cpu::CopyResult::ok &&
                                 actual == expected, "wrong memcpy extent or contents");
                         if (sysmodule) {
-                            if (mode == Mode::wrong_fill_byte) direct::verify_bad_fill(result, engine->memory());
+                            if (mode == Mode::wrong_callback_slot) direct::verify_surface(mode, result, engine->memory());
+                            else if (mode == Mode::wrong_fill_byte) direct::verify_bad_fill(result, engine->memory());
                             else if (mode == Mode::wrong_shader_thunk) direct::verify_bad_thunk(result, *engine);
                             else if (mode == Mode::wrong_buffer_count) direct::verify_bad_group(result, *engine);
                             else if (mode == Mode::wrong_surface_length) direct::verify_surface(mode, result, engine->memory());
@@ -2907,6 +2977,7 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::wrong_buffer_count);
         check(bytes, Mode::wrong_shader_thunk);
         check(bytes, Mode::wrong_fill_byte);
+        check(bytes, Mode::wrong_callback_slot);
         check(bytes, Mode::surface_map);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
