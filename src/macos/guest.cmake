@@ -10,3 +10,9 @@ if(BUILD_TESTING)
         add_test(NAME macos.${name} COMMAND ${name}_test)
     endforeach()
 endif()
+
+# Opt-in display test. CTest stays headless.
+if(BUILD_TESTING)
+    add_executable(guest_presentation EXCLUDE_FROM_ALL tests/macos/guest_presentation.cpp)
+    target_link_libraries(guest_presentation PRIVATE ps5_guest_window)
+endif()
