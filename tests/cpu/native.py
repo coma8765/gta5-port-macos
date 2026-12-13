@@ -82,7 +82,8 @@ def native_imports(data, intent, video, user, pad):
                         (b"DirectLabelXXXX", b"xEszJVGpybs#D#E"),
                         (b"DirectMapXXXXXX", b"NcaWUxfMNIQ#C#D"),
                         (b"DriverQueryXXXX", b"F0ZXt5q0ZTA#A#B"),
-                        (b"DriverLengthXXX", b"uJziRsODk1c#A#B")):
+                        (b"DriverLengthXXX", b"uJziRsODk1c#A#B"),
+                        (b"VideoAttrXXXXXX", b"PjS5uASwcV8#K#L")):
         data = data.replace(symbol, nid)
     return data
 
@@ -1053,10 +1054,72 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             movb $0x85, (%rcx)
             movb $0x96, 33423359(%rcx)
             mov $0x62001e90, %edi
-            xor %esi, %esi
-            mov $32, %edx
             .org 0x15e0, 0x90
-            call FillServiceXXXX@PLT
+            call driver_tail
+            cmp $0x8a6c9018, %eax
+            jne fail
+            mov $0x62001ea0, %edi
+            .org 0x1600, 0x90
+            call length_tail
+            cmp $0x8a6c9018, %eax
+            jne fail
+            mov $33423360, %edi
+            mov $65536, %esi
+            mov $12, %edx
+            mov $0x62001ec0, %ecx
+            .org 0x1630, 0x90
+            call KernelDirectXXX@PLT
+            test %eax, %eax
+            jne fail
+            cmpq $0x23f0000, 0x62001ec0
+            jne fail
+            mov $0x62001ee0, %edi
+            mov $32, %esi
+            mov $0x620017a0, %edx
+            mov $3, %ecx
+            mov $32640, %r8d
+            xor %eax, %eax
+            .org 0x1670, 0x90
+            call DirectLabelXXXX@PLT
+            cmp $16, %eax
+            jne fail
+            mov $0x62001f10, %edi
+            mov $33423360, %esi
+            mov $50, %edx
+            xor %ecx, %ecx
+            mov 0x62001ec0, %r8
+            mov $65536, %r9d
+            movq $0x62001ee0, (%rsp)
+            .org 0x16b0, 0x90
+            call DirectMapXXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov 0x62001f10, %rcx
+            cmp $0x543f0000, %rcx
+            jne fail
+            movb $0xa7, (%rcx)
+            movb $0xb8, 33423359(%rcx)
+            mov $0x62001f20, %edi
+            .org 0x16f0, 0x90
+            call driver_tail
+            cmp $0x8a6c9018, %eax
+            jne fail
+            mov $0x62001f30, %edi
+            .org 0x1710, 0x90
+            call length_tail
+            cmp $0x8a6c9018, %eax
+            jne fail
+            add $0x7f0, %rsp
+            mov $0x62001f60, %edi
+            movabs $0x8000000022000000, %rsi
+            xor %edx, %edx
+            mov $3840, %ecx
+            mov $2160, %r8d
+            xor %r9d, %r9d
+            movq $0, (%rsp)
+            movq $0, 8(%rsp)
+            .org 0x1770, 0x90
+            call VideoAttrXXXXXX@PLT
         .endif
         .endif
         .endif
