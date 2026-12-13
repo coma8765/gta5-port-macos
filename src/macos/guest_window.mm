@@ -73,11 +73,15 @@ struct GuestWindow::Impl {
         delegate = [PS5GuestWindowDelegate new];
         window.delegate = delegate;
         window.releasedWhenClosed = NO;
+        window.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
+                                    NSWindowCollectionBehaviorFullScreenAuxiliary;
         window.title = @"Live guest";
         window.contentAspectRatio = NSMakeSize(frame.width, frame.height);
         auto view = input_view();
         view.frame = rect;
         layer = [CAMetalLayer layer];
+        layer.frame = view.bounds;
+        layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
         layer.device = device;
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         layer.framebufferOnly = NO;
@@ -89,6 +93,8 @@ struct GuestWindow::Impl {
         [window center];
         [window makeFirstResponder:view];
         [window makeKeyAndOrderFront:nil];
+        [window orderFrontRegardless];
+        [window displayIfNeeded];
         [NSApp activate];
         [CATransaction flush];
     }
@@ -117,10 +123,10 @@ double GuestWindow::present(const LinearFrame& frame, Clock::time_point deadline
     require_main();
     @autoreleasepool {
         auto& state = *impl_;
-        auto check = [&] {
+        auto check = [&](const char* timeout = "presentation_timeout") {
             if (state.delegate.closed) throw std::runtime_error("window_closed");
             if (cancel.stop_requested()) throw std::runtime_error("cancelled");
-            if (Clock::now() >= deadline) throw std::runtime_error("presentation_timeout");
+            if (Clock::now() >= deadline) throw std::runtime_error(timeout);
         };
         check();
         const auto length = packed_size(frame);
@@ -133,9 +139,11 @@ double GuestWindow::present(const LinearFrame& frame, Clock::time_point deadline
         if (!pixels) throw std::runtime_error("presentation_resources");
         copy_bgra(frame, {static_cast<uint8_t *>(pixels.contents), length});
         check();
+        // An ordered window may still be occluded. Keep pumping AppKit
+        // until there is a display target, under the original deadline.
         while (!(state.window.occlusionState & NSWindowOcclusionStateVisible)) {
             events(true);
-            check();
+            check("presentation_occluded");
         }
         auto drawable = [layer nextDrawable];
         check();
