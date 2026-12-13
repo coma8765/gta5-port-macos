@@ -479,7 +479,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             result.voice_playing == run && (master || result.voice_controls == (voices ? 5u + setup_reverb + parameters : unsigned(control))) &&
             result.submixer_queried == mix_query && result.submixer_handle.has_value() == mix_create &&
             result.sampler_queried == sampler && result.sampler_handle.has_value() == sampler_create &&
-            result.allocation.has_value() == (allocate && through != Through::reader_free) && result.ngs2_handle.has_value() == create &&
+            result.allocation.has_value() == (allocate && through < Through::reader_free) && result.ngs2_handle.has_value() == create &&
             result.ngs2_loaded == module && result.ngs2_queried == query &&
             result.pad_info_returned == info && result.copied == copy &&
             result.pad_initialized == pad && result.initial_user.has_value() == initial &&
@@ -496,7 +496,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                               (through >= Through::max_name_length && through < Through::second_surface) ||
                               through == Through::video_attribute || (through >= Through::video_buffers && through != Through::resource_entry &&
                                through != Through::shader_code && through != Through::callback_table &&
-                               through != Through::counter_frequency && (through < Through::application_storage || through >= Through::thread_pad_destroy)) ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
+                               through != Through::counter_frequency && (through < Through::application_storage || (through >= Through::thread_pad_destroy && through < Through::image_header))) ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
             regs.rip == trap->first + 1 && result.video_out_handle.has_value() == video &&
             engine->memory().read(frame - 48, params) == cpu::CopyResult::ok && params == expected;
         if (report.verified && intent) {

@@ -82,6 +82,7 @@ DEFERRED = {
     "--prepare-worker-group": 343,
     "--prepare-resource-reader": 343,
     "--prepare-reader-free": 343,
+    "--prepare-image-header": 343,
 }
 
 
