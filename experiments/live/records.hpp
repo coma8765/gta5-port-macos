@@ -313,6 +313,9 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
         if (through >= Through::resource_lookups)
             calls.push_back({Service::copy, user_trap + 10, bias + 0xf86, frame + 488,
                              frame + 600, bias + 0x2264030 + 179 * 48, 48});
+        if (through >= Through::resource_allocation)
+            calls.push_back({Service::allocate, allocation_trap, bias + 0x58dd, frame + 248,
+                             0, 0, 1804320, 0, true});
     }
 }
 
@@ -409,6 +412,11 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::resource_allocation:
+        return next("libc.prx", "Q3VBxCXhUHs#D#E", 0x2252680, 0x428e, frame + 536) &&
+               result.allocation == services::Heap::base + 0x11430 &&
+               r.rdi == bias + 0x2272580 + 684 && r.rsi == *result.allocation + 32 &&
+               r.rdx == 256 * 7048;
     case Through::first_lookup:
         return next("libc.prx", "Q3VBxCXhUHs#D#E", 0x2252680, 0xf86, frame + 488) &&
                r.rdi == frame + 600 && r.rsi == bias + 0x2264030 + 179 * 48 && r.rdx == 48 &&
