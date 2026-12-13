@@ -405,7 +405,8 @@ public:
                 result = UC_ERR_OK;
                 break;
             }
-            const auto step = vector_step(engine.get(), checked, pc);
+            auto step = vector_step(engine.get(), checked, pc);
+            if (!step.next && !step.detail) step = bmi_step(engine.get(), checked, pc);
             if (!step.next) {
                 if (step.fault) {
                     fault_address = step.fault;
