@@ -46,7 +46,8 @@ def native_imports(data, intent, video, user, pad):
                         (b"SysmoduleLoadXX", b"g8cM39EUZ6o#I#J"),
                         (b"Ngs2QueryXXXXXX", b"pgFAiLR5qT4#G#H"),
                         (b"MallocServiceXX", b"gQX+4GDQjpM#D#E"),
-                        (b"Ngs2CreateXXXXX", b"koBbCMvOKWw#G#H")):
+                        (b"Ngs2CreateXXXXX", b"koBbCMvOKWw#G#H"),
+                        (b"RackQueryXXXXXX", b"0eFLVCfWVds#G#H")):
         data = data.replace(symbol, nid)
     return data
 
@@ -286,6 +287,15 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov $0x62000280, %edx
             .org 0x300, 0x90
             call Ngs2CreateXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            cmpq $1, 0x62000280
+            jne fail
+            mov $4096, %edi
+            xor %esi, %esi
+            mov $0x62000180, %edx
+            .org 0x330, 0x90
+            call RackQueryXXXXXX@PLT
         .endif
         .endif
         .endif
