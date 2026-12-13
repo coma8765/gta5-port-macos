@@ -66,6 +66,7 @@ DEFERRED = {
     "--prepare-shader-inputs": 350,
     "--prepare-graphics-callbacks": 350,
     "--prepare-callback-table": 350,
+    "--prepare-frequency": 349,
 }
 
 

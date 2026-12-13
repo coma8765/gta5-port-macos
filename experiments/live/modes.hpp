@@ -42,7 +42,8 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      shader,
                      shader_owner, shader_inputs,
                      input_map, graphics_callbacks,
-                     callback_table };
+                     callback_table,
+                     counter_frequency };
 }
 
 enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
@@ -88,7 +89,8 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_create_shader, shader,
                       prepare_shader_inputs, shader_owner, shader_inputs,
                       prepare_graphics_callbacks, input_map, graphics_callbacks,
-                      prepare_callback_table, callback_table , count };
+                      prepare_callback_table, callback_table,
+                      prepare_frequency, counter_frequency , count };
 
 // A CLI flag selects one link profile. Grouped executions include the
 // preceding N commands in the same group, each in a fresh session.
@@ -343,6 +345,9 @@ inline constexpr LiveOption options[] = {
 
     {"--prepare-callback-table", LiveMode::prepare_callback_table, Through::callback_table},
     {"--execute-callback-table", LiveMode::callback_table, Through::callback_table},
+
+    {"--prepare-frequency", LiveMode::prepare_frequency, Through::counter_frequency},
+    {"--execute-frequency", LiveMode::counter_frequency, Through::counter_frequency},
 };
 
 static_assert([] {
