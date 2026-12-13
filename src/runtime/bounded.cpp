@@ -62,6 +62,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         result.reverb_handle = session.reverb_handle();
         result.rack_info_returned = session.rack_info_returned();
         result.play_events = session.play_events();
+        result.thread_status = session.thread_status();
         result.voice_playing = session.voice_playing();
         result.voice_returns = session.voice_returns();
         result.voice_controls = session.voice_controls();

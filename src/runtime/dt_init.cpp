@@ -1,4 +1,5 @@
 #include "runtime/session.hpp"
+#include "services/strings.hpp"
 #include "services/memory.hpp"
 #include "services/ngs2.hpp"
 #include "runtime/generated_startup.hpp"
@@ -163,8 +164,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         ++main_services;
         return true;
     };
-    auto zero_fill = [&](const MainZeroFill& fill) {
+    auto zero_fill = [&](const MainZeroFill& fill, const PlatformCall* site = nullptr) {
         if (stopped(main.return_pc)) throw std::runtime_error("missing_main_memset");
+        if (site && (event.exit.trap_pc != site->trap_pc || event.exit.state.rsp != site->rsp))
+            throw std::runtime_error("invalid_platform_call");
         if (!serve(regs.rsp, &fill)) return false;
         ++main_services;
         return true;
@@ -334,6 +337,45 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             playing = ngs2.voice_playing(call.source);
             ++play_count;
+            break;
+        case Service::attr_init:
+            if (!run(services::thread_attr_init_binding, [&](const auto& args) {
+                if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                return guest_threads.attr_init(engine.memory(), args.rdi);
+            })) return event;
+            break;
+        case Service::attr_stack:
+            if (!run(services::thread_attr_stack_binding, [&](const auto& args) {
+                if (args.rdi != call.output || args.rsi != call.length)
+                    throw std::runtime_error("invalid_platform_call");
+                return guest_threads.attr_stack(engine.memory(), args.rdi, args.rsi);
+            })) return event;
+            break;
+        case Service::thread_create:
+            if (!run(services::thread_create_binding, [&](const auto& args) {
+                if (runnable.size() != 1 || args.rdi != call.output || args.rsi != call.source ||
+                    args.rdx != call.length || args.rdx < init.text_begin || args.rdx >= init.text_end ||
+                    args.r8 != call.options)
+                    throw std::runtime_error("invalid_platform_call");
+                return guest_threads.create(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx, args.r8);
+            })) return event;
+            thread_result = static_cast<uint32_t>(event.exit.state.rax);
+            break;
+        case Service::attr_destroy:
+            if (!run(services::thread_attr_destroy_binding, [&](const auto& args) {
+                if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                return guest_threads.attr_destroy(engine.memory(), args.rdi);
+            })) return event;
+            break;
+        case Service::fill:
+            if (!zero_fill({call.return_pc, call.output, call.length}, &call)) return event;
+            break;
+        case Service::strlcpy:
+            if (!run(services::strlcpy_binding, [&](const auto& args) {
+                if (args.rdi != call.output || args.rsi != call.source || args.rdx != call.length)
+                    throw std::runtime_error("invalid_platform_call");
+                return services::guest_strlcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
             break;
         default: throw std::runtime_error("unsupported_platform_service");
         }
