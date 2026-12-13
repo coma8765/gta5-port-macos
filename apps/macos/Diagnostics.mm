@@ -48,6 +48,7 @@ NSString *startupDescription(NSString *launchFlag) {
     if ([launchFlag isEqual:@"--execute-image-header"]) return @"Check the first image header and stop at the realloc request.";
     if ([launchFlag isEqual:@"--execute-image-inflate"]) return @"Verify guest inflation of the first image against zlib.";
     if ([launchFlag isEqual:@"--execute-image-pixels"]) return @"Verify the first decoded image against all 540 filtered scanlines.";
+    if ([launchFlag isEqual:@"--execute-texture-upload"]) return @"Check all 540 uploaded rows and their padding before the guest releases its source image.";
     return @"Run to the selected startup boundary.";
 }
 

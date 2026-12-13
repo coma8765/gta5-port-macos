@@ -28,6 +28,7 @@ inline constexpr uint64_t scanline_bytes = (800 * 4 + 1) * 540;
 inline constexpr uint64_t pixel_address = image_workspace + ((scanline_bytes + 15) & ~uint64_t{15});
 inline constexpr uint64_t input_address = shader_code + 65536;
 inline constexpr uint64_t texture_address = input_address + 65536;
+inline constexpr uint64_t texture_pitch = 832 * 4;
 inline constexpr uint64_t texture_size = 28 * 65536;
 
 inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t bias,
@@ -440,6 +441,11 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
             calls.push_back({Service::fill, service_base + 2, bias + 0x47fb3,
                              frame - 1608, frame - 1112, 0, 848});
         }
+        if (through >= Through::texture_upload) {
+            for (uint64_t y = 0; y < 540; ++y)
+                calls.push_back({Service::copy, user_trap + 10, bias + 0x1ce0f, frame - 216,
+                                 texture_address + y * texture_pitch, pixel_address + y * 3200, 3200});
+        }
     }
 }
 
@@ -551,6 +557,19 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::texture_upload: {
+        if (!next("libc.prx", "tIhsqj0qsFE#D#E", 0x2252698, 0x168995, frame - 56) ||
+            r.rdi != pixel_address || result.allocation != pixel_address ||
+            !engine.gpu_readable(texture_address, texture_size)) return false;
+        // The guest uploads rows through ordinary memcpy calls. Check every
+        // pixel and the untouched end of each row before the source is freed.
+        std::array<uint8_t, texture_pitch> row{};
+        for (uint64_t y = 0; y < 540; ++y) {
+            if (memory.read(pixel_address + y * 3200, std::span(row).first(3200)) != cpu::CopyResult::ok ||
+                !read(texture_address + y * texture_pitch, row)) return false;
+        }
+        return true;
+    }
     case Through::texture_map:
         return next("libc.prx", "Q3VBxCXhUHs#D#E", 0x2252680, 0x1ce0f, frame - 216) &&
                verify_texture_map(engine, r, frame);

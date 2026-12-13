@@ -50,7 +50,8 @@ int main(int argc, char **argv) {
                             @"--prepare-worker-group",
                             @"--prepare-image-header",
                             @"--prepare-image-inflate",
-                            @"--prepare-image-pixels"];
+                            @"--prepare-image-pixels",
+                            @"--prepare-texture-upload"];
         NSArray *launch = @[@"--execute", @"--execute-init-env", @"--execute-atexit", @"--execute-dt-init", @"--execute-main", @"--execute-game-intent", @"--execute-video-out", @"--execute-user-service", @"--execute-pad-init", @"--execute-initial-user", @"--execute-pad-open", @"--execute-pad-info", @"--execute-copy", @"--execute-sysmodule", @"--execute-ngs2-query", @"--execute-allocate", @"--execute-ngs2-create", @"--execute-sampler", @"--execute-submixer", @"--execute-voices",
                             @"--execute-outputs", @"--execute-threads", @"--execute-records", @"--execute-dialogs",
                             @"--execute-missing", @"--execute-registration", @"--execute-graphics", @"--execute-agc",
@@ -72,7 +73,8 @@ int main(int argc, char **argv) {
                             @"--execute-worker-group",
                             @"--execute-image-header",
                             @"--execute-image-inflate",
-                            @"--execute-image-pixels"];
+                            @"--execute-image-pixels",
+                            @"--execute-texture-upload"];
         if (startupModes.size() != launch.count) return 1;
         for (size_t i = 0; i < startupModes.size(); ++i) {
             if (![prepare[i] isEqual:@(startupModes[i].prepare)] ||

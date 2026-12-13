@@ -90,6 +90,7 @@ DEFERRED = {
     "--prepare-image-release": 342,
     "--prepare-texture-layout": 342,
     "--prepare-texture-map": 342,
+    "--prepare-texture-upload": 342,
 }
 
 
