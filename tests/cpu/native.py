@@ -80,7 +80,8 @@ def native_imports(data, intent, video, user, pad):
                         (b"RegistrationXXX", b"AOLcoIkQDgM#A#B"),
                         (b"KernelDirectXXX", b"B+vc2AO2Zrc#C#D"),
                         (b"DirectLabelXXXX", b"xEszJVGpybs#D#E"),
-                        (b"DirectMapXXXXXX", b"NcaWUxfMNIQ#C#D")):
+                        (b"DirectMapXXXXXX", b"NcaWUxfMNIQ#C#D"),
+                        (b"DriverQueryXXXX", b"F0ZXt5q0ZTA#A#B")):
         data = data.replace(symbol, nid)
     return data
 
@@ -894,9 +895,31 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             movb $0x52, 4194303(%rcx)
             mov $0x62001800, %edi
             xor %esi, %esi
-            mov $32, %edx
+            mov $96, %edx
             .org 0x11e0, 0x90
             call FillServiceXXXX@PLT
+            mov $0x62001800, %edi
+            mov $0x62001900, %esi
+            mov $96, %edx
+            .org 0x1200, 0x90
+            call CopyServiceXXXX@PLT
+            mov $0x62001880, %edi
+            xor %esi, %esi
+            mov $96, %edx
+            .org 0x1220, 0x90
+            call FillServiceXXXX@PLT
+            mov $0x62001880, %edi
+            mov $0x62001980, %esi
+            mov $96, %edx
+            .org 0x1240, 0x90
+            call CopyServiceXXXX@PLT
+            mov $0x62001a00, %edi
+            .org 0x1260, 0x90
+            call driver_tail
+            ud2
+            .org 0x1280, 0x90
+        driver_tail:
+            jmp DriverQueryXXXX@PLT
         .endif
         .endif
         .endif
