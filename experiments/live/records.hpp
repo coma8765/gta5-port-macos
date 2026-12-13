@@ -233,6 +233,20 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
     if (through >= Through::resource_entry)
         calls.push_back({Service::copy, user_trap + 10, bias + 0xf86, frame - 968,
                          frame - 592, bias + 0x2264030 + 628 * 48, 48});
+    if (through >= Through::first_name) {
+        const auto compare = activate(Through::first_name, 0x2252918, "Ovb2dSJOAuE#D#E");
+        auto check_name = [&](uint64_t offset, uint64_t key) {
+            calls.push_back({Service::compare, compare, bias + 0x1c580, frame - 1096,
+                             bias + 0x1c83f97 + offset, bias + key});
+        };
+        check_name(0, 0x21f13f2);
+        if (through >= Through::sections) {
+            check_name(1, 0x21f13f2);
+            // The guest independently resolves the section pointer and size.
+            for (unsigned pass = 0; pass < 2; ++pass)
+                for (auto offset : {0, 1, 14}) check_name(offset, 0x21f3efe);
+        }
+    }
 }
 
 inline bool verify_records(cpu::Engine& engine, const Result& result, Through through,
@@ -320,6 +334,14 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::first_name:
+        return next("libc.prx", "Ovb2dSJOAuE#D#E", 0x2252918, 0x1c580, frame - 1096) &&
+               r.rdi == bias + 0x1c83f98 && r.rsi == bias + 0x21f13f2;
+    case Through::sections:
+        return next("libkernel.prx", "B+vc2AO2Zrc#C#D", 0x2252770, 0x1a105, frame - 1064) &&
+               r.rdi == 65536 && r.rsi == 65536 && r.rdx == 12 && r.rcx == frame - 984 &&
+               read(frame - 824, bias + 0x1c83700) && read(frame - 832, bias + 0x1c83a20) &&
+               read(frame - 840, uint64_t{0x178});
     case Through::resource_entry:
         return next("libc.prx", "Ovb2dSJOAuE#D#E", 0x2252918, 0x1c580, frame - 1096) &&
                r.rdi == bias + 0x1c83f97 && r.rsi == bias + 0x21f13f2 &&

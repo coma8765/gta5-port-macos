@@ -1,5 +1,6 @@
 #include "runtime/session.hpp"
 #include "services/strings.hpp"
+#include "services/compare.hpp"
 #include "services/format.hpp"
 #include "services/mount.hpp"
 #include "services/save_stat.hpp"
@@ -559,6 +560,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         }
+        case Service::compare:
+            if (!run(services::strcmp_binding, [&](const auto& args) {
+                if (args.rdi != call.output || args.rsi != call.source)
+                    throw std::runtime_error("invalid_platform_call");
+                return services::guest_strcmp(engine.memory(), args.rdi, args.rsi);
+            })) return event;
+            break;
         case Service::video_attribute:
             if (!run(services::video_attribute_binding, [&](const auto& args) {
                 if (!returned_video_handle || args.rdi != call.output)
