@@ -11,6 +11,7 @@
 #include "services/threads.hpp"
 #include "services/dialogs.hpp"
 #include "services/uds.hpp"
+#include "services/protection.hpp"
 #include "services/mount.hpp"
 #include "services/save_stat.hpp"
 #include "services/format.hpp"
@@ -39,7 +40,8 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      attr_init, attr_stack, thread_create, attr_destroy, audio_zero, audio_copy, save_zero, save_name,
                      dialog_module, save_user, save_data, common_dialog, save_dialog, mount_zero,
                      save_mount, format, save_stat, save_unmount,
-                     uds_module, uds_zero, uds_initialize, uds_user, uds_context, uds_handle, uds_register };
+                     uds_module, uds_zero, uds_initialize, uds_user, uds_context, uds_handle, uds_register,
+                     graphics_zero, graphics_reset, protect_write, protect_read };
 
 // Only for the existing 0x209, module 257/library 1 dependencies below.
 // Unlisted functions stay on the deferred diagnostic path.
@@ -115,6 +117,8 @@ inline constexpr std::array adapters{
             user_trap + 60, services::uds_create_handle_binding},
     Adapter{Through::uds_register, "libSceNpUniversalDataSystem", services::uds_register_context_nid,
             user_trap + 62, services::uds_register_context_binding},
+    Adapter{Through::protect_write, "libkernel", services::mprotect_nid,
+            user_trap + 64, services::mprotect_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

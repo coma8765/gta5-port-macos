@@ -222,6 +222,11 @@ int main(int argc, char** argv) {
         {"--execute-uds-context", LiveMode::uds_context},
         {"--execute-uds-handle", LiveMode::uds_handle},
         {"--execute-registration", LiveMode::uds_register},
+        {"--prepare-graphics", LiveMode::prepare_graphics},
+        {"--execute-graphics-zero", LiveMode::graphics_zero},
+        {"--execute-graphics-reset", LiveMode::graphics_reset},
+        {"--execute-protect-write", LiveMode::protect_write},
+        {"--execute-graphics", LiveMode::protect_read},
     };
     const auto option = std::ranges::find(options, flag, &Option::flag);
     if (option == std::end(options)) {
