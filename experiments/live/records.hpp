@@ -181,6 +181,9 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
                          bias + 0x1ad1d, frame - 920, frame - 88});
     if (through >= Through::video_entries)
         calls.push_back({Service::fill, service_base + 2, bias + 0x1ad30, frame - 920, frame - 160, 0, 64});
+    if (through >= Through::video_buffers)
+        calls.push_back({Service::video_buffers, activate(Through::video_buffers, 0x2252910, "rKBUtgRrtbk#K#L"),
+                         bias + 0x1add3, frame - 920, frame - 160, frame - 88});
 }
 
 inline bool verify_records(cpu::Engine& engine, const Result& result, Through through,
@@ -224,6 +227,7 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     if (through >= Through::agc_internal &&
         !read(bias + 0x226f270, std::array<uint32_t, 2>{0x216, UINT32_MAX})) return false;
     if (through >= Through::agc_internal && !read(bias + 0x226f340, uint64_t{0x262})) return false;
+    if (result.video_buffers_registered != (through >= Through::video_buffers)) return false;
     if (result.agc_initialized != (through >= Through::agc_init)) return false;
     const auto command = graphics + 72;
     const auto local = ((frame - 1240) & ~uint64_t{31}) - 64;
@@ -267,6 +271,10 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::video_buffers:
+        return next("libkernel.prx", "B+vc2AO2Zrc#C#D", 0x2252770, 0x1a105, frame - 1064) &&
+               r.rdi == 2490368 && r.rsi == 65536 && r.rdx == 12 && r.rcx == frame - 984 &&
+               read(frame - 780, uint32_t{}) && read(frame - 796, uint32_t{76800});
     case Through::video_attribute:
     case Through::video_entries: {
         constexpr auto first = services::DirectMemory::base + first_color_offset;

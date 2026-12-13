@@ -36,7 +36,10 @@ int main(int argc, char **argv) {
                             @"--prepare-driver",
                             @"--prepare-direct",
                             @"--prepare-buffers",
-                            @"--prepare-sync-buffer"];
+                            @"--prepare-sync-buffer",
+                            @"--prepare-display-buffers",
+                            @"--prepare-display-attributes",
+                            @"--prepare-register-buffers"];
         NSArray *launch = @[@"--execute", @"--execute-init-env", @"--execute-atexit", @"--execute-dt-init", @"--execute-main", @"--execute-game-intent", @"--execute-video-out", @"--execute-user-service", @"--execute-pad-init", @"--execute-initial-user", @"--execute-pad-open", @"--execute-pad-info", @"--execute-copy", @"--execute-sysmodule", @"--execute-ngs2-query", @"--execute-allocate", @"--execute-ngs2-create", @"--execute-sampler", @"--execute-submixer", @"--execute-voices",
                             @"--execute-outputs", @"--execute-threads", @"--execute-records", @"--execute-dialogs",
                             @"--execute-missing", @"--execute-registration", @"--execute-graphics", @"--execute-agc",
@@ -44,7 +47,10 @@ int main(int argc, char **argv) {
                             @"--execute-driver",
                             @"--execute-direct",
                             @"--execute-buffers",
-                            @"--execute-sync-buffer"];
+                            @"--execute-sync-buffer",
+                            @"--execute-display-buffers",
+                            @"--execute-display-attributes",
+                            @"--execute-register-buffers"];
         if (startupModes.size() != launch.count) return 1;
         for (size_t i = 0; i < startupModes.size(); ++i) {
             if (![prepare[i] isEqual:@(startupModes[i].prepare)] ||

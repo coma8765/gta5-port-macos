@@ -4,6 +4,7 @@
 #include "services/game_intent.hpp"
 #include "services/video_out.hpp"
 #include "services/video_attribute.hpp"
+#include "services/video_buffers.hpp"
 #include "services/user_service.hpp"
 #include "services/pad.hpp"
 #include "services/memory.hpp"
@@ -136,6 +137,8 @@ inline constexpr std::array adapters{
             user_trap + 84, services::max_name_length_binding},
     Adapter{Through::video_attribute, "libSceVideoOut", services::video_attribute_nid,
             user_trap + 86, services::video_attribute_binding},
+    Adapter{Through::video_buffers, "libSceVideoOut", services::video_buffers_nid,
+            user_trap + 88, services::video_buffers_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

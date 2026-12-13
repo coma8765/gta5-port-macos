@@ -42,4 +42,7 @@ inline constexpr std::array startupModes{
     StartupMode{"5D · Map graphics memory", "--prepare-direct", "--execute-direct"},
     StartupMode{"5D · Prepare command records", "--prepare-buffers", "--execute-buffers"},
     StartupMode{"5D · Map synchronization memory", "--prepare-sync-buffer", "--execute-sync-buffer"},
+    StartupMode{"5D · Prepare two video buffers", "--prepare-display-buffers", "--execute-display-buffers"},
+    StartupMode{"5D · Set video attributes", "--prepare-display-attributes", "--execute-display-attributes"},
+    StartupMode{"5D · Register video buffers", "--prepare-register-buffers", "--execute-register-buffers"},
 };

@@ -93,6 +93,7 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
               << R"(,"save_dialog_loaded":)" << r.save_dialog_loaded
               << R"(,"uds_registered":)" << r.uds_registered
               << R"(,"agc_initialized":)" << r.agc_initialized
+              << R"(,"video_buffers_registered":)" << r.video_buffers_registered
               << R"(,"play_events":)" << r.play_events
               << R"(,"main_services":)" << r.main_services
               << R"(,"verified":)" << report.verified
