@@ -70,7 +70,8 @@ enum class Mode {
     attr_init, attr_stack, thread_create, attr_destroy,
     record_fill, record_copy, second_fill, strlcpy,
     dialog_load, second_user, save_data, common_dialog, save_dialog,
-    mount_fill, save_mount, format_path, save_stat, save_unmount
+    mount_fill, save_mount, format_path, save_stat, save_unmount,
+    uds_load, uds_fill, uds_init, uds_user, uds_context, uds_handle, uds_register
 };
 
 namespace submixer {
@@ -960,10 +961,10 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
     require(result.exit.reason == cpu::Reason::service && result.target_identity &&
             regs.rip == result.exit.trap_pc + 1, "wrong save filesystem service frame");
     if (mode == Mode::save_unmount) {
-        require(result.reason == "service_boundary" && result.target == "8zTFvBIAIN8#D#E" &&
-                result.target_identity->module == "libc.prx" && result.exit.trap_pc == fill_pc &&
-                result.return_pc == 0x802e15 && regs.rax == 0x809f0004 && regs.rdi == next &&
-                regs.rsi == 0 && regs.rdx == 32, "wrong memset boundary after missing save");
+        require(result.reason == "service_boundary" && result.target == "g8cM39EUZ6o#I#J" &&
+                result.target_identity->module == "libSceSysmodule.prx" && result.exit.trap_pc == sysmodule_pc &&
+                result.return_pc == 0x802e15 && regs.rax == 0x809f0004 && regs.rdi == 261,
+                "wrong UDS module load after missing save");
         return;
     }
     const auto index = returns(mode) - 1;
@@ -982,7 +983,99 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 }
 }
 
+namespace uds {
+constexpr uint64_t config = saves::next, user = scratch + 0x1520, context = scratch + 0x1530;
+constexpr uint64_t handle_output = scratch + 0x1540, next = scratch + 0x1560;
+constexpr std::array<PlatformCall, 7> calls{{
+    {Service::sysmodule, sysmodule_pc, 0x802e15, 0x7ffeff88, 261},
+    {Service::fill, fill_pc, 0x802e35, 0x7ffeff88, config, 0, 16},
+    {Service::uds_initialize, first + 100, 0x802e65, 0x7ffeff88, config},
+    {Service::initial_user, initial_user_pc, 0x802e85, 0x7ffeff88, user},
+    {Service::uds_context, first + 102, 0x802eb5, 0x7ffeff88, context},
+    {Service::uds_handle, first + 104, 0x802ed5, 0x7ffeff88, handle_output},
+    {Service::uds_register, first + 106, 0x802f05, 0x7ffeff88, 0},
+}};
+constexpr std::array<const char*, 7> names{nullptr, nullptr, "sjaobBgqeB4", nullptr,
+                                           "5zBnau1uIEo", "hT0IAEvN+M0", "tpFJ8LIKvPw"};
+
+unsigned returns(Mode mode) {
+    switch (mode) {
+    case Mode::uds_load: return 1;
+    case Mode::uds_fill: return 2;
+    case Mode::uds_init: return 3;
+    case Mode::uds_user: return 4;
+    case Mode::uds_context: return 5;
+    case Mode::uds_handle: return 6;
+    case Mode::uds_register: return 7;
+    default: return 0;
+    }
+}
+
+void add_dependency(unsigned count, loader::LinkOptions& options) {
+    loader::NativeDependency dep{"libSceNpUniversalDataSystem.prx", "libSceNpUniversalDataSystem",
+                                 "libSceNpUniversalDataSystem", 0x101, 1, 0x209,
+                                 loader::NativeStartup::stateless, {}};
+    for (unsigned i = 0; i < count; ++i)
+        if (names[i]) dep.exports.push_back({names[i], loader::SymbolKind::function, calls[i].trap_pc});
+    options.native_dependencies.push_back(std::move(dep));
+}
+
+void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sites) {
+    std::array<uint8_t, 144> guard;
+    guard.fill(0xa5);
+    engine.write(config - 8, guard);
+    for (unsigned i = 0; i < count; ++i) {
+        if (names[i]) engine.write(calls[i].trap_pc + 1, std::array<uint8_t, 1>{0xc3});
+        sites.push_back(calls[i]);
+    }
+}
+
+void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    const auto count = returns(mode);
+    std::array<uint8_t, 144> expected, actual{};
+    expected.fill(0xa5);
+    if (count >= 2) {
+        constexpr auto fields = std::bit_cast<std::array<uint8_t, 16>>(std::array<uint64_t, 2>{16, 16384});
+        std::copy(fields.begin(), fields.end(), expected.begin() + 8);
+    }
+    for (unsigned i = 3; i < count && i < 6; ++i) {
+        auto offset = calls[i].output - config + 8;
+        std::fill_n(expected.begin() + offset, 4, 0);
+        expected[offset] = 1;
+    }
+    require(result.save_dialog_initialized && result.uds_registered == (mode == Mode::uds_register) &&
+            memory.read(config - 8, actual) == cpu::CopyResult::ok && actual == expected,
+            "wrong UDS setup, ID write extent or registration state");
+    const auto& regs = result.exit.state;
+    require(result.exit.reason == cpu::Reason::service && result.target_identity &&
+            regs.rip == result.exit.trap_pc + 1 && regs.rax == (mode == Mode::uds_fill ? config : 0),
+            "wrong UDS return status or service frame");
+    if (mode == Mode::uds_load || mode == Mode::uds_register) {
+        const bool final = mode == Mode::uds_register;
+        require(result.reason == "service_boundary" && result.target == "8zTFvBIAIN8#D#E" &&
+                result.target_identity->module == "libc.prx" && result.exit.trap_pc == fill_pc &&
+                result.return_pc == (final ? 0x802f25 : 0x802e35) && regs.rdi == (final ? next : config) &&
+                regs.rsi == 0 && regs.rdx == (final ? 32u : 16u), "wrong UDS memset boundary");
+    } else if (mode == Mode::uds_init) {
+        require(result.reason == "service_boundary" && result.target == "CdWp0oHWGr0#E#F" &&
+                result.target_identity->module == "libSceUserService.prx" && result.exit.trap_pc == initial_user_pc &&
+                result.return_pc == 0x802e85 && regs.rdi == user, "wrong UDS user lookup");
+    } else {
+        require(result.reason == "unresolved_call" && result.target == std::string(names[count]) + "#F#G" &&
+                result.target_identity->module == "libSceNpUniversalDataSystem.prx" &&
+                result.exit.trap_pc == lazy && result.return_pc == calls[count].return_pc, "wrong UDS boundary");
+        if (mode == Mode::uds_fill) require(regs.rdi == config, "wrong UDS parameter address");
+        if (mode == Mode::uds_user)
+            require(regs.rdi == context && regs.rsi == 1 && !regs.rdx && !regs.rcx, "wrong UDS context arguments");
+        if (mode == Mode::uds_context) require(regs.rdi == handle_output, "wrong UDS handle output");
+        if (mode == Mode::uds_handle)
+            require(regs.rdi == 1 && regs.rsi == 1 && !regs.rdx, "wrong UDS register arguments");
+    }
+}
+}
+
 void verify_sampler(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    if (uds::returns(mode)) return uds::verify(mode, result, memory);
     if (saves::returns(mode)) return saves::verify(mode, result, memory);
     if (dialogs::returns(mode)) return dialogs::verify(mode, result, memory);
     if (records::returns(mode)) return records::verify(mode, result, memory);
@@ -1113,10 +1206,11 @@ void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const auto save_calls = saves::returns(mode);
+    const auto uds_calls = uds::returns(mode);
+    const auto save_calls = saves::returns(uds_calls ? Mode::save_unmount : mode);
     const auto dialog_calls = dialogs::returns(save_calls ? Mode::save_dialog : mode);
     const auto record_mode = dialog_calls ? Mode::strlcpy : mode;
-    const auto record_calls = records::returns(record_mode) + dialog_calls + save_calls;
+    const auto record_calls = records::returns(record_mode) + dialog_calls + save_calls + uds_calls;
     const auto thread_calls = threading::returns(record_calls ? Mode::attr_destroy : mode);
     const auto output_mode = thread_calls ? Mode::all_outputs : mode;
     const auto output_calls = outputs::returns(output_mode) + thread_calls + record_calls;
@@ -1237,12 +1331,13 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         threading::bind_services(thread_calls, options.native_dependencies.back());
         dialogs::add_dependencies(options, dialog_calls);
         saves::bind_services(save_calls, options);
+        uds::add_dependency(uds_calls, options);
     }
     auto plan = loader::plan_typed("eboot.bin", read, options);
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 33 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 37 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -1455,6 +1550,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (record_calls) records::prepare(record_mode, *engine, startup.main_call->calls);
     if (dialog_calls) dialogs::prepare(dialog_calls, *engine, startup.main_call->calls);
     if (save_calls) saves::prepare(save_calls, *engine, startup.main_call->calls);
+    if (uds_calls) uds::prepare(uds_calls, *engine, startup.main_call->calls);
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -1856,6 +1952,13 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::format_path);
         check(bytes, Mode::save_stat);
         check(bytes, Mode::save_unmount);
+        check(bytes, Mode::uds_load);
+        check(bytes, Mode::uds_fill);
+        check(bytes, Mode::uds_init);
+        check(bytes, Mode::uds_user);
+        check(bytes, Mode::uds_context);
+        check(bytes, Mode::uds_handle);
+        check(bytes, Mode::uds_register);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);
