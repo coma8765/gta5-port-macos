@@ -54,6 +54,8 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             result.exit = {cpu::Reason::fault, {}, error.what()};
         }
         result.init_env_returned = session.init_env_returned();
+        result.ngs2_loaded = session.ngs2_loaded();
+        result.ngs2_queried = session.ngs2_queried();
         result.pad_info_returned = session.pad_info_returned();
         result.copied = session.copied();
         result.pad_initialized = session.pad_initialized();

@@ -193,6 +193,8 @@ Replace `--execute-` with `--prepare-` for a read-only check of any row.
 | `--execute-pad-open` | Open the standard virtual port for user 1 | `scePadGetControllerInformation` |
 | `--execute-pad-info` | Write 28 bytes of controller capabilities | `memcpy` |
 | `--execute-copy` | Copy 152 bytes of guest callbacks | `sceSysmoduleLoadModule` |
+| `--execute-sysmodule` | Load the built-in silent NGS2 model | `sceNgs2SystemQueryBufferSize` |
+| `--execute-ngs2-query` | Report the default modeled workspace size | `malloc` |
 
 These modes stop at a service boundary. They open no host audio device and
 present no frames. See the [static inventory](tools/inventory.md) for a

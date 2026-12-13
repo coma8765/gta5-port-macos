@@ -1,5 +1,6 @@
 #include "runtime/session.hpp"
 #include "services/memory.hpp"
+#include "services/ngs2.hpp"
 #include "runtime/generated_startup.hpp"
 
 #include <algorithm>
@@ -243,6 +244,20 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
             returned_copy = true;
+            break;
+        case Service::sysmodule:
+            if (!run(services::sysmodule_load_binding, [&](const auto& args) {
+                return modules.load(args.rdi);
+            })) return event;
+            returned_load = true;
+            break;
+        case Service::ngs2_query:
+            if (!ngs2_loaded()) throw std::runtime_error("ngs2_not_loaded");
+            if (!run(services::ngs2_query_binding, [&](const auto& args) {
+                if (args.rsi != call.output) throw std::runtime_error("invalid_platform_call");
+                return services::Ngs2::query(engine.memory(), args.rdi, args.rsi);
+            })) return event;
+            returned_query = true;
             break;
         default: throw std::runtime_error("unsupported_platform_service");
         }

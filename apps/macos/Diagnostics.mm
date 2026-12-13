@@ -14,12 +14,16 @@ NSString *startupDescription(NSString *launchFlag) {
     if ([launchFlag isEqual:@"--execute-pad-open"]) return @"Open a virtual controller and stop before the controller information query.";
     if ([launchFlag isEqual:@"--execute-pad-info"]) return @"Query virtual controller capabilities and stop before the guest copy.";
     if ([launchFlag isEqual:@"--execute-copy"]) return @"Copy the guest callback table and stop before loading a system module.";
+    if ([launchFlag isEqual:@"--execute-sysmodule"]) return @"Load the session's silent NGS2 model and stop at the workspace query.";
+    if ([launchFlag isEqual:@"--execute-ngs2-query"]) return @"Return the workspace size and stop before allocation.";
     return @"Run to the selected startup boundary.";
 }
 
 // Report only observed progress, even if the selected mode aimed further.
 static NSString *progress(NSDictionary *report) {
     if (![report[@"executed"] isEqual:@YES]) return nil;
+    if ([report[@"ngs2_queried"] isEqual:@YES]) return @"Workspace size returned";
+    if ([report[@"ngs2_loaded"] isEqual:@YES]) return @"Silent module loaded";
     if ([report[@"copied"] isEqual:@YES]) return @"Controller callback table copied";
     if ([report[@"pad_info_returned"] isEqual:@YES]) return @"Controller information returned";
     if ([report[@"pad_handle"] isKindOfClass:NSNumber.class])
@@ -63,7 +67,7 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
                             @"callbacks_returned", @"dt_init_entered", @"dt_init_returned",
                             @"constructors_returned", @"constructor_services",
                             @"main_entered", @"main_services", @"game_intent_returned", @"video_out_handle", @"user_service_priority",
-                            @"pad_initialized", @"initial_user", @"pad_handle", @"pad_info_returned", @"copied", @"provider", @"slot",
+                            @"pad_initialized", @"initial_user", @"pad_handle", @"pad_info_returned", @"copied", @"ngs2_loaded", @"ngs2_queried", @"provider", @"slot",
                             @"dispatch_count", @"elapsed_us",
                             @"relative", @"eager", @"plt", @"deferred", @"source_unchanged"]) {
         id value = report[key];

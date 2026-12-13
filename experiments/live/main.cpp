@@ -65,6 +65,8 @@ void print(const ps5::runtime::LiveReport& report) {
               << R"(,"provider":)" << std::quoted(r.target_identity ? r.target_identity->module.value_or("") : "")
               << R"(,"pad_info_returned":)" << r.pad_info_returned
               << R"(,"copied":)" << r.copied
+              << R"(,"ngs2_loaded":)" << r.ngs2_loaded
+              << R"(,"ngs2_queried":)" << r.ngs2_queried
               << R"(,"main_services":)" << r.main_services
               << R"(,"verified":)" << report.verified
               << R"(,"last_stage":)" << std::quoted(r.stage)
@@ -111,13 +113,17 @@ int main(int argc, char** argv) {
     else if (flag == "--execute-pad-info") mode = LiveMode::pad_info;
     else if (flag == "--prepare-copy") mode = LiveMode::prepare_copy;
     else if (flag == "--execute-copy") mode = LiveMode::copy;
+    else if (flag == "--prepare-sysmodule") mode = LiveMode::prepare_module;
+    else if (flag == "--execute-sysmodule") mode = LiveMode::sysmodule;
+    else if (flag == "--prepare-ngs2-query") mode = LiveMode::prepare_query;
+    else if (flag == "--execute-ngs2-query") mode = LiveMode::ngs2_query;
     else if (flag == "--prepare-user-service") mode = LiveMode::prepare_user;
     else if (flag == "--execute-user-service") mode = LiveMode::user_service;
     else if (flag == "--execute") mode = LiveMode::first_call;
     else if (flag == "--execute-init-env") mode = LiveMode::init_env;
     else if (flag == "--execute-atexit") mode = LiveMode::register_callbacks;
     else {
-        std::cerr << "usage: ps5_live IMAGE (--prepare|--prepare-atexit|--execute|--execute-init-env|--execute-atexit|--prepare-dt-init|--execute-dt-init|--prepare-main|--execute-main|--prepare-game-intent|--execute-game-intent|--prepare-video-out|--execute-video-out|--prepare-user-service|--execute-user-service|--prepare-pad-init|--execute-pad-init|--prepare-initial-user|--execute-initial-user|--prepare-pad-open|--execute-pad-open|--prepare-pad-info|--execute-pad-info|--prepare-copy|--execute-copy)\n";
+        std::cerr << "usage: ps5_live IMAGE (--prepare|--prepare-atexit|--execute|--execute-init-env|--execute-atexit|--prepare-dt-init|--execute-dt-init|--prepare-main|--execute-main|--prepare-game-intent|--execute-game-intent|--prepare-video-out|--execute-video-out|--prepare-user-service|--execute-user-service|--prepare-pad-init|--execute-pad-init|--prepare-initial-user|--execute-initial-user|--prepare-pad-open|--execute-pad-open|--prepare-pad-info|--execute-pad-info|--prepare-copy|--execute-copy|--prepare-sysmodule|--execute-sysmodule|--prepare-ngs2-query|--execute-ngs2-query)\n";
         return 2;
     }
     bool execute = !preparation_only(mode);

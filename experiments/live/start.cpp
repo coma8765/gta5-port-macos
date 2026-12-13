@@ -110,6 +110,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     prep.check();
     const auto through = [&] {
         switch (mode) {
+        case LiveMode::prepare_module: case LiveMode::sysmodule: return Through::sysmodule;
+        case LiveMode::prepare_query: case LiveMode::ngs2_query: return Through::ngs2_query;
         case LiveMode::prepare_info: case LiveMode::pad_info: return Through::pad_info;
         case LiveMode::prepare_copy: case LiveMode::copy: return Through::copy;
         case LiveMode::prepare_pad: case LiveMode::pad_init: return Through::pad_init;
@@ -129,7 +131,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool opened = through >= Through::pad_open;
     const bool info = through >= Through::pad_info;
     const bool copy = through >= Through::copy;
-    const unsigned extra = pad + initial + opened + info + copy;
+    const bool module = through >= Through::sysmodule;
+    const bool query = through >= Through::ngs2_query;
+    const unsigned extra = pad + initial + opened + info + copy + module + query;
     const bool user = through >= Through::user_service;
     const bool video = through >= Through::video_out;
     const bool intent = through >= Through::game_intent;
@@ -303,6 +307,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                     if (copy) calls.push_back({Service::copy,
                         activate(Through::copy, 0x2252680, "Q3VBxCXhUHs#D#E"), image.bias + 0x119c,
                         inner_frame + 8, image.bias + 0x2272600, inner_frame + 512, 152});
+                    const auto audio_sp = inner_frame - 752 - 8;
+                    if (module) calls.push_back({Service::sysmodule,
+                        activate(Through::sysmodule, 0x22526f8, "g8cM39EUZ6o#I#J"), image.bias + 0x169df, audio_sp, 0});
+                    if (query) calls.push_back({Service::ngs2_query,
+                        activate(Through::ngs2_query, 0x22527b0, "pgFAiLR5qT4#G#H"), image.bias + 0x169fa, audio_sp,
+                        inner_frame - 72});
                 }
             }
         }
@@ -323,12 +333,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         expected.front() = expected.size();
         report.verified = result.dt_init_returned && result.main_entered &&
             result.constructors_returned == startup.dt_init->targets.size() &&
+            result.ngs2_loaded == module && result.ngs2_queried == query &&
             result.pad_info_returned == info && result.copied == copy &&
             result.pad_initialized == pad && result.initial_user.has_value() == initial &&
             result.pad_handle.has_value() == opened &&
             result.game_intent_returned == intent && result.user_service_priority.has_value() == user &&
             result.main_services == unsigned(2 + intent + 2 * video + user + extra) &&
-            result.reason == "unresolved_call" && trap != startup.targets.end() &&
+            result.reason == (query ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
             regs.rip == trap->first + 1 && result.video_out_handle.has_value() == video &&
             engine->memory().read(frame - 48, params) == cpu::CopyResult::ok && params == expected;
         if (report.verified && intent) {
@@ -369,12 +380,29 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             }
             if (copy) {
                 std::array<uint8_t, 152> source{}, destination{};
-                report.verified = report.verified && regs.rsp == inner_frame - 752 - 8 && regs.rdi == 11 &&
+                report.verified = report.verified && regs.rsp == inner_frame - 752 - 8 &&
                     engine->memory().read(inner_frame + 512, source) == cpu::CopyResult::ok &&
                     engine->memory().read(bias + 0x2272600, destination) == cpu::CopyResult::ok &&
-                    destination == source && result.slot == bias + 0x22526f8 &&
-                    trap->second->required.module == "libSceSysmodule.prx" &&
-                    result.target == "g8cM39EUZ6o#I#J" && result.return_pc == bias + 0x169df;
+                    destination == source;
+                if (query) {
+                    std::array<uint8_t, 56> buffer{};
+                    constexpr auto size = services::Ngs2::system_buffer_size;
+                    constexpr std::array<uint64_t, 7> layout{0, size};
+                    report.verified = report.verified && regs.rdi == size && word(inner_frame - 708, 0) &&
+                        engine->memory().read(inner_frame - 72, buffer) == cpu::CopyResult::ok &&
+                        std::bit_cast<std::array<uint64_t, 7>>(buffer) == layout &&
+                        result.slot == bias + 0x2252690 && trap->first == traps + 1 &&
+                        services::libc_function_binding(*trap->second, traps + 1, "gQX+4GDQjpM") &&
+                        result.target == "gQX+4GDQjpM#D#E" && result.return_pc == bias + 0x16a1b;
+                } else if (module) {
+                    report.verified = report.verified && !regs.rdi && regs.rsi == inner_frame - 72 &&
+                        result.slot == bias + 0x22527b0 && trap->second->required.module == "libSceNgs2.prx" &&
+                        result.target == "pgFAiLR5qT4#G#H" && result.return_pc == bias + 0x169fa;
+                } else {
+                    report.verified = report.verified && regs.rdi == 11 && result.slot == bias + 0x22526f8 &&
+                        trap->second->required.module == "libSceSysmodule.prx" &&
+                        result.target == "g8cM39EUZ6o#I#J" && result.return_pc == bias + 0x169df;
+                }
             } else if (info) {
                 report.verified = report.verified && regs.rsp == inner_frame + 8 &&
                     regs.rdi == bias + 0x2272600 && regs.rsi == inner_frame + 512 && regs.rdx == 152 &&

@@ -18,6 +18,7 @@ struct Result {
     bool init_env_returned{};
     bool main_entered{}, game_intent_returned{};
     unsigned main_services{};
+    bool ngs2_loaded{}, ngs2_queried{};
     bool pad_initialized{}, pad_info_returned{}, copied{};
     std::optional<uint32_t> initial_user, pad_handle;
     std::optional<uint64_t> slot;
