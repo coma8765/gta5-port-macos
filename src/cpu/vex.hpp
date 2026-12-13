@@ -11,7 +11,7 @@ namespace ps5::cpu {
 // Unicorn 2.1.4 executes two-byte VEX VDIVSS as legacy DIVSS, ignoring
 // VEX.vvvv. Correct the register form at the instruction boundary. Guest
 // memory operands and other instruction lengths remain with the backend.
-inline bool correct_vex(uc_engine* uc, GuestMemory& memory, uint64_t pc, uint32_t size) {
+inline bool correct_vex(uc_engine* uc, auto& memory, uint64_t pc, uint32_t size) {
     std::array<uint8_t, 4> op{};
     if (uc_mem_read(uc, pc, op.data(), size) != UC_ERR_OK) return false;
     if (op[0] != 0xc5) return true;

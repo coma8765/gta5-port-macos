@@ -12,12 +12,12 @@ struct VectorStep {
     const char* detail = "invalid_instruction";
 };
 
-inline VectorStep vector_step(uc_engine* uc, GuestMemory& memory, uint64_t pc) {
+inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc) {
     using Vector = std::array<uint32_t, 8>;
     auto read = [&](int id, auto& value) { return uc_reg_read(uc, id, &value) == UC_ERR_OK; };
     auto write = [&](int id, const auto& value) { return uc_reg_write(uc, id, &value) == UC_ERR_OK; };
     std::array<uint8_t, 8> op{};
-    if (memory.read(pc, std::span(op).first(3)) != CopyResult::ok || op[0] != 0xc5) return {};
+    if (memory.fetch(pc, std::span(op).first(3)) != CopyResult::ok || op[0] != 0xc5) return {};
     if (op[1] == 0xf8 && op[2] == 0x77) {
         for (int i = 0; i < 16; ++i) {
             Vector lanes{};
@@ -25,7 +25,7 @@ inline VectorStep vector_step(uc_engine* uc, GuestMemory& memory, uint64_t pc) {
         }
         return {pc + 3};
     }
-    if (memory.read(pc, std::span(op).first(4)) != CopyResult::ok) return {};
+    if (memory.fetch(pc, std::span(op).first(4)) != CopyResult::ok) return {};
     const int reg = (op[3] >> 3 & 7) | ((~op[1] & 128) >> 4);
     const int rm = op[3] & 7, mod = op[3] >> 6;
     const auto pp = op[1] & 3;
@@ -49,7 +49,7 @@ inline VectorStep vector_step(uc_engine* uc, GuestMemory& memory, uint64_t pc) {
                           UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI};
     const bool relative = mod == 0 && rm == 5;
     const auto bytes = relative || mod == 2 ? 8u : mod == 1 ? 5u : 4u;
-    if (memory.read(pc, std::span(op).first(bytes)) != CopyResult::ok) return {};
+    if (memory.fetch(pc, std::span(op).first(bytes)) != CopyResult::ok) return {};
     uint64_t address = pc + bytes;
     if (!relative && !read(bases[rm], address)) return {};
     if (bytes == 5) address += static_cast<int8_t>(op[4]);
