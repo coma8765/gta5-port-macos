@@ -633,6 +633,15 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov $32, %edx
             .org 0xbe0, 0x90
             call StringCopyXXXXX@PLT
+            cmp $7, %rax
+            jne fail
+            cmpl $0x74786966, 0x62000f40
+            jne fail
+            cmpl $0x00657275, 0x62000f44
+            jne fail
+            mov $160, %edi
+            .org 0xc20, 0x90
+            call SysmoduleLoadXX@PLT
         .endif
         .endif
         .endif

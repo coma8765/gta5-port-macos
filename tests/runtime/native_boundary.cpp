@@ -68,7 +68,7 @@ enum class Mode {
     first_route, first_play, all_routes,
     first_master_setup, master_setups, first_output, first_master_play, all_outputs,
     attr_init, attr_stack, thread_create, attr_destroy,
-    record_fill, record_copy, second_fill
+    record_fill, record_copy, second_fill, strlcpy
 };
 
 namespace submixer {
@@ -739,6 +739,7 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 }
 
 namespace records {
+constexpr uint64_t strlcpy_pc = first + 84;
 constexpr uint64_t source = scratch + 0xd80, record = threading::zero_target, second = scratch + 0xf00;
 constexpr uint64_t destination = scratch + 0xf40, label = scratch + 0xf80;
 constexpr std::array<uint8_t, 8> text{'f','i','x','t','u','r','e',0};
@@ -748,6 +749,7 @@ unsigned returns(Mode mode) {
     case Mode::record_fill: return 1;
     case Mode::record_copy: return 2;
     case Mode::second_fill: return 3;
+    case Mode::strlcpy: return 4;
     default: return 0;
     }
 }
@@ -765,6 +767,9 @@ void prepare(Mode mode, cpu::Engine& engine, std::vector<PlatformCall>& calls) {
     calls.push_back({Service::copy, copy_pc, 0x802b85, 0x7ffeff88, record, source, 112});
     if (mode == Mode::record_copy) return;
     calls.push_back({Service::fill, fill_pc, 0x802bb5, 0x7ffeff88, second, 0, 32});
+    if (mode == Mode::second_fill) return;
+    engine.write(strlcpy_pc + 1, std::array<uint8_t, 1>{0xc3});
+    calls.push_back({Service::strlcpy, strlcpy_pc, 0x802be5, 0x7ffeff88, destination, label, 32});
 }
 
 void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
@@ -773,12 +778,20 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
     for (unsigned i = 0; i < 112; ++i)
         expected[8 + i] = mode == Mode::record_fill ? 0 : static_cast<uint8_t>(i + 1);
     if (returns(mode) >= 3) std::fill_n(expected.begin() + 136, 32, 0);
+    if (mode == Mode::strlcpy) std::copy(text.begin(), text.end(), expected.begin() + 200);
     require(memory.read(record - 8, actual) == cpu::CopyResult::ok && actual == expected,
             "wrong post-thread memory contents or write extent");
     const auto& regs = result.exit.state;
     require(result.thread_status == 0x80020023u && result.exit.reason == cpu::Reason::service &&
-            result.target_identity && result.target_identity->module == "libc.prx" &&
-            regs.rip == result.exit.trap_pc + 1, "wrong post-thread libc frame");
+            result.target_identity && regs.rip == result.exit.trap_pc + 1, "wrong post-thread service frame");
+    if (mode == Mode::strlcpy) {
+        require(result.reason == "service_boundary" && result.target == "g8cM39EUZ6o#I#J" &&
+                result.target_identity->module == "libSceSysmodule.prx" && result.exit.trap_pc == sysmodule_pc &&
+                result.return_pc == 0x802c25 && regs.rax == 7 && regs.rdi == 160,
+                "wrong Sysmodule load after strlcpy");
+        return;
+    }
+    require(result.target_identity->module == "libc.prx", "wrong post-thread libc provider");
     if (mode == Mode::record_fill) {
         require(result.reason == "service_boundary" && result.target == "Q3VBxCXhUHs#D#E" &&
                 result.exit.trap_pc == copy_pc && result.return_pc == 0x802b85 && regs.rax == record &&
@@ -975,6 +988,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (constructors) libc.exports.push_back({"8zTFvBIAIN8", loader::SymbolKind::function, fill_pc});
     if (copy) libc.exports.push_back({"Q3VBxCXhUHs", loader::SymbolKind::function, copy_pc});
     if (ngs2) libc.exports.push_back({"gQX+4GDQjpM", loader::SymbolKind::function, malloc_pc});
+    if (mode == Mode::strlcpy)
+        libc.exports.push_back({"SfQIZcqvvms", loader::SymbolKind::function, records::strlcpy_pc});
     auto read = [&](std::string_view name) -> std::optional<std::vector<uint8_t>> {
         if (name == "eboot.bin") return bytes;
         return {};
@@ -1647,6 +1662,7 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::record_fill);
         check(bytes, Mode::record_copy);
         check(bytes, Mode::second_fill);
+        check(bytes, Mode::strlcpy);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);
