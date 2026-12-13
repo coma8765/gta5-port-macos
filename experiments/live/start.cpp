@@ -520,7 +520,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                 result.target == "m87BHxt-H60#L#M" &&
                 result.return_pc == startup.main_call->address + 0x54 && regs.rdi == frame - 48;
         }
-        if (!report.verified && result.reason == "unresolved_call")
+        if (!report.verified && (result.reason == "unresolved_call" || result.reason == "service_boundary"))
             result.reason = "unexpected_boundary";
         return;
     }
@@ -580,27 +580,17 @@ LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limit
             // A grouped checkpoint verifies each shorter prefix in a fresh
             // session before advancing. The whole operation shares the same
             // pinned image, dispatch allowance and absolute deadline.
-            auto remaining = limits;
-            if (mode == LiveMode::sampler_create || mode == LiveMode::sampler_allocate) {
-                for (auto prefix : {LiveMode::sampler_query, LiveMode::sampler_allocate}) {
-                    if (mode == prefix) break;
-                    LiveReport previous;
-                    attempt(previous, *tree, prefix, {remaining, prep.deadline});
-                    if (!previous.verified) {
-                        previous.verified_prefixes = report.verified_prefixes;
-                        previous.prefix_dispatches = report.prefix_dispatches;
-                        report = std::move(previous);
-                        break;
-                    }
-                    require(previous.result.dispatches < remaining.max_dispatches, "dispatch_limit");
-                    remaining.max_dispatches -= previous.result.dispatches;
-                    report.prefix_dispatches += previous.result.dispatches;
-                    ++report.verified_prefixes;
-                    prep.check();
-                }
-            }
-            if (report.result.reason.empty())
-                attempt(report, *tree, mode, {remaining, prep.deadline});
+            constexpr std::array sampler_steps{LiveMode::sampler_query, LiveMode::sampler_allocate,
+                                                 LiveMode::sampler_create};
+            auto step = std::ranges::find(sampler_steps, mode);
+            std::span<const LiveMode> stages{&mode, 1};
+            if (step != sampler_steps.end())
+                stages = std::span(sampler_steps).first(step - sampler_steps.begin() + 1);
+            checkpoints(report, stages, limits.max_dispatches, [&](auto current, auto& next, auto budget) {
+                auto remaining = limits;
+                remaining.max_dispatches = budget;
+                attempt(next, *tree, current, {remaining, prep.deadline});
+            });
         } catch (const std::exception& error) {
             result.reason = error.what();
         }
