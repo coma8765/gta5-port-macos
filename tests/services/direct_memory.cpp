@@ -132,6 +132,18 @@ int main() {
     check(allocate(page, 0) == 0 && memory.word(8) == size);
     check(allocate(page) == 0 && memory.word(8) == size + alignment);
     check(map(size, page) == 0 && memory.word(16) == DirectMemory::base + size && calls == 2);
+    // A small page at the midpoint tests the expanded range without a
+    // large fixture. The next equally aligned page must hit the cap.
+    constexpr auto halfway = DirectMemory::capacity / 2;
+    check(allocate(page, halfway) == 0 && memory.word(8) == halfway);
+    std::fill_n(memory.bytes.begin() + 16, 8, 0);
+    constexpr uint64_t virtual_address = 0x54000000; // First 64 MiB boundary above the base.
+    check(session.map_named(memory, 16, page, 0x32, 0, halfway, halfway, 32,
+                            [](uint64_t address, auto bytes) {
+                                check(address == virtual_address && bytes.size() == page);
+                            }) == 0);
+    check(memory.word(16) == virtual_address);
+    rejects([&] { allocate(page, halfway); });
     DirectMemory other;
     check(other.allocate(memory, page, 0, 12, 8) == 0 && memory.word(8) == 0);
 }

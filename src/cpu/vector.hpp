@@ -50,7 +50,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                           UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
                           UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
                           UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
-    enum class Kind { load, store, to_gpr, xor_bits, equal, add, maximum, shift, and_not };
+    enum class Kind { load, store, to_gpr, xor_bits, equal, add, maximum, shift, and_not,
+                      broadcast, from_gpr, insert, extract, shuffle, bit_and, subtract };
     Kind kind;
     unsigned length = wide ? 32 : 16;
     if (map == 1 && ((pp == 2 && (opcode == 0x6f || opcode == 0x7f)) ||
@@ -64,6 +65,24 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (direct) return delegate;
         kind = opcode == 0xd6 || (pp == 1 && opcode == 0x7e) ? Kind::store : Kind::load;
         length = 8;
+    } else if (map == 1 && pp == 1 && opcode == 0x6e && !w) {
+        if (lhs || wide) return {};
+        kind = direct ? Kind::from_gpr : Kind::load;
+        length = 4;
+    } else if (map == 2 && pp == 1 && opcode == 0x58 && relative && !w && !wide) {
+        if (lhs) return {};
+        kind = Kind::broadcast;
+        length = 4;
+    } else if (map == 3 && pp == 1 && !w && !wide && direct && (opcode == 0x22 || opcode == 0x16)) {
+        if (opcode == 0x16 && lhs) return {};
+        kind = opcode == 0x22 ? Kind::insert : Kind::extract;
+    } else if (map == 1 && pp == 1 && opcode == 0x70 && !wide && direct) {
+        if (lhs) return {};
+        kind = Kind::shuffle;
+    } else if (map == 1 && pp == 1 && opcode == 0xdb && !wide && (direct || relative)) {
+        kind = Kind::bit_and;
+    } else if (map == 1 && pp == 1 && opcode == 0xfa && !wide && direct) {
+        kind = Kind::subtract;
     } else if (map == 1 && pp == 1 && opcode == 0x7e && direct) {
         if (lhs || wide) return {};
         kind = Kind::to_gpr;
@@ -80,16 +99,26 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else return delegate;
 
     const unsigned displacement = relative || mod == 2 ? 4 : mod == 1 ? 1 : 0;
-    const unsigned size = prefix + 2 + displacement;
+    const bool immediate = kind == Kind::insert || kind == Kind::extract || kind == Kind::shuffle;
+    const unsigned size = prefix + 2 + displacement + immediate;
     // Invalid translations may first report just the prefix and opcode.
     // Let the invalid-instruction path fetch the full operand exactly once.
     if (decoded_size && size != decoded_size) return delegate;
-    if (displacement && !fetch(size)) return {};
+    if ((displacement || immediate) && !fetch(size)) return {};
     const auto next = pc + size;
     Vector value{}, rhs{};
-    if (kind == Kind::to_gpr) {
+    const unsigned selector = immediate ? op[size - 1] : 0;
+    if (kind == Kind::from_gpr || kind == Kind::insert) {
+        uint64_t source{};
+        if (!read(bases[rm], source)) return {};
+        if (kind == Kind::insert && !read(UC_X86_REG_XMM0 + lhs, value)) return {};
+        value[selector & 3] = static_cast<uint32_t>(source);
+        if (!write(UC_X86_REG_YMM0 + reg, value)) return {};
+        return {next};
+    }
+    if (kind == Kind::to_gpr || kind == Kind::extract) {
         // VMOVD to a 32-bit register zero-extends into its 64-bit parent.
-        if (!read(UC_X86_REG_XMM0 + reg, value) || !write(bases[rm], uint64_t(value[0]))) return {};
+        if (!read(UC_X86_REG_XMM0 + reg, value) || !write(bases[rm], uint64_t(value[selector & 3]))) return {};
         return {next};
     }
     if (direct) {
@@ -111,7 +140,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         }
         if (store) return {next};
     }
-    if (kind == Kind::load) value = rhs;
+    if (kind == Kind::broadcast) std::fill_n(value.begin(), 4, rhs[0]);
+    else if (kind == Kind::shuffle) {
+        for (unsigned i = 0; i < 4; ++i) value[i] = rhs[(selector >> (i * 2)) & 3];
+    } else if (kind == Kind::load) value = rhs;
     else {
         Vector x{};
         if (!read(UC_X86_REG_YMM0 + lhs, x)) return {};
@@ -122,6 +154,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             case Kind::add: value[i] = x[i] + rhs[i]; break;
             case Kind::maximum: value[i] = std::max(x[i], rhs[i]); break;
             case Kind::shift: value[i] = rhs[i] >= 32 ? 0 : x[i] << rhs[i]; break;
+            case Kind::subtract: value[i] = x[i] - rhs[i]; break;
+            case Kind::bit_and: value[i] = x[i] & rhs[i]; break;
             case Kind::and_not: value[i] = ~x[i] & rhs[i]; break;
             default: return {};
             }
