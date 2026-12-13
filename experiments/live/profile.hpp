@@ -54,6 +54,7 @@ struct Adapter {
 };
 // The original malloc trap directly precedes the free trap. A callable
 // profile needs a dedicated INT3/RET pair shared by both malloc references.
+inline constexpr uint64_t free_trap = user_trap + 108;
 inline constexpr uint64_t allocation_trap = user_trap + 16;
 inline constexpr std::array adapters{
     Adapter{Through::user_service, "libSceUserService", services::user_service_initialize_nid,
@@ -162,6 +163,8 @@ inline constexpr std::array adapters{
             user_trap + 104, services::thread_pad_release_binding},
     Adapter{Through::thread_pad_destroy, "libc", services::thread_pad_destroy_nid,
             user_trap + 106, services::thread_pad_destroy_binding},
+    Adapter{Through::reader_free, "libc", services::free_nid,
+            free_trap, services::free_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {
@@ -203,8 +206,10 @@ inline loader::LinkOptions profile(Through through = Through::first_call) {
     add("libSceSaveDataDialog.native", "libSceSaveDataDialog", "libSceSaveDataDialog.native");
     add("libkernel", "libkernel", "libkernel", {{"f7uOxY9mM1U", SymbolKind::data, guard}});
     add("libc", "libc", "libc", {{"P330P3dFF68", SymbolKind::data, object},
-                                {"tIhsqj0qsFE", SymbolKind::function, traps + 2},
                                 {"bzQExy189ZI", SymbolKind::function, first}});
+    if (through < Through::reader_free)
+        options.native_dependencies.back().exports.push_back(
+            {services::free_nid, SymbolKind::function, traps + 2});
     if (through < Through::allocate)
         options.native_dependencies.back().exports.push_back(
             {services::malloc_nid, SymbolKind::function, traps + 1});

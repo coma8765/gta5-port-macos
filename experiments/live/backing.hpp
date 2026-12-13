@@ -53,7 +53,7 @@ inline void verify_atexit_definition(const loader::Module& lib, std::span<const 
 // Independent of the offered export list. The pinned main has two references
 // to the libc constant, a guard reference and two GOT/PLT pairs.
 inline void verify_eager_backing(const loader::Plan& plan, const PreparedStartup& startup,
-                                 bool callable_malloc = false) {
+                                 bool callable_malloc = false, bool callable_free = false) {
     using namespace loader;
     struct Expected {
         uint64_t target;
@@ -62,6 +62,7 @@ inline void verify_eager_backing(const loader::Plan& plan, const PreparedStartup
         SymbolKind kind;
         uint64_t address;
     };
+    const auto free_address = callable_free ? free_trap : traps + 2;
     const auto malloc_address = callable_malloc ? allocation_trap : traps + 1;
     const Expected expected[] = {
         {0x2a18048, 1, 5, "P330P3dFF68#D#E", "libc.prx", SymbolKind::data, object},
@@ -69,8 +70,8 @@ inline void verify_eager_backing(const loader::Plan& plan, const PreparedStartup
         {0x2a52618, 6, 7, "f7uOxY9mM1U#C#D", "libkernel.prx", SymbolKind::data, guard},
         {0x2a52620, 6, 9, "gQX+4GDQjpM#D#E", "libc.prx", SymbolKind::function, malloc_address},
         {0x2a52690, 7, 9, "gQX+4GDQjpM#D#E", "libc.prx", SymbolKind::function, malloc_address},
-        {0x2a52628, 6, 10, "tIhsqj0qsFE#D#E", "libc.prx", SymbolKind::function, traps + 2},
-        {0x2a52698, 7, 10, "tIhsqj0qsFE#D#E", "libc.prx", SymbolKind::function, traps + 2},
+        {0x2a52628, 6, 10, "tIhsqj0qsFE#D#E", "libc.prx", SymbolKind::function, free_address},
+        {0x2a52698, 7, 10, "tIhsqj0qsFE#D#E", "libc.prx", SymbolKind::function, free_address},
     };
     std::set<uint64_t> seen;
     for (const auto& b : plan.bindings) {

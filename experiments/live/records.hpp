@@ -375,6 +375,9 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
             calls.push_back({Service::allocate, allocation_trap, bias + 0x16a235, frame - 664,
                              0, 0, 18568});
         }
+        if (through >= Through::reader_free)
+            calls.push_back({Service::deallocate, activate(Through::reader_free, 0x2252698, "tIhsqj0qsFE#D#E"),
+                             bias + 0x181c91, frame - 632, first_worker_data + 16 * 16});
     }
 }
 
@@ -471,6 +474,9 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::reader_free:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x1923ad, frame - 1992) &&
+               r.rdi == frame - 1843 && !r.rsi && r.rdx == 3 && !result.allocation;
     case Through::resource_reader:
         return next("libc.prx", "tIhsqj0qsFE#D#E", 0x2252698, 0x181c91, frame - 632) &&
                result.allocation == first_worker_data + 16 * 16 && r.rdi == *result.allocation &&
