@@ -76,7 +76,8 @@ enum class Mode {
     first_gpu_fill, second_gpu_fill, writable_data, readonly_data, agc_init,
     agc_defaults, agc_internal, agc_trinity, registration_query,
     direct_allocate, direct_label, direct_map,
-    first_record_fill, first_record_copy, second_record_fill, second_record_copy, default_owner
+    first_record_fill, first_record_copy, second_record_fill, second_record_copy, default_owner,
+    max_name_length, second_allocate, second_label, second_map
 };
 
 namespace submixer {
@@ -1085,7 +1086,11 @@ constexpr uint64_t output = scratch + 0x17f0, next = scratch + 0x1800, base = 0x
 constexpr uint64_t size = 4194304, alignment = 65536;
 constexpr char pattern[] = "fixture%d_%zuKB", name[] = "fixture0_4096KB";
 constexpr uint64_t driver_output = scratch + 0x1a00, driver_tail = 0x803280;
-constexpr std::array<PlatformCall, 8> calls{{
+constexpr uint64_t length_output = scratch + 0x1a20, length_tail = 0x8032d0;
+constexpr uint64_t second_physical = scratch + 0x1a40, second_label = scratch + 0x1a60;
+constexpr uint64_t second_output = scratch + 0x1a90, second_base = 0x52400000, second_size = 65536;
+constexpr char second_name[] = "fixture1_64KB";
+constexpr std::array<PlatformCall, 12> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1094,6 +1099,10 @@ constexpr std::array<PlatformCall, 8> calls{{
     {Service::fill, fill_pc, 0x803225, 0x7ffeff88, next + 128, 0, 96},
     {Service::copy, copy_pc, 0x803245, 0x7ffeff88, next + 128, scratch + 0x1980, 96},
     {Service::default_owner, first + 126, 0x803265, 0x7ffeff88, driver_output, 0, 0, driver_tail},
+    {Service::max_name_length, first + 128, 0x8032b5, 0x7ffeff88, length_output, 0, 0, length_tail},
+    {Service::direct_allocate, first + 120, 0x803315, 0x7ffeff88, second_physical, alignment, second_size},
+    {Service::direct_label, first + 122, 0x803355, 0x7ffeff88, second_label, format, 32},
+    {Service::direct_map, first + 124, 0x803395, 0x7ffeff88, second_output, alignment, second_size, second_label},
 }};
 
 unsigned returns(Mode mode) {
@@ -1106,6 +1115,10 @@ unsigned returns(Mode mode) {
     case Mode::second_record_fill: return 6;
     case Mode::second_record_copy: return 7;
     case Mode::default_owner: return 8;
+    case Mode::max_name_length: return 9;
+    case Mode::second_allocate: return 10;
+    case Mode::second_label: return 11;
+    case Mode::second_map: return 12;
     default: return 0;
     }
 }
@@ -1125,9 +1138,73 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         }
         engine.write(next - 8, records);
     }
-    for (unsigned i = 0; i < count; ++i)
-        if (i < 3 || i == 7) engine.write(calls[i].trap_pc + 1, std::array<uint8_t, 1>{0xc3});
+    if (count >= 8) {
+        std::array<uint8_t, 136> second;
+        second.fill(0xa5);
+        std::fill_n(second.begin() + 120, 8, 0);
+        engine.write(length_output - 8, second);
+    }
+    for (unsigned i = 0; i < std::min(count, 9u); ++i)
+        if (i < 3 || i >= 7) engine.write(calls[i].trap_pc + 1, std::array<uint8_t, 1>{0xc3});
     sites.insert(sites.end(), calls.begin(), calls.begin() + count);
+}
+
+void verify_second(unsigned count, const Result& result, cpu::Engine& engine) {
+    const auto& regs = result.exit.state;
+    auto& memory = engine.memory();
+    std::array<uint8_t, 136> expected, actual{};
+    expected.fill(0xa5);
+    if (count >= 10) {
+        const auto offset = std::bit_cast<std::array<uint8_t, 8>>(size);
+        std::copy(offset.begin(), offset.end(), expected.begin() + 40);
+    }
+    if (count >= 11) std::copy_n(second_name, sizeof(second_name), expected.begin() + 72);
+    const auto address = std::bit_cast<std::array<uint8_t, 8>>(count >= 12 ? second_base : uint64_t{});
+    std::copy(address.begin(), address.end(), expected.begin() + 120);
+    require(memory.read(length_output - 8, actual) == cpu::CopyResult::ok && actual == expected,
+            "wrong maximum name length output, second allocation, label, address or guard");
+    if (count == 8) {
+        std::array<uint8_t, 5> call{}, jump{};
+        engine.read(0x8032b0, call);
+        engine.read(length_tail, jump);
+        require(call == std::array<uint8_t, 5>{0xe8, 0x1b, 0, 0, 0} && jump[0] == 0xe9 &&
+                result.reason == "unresolved_call" && result.exit.trap_pc == lazy &&
+                result.target == "uJziRsODk1c#A#B" && result.target_identity->module == "libSceAgcDriver.prx" &&
+                result.return_pc == calls[8].return_pc && regs.rax == 0x8a6c9018u && regs.rdi == length_output,
+                "wrong deferred maximum name length query");
+        return;
+    }
+    require(result.reason == "service_boundary", "expected bound call after maximum name length");
+    if (count < 12)
+        require(result.exit.trap_pc == calls[count].trap_pc && result.return_pc == calls[count].return_pc,
+                "wrong second allocation call site");
+    if (count == 9) {
+        require(result.target == "B+vc2AO2Zrc#C#D" && result.target_identity->module == "libkernel.prx" &&
+                regs.rax == 0x8a6c9018u && regs.rdi == second_size && regs.rsi == alignment &&
+                regs.rdx == 12 && regs.rcx == second_physical, "wrong second allocation request");
+    } else if (count == 10) {
+        require(result.target == "xEszJVGpybs#D#E" && result.target_identity->module == "libc.prx" &&
+                !regs.rax && regs.rdi == second_label && regs.rsi == 32 && regs.rdx == format &&
+                regs.rcx == 1 && regs.r8 == 64, "wrong second label request");
+    } else if (count == 11) {
+        std::array<uint8_t, 8> slot{};
+        require(result.target == "NcaWUxfMNIQ#C#D" && result.target_identity->module == "libkernel.prx" &&
+                regs.rax == sizeof(second_name) - 1 && regs.rdi == second_output && regs.rsi == second_size &&
+                regs.rdx == 50 && !regs.rcx && regs.r8 == size && regs.r9 == alignment &&
+                memory.read(regs.rsp + 8, slot) == cpu::CopyResult::ok &&
+                std::bit_cast<uint64_t>(slot) == second_label, "wrong second map request");
+    } else {
+        require(result.exit.trap_pc == fill_pc && result.target == "8zTFvBIAIN8#D#E" &&
+                result.target_identity->module == "libc.prx" && result.return_pc == 0x8033e5 &&
+                !regs.rax && regs.rdi == scratch + 0x1aa0 && !regs.rsi && regs.rdx == 32,
+                "wrong memset after second map");
+        std::array<uint8_t, 1> byte{};
+        require(engine.gpu_readable(second_base, second_size) &&
+                !engine.gpu_readable(second_base, second_size + 1) &&
+                memory.read(second_base, byte) == cpu::CopyResult::ok && byte[0] == 0x63 &&
+                memory.read(second_base + second_size - 1, byte) == cpu::CopyResult::ok && byte[0] == 0x74,
+                "wrong second direct map permissions or writes");
+    }
 }
 
 void verify_records(unsigned count, const Result& result, cpu::Engine& engine) {
@@ -1142,14 +1219,7 @@ void verify_records(unsigned count, const Result& result, cpu::Engine& engine) {
     require(engine.memory().read(next - 8, actual) == cpu::CopyResult::ok && actual == expected,
             "wrong 96-byte record, source, or guard");
     const auto& regs = result.exit.state;
-    if (count == 8) {
-        require(result.reason == "service_boundary" && result.exit.trap_pc == fill_pc &&
-                result.target == "8zTFvBIAIN8#D#E" && result.target_identity->module == "libc.prx" &&
-                result.return_pc == 0x8032b5 && regs.rax == 0x8a6c9018u &&
-                regs.rdi == scratch + 0x1a20 && !regs.rsi && regs.rdx == 32,
-                "wrong memset after unavailable default owner");
-        return;
-    }
+    if (count >= 8) return verify_second(count, result, engine);
     require(regs.rax == (count == 3 ? 0 : calls[count - 1].output), "wrong record operation return");
     if (count < 7) {
         const auto& call = calls[count];
@@ -1196,7 +1266,8 @@ void verify(Mode mode, const Result& result, cpu::Engine& engine) {
     } else {
         verify_records(returns(mode), result, engine);
         std::array<uint8_t, 1> byte{};
-        require(engine.gpu_readable(base, size) && !engine.gpu_readable(base, size + 1) &&
+        require(engine.gpu_readable(base, size) &&
+                engine.gpu_readable(base, size + 1) == (returns(mode) >= 12) &&
                 memory.read(base, byte) == cpu::CopyResult::ok && byte[0] == 0x41 &&
                 memory.read(base + size - 1, byte) == cpu::CopyResult::ok && byte[0] == 0x52,
                 "wrong direct map permissions or guest writes");
@@ -1643,12 +1714,15 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         if (direct_calls >= 8)
             options.native_dependencies.back().exports.push_back({"F0ZXt5q0ZTA", loader::SymbolKind::function,
                                                                     direct::calls[7].trap_pc});
+        if (direct_calls >= 9)
+            options.native_dependencies.back().exports.push_back({"uJziRsODk1c", loader::SymbolKind::function,
+                                                                    direct::calls[8].trap_pc});
     }
     auto plan = loader::plan_typed("eboot.bin", read, options);
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 47 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 48 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -2292,6 +2366,10 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::second_record_fill);
         check(bytes, Mode::second_record_copy);
         check(bytes, Mode::default_owner);
+        check(bytes, Mode::max_name_length);
+        check(bytes, Mode::second_allocate);
+        check(bytes, Mode::second_label);
+        check(bytes, Mode::second_map);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);

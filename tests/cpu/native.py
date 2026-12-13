@@ -81,7 +81,8 @@ def native_imports(data, intent, video, user, pad):
                         (b"KernelDirectXXX", b"B+vc2AO2Zrc#C#D"),
                         (b"DirectLabelXXXX", b"xEszJVGpybs#D#E"),
                         (b"DirectMapXXXXXX", b"NcaWUxfMNIQ#C#D"),
-                        (b"DriverQueryXXXX", b"F0ZXt5q0ZTA#A#B")):
+                        (b"DriverQueryXXXX", b"F0ZXt5q0ZTA#A#B"),
+                        (b"DriverLengthXXX", b"uJziRsODk1c#A#B")):
         data = data.replace(symbol, nid)
     return data
 
@@ -926,9 +927,57 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             cmpl $0xa5a5a5a5, 0x62001a00
             jne fail
             mov $0x62001a20, %edi
+            .org 0x12b0, 0x90
+            call length_tail
+            cmp $0x8a6c9018, %eax
+            jne fail
+            jmp length_result
+            .org 0x12d0, 0x90
+        length_tail:
+            jmp DriverLengthXXX@PLT
+        length_result:
+            cmpl $0xa5a5a5a5, 0x62001a20
+            jne fail
+            mov $65536, %edi
+            mov $65536, %esi
+            mov $12, %edx
+            mov $0x62001a40, %ecx
+            .org 0x1310, 0x90
+            call KernelDirectXXX@PLT
+            test %eax, %eax
+            jne fail
+            cmpq $4194304, 0x62001a40
+            jne fail
+            mov $0x62001a60, %edi
+            mov $32, %esi
+            mov $0x620017a0, %edx
+            mov $1, %ecx
+            mov $64, %r8d
+            xor %eax, %eax
+            .org 0x1350, 0x90
+            call DirectLabelXXXX@PLT
+            cmp $13, %eax
+            jne fail
+            mov $0x62001a90, %edi
+            mov $65536, %esi
+            mov $50, %edx
+            xor %ecx, %ecx
+            mov 0x62001a40, %r8
+            mov $65536, %r9d
+            movq $0x62001a60, (%rsp)
+            .org 0x1390, 0x90
+            call DirectMapXXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov 0x62001a90, %rcx
+            cmp $0x52400000, %rcx
+            jne fail
+            movb $0x63, (%rcx)
+            movb $0x74, 65535(%rcx)
+            mov $0x62001aa0, %edi
             xor %esi, %esi
             mov $32, %edx
-            .org 0x12b0, 0x90
+            .org 0x13e0, 0x90
             call FillServiceXXXX@PLT
         .endif
         .endif
