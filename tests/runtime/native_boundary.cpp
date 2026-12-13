@@ -78,7 +78,8 @@ enum class Mode {
     direct_allocate, direct_label, direct_map,
     first_record_fill, first_record_copy, second_record_fill, second_record_copy, default_owner,
     max_name_length, second_allocate, second_label, second_map,
-    repeat_owner, repeat_length, wrong_repeat_output
+    repeat_owner, repeat_length, wrong_repeat_output,
+    first_surface_fill, second_surface_fill, wrong_surface_length
 };
 
 namespace submixer {
@@ -1091,7 +1092,9 @@ constexpr uint64_t length_output = scratch + 0x1a20, length_tail = 0x8032d0;
 constexpr uint64_t second_physical = scratch + 0x1a40, second_label = scratch + 0x1a60;
 constexpr uint64_t second_output = scratch + 0x1a90, second_base = 0x52400000, second_size = 65536;
 constexpr char second_name[] = "fixture1_64KB";
-constexpr std::array<PlatformCall, 14> calls{{
+constexpr uint64_t surface = scratch + 0x1ac0, surface_size = 848;
+constexpr uint64_t nested_rsp = 0x7ffeff88 - 0x800, nested_surface = nested_rsp + 24;
+constexpr std::array<PlatformCall, 16> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1106,6 +1109,8 @@ constexpr std::array<PlatformCall, 14> calls{{
     {Service::direct_map, first + 124, 0x803395, 0x7ffeff88, second_output, alignment, second_size, second_label},
     {Service::default_owner, first + 126, 0x8033e5, 0x7ffeff88, scratch + 0x1aa0, 0, 0, driver_tail},
     {Service::max_name_length, first + 128, 0x803415, 0x7ffeff88, scratch + 0x1ab0, 0, 0, length_tail},
+    {Service::fill, fill_pc, 0x803455, 0x7ffeff88, surface, 0, surface_size},
+    {Service::fill, fill_pc, 0x8034a5, 0x7ffeff88, surface, 0, surface_size},
 }};
 
 unsigned returns(Mode mode) {
@@ -1125,6 +1130,9 @@ unsigned returns(Mode mode) {
     case Mode::repeat_owner:
     case Mode::wrong_repeat_output: return 13;
     case Mode::repeat_length: return 14;
+    case Mode::first_surface_fill:
+    case Mode::wrong_surface_length: return 15;
+    case Mode::second_surface_fill: return 16;
     default: return 0;
     }
 }
@@ -1150,9 +1158,47 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         std::fill_n(second.begin() + 120, 8, 0);
         engine.write(length_output - 8, second);
     }
+    if (count >= 14) {
+        std::array<uint8_t, surface_size + 16> record;
+        record.fill(0xa5);
+        engine.write(surface - 8, record);
+        engine.write(nested_surface - 8, record);
+    }
     for (unsigned i = 0; i < std::min(count, 9u); ++i)
         if (i < 3 || i >= 7) engine.write(calls[i].trap_pc + 1, std::array<uint8_t, 1>{0xc3});
     sites.insert(sites.end(), calls.begin(), calls.begin() + count);
+}
+
+void verify_surface(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    const auto& regs = result.exit.state;
+    const auto count = returns(mode);
+    std::array<uint8_t, surface_size + 16> expected, actual{};
+    expected.fill(0xa5);
+    require(memory.read(nested_surface - 8, actual) == cpu::CopyResult::ok && actual == expected,
+            "nested record changed before its memset");
+    if (count >= 15) std::fill_n(expected.begin() + 8, surface_size, 0);
+    if (count == 15) {
+        // Guest checks both zeroes before dirtying the endpoints again.
+        expected[8] = 0x31;
+        expected[8 + surface_size - 1] = 0x42;
+    }
+    require(memory.read(surface - 8, actual) == cpu::CopyResult::ok && actual == expected,
+            "wrong surface record or guard after memset");
+    const bool nested = count == 16;
+    require(result.exit.trap_pc == fill_pc && regs.rip == fill_pc + 1 &&
+            regs.rsp == (nested ? nested_rsp : 0x7ffeff88) &&
+            regs.rax == (count == 14 ? 0x8a6c9018u : surface) &&
+            regs.rdi == (nested ? nested_surface : surface) && !regs.rsi && regs.rdx == surface_size,
+            "wrong surface fill arguments");
+    if (mode == Mode::wrong_surface_length) {
+        require(result.exit.reason == cpu::Reason::fault && result.reason == "unexpected_main_memset",
+                "wrong surface length rejection");
+        return;
+    }
+    require(result.exit.reason == cpu::Reason::service && result.reason == "service_boundary" &&
+            result.target == "8zTFvBIAIN8#D#E" && result.target_identity &&
+            result.target_identity->module == "libc.prx" &&
+            result.return_pc == (nested ? 0x8034d5 : calls[count].return_pc), "wrong surface memset site");
 }
 
 void verify_repeat(Mode mode, const Result& result) {
@@ -1161,11 +1207,6 @@ void verify_repeat(Mode mode, const Result& result) {
         require(result.exit.reason == cpu::Reason::fault && result.reason == "invalid_driver_query" &&
                 result.exit.trap_pc == calls[13].trap_pc && regs.rdi == calls[13].output &&
                 regs.rax == 0x8a6c9018u, "wrong repeated name length rejection");
-    } else if (mode == Mode::repeat_length) {
-        require(result.exit.trap_pc == fill_pc && result.target == "8zTFvBIAIN8#D#E" &&
-                result.target_identity->module == "libc.prx" && result.return_pc == 0x803455 &&
-                regs.rax == 0x8a6c9018u && regs.rdi == scratch + 0x1ac0 && !regs.rsi && regs.rdx == 32,
-                "wrong memset after repeated driver queries");
     } else {
         const bool owner = mode == Mode::second_map;
         const auto& call = calls[returns(mode)];
@@ -1224,7 +1265,8 @@ void verify_second(Mode mode, const Result& result, cpu::Engine& engine) {
                 memory.read(regs.rsp + 8, slot) == cpu::CopyResult::ok &&
                 std::bit_cast<uint64_t>(slot) == second_label, "wrong second map request");
     } else {
-        verify_repeat(mode, result);
+        if (count >= 14) verify_surface(mode, result, memory);
+        else verify_repeat(mode, result);
         std::array<uint8_t, 1> byte{};
         require(engine.gpu_readable(second_base, second_size) &&
                 !engine.gpu_readable(second_base, second_size + 1) &&
@@ -1972,9 +2014,10 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (uds_calls) uds::prepare(uds_calls, *engine, startup.main_call->calls);
     if (protection_calls) protection::prepare(protection_calls, *engine, startup.main_call->calls);
     if (direct_calls) direct::prepare(direct_calls, *engine, startup.main_call->calls);
-    if (mode == Mode::wrong_repeat_output) {
+    if (mode == Mode::wrong_repeat_output || mode == Mode::wrong_surface_length) {
         auto rejected = direct::calls[direct_calls];
-        rejected.output += 4;
+        if (mode == Mode::wrong_repeat_output) rejected.output += 4;
+        else --rejected.length;
         startup.main_call->calls.push_back(rejected);
     }
     Result result;
@@ -1987,7 +2030,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                 word(scratch) == (both ? 0x2211 : 0x11), "wrong constructor order or service count");
         if (video) {
             const auto& regs = result.exit.state;
-            require(result.main_entered && result.game_intent_returned && regs.rsp == 0x7ffeff88,
+            const auto expected_rsp = mode == Mode::second_surface_fill ? direct::nested_rsp : 0x7ffeff88;
+            require(result.main_entered && result.game_intent_returned && regs.rsp == expected_rsp,
                     "wrong VideoOut frame");
             if (pad) {
                 const bool initialized = mode != Mode::wrong_pad_site;
@@ -2032,7 +2076,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                         require(engine->memory().read(copy_output - 2, actual) == cpu::CopyResult::ok &&
                                 actual == expected, "wrong memcpy extent or contents");
                         if (sysmodule) {
-                            if (protection_calls) protection::verify(mode, result, *engine);
+                            if (mode == Mode::wrong_surface_length) direct::verify_surface(mode, result, engine->memory());
+                            else if (protection_calls) protection::verify(mode, result, *engine);
                             else verify_ngs2(mode, result, engine->memory());
                         } else if (copied) {
                             require(result.exit.reason == cpu::Reason::service && result.reason == "unresolved_call" &&
@@ -2410,6 +2455,9 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::repeat_owner);
         check(bytes, Mode::repeat_length);
         check(bytes, Mode::wrong_repeat_output);
+        check(bytes, Mode::first_surface_fill);
+        check(bytes, Mode::wrong_surface_length);
+        check(bytes, Mode::second_surface_fill);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);
