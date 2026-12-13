@@ -86,8 +86,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (map == 1 && pp == 1 && opcode == 0x7e && direct) {
         if (lhs || wide) return {};
         kind = Kind::to_gpr;
-    } else if (map == 1 && pp == 0 && opcode == 0x57 && direct) {
-        kind = Kind::xor_bits;
+    } else if (map == 1 && ((pp == 0 && opcode == 0x57 && direct) ||
+                            (pp == 1 && opcode == 0xef))) {
+        kind = Kind::xor_bits; // VXORPS register or VPXOR xmm/ymm, xmm/ymm, xmm/ymm/mem
     } else if (map == 1 && pp == 1 && opcode == 0x76 && direct) {
         kind = Kind::equal;
     } else if (map == 1 && pp == 1 && opcode == 0xfe && !wide && (direct || relative)) {
