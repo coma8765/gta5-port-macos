@@ -14,6 +14,7 @@
 #include "services/uds.hpp"
 #include "services/agc.hpp"
 #include "services/defaults.hpp"
+#include "services/registration.hpp"
 #include "services/protection.hpp"
 #include "services/mount.hpp"
 #include "services/save_stat.hpp"
@@ -117,6 +118,8 @@ inline constexpr std::array adapters{
             user_trap + 70, services::agc_internal_binding},
     Adapter{Through::agc_trinity, "libSceAgc", services::agc_trinity_nid,
             user_trap + 72, services::agc_trinity_binding},
+    Adapter{Through::registration_query, "libSceAgcDriver", services::registration_query_nid,
+            user_trap + 74, services::registration_query_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

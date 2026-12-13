@@ -5,6 +5,7 @@
 #include "services/save_stat.hpp"
 #include "services/protection.hpp"
 #include "services/defaults.hpp"
+#include "services/registration.hpp"
 #include "services/memory.hpp"
 #include "services/ngs2.hpp"
 #include "runtime/generated_startup.hpp"
@@ -36,7 +37,7 @@ bool valid_arguments(cpu::Engine& engine, const PreparedStartup& startup, const 
 
 // Qualify the direct CALL and RIP-relative PLT jump before dispatching
 // a constructor service. Only immutable executable bytes may supply them.
-bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_t slot) {
+bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_t slot, uint64_t thunk = 0) {
     if (ret < init.text_begin + 5 || ret >= init.text_end) return false;
     std::array<uint8_t, 5> call{};
     engine.read(ret - 5, call);
@@ -45,7 +46,14 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
         return std::bit_cast<int32_t>(std::array<uint8_t, 4>{
             bytes[bytes.size()-4], bytes[bytes.size()-3], bytes[bytes.size()-2], bytes.back()});
     };
-    const auto plt = ret + displacement(call);
+    auto plt = ret + displacement(call);
+    if (thunk) {
+        // Only the driver query may pass through the pinned tail jump.
+        if (plt != thunk || thunk < init.text_begin || thunk > init.text_end - 5) return false;
+        engine.read(thunk, call);
+        if (call[0] != 0xe9) return false;
+        plt = thunk + 5 + displacement(call);
+    }
     if (plt < init.text_begin || plt > init.text_end - 6) return false;
     std::array<uint8_t, 6> jump{};
     engine.read(plt, jump);
@@ -134,7 +142,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     // Platform calls return through a verified guest RET. Check the
     // frame, immutable CALL/PLT and current slot before changing session state.
     auto platform_call = [&](const auto& site, auto binding_matches, auto invoke,
-                             const char* bad_call, const char* bad_return) {
+                             const char* bad_call, const char* bad_return, uint64_t thunk = 0) {
         if (stopped(main.return_pc)) throw std::runtime_error(bad_call);
         if (event.exit.reason != cpu::Reason::service || event.exit.trap_pc != site.trap_pc)
             return false;
@@ -145,7 +153,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (!binding_matches(binding, site.trap_pc) ||
             before.fs != caller.fs || before.rsp != site.rsp || (before.rsp & 15) != 8 ||
             before.rsp >= regs.rsp || stack_word(engine, before.rsp) != site.return_pc ||
-            !service_call(engine, init, site.return_pc, binding.target) ||
+            !service_call(engine, init, site.return_pc, binding.target, thunk) ||
             engine.memory().read(binding.target, slot) != cpu::CopyResult::ok ||
             std::bit_cast<uint64_t>(slot) != site.trap_pc ||
             engine.memory().read(site.trap_pc, stub) != cpu::CopyResult::ok ||
@@ -220,7 +228,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     for (const auto& call : main.calls) {
         if (!returned_user_service) throw std::runtime_error("invalid_platform_setup");
         auto run = [&](auto matches, auto invoke) {
-            return platform_call(call, matches, invoke, "invalid_platform_call", "invalid_platform_return");
+            return platform_call(call, matches, invoke, "invalid_platform_call", "invalid_platform_return",
+                                 call.service == Service::registration_query ? call.options : 0);
         };
         switch (call.service) {
         case Service::pad_init:
@@ -497,6 +506,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::agc_trinity_binding, [&](const auto& args) {
                 if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
                 return agc.trinity(engine.memory(), args.rdi);
+            })) return event;
+            break;
+        case Service::registration_query:
+            if (!run(services::registration_query_binding, [&](const auto& args) {
+                if (!agc.initialized() || args.rdi != call.output || !call.options)
+                    throw std::runtime_error("invalid_driver_query");
+                return services::registration_query(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
             break;
         default: throw std::runtime_error("unsupported_platform_service");

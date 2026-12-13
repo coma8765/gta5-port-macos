@@ -1,5 +1,6 @@
 #include "ps5/cpu.hpp"
 #include "vex.hpp"
+#include "vector.hpp"
 #include <unicorn/unicorn.h>
 
 #include <algorithm>
@@ -155,7 +156,7 @@ class Unicorn final : public Engine {
             self.halt(Reason::cancelled, "deadline");
         else {
             self.started = true;
-            if (size == 4 && !scalar_divide(uc, pc))
+            if ((size == 3 || size == 4) && !correct_vex(uc, self.checked, pc, size))
                 self.halt(Reason::fault, "unsupported_vdivss");
         }
     }
@@ -337,7 +338,41 @@ public:
         saved_start.reset();
         rejected_tail_write = false;
         detail = "";
-        auto result = uc_emu_start(engine.get(), regs.rip, UINT64_MAX, 0, 0);
+        uc_err result;
+        auto resume = regs.rip;
+        for (;;) {
+            instruction_pc = UINT64_MAX;
+            result = uc_emu_start(engine.get(), resume, UINT64_MAX, 0, 0);
+            if (result != UC_ERR_INSN_INVALID || reason != Reason::stopped) break;
+            auto pc = state().rip;
+            // Some invalid translations never reach UC_HOOK_CODE. Charge
+            // exactly one instruction and honor the same stop precedence.
+            if (pc == checkpoint && checkpoint) { result = UC_ERR_OK; break; }
+            if (instruction_pc != pc) {
+                if (!remaining) { reason = Reason::budget; result = UC_ERR_OK; break; }
+                --remaining;
+                instruction_pc = pc;
+                started = true;
+            }
+            if (cancelled.load() || Clock::now() >= deadline) {
+                reason = Reason::cancelled;
+                detail = cancelled.load() ? "cancelled" : "deadline";
+                result = UC_ERR_OK;
+                break;
+            }
+            const auto step = vector_step(engine.get(), checked, pc);
+            if (!step.next) {
+                if (step.fault) {
+                    fault_address = step.fault;
+                    reason = Reason::fault;
+                    detail = step.detail;
+                    result = UC_ERR_OK;
+                }
+                break;
+            }
+            resume = step.next;
+            check(uc_reg_write(engine.get(), UC_X86_REG_RIP, &resume));
+        }
         // A fetch fault can precede the next instruction hook. In that case
         // the saved bytes belong to a store that already completed.
         if (saved_start && (rejected_tail_write || result == UC_ERR_WRITE_UNMAPPED ||

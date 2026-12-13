@@ -44,7 +44,7 @@ void reject(Verify verify, const loader::Plan& plan, const std::vector<uint8_t>&
         if (expected == error.what()) return;
         throw;
     }
-    throw std::runtime_error("accepted unverified entry prefix");
+    throw std::runtime_error("accepted unverified entry prefix, expected " + std::string(expected));
 }
 
 enum class Mode {
@@ -1553,8 +1553,9 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         std::copy(displacement.begin(), displacement.end(), bad.begin() + 0x1029);
         reject(verify_atexit_prefix, plan, bad, "native_atexit_slot_mismatch");
         bad = bytes;
-        bad.at(0x1024) = 0x88; // LEA now targets the writable marker at 0x8062b0.
-        bad.at(0x1025) = 0x42;
+        // The writable import table moves when the generated text grows.
+        displacement = std::bit_cast<decltype(displacement)>(uint32_t(prefix.slot - 0x802028));
+        std::copy(displacement.begin(), displacement.end(), bad.begin() + 0x1024);
         reject(verify_atexit_prefix, plan, bad, "native_text_unverified");
         try {
             verify_callback_prefix(plan, bytes);
@@ -1586,8 +1587,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         bad.at(0x1034) ^= 8; // Change the register supplying argc.
         reject(verify_main_call, plan, bad, "native_main_unverified");
         bad = bytes;
-        bad.at(0x103b) = 0x71; // CALL into writable marker storage.
-        bad.at(0x103c) = 0x42;
+        const auto offset = std::bit_cast<std::array<uint8_t, 4>>(uint32_t(prefix.slot - 0x80203f));
+        std::copy(offset.begin(), offset.end(), bad.begin() + 0x103b);
         reject(verify_main_call, plan, bad, "native_text_unverified");
     }
     if (constructors) {
