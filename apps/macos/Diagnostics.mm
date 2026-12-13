@@ -76,7 +76,7 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
                             @"callbacks_returned", @"dt_init_entered", @"dt_init_returned",
                             @"constructors_returned", @"constructor_services",
                             @"main_entered", @"main_services", @"game_intent_returned", @"video_out_handle", @"user_service_priority",
-                            @"pad_initialized", @"initial_user", @"pad_handle", @"pad_info_returned", @"copied", @"ngs2_loaded", @"ngs2_queried", @"allocation", @"ngs2_handle", @"sampler_handle", @"verified_prefixes", @"prefix_dispatches", @"provider", @"slot",
+                            @"pad_initialized", @"initial_user", @"pad_handle", @"pad_info_returned", @"copied", @"ngs2_loaded", @"ngs2_queried", @"allocation", @"ngs2_handle", @"sampler_handle", @"sampler_queried", @"verified_prefixes", @"prefix_dispatches", @"provider", @"slot",
                             @"dispatch_count", @"elapsed_us",
                             @"relative", @"eager", @"plt", @"deferred", @"source_unchanged"]) {
         id value = report[key];

@@ -27,5 +27,31 @@ inline bool preparation_only(LiveMode mode) {
            mode == LiveMode::prepare_user || mode == LiveMode::prepare_video || mode == LiveMode::prepare_intent || mode == LiveMode::prepare_main ||
            mode == LiveMode::prepare_init || mode == LiveMode::prepare || mode == LiveMode::prepare_atexit;
 }
+// Advance only from a verified boundary. Preserve the last attempt on
+// interruption, including all dispatches charged to preceding sessions.
+inline void checkpoints(LiveReport& report, std::span<const LiveMode> stages,
+                        unsigned budget, auto attempt) {
+    for (auto mode : stages) {
+        if (!budget) {
+            report.verified = false;
+            report.result.reason = "dispatch_limit";
+            return;
+        }
+        LiveReport current;
+        current.prefix_dispatches = report.prefix_dispatches + report.result.dispatches;
+        current.verified_prefixes = report.verified_prefixes + report.verified;
+        try {
+            attempt(mode, current, budget);
+        } catch (...) {
+            if (current.result.executed || !report.result.executed) report = std::move(current);
+            report.verified = false;
+            throw;
+        }
+        report = std::move(current);
+        if (!report.verified) return;
+        if (report.result.dispatches > budget) throw std::runtime_error("dispatch_limit");
+        budget -= report.result.dispatches;
+    }
+}
 LiveReport live(const std::filesystem::path&, LiveMode, Limits);
 }
