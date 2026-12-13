@@ -70,7 +70,7 @@ int main() {
     put(8, name);
     put(32, uint32_t{1});
     put(40, UINT32_MAX);
-    put(48, uint64_t{48});
+    put(16, uint64_t{48});
     std::memcpy(memory.bytes.data() + name, "empty", 6);
     std::fill_n(memory.bytes.data() + output, 64, 0xa5);
     const auto original = memory.bytes;

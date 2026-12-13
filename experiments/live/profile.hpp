@@ -9,6 +9,7 @@
 #include "services/ngs2.hpp"
 #include "services/heap.hpp"
 #include "services/threads.hpp"
+#include "services/dialogs.hpp"
 #include "services/strings.hpp"
 
 namespace ps5::runtime::live_profile {
@@ -31,7 +32,8 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      reverb_query, reverb_allocate, reverb_create, reverb_voice,
                      reverb_setup, parameter_copy, parameters, voice_run,
                      master_copy, master_query, master_alloc, master_create, master_voices, first_route, first_play, routes, master_setup, output, output_play, outputs,
-                     attr_init, attr_stack, thread_create, attr_destroy, audio_zero, audio_copy, save_zero, save_name };
+                     attr_init, attr_stack, thread_create, attr_destroy, audio_zero, audio_copy, save_zero, save_name,
+                     dialog_module, save_user, save_data, common_dialog, save_dialog, mount_zero };
 
 // Only for the existing 0x209, module 257/library 1 dependencies below.
 // Unlisted functions stay on the deferred diagnostic path.
@@ -85,6 +87,12 @@ inline constexpr std::array adapters{
             user_trap + 38, services::thread_attr_destroy_binding},
     Adapter{Through::save_name, "libc", services::strlcpy_nid,
             user_trap + 40, services::strlcpy_binding},
+    Adapter{Through::save_data, "libSceSaveData.native", services::save_data_initialize_nid,
+            user_trap + 42, services::save_data_initialize_binding},
+    Adapter{Through::common_dialog, "libSceCommonDialog", services::common_dialog_initialize_nid,
+            user_trap + 44, services::common_dialog_initialize_binding},
+    Adapter{Through::save_dialog, "libSceSaveDataDialog.native", services::save_dialog_initialize_nid,
+            user_trap + 46, services::save_dialog_initialize_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {
@@ -105,7 +113,7 @@ inline loader::LinkOptions profile(Through through = Through::first_call) {
     auto add = [&](std::string name, std::string module, std::string library,
                    std::vector<NativeExport> exports = {}) {
         for (const auto& entry : adapters)
-            if (through >= entry.since && entry.module == module && entry.module == library)
+            if (through >= entry.since && entry.module == name)
                 exports.push_back({std::string(entry.nid), SymbolKind::function, entry.trap});
         options.native_dependencies.push_back({name + ".prx", module, library,
             0x101, 1, 0x209, NativeStartup::stateless, std::move(exports)});

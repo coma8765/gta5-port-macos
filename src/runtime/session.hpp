@@ -9,6 +9,7 @@
 #include "services/pad.hpp"
 #include "services/sysmodule.hpp"
 #include "services/threads.hpp"
+#include "services/dialogs.hpp"
 #include "services/heap.hpp"
 #include "services/ngs2.hpp"
 #include "services/atexit.hpp"
@@ -64,6 +65,7 @@ class Session {
     std::optional<uint64_t> last_allocation, returned_system;
     bool returned_info{};
     services::Threads guest_threads;
+    services::Dialogs dialogs;
     std::optional<uint32_t> thread_result;
     bool playing{};
     unsigned play_count{};
@@ -137,6 +139,10 @@ public:
     unsigned voice_returns() const { return looked_up; }
     unsigned voice_controls() const { return configured; }
     bool sampler_queried() const { return racks[0].queried; }
+    bool save_data_initialized() const { return dialogs.save_data_initialized(); }
+    bool common_initialized() const { return dialogs.common_initialized(); }
+    bool save_dialog_initialized() const { return dialogs.save_dialog_initialized(); }
+    bool save_dialog_loaded() const { return modules.save_dialog_loaded(); }
     bool ngs2_loaded() const { return returned_load && modules.ngs2_loaded(); }
     bool ngs2_queried() const { return returned_query; }
     bool pad_info_returned() const { return returned_pad_info; }

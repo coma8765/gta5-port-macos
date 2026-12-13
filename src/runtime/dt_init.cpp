@@ -250,6 +250,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         case Service::sysmodule:
             if (!run(services::sysmodule_load_binding, [&](const auto& args) {
+                if (args.rdi != (call.output ? call.output : services::ngs2_module_id))
+                    throw std::runtime_error("unsupported_sysmodule_id");
                 return modules.load(args.rdi);
             })) return event;
             returned_load = true;
@@ -375,6 +377,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (args.rdi != call.output || args.rsi != call.source || args.rdx != call.length)
                     throw std::runtime_error("invalid_platform_call");
                 return services::guest_strlcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            break;
+        case Service::save_data:
+            if (!run(services::save_data_initialize_binding, [&](const auto& args) {
+                return dialogs.initialize_save_data(args.rdi);
+            })) return event;
+            break;
+        case Service::common_dialog:
+            if (!run(services::common_dialog_initialize_binding, [&](const auto&) {
+                return dialogs.initialize_common();
+            })) return event;
+            break;
+        case Service::save_dialog:
+            if (!run(services::save_dialog_initialize_binding, [&](const auto&) {
+                return dialogs.initialize_save_dialog(modules.save_dialog_loaded());
             })) return event;
             break;
         default: throw std::runtime_error("unsupported_platform_service");

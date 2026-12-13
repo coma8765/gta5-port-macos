@@ -5,6 +5,7 @@
 namespace ps5::runtime::live_profile {
 inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t bias,
                     uint64_t frame, auto activate) {
+    const auto save = bias + 0x2d77670;
     const auto attr = frame - 696, sp = frame - 760;
     calls.push_back({Service::attr_init, activate(Through::attr_init, 0x22527e0, "nsYoNRywwNg#C#D"),
                      bias + 0x170fe, sp, attr});
@@ -26,6 +27,21 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
     if (through >= Through::save_name)
         calls.push_back({Service::strlcpy, activate(Through::save_name, 0x2252928, "SfQIZcqvvms#D#E"),
                          bias + 0x1dce2, frame - 232, bias + 0x2d77670, bias + 0x21f0e46, 32});
+    if (through >= Through::dialog_module)
+        calls.push_back({Service::sysmodule, user_trap + 12, bias + 0x1dcec, frame - 232, 160});
+    if (through >= Through::save_user)
+        calls.push_back({Service::initial_user, user_trap + 4, bias + 0x1dd0a, frame - 232, save + 32});
+    if (through >= Through::save_data)
+        calls.push_back({Service::save_data, activate(Through::save_data, 0x2252930, "TywrFKCoLGY#N#O"),
+                         bias + 0x1dd2b, frame - 232, 0});
+    if (through >= Through::common_dialog)
+        calls.push_back({Service::common_dialog, activate(Through::common_dialog, 0x2252938, "uoUpLGNkygk#O#P"),
+                         bias + 0x1dd48, frame - 232, 0});
+    if (through >= Through::save_dialog)
+        calls.push_back({Service::save_dialog, activate(Through::save_dialog, 0x2252940, "s9e3+YpRnzw#P#Q"),
+                         bias + 0x1dd65, frame - 232, 0});
+    if (through >= Through::mount_zero)
+        calls.push_back({Service::fill, service_base + 2, bias + 0x1de7e, frame - 584, save + 40, 0, 80});
 }
 
 inline bool verify_records(cpu::GuestMemory& memory, const Result& result, Through through,
@@ -47,7 +63,30 @@ inline bool verify_records(cpu::GuestMemory& memory, const Result& result, Throu
         std::array<uint8_t, 112> source{};
         if (memory.read(frame + 400, source) != cpu::CopyResult::ok || !read(bias + 0x2272590, source)) return false;
     }
+    const auto save = bias + 0x2d77670;
+    if (result.save_dialog_loaded != (through >= Through::dialog_module) ||
+        result.save_data_initialized != (through >= Through::save_data) ||
+        result.common_initialized != (through >= Through::common_dialog) ||
+        result.save_dialog_initialized != (through >= Through::save_dialog) ||
+        (through >= Through::save_user && !read(save + 32, uint32_t{1}))) return false;
     switch (through) {
+    case Through::dialog_module:
+        return next("libSceUserService.prx", "CdWp0oHWGr0#E#F", 0x2252708, 0x1dd0a, frame - 232) &&
+               r.rdi == save + 32;
+    case Through::save_user:
+        return next("libSceSaveData.native.prx", "TywrFKCoLGY#N#O", 0x2252930, 0x1dd2b, frame - 232) && !r.rdi;
+    case Through::save_data:
+        return next("libSceCommonDialog.prx", "uoUpLGNkygk#O#P", 0x2252938, 0x1dd48, frame - 232) && !r.rax;
+    case Through::common_dialog:
+        return next("libSceSaveDataDialog.native.prx", "s9e3+YpRnzw#P#Q", 0x2252940, 0x1dd65, frame - 232) && !r.rax;
+    case Through::save_dialog:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x1de7e, frame - 584) &&
+               r.rdi == save + 40 && !r.rsi && r.rdx == 80;
+    case Through::mount_zero:
+        return next("libSceSaveData.native.prx", "ZP4e7rlzOUk#N#O", 0x2252950, 0x1dedd, frame - 584) &&
+               r.rdi == save + 40 && r.rsi == save + 120 &&
+               read(r.rdi, std::array<uint64_t, 10>{1, save, 48, 0, 1, 0xffffffff});
+
     case Through::attr_init:
         return next("libkernel.prx", "UTXzJbWhhTE#C#D", 0x22527e8, 0x1710f, sp) &&
                r.rdi == attr && r.rsi == 262144;

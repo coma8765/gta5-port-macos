@@ -85,6 +85,10 @@ void print(const ps5::runtime::LiveReport& report) {
               << R"(,"mastering_queried":)" << r.mastering_queried
               << R"(,"mastering_handle":)" << number(r.mastering_handle)
               << R"(,"thread_status":)" << number(r.thread_status)
+              << R"(,"save_data_initialized":)" << r.save_data_initialized
+              << R"(,"common_initialized":)" << r.common_initialized
+              << R"(,"save_dialog_initialized":)" << r.save_dialog_initialized
+              << R"(,"save_dialog_loaded":)" << r.save_dialog_loaded
               << R"(,"play_events":)" << r.play_events
               << R"(,"main_services":)" << r.main_services
               << R"(,"verified":)" << report.verified
@@ -195,6 +199,14 @@ int main(int argc, char** argv) {
         {"--execute-audio-copy", LiveMode::audio_copy},
         {"--execute-save-zero", LiveMode::save_zero},
         {"--execute-records", LiveMode::save_name},
+        {"--prepare-save-user", LiveMode::prepare_save_user},
+        {"--execute-dialog-module", LiveMode::dialog_module},
+        {"--execute-save-user", LiveMode::save_user},
+        {"--prepare-dialogs", LiveMode::prepare_dialogs},
+        {"--execute-save-data", LiveMode::save_data},
+        {"--execute-common-dialog", LiveMode::common_dialog},
+        {"--execute-save-dialog", LiveMode::save_dialog},
+        {"--execute-dialogs", LiveMode::mount_zero},
     };
     const auto option = std::ranges::find(options, flag, &Option::flag);
     if (option == std::end(options)) {
