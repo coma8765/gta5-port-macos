@@ -589,6 +589,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         }
+        case Service::counter_frequency:
+            if (!run(services::counter_frequency_binding, [&](const auto&) {
+                return counter.frequency();
+            })) return event;
+            break;
         case Service::shader:
             if (!run(services::shader_binding, [&](const auto& args) {
                 if (!agc.initialized() || args.rdi != call.output || args.rsi != call.source ||

@@ -8,6 +8,7 @@
 #include "services/video_out.hpp"
 #include "services/video_buffers.hpp"
 #include "services/shader.hpp"
+#include "services/counter.hpp"
 #include "services/user_service.hpp"
 #include "services/pad.hpp"
 #include "services/sysmodule.hpp"
@@ -108,6 +109,7 @@ class Session {
     services::VideoOut video_out;
     services::VideoBuffers video_buffers;
     services::Shader shaders;
+    services::Counter counter;
     std::optional<uint32_t> returned_video_handle;
     services::GameIntent game_intent;
     bool returned_intent{};

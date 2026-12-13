@@ -296,6 +296,10 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
         if (through >= Through::callback_table)
             calls.push_back({Service::copy, user_trap + 10, bias + 0x12b7, frame + 8,
                              bias + 0x22727c0, frame + 32, 40});
+        if (through >= Through::counter_frequency)
+            calls.push_back({Service::counter_frequency,
+                             activate(Through::counter_frequency, 0x2252880, "BNowx2l588E#C#D"),
+                             bias + 0x18eb0, frame + 696});
     }
 }
 
@@ -384,6 +388,9 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::counter_frequency:
+        return next("libSceSystemService.prx", "rPo6tV8D9bM#J#K", 0x2252888, 0x18ec3, frame + 696) &&
+               r.rdi == frame + 25640 && read(bias + 0x2b124e0, services::Counter::frequency());
     case Through::callback_table:
         return next("libkernel.prx", "BNowx2l588E#C#D", 0x2252880, 0x18eb0, frame + 696) &&
                read(bias + 0x22727c0, std::array<uint64_t, 5>{
