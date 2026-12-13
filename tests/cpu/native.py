@@ -477,13 +477,26 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             call RackCreateXXXXX@PLT
             test %eax, %eax
             jne fail
+            xor %r12d, %r12d
+        mastering_loop:
             mov 0x620002c0, %rdi
             cmp $5, %rdi
             jne fail
-            xor %esi, %esi
-            mov $0x62000740, %edx
+            mov %r12d, %esi
+            lea 0x62000740(,%r12,8), %rdx
             .org 0x790, 0x90
             call GetVoiceHandleX@PLT
+            test %eax, %eax
+            jne fail
+            inc %r12d
+            cmp $3, %r12d
+            jb mastering_loop
+            mov 0x62000740, %rcx
+            mov %rcx, 0x62000a30
+            mov $0x2000, %edi
+            mov $0x62000a20, %esi
+            .org 0x7d0, 0x90
+            call VoiceControlXXX@PLT
         .endif
         .endif
         .endif

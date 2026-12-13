@@ -64,7 +64,7 @@ enum class Mode {
     rack_info, voice_handle, wrong_voice_output, first_voice, all_voices, bad_voice_command,
     reverb_query, reverb_allocate, reverb_create, reverb_voice,
     reverb_setup, reverb_copy, reverb_params, reverb_run, bad_reverb_event,
-    mastering_copy, mastering_query, mastering_allocate, mastering_create
+    mastering_copy, mastering_query, mastering_allocate, mastering_create, mastering_voices
 };
 
 namespace submixer {
@@ -419,7 +419,7 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 }
 
 namespace mastering {
-constexpr uint64_t source = scratch + 0xb00, options = scratch + 0xc00;
+constexpr uint64_t source = scratch + 0xb00, options = scratch + 0xc00, route = scratch + 0xa20;
 constexpr uint64_t output = scratch + 0x2c0, workspace = 0x50011340, voices = scratch + 0x740;
 
 unsigned returns(Mode mode) {
@@ -428,6 +428,7 @@ unsigned returns(Mode mode) {
     case Mode::mastering_query: return 2;
     case Mode::mastering_allocate: return 3;
     case Mode::mastering_create: return 4;
+    case Mode::mastering_voices: return 7;
     default: return 0;
     }
 }
@@ -455,6 +456,28 @@ void prepare(Mode mode, cpu::Engine& engine, std::vector<PlatformCall>& calls) {
     calls.push_back({Service::allocate, malloc_pc, 0x802725, 0x7ffeff88, 0, 0, 230});
     if (mode == Mode::mastering_allocate) return;
     calls.push_back({Service::rack_create, rack_create_pc, 0x802765, 0x7ffeff88, output, ngs2_output, 12288, options});
+    if (mode == Mode::mastering_create) return;
+
+    engine.write(voices - 8, std::span(guard).first(40));
+    engine.write(route, std::bit_cast<std::array<uint8_t, 24>>(std::array<uint32_t, 6>{24, 5, 0, 0, 0, 0}));
+    for (unsigned i = 0; i < 3; ++i)
+        calls.push_back({Service::voice_handle, submixer::voice_pc, 0x802795, 0x7ffeff88, voices + 8 * i, i});
+}
+
+void verify_voices(const Result& result, cpu::GuestMemory& memory) {
+    constexpr uint64_t guard = 0xa5a5a5a5a5a5a5a5ull;
+    constexpr std::array<uint64_t, 5> handles{guard, 0x4000, 0x4001, 0x4002, guard};
+    constexpr std::array<uint32_t, 6> command{24, 5, 0, 0, 0x4000, 0};
+    std::array<uint8_t, 40> actual{};
+    std::array<uint8_t, 24> bytes{};
+    require(memory.read(voices - 8, actual) == cpu::CopyResult::ok &&
+            actual == std::bit_cast<decltype(actual)>(handles), "wrong mastering voice handles");
+    require(memory.read(route, bytes) == cpu::CopyResult::ok &&
+            bytes == std::bit_cast<decltype(bytes)>(command), "wrong mastering route command");
+    const auto& regs = result.exit.state;
+    require(result.target == "uu94irFOGpA#G#H" && result.exit.trap_pc == submixer::control_pc &&
+            result.return_pc == 0x8027d5 && regs.rax == 0 && regs.rdi == 0x2000 && regs.rsi == route,
+            "wrong voice control boundary for mastering route");
 }
 
 void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
@@ -479,10 +502,12 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
             result.mastering_handle.has_value() == created && (!created || result.mastering_handle == 5) &&
             memory.read(output - 8, actual) == cpu::CopyResult::ok &&
             actual == std::bit_cast<decltype(actual)>(handle), "wrong mastering rack handle");
-    require(result.voice_returns == 6 && result.exit.reason == cpu::Reason::service &&
+    const bool looked_up = mode == Mode::mastering_voices;
+    require(result.voice_returns == (looked_up ? 9u : 6u) && result.exit.reason == cpu::Reason::service &&
             result.reason == "service_boundary" && result.target_identity &&
             result.target_identity->module == (mode == Mode::mastering_query ? "libc.prx" : "libSceNgs2.prx") &&
             regs.rip == result.exit.trap_pc + 1, "wrong mastering boundary");
+    if (looked_up) return verify_voices(result, memory);
     if (created) {
         require(result.target == "MwmHz8pAdAo#G#H" && result.exit.trap_pc == submixer::voice_pc &&
                 result.return_pc == 0x802795 && regs.rax == 0 && regs.rdi == 5 && regs.rsi == 0 &&
@@ -1316,6 +1341,7 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::mastering_query);
         check(bytes, Mode::mastering_allocate);
         check(bytes, Mode::mastering_create);
+        check(bytes, Mode::mastering_voices);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);
