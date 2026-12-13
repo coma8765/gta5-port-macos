@@ -109,6 +109,40 @@ void check_transfer(bool copy) {
     require(call(memory, 1 + limit, 1, limit) == 1 + limit && memory.bytes.back() == 0x4b,
             "transfer at size limit");
 }
+
+void check_bulk_copy(size_t length) {
+    Memory memory;
+    const size_t dst = 1, src = length + 2;
+    memory.bytes.assign(src + length + 1, 0xa5);
+    memory.writable_end = dst + length;
+    std::iota(memory.bytes.begin() + src, memory.bytes.begin() + src + length, uint8_t{0});
+    auto expected = memory.bytes;
+    auto reject = [&](size_t to, size_t from, size_t count, std::string_view reason) {
+        try {
+            guest_bulk_memcpy(memory, to, from, count);
+        } catch (const std::runtime_error& e) {
+            if (e.what() != reason) throw;
+            require(memory.bytes == expected, "partial bulk transfer on failure");
+            return;
+        }
+        throw std::runtime_error("unexpected bulk transfer success");
+    };
+
+    require(guest_bulk_memcpy(memory, dst, 0, 0) == dst, "empty bulk copy");
+    reject(dst, src, 2 * 1024 * 1024 + 1, "memcpy_limit");
+    reject(dst, dst + length - 1, length, "memcpy_overlap");
+    reject(dst + length - 1, dst, length, "memcpy_overlap");
+    require(!memory.reads && !memory.writes, "unnecessary bulk access");
+    reject(dst, src + 2, length, "memcpy_read_denied"); // last byte unmapped
+    require(!memory.writes, "bulk write after failed read");
+    reject(dst + 1, src, length, "memcpy_write_denied"); // last byte protected
+
+    memory.reads = memory.writes = 0;
+    std::copy_n(expected.data() + src, length, expected.data() + dst);
+    require(guest_bulk_memcpy(memory, dst, src, length) == dst && memory.bytes == expected,
+            "bulk copy changed guards or source");
+    require(memory.reads == 1 && memory.writes == 1, "split bulk access");
+}
 }
 
 int main() {
@@ -116,4 +150,6 @@ int main() {
     check_binding("+P6FRGH4LfA#B#C", memmove_binding, memcpy_binding);
     check_transfer(true);
     check_transfer(false);
+    check_bulk_copy(1'804'288);
+    check_bulk_copy(2 * 1024 * 1024);
 }
