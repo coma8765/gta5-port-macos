@@ -77,6 +77,7 @@ DEFERRED = {
     "--prepare-operator-new": 347,
     "--prepare-thread-pad": 346,
     "--prepare-worker-start": 345,
+    "--prepare-worker-release": 344,
 }
 
 

@@ -207,6 +207,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         uint64_t return_pc;
     };
     std::optional<WaitingParent> waiting_parent;
+    struct Worker {
+        unsigned thread;
+        cpu::Registers state;
+    };
+    std::array<Worker, 16> parked{};
+    size_t parked_count{};
     uint64_t active_fs = caller.fs;
     // Platform calls return through a verified guest RET. Check the
     // frame, immutable CALL/PLT and current slot before changing session state.
@@ -378,13 +384,42 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             returned_query = true;
             break;
+        case Service::thread_pad_release: {
+            if (!run(services::thread_pad_release_binding, [&](const auto& args) {
+                if (args.rdi != call.output || !waiting_parent || active_fs == caller.fs)
+                    throw std::runtime_error("invalid_worker_release");
+                thread_pad.child_release(engine.memory(), args.rdi, active_fs);
+                return args.rax;
+            })) return event;
+            // The worker owns its callable and has returned from _Release.
+            // Resume only the waiting parent for the remainder of _Launch.
+            parked[parked_count++] = Worker{event.thread, event.exit.state};
+            const auto parent = *waiting_parent;
+            thread_pad.finish_launch(engine.memory(), call.output);
+            waiting_parent.reset();
+            runnable.front() = parent.thread;
+            active_fs = caller.fs;
+            last_state = parent.state;
+            if (stack_word(engine, parent.state.rsp) != parent.return_pc)
+                throw std::runtime_error("invalid_worker_parent");
+            event = dispatch({}, parent.return_pc);
+            if (event.exit.reason != cpu::Reason::stopped) return event;
+            const auto& after = event.exit.state;
+            if (event.thread != parent.thread || after.rip != parent.return_pc ||
+                after.rsp != parent.state.rsp + 8 || after.fs != active_fs ||
+                after.rax != parent.state.rax)
+                throw std::runtime_error("invalid_worker_return");
+            ++main_services;
+            break;
+        }
         case Service::thread_pad_launch:
             if (!run(services::thread_pad_launch_binding, [&](const auto& args) {
                 if (runnable.size() != 1 || waiting_parent || args.rdi != call.output ||
                     args.rsi != call.source || call.length < init.text_begin ||
                     call.length >= init.text_end || active_fs != caller.fs)
                     throw std::runtime_error("invalid_worker_launch");
-                constexpr uint64_t tls = 0x68000000, top = tls + 0x42000;
+                if (parked_count == parked.size()) throw std::runtime_error("worker_capacity");
+                const uint64_t tls = 0x68000000 + parked_count * 0x50000, top = tls + 0x42000;
                 // A distinct TCB, an unmapped guard and a 256 KiB stack.
                 // All mappings and context snapshots die with the engine.
                 engine.map(tls, 4096, 6);

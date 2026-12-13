@@ -353,6 +353,10 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
             calls.push_back({Service::thread_pad_launch,
                              activate(Through::thread_pad_launch, 0x2253280, "xZqiZvmcp9k#D#E"),
                              bias + 0x1681f8, frame - 120, frame - 88, frame + 416, bias + 0x168380});
+        if (through >= Through::thread_pad_release)
+            calls.push_back({Service::thread_pad_release,
+                             activate(Through::thread_pad_release, 0x2253298, "a-z7wxuYO2E#D#E"),
+                             bias + 0x1684a4, 0x68042000 - 104, frame - 88});
     }
 }
 
@@ -449,6 +453,11 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::thread_pad_release:
+        return next("libc.prx", "gjLRZgfb3i0#D#E", 0x22532a0, 0x168604, frame - 184) &&
+               r.rdi == frame - 88 && r.fs == 0x60000000 &&
+               read(frame + 416, uint64_t{0x68000000}) && read(r.rdi + 24, uint8_t{1}) &&
+               read(0x68042000 - 72, first_worker_data);
     case Through::thread_pad_launch:
         return next("libc.prx", "a-z7wxuYO2E#D#E", 0x2253298, 0x1684a4, 0x68042000 - 104) &&
                r.rdi == frame - 88 && r.fs == 0x68000000 &&
