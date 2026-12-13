@@ -21,6 +21,7 @@ constexpr uint64_t user_pc = first + 44;
 constexpr uint64_t pad_init_pc = first + 46, initial_user_pc = first + 48, pad_open_pc = first + 50;
 constexpr uint64_t user_output = scratch + 0x90;
 constexpr uint64_t pad_info_pc = first + 52, info_output = scratch + 0x100;
+constexpr uint64_t copy_pc = first + 54, copy_output = scratch + 0x140;
 constexpr uint64_t callbacks = first + 4096, lazy = 0x71000000;
 
 void require(bool ok, const char* reason) {
@@ -48,12 +49,15 @@ enum class Mode {
     video, bad_video, wrong_video_site, video_budget,
     user, bad_priority, wrong_user_site, user_budget,
     pad, wrong_pad_site, wrong_user_output, protected_output, bad_pad_config, pad_budget,
-    pad_info, wrong_info_output, protected_info, info_budget
+    pad_info, wrong_info_output, protected_info, info_budget,
+    copy, wrong_copy_source, wrong_copy_length, protected_copy
 };
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const bool info = mode == Mode::pad_info || mode == Mode::wrong_info_output ||
+    const bool copy = mode == Mode::copy || mode == Mode::wrong_copy_source ||
+                      mode == Mode::wrong_copy_length || mode == Mode::protected_copy;
+    const bool info = copy || mode == Mode::pad_info || mode == Mode::wrong_info_output ||
                       mode == Mode::protected_info || mode == Mode::info_budget;
     const bool pad = info || mode == Mode::pad || mode == Mode::wrong_pad_site ||
                      mode == Mode::wrong_user_output || mode == Mode::protected_output ||
@@ -82,6 +86,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (provide) libc.exports.push_back({"bzQExy189ZI", loader::SymbolKind::function, first});
     if (bind_exit) libc.exports.push_back({"8G2LB+A3rzg", loader::SymbolKind::function, on_exit_pc});
     if (constructors) libc.exports.push_back({"8zTFvBIAIN8", loader::SymbolKind::function, fill_pc});
+    if (copy) libc.exports.push_back({"Q3VBxCXhUHs", loader::SymbolKind::function, copy_pc});
     auto read = [&](std::string_view name) -> std::optional<std::vector<uint8_t>> {
         if (name == "eboot.bin") return bytes;
         return {};
@@ -114,12 +119,14 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         if (info)
             options.native_dependencies.back().exports.push_back({"gjP9-KQzoUk", loader::SymbolKind::function,
                                                                     pad_info_pc});
+        options.native_dependencies.push_back({"libSceSysmodule.prx", "libSceSysmodule", "libSceSysmodule",
+            0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
     }
     auto plan = loader::plan_typed("eboot.bin", read, options);
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 11 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 12 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -264,6 +271,14 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
             const auto address = mode == Mode::protected_info ? 0x802000 : info_output;
             calls.push_back({Service::pad_info, pad_info_pc, 0x802235, 0x7ffeff88, address});
             if (mode == Mode::wrong_info_output) ++calls.back().output;
+            if (copy) {
+                engine->write(copy_pc + 1, std::array<uint8_t, 1>{0xc3});
+                engine->write(copy_output - 2, guard);
+                const auto dst = mode == Mode::protected_copy ? 0x802000 : copy_output;
+                const auto src = info_output + (mode == Mode::wrong_copy_source);
+                const uint64_t length = mode == Mode::wrong_copy_length ? 27 : 28;
+                calls.push_back({Service::copy, copy_pc, 0x802265, 0x7ffeff88, dst, src, length});
+            }
         }
     }
     Result result;
@@ -282,10 +297,11 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                 const bool initialized = mode != Mode::wrong_pad_site;
                 const bool opened = info || mode == Mode::pad;
                 const bool queried = opened || mode == Mode::pad_budget || mode == Mode::bad_pad_config;
-                const bool returned = mode == Mode::pad_info;
+                const bool returned = copy || mode == Mode::pad_info;
+                const bool copied = mode == Mode::copy;
                 require(result.user_service_priority == 700 && result.pad_initialized == initialized &&
-                        result.pad_info_returned == returned &&
-                        result.main_services == unsigned(6 + initialized + queried + opened + returned) &&
+                        result.pad_info_returned == returned && result.copied == copied &&
+                        result.main_services == unsigned(6 + initialized + queried + opened + returned + copied) &&
                         word(user_output) == (queried ? 0xa5a5a5a500000001ull : 0xa5a5a5a5a5a5a5a5ull),
                         "wrong platform state or user output extent");
                 if (info) {
@@ -299,12 +315,31 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                     require(result.initial_user == 1 && result.pad_handle == 1 &&
                             engine->memory().read(info_output - 2, actual) == cpu::CopyResult::ok &&
                             actual == expected, "wrong controller information extent or contents");
-                    if (returned) {
+                    if (copy) {
+                        if (!copied) expected.fill(0xa5);
+                        require(engine->memory().read(copy_output - 2, actual) == cpu::CopyResult::ok &&
+                                actual == expected, "wrong memcpy extent or contents");
+                        if (copied) {
+                            require(result.exit.reason == cpu::Reason::service && result.reason == "unresolved_call" &&
+                                    result.target == "g8cM39EUZ6o#I#J" && result.target_identity &&
+                                    result.target_identity->module == "libSceSysmodule.prx" &&
+                                    result.return_pc == 0x80228d && result.exit.trap_pc == lazy &&
+                                    regs.rip == lazy + 1 && regs.rax == copy_output && regs.rdi == 11,
+                                    "wrong sysmodule boundary after memcpy");
+                        } else {
+                            const bool denied = mode == Mode::protected_copy;
+                            require(result.exit.reason == cpu::Reason::fault && result.exit.trap_pc == copy_pc &&
+                                    result.reason == (denied ? "memcpy_write_denied" : "invalid_platform_call") &&
+                                    regs.rip == copy_pc + 1 && word(regs.rsp) == 0x802265 && regs.rax == 0 &&
+                                    regs.rdi == (denied ? 0x802000 : copy_output) && regs.rsi == info_output &&
+                                    regs.rdx == 28, "wrong memcpy rejection");
+                        }
+                    } else if (returned) {
                         require(result.exit.reason == cpu::Reason::service && result.reason == "unresolved_call" &&
                                 result.target == "Q3VBxCXhUHs#D#E" && result.target_identity &&
                                 result.target_identity->module == "libc.prx" && result.return_pc == 0x802265 &&
                                 result.exit.trap_pc == lazy && regs.rip == lazy + 1 && regs.rax == 0 &&
-                                regs.rdi == scratch + 0x140 && regs.rsi == info_output && regs.rdx == 28 &&
+                                regs.rdi == copy_output && regs.rsi == info_output && regs.rdx == 28 &&
                                 word(regs.rdi) == 0, "wrong memcpy boundary after controller information");
                     } else {
                         require(regs.rip == pad_info_pc + 1 && word(regs.rsp) == 0x802235 &&
@@ -555,6 +590,13 @@ int main(int argc, char** argv) try {
         bad = bytes;
         std::copy(text.begin(), text.end(), bad.begin() + 0x1225); // MOV ESI, text address
         check(bad, Mode::protected_info);
+        check(bytes, Mode::copy);
+        check(bytes, Mode::wrong_copy_source);
+        check(bytes, Mode::wrong_copy_length);
+        bad = bytes;
+        std::copy(text.begin(), text.end(), bad.begin() + 0x1251); // MOV EDI, text address
+        check(bad, Mode::protected_copy);
+        check(bytes, Mode::copy);
         check(bytes, Mode::pad_info);
         check(bytes, Mode::pad);
         return 0;

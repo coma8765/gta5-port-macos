@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "loader"))
 from plan import assemble, library
 
 
-def native_imports(data, intent, video, user):
+def native_imports(data, intent, video, user, pad):
     # Per module, keep DT_NEEDED and repurpose two extra dependency slots
     # for the module and library descriptors using the same string offset.
     phoff, = struct.unpack_from("<Q", data, 32)
@@ -24,6 +24,8 @@ def native_imports(data, intent, video, user):
         descriptors.append((5, 4))
     if user:
         descriptors.append((13, 12))
+    if pad:
+        descriptors.append((9, 8))
     for i, (module, library_id) in enumerate(descriptors):
         base = dynamic + 48 * i
         assert all(struct.unpack_from("<Q", data, base + j * 16)[0] == 1 for j in range(3))
@@ -40,7 +42,8 @@ def native_imports(data, intent, video, user):
                         (b"InitialUserXXXX", b"CdWp0oHWGr0#E#F"),
                         (b"PadOpenXXXXXXXX", b"xk0AcarP3V4#M#N"),
                         (b"ControllerInfoX", b"gjP9-KQzoUk#M#N"),
-                        (b"CopyServiceXXXX", b"Q3VBxCXhUHs#D#E")):
+                        (b"CopyServiceXXXX", b"Q3VBxCXhUHs#D#E"),
+                        (b"SysmoduleLoadXX", b"g8cM39EUZ6o#I#J")):
         data = data.replace(symbol, nid)
     return data
 
@@ -56,6 +59,8 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             deps += ("libSceUserService.prx", "libSceUserService", "spare4")
         if user:
             deps += ("libScePad.prx", "libScePad", "spare5")
+        if pad:
+            deps += ("libSceSysmodule.prx", "libSceSysmodule", "spare6")
         for dep in deps:
             library(root, llvm, dep, ".text\nret")
         flags = ["--no-as-needed", *deps]
@@ -241,10 +246,18 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov $0x62000100, %esi
             cmpb $1, 12(%rsi)
             jne fail
+            .org 0x250, 0x90
             mov $0x62000140, %edi
             mov $28, %edx
             .org 0x260, 0x90
             call CopyServiceXXXX@PLT
+            cmp $0x62000140, %rax
+            jne fail
+            cmpb $1, 12(%rax)
+            jne fail
+            mov $11, %edi
+            .org 0x288, 0x90
+            call SysmoduleLoadXX@PLT
         .endif
         .endif
         .endif
@@ -267,7 +280,7 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
     data = bytearray(path.read_bytes())
     struct.pack_into("<H", data, 7, 0x209)
     struct.pack_into("<H", data, 16, 0xfe10)
-    path.write_bytes(native_imports(data, intent, video, user) if libc else data)
+    path.write_bytes(native_imports(data, intent, video, user, pad) if libc else data)
 
 
 if __name__ == "__main__":
