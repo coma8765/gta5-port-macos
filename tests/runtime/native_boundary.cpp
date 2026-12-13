@@ -1123,8 +1123,21 @@ constexpr uint64_t compare_pc = first + 134, strings = extra + 0x500;
 // string differs from the first only after the terminating zero.
 constexpr std::array<uint8_t, 12> comparison_data{
     'x', 0x01, 0, 0x42, 'x', 0xff, 0, 0x42, 'x', 0x01, 0, 0x19};
-using ExtraGuards = std::array<uint8_t, 0x520>;
-constexpr std::array<PlatformCall, 54> calls{{
+constexpr uint64_t shader_output = extra + 0x5e0, shader_thunk = 0x803e50;
+constexpr uint64_t header_label = extra + 0x540, header_slot = extra + 0x570, header_source = extra + 0x600;
+constexpr uint64_t code_label = extra + 0x590, code_slot = extra + 0x5c0, code_source = extra + 0x800;
+constexpr uint64_t shader_header = 0x56640000, shader_code = 0x56650000;
+// Independent synthetic bytes. The fixture checks transfer, not shader execution.
+template<size_t N>
+constexpr auto generated_bytes(unsigned seed) {
+    std::array<uint8_t, N> bytes{};
+    for (size_t i = 0; i < N; ++i) bytes[i] = static_cast<uint8_t>(1 + (seed + i * 37) % 255);
+    return bytes;
+}
+constexpr auto header_data = generated_bytes<376>(21);
+constexpr auto code_data = generated_bytes<800>(108);
+using ExtraGuards = std::array<uint8_t, 0xb30>;
+constexpr std::array<PlatformCall, 62> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1179,6 +1192,14 @@ constexpr std::array<PlatformCall, 54> calls{{
     {Service::compare, compare_pc, 0x803c15, attribute_rsp, strings, strings + 4},
     {Service::compare, compare_pc, 0x803c35, attribute_rsp, strings + 4, strings},
     {Service::compare, compare_pc, 0x803c55, attribute_rsp, strings, strings + 8},
+    {Service::direct_allocate, first + 120, 0x803c75, attribute_rsp, attribute_rsp + 8, alignment, 65536},
+    {Service::direct_label, first + 122, 0x803cb5, attribute_rsp, header_label, format, 32},
+    {Service::direct_map, first + 124, 0x803cf5, attribute_rsp, header_slot, alignment, 65536, header_label},
+    {Service::copy, copy_pc, 0x803d25, attribute_rsp, shader_header, header_source, header_data.size()},
+    {Service::direct_allocate, first + 120, 0x803d55, attribute_rsp, attribute_rsp + 8, alignment, 65536},
+    {Service::direct_label, first + 122, 0x803d95, attribute_rsp, code_label, format, 32},
+    {Service::direct_map, first + 124, 0x803dd5, attribute_rsp, code_slot, alignment, 65536, code_label},
+    {Service::copy, copy_pc, 0x803e05, attribute_rsp, shader_code, code_source, code_data.size()},
 }};
 
 unsigned returns(Mode mode) {
@@ -1260,6 +1281,10 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         std::fill_n(guards.begin() + (sixth_output - extra), 8, 0);
         std::copy(copy_bytes.begin(), copy_bytes.end(), guards.begin() + (payload - extra));
         std::copy(comparison_data.begin(), comparison_data.end(), guards.begin() + (strings - extra));
+        for (const auto slot : {header_slot, code_slot})
+            std::fill_n(guards.begin() + (slot - extra), 8, 0);
+        std::copy(header_data.begin(), header_data.end(), guards.begin() + (header_source - extra));
+        std::copy(code_data.begin(), code_data.end(), guards.begin() + (code_source - extra));
         engine.write(compare_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.map(extra, 4096, 6);
         engine.write(extra, guards);
@@ -1295,8 +1320,31 @@ void verify_video_attribute(cpu::GuestMemory& memory) {
             "wrong fourth allocation, driver outputs, VideoOut attributes, descriptors or guards");
 }
 
-void verify_post_registration(const Result& result, cpu::Engine& engine) {
+void verify_shader_boundary(const Result& result, cpu::Engine& engine) {
     const auto& regs = result.exit.state;
+    std::array<uint8_t, 5> call{};
+    std::array<uint8_t, 34> thunk{};
+    engine.read(0x803e30, call);
+    engine.read(shader_thunk, thunk);
+    constexpr std::array<uint8_t, 29> prefix{
+        0xb8, 0x0a, 0x00, 0x6c, 0x8a,
+        0x48, 0x85, 0xff, 0x74, 0x17, 0x48, 0x85, 0xf6, 0x74, 0x12,
+        0x48, 0x85, 0xd2, 0x74, 0x0d, 0xb8, 0x02, 0x00, 0x6c, 0x8a,
+        0x84, 0xd2, 0x0f, 0x84};
+    require(call == std::array<uint8_t, 5>{0xe8, 0x1b, 0, 0, 0} &&
+            std::equal(prefix.begin(), prefix.end(), thunk.begin()) && thunk.back() == 0xc3,
+            "wrong shader call or guarded thunk");
+    const auto displacement = std::bit_cast<int32_t>(std::array{thunk[29], thunk[30], thunk[31], thunk[32]});
+    std::array<uint8_t, 2> jump{};
+    engine.read(shader_thunk + 33 + displacement, jump);
+    require(jump == std::array<uint8_t, 2>{0xff, 0x25} && result.reason == "unresolved_call" &&
+            result.exit.trap_pc == lazy && result.target == "f3dg2CSgRKY#B#C" &&
+            result.target_identity->module == "libSceAgc.prx" && result.return_pc == 0x803e35 &&
+            regs.rsp == attribute_rsp && regs.rax == 0x8a6c0002u && regs.rdi == shader_output &&
+            regs.rsi == shader_header && regs.rdx == shader_code, "wrong deferred shader creation call");
+}
+
+void verify_post_registration(const Result& result, cpu::Engine& engine) {
     auto& memory = engine.memory();
     ExtraGuards expected, actual{};
     expected.fill(0xa5);
@@ -1313,25 +1361,35 @@ void verify_post_registration(const Result& result, cpu::Engine& engine) {
     std::fill_n(expected.begin() + 0x410, 40, 0);
     std::fill_n(expected.begin() + 0x450, 40, 0);
     std::copy(comparison_data.begin(), comparison_data.end(), expected.begin() + (strings - extra));
+    auto check_transfer = [&]<size_t N>(uint64_t label_slot, const char (&text)[14], uint64_t slot,
+                                       uint64_t source, uint64_t base_address, const std::array<uint8_t, N>& bytes) {
+        const auto pointer = std::bit_cast<std::array<uint8_t, 8>>(base_address);
+        std::copy_n(text, sizeof(text), expected.begin() + (label_slot - extra));
+        std::copy(pointer.begin(), pointer.end(), expected.begin() + (slot - extra));
+        std::copy(bytes.begin(), bytes.end(), expected.begin() + (source - extra));
+        std::array<uint8_t, N + 8> mapped{}, wanted{};
+        std::copy(bytes.begin(), bytes.end(), wanted.begin());
+        require(engine.gpu_readable(base_address, 65536) &&
+                memory.read(base_address, mapped) == cpu::CopyResult::ok && mapped == wanted,
+                "wrong generated shader data or copy extent");
+    };
+    check_transfer(header_label, "fixture6_64KB", header_slot, header_source, shader_header, header_data);
+    check_transfer(code_label, "fixture7_64KB", code_slot, code_source, shader_code, code_data);
     require(memory.read(extra, actual) == cpu::CopyResult::ok && actual == expected,
             "wrong post-registration mapping, staging copy, clears, driver outputs or guards");
     std::array<uint8_t, 1> byte{};
     require(engine.gpu_readable(fifth_base, fifth_size + sixth_size) &&
-            !engine.gpu_readable(sixth_base, sixth_size + 1) &&
+            !engine.gpu_readable(shader_code, 65536 + 1) &&
             memory.read(fifth_base, byte) == cpu::CopyResult::ok && byte[0] == 0xc9 &&
             memory.read(fifth_base + fifth_size - 1, byte) == cpu::CopyResult::ok && byte[0] == 0xda &&
-            memory.read(sixth_base + sixth_size, byte) == cpu::CopyResult::unmapped,
+            memory.read(shader_code + 65536, byte) == cpu::CopyResult::unmapped,
             "wrong post-registration mapping extents or guest writes");
     std::array<uint8_t, 312> mapped{}, wanted{};
     std::copy(copy_bytes.begin(), copy_bytes.end(), wanted.begin());
     std::copy_n(copy_bytes.begin(), 48, wanted.begin() + 256);
     require(memory.read(sixth_base, mapped) == cpu::CopyResult::ok && mapped == wanted,
             "wrong mapped 192-byte or 48-byte copy extent");
-    require(result.reason == "service_boundary" && result.exit.trap_pc == calls[0].trap_pc &&
-            result.target == "B+vc2AO2Zrc#C#D" && result.target_identity->module == "libkernel.prx" &&
-            result.return_pc == 0x803c75 && regs.rsp == attribute_rsp && !regs.rax &&
-            regs.rdi == 65536 && regs.rsi == alignment && regs.rdx == 12 && regs.rcx == regs.rsp + 8,
-            "wrong direct allocation boundary after string comparisons");
+    verify_shader_boundary(result, engine);
 }
 
 void verify_bad_group(const Result& result, cpu::Engine& engine) {
@@ -2018,7 +2076,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 51 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 52 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
