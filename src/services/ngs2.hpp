@@ -29,13 +29,28 @@ inline bool ngs2_create_binding(const loader::Binding& binding, uint64_t trap) {
            runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_create_nid);
 }
 
+// sceNgs2RackQueryBufferSize and sceNgs2RackCreate, ngs2.cpp:50-54,421-428.
+inline constexpr auto ngs2_rack_query_nid = "0eFLVCfWVds";
+inline constexpr auto ngs2_rack_create_nid = "cLV4aiT9JpA";
+
+inline bool ngs2_rack_query_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_rack_query_nid);
+}
+
+inline bool ngs2_rack_create_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_rack_create_nid);
+}
+
 class Ngs2 {
 public:
     // Silent workspace model. Reserve system metadata and 32 float channels
     // at the default maximum grain, each with worst-case alignment padding.
     // This is an emulator sizing policy. Querying it opens no audio device.
     // shadPS4 revision above, ngs2.h:42-59 and ngs2_impl.cpp:138-140,180-203,392-394.
-    static constexpr uint64_t system_buffer_size = (136 + 7) + (32 * 512 * 4 + 3);
+    static constexpr uint64_t system_bytes = 136 + 32 * 512 * 4;
+    static constexpr uint64_t system_buffer_size = system_bytes + 7 + 3;
 
     struct System {
         uint64_t workspace, size, user_data;
@@ -49,16 +64,29 @@ public:
     static uint32_t query(cpu::GuestMemory& memory, uint64_t options, uint64_t output) {
         if (options) throw std::runtime_error("unsupported_ngs2_options");
 
-        // ContextBufferInfo is 64 bytes. Clear the buffer pointer and five
-        // reserved words, leaving the final caller-owned userData untouched.
-        // shadPS4 ngs2_impl.cpp:408-412,851-864. Layout corroborated by
-        // https://github.com/boykopovar/AnyPS5/blob/18251e626141b2f8d3b6e8459270738d8a61b1d1/core/libs/prx/libSceNgs2.native/include/Ngs2Types.hpp#L182-L188
-        static_assert(std::endian::native == std::endian::little);
-        constexpr std::array<uint64_t, 7> fields{0, system_buffer_size};
-        constexpr auto bytes = std::bit_cast<std::array<uint8_t, 56>>(fields);
-        if (!output || memory.write(output, bytes) != cpu::CopyResult::ok)
-            throw std::runtime_error("ngs2_output_unwritable");
-        return 0;
+        return query_size(memory, output, system_buffer_size);
+    }
+
+    // Silent sampler defaults and sizing model from shadPS4 ngs2.h:61-86,
+    // ngs2_impl.cpp:53-56,212-216,265-274,396-398,484-538. No DSP runs.
+    static constexpr uint32_t sampler_id = 0x1000, sampler_voices = 256;
+    static constexpr uint64_t sampler_handle = 2;
+    static constexpr uint64_t sampler_bytes = 168 + 16 * sampler_voices;
+    static constexpr uint64_t sampler_buffer_size = sampler_bytes + 7 + 7;
+
+    struct Rack {
+        System buffer;
+        uint64_t owner, first_voice;
+        uint32_t id, voices;
+    };
+
+    const Rack* lookup_rack(uint64_t handle) const {
+        return handle == sampler_handle && sampler_ ? &*sampler_ : nullptr;
+    }
+
+    static uint32_t rack_query(cpu::GuestMemory& memory, uint64_t id, uint64_t options, uint64_t output) {
+        require_sampler(id, options);
+        return query_size(memory, output, sampler_buffer_size);
     }
 
     // One silent system per session. Guest storage stays caller-owned. No
@@ -66,6 +94,67 @@ public:
     uint32_t create(cpu::GuestMemory& memory, uint64_t options, uint64_t context, uint64_t output) {
         if (options) throw std::runtime_error("unsupported_ngs2_options");
         if (system_) throw std::runtime_error("ngs2_already_created");
+        system_ = allocate(memory, context, output, system_buffer_size, system_handle, 0,
+                           [](auto put) {
+            put(88, uint32_t{1});  // session UID
+            put(92, uint32_t{64});
+            put(96, uint32_t{512});
+            put(100, uint32_t{1}); // in use
+            put(128, uint32_t{48000});
+            put(132, uint32_t{256});
+        });
+        return 0;
+    }
+
+    uint32_t rack_create(cpu::GuestMemory& memory, uint64_t owner, uint64_t id, uint64_t options,
+                         uint64_t context, uint64_t output) {
+        require_sampler(id, options);
+        if (!lookup(owner)) throw std::runtime_error("invalid_ngs2_system");
+        if (sampler_) throw std::runtime_error("ngs2_rack_already_created");
+        constexpr uint64_t first_voice = 0x1000;
+        const auto buffer = allocate(memory, context, output, sampler_buffer_size, sampler_handle, 1,
+                                     [&](auto put) {
+            put(88, owner);
+            put(100, sampler_id);
+            put(104, uint32_t{2}); // UID
+            put(108, uint32_t{64});
+            put(112, uint32_t{512});
+            put(116, sampler_voices);
+            put(120, sampler_voices); // channel work slots
+            put(128, uint32_t{1}); // matrix count
+            put(132, uint32_t{8}); // port count
+            put(136, uint32_t{1}); // in use
+            for (uint32_t i = 0; i < sampler_voices; ++i)
+                put(168 + i * 16, first_voice + i);
+        });
+        sampler_ = Rack{buffer, owner, first_voice, sampler_id, sampler_voices};
+        return 0;
+    }
+
+private:
+    std::optional<System> system_;
+    std::optional<Rack> sampler_;
+
+    static void require_sampler(uint64_t id, uint64_t options) {
+        if (id != sampler_id || options) throw std::runtime_error("unsupported_ngs2_rack");
+    }
+
+    static uint32_t query_size(cpu::GuestMemory& memory, uint64_t output, uint64_t size) {
+        // ContextBufferInfo is 64 bytes. Clear the buffer pointer and five
+        // reserved words, leaving the final caller-owned userData untouched.
+        // shadPS4 ngs2_impl.cpp:408-412,851-864. Layout corroborated by
+        // https://github.com/boykopovar/AnyPS5/blob/18251e626141b2f8d3b6e8459270738d8a61b1d1/core/libs/prx/libSceNgs2.native/include/Ngs2Types.hpp#L182-L188
+        static_assert(std::endian::native == std::endian::little);
+        const std::array<uint64_t, 7> fields{0, size};
+        const auto bytes = std::bit_cast<std::array<uint8_t, 56>>(fields);
+        if (!output || memory.write(output, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_output_unwritable");
+        return 0;
+    }
+
+    // The same caller-owned layout and validation apply to both system and rack.
+    System allocate(cpu::GuestMemory& memory, uint64_t context, uint64_t output, size_t required,
+                    uint64_t handle, uint32_t rack_count, auto initialize) const {
         std::array<uint8_t, 64> bytes{};
         if (!context || memory.read(context, bytes) != cpu::CopyResult::ok)
             throw std::runtime_error("ngs2_context_unreadable");
@@ -73,7 +162,7 @@ public:
         const System next{fields[0], fields[1], fields[7]};
         for (size_t i = 2; i < 7; ++i)
             if (fields[i]) throw std::runtime_error("unsupported_ngs2_context");
-        if (!next.workspace || next.size < system_buffer_size ||
+        if (!next.workspace || next.size < required ||
             next.workspace > UINT64_MAX - next.size)
             throw std::runtime_error("invalid_ngs2_workspace");
         if (!output || output > UINT64_MAX - 8)
@@ -83,42 +172,59 @@ public:
             overlap(next.workspace, next.size, output, 8))
             throw std::runtime_error("ngs2_buffer_overlap");
 
-        // Preserve alignment slack. At the first aligned address, initialize
-        // the silent SystemInfo and the following 32-channel work area.
-        std::vector<uint8_t> original(system_buffer_size);
+        if (system_ && (overlap(system_->workspace, system_->size, next.workspace, next.size) ||
+                        overlap(system_->workspace, system_->size, context, 64) ||
+                        overlap(system_->workspace, system_->size, output, 8)))
+            throw std::runtime_error("ngs2_buffer_overlap");
+
+        // Only the aligned metadata and work area change. Preserve slack.
+        std::vector<uint8_t> original(required);
         if (memory.read(next.workspace, original) != cpu::CopyResult::ok)
             throw std::runtime_error("ngs2_workspace_unreadable");
         auto initialized = original;
         auto info = initialized.data() + ((-next.workspace) & 7);
-        std::memset(info, 0, 136 + 32 * 512 * 4);
+        std::memset(info, 0, rack_count ? sampler_bytes : system_bytes);
         auto put = [info](size_t offset, auto value) {
             std::memcpy(info + offset, &value, sizeof(value));
         };
-        put(16, system_handle);
+        put(16, handle);
         put(24, bytes);
-        put(88, uint32_t{1});  // session UID
-        put(92, uint32_t{64});
-        put(96, uint32_t{512});
-        put(100, uint32_t{1}); // in use
-        put(128, uint32_t{48000});
-        put(132, uint32_t{256});
+        initialize(put);
 
-        // Memory mappings are fixed while the guest is paused. If the second
-        // write fails, restore the first before publishing any session state.
+        // Mappings are stable while the guest is paused. Restore both guest
+        // workspaces on rejection, then publish state only after the handle.
+        uint64_t count_address{};
+        std::array<uint8_t, 4> old_count{};
+        if (rack_count) {
+            const auto base = (system_->workspace + 7) & ~uint64_t{7};
+            count_address = base + 104;
+            std::array<uint8_t, 8> owner{};
+            if (memory.read(base + 16, owner) != cpu::CopyResult::ok ||
+                std::bit_cast<uint64_t>(owner) != system_handle ||
+                memory.read(count_address, old_count) != cpu::CopyResult::ok ||
+                std::bit_cast<uint32_t>(old_count) != rack_count - 1)
+                throw std::runtime_error("invalid_ngs2_system");
+        }
         if (memory.write(next.workspace, initialized) != cpu::CopyResult::ok)
             throw std::runtime_error("ngs2_workspace_unwritable");
-        constexpr auto handle = std::bit_cast<std::array<uint8_t, 8>>(system_handle);
-        if (memory.write(output, handle) != cpu::CopyResult::ok) {
+        auto restore = [&] {
             if (memory.write(next.workspace, original) != cpu::CopyResult::ok)
+                throw std::runtime_error("ngs2_rollback_failed");
+        };
+        const auto count = std::bit_cast<std::array<uint8_t, 4>>(rack_count);
+        if (rack_count && memory.write(count_address, count) != cpu::CopyResult::ok) {
+            restore();
+            throw std::runtime_error("ngs2_workspace_unwritable");
+        }
+        const auto result = std::bit_cast<std::array<uint8_t, 8>>(handle);
+        if (memory.write(output, result) != cpu::CopyResult::ok) {
+            restore();
+            if (rack_count && memory.write(count_address, old_count) != cpu::CopyResult::ok)
                 throw std::runtime_error("ngs2_rollback_failed");
             throw std::runtime_error("ngs2_output_unwritable");
         }
-        system_ = next;
-        return 0;
+        return next;
     }
-
-private:
-    std::optional<System> system_;
 
     static bool overlap(uint64_t a, uint64_t a_size, uint64_t b, uint64_t b_size) {
         return a <= b ? b - a < a_size : a - b < b_size;
