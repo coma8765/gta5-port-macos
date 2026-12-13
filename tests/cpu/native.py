@@ -88,7 +88,8 @@ def native_imports(data, intent, video, user, pad):
                         (b"CompareXXXXXXXX", b"Ovb2dSJOAuE#D#E"),
                         (b"ShaderCreateXXX", b"f3dg2CSgRKY#B#C"),
                         (b"CounterFreqXXXX", b"BNowx2l588E#C#D"),
-                        (b"SystemStatusXXX", b"rPo6tV8D9bM#J#K")):
+                        (b"SystemStatusXXX", b"rPo6tV8D9bM#J#K"),
+                        (b"HideSplashXXXXX", b"Vo5V8KAwCmk#J#K")):
         data = data.replace(symbol, nid)
     return data
 
@@ -1071,7 +1072,7 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             jne fail
             cmpb $1, 0x62001e20
             je video_setup
-            ja malformed_shader
+            ja invalid_service_case
             mov $33423360, %edi
             mov $65536, %esi
             mov $12, %edx
@@ -1417,8 +1418,10 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             je ShaderCreateXXX@PLT
         shader_invalid:
             ret
-        malformed_shader:
+        invalid_service_case:
             add $0x7f0, %rsp
+            cmpb $3, 0x62001e20
+            je status_arguments
             jmp shader_arguments
         shader_created:
             cmpq $0x56640000, 0x620025e0
@@ -1508,9 +1511,25 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             call CounterFreqXXXX@PLT
             cmp $1596300209, %rax
             jne fail
+        status_arguments:
             mov $0x62002d80, %edi
             .org 0x20a0, 0x90
             call SystemStatusXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov $0x62002e20, %edi
+            mov $255, %esi
+            cmpb $3, 0x62001e20
+            jne fill_status
+            dec %esi
+        fill_status:
+            mov $64, %edx
+            .org 0x20e0, 0x90
+            call FillServiceXXXX@PLT
+            cmp $0x62002e20, %rax
+            jne fail
+            .org 0x2100, 0x90
+            call HideSplashXXXXX@PLT
         .endif
         .endif
         .endif
