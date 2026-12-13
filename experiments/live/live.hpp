@@ -25,9 +25,11 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_run, reverb_setup, parameter_copy, parameters, voice_run,
                       prepare_mastering, master_copy, master_query, master_alloc, master_create, prepare_routing, master_voices, first_route, first_play, routes, prepare_outputs, master_setup, output, output_play, outputs,
                       prepare_threads, attr_init, attr_stack, thread_create, attr_destroy, prepare_records, audio_zero, audio_copy, save_zero, save_name,
-                      prepare_save_user, dialog_module, save_user, prepare_dialogs, save_data, common_dialog, save_dialog, mount_zero };
+                      prepare_save_user, dialog_module, save_user, prepare_dialogs, save_data, common_dialog, save_dialog, mount_zero,
+                      prepare_missing, save_mount, format, save_stat, save_unmount };
 inline bool preparation_only(LiveMode mode) {
-    return mode == LiveMode::prepare_save_user || mode == LiveMode::prepare_dialogs ||
+    return mode == LiveMode::prepare_missing ||
+           mode == LiveMode::prepare_save_user || mode == LiveMode::prepare_dialogs ||
            mode == LiveMode::prepare_threads || mode == LiveMode::prepare_records ||
            mode == LiveMode::prepare_mastering || mode == LiveMode::prepare_routing || mode == LiveMode::prepare_outputs ||
            mode == LiveMode::prepare_run || mode == LiveMode::prepare_reverb || mode == LiveMode::prepare_voices || mode == LiveMode::prepare_mix || mode == LiveMode::prepare_sampler || mode == LiveMode::prepare_allocate || mode == LiveMode::prepare_create ||

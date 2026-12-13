@@ -10,6 +10,9 @@
 #include "services/heap.hpp"
 #include "services/threads.hpp"
 #include "services/dialogs.hpp"
+#include "services/mount.hpp"
+#include "services/save_stat.hpp"
+#include "services/format.hpp"
 #include "services/strings.hpp"
 
 namespace ps5::runtime::live_profile {
@@ -33,7 +36,8 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      reverb_setup, parameter_copy, parameters, voice_run,
                      master_copy, master_query, master_alloc, master_create, master_voices, first_route, first_play, routes, master_setup, output, output_play, outputs,
                      attr_init, attr_stack, thread_create, attr_destroy, audio_zero, audio_copy, save_zero, save_name,
-                     dialog_module, save_user, save_data, common_dialog, save_dialog, mount_zero };
+                     dialog_module, save_user, save_data, common_dialog, save_dialog, mount_zero,
+                     save_mount, format, save_stat, save_unmount };
 
 // Only for the existing 0x209, module 257/library 1 dependencies below.
 // Unlisted functions stay on the deferred diagnostic path.
@@ -93,6 +97,14 @@ inline constexpr std::array adapters{
             user_trap + 44, services::common_dialog_initialize_binding},
     Adapter{Through::save_dialog, "libSceSaveDataDialog.native", services::save_dialog_initialize_nid,
             user_trap + 46, services::save_dialog_initialize_binding},
+    Adapter{Through::save_mount, "libSceSaveData.native", services::save_mount_nid,
+            user_trap + 48, services::save_mount_binding},
+    Adapter{Through::format, "libc", services::snprintf_nid,
+            user_trap + 50, services::snprintf_binding},
+    Adapter{Through::save_stat, "libkernel", services::kernel_stat_nid,
+            user_trap + 52, services::kernel_stat_binding},
+    Adapter{Through::save_unmount, "libSceSaveData.native", services::save_unmount_nid,
+            user_trap + 54, services::save_unmount_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

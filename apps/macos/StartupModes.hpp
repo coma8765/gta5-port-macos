@@ -29,4 +29,8 @@ inline constexpr std::array startupModes{
     StartupMode{"5D · Create silent sampler", "--prepare-sampler", "--execute-sampler"},
     StartupMode{"5D · Create silent submixer", "--prepare-submixer", "--execute-submixer"},
     StartupMode{"5D · Configure silent voices", "--prepare-voices", "--execute-voices"},
+    StartupMode{"5D · Route silent voices", "--prepare-outputs", "--execute-outputs"},
+    StartupMode{"5D · Check thread capacity", "--prepare-threads", "--execute-threads"},
+    StartupMode{"5D · Prepare save name", "--prepare-records", "--execute-records"},
+    StartupMode{"5D · Initialize save services", "--prepare-dialogs", "--execute-dialogs"},
 };

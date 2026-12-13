@@ -207,6 +207,11 @@ int main(int argc, char** argv) {
         {"--execute-common-dialog", LiveMode::common_dialog},
         {"--execute-save-dialog", LiveMode::save_dialog},
         {"--execute-dialogs", LiveMode::mount_zero},
+        {"--prepare-missing", LiveMode::prepare_missing},
+        {"--execute-save-mount", LiveMode::save_mount},
+        {"--execute-format", LiveMode::format},
+        {"--execute-save-stat", LiveMode::save_stat},
+        {"--execute-missing", LiveMode::save_unmount},
     };
     const auto option = std::ranges::find(options, flag, &Option::flag);
     if (option == std::end(options)) {

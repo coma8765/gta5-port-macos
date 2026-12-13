@@ -169,6 +169,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     prep.check();
     const auto through = [&] {
         switch (mode) {
+        case LiveMode::save_mount: return Through::save_mount;
+        case LiveMode::format: return Through::format;
+        case LiveMode::save_stat: return Through::save_stat;
+        case LiveMode::prepare_missing: case LiveMode::save_unmount: return Through::save_unmount;
         case LiveMode::dialog_module: return Through::dialog_module;
         case LiveMode::prepare_save_user: case LiveMode::save_user: return Through::save_user;
         case LiveMode::save_data: return Through::save_data;
@@ -549,7 +553,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             result.main_services == unsigned(2 + intent + 2 * video + user + startup.main_call->calls.size()) &&
             result.reason == ((query && !allocate) || (sampler && !sampler_alloc) || (sampler_create && !mix_create) || (control && through != Through::parameters && through < Through::outputs) ||
                               (through >= Through::attr_destroy && through <= Through::dialog_module &&
-                               through != Through::save_zero) || through == Through::save_dialog ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
+                               through != Through::save_zero) || through == Through::save_dialog ||
+                              through == Through::save_unmount ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
             regs.rip == trap->first + 1 && result.video_out_handle.has_value() == video &&
             engine->memory().read(frame - 48, params) == cpu::CopyResult::ok && params == expected;
         if (report.verified && intent) {
@@ -864,12 +869,14 @@ LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limit
             constexpr std::array records_steps{LiveMode::audio_zero, LiveMode::audio_copy, LiveMode::save_zero, LiveMode::save_name};
             constexpr std::array save_user_steps{LiveMode::dialog_module, LiveMode::save_user};
             constexpr std::array dialogs_steps{LiveMode::save_data, LiveMode::common_dialog, LiveMode::save_dialog, LiveMode::mount_zero};
+            constexpr std::array missing_steps{LiveMode::save_mount, LiveMode::format, LiveMode::save_stat, LiveMode::save_unmount};
             std::span<const LiveMode> stages{&mode, 1};
             for (std::span<const LiveMode> group : {std::span<const LiveMode>(sampler_steps),
                                                     std::span<const LiveMode>(mix_steps),
                                                     std::span<const LiveMode>(voice_steps),
                                                     std::span<const LiveMode>(reverb_steps),
                                                     std::span<const LiveMode>(command_steps),
+                                                    std::span<const LiveMode>(missing_steps),
                                                     std::span<const LiveMode>(save_user_steps),
                                                     std::span<const LiveMode>(dialogs_steps),
                                                     std::span<const LiveMode>(threads_steps),
