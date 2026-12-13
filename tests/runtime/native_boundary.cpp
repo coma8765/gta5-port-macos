@@ -81,7 +81,7 @@ enum class Mode {
     repeat_owner, repeat_length, wrong_repeat_output,
     first_surface_fill, second_surface_fill, wrong_surface_length,
     nested_surface_fill, surface_map, wrong_buffer_count, wrong_shader_thunk, wrong_fill_byte, wrong_callback_slot,
-    wrong_child_entry
+    wrong_child_entry, wrong_fill_extent
 };
 
 namespace submixer {
@@ -1202,8 +1202,10 @@ constexpr PlatformCall launch_call{Service::thread_pad_launch, launch_pc, 0x8041
 constexpr uint64_t output_stride = 40, worker_stride = 0x50000;
 constexpr uint64_t free_pc = first + 160, recycled = 0x5047ca00;
 constexpr uint64_t realloc_pc = first + 162, replacement = recycled + 16, realloc_size = 112888;
-using ExtraGuards = std::array<uint8_t, child_self + output_stride + 16 - extra>;
-constexpr std::array<PlatformCall, 89> calls{{
+constexpr uint64_t fill_range = extra + 0xf40;
+constexpr PlatformCall repeated_fill{Service::fill_run, fill_pc, 0x804ab5, attribute_rsp, fill_range, 15, 32, 6};
+using ExtraGuards = std::array<uint8_t, fill_range + 32 + 8 - extra>;
+constexpr std::array<PlatformCall, 90> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1293,6 +1295,7 @@ constexpr std::array<PlatformCall, 89> calls{{
     {Service::deallocate, free_pc, 0x8049f5, attribute_rsp, recycled},
     {Service::allocate, malloc_pc, 0x804a25, attribute_rsp, 0, 0, 16},
     {Service::reallocate, realloc_pc, 0x804a55, attribute_rsp, 0, 0, realloc_size},
+    repeated_fill,
 }};
 
 unsigned returns(Mode mode) {
@@ -1318,6 +1321,7 @@ unsigned returns(Mode mode) {
     case Mode::wrong_shader_thunk:
     case Mode::wrong_callback_slot:
     case Mode::wrong_child_entry:
+    case Mode::wrong_fill_extent:
     case Mode::nested_surface_fill: return 17;
     case Mode::wrong_fill_byte: return 17 + 1; // Take status, then reject the fill.
     // Skip the two large allocations. Only the setter and clear return.
@@ -1540,17 +1544,39 @@ void verify_shader_boundary(const Result& result, cpu::Engine& engine) {
             block[0] == 0x29 && block[1] == 0x37 && block[16] == 0x59,
             "wrong malloc reuse, inaccessible block or overwritten scalar allocation");
     std::array<uint8_t, 1> byte{};
-    require(result.allocation == replacement && regs.rax == replacement &&
+    require(result.allocation == replacement &&
             engine.memory().read(replacement, byte) == cpu::CopyResult::ok && byte[0] == 0x62 &&
             engine.memory().read(replacement + realloc_size - 1, byte) == cpu::CopyResult::ok && byte[0] == 0x94,
             "wrong realloc(nullptr, size) address or writable extent");
     require(result.reason == "service_boundary" && result.exit.trap_pc == new_pc &&
             result.target == "fJnpuVVBbKk#D#E" && result.target_identity->module == "libc.prx" &&
             result.return_pc == 0x8041f5 && regs.rsp == attribute_rsp && regs.rdi == 16 &&
-            regs.fs == 0x60000000, "wrong allocation boundary after thread pad destruction");
+            regs.fs == 0x60000000 && regs.rax == fill_range + 26, "wrong allocation boundary after repeated fills");
     std::array<uint8_t, 8> frame{};
     require(engine.memory().read(attribute_rsp, frame) == cpu::CopyResult::ok &&
             std::bit_cast<uint64_t>(frame) == result.return_pc, "missing parent allocation frame");
+}
+
+void prepare_bad_extent(cpu::Engine& engine, std::vector<PlatformCall>& sites) {
+    // Skip the surfaces. Keep the whole 32-byte range and both guards writable.
+    engine.write(bad_group, std::array<uint8_t, 1>{6});
+    engine.map(extra, 4096, 6);
+    std::array<uint8_t, 48> guard;
+    guard.fill(0xa5);
+    engine.write(fill_range - 8, guard);
+    sites.push_back(repeated_fill);
+}
+
+void verify_bad_extent(const Result& result, cpu::GuestMemory& memory) {
+    const auto& regs = result.exit.state;
+    std::array<uint8_t, 48> expected, actual{};
+    expected.fill(0xa5);
+    std::fill_n(expected.begin() + 8, 3, 1);
+    require(result.exit.reason == cpu::Reason::fault && result.reason == "invalid_fill_run" &&
+            result.exit.trap_pc == fill_pc && regs.rip == fill_pc + 1 &&
+            regs.rdi == fill_range + 29 && regs.rsi == 2 && regs.rdx == 4 &&
+            memory.read(fill_range - 8, actual) == cpu::CopyResult::ok && actual == expected,
+            "out-of-range repeated memset changed bytes or lost the first fill");
 }
 
 void verify_bad_fill(const Result& result, cpu::GuestMemory& memory) {
@@ -1691,6 +1717,10 @@ void verify_post_registration(const Result& result, cpu::Engine& engine) {
     const auto allocated = std::bit_cast<std::array<uint8_t, 8>>(callback_result + callback_size);
     std::copy(allocated.begin(), allocated.end(), expected.begin() + (new_slot - extra));
     verify_thread_pad(memory, expected);
+    auto range = expected.begin() + (fill_range - extra);
+    std::fill_n(range, 3, 1);
+    std::fill_n(range + 8, 4, 2);
+    std::fill_n(range + 26, 6, 3);
     require(memory.read(extra, actual) == cpu::CopyResult::ok && actual == expected,
             "wrong post-registration mapping, staging copy, clears, driver outputs or guards");
     std::array<uint8_t, 1> byte{};
@@ -2232,7 +2262,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     const auto record_mode = dialog_calls ? Mode::strlcpy : mode;
     const auto record_calls = records::returns(record_mode) + dialog_calls + save_calls + uds_calls +
                               protection_calls + direct_calls + (mode == Mode::surface_map ? 2 : 0) +
-                              (mode == Mode::wrong_child_entry ? 1 : 0);
+                              (mode == Mode::wrong_child_entry || mode == Mode::wrong_fill_extent ? 1 : 0);
     const auto thread_calls = threading::returns(record_calls ? Mode::attr_destroy : mode);
     const auto output_mode = thread_calls ? Mode::all_outputs : mode;
     const auto output_calls = outputs::returns(output_mode) + thread_calls + record_calls;
@@ -2664,6 +2694,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
             sites.insert(fill + 1, {*callback, direct::callback_zero});
         }
     }
+    if (mode == Mode::wrong_fill_extent) direct::prepare_bad_extent(*engine, startup.main_call->calls);
     if (mode == Mode::wrong_child_entry) direct::prepare_bad_entry(*engine, startup.main_call->calls);
     if (mode == Mode::wrong_shader_thunk) direct::prepare_bad_thunk(*engine, startup.main_call->calls);
     if (mode == Mode::wrong_repeat_output || mode == Mode::wrong_surface_length) {
@@ -2685,7 +2716,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
             const auto& regs = result.exit.state;
             const bool outer_frame = mode == Mode::surface_map || mode == Mode::wrong_buffer_count ||
                                      mode == Mode::wrong_shader_thunk || mode == Mode::wrong_fill_byte ||
-                                     mode == Mode::wrong_child_entry;
+                                     mode == Mode::wrong_child_entry || mode == Mode::wrong_fill_extent;
             const auto expected_rsp = mode == Mode::wrong_callback_slot ? direct::callback_rsp :
                                       outer_frame ? direct::attribute_rsp :
                                       direct_calls >= 16 ? direct::nested_rsp : 0x7ffeff88;
@@ -2702,6 +2733,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                 const bool allocated = create || mode == Mode::allocate;
                 const bool created = rack_query || mode == Mode::ngs2_create;
                 const bool sampler = submixer_calls || mode == Mode::sampler_create;
+                const unsigned extra_fills = mode == Mode::surface_map ? 2 : 0;
                 const unsigned count = 6 + initialized + queried + opened + returned +
                                        copied + loaded + sized + allocated + created +
                                        rack_query + rack_allocate + sampler + submixer_calls + reverb_calls +
@@ -2715,7 +2747,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                         result.ngs2_loaded == loaded && result.ngs2_queried == sized &&
                         result.allocation.has_value() == allocated && result.ngs2_handle.has_value() == created &&
                         result.sampler_queried == rack_query && result.sampler_handle.has_value() == sampler &&
-                        result.main_services == count &&
+                        result.extra_fills == extra_fills && result.main_services == count + extra_fills &&
                         word(user_output) == (queried ? 0xa5a5a5a500000001ull : 0xa5a5a5a5a5a5a5a5ull),
                         "wrong platform state or user output extent");
                 if (info) {
@@ -2735,6 +2767,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                                 actual == expected, "wrong memcpy extent or contents");
                         if (sysmodule) {
                             if (mode == Mode::wrong_callback_slot) direct::verify_surface(mode, result, engine->memory());
+                            else if (mode == Mode::wrong_fill_extent) direct::verify_bad_extent(result, engine->memory());
                             else if (mode == Mode::wrong_child_entry) direct::verify_bad_entry(result, *engine);
                             else if (mode == Mode::wrong_fill_byte) direct::verify_bad_fill(result, engine->memory());
                             else if (mode == Mode::wrong_shader_thunk) direct::verify_bad_thunk(result, *engine);
@@ -3127,6 +3160,7 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::wrong_fill_byte);
         check(bytes, Mode::wrong_callback_slot);
         check(bytes, Mode::wrong_child_entry);
+        check(bytes, Mode::wrong_fill_extent);
         check(bytes, Mode::surface_map);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
