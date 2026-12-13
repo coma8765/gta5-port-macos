@@ -59,7 +59,7 @@ class Session {
     services::ExitHandlers handlers;
     services::ConstructorServices constructor_services;
     services::Pad pad;
-    bool returned_pad_init{};
+    bool returned_pad_init{}, returned_pad_info{}, returned_copy{};
     std::optional<uint32_t> returned_user, returned_pad;
     services::UserService user_service;
     bool returned_user_service{};
@@ -94,6 +94,8 @@ public:
     void register_read(Trap);
     void register_init_env(const PreparedStartup&);
     Event run_entry(std::span<const Trap>, const PreparedStartup&, std::stop_token);
+    bool pad_info_returned() const { return returned_pad_info; }
+    bool copied() const { return returned_copy; }
     bool pad_initialized() const { return returned_pad_init; }
     std::optional<uint32_t> initial_user() const { return returned_user; }
     std::optional<uint32_t> pad_handle() const { return returned_pad; }

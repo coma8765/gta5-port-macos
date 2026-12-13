@@ -110,6 +110,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     prep.check();
     const auto through = [&] {
         switch (mode) {
+        case LiveMode::prepare_info: case LiveMode::pad_info: return Through::pad_info;
+        case LiveMode::prepare_copy: case LiveMode::copy: return Through::copy;
         case LiveMode::prepare_pad: case LiveMode::pad_init: return Through::pad_init;
         case LiveMode::prepare_initial: case LiveMode::initial_user: return Through::initial_user;
         case LiveMode::prepare_open: case LiveMode::pad_open: return Through::pad_open;
@@ -125,7 +127,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool pad = through >= Through::pad_init;
     const bool initial = through >= Through::initial_user;
     const bool opened = through >= Through::pad_open;
-    const unsigned extra = pad + initial + opened;
+    const bool info = through >= Through::pad_info;
+    const bool copy = through >= Through::copy;
+    const unsigned extra = pad + initial + opened + info + copy;
     const bool user = through >= Through::user_service;
     const bool video = through >= Through::video_out;
     const bool intent = through >= Through::game_intent;
@@ -295,6 +299,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                         inner_frame - 16});
                     if (opened) calls.push_back({Service::pad_open,
                         activate(Through::pad_open, 0x22528e0, "xk0AcarP3V4#M#N"), image.bias + 0x19be0, sp, 0});
+                    if (info) calls.push_back({Service::pad_info,
+                        activate(Through::pad_info, 0x22528e8, "gjP9-KQzoUk#M#N"), image.bias + 0x19c0e, sp,
+                        image.bias + 0x2d7420c});
+                    if (copy) calls.push_back({Service::copy,
+                        activate(Through::copy, 0x2252680, "Q3VBxCXhUHs#D#E"), image.bias + 0x119c,
+                        inner_frame + 8, image.bias + 0x2272600, inner_frame + 512, 152});
                 }
             }
         }
@@ -315,6 +325,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         expected.front() = expected.size();
         report.verified = result.dt_init_returned && result.main_entered &&
             result.constructors_returned == startup.dt_init->targets.size() &&
+            result.pad_info_returned == info && result.copied == copy &&
             result.pad_initialized == pad && result.initial_user.has_value() == initial &&
             result.pad_handle.has_value() == opened &&
             result.game_intent_returned == intent && result.user_service_priority.has_value() == user &&
@@ -334,12 +345,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             const auto inner_frame = priority + 12;
             std::array<uint8_t, 4> stored{}, value{};
             std::array<uint8_t, 8> forwarded{};
-            report.verified = regs.rsp == inner_frame - 48 - 8 &&
+            report.verified = engine->memory().read(bias + 0x2d74200, stored) == cpu::CopyResult::ok &&
+                result.video_out_handle == 1 && std::bit_cast<uint32_t>(stored) == *result.video_out_handle;
+            // The Pad helper's local variables expire when it returns.
+            if (!info) report.verified = report.verified && regs.rsp == inner_frame - 48 - 8 &&
                 engine->memory().read(priority, value) == cpu::CopyResult::ok &&
                 std::bit_cast<uint32_t>(value) == 700 &&
-                engine->memory().read(bias + 0x2d74200, stored) == cpu::CopyResult::ok &&
                 engine->memory().read(inner_frame - 24, forwarded) == cpu::CopyResult::ok &&
-                result.video_out_handle == 1 && std::bit_cast<uint32_t>(stored) == *result.video_out_handle &&
                 std::bit_cast<uint64_t>(forwarded) == *result.video_out_handle;
             auto word = [&](uint64_t address, uint32_t expected_value) {
                 std::array<uint8_t, 4> data{};
@@ -348,10 +360,30 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             };
             if (user) report.verified = report.verified && result.user_service_priority == 700;
             if (initial) report.verified = report.verified && result.initial_user == 1 &&
-                word(inner_frame - 16, 1) && word(inner_frame - 28, 0);
-            if (opened) {
-                report.verified = report.verified && result.pad_handle == 1 && word(bias + 0x2d74208, 1) &&
-                    regs.rdi == 1 && regs.rsi == bias + 0x2d7420c &&
+                (info || (word(inner_frame - 16, 1) && word(inner_frame - 28, 0)));
+            if (opened) report.verified = report.verified && result.pad_handle == 1 && word(bias + 0x2d74208, 1);
+            if (info) {
+                std::array<uint8_t, 28> record{};
+                constexpr std::array<uint8_t, 28> expected_info{
+                    0xa4, 0x70, 0x33, 0x42, 0x80, 7, 0x38, 4, 13, 13, 0, 1, 1};
+                report.verified = report.verified &&
+                    engine->memory().read(bias + 0x2d7420c, record) == cpu::CopyResult::ok && record == expected_info;
+            }
+            if (copy) {
+                std::array<uint8_t, 152> source{}, destination{};
+                report.verified = report.verified && regs.rsp == inner_frame - 752 - 8 && regs.rdi == 11 &&
+                    engine->memory().read(inner_frame + 512, source) == cpu::CopyResult::ok &&
+                    engine->memory().read(bias + 0x2272600, destination) == cpu::CopyResult::ok &&
+                    destination == source && result.slot == bias + 0x22526f8 &&
+                    trap->second->required.module == "libSceSysmodule.prx" &&
+                    result.target == "g8cM39EUZ6o#I#J" && result.return_pc == bias + 0x169df;
+            } else if (info) {
+                report.verified = report.verified && regs.rsp == inner_frame + 8 &&
+                    regs.rdi == bias + 0x2272600 && regs.rsi == inner_frame + 512 && regs.rdx == 152 &&
+                    result.slot == bias + 0x2252680 && trap->second->required.module == "libc.prx" &&
+                    result.target == "Q3VBxCXhUHs#D#E" && result.return_pc == bias + 0x119c;
+            } else if (opened) {
+                report.verified = report.verified && regs.rdi == 1 && regs.rsi == bias + 0x2d7420c &&
                     result.slot == bias + 0x22528e8 && trap->second->required.module == "libScePad.prx" &&
                     result.target == "gjP9-KQzoUk#M#N" && result.return_pc == bias + 0x19c0e;
             } else if (initial) {

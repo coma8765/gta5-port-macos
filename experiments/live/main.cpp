@@ -65,6 +65,8 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
               << R"(,"pad_handle":)" << number(r.pad_handle)
               << R"(,"slot":)" << number(r.slot)
               << R"(,"provider":)" << std::quoted(r.target_identity ? r.target_identity->module.value_or("") : "")
+              << R"(,"pad_info_returned":)" << r.pad_info_returned
+              << R"(,"copied":)" << r.copied
               << R"(,"main_services":)" << r.main_services
               << R"(,"verified":)" << report.verified
               << R"(,"last_stage":)" << std::quoted(r.stage)
@@ -126,13 +128,17 @@ int main(int argc, char** argv) {
     else if (flag == "--execute-initial-user") mode = LiveMode::initial_user;
     else if (flag == "--prepare-pad-open") mode = LiveMode::prepare_open;
     else if (flag == "--execute-pad-open") mode = LiveMode::pad_open;
+    else if (flag == "--prepare-pad-info") mode = LiveMode::prepare_info;
+    else if (flag == "--execute-pad-info") mode = LiveMode::pad_info;
+    else if (flag == "--prepare-copy") mode = LiveMode::prepare_copy;
+    else if (flag == "--execute-copy") mode = LiveMode::copy;
     else if (flag == "--prepare-user-service") mode = LiveMode::prepare_user;
     else if (flag == "--execute-user-service") mode = LiveMode::user_service;
     else if (flag == "--execute") mode = LiveMode::first_call;
     else if (flag == "--execute-init-env") mode = LiveMode::init_env;
     else if (flag == "--execute-atexit") mode = LiveMode::register_callbacks;
     else {
-        std::cerr << "usage: ps5_live IMAGE (--prepare|--prepare-atexit|--execute|--execute-init-env|--execute-atexit|--prepare-dt-init|--execute-dt-init|--prepare-main|--execute-main|--prepare-game-intent|--execute-game-intent|--prepare-video-out|--execute-video-out|--prepare-user-service|--execute-user-service|--prepare-pad-init|--execute-pad-init|--prepare-initial-user|--execute-initial-user|--prepare-pad-open|--execute-pad-open)\n";
+        std::cerr << "usage: ps5_live IMAGE (--prepare|--prepare-atexit|--execute|--execute-init-env|--execute-atexit|--prepare-dt-init|--execute-dt-init|--prepare-main|--execute-main|--prepare-game-intent|--execute-game-intent|--prepare-video-out|--execute-video-out|--prepare-user-service|--execute-user-service|--prepare-pad-init|--execute-pad-init|--prepare-initial-user|--execute-initial-user|--prepare-pad-open|--execute-pad-open|--prepare-pad-info|--execute-pad-info|--prepare-copy|--execute-copy)\n";
         return 2;
     }
     bool execute = !preparation_only(mode);

@@ -20,4 +20,6 @@ inline constexpr std::array startupModes{
     StartupMode{"5D · Initialize controller", "--prepare-pad-init", "--execute-pad-init"},
     StartupMode{"5D · Get initial user", "--prepare-initial-user", "--execute-initial-user"},
     StartupMode{"5D · Open controller", "--prepare-pad-open", "--execute-pad-open"},
+    StartupMode{"5D · Query controller", "--prepare-pad-info", "--execute-pad-info"},
+    StartupMode{"5D · Copy controller callbacks", "--prepare-copy", "--execute-copy"},
 };

@@ -29,8 +29,8 @@ int main(int argc, char **argv) {
     if (argc == 2) return qualify(std::string_view(argv[1]) == "report");
     if (argc != 4) return 1;
     @autoreleasepool {
-        NSArray *prepare = @[@"--prepare", @"--prepare", @"--prepare-atexit", @"--prepare-dt-init", @"--prepare-main", @"--prepare-game-intent", @"--prepare-video-out", @"--prepare-user-service", @"--prepare-pad-init", @"--prepare-initial-user", @"--prepare-pad-open"];
-        NSArray *launch = @[@"--execute", @"--execute-init-env", @"--execute-atexit", @"--execute-dt-init", @"--execute-main", @"--execute-game-intent", @"--execute-video-out", @"--execute-user-service", @"--execute-pad-init", @"--execute-initial-user", @"--execute-pad-open"];
+        NSArray *prepare = @[@"--prepare", @"--prepare", @"--prepare-atexit", @"--prepare-dt-init", @"--prepare-main", @"--prepare-game-intent", @"--prepare-video-out", @"--prepare-user-service", @"--prepare-pad-init", @"--prepare-initial-user", @"--prepare-pad-open", @"--prepare-pad-info", @"--prepare-copy"];
+        NSArray *launch = @[@"--execute", @"--execute-init-env", @"--execute-atexit", @"--execute-dt-init", @"--execute-main", @"--execute-game-intent", @"--execute-video-out", @"--execute-user-service", @"--execute-pad-init", @"--execute-initial-user", @"--execute-pad-open", @"--execute-pad-info", @"--execute-copy"];
         if (startupModes.size() != launch.count) return 1;
         for (size_t i = 0; i < startupModes.size(); ++i) {
             if (![prepare[i] isEqual:@(startupModes[i].prepare)] ||

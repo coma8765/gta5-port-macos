@@ -1,4 +1,5 @@
 #include "runtime/session.hpp"
+#include "services/memory.hpp"
 #include "runtime/generated_startup.hpp"
 
 #include <algorithm>
@@ -227,6 +228,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return pad.open(args.rdi, args.rsi, args.rdx, args.rcx);
             })) return event;
             returned_pad = static_cast<uint32_t>(event.exit.state.rax);
+            break;
+        case Service::pad_info:
+            if (!run(services::pad_controller_information_binding, [&](const auto& args) {
+                if (args.rsi != call.output) throw std::runtime_error("invalid_platform_call");
+                return pad.controller_information(engine.memory(), args.rdi, args.rsi);
+            })) return event;
+            returned_pad_info = true;
+            break;
+        case Service::copy:
+            if (!run(services::memcpy_binding, [&](const auto& args) {
+                if (args.rdi != call.output || args.rsi != call.source || args.rdx != call.length)
+                    throw std::runtime_error("invalid_platform_call");
+                return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            returned_copy = true;
             break;
         default: throw std::runtime_error("unsupported_platform_service");
         }

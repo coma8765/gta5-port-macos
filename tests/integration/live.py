@@ -25,7 +25,8 @@ def prepare(path, valid, mode="--prepare"):
                         plt=406, deferred={"--prepare": 403, "--prepare-atexit": 402, "--prepare-dt-init": 398, "--prepare-main": 398,
                                            "--prepare-game-intent": 397, "--prepare-video-out": 396,
                                            "--prepare-user-service": 395, "--prepare-pad-init": 394,
-                                           "--prepare-initial-user": 393, "--prepare-pad-open": 392}[mode], module="eboot.bin")
+                                           "--prepare-initial-user": 393, "--prepare-pad-open": 392,
+                                           "--prepare-pad-info": 391, "--prepare-copy": 390}[mode], module="eboot.bin")
         if any(report[k] != v for k, v in expected.items()):
             raise ValueError("unexpected startup plan")
     elif report["reason"] != "unsupported_source":
@@ -39,7 +40,7 @@ if len(sys.argv) == 3:
     prepare(Path(sys.argv[2]), True, "--prepare-main")
     prepare(Path(sys.argv[2]), True, "--prepare-game-intent")
     prepare(Path(sys.argv[2]), True, "--prepare-video-out")
-    for service in ("user-service", "pad-init", "initial-user", "pad-open"):
+    for service in ("user-service", "pad-init", "initial-user", "pad-open", "pad-info", "copy"):
         prepare(Path(sys.argv[2]), True, "--prepare-" + service)
 else:
     with tempfile.TemporaryDirectory() as scratch:

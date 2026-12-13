@@ -37,10 +37,11 @@ struct VideoOutCall {
 struct UserServiceCall {
     uint64_t trap_pc, return_pc, rsp;
 };
-enum class Service { pad_init, initial_user, pad_open };
+enum class Service { pad_init, initial_user, pad_open, pad_info, copy };
 struct PlatformCall {
     Service service;
     uint64_t trap_pc, return_pc, rsp, output;
+    uint64_t source{}, length{};
 };
 struct MainCall {
     uint64_t address, return_pc;

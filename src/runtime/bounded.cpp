@@ -54,6 +54,8 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             result.exit = {cpu::Reason::fault, {}, error.what()};
         }
         result.init_env_returned = session.init_env_returned();
+        result.pad_info_returned = session.pad_info_returned();
+        result.copied = session.copied();
         result.pad_initialized = session.pad_initialized();
         result.initial_user = session.initial_user();
         result.pad_handle = session.pad_handle();

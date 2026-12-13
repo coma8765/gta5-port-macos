@@ -1,5 +1,5 @@
 if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
-    foreach(service IN ITEMS pad user_service)
+    foreach(service IN ITEMS pad user_service memory)
         add_executable(${service}_test tests/services/${service}.cpp)
         target_link_libraries(${service}_test PRIVATE ps5_runtime)
         add_test(NAME services.${service} COMMAND ${service}_test)
