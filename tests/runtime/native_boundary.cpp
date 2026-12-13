@@ -76,7 +76,7 @@ enum class Mode {
     first_gpu_fill, second_gpu_fill, writable_data, readonly_data, agc_init,
     agc_defaults, agc_internal, agc_trinity, registration_query,
     direct_allocate, direct_label, direct_map,
-    first_record_fill, first_record_copy, second_record_fill, second_record_copy
+    first_record_fill, first_record_copy, second_record_fill, second_record_copy, default_owner
 };
 
 namespace submixer {
@@ -1085,7 +1085,7 @@ constexpr uint64_t output = scratch + 0x17f0, next = scratch + 0x1800, base = 0x
 constexpr uint64_t size = 4194304, alignment = 65536;
 constexpr char pattern[] = "fixture%d_%zuKB", name[] = "fixture0_4096KB";
 constexpr uint64_t driver_output = scratch + 0x1a00, driver_tail = 0x803280;
-constexpr std::array<PlatformCall, 7> calls{{
+constexpr std::array<PlatformCall, 8> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1093,6 +1093,7 @@ constexpr std::array<PlatformCall, 7> calls{{
     {Service::copy, copy_pc, 0x803205, 0x7ffeff88, next, scratch + 0x1900, 96},
     {Service::fill, fill_pc, 0x803225, 0x7ffeff88, next + 128, 0, 96},
     {Service::copy, copy_pc, 0x803245, 0x7ffeff88, next + 128, scratch + 0x1980, 96},
+    {Service::default_owner, first + 126, 0x803265, 0x7ffeff88, driver_output, 0, 0, driver_tail},
 }};
 
 unsigned returns(Mode mode) {
@@ -1104,6 +1105,7 @@ unsigned returns(Mode mode) {
     case Mode::first_record_copy: return 5;
     case Mode::second_record_fill: return 6;
     case Mode::second_record_copy: return 7;
+    case Mode::default_owner: return 8;
     default: return 0;
     }
 }
@@ -1123,8 +1125,8 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         }
         engine.write(next - 8, records);
     }
-    for (unsigned i = 0; i < std::min(count, 3u); ++i)
-        engine.write(calls[i].trap_pc + 1, std::array<uint8_t, 1>{0xc3});
+    for (unsigned i = 0; i < count; ++i)
+        if (i < 3 || i == 7) engine.write(calls[i].trap_pc + 1, std::array<uint8_t, 1>{0xc3});
     sites.insert(sites.end(), calls.begin(), calls.begin() + count);
 }
 
@@ -1140,8 +1142,16 @@ void verify_records(unsigned count, const Result& result, cpu::Engine& engine) {
     require(engine.memory().read(next - 8, actual) == cpu::CopyResult::ok && actual == expected,
             "wrong 96-byte record, source, or guard");
     const auto& regs = result.exit.state;
+    if (count == 8) {
+        require(result.reason == "service_boundary" && result.exit.trap_pc == fill_pc &&
+                result.target == "8zTFvBIAIN8#D#E" && result.target_identity->module == "libc.prx" &&
+                result.return_pc == 0x8032b5 && regs.rax == 0x8a6c9018u &&
+                regs.rdi == scratch + 0x1a20 && !regs.rsi && regs.rdx == 32,
+                "wrong memset after unavailable default owner");
+        return;
+    }
     require(regs.rax == (count == 3 ? 0 : calls[count - 1].output), "wrong record operation return");
-    if (count < calls.size()) {
+    if (count < 7) {
         const auto& call = calls[count];
         require(result.reason == "service_boundary" && result.exit.trap_pc == call.trap_pc &&
                 result.target == (call.trap_pc == fill_pc ? "8zTFvBIAIN8#D#E" : "Q3VBxCXhUHs#D#E") &&
@@ -1630,6 +1640,9 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         if (protection_calls == 9)
             options.native_dependencies.back().exports.push_back({"AOLcoIkQDgM", loader::SymbolKind::function,
                                                                     protection::registration_pc});
+        if (direct_calls >= 8)
+            options.native_dependencies.back().exports.push_back({"F0ZXt5q0ZTA", loader::SymbolKind::function,
+                                                                    direct::calls[7].trap_pc});
     }
     auto plan = loader::plan_typed("eboot.bin", read, options);
     auto prefix = verify_native_prefix(plan, bytes);
@@ -2278,6 +2291,7 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::first_record_copy);
         check(bytes, Mode::second_record_fill);
         check(bytes, Mode::second_record_copy);
+        check(bytes, Mode::default_owner);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);
