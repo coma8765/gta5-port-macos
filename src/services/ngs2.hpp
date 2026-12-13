@@ -6,6 +6,7 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -242,28 +243,42 @@ public:
     uint32_t reverb_output_channels() const { return reverb_outputs_; }
     const std::optional<ReverbParameters>& reverb_parameters() const { return reverb_parameters_; }
 
+    uint64_t voice_destination(uint64_t producer) const {
+        const auto it = routes_.find(producer);
+        return it == routes_.end() ? 0 : it->second;
+    }
+
     uint32_t voice_control(cpu::GuestMemory& memory, uint64_t handle, uint64_t command) {
-        if (const auto* rack = lookup_rack(reverb_handle); rack && handle == rack->first_voice) {
-            checked_voice(memory, checked_rack(memory, reverb_handle), 0);
-            return configure_reverb(memory, command);
-        }
-        const auto& rack = checked_rack(memory, submixer_handle);
+        const auto* reverb = lookup_rack(reverb_handle);
+        const bool effect = reverb && handle == reverb->first_voice;
+        const auto& rack = checked_rack(memory, effect ? reverb_handle : submixer_handle);
         if (handle < rack.first_voice || handle - rack.first_voice >= rack.voices)
             throw std::runtime_error("invalid_ngs2_voice");
         const auto index = handle - rack.first_voice;
         checked_voice(memory, rack, index);
 
+        std::array<uint8_t, 8> header{};
+        if (!command || command > UINT64_MAX - 8 ||
+            memory.read(command, header) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_command_unreadable");
+        // The first word packs uint16_t size and int16_t next (zero).
+        const auto words = std::bit_cast<std::array<uint32_t, 2>>(header);
+        if (words == std::array<uint32_t, 2>{24, 5})
+            return patch_voice(memory, handle, rack, command + 8);
+        if (effect) return configure_reverb(memory, command, words);
+
         // AnyPS5 Ngs2Types.hpp at the revision above, lines 115,470-474,636-641.
         // One terminal setup command. Record the I/O configuration without
         // starting a voice, rendering samples or submitting audio.
-        std::array<uint8_t, 16> bytes{};
-        if (!command || memory.read(command, bytes) != cpu::CopyResult::ok)
-            throw std::runtime_error("ngs2_command_unreadable");
-        const auto words = std::bit_cast<std::array<uint32_t, 4>>(bytes);
-        // The first word packs uint16_t size and int16_t next (zero).
-        if (words != std::array<uint32_t, 4>{16, 0x20000000, 2, 0})
+        if (words != std::array<uint32_t, 2>{16, 0x20000000})
             throw std::runtime_error("unsupported_ngs2_voice_command");
-        channels_[index] = words[2];
+        std::array<uint8_t, 8> bytes{};
+        if (memory.read(command + 8, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_command_unreadable");
+        const auto setup = std::bit_cast<std::array<uint32_t, 2>>(bytes);
+        if (setup != std::array<uint32_t, 2>{2, 0})
+            throw std::runtime_error("unsupported_ngs2_voice_command");
+        channels_[index] = setup[0];
         return 0;
     }
 
@@ -297,19 +312,36 @@ public:
     }
 
 private:
+    std::map<uint64_t, uint64_t> routes_;
     std::set<uint64_t> playing_;
     std::array<uint32_t, submixer_voices> channels_{};
     uint32_t reverb_inputs_{}, reverb_outputs_{};
     std::optional<ReverbParameters> reverb_parameters_;
 
+    // AnyPS5 Ngs2Types.hpp:106,514-519 and src/Voice.cpp:949-974.
+    // Only port 0 to input 0. The allowed directions form an acyclic graph
+    // even when the caller replaces a route. Each port owns one destination.
+    uint32_t patch_voice(cpu::GuestMemory& memory, uint64_t handle, const Rack& source, uint64_t payload) {
+        std::array<uint8_t, 16> bytes{};
+        if (memory.read(payload, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_command_unreadable");
+        const auto [ports, target] = std::bit_cast<std::array<uint64_t, 2>>(bytes);
+        if (ports || !target) throw std::runtime_error("unsupported_ngs2_patch");
+        const auto* effect = lookup_rack(reverb_handle);
+        const bool to_reverb = effect && target == effect->first_voice;
+        const auto& dest = checked_rack(memory, to_reverb ? reverb_handle : mastering_handle);
+        if ((to_reverb && source.id != submixer_id) || dest.owner != source.owner || !dest.inputs ||
+            target < dest.first_voice || target - dest.first_voice >= dest.voices)
+            throw std::runtime_error("unsupported_ngs2_patch");
+        checked_voice(memory, dest, target - dest.first_voice);
+        routes_.insert_or_assign(handle, target);
+        return 0;
+    }
+
     // AnyPS5 Ngs2Types.hpp:643-675, src/Voice.cpp:1229-1245. Store the
     // terminal I3DL2 parameter block verbatim. No processing or rendering.
-    uint32_t configure_reverb(cpu::GuestMemory& memory, uint64_t command) {
-        std::array<uint8_t, 8> header{};
-        if (!command || command > UINT64_MAX - 8 ||
-            memory.read(command, header) != cpu::CopyResult::ok)
-            throw std::runtime_error("ngs2_command_unreadable");
-        const auto words = std::bit_cast<std::array<uint32_t, 2>>(header);
+    uint32_t configure_reverb(cpu::GuestMemory& memory, uint64_t command,
+                              const std::array<uint32_t, 2>& words) {
         if (words == std::array<uint32_t, 2>{24, 0x20010000}) {
             std::array<uint8_t, 16> payload{};
             if (memory.read(command + 8, payload) != cpu::CopyResult::ok)
