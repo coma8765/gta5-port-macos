@@ -92,6 +92,35 @@ void map_main(cpu::Engine& engine, const Mapping& main, std::span<const uint8_t>
     }
 }
 
+bool reverb_boundary(cpu::Engine& engine, const Result& result, const loader::Binding& binding,
+                     Through through, uint64_t bias, uint64_t frame) {
+    const auto& regs = result.exit.state;
+    const auto pc = result.exit.trap_pc;
+    switch (through) {
+    case Through::reverb_query:
+        return regs.rdi == services::Ngs2::reverb_buffer_size && result.slot == bias + 0x2252690 &&
+               services::malloc_binding(binding, allocation_trap) && result.return_pc == bias + 0x16c9d;
+    case Through::reverb_allocate:
+        return regs.rdi == 1 && regs.rsi == 8193 && !regs.rdx && regs.rcx == frame - 72 &&
+               regs.r8 == bias + 0x2272518 && result.slot == bias + 0x22527c8 &&
+               services::ngs2_rack_create_binding(binding, pc) && result.return_pc == bias + 0x16cd8;
+    case Through::reverb_create:
+        return result.reverb_handle == 4 && regs.rdi == 4 && !regs.rsi && regs.rdx == bias + 0x2272520 &&
+               result.slot == bias + 0x22527d8 && services::ngs2_voice_handle_binding(binding, pc) &&
+               result.return_pc == bias + 0x16d2c;
+    case Through::reverb_voice: {
+        std::array<uint8_t, 24> setup{};
+        constexpr std::array<uint32_t, 6> words{24, 0x20010000, 2, 2, 0, 0};
+        return result.reverb_handle == 4 && regs.rdi == 0x3000 && regs.rsi == frame - 800 &&
+               engine.memory().read(regs.rsi, setup) == cpu::CopyResult::ok &&
+               std::bit_cast<std::array<uint32_t, 6>>(setup) == words &&
+               result.slot == bias + 0x2252800 && services::ngs2_voice_control_binding(binding, pc) &&
+               result.return_pc == bias + 0x17335;
+    }
+    default: return false;
+    }
+}
+
 void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
              const Preparation& prep) {
     auto& result = report.result;
@@ -110,6 +139,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     prep.check();
     const auto through = [&] {
         switch (mode) {
+        case LiveMode::prepare_reverb: case LiveMode::reverb_voice: return Through::reverb_voice;
+        case LiveMode::reverb_query: return Through::reverb_query;
+        case LiveMode::reverb_allocate: return Through::reverb_allocate;
+        case LiveMode::reverb_create: return Through::reverb_create;
         case LiveMode::rack_info: return Through::rack_info;
         case LiveMode::voice: return Through::voice;
         case LiveMode::control: return Through::control;
@@ -155,6 +188,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool mix_query = through >= Through::mix_query;
     const bool mix_alloc = through >= Through::mix_allocate;
     const bool mix_create = through >= Through::mix_create;
+    const bool reverb = through >= Through::reverb_query;
+    const bool reverb_alloc = through >= Through::reverb_allocate;
+    const bool reverb_create = through >= Through::reverb_create;
+    const bool reverb_voice = through >= Through::reverb_voice;
     const bool rack_info = through >= Through::rack_info;
     const bool voice = through >= Through::voice;
     const bool control = through >= Through::control;
@@ -383,6 +420,16 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                             if (control) calls.push_back({Service::voice_control, setup, image.bias + 0x172be,
                                 audio_sp - 64, inner_frame - 792, 0x2000 + i});
                         }
+                        if (reverb) calls.push_back({Service::rack_query,
+                            activate(Through::sampler_query, 0x22527c0, "0eFLVCfWVds#G#H"), image.bias + 0x16c7c,
+                            audio_sp, inner_frame - 72, services::Ngs2::reverb_id});
+                        if (reverb_alloc) calls.push_back({Service::allocate, allocation_trap, image.bias + 0x16c9d,
+                            audio_sp, 0, 0, services::Ngs2::reverb_buffer_size});
+                        if (reverb_create) calls.push_back({Service::rack_create,
+                            activate(Through::sampler_create, 0x22527c8, "cLV4aiT9JpA#G#H"), image.bias + 0x16cd8,
+                            audio_sp, image.bias + 0x2272518, inner_frame - 72, services::Ngs2::reverb_id});
+                        if (reverb_voice) calls.push_back({Service::voice_handle, lookup, image.bias + 0x16d2c,
+                            audio_sp, image.bias + 0x2272520, 0});
                     }
                 }
             }
@@ -404,7 +451,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         expected.front() = expected.size();
         report.verified = result.dt_init_returned && result.main_entered &&
             result.constructors_returned == startup.dt_init->targets.size() &&
-            result.rack_info_returned == rack_info && result.voice_returns == (voices ? 5u : unsigned(voice)) &&
+            result.reverb_queried == reverb && result.reverb_handle.has_value() == reverb_create &&
+            result.rack_info_returned == rack_info && result.voice_returns == (voices ? 5u + reverb_voice : unsigned(voice)) &&
             result.voice_controls == (voices ? 5u : unsigned(control)) &&
             result.submixer_queried == mix_query && result.submixer_handle.has_value() == mix_create &&
             result.sampler_queried == sampler && result.sampler_handle.has_value() == sampler_create &&
@@ -456,7 +504,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             }
             if (copy) {
                 std::array<uint8_t, 152> source{}, destination{};
-                report.verified = report.verified && regs.rsp == inner_frame - 752 - 8 - (sampler_create && !mix ? 32 : voice && !control ? 64 : 0) &&
+                report.verified = report.verified && regs.rsp == inner_frame - 752 - 8 - (sampler_create && !mix ? 32 : voice && !control ? 64 : reverb_voice ? 80 : 0) &&
                     engine->memory().read(inner_frame + 512, source) == cpu::CopyResult::ok &&
                     engine->memory().read(bias + 0x2272600, destination) == cpu::CopyResult::ok &&
                     destination == source;
@@ -477,12 +525,14 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                         return values;
                     }();
                     report.verified = report.verified && result.ngs2_handle == 1 && result.sampler_handle == 2 &&
-                        result.allocation == (mix_alloc ? workspace : services::Heap::base + 0x100a0) &&
+                        result.allocation == (reverb_alloc ? services::Heap::base + 0x11270 : mix_alloc ? workspace : services::Heap::base + 0x100a0) &&
                         engine->memory().read(inner_frame - 272, option) == cpu::CopyResult::ok &&
                         std::bit_cast<std::array<uint32_t, 50>>(option) == expected_option;
                     if (mix_query) {
                         std::array<uint8_t, 56> context{};
-                        const std::array<uint64_t, 7> layout{mix_alloc ? workspace : 0, size};
+                        const std::array<uint64_t, 7> layout{
+                            reverb ? (reverb_alloc ? services::Heap::base + 0x11270 : 0) : (mix_alloc ? workspace : 0),
+                            reverb ? services::Ngs2::reverb_buffer_size : size};
                         report.verified = report.verified && word(inner_frame - 708, 0) &&
                             engine->memory().read(inner_frame - 72, context) == cpu::CopyResult::ok &&
                             std::bit_cast<std::array<uint64_t, 7>>(context) == layout;
@@ -490,13 +540,16 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                     if (rack_info) {
                         report.verified = report.verified && result.submixer_handle == 3 &&
                             word(inner_frame - 504 + 164, 5) && word(inner_frame - 504 + 148, 8192);
-                        for (uint64_t i = 0; i < result.voice_returns; ++i) {
+                        for (uint64_t i = 0; i < std::min(5u, result.voice_returns); ++i) {
                             std::array<uint8_t, 8> data{};
                             report.verified = report.verified &&
                                 engine->memory().read(bias + 0x2272548 + 8 * i, data) == cpu::CopyResult::ok &&
                                 std::bit_cast<uint64_t>(data) == 0x2000 + i;
                         }
-                        if (voices) {
+                        if (reverb) {
+                            report.verified = report.verified && reverb_boundary(*engine, result, *trap->second,
+                                through, bias, inner_frame);
+                        } else if (voices) {
                             report.verified = report.verified && regs.rdi == 8193 && !regs.rsi &&
                                 regs.rdx == inner_frame - 72 && result.slot == bias + 0x22527c0 &&
                                 services::ngs2_rack_query_binding(*trap->second, trap->first) &&
@@ -706,11 +759,14 @@ LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limit
                                                  LiveMode::sampler_create};
             constexpr std::array mix_steps{LiveMode::mix_copy, LiveMode::mix_query,
                                            LiveMode::mix_allocate, LiveMode::mix_create};
+            constexpr std::array reverb_steps{LiveMode::reverb_query, LiveMode::reverb_allocate,
+                                              LiveMode::reverb_create, LiveMode::reverb_voice};
             constexpr std::array voice_steps{LiveMode::rack_info, LiveMode::voice, LiveMode::control, LiveMode::voices};
             std::span<const LiveMode> stages{&mode, 1};
             for (std::span<const LiveMode> group : {std::span<const LiveMode>(sampler_steps),
                                                     std::span<const LiveMode>(mix_steps),
-                                                    std::span<const LiveMode>(voice_steps)}) {
+                                                    std::span<const LiveMode>(voice_steps),
+                                                    std::span<const LiveMode>(reverb_steps)}) {
                 auto step = std::ranges::find(group, mode);
                 if (step != group.end()) stages = group.first(step - group.begin() + 1);
             }

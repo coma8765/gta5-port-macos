@@ -265,9 +265,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return heap.malloc(args.rdi);
             })) return event;
             last_allocation = event.exit.state.rax;
+            allocation_size = call.length;
             break;
         case Service::ngs2_create:
-            if (!returned_query || !last_allocation || !*last_allocation)
+            if (!returned_query || !last_allocation || !*last_allocation || allocation_size != Audio::system_buffer_size)
                 throw std::runtime_error("ngs2_missing_workspace");
             if (!run(services::ngs2_create_binding, [&](const auto& args) {
                 if (args.rsi != call.source || args.rdx != call.output ||
@@ -285,25 +286,22 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_platform_call");
                 return ngs2.rack_query(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
-            if (call.source == services::Ngs2::sampler_id) returned_sampler_query = true;
-            else returned_submixer_query = true;
+            rack(call.source).queried = true;
             break;
-        case Service::rack_create:
-            if (!(call.length == services::Ngs2::sampler_id ? returned_sampler_query : returned_submixer_query) ||
-                !last_allocation || !*last_allocation)
+        case Service::rack_create: {
+            auto& expected = rack(call.length);
+            if (!expected.queried || !last_allocation || !*last_allocation || allocation_size != expected.size)
                 throw std::runtime_error("ngs2_missing_workspace");
             if (!run(services::ngs2_rack_create_binding, [&](const auto& args) {
-                const auto size = call.length == services::Ngs2::sampler_id ?
-                    services::Ngs2::sampler_buffer_size : services::Ngs2::submixer_buffer_size;
                 if (args.rdx != call.options || args.rsi != call.length || args.rcx != call.source || args.r8 != call.output ||
                     stack_word(engine, args.rcx) != *last_allocation ||
-                    stack_word(engine, args.rcx + 8) != size)
+                    stack_word(engine, args.rcx + 8) != expected.size)
                     throw std::runtime_error("invalid_platform_call");
                 return ngs2.rack_create(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx, args.r8);
             })) return event;
-            if (call.length == services::Ngs2::sampler_id) returned_sampler = services::Ngs2::sampler_handle;
-            else returned_submixer = services::Ngs2::submixer_handle;
+            expected.returned = expected.handle;
             break;
+        }
         case Service::rack_info:
             if (!run(services::ngs2_rack_info_binding, [&](const auto& args) {
                 if (args.rsi != call.output || args.rdx != call.length)
