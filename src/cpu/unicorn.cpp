@@ -4,6 +4,7 @@
 #include <unicorn/unicorn.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <iterator>
 #include <map>
@@ -25,10 +26,11 @@ class CheckedMemory final : public GuestMemory {
     struct Mapping { uint64_t start; unsigned flags; bool gpu{}; };
     // Keyed by exclusive end. Unicorn rejects overlapping mappings.
     std::map<uint64_t, Mapping> mappings;
-    // A single engine-local page of prefix flags, never decoded operands
-    // or register state. UINT64_MAX cannot be an aligned guest page.
-    uint64_t prefix_base = UINT64_MAX;
-    std::array<uint8_t, 4096> prefixes{};
+    // Engine-local, direct-mapped VEX prefix flags. Keep tags contiguous
+    // so invalidating every slot never touches the 64 KiB of flag bytes.
+    static constexpr size_t page_size = 4096, slots = 16;
+    std::array<uint64_t, slots> prefix_bases;
+    std::array<std::array<uint8_t, page_size>, slots> prefix_flags;
 
     CopyResult validate(uint64_t address, size_t size, unsigned permission) const {
         if (size > UINT64_MAX - address) return CopyResult::overflow;
@@ -42,24 +44,29 @@ class CheckedMemory final : public GuestMemory {
     }
 
 public:
-    explicit CheckedMemory(Engine& owner) : engine(owner) {}
+    explicit CheckedMemory(Engine& owner) : engine(owner) { invalidate_prefixes(); }
 
-    void invalidate_prefixes() { prefix_base = UINT64_MAX; }
+    // No aligned page can have this tag. Flags are used only after a full read.
+    void invalidate_prefixes() { prefix_bases.fill(UINT64_MAX); }
 
     // Only a whole executable page without guest write permission can
     // provide a negative result. Otherwise use the ordinary decoder, also
     // on a read failure. A positive match still checks the instruction.
     bool possible_vex(uc_engine* uc, uint64_t pc) {
-        const auto base = pc & ~uint64_t{4095};
-        if (base != prefix_base) {
+        const auto base = pc & ~uint64_t{page_size - 1};
+        const auto slot = (pc / page_size) % slots;
+        auto& prefixes = prefix_flags[slot];
+        auto& tag = prefix_bases[slot];
+        if (base != tag) {
             const auto it = mappings.upper_bound(base);
             if (it == mappings.end() || it->second.start > base || it->first - base < prefixes.size() ||
                 (it->second.flags & 3) != 1)
                 return true;
-            invalidate_prefixes();
+            // Invalidate the victim first in case the backend reads only a prefix.
+            tag = UINT64_MAX;
             if (uc_mem_read(uc, base, prefixes.data(), prefixes.size()) != UC_ERR_OK) return true;
             for (auto& byte : prefixes) byte = (byte & 0xfe) == 0xc4;
-            prefix_base = base;
+            tag = base;
         }
         return prefixes[pc - base];
     }
