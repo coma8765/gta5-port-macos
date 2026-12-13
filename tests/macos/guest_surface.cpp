@@ -1,4 +1,5 @@
 #include "macos/guest_surface.hpp"
+#include "services/video_attribute.hpp"
 
 using namespace ps5;
 using namespace ps5::macos;
@@ -43,6 +44,46 @@ static void input_to_surface(cpu::Engine& engine) {
     step(0);
 }
 
+static void capture_pair(cpu::Engine& engine) {
+    constexpr uint64_t first = 0x52000000, second = first + tiled_frame_bytes;
+    constexpr uint64_t attribute = 0x404000, entries = attribute + 128;
+    services::VideoOut video;
+    services::VideoBuffers buffers;
+    auto handle = video.open(255, 0, 0, 0);
+    auto reject = [&](uint32_t port, uint32_t index, std::string_view expected) {
+        try {
+            GuestSurface::capture(engine, buffers, port, index);
+        } catch (const std::runtime_error& error) {
+            if (error.what() == expected) return;
+            throw;
+        }
+        throw std::runtime_error("invalid registered capture");
+    };
+    reject(handle, 0, "unregistered_video_buffer");
+    engine.map(first, tiled_frame_bytes, 6);
+    engine.map(second, tiled_frame_bytes, 6);
+    services::video_attribute(engine.memory(), attribute, 0x8000000022000000ULL, 0, 3840, 2160, 0, 0, 0);
+    engine.write(entries, std::bit_cast<std::array<uint8_t, 64>>(
+        std::array<uint64_t, 8>{first, 0, 0, 0, second}));
+    buffers.register_buffers(engine.memory(), video, handle, 0, 0, entries, 2, attribute, 0, 0,
+        [](uint64_t addr, uint64_t size) {
+            return (addr == first || addr == second) && size == tiled_frame_bytes;
+        });
+    // The registration owns its descriptor copy. Clear the caller's storage.
+    engine.write(attribute, std::array<uint8_t, 192>{});
+    reject(handle + 1, 0, "unregistered_video_buffer");
+    reject(handle, 2, "unregistered_video_buffer");
+    engine.protect_data(first, tiled_frame_bytes, 6);
+    reject(handle, 1, "unavailable_guest_surface");
+    engine.protect_data(second, tiled_frame_bytes, 6);
+    engine.write(first, std::array<uint8_t, 4>{42, 0, 0, 255});
+    engine.write(second, std::array<uint8_t, 4>{73, 0, 0, 255});
+    auto selected = GuestSurface::capture(engine, buffers, handle, 1);
+    engine.write(second, std::array<uint8_t, 4>{});
+    if (selected.frame().pixels[0] != 73 || selected.frame().pitch_bytes != 15360)
+        throw std::runtime_error("lost registered snapshot");
+}
+
 int main() try {
     constexpr uint64_t page = 16384, base = 0x400000, start = base + page - 20;
     constexpr std::array<uint8_t, 20> pixels{
@@ -67,6 +108,7 @@ int main() try {
     GuestSurface snapshot(*cpu, start, 2, 2, 12, PixelFormat::rgba8);
     cpu->write(start, std::array<uint8_t, 20>{});
     input_to_surface(*cpu);
+    capture_pair(*cpu);
     cpu.reset();
     if (snapshot.frame().pitch_bytes != 8 || snapshot.frame().pixels.size() != 16) return 1;
     std::array<uint8_t, 16> out{};

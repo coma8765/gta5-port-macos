@@ -3,6 +3,7 @@
 #include "macos/guest_tiles.hpp"
 #include "macos/guest_window.hpp"
 #include "ps5/cpu.hpp"
+#include "services/video_buffers.hpp"
 
 #include <vector>
 
@@ -36,6 +37,26 @@ public:
     explicit GuestSurface(const TiledFrame& frame)
         : width_(frame.width), height_(frame.height), format_(PixelFormat::rgba8),
           pixels_(detile_rgba8(frame)) {}
+
+    // Caller must pause the owning engine after the producer retires.
+    // Reading a registered slot never credits a flip or presentation.
+    static GuestSurface capture(cpu::Engine& engine, const services::VideoBuffers& buffers,
+                                uint32_t handle, uint32_t index) {
+        static_assert(tiled_frame_bytes == services::VideoBuffers::buffer_size);
+        auto group = buffers.lookup(handle);
+        if (!group || index >= group->addresses.size())
+            throw std::runtime_error("unregistered_video_buffer");
+        const auto address = group->addresses[index];
+        if (!engine.gpu_readable(address, tiled_frame_bytes))
+            throw std::runtime_error("unavailable_guest_surface");
+        std::vector<uint8_t> snapshot(tiled_frame_bytes);
+        if (engine.memory().read(address, snapshot) != cpu::CopyResult::ok)
+            throw std::runtime_error("guest_surface_read_denied");
+        const auto fields = std::bit_cast<std::array<uint32_t, 20>>(group->attribute);
+        const uint64_t format = fields[8] | uint64_t(fields[9]) << 32;
+        return GuestSurface(TiledFrame{format, fields[1], fields[3], fields[4], fields[5],
+                                      fields[12], 0, snapshot});
+    }
 
     LinearFrame frame() const & { return {width_, height_, width_ * 4, format_, pixels_}; }
     LinearFrame frame() const && = delete;
