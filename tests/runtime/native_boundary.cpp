@@ -72,7 +72,7 @@ enum class Mode {
     dialog_load, second_user, save_data, common_dialog, save_dialog,
     mount_fill, save_mount, format_path, save_stat, save_unmount,
     uds_load, uds_fill, uds_init, uds_user, uds_context, uds_handle, uds_register,
-    first_gpu_fill, second_gpu_fill, writable_data, readonly_data
+    first_gpu_fill, second_gpu_fill, writable_data, readonly_data, agc_init
 };
 
 namespace submixer {
@@ -1076,13 +1076,16 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 }
 
 namespace protection {
-constexpr uint64_t second = scratch + 0x1600, next = scratch + 0x1700, pc = first + 108;
+constexpr uint64_t second = scratch + 0x1600, pc = first + 108;
+constexpr uint64_t agc_state = scratch + 0x1700, agc_pc = first + 110;
+constexpr std::array<uint32_t, 10> guarded_state{0xa5a5a5a5, 0,1,0,0,0,0,0,0, 0xa5a5a5a5};
 constexpr uint64_t writable = 0x63000000, readonly = 0x63010000, extent = 0x8000;
-constexpr std::array<PlatformCall, 4> calls{{
+constexpr std::array<PlatformCall, 5> calls{{
     {Service::fill, fill_pc, 0x802f25, 0x7ffeff88, uds::next, 0, 128},
     {Service::fill, fill_pc, 0x802f55, 0x7ffeff88, second, 0, 128},
     {Service::protect_data, pc, 0x802f85, 0x7ffeff88, writable, 18, 0x4c40},
     {Service::protect_data, pc, 0x802fb5, 0x7ffeff88, readonly, 17, 0x69b0},
+    {Service::agc_init, agc_pc, 0x802fe5, 0x7ffeff88, agc_state},
 }};
 
 unsigned returns(Mode mode) {
@@ -1091,6 +1094,7 @@ unsigned returns(Mode mode) {
     case Mode::second_gpu_fill: return 2;
     case Mode::writable_data: return 3;
     case Mode::readonly_data: return 4;
+    case Mode::agc_init: return 5;
     default: return 0;
     }
 }
@@ -1106,6 +1110,8 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
                 "unexpected initial data access");
     }
     if (count >= 3) engine.write(pc + 1, std::array<uint8_t, 1>{0xc3});
+    if (count >= 4) engine.write(agc_state - 4, std::bit_cast<std::array<uint8_t, 40>>(guarded_state));
+    if (count >= 5) engine.write(agc_pc + 1, std::array<uint8_t, 1>{0xc3});
     sites.insert(sites.end(), calls.begin(), calls.begin() + count);
 }
 
@@ -1141,12 +1147,23 @@ void verify(Mode mode, const Result& result, cpu::Engine& engine) {
     const auto& regs = result.exit.state;
     require(result.exit.reason == cpu::Reason::service && result.target_identity &&
             regs.rip == result.exit.trap_pc + 1, "wrong data protection frame");
-    if (count == 1 || count == 4) {
+    if (count >= 4) {
+        std::array<uint8_t, 40> state{};
+        require(memory.read(agc_state - 4, state) == cpu::CopyResult::ok &&
+                state == std::bit_cast<decltype(state)>(guarded_state), "AGC changed the version 13 record");
+        require(result.reason == "unresolved_call" && result.target_identity->module == "libSceAgc.prx" &&
+                result.exit.trap_pc == lazy && regs.rax == 0, "wrong AGC boundary");
+        if (mode == Mode::agc_init)
+            require(result.target == "2JtWUUiYBXs#B#C" && result.return_pc == 0x802ffd && regs.rdi == 13,
+                    "wrong deferred call after AGC initialization");
+        else
+            require(result.target == "23LRUSvYu1M#B#C" && result.return_pc == 0x802fe5 &&
+                    regs.rdi == agc_state && regs.rsi == 13, "wrong AGC initialization arguments");
+    } else if (count == 1) {
         require(result.reason == "service_boundary" && result.target == "8zTFvBIAIN8#D#E" &&
                 result.target_identity->module == "libc.prx" && result.exit.trap_pc == fill_pc &&
-                result.return_pc == (count == 1 ? 0x802f55 : 0x802fe5) && regs.rax == (count == 1 ? uds::next : 0) &&
-                regs.rdi == (count == 1 ? second : next) && regs.rsi == 0 && regs.rdx == (count == 1 ? 128u : 32u),
-                "wrong fill boundary around data protection");
+                result.return_pc == 0x802f55 && regs.rax == uds::next &&
+                regs.rdi == second && regs.rsi == 0 && regs.rdx == 128, "wrong second data fill");
     } else {
         const auto& request = calls[count];
         require(result.reason == (count == 2 ? "unresolved_call" : "service_boundary") &&
@@ -1420,12 +1437,17 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         dialogs::add_dependencies(options, dialog_calls);
         saves::bind_services(save_calls, options);
         uds::add_dependency(uds_calls, options);
+        options.native_dependencies.push_back({"libSceAgc.prx", "libSceAgc", "libSceAgc",
+            0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
+        if (mode == Mode::agc_init)
+            options.native_dependencies.back().exports.push_back({"23LRUSvYu1M", loader::SymbolKind::function,
+                                                                    protection::agc_pc});
     }
     auto plan = loader::plan_typed("eboot.bin", read, options);
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 38 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 40 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -2053,6 +2075,7 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::second_gpu_fill);
         check(bytes, Mode::writable_data);
         check(bytes, Mode::readonly_data);
+        check(bytes, Mode::agc_init);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);
