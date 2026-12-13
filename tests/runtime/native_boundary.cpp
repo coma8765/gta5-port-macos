@@ -507,7 +507,9 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     const auto& main = plan.modules.front();
     for (const auto& s : main.module.segments) {
         auto address = main.bias + s.vaddr;
-        engine->map(address & ~4095ull, 4096, s.flags);
+        const auto page_start = address & ~4095ull;
+        const auto page_end = (address + s.memsz + 4095) & ~4095ull;
+        engine->map(page_start, page_end - page_start, s.flags);
         engine->write(address, std::span(bytes).subspan(s.offset, s.filesz));
     }
     PreparedStartup startup;

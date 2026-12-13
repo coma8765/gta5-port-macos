@@ -27,4 +27,6 @@ inline constexpr std::array startupModes{
     StartupMode{"5D · Allocate workspace", "--prepare-allocate", "--execute-allocate"},
     StartupMode{"5D · Create silent system", "--prepare-ngs2-create", "--execute-ngs2-create"},
     StartupMode{"5D · Create silent sampler", "--prepare-sampler", "--execute-sampler"},
+    StartupMode{"5D · Create silent submixer", "--prepare-submixer", "--execute-submixer"},
+    StartupMode{"5D · Configure silent voices", "--prepare-voices", "--execute-voices"},
 };

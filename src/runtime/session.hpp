@@ -64,6 +64,8 @@ class Session {
     services::Heap heap;
     services::Ngs2 ngs2;
     std::optional<uint64_t> last_allocation, returned_system, returned_sampler;
+    bool returned_info{};
+    unsigned looked_up{}, configured{};
     bool returned_sampler_query{}, returned_submixer_query{};
     std::optional<uint64_t> returned_submixer;
     services::Sysmodule modules;
@@ -109,6 +111,9 @@ public:
     std::optional<uint64_t> sampler_handle() const { return returned_sampler; }
     std::optional<uint64_t> submixer_handle() const { return returned_submixer; }
     bool submixer_queried() const { return returned_submixer_query; }
+    bool rack_info_returned() const { return returned_info; }
+    unsigned voice_returns() const { return looked_up; }
+    unsigned voice_controls() const { return configured; }
     bool sampler_queried() const { return returned_sampler_query; }
     bool ngs2_loaded() const { return returned_load && modules.ngs2_loaded(); }
     bool ngs2_queried() const { return returned_query; }

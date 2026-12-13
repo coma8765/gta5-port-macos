@@ -21,6 +21,8 @@ struct Result {
     unsigned main_services{};
     std::optional<uint64_t> allocation, ngs2_handle;
     std::optional<uint64_t> sampler_handle;
+    bool rack_info_returned{};
+    unsigned voice_returns{}, voice_controls{};
     bool sampler_queried{}, submixer_queried{};
     std::optional<uint64_t> submixer_handle;
     bool ngs2_loaded{}, ngs2_queried{};

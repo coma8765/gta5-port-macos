@@ -213,6 +213,10 @@ fresh sessions before creating the sampler. The three sessions share one
 qualification, deadline and total dispatch budget. The JSON fields
 `verified_prefixes` and `prefix_dispatches` describe the earlier sessions.
 Use `--prepare-sampler` to check the final profile without running it.
+The subsequent `--execute-submixer` and `--execute-voices` groups each
+verify three earlier checkpoints before the final run. They validate the
+200-byte submixer configuration and five stereo voice setups. They do
+not render samples or open audio hardware.
 
 These modes stop at a service boundary. They open no host audio device and
 present no frames. See the [static inventory](tools/inventory.md) for a
