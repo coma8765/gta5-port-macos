@@ -83,7 +83,8 @@ def native_imports(data, intent, video, user, pad):
                         (b"DirectMapXXXXXX", b"NcaWUxfMNIQ#C#D"),
                         (b"DriverQueryXXXX", b"F0ZXt5q0ZTA#A#B"),
                         (b"DriverLengthXXX", b"uJziRsODk1c#A#B"),
-                        (b"VideoAttrXXXXXX", b"PjS5uASwcV8#K#L")):
+                        (b"VideoAttrXXXXXX", b"PjS5uASwcV8#K#L"),
+                        (b"VideoBuffersXXX", b"rKBUtgRrtbk#K#L")):
         data = data.replace(symbol, nid)
     return data
 
@@ -1118,8 +1119,37 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             xor %r9d, %r9d
             movq $0, (%rsp)
             movq $0, 8(%rsp)
+            movabs $0x13579bdf2468ace0, %rax
             .org 0x1770, 0x90
             call VideoAttrXXXXXX@PLT
+            movabs $0x13579bdf2468ace0, %rcx
+            cmp %rcx, %rax
+            jne fail
+            mov $0x62001fb8, %edi
+            xor %esi, %esi
+            mov $64, %edx
+            .org 0x17a0, 0x90
+            call FillServiceXXXX@PLT
+            cmp $0x62001fb8, %rax
+            jne fail
+            cmpq $0, (%rax)
+            jne fail
+            cmpq $0, 32(%rax)
+            jne fail
+            mov 0x62001e80, %rdi
+            mov %rdi, (%rax)
+            mov 0x62001f10, %rdi
+            mov %rdi, 32(%rax)
+            mov $1, %edi
+            xor %esi, %esi
+            xor %edx, %edx
+            mov %rax, %rcx
+            mov $2, %r8d
+            mov $0x62001f60, %r9d
+            movq $0, (%rsp)
+            movq $0, 8(%rsp)
+            .org 0x1820, 0x90
+            call VideoBuffersXXX@PLT
         .endif
         .endif
         .endif
