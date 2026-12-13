@@ -4,6 +4,7 @@
 #include "services/mount.hpp"
 #include "services/save_stat.hpp"
 #include "services/protection.hpp"
+#include "services/defaults.hpp"
 #include "services/memory.hpp"
 #include "services/ngs2.hpp"
 #include "runtime/generated_startup.hpp"
@@ -478,6 +479,24 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::agc_init_binding, [&](const auto& args) {
                 if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
                 return agc.initialize(engine.memory(), args.rdi, args.rsi);
+            })) return event;
+            break;
+        case Service::agc_defaults:
+        case Service::agc_internal: {
+            const bool internal = call.service == Service::agc_internal;
+            if (!run(internal ? services::agc_internal_binding : services::agc_defaults_binding,
+                     [&](const auto& args) {
+                if (!agc.initialized() || call.output != (internal ? services::Defaults::internal_base :
+                                                                     services::Defaults::public_base))
+                    throw std::runtime_error("invalid_agc_setup");
+                return services::Defaults::get(engine, args.rdi, internal);
+            })) return event;
+            break;
+        }
+        case Service::agc_trinity:
+            if (!run(services::agc_trinity_binding, [&](const auto& args) {
+                if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                return agc.trinity(engine.memory(), args.rdi);
             })) return event;
             break;
         default: throw std::runtime_error("unsupported_platform_service");

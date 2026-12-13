@@ -241,6 +241,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     relocate(*engine, plan, startup, std::array<uint64_t, 2>{object, guard});
     prep.check();
     verify_eager_backing(plan, startup, allocate);
+    if (through >= Through::agc_defaults) services::Defaults::map(*engine);
     if (allocate) engine->map(services::Heap::base, services::Heap::capacity, 6);
     for (const auto& [pc, binding] : startup.targets) {
         uint8_t opcode{};

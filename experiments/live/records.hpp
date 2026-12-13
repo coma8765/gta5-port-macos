@@ -89,6 +89,15 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
     if (through >= Through::agc_init)
         calls.push_back({Service::agc_init, activate(Through::agc_init, 0x2252c10, "23LRUSvYu1M#B#C"),
                          bias + 0x21c82, frame - 952, bias + 0x2d77734});
+    if (through >= Through::agc_defaults)
+        calls.push_back({Service::agc_defaults, activate(Through::agc_defaults, 0x2252c40, "2JtWUUiYBXs#B#C"),
+                         bias + 0x1e869, frame - 968, services::Defaults::public_base});
+    if (through >= Through::agc_internal)
+        calls.push_back({Service::agc_internal, activate(Through::agc_internal, 0x2252cb8, "wRbq6ZjNop4#B#C"),
+                         bias + 0x21d09, frame - 968, services::Defaults::internal_base});
+    if (through >= Through::agc_trinity)
+        calls.push_back({Service::agc_trinity, activate(Through::agc_trinity, 0x2253028, "BfBDZGbti7A#B#C"),
+                         bias + 0x21cb4, frame - 952, bias + 0x2d7773c});
 }
 
 inline bool verify_records(cpu::Engine& engine, const Result& result, Through through,
@@ -129,6 +138,16 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     if (through >= Through::protect_read && !engine.gpu_readable(bias + 0x225c000, 0x8000)) return false;
     if (result.agc_initialized != (through >= Through::agc_init)) return false;
     switch (through) {
+    case Through::agc_defaults:
+        return next("libSceAgc.prx", "wRbq6ZjNop4#B#C", 0x2252cb8, 0x21d09, frame - 968) &&
+               r.rdi == 13 && !r.rax;
+    case Through::agc_internal:
+        return next("libSceAgc.prx", "BfBDZGbti7A#B#C", 0x2253028, 0x21cb4, frame - 952) &&
+               r.rdi == bias + 0x2d7773c && !r.rax;
+    case Through::agc_trinity:
+        return next("libSceAgcDriver.prx", "AOLcoIkQDgM#A#B", 0x2252ae0, 0x1aa22, frame - 920) &&
+               r.rdi == frame - 368 && r.rsi == 128 && r.rdx == 64 &&
+               read(bias + 0x2d77738, uint32_t{2}) && read(bias + 0x2d7773c, uint8_t{});
     case Through::agc_init:
         return next("libSceAgc.prx", "2JtWUUiYBXs#B#C", 0x2252c40, 0x1e869, frame - 968) &&
                !r.rax && r.rdi == 13 && read(bias + 0x2d77734, std::array<uint32_t, 8>{0, 1});

@@ -13,6 +13,7 @@
 #include "services/dialogs.hpp"
 #include "services/uds.hpp"
 #include "services/agc.hpp"
+#include "services/defaults.hpp"
 #include "services/protection.hpp"
 #include "services/mount.hpp"
 #include "services/save_stat.hpp"
@@ -110,6 +111,12 @@ inline constexpr std::array adapters{
             user_trap + 64, services::mprotect_binding},
     Adapter{Through::agc_init, "libSceAgc", services::agc_init_nid,
             user_trap + 66, services::agc_init_binding},
+    Adapter{Through::agc_defaults, "libSceAgc", services::agc_defaults_nid,
+            user_trap + 68, services::agc_defaults_binding},
+    Adapter{Through::agc_internal, "libSceAgc", services::agc_internal_nid,
+            user_trap + 70, services::agc_internal_binding},
+    Adapter{Through::agc_trinity, "libSceAgc", services::agc_trinity_nid,
+            user_trap + 72, services::agc_trinity_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {
