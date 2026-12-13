@@ -74,7 +74,7 @@ enum class Mode {
     mount_fill, save_mount, format_path, save_stat, save_unmount,
     uds_load, uds_fill, uds_init, uds_user, uds_context, uds_handle, uds_register,
     first_gpu_fill, second_gpu_fill, writable_data, readonly_data, agc_init,
-    agc_defaults, agc_internal, agc_trinity
+    agc_defaults, agc_internal, agc_trinity, registration_query
 };
 
 namespace submixer {
@@ -1080,11 +1080,12 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 namespace protection {
 constexpr uint64_t second = scratch + 0x1600, pc = first + 108;
 constexpr uint64_t agc_state = scratch + 0x1700, agc_pc = first + 110;
-constexpr uint64_t trinity = scratch + 0x1740, next = scratch + 0x1760;
+constexpr uint64_t trinity = scratch + 0x1740, registration = scratch + 0x1760;
+constexpr uint64_t registration_pc = first + 118, tail = 0x8030d0, direct_output = scratch + 0x1780;
 constexpr std::array agc_nids{"23LRUSvYu1M", "2JtWUUiYBXs", "wRbq6ZjNop4", "BfBDZGbti7A"};
 constexpr std::array<uint32_t, 10> guarded_state{0xa5a5a5a5, 0,1,0,0,0,0,0,0, 0xa5a5a5a5};
 constexpr uint64_t writable = 0x63000000, readonly = 0x63010000, extent = 0x8000;
-constexpr std::array<PlatformCall, 8> calls{{
+constexpr std::array<PlatformCall, 9> calls{{
     {Service::fill, fill_pc, 0x802f25, 0x7ffeff88, uds::next, 0, 128},
     {Service::fill, fill_pc, 0x802f55, 0x7ffeff88, second, 0, 128},
     {Service::protect_data, pc, 0x802f85, 0x7ffeff88, writable, 18, 0x4c40},
@@ -1093,6 +1094,7 @@ constexpr std::array<PlatformCall, 8> calls{{
     {Service::agc_defaults, first + 112, 0x802ffd, 0x7ffeff88, 0x51000000},
     {Service::agc_internal, first + 114, 0x803045, 0x7ffeff88, 0x51200000},
     {Service::agc_trinity, first + 116, 0x803085, 0x7ffeff88, trinity},
+    {Service::registration_query, registration_pc, 0x8030b5, 0x7ffeff88, registration, 0, 0, tail},
 }};
 
 unsigned returns(Mode mode) {
@@ -1105,6 +1107,7 @@ unsigned returns(Mode mode) {
     case Mode::agc_defaults: return 6;
     case Mode::agc_internal: return 7;
     case Mode::agc_trinity: return 8;
+    case Mode::registration_query: return 9;
     default: return 0;
     }
 }
@@ -1124,6 +1127,16 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
     for (unsigned i = 4; i < count; ++i)
         engine.write(calls[i].trap_pc + 1, std::array<uint8_t, 1>{0xc3});
     engine.write(trinity - 1, std::array<uint8_t, 3>{0xa5, 0xa5, 0xa5});
+    if (count >= 8) {
+        std::array<uint8_t, 56> sentinels;
+        sentinels.fill(0xa5);
+        engine.write(registration - 8, sentinels);
+        std::array<uint8_t, 5> call{}, jump{};
+        engine.read(0x8030b0, call);
+        engine.read(tail, jump);
+        require(call == std::array<uint8_t, 5>{0xe8, 0x1b, 0, 0, 0} && jump[0] == 0xe9,
+                "unexpected registration CALL or tail jump");
+    }
     sites.insert(sites.end(), calls.begin(), calls.begin() + count);
 }
 
@@ -1165,13 +1178,26 @@ void verify(Mode mode, const Result& result, cpu::Engine& engine) {
                 state == std::bit_cast<decltype(state)>(guarded_state), "AGC changed the version 13 record");
         std::array<uint8_t, 3> mode_byte{};
         require(memory.read(trinity - 1, mode_byte) == cpu::CopyResult::ok && mode_byte.front() == 0xa5 &&
-                mode_byte.back() == 0xa5 && mode_byte[1] == (mode == Mode::agc_trinity ? 0 : 0xa5),
+                mode_byte.back() == 0xa5 && mode_byte[1] == (count >= 8 ? 0 : 0xa5),
                 "wrong AGC console mode write extent");
-        if (mode == Mode::agc_trinity) {
-            require(result.reason == "service_boundary" && result.target == "8zTFvBIAIN8#D#E" &&
-                    result.target_identity->module == "libc.prx" && result.exit.trap_pc == fill_pc &&
-                    result.return_pc == 0x8030b5 && regs.rax == 0 && regs.rdi == next && !regs.rsi && regs.rdx == 32,
-                    "wrong memset boundary after console mode");
+        if (count >= 8) {
+            std::array<uint8_t, 56> guarded, actual_bytes{};
+            guarded.fill(0xa5);
+            if (mode == Mode::registration_query) std::fill_n(guarded.begin() + 8, 8, 0);
+            require(memory.read(registration - 8, actual_bytes) == cpu::CopyResult::ok &&
+                    actual_bytes == guarded, "wrong registration result extent");
+            require(result.reason == "unresolved_call" && result.exit.trap_pc == lazy,
+                    "wrong deferred boundary after console mode");
+            if (mode == Mode::agc_trinity) {
+                require(result.target == "AOLcoIkQDgM#A#B" && result.target_identity->module == "libSceAgcDriver.prx" &&
+                        result.return_pc == 0x8030b5 && regs.rax == 0 && regs.rdi == registration &&
+                        regs.rsi == 128 && regs.rdx == 64, "wrong registration query boundary");
+            } else {
+                require(result.target == "B+vc2AO2Zrc#C#D" && result.target_identity->module == "libkernel.prx" &&
+                        result.return_pc == 0x803115 && regs.rax == 0x8a6c9018u && regs.rdi == 4194304 &&
+                        regs.rsi == 65536 && regs.rdx == 12 && regs.rcx == direct_output,
+                        "wrong kernel call after unavailable registration");
+            }
             return;
         }
         require(result.reason == "unresolved_call" && result.target_identity->module == "libSceAgc.prx" &&
@@ -1464,15 +1490,20 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         uds::add_dependency(uds_calls, options);
         options.native_dependencies.push_back({"libSceAgc.prx", "libSceAgc", "libSceAgc",
             0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
-        for (unsigned i = 4; i < protection_calls; ++i)
+        for (unsigned i = 4; i < std::min(protection_calls, 8u); ++i)
             options.native_dependencies.back().exports.push_back({protection::agc_nids[i - 4],
                 loader::SymbolKind::function, protection::calls[i].trap_pc});
+        options.native_dependencies.push_back({"libSceAgcDriver.prx", "libSceAgcDriver", "libSceAgcDriver",
+            0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
+        if (mode == Mode::registration_query)
+            options.native_dependencies.back().exports.push_back({"AOLcoIkQDgM", loader::SymbolKind::function,
+                                                                    protection::registration_pc});
     }
     auto plan = loader::plan_typed("eboot.bin", read, options);
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 42 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 44 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -2105,6 +2136,7 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::agc_defaults);
         check(bytes, Mode::agc_internal);
         check(bytes, Mode::agc_trinity);
+        check(bytes, Mode::registration_query);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);
