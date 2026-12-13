@@ -1407,6 +1407,9 @@ void verify_video_attribute(cpu::GuestMemory& memory) {
 
 constexpr uint64_t callback_rsp = attribute_rsp - 32, callback_size = 4634048;
 constexpr uint64_t callback_result = 0x50011430; // After the five aligned workspace allocations.
+constexpr uint64_t heap_guard = 0x1753926408abcefdULL;
+constexpr PlatformCall callback_zero{Service::bulk_zero, fill_pc, 0x8048a5, callback_rsp,
+                                     callback_result, 0, callback_size};
 
 PlatformCall callback_site(cpu::Engine& engine, const loader::Plan& plan) {
     // The eager import and the existing PLT must resolve to the same trap.
@@ -1445,11 +1448,10 @@ void verify_callback(const PlatformCall& site, const Result& result, cpu::GuestM
                 !stored && result.allocation == mastering::workspace, "wrong eager slot rejection");
         return;
     }
-    std::array<uint8_t, 1> byte{};
     require(stored == callback_result && result.allocation == stored &&
-            memory.read(stored, byte) == cpu::CopyResult::ok && byte[0] == 0x53 &&
-            memory.read(stored + callback_size - 1, byte) == cpu::CopyResult::ok && byte[0] == 0x97,
-            "wrong stored indirect allocation or accessible extent");
+            word(stored - 8) == heap_guard && word(stored + callback_size) == heap_guard &&
+            !word(stored) && !word(stored + callback_size / 2) && !word(stored + callback_size - 8),
+            "wrong callback allocation, bulk zero or adjacent guards");
 }
 
 void prepare_bad_thunk(cpu::Engine& engine, std::vector<PlatformCall>& sites) {
@@ -2110,7 +2112,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     const auto dialog_calls = dialogs::returns(save_calls ? Mode::save_dialog : mode);
     const auto record_mode = dialog_calls ? Mode::strlcpy : mode;
     const auto record_calls = records::returns(record_mode) + dialog_calls + save_calls + uds_calls +
-                              protection_calls + direct_calls + (mode == Mode::surface_map);
+                              protection_calls + direct_calls + (mode == Mode::surface_map ? 2 : 0);
     const auto thread_calls = threading::returns(record_calls ? Mode::attr_destroy : mode);
     const auto output_mode = thread_calls ? Mode::all_outputs : mode;
     const auto output_calls = outputs::returns(output_mode) + thread_calls + record_calls;
@@ -2516,7 +2518,11 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         } else {
             const auto fill = std::ranges::find(sites, direct::byte_fill.return_pc, &PlatformCall::return_pc);
             require(fill != sites.end(), "missing callback predecessor");
-            sites.insert(fill + 1, *callback);
+            // The preceding 230-byte workspace has ten bytes of alignment padding.
+            const auto guard = std::bit_cast<std::array<uint8_t, 8>>(direct::heap_guard);
+            engine->write(direct::callback_result - 8, guard);
+            engine->write(direct::callback_result + direct::callback_size, guard);
+            sites.insert(fill + 1, {*callback, direct::callback_zero});
         }
     }
     if (mode == Mode::wrong_shader_thunk) direct::prepare_bad_thunk(*engine, startup.main_call->calls);
