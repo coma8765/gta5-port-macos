@@ -71,7 +71,8 @@ def native_imports(data, intent, video, user, pad):
                         (b"UdsInitializeXX", b"sjaobBgqeB4#F#G"),
                         (b"UdsContextXXXXX", b"5zBnau1uIEo#F#G"),
                         (b"UdsHandleXXXXXX", b"hT0IAEvN+M0#F#G"),
-                        (b"UdsRegisterXXXX", b"tpFJ8LIKvPw#F#G")):
+                        (b"UdsRegisterXXXX", b"tpFJ8LIKvPw#F#G"),
+                        (b"ProtectDataXXXX", b"vSMAm3cxYTY#C#D")):
         data = data.replace(symbol, nid)
     return data
 
@@ -769,8 +770,39 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             jne fail
             mov $0x62001560, %edi
             xor %esi, %esi
-            mov $32, %edx
+            mov $128, %edx
             .org 0xf20, 0x90
+            call FillServiceXXXX@PLT
+            cmp $0x62001560, %rax
+            jne fail
+            mov $0x62001600, %edi
+            xor %esi, %esi
+            mov $128, %edx
+            .org 0xf50, 0x90
+            call FillServiceXXXX@PLT
+            cmp $0x62001600, %rax
+            jne fail
+            mov $0x63000000, %edi
+            mov $0x4c40, %esi
+            mov $18, %edx
+            .org 0xf80, 0x90
+            call ProtectDataXXXX@PLT
+            test %eax, %eax
+            jne fail
+            movb $0x31, 0x63007fff
+            mov $0x63010000, %edi
+            mov $0x69b0, %esi
+            mov $17, %edx
+            .org 0xfb0, 0x90
+            call ProtectDataXXXX@PLT
+            test %eax, %eax
+            jne fail
+            cmpb $0x52, 0x63017fff
+            jne fail
+            mov $0x62001700, %edi
+            xor %esi, %esi
+            mov $32, %edx
+            .org 0xfe0, 0x90
             call FillServiceXXXX@PLT
         .endif
         .endif
