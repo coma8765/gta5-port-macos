@@ -84,6 +84,7 @@ void print(const ps5::runtime::LiveReport& report) {
               << R"(,"voice_playing":)" << r.voice_playing
               << R"(,"mastering_queried":)" << r.mastering_queried
               << R"(,"mastering_handle":)" << number(r.mastering_handle)
+              << R"(,"thread_status":)" << number(r.thread_status)
               << R"(,"play_events":)" << r.play_events
               << R"(,"main_services":)" << r.main_services
               << R"(,"verified":)" << report.verified
@@ -184,6 +185,16 @@ int main(int argc, char** argv) {
         {"--execute-output", LiveMode::output},
         {"--execute-output-play", LiveMode::output_play},
         {"--execute-outputs", LiveMode::outputs},
+        {"--prepare-threads", LiveMode::prepare_threads},
+        {"--execute-attr-init", LiveMode::attr_init},
+        {"--execute-attr-stack", LiveMode::attr_stack},
+        {"--execute-thread-create", LiveMode::thread_create},
+        {"--execute-threads", LiveMode::attr_destroy},
+        {"--prepare-records", LiveMode::prepare_records},
+        {"--execute-audio-zero", LiveMode::audio_zero},
+        {"--execute-audio-copy", LiveMode::audio_copy},
+        {"--execute-save-zero", LiveMode::save_zero},
+        {"--execute-records", LiveMode::save_name},
     };
     const auto option = std::ranges::find(options, flag, &Option::flag);
     if (option == std::end(options)) {

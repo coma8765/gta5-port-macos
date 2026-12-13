@@ -8,6 +8,8 @@
 #include "services/sysmodule.hpp"
 #include "services/ngs2.hpp"
 #include "services/heap.hpp"
+#include "services/threads.hpp"
+#include "services/strings.hpp"
 
 namespace ps5::runtime::live_profile {
 inline constexpr uint64_t page = 4096, object = 0x61000000, guard = object + page;
@@ -28,7 +30,8 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      mix_copy, mix_query, mix_allocate, mix_create, rack_info, voice, control, voices,
                      reverb_query, reverb_allocate, reverb_create, reverb_voice,
                      reverb_setup, parameter_copy, parameters, voice_run,
-                     master_copy, master_query, master_alloc, master_create, master_voices, first_route, first_play, routes, master_setup, output, output_play, outputs };
+                     master_copy, master_query, master_alloc, master_create, master_voices, first_route, first_play, routes, master_setup, output, output_play, outputs,
+                     attr_init, attr_stack, thread_create, attr_destroy, audio_zero, audio_copy, save_zero, save_name };
 
 // Only for the existing 0x209, module 257/library 1 dependencies below.
 // Unlisted functions stay on the deferred diagnostic path.
@@ -72,6 +75,16 @@ inline constexpr std::array adapters{
             user_trap + 28, services::ngs2_voice_control_binding},
     Adapter{Through::voice_run, "libSceNgs2", services::ngs2_voice_run_nid,
             user_trap + 30, services::ngs2_voice_run_binding},
+    Adapter{Through::attr_init, "libkernel", services::thread_attr_init_nid,
+            user_trap + 32, services::thread_attr_init_binding},
+    Adapter{Through::attr_stack, "libkernel", services::thread_attr_stack_nid,
+            user_trap + 34, services::thread_attr_stack_binding},
+    Adapter{Through::thread_create, "libkernel", services::thread_create_nid,
+            user_trap + 36, services::thread_create_binding},
+    Adapter{Through::attr_destroy, "libkernel", services::thread_attr_destroy_nid,
+            user_trap + 38, services::thread_attr_destroy_binding},
+    Adapter{Through::save_name, "libc", services::strlcpy_nid,
+            user_trap + 40, services::strlcpy_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

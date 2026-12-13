@@ -8,6 +8,7 @@
 #include "services/user_service.hpp"
 #include "services/pad.hpp"
 #include "services/sysmodule.hpp"
+#include "services/threads.hpp"
 #include "services/heap.hpp"
 #include "services/ngs2.hpp"
 #include "services/atexit.hpp"
@@ -62,6 +63,8 @@ class Session {
     services::Ngs2 ngs2;
     std::optional<uint64_t> last_allocation, returned_system;
     bool returned_info{};
+    services::Threads guest_threads;
+    std::optional<uint32_t> thread_result;
     bool playing{};
     unsigned play_count{};
     unsigned looked_up{}, configured{};
@@ -129,6 +132,7 @@ public:
     std::optional<uint64_t> reverb_handle() const { return racks[2].returned; }
     bool rack_info_returned() const { return returned_info; }
     unsigned play_events() const { return play_count; }
+    std::optional<uint32_t> thread_status() const { return thread_result; }
     bool voice_playing() const { return playing; }
     unsigned voice_returns() const { return looked_up; }
     unsigned voice_controls() const { return configured; }

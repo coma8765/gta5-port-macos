@@ -1,0 +1,85 @@
+#pragma once
+#include <algorithm>
+#include "mastering.hpp"
+
+namespace ps5::runtime::live_profile {
+inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t bias,
+                    uint64_t frame, auto activate) {
+    const auto attr = frame - 696, sp = frame - 760;
+    calls.push_back({Service::attr_init, activate(Through::attr_init, 0x22527e0, "nsYoNRywwNg#C#D"),
+                     bias + 0x170fe, sp, attr});
+    if (through >= Through::attr_stack)
+        calls.push_back({Service::attr_stack, activate(Through::attr_stack, 0x22527e8, "UTXzJbWhhTE#C#D"),
+                         bias + 0x1710f, sp, attr, 0, 262144});
+    if (through >= Through::thread_create)
+        calls.push_back({Service::thread_create, activate(Through::thread_create, 0x22527f0, "6UgtwV+0zb4#C#D"),
+                         bias + 0x1713b, sp, bias + 0x22724f8, attr, bias + 0x16640, bias + 0x21f1de2});
+    if (through >= Through::attr_destroy)
+        calls.push_back({Service::attr_destroy, activate(Through::attr_destroy, 0x22527f8, "62KCwEMmzcM#C#D"),
+                         bias + 0x1714d, sp, attr});
+    if (through >= Through::audio_zero)
+        calls.push_back({Service::fill, service_base + 2, bias + 0x17160, sp, frame + 400, 0, 112});
+    if (through >= Through::audio_copy)
+        calls.push_back({Service::copy, user_trap + 10, bias + 0x11c4, frame + 8, bias + 0x2272590, frame + 400, 112});
+    if (through >= Through::save_zero)
+        calls.push_back({Service::fill, service_base + 2, bias + 0x1dcca, frame - 232, bias + 0x2d77670, 0, 32});
+    if (through >= Through::save_name)
+        calls.push_back({Service::strlcpy, activate(Through::save_name, 0x2252928, "SfQIZcqvvms#D#E"),
+                         bias + 0x1dce2, frame - 232, bias + 0x2d77670, bias + 0x21f0e46, 32});
+}
+
+inline bool verify_records(cpu::GuestMemory& memory, const Result& result, Through through,
+                           uint64_t bias, uint64_t frame) {
+    const auto& r = result.exit.state;
+    auto next = [&](std::string_view module, std::string_view symbol, uint64_t slot, uint64_t ret, uint64_t sp) {
+        return result.target_identity && result.target_identity->module == module && result.target == symbol &&
+               result.slot == bias + slot && result.return_pc == bias + ret && r.rsp == sp;
+    };
+    auto read = [&](uint64_t addr, auto expected) {
+        std::array<uint8_t, sizeof(expected)> bytes{};
+        return memory.read(addr, bytes) == cpu::CopyResult::ok &&
+               std::bit_cast<decltype(expected)>(bytes) == expected;
+    };
+    const auto sp = frame - 760, attr = frame - 696;
+    if (through <= Through::attr_destroy && !read(attr, uint64_t(through < Through::attr_destroy))) return false;
+    if (through >= Through::thread_create && result.thread_status != services::thread_eagain) return false;
+    if (through >= Through::audio_copy) {
+        std::array<uint8_t, 112> source{};
+        if (memory.read(frame + 400, source) != cpu::CopyResult::ok || !read(bias + 0x2272590, source)) return false;
+    }
+    switch (through) {
+    case Through::attr_init:
+        return next("libkernel.prx", "UTXzJbWhhTE#C#D", 0x22527e8, 0x1710f, sp) &&
+               r.rdi == attr && r.rsi == 262144;
+    case Through::attr_stack:
+        return next("libkernel.prx", "6UgtwV+0zb4#C#D", 0x22527f0, 0x1713b, sp) &&
+               r.rdi == bias + 0x22724f8 && r.rsi == attr && r.rdx == bias + 0x16640 &&
+               !r.rcx && r.r8 == bias + 0x21f1de2;
+    case Through::thread_create:
+        return next("libkernel.prx", "62KCwEMmzcM#C#D", 0x22527f8, 0x1714d, sp) &&
+               r.rdi == attr && read(frame - 708, services::thread_eagain);
+    case Through::attr_destroy:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x17160, sp) &&
+               r.rdi == frame + 400 && !r.rsi && r.rdx == 112;
+    case Through::audio_zero:
+        return next("libc.prx", "Q3VBxCXhUHs#D#E", 0x2252680, 0x11c4, frame + 8) &&
+               r.rdi == bias + 0x2272590 && r.rsi == frame + 400 && r.rdx == 112;
+    case Through::audio_copy:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x1dcca, frame - 232) &&
+               r.rdi == bias + 0x2d77670 && !r.rsi && r.rdx == 32;
+    case Through::save_zero:
+        return next("libc.prx", "SfQIZcqvvms#D#E", 0x2252928, 0x1dce2, frame - 232) &&
+               r.rdi == bias + 0x2d77670 && r.rsi == bias + 0x21f0e46 && r.rdx == 32 &&
+               read(r.rdi, std::array<uint8_t, 32>{});
+    case Through::save_name: {
+        std::array<uint8_t, 32> name{};
+        if (memory.read(bias + 0x21f0e46, name) != cpu::CopyResult::ok || r.rax >= name.size() ||
+            std::ranges::find(name, 0) != name.begin() + r.rax) return false;
+        std::fill(name.begin() + r.rax, name.end(), 0);
+        return read(bias + 0x2d77670, name) &&
+               next("libSceSysmodule.prx", "g8cM39EUZ6o#I#J", 0x22526f8, 0x1dcec, frame - 232) && r.rdi == 160;
+    }
+    default: return false;
+    }
+}
+}

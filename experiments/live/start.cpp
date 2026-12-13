@@ -1,5 +1,6 @@
 #include "live.hpp"
 #include "mastering.hpp"
+#include "records.hpp"
 #include "services/atexit.hpp"
 #include "backing.hpp"
 #include "init.hpp"
@@ -168,6 +169,14 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     prep.check();
     const auto through = [&] {
         switch (mode) {
+        case LiveMode::attr_init: return Through::attr_init;
+        case LiveMode::attr_stack: return Through::attr_stack;
+        case LiveMode::thread_create: return Through::thread_create;
+        case LiveMode::prepare_threads: case LiveMode::attr_destroy: return Through::attr_destroy;
+        case LiveMode::audio_zero: return Through::audio_zero;
+        case LiveMode::audio_copy: return Through::audio_copy;
+        case LiveMode::save_zero: return Through::save_zero;
+        case LiveMode::prepare_records: case LiveMode::save_name: return Through::save_name;
         case LiveMode::master_copy: return Through::master_copy;
         case LiveMode::master_query: return Through::master_query;
         case LiveMode::master_alloc: return Through::master_alloc;
@@ -248,7 +257,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool control = through >= Through::control;
     const bool voices = through >= Through::voices;
     const unsigned extra = pad + initial + opened + info + copy + module + query + create +
-                           sampler + sampler_create + rack_info + voice + control + run;
+                           sampler + sampler_create + rack_info + voice + control + run +
+                           std::ranges::count_if(adapters, [&](const Adapter& a) {
+                               return a.since > Through::voice_run && a.since <= through;
+                           });
     const bool user = through >= Through::user_service;
     const bool video = through >= Through::video_out;
     const bool intent = through >= Through::game_intent;
@@ -493,6 +505,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                             mastering.emplace(image.bias, inner_frame, activate);
                             for (const auto& step : mastering->steps)
                                 if (step.stage <= through) calls.push_back(step.site);
+                            if (through > Through::outputs)
+                                records(calls, through, image.bias, inner_frame, activate);
                         }
                     }
                 }
@@ -527,7 +541,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             result.pad_handle.has_value() == opened &&
             result.game_intent_returned == intent && result.user_service_priority.has_value() == user &&
             result.main_services == unsigned(2 + intent + 2 * video + user + startup.main_call->calls.size()) &&
-            result.reason == ((query && !allocate) || (sampler && !sampler_alloc) || (sampler_create && !mix_create) || (control && through != Through::parameters && through != Through::outputs) ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
+            result.reason == ((query && !allocate) || (sampler && !sampler_alloc) || (sampler_create && !mix_create) || (control && through != Through::parameters && through < Through::outputs) ||
+                              (through >= Through::attr_destroy && through != Through::save_zero) ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
             regs.rip == trap->first + 1 && result.video_out_handle.has_value() == video &&
             engine->memory().read(frame - 48, params) == cpu::CopyResult::ok && params == expected;
         if (report.verified && intent) {
@@ -592,8 +607,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                     }();
                     report.verified = report.verified && result.ngs2_handle == 1 && result.sampler_handle == 2 &&
                         (master || result.allocation == (reverb_alloc ? services::Heap::base + 0x11270 : mix_alloc ? workspace : services::Heap::base + 0x100a0)) &&
-                        engine->memory().read(inner_frame - 272, option) == cpu::CopyResult::ok &&
-                        std::bit_cast<std::array<uint32_t, 50>>(option) == expected_option;
+                        (through >= Through::audio_zero || (engine->memory().read(inner_frame - 272, option) == cpu::CopyResult::ok &&
+                        std::bit_cast<std::array<uint32_t, 50>>(option) == expected_option));
                     if (mix_query && !master) {
                         std::array<uint8_t, 56> context{};
                         const std::array<uint64_t, 7> layout{
@@ -605,7 +620,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                     }
                     if (rack_info) {
                         report.verified = report.verified && result.submixer_handle == 3 &&
-                            word(inner_frame - 504 + 164, 5) && word(inner_frame - 504 + 148, 8192);
+                            (through >= Through::audio_zero || (word(inner_frame - 504 + 164, 5) && word(inner_frame - 504 + 148, 8192)));
                         for (uint64_t i = 0; i < std::min(5u, result.voice_returns); ++i) {
                             std::array<uint8_t, 8> data{};
                             report.verified = report.verified &&
@@ -614,6 +629,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                         }
                         if (master) {
                             report.verified = report.verified && mastering->verify(engine->memory(), result, through);
+                            if (through > Through::outputs)
+                                report.verified = report.verified &&
+                                    verify_records(engine->memory(), result, through, bias, inner_frame);
                         } else if (reverb) {
                             report.verified = report.verified && reverb_boundary(*engine, result, *trap->second,
                                 through, bias, inner_frame);
@@ -835,12 +853,16 @@ LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limit
             constexpr std::array mastering_steps{LiveMode::master_copy, LiveMode::master_query, LiveMode::master_alloc, LiveMode::master_create};
             constexpr std::array routing_steps{LiveMode::master_voices, LiveMode::first_route, LiveMode::first_play, LiveMode::routes};
             constexpr std::array outputs_steps{LiveMode::master_setup, LiveMode::output, LiveMode::output_play, LiveMode::outputs};
+            constexpr std::array threads_steps{LiveMode::attr_init, LiveMode::attr_stack, LiveMode::thread_create, LiveMode::attr_destroy};
+            constexpr std::array records_steps{LiveMode::audio_zero, LiveMode::audio_copy, LiveMode::save_zero, LiveMode::save_name};
             std::span<const LiveMode> stages{&mode, 1};
             for (std::span<const LiveMode> group : {std::span<const LiveMode>(sampler_steps),
                                                     std::span<const LiveMode>(mix_steps),
                                                     std::span<const LiveMode>(voice_steps),
                                                     std::span<const LiveMode>(reverb_steps),
                                                     std::span<const LiveMode>(command_steps),
+                                                    std::span<const LiveMode>(threads_steps),
+                                                    std::span<const LiveMode>(records_steps),
                                                     std::span<const LiveMode>(mastering_steps),
                                                     std::span<const LiveMode>(routing_steps),
                                                     std::span<const LiveMode>(outputs_steps)}) {
