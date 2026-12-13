@@ -7,6 +7,7 @@
 #include "services/game_intent.hpp"
 #include "services/video_out.hpp"
 #include "services/video_buffers.hpp"
+#include "services/shader.hpp"
 #include "services/user_service.hpp"
 #include "services/pad.hpp"
 #include "services/sysmodule.hpp"
@@ -106,6 +107,7 @@ class Session {
     bool returned_user_service{};
     services::VideoOut video_out;
     services::VideoBuffers video_buffers;
+    services::Shader shaders;
     std::optional<uint32_t> returned_video_handle;
     services::GameIntent game_intent;
     bool returned_intent{};

@@ -265,6 +265,18 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
         }
         if (through >= Through::shader_code)
             upload(0x1b101, shader_code, 0x1c83700, 0x320);
+        if (through >= Through::shader)
+            calls.push_back({Service::shader, activate(Through::shader, 0x2252e28, "f3dg2CSgRKY#B#C"),
+                             bias + 0x1b122, frame - 920, graphics + 11424, shader_header,
+                             shader_code, bias + 0x22bd0});
+        if (through >= Through::shader_owner) {
+            calls.push_back({Service::default_owner, user_trap + 82, bias + 0x30b74,
+                             frame - 1192, frame - 996, 0, 0, bias + 0x22ae0});
+            calls.push_back({Service::max_name_length, user_trap + 84, bias + 0x2f40f,
+                             local - 8, local + 28, 0, 0, bias + 0x22a60});
+        }
+        if (through >= Through::shader_inputs)
+            calls.push_back({Service::fill, service_base + 2, bias + 0x1b150, frame - 920, frame - 688, 0, 64});
     }
 }
 
@@ -353,6 +365,19 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::shader_owner:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x1b150, frame - 920) &&
+               r.rdi == frame - 688 && !r.rsi && r.rdx == 64;
+    case Through::shader_inputs:
+        return next("libkernel.prx", "B+vc2AO2Zrc#C#D", 0x2252770, 0x1a105, frame - 1064) &&
+               r.rdi == 65536 && r.rsi == 65536 && r.rdx == 12 && r.rcx == frame - 984 &&
+               read(frame - 664, uint8_t{2}) && read(frame - 656, shader_header + 0x90);
+    case Through::shader:
+        return next("libSceAgcDriver.prx", "F0ZXt5q0ZTA#A#B", 0x2252a78, 0x30b74, frame - 1192) &&
+               r.rdi == frame - 996 && read(graphics + 11424, shader_header) &&
+               read(frame - 868, uint32_t{}) && read(shader_header + 16, shader_code) &&
+               read(shader_header + 32, shader_header + 0xa0) &&
+               read(shader_header + 0xa4, uint32_t(shader_code >> 8));
     case Through::shader_header:
     case Through::shader_code: {
         std::array<uint8_t, 0x178> header{};

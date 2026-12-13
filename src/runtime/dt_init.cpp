@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <stdexcept>
 
 namespace ps5::runtime {
@@ -41,7 +42,8 @@ bool valid_arguments(cpu::Engine& engine, const PreparedStartup& startup, const 
 
 // Qualify the direct CALL and RIP-relative PLT jump before dispatching
 // a constructor service. Only immutable executable bytes may supply them.
-bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_t slot, uint64_t thunk = 0) {
+bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_t slot, uint64_t thunk = 0,
+                  bool shader_guard = false) {
     if (ret < init.text_begin + 5 || ret >= init.text_end) return false;
     std::array<uint8_t, 5> call{};
     engine.read(ret - 5, call);
@@ -51,7 +53,32 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
             bytes[bytes.size()-4], bytes[bytes.size()-3], bytes[bytes.size()-2], bytes.back()});
     };
     auto plt = ret + displacement(call);
-    if (thunk) {
+    if (shader_guard) {
+        // This thunk rejects null arguments and misaligned code. Verify
+        // each failure branch targets its own RET and the final JE leads
+        // to the PLT for the requested provider.
+        if (!thunk || plt != thunk || thunk < init.text_begin || thunk >= init.text_end ||
+            init.text_end - thunk < 34) return false;
+        std::array<uint8_t, 34> guard{};
+        engine.read(thunk, guard);
+        auto status = [&](size_t pos, uint32_t expected) {
+            uint32_t immediate{};
+            std::memcpy(&immediate, guard.data() + pos + 1, 4);
+            return guard[pos] == 0xb8 && immediate == expected;
+        };
+        if (!status(0, 0x8a6c000a) || !status(20, 0x8a6c0002) || guard.back() != 0xc3) return false;
+        size_t pos = 5;
+        for (auto reg : {7, 6, 2}) {
+            if (guard[pos] != 0x48 || guard[pos + 1] != 0x85 || guard[pos + 2] != 0xc0 + 9 * reg ||
+                guard[pos + 3] != 0x74 || pos + 5 + guard[pos + 4] != 33) return false;
+            pos += 5;
+        }
+        if (guard[25] != 0x84 || guard[26] != 0xd2 || guard[27] != 0x0f || guard[28] != 0x84)
+            return false;
+        int32_t rel{};
+        std::memcpy(&rel, guard.data() + 29, 4);
+        plt = thunk + 33 + rel;
+    } else if (thunk) {
         // Only driver queries may pass through the pinned tail jump.
         if (plt != thunk || thunk < init.text_begin || thunk > init.text_end - 5) return false;
         engine.read(thunk, call);
@@ -146,7 +173,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     // Platform calls return through a verified guest RET. Check the
     // frame, immutable CALL/PLT and current slot before changing session state.
     auto platform_call = [&](const auto& site, auto binding_matches, auto invoke,
-                             const char* bad_call, const char* bad_return, uint64_t thunk = 0) {
+                             const char* bad_call, const char* bad_return, uint64_t thunk = 0,
+                             bool shader_guard = false) {
         if (stopped(main.return_pc)) throw std::runtime_error(bad_call);
         if (event.exit.reason != cpu::Reason::service || event.exit.trap_pc != site.trap_pc)
             return false;
@@ -157,7 +185,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (!binding_matches(binding, site.trap_pc) ||
             before.fs != caller.fs || before.rsp != site.rsp || (before.rsp & 15) != 8 ||
             before.rsp >= regs.rsp || stack_word(engine, before.rsp) != site.return_pc ||
-            !service_call(engine, init, site.return_pc, binding.target, thunk) ||
+            !service_call(engine, init, site.return_pc, binding.target, thunk, shader_guard) ||
             engine.memory().read(binding.target, slot) != cpu::CopyResult::ok ||
             std::bit_cast<uint64_t>(slot) != site.trap_pc ||
             engine.memory().read(site.trap_pc, stub) != cpu::CopyResult::ok ||
@@ -234,7 +262,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         auto run = [&](auto matches, auto invoke) {
             return platform_call(call, matches, invoke, "invalid_platform_call", "invalid_platform_return",
                                  (call.service == Service::registration_query || call.service == Service::default_owner ||
-                                  call.service == Service::max_name_length) ? call.options : 0);
+                                  call.service == Service::max_name_length || call.service == Service::shader)
+                                     ? call.options : 0, call.service == Service::shader);
         };
         switch (call.service) {
         case Service::pad_init:
@@ -560,6 +589,17 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         }
+        case Service::shader:
+            if (!run(services::shader_binding, [&](const auto& args) {
+                if (!agc.initialized() || args.rdi != call.output || args.rsi != call.source ||
+                    args.rdx != call.length || args.rax != 0x8a6c0002)
+                    throw std::runtime_error("invalid_shader_call");
+                return shaders.create(engine.memory(), args.rdi, args.rsi, args.rdx,
+                    [&](uint64_t base, uint64_t size) {
+                        return direct_memory.mapped(base, 65536) && engine.gpu_readable(base, size);
+                    });
+            })) return event;
+            break;
         case Service::compare:
             if (!run(services::strcmp_binding, [&](const auto& args) {
                 if (args.rdi != call.output || args.rsi != call.source)
