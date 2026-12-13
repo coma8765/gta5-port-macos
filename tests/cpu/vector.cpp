@@ -288,6 +288,49 @@ void vector_faults() {
           "partial VMOVQ store");
 }
 
+void rewritten_prefix(bool guest_write) {
+    auto cpu = unicorn();
+    // The privileged rewrite covers execute-only text. Guest stores are
+    // possible only on a deliberately writable synthetic code page.
+    cpu->map(code, page, guest_write ? 7 : 1);
+    cpu->map(data, page, 6);
+    constexpr auto body = code + 128, patch = body + 4;
+    constexpr std::array<uint8_t, 4> divide{0xc5, 0xfa, 0x5e, 0xc9}; // vdivss %xmm1,%xmm0,%xmm1
+    cpu->write(code, std::array<uint8_t, 11>{
+        0x48, 0x89, 0xf8,                   // mov %rdi, %rax
+        0xcc,
+        0xc7, 0x07, 0xc5, 0xfa, 0x5e, 0xc9, // movl $0xc95efac5, (%rdi)
+        0xcc,
+    });
+    cpu->write(body, std::array<uint8_t, 9>{
+        0xf3, 0x0f, 0x10, 0x0a, // movss (%rdx), %xmm1
+        0x0f, 0x1f, 0x40, 0x00, // nop, replaced before first dispatch here
+        0xcc,
+    });
+    cpu->write(data, std::bit_cast<std::array<uint8_t, 4>>(2.0f));
+    const auto writer = cpu->create({.rip = code, .rdi = patch});
+    const auto reader = cpu->create({.rip = body, .rdx = data});
+    cpu->set_scalar_result(reader, 14.0f);
+    // The first non-VEX instruction primes the immutable page, including
+    // the as-yet untranslated NOP. The next thread must see its replacement.
+    check(run(*cpu, writer, 2).reason == Reason::service, "prefix priming");
+    if (guest_write) {
+        check(run(*cpu, writer, 8).reason == Reason::service, "guest code rewrite");
+    } else {
+        cpu->write(patch, divide);
+        std::array<uint8_t, 4> bytes{};
+        check(cpu->memory().read(patch, bytes) == CopyResult::protected_access &&
+              cpu->memory().write(patch, divide) == CopyResult::protected_access,
+              "execute-only guest permissions changed");
+    }
+    const auto result = run(*cpu, reader, 2);
+    check(result.reason == Reason::budget && result.state.rip == patch + 4,
+          "rewritten VEX instruction budget");
+    check(cpu->scalar_args(reader) == std::array{14.0f, 7.0f},
+          "stale prefix skipped the three-operand VDIVSS correction");
+    check(run(*cpu, reader, 1).reason == Reason::service, "resume rewritten VEX");
+}
+
 void unsupported() {
     auto invalid = [](std::initializer_list<uint8_t> bytes) {
         auto cpu = program(bytes);
@@ -317,6 +360,8 @@ int main() try {
     dword_loads();
     insert_extract();
     vector_faults();
+    rewritten_prefix(false);
+    rewritten_prefix(true);
     unsupported();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
