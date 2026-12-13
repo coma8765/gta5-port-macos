@@ -1233,6 +1233,93 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov $0x62002100, %edi
             .org 0x19d0, 0x90
             call driver_tail
+            cmp $0x8a6c9018, %eax
+            jne fail
+            mov $0x62002110, %edi
+            .org 0x19f0, 0x90
+            call length_tail
+            cmp $0x8a6c9018, %eax
+            jne fail
+            mov $0x62002300, %edi
+            mov $0x62002200, %esi
+            mov $192, %edx
+            .org 0x1a20, 0x90
+            call CopyServiceXXXX@PLT
+            cmp $0x62002300, %rax
+            jne fail
+            mov $65536, %edi
+            mov $65536, %esi
+            mov $12, %edx
+            mov %rsp, %rcx
+            .org 0x1a50, 0x90
+            call KernelDirectXXX@PLT
+            test %eax, %eax
+            jne fail
+            cmpq $0x4630000, (%rsp)
+            jne fail
+            mov $0x62002140, %edi
+            mov $32, %esi
+            mov $0x620017a0, %edx
+            mov $5, %ecx
+            mov $64, %r8d
+            xor %eax, %eax
+            .org 0x1a90, 0x90
+            call DirectLabelXXXX@PLT
+            cmp $13, %eax
+            jne fail
+            mov $0x62002170, %edi
+            mov $65536, %esi
+            mov $50, %edx
+            xor %ecx, %ecx
+            mov (%rsp), %r8
+            mov $65536, %r9d
+            movq $0x62002140, (%rsp)
+            .org 0x1ad0, 0x90
+            call DirectMapXXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            cmpq $0x56630000, 0x62002170
+            jne fail
+            mov $0x62002410, %edi
+            xor %esi, %esi
+            mov $40, %edx
+            .org 0x1b00, 0x90
+            call FillServiceXXXX@PLT
+            mov $0x62002450, %edi
+            xor %esi, %esi
+            mov $40, %edx
+            .org 0x1b20, 0x90
+            call FillServiceXXXX@PLT
+            mov $0x62002490, %edi
+            .org 0x1b40, 0x90
+            call driver_tail
+            cmp $0x8a6c9018, %eax
+            jne fail
+            mov $0x620024a0, %edi
+            .org 0x1b60, 0x90
+            call length_tail
+            cmp $0x8a6c9018, %eax
+            jne fail
+            mov $0x620024b0, %edi
+            .org 0x1b80, 0x90
+            call driver_tail
+            cmp $0x8a6c9018, %eax
+            jne fail
+            mov $0x620024c0, %edi
+            .org 0x1ba0, 0x90
+            call length_tail
+            cmp $0x8a6c9018, %eax
+            jne fail
+            mov 0x62002170, %rdi
+            mov $0x62002300, %esi
+            mov $192, %edx
+            .org 0x1bd0, 0x90
+            call CopyServiceXXXX@PLT
+            lea 256(%rax), %rdi
+            mov $0x62002200, %esi
+            mov $48, %edx
+            .org 0x1bf0, 0x90
+            call CopyServiceXXXX@PLT
         .endif
         .endif
         .endif

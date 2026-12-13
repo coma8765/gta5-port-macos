@@ -1109,8 +1109,17 @@ constexpr uint64_t buffers_pc = first + 132, bad_group = scratch + 0x1e20;
 constexpr uint64_t extra = scratch + 0x2000, fifth_label = extra + 0x10, fifth_output = extra + 0x40;
 constexpr uint64_t fifth_base = 0x563d0000, fifth_size = 2490368;
 constexpr char fifth_name[] = "fixture4_2432KB";
-using ExtraGuards = std::array<uint8_t, 0x110>;
-constexpr std::array<PlatformCall, 37> calls{{
+constexpr uint64_t sixth_label = extra + 0x140, sixth_output = extra + 0x170;
+constexpr uint64_t sixth_base = 0x56630000, sixth_size = 65536;
+constexpr char sixth_name[] = "fixture5_64KB";
+constexpr uint64_t payload = extra + 0x200, staging = extra + 0x300;
+constexpr auto copy_bytes = [] {
+    std::array<uint8_t, 192> data{};
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i + 1);
+    return data;
+}();
+using ExtraGuards = std::array<uint8_t, 0x4d0>;
+constexpr std::array<PlatformCall, 50> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1148,6 +1157,19 @@ constexpr std::array<PlatformCall, 37> calls{{
     {Service::fill, fill_pc, 0x803975, attribute_rsp, extra + 0xa0, 0, 40},
     {Service::default_owner, first + 126, 0x803995, attribute_rsp, extra + 0xe0, 0, 0, driver_tail},
     {Service::max_name_length, first + 128, 0x8039b5, attribute_rsp, extra + 0xf0, 0, 0, length_tail},
+    {Service::default_owner, first + 126, 0x8039d5, attribute_rsp, extra + 0x100, 0, 0, driver_tail},
+    {Service::max_name_length, first + 128, 0x8039f5, attribute_rsp, extra + 0x110, 0, 0, length_tail},
+    {Service::copy, copy_pc, 0x803a25, attribute_rsp, staging, payload, 192},
+    {Service::direct_allocate, first + 120, 0x803a55, attribute_rsp, attribute_rsp + 8, alignment, sixth_size},
+    {Service::direct_label, first + 122, 0x803a95, attribute_rsp, sixth_label, format, 32},
+    {Service::direct_map, first + 124, 0x803ad5, attribute_rsp, sixth_output, alignment, sixth_size, sixth_label},
+    {Service::fill, fill_pc, 0x803b05, attribute_rsp, extra + 0x410, 0, 40},
+    {Service::fill, fill_pc, 0x803b25, attribute_rsp, extra + 0x450, 0, 40},
+    {Service::default_owner, first + 126, 0x803b45, attribute_rsp, extra + 0x490, 0, 0, driver_tail},
+    {Service::max_name_length, first + 128, 0x803b65, attribute_rsp, extra + 0x4a0, 0, 0, length_tail},
+    {Service::default_owner, first + 126, 0x803b85, attribute_rsp, extra + 0x4b0, 0, 0, driver_tail},
+    {Service::max_name_length, first + 128, 0x803ba5, attribute_rsp, extra + 0x4c0, 0, 0, length_tail},
+    {Service::copy, copy_pc, 0x803bd5, attribute_rsp, sixth_base, staging, 192},
 }};
 
 unsigned returns(Mode mode) {
@@ -1226,6 +1248,8 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         ExtraGuards guards;
         guards.fill(0xa5);
         std::fill_n(guards.begin() + (fifth_output - extra), 8, 0);
+        std::fill_n(guards.begin() + (sixth_output - extra), 8, 0);
+        std::copy(copy_bytes.begin(), copy_bytes.end(), guards.begin() + (payload - extra));
         engine.map(extra, 4096, 6);
         engine.write(extra, guards);
     }
@@ -1270,18 +1294,31 @@ void verify_post_registration(const Result& result, cpu::Engine& engine) {
     std::copy(address.begin(), address.end(), expected.begin() + (fifth_output - extra));
     std::fill_n(expected.begin() + 0x60, 40, 0);
     std::fill_n(expected.begin() + 0xa0, 40, 0);
+    const auto sixth = std::bit_cast<std::array<uint8_t, 8>>(sixth_base);
+    std::copy_n(sixth_name, sizeof(sixth_name), expected.begin() + (sixth_label - extra));
+    std::copy(sixth.begin(), sixth.end(), expected.begin() + (sixth_output - extra));
+    for (const auto where : {payload, staging})
+        std::copy(copy_bytes.begin(), copy_bytes.end(), expected.begin() + (where - extra));
+    std::fill_n(expected.begin() + 0x410, 40, 0);
+    std::fill_n(expected.begin() + 0x450, 40, 0);
     require(memory.read(extra, actual) == cpu::CopyResult::ok && actual == expected,
-            "wrong fifth mapping, 40-byte clears, driver outputs or guards");
+            "wrong post-registration mapping, staging copy, clears, driver outputs or guards");
     std::array<uint8_t, 1> byte{};
-    require(engine.gpu_readable(fifth_base, fifth_size) && !engine.gpu_readable(fifth_base, fifth_size + 1) &&
+    require(engine.gpu_readable(fifth_base, fifth_size + sixth_size) &&
+            !engine.gpu_readable(sixth_base, sixth_size + 1) &&
             memory.read(fifth_base, byte) == cpu::CopyResult::ok && byte[0] == 0xc9 &&
             memory.read(fifth_base + fifth_size - 1, byte) == cpu::CopyResult::ok && byte[0] == 0xda &&
-            memory.read(fifth_base + fifth_size, byte) == cpu::CopyResult::unmapped,
-            "wrong fifth mapping extent or guest writes");
-    require(result.reason == "service_boundary" && result.exit.trap_pc == first + 126 &&
-            result.target == "F0ZXt5q0ZTA#A#B" && result.target_identity->module == "libSceAgcDriver.prx" &&
-            result.return_pc == 0x8039d5 && regs.rsp == attribute_rsp && regs.rax == 0x8a6c9018u &&
-            regs.rdi == extra + 0x100, "wrong owner query after post-registration setup");
+            memory.read(sixth_base + sixth_size, byte) == cpu::CopyResult::unmapped,
+            "wrong post-registration mapping extents or guest writes");
+    std::array<uint8_t, 304> mapped{}, wanted{};
+    std::copy(copy_bytes.begin(), copy_bytes.end(), wanted.begin());
+    require(memory.read(sixth_base, mapped) == cpu::CopyResult::ok && mapped == wanted,
+            "wrong mapped 192-byte copy or untouched next destination");
+    require(result.reason == "service_boundary" && result.exit.trap_pc == copy_pc &&
+            result.target == "Q3VBxCXhUHs#D#E" && result.target_identity->module == "libc.prx" &&
+            result.return_pc == 0x803bf5 && regs.rsp == attribute_rsp && regs.rax == sixth_base &&
+            regs.rdi == sixth_base + 256 && regs.rsi == payload && regs.rdx == 48,
+            "wrong 48-byte copy boundary");
 }
 
 void verify_bad_group(const Result& result, cpu::Engine& engine) {
