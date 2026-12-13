@@ -389,6 +389,40 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov $0x62000180, %edx
             .org 0x530, 0x90
             call RackQueryXXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov 0x62000188, %rdi
+            cmp $198, %rdi
+            jne fail
+            .org 0x560, 0x90
+            call MallocServiceXX@PLT
+            test %rax, %rax
+            je fail
+            mov %rax, 0x62000180
+            mov 0x62000280, %rdi
+            mov $8193, %esi
+            xor %edx, %edx
+            mov $0x62000180, %ecx
+            mov $0x620002b0, %r8d
+            .org 0x5a0, 0x90
+            call RackCreateXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov 0x620002b0, %rdi
+            cmp $4, %rdi
+            jne fail
+            xor %esi, %esi
+            mov $0x62000720, %edx
+            .org 0x5d0, 0x90
+            call GetVoiceHandleX@PLT
+            test %eax, %eax
+            jne fail
+            mov 0x62000720, %rdi
+            cmp $0x3000, %rdi
+            jne fail
+            mov $0x62000820, %esi
+            .org 0x600, 0x90
+            call VoiceControlXXX@PLT
         .endif
         .endif
         .endif
