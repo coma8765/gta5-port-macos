@@ -40,6 +40,36 @@ bool valid_arguments(cpu::Engine& engine, const PreparedStartup& startup, const 
            std::ranges::equal(std::as_bytes(record), std::as_bytes(std::span(expected)));
 }
 
+// The allocator wrapper calls through a registered function pointer.
+// Check the immutable load chain and its live values, including the
+// independently relocated GLOB_DAT slot. No other register call qualifies.
+bool allocator_callback(cpu::Engine& engine, const PreparedStartup& startup,
+                        const PlatformCall& site, const cpu::Registers& regs) {
+    const auto& init = *startup.dt_init;
+    const auto ret = site.return_pc;
+    const auto eager = startup.function_slots.find(site.options);
+    if (ret < init.text_begin || ret - init.text_begin < 20 || ret >= init.text_end ||
+        eager == startup.function_slots.end() || eager->second != site.trap_pc ||
+        regs.rax != site.trap_pc || regs.rsp > UINT64_MAX - 24 || regs.rbp != regs.rsp + 24 ||
+        !site.source || !site.output || site.source > UINT64_MAX - 648) return false;
+    std::array<uint8_t, 20> code{};
+    engine.read(ret - code.size(), code);
+    constexpr std::array<uint8_t, 3> load{0x48, 0x8b, 0x05};
+    constexpr std::array<uint8_t, 13> tail{
+        0x48, 0x8b, 0x80, 0x88, 0x02, 0, 0, // mov 648(%rax),%rax
+        0x48, 0x8b, 0x7d, 0xf8,               // mov -8(%rbp),%rdi
+        0xff, 0xd0};                         // call *%rax
+    int32_t displacement{};
+    std::memcpy(&displacement, code.data() + load.size(), sizeof(displacement));
+    return std::ranges::equal(load, std::span(code).first(load.size())) &&
+           std::ranges::equal(tail, std::span(code).last(tail.size())) &&
+           ret - tail.size() + displacement == site.output &&
+           stack_word(engine, site.output) == site.source &&
+           stack_word(engine, site.source + 648) == site.trap_pc &&
+           stack_word(engine, site.options) == site.trap_pc &&
+           stack_word(engine, regs.rbp - 8) == regs.rdi;
+}
+
 // Qualify the direct CALL and RIP-relative PLT jump before dispatching
 // a constructor service. Only immutable executable bytes may supply them.
 bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_t slot, uint64_t thunk = 0,
@@ -175,7 +205,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     // frame, immutable CALL/PLT and current slot before changing session state.
     auto platform_call = [&](const auto& site, auto binding_matches, auto invoke,
                              const char* bad_call, const char* bad_return, uint64_t thunk = 0,
-                             bool shader_guard = false) {
+                             bool shader_guard = false, const PlatformCall* callback = nullptr) {
         if (stopped(main.return_pc)) throw std::runtime_error(bad_call);
         if (event.exit.reason != cpu::Reason::service || event.exit.trap_pc != site.trap_pc)
             return false;
@@ -186,7 +216,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (!binding_matches(binding, site.trap_pc) ||
             before.fs != caller.fs || before.rsp != site.rsp || (before.rsp & 15) != 8 ||
             before.rsp >= regs.rsp || stack_word(engine, before.rsp) != site.return_pc ||
-            !service_call(engine, init, site.return_pc, binding.target, thunk, shader_guard) ||
+            !(callback ? allocator_callback(engine, startup, *callback, before)
+                       : service_call(engine, init, site.return_pc, binding.target, thunk, shader_guard)) ||
             engine.memory().read(binding.target, slot) != cpu::CopyResult::ok ||
             std::bit_cast<uint64_t>(slot) != site.trap_pc ||
             engine.memory().read(site.trap_pc, stub) != cpu::CopyResult::ok ||
@@ -264,7 +295,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             return platform_call(call, matches, invoke, "invalid_platform_call", "invalid_platform_return",
                                  (call.service == Service::registration_query || call.service == Service::default_owner ||
                                   call.service == Service::max_name_length || call.service == Service::shader)
-                                     ? call.options : 0, call.service == Service::shader);
+                                     ? call.options : 0, call.service == Service::shader,
+                                 call.service == Service::callback_allocate ? &call : nullptr);
         };
         switch (call.service) {
         case Service::pad_init:
@@ -325,6 +357,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             returned_query = true;
             break;
+        case Service::callback_allocate:
         case Service::allocate:
             if (!run(services::malloc_binding, [&](const auto& args) {
                 if (args.rdi != call.length) throw std::runtime_error("invalid_platform_call");

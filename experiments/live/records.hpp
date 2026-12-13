@@ -334,6 +334,9 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
                              bias + second_table + 4, bias + 0x1168100 + 16, 6 * 7048});
             reset_index(second_table);
         }
+        if (through >= Through::callback_allocation)
+            calls.push_back({Service::callback_allocate, allocation_trap, bias + 0x100d60, frame + 72,
+                             bias + 0x2d77938, bias + 0x2272580, 4634048, bias + 0x2252620});
     }
 }
 
@@ -430,6 +433,10 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::callback_allocation:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x15f573, frame + 104) &&
+               result.allocation == resource_workspace + 1804320 && r.rdi == *result.allocation &&
+               !r.rsi && r.rdx == 4634048 && read(frame + 240, *result.allocation);
     case Through::resource_tables:
         return next("libc.prx", "gQX+4GDQjpM#D#E", 0x2252690, 0x100d60, frame + 72) &&
                r.rdi == 4634048 && r.rax == allocation_trap &&

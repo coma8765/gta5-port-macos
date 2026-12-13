@@ -229,7 +229,8 @@ class Unicorn final : public Engine {
         };
         return {read(UC_X86_REG_RIP), read(UC_X86_REG_RSP), read(UC_X86_REG_FS_BASE),
                 read(UC_X86_REG_RAX), read(UC_X86_REG_RDI), read(UC_X86_REG_R11), read(UC_X86_REG_RSI),
-                read(UC_X86_REG_RDX), read(UC_X86_REG_RCX), read(UC_X86_REG_R8), read(UC_X86_REG_R9)};
+                read(UC_X86_REG_RDX), read(UC_X86_REG_RCX), read(UC_X86_REG_R8), read(UC_X86_REG_R9),
+                read(UC_X86_REG_RBP)};
     }
 
 public:
@@ -338,6 +339,7 @@ public:
         set(UC_X86_REG_RCX, regs.rcx);
         set(UC_X86_REG_R8, regs.r8);
         set(UC_X86_REG_R9, regs.r9);
+        set(UC_X86_REG_RBP, regs.rbp);
         threads.push_back(snapshot());
         return threads.size() - 1;
     }

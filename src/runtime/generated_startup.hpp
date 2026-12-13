@@ -44,6 +44,9 @@ struct PreparedStartup {
     std::optional<AtexitSite> atexit;
     std::optional<DtInit> dt_init;
     std::optional<MainCall> main_call;
+    // Eager function slots may feed a registered callback. Keep these
+    // distinct from the canonical JUMP_SLOT used for trap reporting.
+    std::map<uint64_t, uint64_t> function_slots{};
     std::vector<uint64_t> argument_record; // Prepared argc, argv pointers and null terminator.
 };
 
