@@ -68,7 +68,8 @@ enum class Mode {
     first_route, first_play, all_routes,
     first_master_setup, master_setups, first_output, first_master_play, all_outputs,
     attr_init, attr_stack, thread_create, attr_destroy,
-    record_fill, record_copy, second_fill, strlcpy
+    record_fill, record_copy, second_fill, strlcpy,
+    dialog_load, second_user, save_data, common_dialog, save_dialog
 };
 
 namespace submixer {
@@ -808,7 +809,89 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 }
 }
 
+namespace dialogs {
+constexpr uint64_t second_user = scratch + 0xfa0, destination = scratch + 0xfc0;
+constexpr std::array<PlatformCall, 5> calls{{
+    {Service::sysmodule, sysmodule_pc, 0x802c25, 0x7ffeff88, 160},
+    {Service::initial_user, initial_user_pc, 0x802c45, 0x7ffeff88, second_user},
+    {Service::save_data, first + 86, 0x802c75, 0x7ffeff88, 0},
+    {Service::common_dialog, first + 88, 0x802c95, 0x7ffeff88, 0},
+    {Service::save_dialog, first + 90, 0x802cb5, 0x7ffeff88, 0},
+}};
+
+unsigned returns(Mode mode) {
+    switch (mode) {
+    case Mode::dialog_load: return 1;
+    case Mode::second_user: return 2;
+    case Mode::save_data: return 3;
+    case Mode::common_dialog: return 4;
+    case Mode::save_dialog: return 5;
+    default: return 0;
+    }
+}
+
+void add_dependencies(loader::LinkOptions& options, unsigned count) {
+    auto add = [&](unsigned index, const char* dependency, const char* module, const char* library,
+                   const char* nid) {
+        loader::NativeDependency dep{dependency, module, library, 0x101, 1, 0x209,
+                                     loader::NativeStartup::stateless, {}};
+        if (count > index) dep.exports.push_back({nid, loader::SymbolKind::function, calls[index].trap_pc});
+        options.native_dependencies.push_back(std::move(dep));
+    };
+    add(2, "libSceSaveData.native.prx", "libSceSaveData_native", "libSceSaveData_native", "TywrFKCoLGY");
+    add(3, "libSceCommonDialog.prx", "libSceCommonDialog", "libSceCommonDialog", "uoUpLGNkygk");
+    add(4, "libSceSaveDataDialog.native.prx", "libSceSaveDataDialog", "libSceSaveDataDialog.native", "s9e3+YpRnzw");
+}
+
+void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sites) {
+    std::array<uint8_t, 72> guard;
+    guard.fill(0xa5);
+    engine.write(second_user - 8, guard);
+    for (unsigned i = 0; i < count; ++i) {
+        if (i >= 2) engine.write(calls[i].trap_pc + 1, std::array<uint8_t, 1>{0xc3});
+        sites.push_back(calls[i]);
+    }
+}
+
+void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    const auto count = returns(mode);
+    std::array<uint8_t, 72> expected, actual{};
+    expected.fill(0xa5);
+    if (count >= 2) {
+        std::fill_n(expected.begin() + 8, 4, 0);
+        expected[8] = 1;
+    }
+    require(result.save_dialog_loaded && result.initial_user == 1 &&
+            result.save_data_initialized == (count >= 3) && result.common_initialized == (count >= 4) &&
+            result.save_dialog_initialized == (count >= 5) &&
+            memory.read(second_user - 8, actual) == cpu::CopyResult::ok && actual == expected,
+            "wrong dialog state or repeated user lookup extent");
+    const auto& regs = result.exit.state;
+    require(result.exit.reason == cpu::Reason::service && result.target_identity &&
+            regs.rip == result.exit.trap_pc + 1 && regs.rax == 0, "wrong save service frame");
+    if (mode == Mode::dialog_load) {
+        require(result.reason == "service_boundary" && result.target == "CdWp0oHWGr0#E#F" &&
+                result.target_identity->module == "libSceUserService.prx" && result.exit.trap_pc == initial_user_pc &&
+                result.return_pc == 0x802c45 && regs.rdi == second_user, "wrong repeated initial user call");
+    } else if (mode == Mode::save_dialog) {
+        require(result.reason == "service_boundary" && result.target == "8zTFvBIAIN8#D#E" &&
+                result.target_identity->module == "libc.prx" && result.exit.trap_pc == fill_pc &&
+                result.return_pc == 0x802cd5 && regs.rdi == destination && regs.rsi == 0 && regs.rdx == 32,
+                "wrong synthetic memset after SaveDataDialog");
+    } else {
+        constexpr std::array nids{"TywrFKCoLGY#N#O", "uoUpLGNkygk#O#P", "s9e3+YpRnzw#P#Q"};
+        constexpr std::array modules{"libSceSaveData.native.prx", "libSceCommonDialog.prx",
+                                     "libSceSaveDataDialog.native.prx"};
+        require(result.reason == "unresolved_call" && result.exit.trap_pc == lazy &&
+                result.return_pc == calls[count].return_pc && result.target == nids[count - 2] &&
+                result.target_identity->module == modules[count - 2] &&
+                (mode != Mode::second_user || regs.rdi == 0), "wrong deferred save service");
+    }
+}
+}
+
 void verify_sampler(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    if (dialogs::returns(mode)) return dialogs::verify(mode, result, memory);
     if (records::returns(mode)) return records::verify(mode, result, memory);
     if (threading::returns(mode)) return threading::verify(mode, result, memory);
     if (outputs::returns(mode)) return outputs::verify(mode, result, memory);
@@ -937,7 +1020,9 @@ void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const auto record_calls = records::returns(mode);
+    const auto dialog_calls = dialogs::returns(mode);
+    const auto record_mode = dialog_calls ? Mode::strlcpy : mode;
+    const auto record_calls = records::returns(record_mode) + dialog_calls;
     const auto thread_calls = threading::returns(record_calls ? Mode::attr_destroy : mode);
     const auto output_mode = thread_calls ? Mode::all_outputs : mode;
     const auto output_calls = outputs::returns(output_mode) + thread_calls + record_calls;
@@ -988,7 +1073,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (constructors) libc.exports.push_back({"8zTFvBIAIN8", loader::SymbolKind::function, fill_pc});
     if (copy) libc.exports.push_back({"Q3VBxCXhUHs", loader::SymbolKind::function, copy_pc});
     if (ngs2) libc.exports.push_back({"gQX+4GDQjpM", loader::SymbolKind::function, malloc_pc});
-    if (mode == Mode::strlcpy)
+    if (record_mode == Mode::strlcpy)
         libc.exports.push_back({"SfQIZcqvvms", loader::SymbolKind::function, records::strlcpy_pc});
     auto read = [&](std::string_view name) -> std::optional<std::vector<uint8_t>> {
         if (name == "eboot.bin") return bytes;
@@ -1056,12 +1141,13 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         options.native_dependencies.push_back({"libkernel.prx", "libkernel", "libkernel",
             0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
         threading::bind_services(thread_calls, options.native_dependencies.back());
+        dialogs::add_dependencies(options, dialog_calls);
     }
     auto plan = loader::plan_typed("eboot.bin", read, options);
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 26 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 29 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -1271,7 +1357,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (mastering_calls) mastering::prepare(mastering_mode, *engine, startup.main_call->calls);
     if (output_calls) outputs::prepare(output_mode, *engine, startup.main_call->calls);
     if (thread_calls) threading::prepare(thread_calls, *engine, startup.main_call->calls);
-    if (record_calls) records::prepare(mode, *engine, startup.main_call->calls);
+    if (record_calls) records::prepare(record_mode, *engine, startup.main_call->calls);
+    if (dialog_calls) dialogs::prepare(dialog_calls, *engine, startup.main_call->calls);
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -1663,6 +1750,11 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::record_copy);
         check(bytes, Mode::second_fill);
         check(bytes, Mode::strlcpy);
+        check(bytes, Mode::dialog_load);
+        check(bytes, Mode::second_user);
+        check(bytes, Mode::save_data);
+        check(bytes, Mode::common_dialog);
+        check(bytes, Mode::save_dialog);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);
