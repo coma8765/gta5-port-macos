@@ -156,6 +156,8 @@ inline constexpr std::array adapters{
             user_trap + 98, services::operator_new_binding},
     Adapter{Through::thread_pad_construct, "libc", services::thread_pad_construct_nid,
             user_trap + 100, services::thread_pad_construct_binding},
+    Adapter{Through::thread_pad_launch, "libc", services::thread_pad_launch_nid,
+            user_trap + 102, services::thread_pad_launch_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

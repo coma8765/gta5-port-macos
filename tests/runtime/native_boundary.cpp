@@ -1514,7 +1514,7 @@ void verify_shader_boundary(const Result& result, cpu::Engine& engine) {
     std::array<uint8_t, 1> end{};
     require(result.allocation == allocated && engine.memory().read(allocated + 15, end) == cpu::CopyResult::ok &&
             end[0] == 0x29, "wrong scalar new result or inaccessible object");
-    require(result.reason == "unresolved_call" && result.exit.trap_pc == lazy &&
+    require(result.reason == "unresolved_call" && result.exit.trap_pc == lazy + 1 &&
             result.target == "a-z7wxuYO2E#D#E" && result.target_identity->module == "libc.prx" &&
             result.return_pc == release_return && regs.rsp == release_rsp && regs.rdi == thread_pad &&
             regs.fs == child_fs && regs.rax == child_fs, "wrong child release boundary");
