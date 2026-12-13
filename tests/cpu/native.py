@@ -1068,6 +1068,7 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             jne fail
             cmpb $1, 0x62001e20
             je video_setup
+            ja malformed_shader
             mov $33423360, %edi
             mov $65536, %esi
             mov $12, %edx
@@ -1390,12 +1391,15 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             jne fail
             {shader_mapping(0x1c70, 6, 0x62002540, 0x62002570, 0x62002600, 376)}
             {shader_mapping(0x1d50, 7, 0x62002590, 0x620025c0, 0x62002800, 800)}
+        shader_arguments:
             mov $0x620025e0, %edi
             mov 0x62002570, %rsi
             mov 0x620025c0, %rdx
             .org 0x1e30, 0x90
             call shader_thunk
-            ud2
+            test %eax, %eax
+            jne fail
+            jmp shader_created
             .org 0x1e50, 0x90
         shader_thunk:
             mov $0x8a6c000a, %eax
@@ -1410,6 +1414,15 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             je ShaderCreateXXX@PLT
         shader_invalid:
             ret
+        malformed_shader:
+            add $0x7f0, %rsp
+            jmp shader_arguments
+        shader_created:
+            cmpq $0x56640000, 0x620025e0
+            jne fail
+            mov $0x620025f0, %edi
+            .org 0x1eb0, 0x90
+            call driver_tail
         .endif
         .endif
         .endif
