@@ -416,6 +416,54 @@ void rewritten_prefix(bool guest_write) {
     check(run(*cpu, reader, 1).reason == Reason::service, "resume rewritten VEX");
 }
 
+void prefix_collisions() {
+    auto cpu = unicorn();
+    // The final slot and the first slot are adjacent in guest memory. The
+    // third page conflicts with the final slot but has a different prefix.
+    constexpr auto last = code + 15 * page;
+    constexpr auto first = last + page;
+    constexpr auto conflict = last + 16 * page;
+    constexpr std::array<uint8_t, 4> divide{0xc5, 0xfa, 0x5e, 0xc9}; // vdivss %xmm1,%xmm0,%xmm1
+    constexpr std::array<uint8_t, 9> body{
+        0xf3, 0x0f, 0x10, 0x0a, // movss (%rdx), %xmm1
+        0x0f, 0x1f, 0x40, 0x00, // nop
+        0xcc,
+    };
+    cpu->map(data, page, 6);
+    cpu->write(data, std::bit_cast<std::array<uint8_t, 4>>(2.0f));
+    for (auto address : {last, first, conflict}) {
+        cpu->map(address, page, 1);
+        cpu->write(address, body);
+        // Independent patch site. Prime the prefix cache before execution
+        // reaches this site so it has no pre-existing translated block.
+        cpu->write(address + 64, body);
+    }
+    cpu->write(conflict + 4, divide);
+    auto execute = [&](uint64_t address, float expected) {
+        const auto id = cpu->create({.rip = address, .rdx = data});
+        cpu->set_scalar_result(id, 14.0f);
+        const auto result = run(*cpu, id, 3);
+        check(result.reason == Reason::service && result.trap_pc == address + 8 &&
+              cpu->scalar_args(id) == std::array{14.0f, expected}, "prefix tag collision or stale rewrite");
+    };
+    for (int i = 0; i < 2; ++i) {
+        execute(last, 2);
+        execute(first, 2);
+        execute(conflict, 7);
+    }
+    // One write straddles two cached pages. Both new VEX prefixes must be
+    // recognized, including the one on the less recently used page.
+    execute(last, 2);
+    execute(first, 2);
+    std::array<uint8_t, page + 4> patch{};
+    cpu->read(last + 68, patch);
+    std::copy(divide.begin(), divide.end(), patch.begin());
+    std::copy(divide.begin(), divide.end(), patch.begin() + page);
+    cpu->write(last + 68, patch);
+    execute(last + 64, 7);
+    execute(first + 64, 7);
+}
+
 void unsupported() {
     auto invalid = [](std::initializer_list<uint8_t> bytes) {
         auto cpu = program(bytes);
@@ -452,6 +500,7 @@ int main() try {
     vector_faults();
     rewritten_prefix(false);
     rewritten_prefix(true);
+    prefix_collisions();
     unsupported();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
