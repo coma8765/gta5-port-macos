@@ -40,7 +40,9 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      first_name, sections,
                      shader_header, shader_code,
                      shader,
-                     shader_owner, shader_inputs };
+                     shader_owner, shader_inputs,
+                     input_map, graphics_callbacks,
+                     callback_table };
 }
 
 enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
@@ -84,7 +86,9 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_sections, first_name, sections,
                       prepare_shader_input, shader_header, shader_code,
                       prepare_create_shader, shader,
-                      prepare_shader_inputs, shader_owner, shader_inputs , count };
+                      prepare_shader_inputs, shader_owner, shader_inputs,
+                      prepare_graphics_callbacks, input_map, graphics_callbacks,
+                      prepare_callback_table, callback_table , count };
 
 // A CLI flag selects one link profile. Grouped executions include the
 // preceding N commands in the same group, each in a fresh session.
@@ -332,6 +336,13 @@ inline constexpr LiveOption options[] = {
     {"--prepare-shader-inputs", LiveMode::prepare_shader_inputs, Through::shader_inputs},
     {"--execute-shader-owner", LiveMode::shader_owner, Through::shader_owner},
     {"--execute-shader-inputs", LiveMode::shader_inputs, Through::shader_inputs, 1},
+
+    {"--prepare-graphics-callbacks", LiveMode::prepare_graphics_callbacks, Through::graphics_callbacks},
+    {"--execute-input-map", LiveMode::input_map, Through::input_map},
+    {"--execute-graphics-callbacks", LiveMode::graphics_callbacks, Through::graphics_callbacks, 1},
+
+    {"--prepare-callback-table", LiveMode::prepare_callback_table, Through::callback_table},
+    {"--execute-callback-table", LiveMode::callback_table, Through::callback_table},
 };
 
 static_assert([] {

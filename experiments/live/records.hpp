@@ -14,6 +14,8 @@ inline constexpr uint64_t static_address = services::DirectMemory::base + stream
 inline constexpr uint64_t shader_header = static_address + 65536;
 inline constexpr uint64_t shader_code = shader_header + 65536;
 
+inline constexpr uint64_t input_address = shader_code + 65536;
+
 inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t bias,
                     uint64_t frame, auto activate) {
     const auto save = bias + 0x2d77670;
@@ -277,6 +279,23 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
         }
         if (through >= Through::shader_inputs)
             calls.push_back({Service::fill, service_base + 2, bias + 0x1b150, frame - 920, frame - 688, 0, 64});
+        if (through >= Through::input_map) {
+            calls.push_back({Service::direct_allocate, user_trap + 76, bias + 0x1a105, allocation - 136,
+                             allocation - 56, 65536, 65536});
+            calls.push_back({Service::direct_label, user_trap + 78, bias + 0x1a14f, allocation - 136,
+                             allocation - 48, bias + 0x21f1df1, 32});
+            calls.push_back({Service::direct_map, user_trap + 80, bias + 0x1a173, allocation - 136,
+                             allocation - 64, 65536, 65536, allocation - 48});
+        }
+        if (through >= Through::graphics_callbacks) {
+            calls.push_back({Service::fill, service_base + 2, bias + 0x1b28c, frame - 920, frame - 360, 0, 8});
+            calls.push_back({Service::fill, service_base + 2, bias + 0x1b99f, frame - 952, frame + 72, 0, 264});
+            calls.push_back({Service::copy, user_trap + 10, bias + 0x128c, frame + 8,
+                             bias + 0x22726b8, frame + 72, 264});
+        }
+        if (through >= Through::callback_table)
+            calls.push_back({Service::copy, user_trap + 10, bias + 0x12b7, frame + 8,
+                             bias + 0x22727c0, frame + 32, 40});
     }
 }
 
@@ -365,6 +384,20 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::callback_table:
+        return next("libkernel.prx", "BNowx2l588E#C#D", 0x2252880, 0x18eb0, frame + 696) &&
+               read(bias + 0x22727c0, std::array<uint64_t, 5>{
+                   bias + 0x1e780, bias + 0x1e760, bias + 0x1e7f0, bias + 0x1e800, bias + 0x1e810});
+    case Through::input_map:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x1b28c, frame - 920) &&
+               r.rdi == frame - 360 && !r.rsi && r.rdx == 8 && engine.gpu_readable(input_address, 65536);
+    case Through::graphics_callbacks: {
+        std::array<uint8_t, 264> table{};
+        return next("libc.prx", "Q3VBxCXhUHs#D#E", 0x2252680, 0x12b7, frame + 8) &&
+               r.rdi == bias + 0x22727c0 && r.rsi == frame + 32 && r.rdx == 40 &&
+               memory.read(frame + 72, table) == cpu::CopyResult::ok && read(bias + 0x22726b8, table) &&
+               read(frame + 104, bias + 0x1c7e0);
+    }
     case Through::shader_owner:
         return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x1b150, frame - 920) &&
                r.rdi == frame - 688 && !r.rsi && r.rdx == 64;
