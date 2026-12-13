@@ -11,9 +11,9 @@ struct LiveReport {
     bool verified{};
 };
 enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
-                      prepare_main, guest_main, prepare_intent, game_intent };
+                      prepare_main, guest_main, prepare_intent, game_intent, prepare_video, video_out };
 inline bool preparation_only(LiveMode mode) {
-    return mode == LiveMode::prepare_intent || mode == LiveMode::prepare_main ||
+    return mode == LiveMode::prepare_video || mode == LiveMode::prepare_intent || mode == LiveMode::prepare_main ||
            mode == LiveMode::prepare_init || mode == LiveMode::prepare || mode == LiveMode::prepare_atexit;
 }
 LiveReport live(const std::filesystem::path&, LiveMode, Limits);

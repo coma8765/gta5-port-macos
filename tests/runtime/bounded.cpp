@@ -1,6 +1,7 @@
 #include "runtime/bounded.hpp"
 #include "constructor_services.hpp"
 #include "services/game_intent.hpp"
+#include "services/video_out.hpp"
 #include "runtime/generated_startup.hpp"
 
 #include <bit>
@@ -366,6 +367,31 @@ int main(int argc, char** argv) {
     init_env_checks();
     atexit_checks();
     constructor_service_checks();
+    {
+        services::VideoOut output, other;
+        auto reject = [&](uint64_t user, uint64_t bus, uint64_t index, uint64_t param,
+                          std::string_view reason = "unsupported_video_out_configuration") {
+            try {
+                output.open(user, bus, index, param);
+            } catch (const std::runtime_error& error) {
+                if (reason == error.what()) return;
+                throw;
+            }
+            throw std::runtime_error("accepted unsupported video output");
+        };
+        reject(0, 0, 0, 0);
+        reject(255, 1, 0, 0);
+        reject(255, 0, 1, 0);
+        reject(255, 0, 0, 0x100000000ull);
+        require(!output.lookup(1), "invalid open allocated a port");
+        const auto handle = output.open(255, 0, 0, 0);
+        const auto* port = output.lookup(handle);
+        require(handle == 1 && port && port->user == 255 && !port->bus && !port->index &&
+                !output.lookup(0) && !output.lookup(2) && !other.lookup(handle), "invalid port ownership");
+        reject(255, 0, 0, 0, "video_out_already_open");
+        require(output.lookup(handle) == port && other.open(255, 0, 0, 0) == 1 &&
+                other.lookup(handle) != port, "shared or overwritten port");
+    }
     {
         auto intent_cpu = cpu::unicorn();
         intent_cpu->map(0x2000, 4096, 6);

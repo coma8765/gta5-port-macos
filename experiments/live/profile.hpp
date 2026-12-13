@@ -1,6 +1,7 @@
 #pragma once
 #include "ps5/loader.hpp"
 #include "services/game_intent.hpp"
+#include "services/video_out.hpp"
 
 namespace ps5::runtime::live_profile {
 inline constexpr uint64_t page = 4096, object = 0x61000000, guard = object + page;
@@ -12,8 +13,9 @@ inline constexpr uint64_t exit_trap = traps + 16;
 inline constexpr std::array constructor_nids{"1D0H2KNjshE", "8zTFvBIAIN8", "tsvEmnenz48", "YaHc3GS7y7g"};
 inline constexpr uint64_t service_base = traps + 32;
 inline constexpr uint64_t intent_trap = service_base + 2 * constructor_nids.size();
+inline constexpr uint64_t video_trap = intent_trap + 2;
 inline loader::LinkOptions profile(bool register_callbacks = false, bool initialize = false,
-                                   bool intent = false) {
+                                   bool intent = false, bool video = false) {
     using namespace loader;
     LinkOptions options;
     auto add = [&](std::string name, std::string module, std::string library,
@@ -26,6 +28,9 @@ inline loader::LinkOptions profile(bool register_callbacks = false, bool initial
                       "libSceSysmodule", "libSceSystemService", "libSceVideoOut",
                       "libSceNpGameIntent", "libScePad", "libSceCommonDialog", "libSceRtc"}) {
         add(name, name, name);
+        if (video && std::string_view(name) == "libSceVideoOut")
+            options.native_dependencies.back().exports.push_back(
+                {services::video_out_open_nid, SymbolKind::function, video_trap});
         if (intent && std::string_view(name) == "libSceNpGameIntent")
             options.native_dependencies.back().exports.push_back(
                 {services::game_intent_nid, SymbolKind::function, intent_trap});

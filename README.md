@@ -63,6 +63,8 @@ mode to return from `_init_env`, or **Register atexit** for the extended
 preparation checks and the stop before `DT_INIT`. Choose **Execute DT_INIT** to run through
 the constructor table or **Enter main** to reach game-intent initialization.
 Choose **Initialize game intent** to run the offline model and stop before video output.
+Choose **Open video output** to obtain a virtual port and stop at user service initialization.
+This mode reports the handle in the launcher. It does not present a game frame.
 Press **Launch** to opt into
 the selected [bounded experiment](#step-5c-bounded-startup). The report counts
 `atexit_returns` and `callbacks_returned` separately. Run it without concurrent
@@ -120,6 +122,8 @@ build/ps5_live "$SOURCE" --prepare-main
 build/ps5_live "$SOURCE" --execute-main
 build/ps5_live "$SOURCE" --prepare-game-intent
 build/ps5_live "$SOURCE" --execute-game-intent
+build/ps5_live "$SOURCE" --prepare-video-out
+build/ps5_live "$SOURCE" --execute-video-out
 ```
 
 Preparation checks the source digest, provider set, entry instructions, mappings,
@@ -162,6 +166,12 @@ the next unresolved call to `sceVideoOutOpen`. Expect `game_intent_returned`
 and `verified` to be true, with three `main_services` returns. Verification
 covers guest execution and the stop. The successful return is an offline
 model with [documented evidence and limits](docs/plan/ps5-macos-platform/STEP5D.md#initialize-game-intent).
+
+Use `--prepare-video-out` to check the video binding without guest execution.
+`--execute-video-out` supports one virtual port per session for the observed
+arguments (255, 0, 0, null). Expect `video_out_handle` equal to 1 and
+`main_services` equal to 5. Verification includes the handle stored by the
+guest and its subsequent unresolved call to `sceUserServiceInitialize`.
 
 Generated tests exercise shared relocation and dispatch through dependency
 constructors, TLS and entry. Run `ctest --test-dir build -R 'runtime[.](bounded|gate|startup|native|traps|live)' -V`.

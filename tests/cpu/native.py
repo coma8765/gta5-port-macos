@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "loader"))
 from plan import assemble, library
 
 
-def native_imports(data, intent):
+def native_imports(data, intent, video):
     # Per module, keep DT_NEEDED and repurpose two extra dependency slots
     # for the module and library descriptors using the same string offset.
     phoff, = struct.unpack_from("<Q", data, 32)
@@ -20,6 +20,8 @@ def native_imports(data, intent):
     descriptors = [(4, 3)]
     if intent:
         descriptors.extend([(12, 11), (11, 10)])
+    if video:
+        descriptors.append((5, 4))
     for i, (module, library_id) in enumerate(descriptors):
         base = dynamic + 48 * i
         assert all(struct.unpack_from("<Q", data, base + j * 16)[0] == 1 for j in range(3))
@@ -30,18 +32,21 @@ def native_imports(data, intent):
                         (b"ExitHandlerXXXX", b"8G2LB+A3rzg#D#E"),
                         (b"FillServiceXXXX", b"8zTFvBIAIN8#D#E"),
                         (b"GameIntentXXXXX", b"m87BHxt-H60#L#M"),
-                        (b"VideoOpenXXXXXX", b"Up36PTk687E#K#L")):
+                        (b"VideoOpenXXXXXX", b"Up36PTk687E#K#L"),
+                        (b"UserInitializeX", b"j3YMu1MVNNo#E#F")):
         data = data.replace(symbol, nid)
     return data
 
 
-def make_native(root, llvm, libc=False, constructors=False, intent=False):
+def make_native(root, llvm, libc=False, constructors=False, intent=False, video=False):
     flags = []
     if libc:
         deps = ("libc.prx", "libc", "spare")
         if intent:
             deps += ("libSceNpGameIntent.prx", "libSceNpGameIntent", "spare2",
                      "libSceVideoOut.prx", "libSceVideoOut", "spare3")
+        if video:
+            deps += ("libSceUserService.prx", "libSceUserService", "spare4")
         for dep in deps:
             library(root, llvm, dep, ".text\nret")
         flags = ["--no-as-needed", *deps]
@@ -174,6 +179,24 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False):
             xor %ecx, %ecx
             .org 0x160, 0x90
             call VideoOpenXXXXXX@PLT
+        .if {int(video)}
+            mov %eax, 0x62000080
+            cmp $1, %eax
+            jne fail
+            mov $0x62000088, %edi
+            xor %esi, %esi
+            mov $4, %edx
+            .org 0x188, 0x90
+            call FillServiceXXXX@PLT
+            mov $0x62000088, %edi
+            cmpq %rdi, %rax
+            jne fail
+            cmpl $0, (%rdi)
+            jne fail
+            movl $700, (%rdi)
+            .org 0x1b0, 0x90
+            call UserInitializeX@PLT
+        .endif
             ud2
         .else
             add $8, %rsp
@@ -193,7 +216,7 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False):
     data = bytearray(path.read_bytes())
     struct.pack_into("<H", data, 7, 0x209)
     struct.pack_into("<H", data, 16, 0xfe10)
-    path.write_bytes(native_imports(data, intent) if libc else data)
+    path.write_bytes(native_imports(data, intent, video) if libc else data)
 
 
 if __name__ == "__main__":
@@ -209,4 +232,7 @@ if __name__ == "__main__":
         if status == 0 and libc:
             make_native(root, Path(sys.argv[2]), libc=True, constructors=True, intent=True)
             status = subprocess.call([*command, "--intent"])
+        if status == 0 and libc:
+            make_native(root, Path(sys.argv[2]), libc=True, constructors=True, intent=True, video=True)
+            status = subprocess.call([*command, "--video"])
         sys.exit(status)

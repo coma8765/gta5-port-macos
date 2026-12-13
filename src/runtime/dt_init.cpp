@@ -65,12 +65,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         throw std::runtime_error("invalid_init_frame");
     entered_init = true;
 
-    auto serve = [&](uint64_t ceiling) {
+    auto serve = [&](uint64_t ceiling, const MainZeroFill* fill = nullptr) {
         const auto pc = event.exit.trap_pc;
         if (event.exit.reason != cpu::Reason::service ||
             std::ranges::find(init.services, pc) == init.services.end()) return false;
         const auto& binding = *startup.targets.at(pc);
-        if (entered_main && !binding.symbol.starts_with("8zTFvBIAIN8#")) return false;
+        if (fill && !binding.symbol.starts_with("8zTFvBIAIN8#")) return false;
         const auto regs = event.exit.state;
         auto ret = stack_word(engine, regs.rsp);
         if ((regs.rsp & 15) != 8 || regs.rsp >= ceiling ||
@@ -78,11 +78,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             (binding.symbol.starts_with("tsvEmnenz48#") &&
              (regs.rdi < init.text_begin || regs.rdi >= init.text_end)))
             throw std::runtime_error("invalid_constructor_call");
-        if (entered_main) {
-            const auto& fill = startup.main_call->zero_fills.at(main_services);
-            if (ret != fill.return_pc || regs.rdi != fill.destination || regs.rsi ||
-                regs.rdx != fill.length) throw std::runtime_error("unexpected_main_memset");
-        }
+        if (fill && (ret != fill->return_pc || regs.rdi != fill->destination || regs.rsi ||
+                     regs.rdx != fill->length)) throw std::runtime_error("unexpected_main_memset");
         if (cancel.stop_requested() || elapsed == max_ticks ||
             std::chrono::steady_clock::now() >= deadline) {
             event = dispatch({}, ret);
@@ -126,45 +123,74 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         !valid_arguments(engine, startup, regs))
         throw std::runtime_error("invalid_main_frame");
     entered_main = true;
-    while (!stopped(main.return_pc)) {
-        if (main_services < main.zero_fills.size()) {
-            if (!serve(regs.rsp)) return event;
-            ++main_services;
-            continue;
-        }
-        if (!main.intent || returned_intent || event.exit.reason != cpu::Reason::service ||
-            event.exit.trap_pc != main.intent->trap_pc) return event;
-
-        const auto& site = *main.intent;
+    // Both platform calls return through a verified guest RET. Check the
+    // frame, immutable CALL/PLT and current slot before changing session state.
+    auto platform_call = [&](const auto& site, auto binding_matches, auto invoke,
+                             const char* bad_call, const char* bad_return) {
+        if (stopped(main.return_pc)) throw std::runtime_error(bad_call);
+        if (event.exit.reason != cpu::Reason::service || event.exit.trap_pc != site.trap_pc)
+            return false;
         const auto& binding = *startup.targets.at(site.trap_pc);
         const auto before = event.exit.state;
         std::array<uint8_t, 8> slot{};
         std::array<uint8_t, 2> stub{};
-        if (!services::game_intent_binding(binding, site.trap_pc) ||
+        if (!binding_matches(binding, site.trap_pc) ||
             before.fs != caller.fs || before.rsp != site.rsp || (before.rsp & 15) != 8 ||
-            before.rsp >= regs.rsp || before.rdi != site.parameter ||
-            stack_word(engine, before.rsp) != site.return_pc ||
+            before.rsp >= regs.rsp || stack_word(engine, before.rsp) != site.return_pc ||
             !service_call(engine, init, site.return_pc, binding.target) ||
             engine.memory().read(binding.target, slot) != cpu::CopyResult::ok ||
             std::bit_cast<uint64_t>(slot) != site.trap_pc ||
             engine.memory().read(site.trap_pc, stub) != cpu::CopyResult::ok ||
             stub != std::array<uint8_t, 2>{0xcc, 0xc3})
-            throw std::runtime_error("invalid_game_intent_call");
+            throw std::runtime_error(bad_call);
         if (cancel.stop_requested() || elapsed == max_ticks ||
-            std::chrono::steady_clock::now() >= deadline) return dispatch({}, site.return_pc);
+            std::chrono::steady_clock::now() >= deadline) {
+            event = dispatch({}, site.return_pc);
+            return false;
+        }
 
-        const auto status = game_intent.initialize(engine.memory(), before.rdi);
+        const auto status = invoke(before);
         engine.set_rax(event.thread, status);
         last_state.rax = status;
         event = dispatch({}, site.return_pc);
-        if (event.exit.reason != cpu::Reason::stopped) return event;
+        if (event.exit.reason != cpu::Reason::stopped) return false;
         const auto& after = event.exit.state;
         if (after.rip != site.return_pc || after.rsp != before.rsp + 8 ||
             after.fs != caller.fs || after.rax != status)
-            throw std::runtime_error("invalid_game_intent_return");
-        returned_intent = true;
+            throw std::runtime_error(bad_return);
         ++main_services;
+        return true;
+    };
+    auto zero_fill = [&](const MainZeroFill& fill) {
+        if (stopped(main.return_pc)) throw std::runtime_error("missing_main_memset");
+        if (!serve(regs.rsp, &fill)) return false;
+        ++main_services;
+        return true;
+    };
+    for (const auto& fill : main.zero_fills)
+        if (!zero_fill(fill)) return event;
+
+    if (main.intent) {
+        auto initialize = [&](const cpu::Registers& before) {
+            if (before.rdi != main.intent->parameter) throw std::runtime_error("invalid_game_intent_call");
+            return game_intent.initialize(engine.memory(), before.rdi);
+        };
+        if (!platform_call(*main.intent, services::game_intent_binding, initialize,
+                           "invalid_game_intent_call", "invalid_game_intent_return")) return event;
+        returned_intent = true;
     }
+    if (main.video) {
+        if (!returned_intent || event.exit.state.rax)
+            throw std::runtime_error("video_out_requires_game_intent");
+        auto open = [&](const cpu::Registers& before) {
+            return video_out.open(before.rdi, before.rsi, before.rdx, before.rcx);
+        };
+        if (!platform_call(*main.video, services::video_out_binding, open,
+                           "invalid_video_out_call", "invalid_video_out_return")) return event;
+        returned_video_handle = static_cast<uint32_t>(event.exit.state.rax);
+        if (!zero_fill(main.video->priority_fill)) return event;
+    }
+    if (!stopped(main.return_pc)) return event;
     if (event.exit.state.rsp != caller.rsp) throw std::runtime_error("invalid_main_return");
     event.exit.detail = "main_returned";
     return event;

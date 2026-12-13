@@ -30,10 +30,15 @@ struct MainZeroFill {
 struct GameIntentCall {
     uint64_t trap_pc, return_pc, rsp, parameter;
 };
+struct VideoOutCall {
+    uint64_t trap_pc, return_pc, rsp;
+    MainZeroFill priority_fill;
+};
 struct MainCall {
     uint64_t address, return_pc;
     std::vector<MainZeroFill> zero_fills{};
     std::optional<GameIntentCall> intent{};
+    std::optional<VideoOutCall> video{};
 };
 MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);
 
