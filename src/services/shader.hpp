@@ -1,0 +1,179 @@
+#pragma once
+
+#include "ps5/cpu.hpp"
+#include "services/libc_binding.hpp"
+
+#include <bit>
+#include <bitset>
+#include <cstring>
+#include <map>
+
+namespace ps5::services {
+// https://github.com/claimore22/ps5rs/blob/6122a08e05bebf74f997358fa6ed3138e11fedeb/data/stubs/by_library/libSceAgc.txt#L145
+inline constexpr auto shader_nid = "f3dg2CSgRKY";
+
+inline bool shader_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceAgc.prx", shader_nid);
+}
+
+// sceAgcCreateShader builds its object in the caller's header. The guest
+// receives that address, never a host pointer. No code is executed here.
+// https://github.com/project-oops/obSCEne/blob/de5efc406319ade18df00654025494804405a7fb/reports/hardware/report-20261013-172400.log#L19359-L19382
+// https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/SceShaders.hpp#L6-L89
+class Shader {
+public:
+    static constexpr size_t header_bytes = 376, code_bytes = 800;
+    struct Record {
+        uint64_t header, code;
+        uint8_t type;
+    };
+
+private:
+    static_assert(std::endian::native == std::endian::little);
+    using Image = std::array<uint8_t, header_bytes>;
+    struct Entry {
+        Record record;
+        Image relocated;
+    };
+    std::map<uint64_t, Entry> live_;
+
+    static void relocate(Image& image, uint64_t header, uint64_t code) {
+        auto read = [&]<class T>(size_t offset, T& value) {
+            std::memcpy(&value, image.data() + offset, sizeof(T));
+        };
+        auto word = [&](size_t pos) { uint32_t v; read(pos, v); return v; };
+        auto half = [&](size_t pos) { uint16_t v; read(pos, v); return v; };
+        auto put = [&](size_t pos, auto value) {
+            std::memcpy(image.data() + pos, &value, sizeof(value));
+        };
+        uint64_t old_code;
+        read(16, old_code);
+        if (word(0) != 0x34333231 || word(4) != 0x18 || old_code ||
+            word(64) != header_bytes || word(68) != code_bytes)
+            throw std::runtime_error("unsupported_shader_header");
+
+        // All relative pointers are based at their own 64-bit field. Restrict
+        // the profile to disjoint sections after the 96-byte fixed header.
+        // Empty arrays can point one past the image, as on hardware.
+        std::bitset<header_bytes> used;
+        auto resolve = [&](size_t pos, uint64_t length, size_t alignment) -> size_t {
+            uint64_t relative;
+            read(pos, relative);
+            if (!relative && !length) return 0;
+            if (!relative || relative > header_bytes - pos)
+                throw std::runtime_error("invalid_shader_pointer");
+            const auto start = pos + relative;
+            if (start < 96 || start % alignment || length > header_bytes - start)
+                throw std::runtime_error("invalid_shader_pointer");
+            for (auto i = start; i < start + length; ++i) {
+                if (used.test(i)) throw std::runtime_error("overlapping_shader_sections");
+                used.set(i);
+            }
+            put(pos, header + start);
+            return start;
+        };
+        const auto user = resolve(8, 56, 8);
+        resolve(24, 8 * image[91], 4);
+        const auto sh = resolve(32, 8 * image[92], 4);
+        resolve(40, half(88), 4);
+        resolve(48, 4ull * word(80), 4);
+        resolve(56, 4u * half(86), 4);
+        for (size_t i = 0; i < 5; ++i)
+            resolve(user + 8 * i, 2u * half(user + 44 + 2 * i), 2);
+
+        // Only stages with a measured consecutive program register pair.
+        // https://github.com/project-oops/obSCEne/blob/de5efc406319ade18df00654025494804405a7fb/reports/hardware/report-20261013-172400.log#L22875-L23180
+        // https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/prx/libSceAgc/Shader/src/ShaderUtils.cpp#L24-L55
+        constexpr std::array<uint32_t, 8> registers{0x20c, 8, 0xc8, 0x148, 0, 0, 0x88, 0x108};
+        const auto type = image[90];
+        if (type >= registers.size() || !registers[type])
+            throw std::runtime_error("unsupported_shader_type");
+        size_t pair = 0;
+        for (size_t i = 0; i < image[92]; ++i) {
+            const auto pos = sh + 8 * i;
+            if (word(pos) != registers[type]) continue;
+            if (pair || i + 1 >= image[92] || word(pos + 8) != registers[type] + 1)
+                throw std::runtime_error("invalid_shader_program");
+            pair = pos;
+        }
+        if (!pair) throw std::runtime_error("invalid_shader_program");
+        const auto hi = word(pair + 12);
+        const auto offset = (uint64_t(word(pair + 4)) << 8) | (uint64_t(hi & 255) << 40);
+        if (offset >= code_bytes) throw std::runtime_error("invalid_shader_program");
+        const auto address = code + offset;
+        put(pair + 4, uint32_t(address >> 8));
+        put(pair + 12, (hi & 0xffffff00u) | uint32_t(address >> 40));
+        put(16, code);
+    }
+
+public:
+    const Record* lookup(uint64_t header) const {
+        const auto it = live_.find(header);
+        return it == live_.end() ? nullptr : &it->second.record;
+    }
+
+    // Caller gates on AGC initialization and checks both direct mappings.
+    // Alignment, allocation and size checks are this profile's restrictions.
+    uint32_t create(cpu::GuestMemory& memory, uint64_t output, uint64_t header, uint64_t code,
+                    auto&& mapped) {
+        constexpr uint64_t end = 1ull << 48;
+        auto fits = [&](uint64_t base, size_t bytes) {
+            return base && base <= end - bytes && (base & 0xffff) + bytes <= 0x10000;
+        };
+        auto aliases = [&](uint64_t address, size_t length) {
+            return output < address + length && address < output + 8;
+        };
+        if (!output || output % 8 || output > end - 8 ||
+            !fits(header, header_bytes) || header % 8 || !fits(code, code_bytes) || code % 256 ||
+            (header >> 16) == (code >> 16) || aliases(header, header_bytes) || aliases(code, code_bytes) ||
+            !mapped(header, header_bytes) || !mapped(code, code_bytes))
+            throw std::runtime_error("invalid_shader_mapping");
+
+        for (const auto& [base, item] : live_) {
+            auto overlaps = [](uint64_t a, size_t n, uint64_t b, size_t m) {
+                return a < b + m && b < a + n;
+            };
+            if (aliases(base, header_bytes) || aliases(item.record.code, code_bytes) ||
+                (header != base && overlaps(header, header_bytes, base, header_bytes)) ||
+                overlaps(code, code_bytes, base, header_bytes) ||
+                overlaps(header, header_bytes, item.record.code, code_bytes))
+                throw std::runtime_error("invalid_shader_mapping");
+        }
+
+        Image original;
+        if (memory.read(header, original) != cpu::CopyResult::ok)
+            throw std::runtime_error("shader_header_unreadable");
+        const auto pointer = std::bit_cast<std::array<uint8_t, 8>>(header);
+        auto publish = [&] {
+            if (memory.write(output, pointer) != cpu::CopyResult::ok)
+                throw std::runtime_error("shader_output_unwritable");
+        };
+        if (auto it = live_.find(header); it != live_.end()) {
+            if (it->second.record.code != code || it->second.relocated != original)
+                throw std::runtime_error("shader_changed");
+            publish();
+            return 0;
+        }
+
+        Entry entry{{header, code, original[90]}, original};
+        relocate(entry.relocated, header, code);
+        // Allocate session state before changing guest memory. Guest execution
+        // is paused, so the checked header write can be undone if publication fails.
+        live_.emplace(header, entry);
+        bool written = false;
+        try {
+            if (memory.write(header, entry.relocated) != cpu::CopyResult::ok)
+                throw std::runtime_error("shader_header_unwritable");
+            written = true;
+            publish();
+        } catch (...) {
+            live_.erase(header);
+            if (written && memory.write(header, original) != cpu::CopyResult::ok)
+                throw std::runtime_error("shader_rollback_failed");
+            throw;
+        }
+        return 0;
+    }
+};
+}

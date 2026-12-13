@@ -1,0 +1,194 @@
+#include "services/shader.hpp"
+
+#include <algorithm>
+#include <string_view>
+
+using namespace ps5;
+using namespace ps5::services;
+
+namespace {
+constexpr uint64_t header = 0x40000100, code = 0x123456780000, output = 0x700008;
+using Image = std::array<uint8_t, 376>;
+
+void require(bool ok, const char* why) {
+    if (!ok) throw std::runtime_error(why);
+}
+
+void put(Image& image, size_t offset, auto value) {
+    std::memcpy(image.data() + offset, &value, sizeof(value));
+}
+
+// Invented pixel shader metadata. Code resides in an opaque GPU mapping.
+Image fixture() {
+    Image image{};
+    put(image, 0, 0x34333231u);
+    put(image, 4, 0x18u);
+    put(image, 8, 88ull);     // user data @96
+    put(image, 24, 128ull);   // CX @152
+    put(image, 32, 128ull);   // SH @160
+    put(image, 40, 144ull);   // specials @184
+    put(image, 48, 184ull);   // inputs @232
+    put(image, 56, 180ull);   // outputs @236
+    put(image, 64, 376u);
+    put(image, 68, 800u);
+    put(image, 80, 1u);
+    image[86] = 1;
+    image[88] = 48;
+    image[90] = 1;
+    image[91] = 1;
+    image[92] = 3;
+    put(image, 96, 144ull);   // direct @240
+    put(image, 104, 140ull);  // sharp @244
+    put(image, 128, 248ull);  // empty, one past image
+    image[140] = 2;
+    image[142] = 1;
+    put(image, 160, 0x2au);
+    put(image, 168, 8u);
+    put(image, 172, 1u);      // entry at code + 256
+    put(image, 176, 9u);
+    put(image, 180, 0xcafe0000u);
+    image[375] = 0x7f;
+    return image;
+}
+
+struct Memory final : cpu::GuestMemory {
+    Image image = fixture();
+    uint64_t slot = 0x5555;
+    uint64_t denied{};
+    bool readable = true;
+    unsigned header_writes{};
+
+    cpu::CopyResult read(uint64_t address, std::span<uint8_t> bytes) override {
+        if (!readable || address != header || bytes.size() != image.size())
+            return cpu::CopyResult::protected_access;
+        std::copy(image.begin(), image.end(), bytes.begin());
+        return cpu::CopyResult::ok;
+    }
+    cpu::CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override {
+        if (address == denied) return cpu::CopyResult::protected_access;
+        if (address == header && bytes.size() == image.size()) {
+            std::copy(bytes.begin(), bytes.end(), image.begin());
+            ++header_writes;
+        } else if (address == output && bytes.size() == 8) {
+            std::memcpy(&slot, bytes.data(), 8);
+        } else return cpu::CopyResult::unmapped;
+        return cpu::CopyResult::ok;
+    }
+};
+
+bool mapped(uint64_t address, size_t count) {
+    return (address == header && count == 376) || (address == code && count == 800);
+}
+
+void reject(std::string_view reason, auto call) {
+    try {
+        call();
+    } catch (const std::runtime_error& e) {
+        if (e.what() == reason) return;
+        throw;
+    }
+    throw std::runtime_error("accepted invalid shader");
+}
+
+void binding() {
+    loader::Binding b;
+    b.symbol = "f3dg2CSgRKY#B#C";
+    b.type = 7;
+    b.value = 0x4000;
+    b.required = {"libSceAgc.prx", 0x209, "257/1", loader::SymbolKind::function, b.symbol};
+    b.selected = loader::Provider{b.required, loader::ProviderSource::runtime, 0x4000};
+    b.decision = loader::BindingDecision::bound;
+    require(shader_binding(b, 0x4000) && !shader_binding(b, 0x4001), "shader binding");
+    b.deferred = true;
+    require(!shader_binding(b, 0x4000), "deferred binding");
+    b.deferred = false;
+    b.required.module = "libSceAgcDriver.prx";
+    require(!shader_binding(b, 0x4000), "wrong shader module");
+}
+
+void success() {
+    Memory m;
+    Shader session;
+    auto expected = m.image;
+    put(expected, 8, header + 96);
+    put(expected, 16, code);
+    put(expected, 24, header + 152);
+    put(expected, 32, header + 160);
+    put(expected, 40, header + 184);
+    put(expected, 48, header + 232);
+    put(expected, 56, header + 236);
+    put(expected, 96, header + 240);
+    put(expected, 104, header + 244);
+    put(expected, 128, header + 376);
+    put(expected, 172, 0x34567801u);
+    put(expected, 180, 0xcafe0012u);
+    for (unsigned i = 0; i < 2; ++i) {
+        m.slot = 0;
+        require(session.create(m, output, header, code, mapped) == 0, "creation failed");
+        require(m.image == expected && m.slot == header && m.header_writes == 1, "relocation");
+    }
+    const auto* info = session.lookup(header);
+    require(info && info->type == 1 && info->header == header && info->code == code, "lookup");
+    Shader other;
+    require(!other.lookup(header), "session leak");
+    reject("unsupported_shader_header", [&] { other.create(m, output, header, code, mapped); });
+    ++m.image.back();
+    reject("shader_changed", [&] { session.create(m, output, header, code, mapped); });
+}
+
+void failures() {
+    Shader session;
+    auto invalid = [&](Memory m, std::string_view why) {
+        const auto before = m.image;
+        reject(why, [&] { session.create(m, output, header, code, mapped); });
+        require(!session.lookup(header) && before == m.image && m.slot == 0x5555, "partial creation");
+    };
+    auto corrupt = [&](size_t offset, auto value, std::string_view reason) {
+        Memory m;
+        put(m.image, offset, value);
+        invalid(m, reason);
+    };
+    for (size_t offset : {0, 4, 16, 64, 68}) corrupt(offset, 1u, "unsupported_shader_header");
+    corrupt(8, UINT64_MAX, "invalid_shader_pointer");
+    corrupt(32, 0ull, "invalid_shader_pointer");
+    corrupt(48, 112ull, "overlapping_shader_sections");
+    corrupt(80, UINT32_MAX, "invalid_shader_pointer");
+    corrupt(104, 272ull, "invalid_shader_pointer");
+    corrupt(90, uint8_t{4}, "unsupported_shader_type");
+    corrupt(92, uint8_t{2}, "invalid_shader_program");
+    corrupt(168, 1u, "invalid_shader_program");
+    corrupt(172, 4u, "invalid_shader_program");
+    corrupt(176, 10u, "invalid_shader_program");
+    Memory m;
+    m.readable = false;
+    invalid(m, "shader_header_unreadable");
+    m.readable = true;
+    m.denied = header;
+    invalid(m, "shader_header_unwritable");
+    m.denied = output;
+    invalid(m, "shader_output_unwritable");
+    m.denied = 0;
+    auto bad = [&](uint64_t out, uint64_t h, uint64_t c) {
+        reject("invalid_shader_mapping", [&] {
+            session.create(m, out, h, c, [](uint64_t, size_t) { return true; });
+        });
+    };
+    bad(header, header, code);
+    bad(code, header, code);
+    bad(0, header, code);
+    bad(output, UINT64_MAX - 7, code);
+    bad(output, header, header + 0x400);
+    bad(output, header, code + 1);
+    bad(output, header, code + 0xff00);
+    reject("invalid_shader_mapping", [&] {
+        session.create(m, output, header, code, [](uint64_t a, size_t) { return a == header; });
+    });
+    require(m.header_writes == 0 && !session.lookup(header), "invalid mapping reached publication");
+}
+}
+
+int main() {
+    binding();
+    success();
+    failures();
+}
