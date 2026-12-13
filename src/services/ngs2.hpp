@@ -114,6 +114,11 @@ public:
     static constexpr uint64_t reverb_handle = 4;
     static constexpr uint64_t reverb_buffer_size = 168 + 16 * reverb_voices + 7 + 7;
 
+    // AnyPS5 Ngs2Types.hpp:73,284-288 and src/Rack.cpp:198-202,216-223.
+    static constexpr uint32_t mastering_id = 0x3000, mastering_voices = 3;
+    static constexpr uint64_t mastering_handle = 5;
+    static constexpr uint64_t mastering_buffer_size = 168 + 16 * mastering_voices + 7 + 7;
+
     struct Rack {
         System buffer;
         uint64_t owner, first_voice;
@@ -168,8 +173,10 @@ public:
             put(116, config.voices);
             put(120, config.channel_works);
             put(124, config.inputs);
-            put(128, uint32_t{1}); // matrix count
-            put(132, uint32_t{8}); // port count
+            if (id != mastering_id) {
+                put(128, uint32_t{1}); // matrix count
+                put(132, uint32_t{8}); // port count
+            }
             put(136, uint32_t{1}); // in use
             for (uint32_t i = 0; i < config.voices; ++i)
                 put(168 + i * 16, config.first_voice + i);
@@ -358,7 +365,7 @@ private:
     }
 
     std::optional<System> system_;
-    std::array<std::optional<Rack>, 3> racks_{};
+    std::array<std::optional<Rack>, 4> racks_{};
     uint32_t rack_count_{};
 
     struct RackConfig {
@@ -371,6 +378,22 @@ private:
             return {sampler_handle, 0x1000, sampler_buffer_size, 0, 0, sampler_voices, sampler_voices, 0};
         if (id == reverb_id && !options)
             return {reverb_handle, 0x3000, reverb_buffer_size, 0, 1, reverb_voices, 8, 1};
+        if (id == mastering_id && options) {
+            std::array<uint8_t, 184> bytes{};
+            if (memory.read(options, bytes) != cpu::CopyResult::ok)
+                throw std::runtime_error("ngs2_options_unreadable");
+            std::array<uint32_t, 46> expected{};
+            expected[0] = bytes.size();
+            expected[76 / 4] = 512; // grain
+            expected[80 / 4] = mastering_voices;
+            expected[84 / 4] = 1; // input delay blocks
+            expected[176 / 4] = 8; // channels
+            expected[180 / 4] = 8; // peak meter blocks
+            if (std::bit_cast<decltype(expected)>(bytes) != expected)
+                throw std::runtime_error("unsupported_ngs2_rack");
+            return {mastering_handle, 0x4000, mastering_buffer_size, bytes.size(), 2,
+                    mastering_voices, 8 * mastering_voices, 1};
+        }
         if (id != submixer_id || !options) throw std::runtime_error("unsupported_ngs2_rack");
 
         // PS5: size_t, 64-byte name, flags, limits, reserved, five extension
