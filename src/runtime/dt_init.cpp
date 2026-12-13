@@ -202,6 +202,35 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                            "invalid_user_service_call", "invalid_user_service_return")) return event;
         returned_user_service = true;
     }
+    for (const auto& call : main.calls) {
+        if (!returned_user_service) throw std::runtime_error("invalid_platform_setup");
+        auto run = [&](auto matches, auto invoke) {
+            return platform_call(call, matches, invoke, "invalid_platform_call", "invalid_platform_return");
+        };
+        switch (call.service) {
+        case Service::pad_init:
+            if (!run(services::pad_init_binding, [&](const auto&) { return pad.initialize(); }))
+                return event;
+            returned_pad_init = true;
+            break;
+        case Service::initial_user:
+            if (!run(services::initial_user_binding, [&](const auto& args) {
+                if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                return user_service.get_initial_user(engine.memory(), args.rdi);
+            })) return event;
+            returned_user = user_service.initial_user();
+            break;
+        case Service::pad_open:
+            if (!returned_user) throw std::runtime_error("invalid_platform_setup");
+            if (!run(services::pad_open_binding, [&](const auto& args) {
+                if (args.rdi != *returned_user) throw std::runtime_error("unsupported_pad_configuration");
+                return pad.open(args.rdi, args.rsi, args.rdx, args.rcx);
+            })) return event;
+            returned_pad = static_cast<uint32_t>(event.exit.state.rax);
+            break;
+        default: throw std::runtime_error("unsupported_platform_service");
+        }
+    }
     if (!stopped(main.return_pc)) return event;
     if (event.exit.state.rsp != caller.rsp) throw std::runtime_error("invalid_main_return");
     event.exit.detail = "main_returned";

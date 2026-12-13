@@ -110,6 +110,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     prep.check();
     const auto through = [&] {
         switch (mode) {
+        case LiveMode::prepare_pad: case LiveMode::pad_init: return Through::pad_init;
+        case LiveMode::prepare_initial: case LiveMode::initial_user: return Through::initial_user;
+        case LiveMode::prepare_open: case LiveMode::pad_open: return Through::pad_open;
         case LiveMode::prepare_user: case LiveMode::user_service: return Through::user_service;
         case LiveMode::prepare_video: case LiveMode::video_out: return Through::video_out;
         case LiveMode::prepare_intent: case LiveMode::game_intent: return Through::game_intent;
@@ -119,6 +122,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         default: return Through::first_call;
         }
     }();
+    const bool pad = through >= Through::pad_init;
+    const bool initial = through >= Through::initial_user;
+    const bool opened = through >= Through::pad_open;
+    const unsigned extra = pad + initial + opened;
     const bool user = through >= Through::user_service;
     const bool video = through >= Through::video_out;
     const bool intent = through >= Through::game_intent;
@@ -180,7 +187,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             ++report.eager;
         }
     }
-    const unsigned expected_deferred = 403 - registration - 4 * initialize - intent - video - user;
+    const unsigned expected_deferred = 403 - registration - 4 * initialize - intent - video - user - extra;
     require(report.relative == 2812 && report.eager == 5 && report.lazy == 406 &&
             report.deferred == expected_deferred &&
             startup.targets.at(first)->target == prefix.slot,
@@ -264,14 +271,28 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                 startup.main_call->video = VideoOutCall{video_trap, image.bias + 0x18e7e,
                     main_sp - 8, {image.bias + 0x19b92, inner_frame - 12, 4}};
                 if (user) {
-                    const auto slot = startup.targets.find(user_trap);
-                    require(slot != startup.targets.end() && !startup.targets.contains(user_trap + 1) &&
-                            slot->second->target == image.bias + 0x22528d0 &&
-                            slot->second->symbol == "j3YMu1MVNNo#E#F" &&
-                            services::user_service_binding(*slot->second, user_trap), "unexpected_user_import");
-                    engine->write(user_trap + 1, std::array<uint8_t, 1>{0xc3});
-                    startup.main_call->user_service = UserServiceCall{user_trap, image.bias + 0x19ba2,
-                                                                     inner_frame - 48 - 8};
+                    const auto sp = inner_frame - 48 - 8;
+                    auto activate = [&](Through step, uint64_t offset, std::string_view symbol) {
+                        const auto& adapter = adapters.at(unsigned(step) - unsigned(Through::user_service));
+                        const auto pc = adapter.trap;
+                        const auto slot = startup.targets.find(pc);
+                        require(adapter.since == step && slot != startup.targets.end() &&
+                                !startup.targets.contains(pc + 1) && slot->second->target == image.bias + offset &&
+                                slot->second->symbol == symbol && adapter.matches(*slot->second, pc),
+                                "unexpected_platform_import");
+                        engine->write(pc + 1, std::array<uint8_t, 1>{0xc3});
+                        return pc;
+                    };
+                    startup.main_call->user_service = UserServiceCall{
+                        activate(Through::user_service, 0x22528d0, "j3YMu1MVNNo#E#F"), image.bias + 0x19ba2, sp};
+                    auto& calls = startup.main_call->calls;
+                    if (pad) calls.push_back({Service::pad_init,
+                        activate(Through::pad_init, 0x22528d8, "hv1luiJrqQM#M#N"), image.bias + 0x19bb5, sp, 0});
+                    if (initial) calls.push_back({Service::initial_user,
+                        activate(Through::initial_user, 0x2252708, "CdWp0oHWGr0#E#F"), image.bias + 0x19bbe, sp,
+                        inner_frame - 16});
+                    if (opened) calls.push_back({Service::pad_open,
+                        activate(Through::pad_open, 0x22528e0, "xk0AcarP3V4#M#N"), image.bias + 0x19be0, sp, 0});
                 }
             }
         }
@@ -292,8 +313,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         expected.front() = expected.size();
         report.verified = result.dt_init_returned && result.main_entered &&
             result.constructors_returned == startup.dt_init->targets.size() &&
+            result.pad_initialized == pad && result.initial_user.has_value() == initial &&
+            result.pad_handle.has_value() == opened &&
             result.game_intent_returned == intent && result.user_service_priority.has_value() == user &&
-            result.main_services == unsigned(2 + intent + 2 * video + user) &&
+            result.main_services == unsigned(2 + intent + 2 * video + user + extra) &&
             result.reason == "unresolved_call" && trap != startup.targets.end() &&
             regs.rip == trap->first + 1 && result.video_out_handle.has_value() == video &&
             engine->memory().read(frame - 48, params) == cpu::CopyResult::ok && params == expected;
@@ -316,7 +339,28 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                 engine->memory().read(inner_frame - 24, forwarded) == cpu::CopyResult::ok &&
                 result.video_out_handle == 1 && std::bit_cast<uint32_t>(stored) == *result.video_out_handle &&
                 std::bit_cast<uint64_t>(forwarded) == *result.video_out_handle;
-            if (user) {
+            auto word = [&](uint64_t address, uint32_t expected_value) {
+                std::array<uint8_t, 4> data{};
+                return engine->memory().read(address, data) == cpu::CopyResult::ok &&
+                       std::bit_cast<uint32_t>(data) == expected_value;
+            };
+            if (user) report.verified = report.verified && result.user_service_priority == 700;
+            if (initial) report.verified = report.verified && result.initial_user == 1 &&
+                word(inner_frame - 16, 1) && word(inner_frame - 28, 0);
+            if (opened) {
+                report.verified = report.verified && result.pad_handle == 1 && word(bias + 0x2d74208, 1) &&
+                    regs.rdi == 1 && regs.rsi == bias + 0x2d7420c &&
+                    result.slot == bias + 0x22528e8 && trap->second->required.module == "libScePad.prx" &&
+                    result.target == "gjP9-KQzoUk#M#N" && result.return_pc == bias + 0x19c0e;
+            } else if (initial) {
+                report.verified = report.verified && regs.rdi == 1 && !regs.rsi && !regs.rdx && !regs.rcx &&
+                    result.slot == bias + 0x22528e0 && trap->second->required.module == "libScePad.prx" &&
+                    result.target == "xk0AcarP3V4#M#N" && result.return_pc == bias + 0x19be0;
+            } else if (pad) {
+                report.verified = report.verified && !regs.rax && regs.rdi == inner_frame - 16 &&
+                    result.slot == bias + 0x2252708 && trap->second->required.module == "libSceUserService.prx" &&
+                    result.target == "CdWp0oHWGr0#E#F" && result.return_pc == bias + 0x19bbe;
+            } else if (user) {
                 // The guest compares EAX, then calls scePadInit without changing it.
                 report.verified = report.verified && result.user_service_priority == 700 && !regs.rax &&
                     trap->second->target == bias + 0x22528d8 &&

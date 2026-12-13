@@ -151,7 +151,12 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                 verified.first_return == 0x802021 && verified.init_pc == 0x80202d, "wrong atexit prefix");
         // Entry starts at file offset 0x1000. Change one displacement at a time.
         auto bad = bytes;
-        bad.at(0x1029) -= 16; // Second registration now calls the init_env PLT stub.
+        // Subtract from the full CALL displacement. The extended fixture
+        // can place consecutive PLT entries across a 256-byte boundary.
+        std::array<uint8_t, 4> displacement{};
+        std::copy_n(bad.begin() + 0x1029, 4, displacement.begin());
+        displacement = std::bit_cast<decltype(displacement)>(std::bit_cast<uint32_t>(displacement) - 16u);
+        std::copy(displacement.begin(), displacement.end(), bad.begin() + 0x1029);
         reject(verify_atexit_prefix, plan, bad, "native_atexit_slot_mismatch");
         bad = bytes;
         bad.at(0x1024) = 0x88; // LEA now targets the writable marker at 0x8062b0.
