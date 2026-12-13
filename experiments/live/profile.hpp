@@ -7,6 +7,7 @@
 #include "services/memory.hpp"
 #include "services/sysmodule.hpp"
 #include "services/ngs2.hpp"
+#include "services/heap.hpp"
 
 namespace ps5::runtime::live_profile {
 inline constexpr uint64_t page = 4096, object = 0x61000000, guard = object + page;
@@ -22,7 +23,7 @@ inline constexpr uint64_t video_trap = intent_trap + 2;
 inline constexpr uint64_t user_trap = video_trap + 2;
 
 // Each extension includes all earlier startup imports.
-enum class Through { first_call, callbacks, constructors, game_intent, video_out, user_service, pad_init, initial_user, pad_open, pad_info, copy, sysmodule, ngs2_query };
+enum class Through { first_call, callbacks, constructors, game_intent, video_out, user_service, pad_init, initial_user, pad_open, pad_info, copy, sysmodule, ngs2_query, allocate, ngs2_create };
 
 // Only for the existing 0x209, module 257/library 1 dependencies below.
 // Unlisted functions stay on the deferred diagnostic path.
@@ -32,6 +33,9 @@ struct Adapter {
     uint64_t trap;
     bool (*matches)(const loader::Binding&, uint64_t);
 };
+// The original malloc trap directly precedes the free trap. A callable
+// profile needs a dedicated INT3/RET pair shared by both malloc references.
+inline constexpr uint64_t allocation_trap = user_trap + 16;
 inline constexpr std::array adapters{
     Adapter{Through::user_service, "libSceUserService", services::user_service_initialize_nid,
             user_trap, services::user_service_binding},
@@ -48,6 +52,9 @@ inline constexpr std::array adapters{
             user_trap + 12, services::sysmodule_load_binding},
     Adapter{Through::ngs2_query, "libSceNgs2", services::ngs2_query_nid,
             user_trap + 14, services::ngs2_query_binding},
+    Adapter{Through::allocate, "libc", services::malloc_nid, allocation_trap, services::malloc_binding},
+    Adapter{Through::ngs2_create, "libSceNgs2", services::ngs2_create_nid,
+            user_trap + 18, services::ngs2_create_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     unsigned next = unsigned(Through::user_service);
@@ -91,9 +98,11 @@ inline loader::LinkOptions profile(Through through = Through::first_call) {
     add("libSceSaveDataDialog.native", "libSceSaveDataDialog", "libSceSaveDataDialog.native");
     add("libkernel", "libkernel", "libkernel", {{"f7uOxY9mM1U", SymbolKind::data, guard}});
     add("libc", "libc", "libc", {{"P330P3dFF68", SymbolKind::data, object},
-                                {"gQX+4GDQjpM", SymbolKind::function, traps + 1},
                                 {"tIhsqj0qsFE", SymbolKind::function, traps + 2},
                                 {"bzQExy189ZI", SymbolKind::function, first}});
+    if (through < Through::allocate)
+        options.native_dependencies.back().exports.push_back(
+            {services::malloc_nid, SymbolKind::function, traps + 1});
     if (through >= Through::callbacks)
         options.native_dependencies.back().exports.push_back(
             {"8G2LB+A3rzg", SymbolKind::function, exit_trap});

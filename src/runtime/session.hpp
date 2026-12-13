@@ -8,6 +8,8 @@
 #include "services/user_service.hpp"
 #include "services/pad.hpp"
 #include "services/sysmodule.hpp"
+#include "services/heap.hpp"
+#include "services/ngs2.hpp"
 #include "services/atexit.hpp"
 
 #include <functional>
@@ -56,6 +58,9 @@ class Session {
     bool returned{};
     services::ExitHandlers handlers;
     services::ConstructorServices constructor_services;
+    services::Heap heap;
+    services::Ngs2 ngs2;
+    std::optional<uint64_t> last_allocation, returned_system;
     services::Sysmodule modules;
     bool returned_load{}, returned_query{};
     services::Pad pad;
@@ -92,6 +97,8 @@ public:
     void register_read(Trap);
     void register_init_env(const PreparedStartup&);
     Event run_entry(std::span<const Trap>, const PreparedStartup&, std::stop_token);
+    std::optional<uint64_t> allocation() const { return last_allocation; }
+    std::optional<uint64_t> ngs2_handle() const { return returned_system; }
     bool ngs2_loaded() const { return returned_load && modules.ngs2_loaded(); }
     bool ngs2_queried() const { return returned_query; }
     bool pad_info_returned() const { return returned_pad_info; }

@@ -26,7 +26,8 @@ def prepare(path, valid, mode="--prepare"):
                                            "--prepare-user-service": 395, "--prepare-pad-init": 394,
                                            "--prepare-initial-user": 393, "--prepare-pad-open": 392,
                                            "--prepare-pad-info": 391, "--prepare-copy": 390,
-                                           "--prepare-sysmodule": 389, "--prepare-ngs2-query": 388}[mode], module="eboot.bin")
+                                           "--prepare-sysmodule": 389, "--prepare-ngs2-query": 388,
+                                           "--prepare-allocate": 388, "--prepare-ngs2-create": 387}[mode], module="eboot.bin")
         if any(report[k] != v for k, v in expected.items()):
             raise ValueError("unexpected startup plan")
     elif report["reason"] != "unsupported_source":
@@ -40,7 +41,7 @@ if len(sys.argv) == 3:
     prepare(Path(sys.argv[2]), True, "--prepare-main")
     prepare(Path(sys.argv[2]), True, "--prepare-game-intent")
     prepare(Path(sys.argv[2]), True, "--prepare-video-out")
-    for service in ("user-service", "pad-init", "initial-user", "pad-open", "pad-info", "copy", "sysmodule", "ngs2-query"):
+    for service in ("user-service", "pad-init", "initial-user", "pad-open", "pad-info", "copy", "sysmodule", "ngs2-query", "allocate", "ngs2-create"):
         prepare(Path(sys.argv[2]), True, "--prepare-" + service)
 else:
     with tempfile.TemporaryDirectory() as scratch:

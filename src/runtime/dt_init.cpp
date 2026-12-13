@@ -259,6 +259,25 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             returned_query = true;
             break;
+        case Service::allocate:
+            if (!run(services::malloc_binding, [&](const auto& args) {
+                if (args.rdi != call.length) throw std::runtime_error("invalid_platform_call");
+                return heap.malloc(args.rdi);
+            })) return event;
+            last_allocation = event.exit.state.rax;
+            break;
+        case Service::ngs2_create:
+            if (!returned_query || !last_allocation || !*last_allocation)
+                throw std::runtime_error("ngs2_missing_workspace");
+            if (!run(services::ngs2_create_binding, [&](const auto& args) {
+                if (args.rsi != call.source || args.rdx != call.output ||
+                    stack_word(engine, args.rsi) != *last_allocation ||
+                    stack_word(engine, args.rsi + 8) != services::Ngs2::system_buffer_size)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.create(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            returned_system = services::Ngs2::system_handle;
+            break;
         default: throw std::runtime_error("unsupported_platform_service");
         }
     }
