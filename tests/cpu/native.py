@@ -90,6 +90,8 @@ def native_imports(data, intent, video, user, pad):
                         (b"ShaderCreateXXX", b"f3dg2CSgRKY#B#C"),
                         (b"CounterFreqXXXX", b"BNowx2l588E#C#D"),
                         (b"SystemStatusXXX", b"rPo6tV8D9bM#J#K"),
+                        (b"OperatorNewXXXX", b"fJnpuVVBbKk#D#E"),
+                        (b"PadConstructXXX", b"dGYo9mE8K2A#D#E"),
                         (b"HideSplashXXXXX", b"Vo5V8KAwCmk#J#K")):
         data = data.replace(symbol, nid)
     return data
@@ -1532,7 +1534,17 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             jne fail
         callback_begin:
             call allocate_callback
+            mov $16, %edi
             .org 0x2100, 0x90
+            call OperatorNewXXXX@PLT
+            cmp $0x5047c9f0, %rax
+            jne fail
+            mov %rax, 0x62002e70
+            movb $0x29, 15(%rax)
+            mov $0x62002e80, %edi
+            .org 0x2130, 0x90
+            call PadConstructXXX@PLT
+            .org 0x2200, 0x90
             call HideSplashXXXXX@PLT
         .endif
         .endif

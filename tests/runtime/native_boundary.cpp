@@ -1188,8 +1188,9 @@ constexpr uint64_t frequency_pc = first + 138, status_output = extra + 0xd80;
 constexpr uint64_t status_pc = first + 140, byte_record = extra + 0xe20;
 constexpr PlatformCall status_call{Service::system_status, status_pc, 0x8040a5, attribute_rsp, status_output};
 constexpr PlatformCall byte_fill{Service::fill, fill_pc, 0x8040e5, attribute_rsp, byte_record, 255, 64};
-using ExtraGuards = std::array<uint8_t, byte_record + 64 + 8 - extra>;
-constexpr std::array<PlatformCall, 76> calls{{
+constexpr uint64_t new_pc = first + 150, new_slot = extra + 0xe70, thread_pad = extra + 0xe80;
+using ExtraGuards = std::array<uint8_t, thread_pad + 40 + 8 - extra>;
+constexpr std::array<PlatformCall, 77> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1266,6 +1267,7 @@ constexpr std::array<PlatformCall, 76> calls{{
     {Service::counter_frequency, frequency_pc, 0x804085, attribute_rsp, 0, 0, 0, 0, true},
     status_call,
     byte_fill,
+    {Service::operator_new, new_pc, 0x804105, attribute_rsp, 0, 0, 16},
 }};
 
 unsigned returns(Mode mode) {
@@ -1372,6 +1374,7 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         engine.write(compare_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.write(shader_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.write(frequency_pc + 1, std::array<uint8_t, 1>{0xc3});
+        engine.write(new_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.write(status_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.map(extra, 4096, 6);
         engine.write(extra, guards);
@@ -1448,7 +1451,7 @@ void verify_callback(const PlatformCall& site, const Result& result, cpu::GuestM
                 !stored && result.allocation == mastering::workspace, "wrong eager slot rejection");
         return;
     }
-    require(stored == callback_result && result.allocation == stored &&
+    require(stored == callback_result &&
             word(stored - 8) == heap_guard && word(stored + callback_size) == heap_guard &&
             !word(stored) && !word(stored + callback_size / 2) && !word(stored + callback_size - 8),
             "wrong callback allocation, bulk zero or adjacent guards");
@@ -1498,10 +1501,14 @@ void verify_shader_boundary(const Result& result, cpu::Engine& engine) {
     std::array<uint8_t, 2> jump{};
     engine.read(shader_thunk + 33 + displacement, jump);
     require(jump == std::array<uint8_t, 2>{0xff, 0x25}, "wrong shader PLT jump");
+    constexpr auto allocated = callback_result + callback_size;
+    std::array<uint8_t, 1> end{};
+    require(result.allocation == allocated && engine.memory().read(allocated + 15, end) == cpu::CopyResult::ok &&
+            end[0] == 0x29, "wrong scalar new result or inaccessible object");
     require(result.reason == "unresolved_call" && result.exit.trap_pc == lazy &&
-            result.target == "Vo5V8KAwCmk#J#K" && result.target_identity->module == "libSceSystemService.prx" &&
-            result.return_pc == 0x804105 && regs.rsp == attribute_rsp && regs.rax == byte_record,
-            "wrong deferred splash call after byte fill");
+            result.target == "dGYo9mE8K2A#D#E" && result.target_identity->module == "libc.prx" &&
+            result.return_pc == 0x804135 && regs.rsp == attribute_rsp && regs.rax == allocated &&
+            regs.rdi == thread_pad, "wrong deferred thread pad construction");
 }
 
 void verify_bad_fill(const Result& result, cpu::GuestMemory& memory) {
@@ -1572,6 +1579,8 @@ void verify_post_registration(const Result& result, cpu::Engine& engine) {
     verify_post_shader(engine, expected);
     std::fill_n(expected.begin() + (status_output - extra), 136, 0);
     std::fill_n(expected.begin() + (byte_record - extra), 64, 0xff);
+    const auto allocated = std::bit_cast<std::array<uint8_t, 8>>(callback_result + callback_size);
+    std::copy(allocated.begin(), allocated.end(), expected.begin() + (new_slot - extra));
     require(memory.read(extra, actual) == cpu::CopyResult::ok && actual == expected,
             "wrong post-registration mapping, staging copy, clears, driver outputs or guards");
     std::array<uint8_t, 1> byte{};
@@ -2163,8 +2172,10 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (constructors) libc.exports.push_back({"8zTFvBIAIN8", loader::SymbolKind::function, fill_pc});
     if (copy) libc.exports.push_back({"Q3VBxCXhUHs", loader::SymbolKind::function, copy_pc});
     if (pad) libc.exports.push_back({"gQX+4GDQjpM", loader::SymbolKind::function, malloc_pc});
-    if (mode == Mode::surface_map)
+    if (mode == Mode::surface_map) {
         libc.exports.push_back({"Ovb2dSJOAuE", loader::SymbolKind::function, direct::compare_pc});
+        libc.exports.push_back({"fJnpuVVBbKk", loader::SymbolKind::function, direct::new_pc});
+    }
     if (direct_calls >= 2)
         libc.exports.push_back({"xEszJVGpybs", loader::SymbolKind::function, direct::calls[1].trap_pc});
     if (record_mode == Mode::strlcpy)
@@ -2287,7 +2298,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
     const auto entry_binding = std::ranges::find(plan.bindings, prefix.slot, &loader::Binding::target);
     const auto exit_binding = std::ranges::find(plan.bindings, prefix.slot + 8, &loader::Binding::target);
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 56 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 58 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             entry_binding != plan.bindings.end() && exit_binding != plan.bindings.end() &&
             entry_binding->deferred == !provide && exit_binding->deferred == !bind_exit &&
             exit_binding->symbol == "8G2LB+A3rzg#D#E",
