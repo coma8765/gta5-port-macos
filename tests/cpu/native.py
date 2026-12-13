@@ -363,19 +363,32 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             jne fail
             cmpl $5, 0x620006a4
             jne fail
+            xor %r12d, %r12d
+        voice_loop:
             mov 0x62000640, %rdi
-            xor %esi, %esi
+            mov %r12d, %esi
             mov $0x62000700, %edx
             .org 0x4d0, 0x90
             call GetVoiceHandleX@PLT
             test %eax, %eax
             jne fail
             mov 0x62000700, %rdi
-            cmp $0x2000, %rdi
+            lea 0x2000(%r12), %rcx
+            cmp %rcx, %rdi
             jne fail
             mov $0x62000800, %esi
             .org 0x500, 0x90
             call VoiceControlXXX@PLT
+            test %eax, %eax
+            jne fail
+            inc %r12d
+            cmp 0x620006a4, %r12d
+            jb voice_loop
+            mov $8193, %edi
+            xor %esi, %esi
+            mov $0x62000180, %edx
+            .org 0x530, 0x90
+            call RackQueryXXXXXX@PLT
         .endif
         .endif
         .endif
