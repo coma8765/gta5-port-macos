@@ -43,6 +43,9 @@ NSString *startupDescription(NSString *launchFlag) {
     if ([launchFlag isEqual:@"--execute-resource-fill"]) return @"Verify the foreground status and the guest resource fill.";
     if ([launchFlag isEqual:@"--execute-resource-lookups"]) return @"Check the two resource callbacks and stop at the heap request.";
     if ([launchFlag isEqual:@"--execute-bulk-copy"]) return @"Verify the 256-entry table copied from the session heap.";
+    if ([launchFlag isEqual:@"--execute-application-storage"]) return @"Verify the registered allocator and its application storage clear.";
+    if ([launchFlag isEqual:@"--execute-worker-group"]) return @"Verify the startup handshake and distinct stacks of sixteen parked workers.";
+    if ([launchFlag isEqual:@"--execute-image-header"]) return @"Check the first image header and stop at the realloc request.";
     return @"Run to the selected startup boundary.";
 }
 
