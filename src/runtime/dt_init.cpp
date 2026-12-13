@@ -384,6 +384,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             returned_query = true;
             break;
+        case Service::thread_pad_destroy:
+            if (!run(services::thread_pad_destroy_binding, [&](const auto& args) {
+                if (args.rdi != call.output || active_fs != caller.fs || waiting_parent)
+                    throw std::runtime_error("invalid_worker_destroy");
+                thread_pad.destroy(engine.memory(), args.rdi);
+                return args.rax;
+            })) return event;
+            break;
         case Service::thread_pad_release: {
             if (!run(services::thread_pad_release_binding, [&](const auto& args) {
                 if (args.rdi != call.output || !waiting_parent || active_fs == caller.fs)

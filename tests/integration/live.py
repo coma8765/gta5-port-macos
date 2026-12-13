@@ -78,6 +78,8 @@ DEFERRED = {
     "--prepare-thread-pad": 346,
     "--prepare-worker-start": 345,
     "--prepare-worker-release": 344,
+    "--prepare-worker-parent": 343,
+    "--prepare-worker-group": 343,
 }
 
 
