@@ -65,7 +65,8 @@ enum class Mode {
     reverb_query, reverb_allocate, reverb_create, reverb_voice,
     reverb_setup, reverb_copy, reverb_params, reverb_run, bad_reverb_event,
     mastering_copy, mastering_query, mastering_allocate, mastering_create, mastering_voices,
-    first_route, first_play, all_routes
+    first_route, first_play, all_routes,
+    first_master_setup, master_setups, first_output, first_master_play, all_outputs
 };
 
 namespace submixer {
@@ -581,7 +582,83 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 }
 }
 
+namespace outputs {
+constexpr uint64_t stereo = scratch + 0xae0, mono = scratch + 0xaf0;
+constexpr uint64_t assignment = scratch + 0xd00, attribute = scratch + 0xe00;
+
+unsigned returns(Mode mode) {
+    switch (mode) {
+    case Mode::first_master_setup: return 1;
+    case Mode::master_setups: return 3;
+    case Mode::first_output: return 4;
+    case Mode::first_master_play: return 5;
+    case Mode::all_outputs: return 9;
+    default: return 0;
+    }
+}
+
+void prepare(Mode mode, cpu::Engine& engine, std::vector<PlatformCall>& calls) {
+    constexpr std::array<uint32_t, 4> mono_setup{16, 0x30000000, 1, 0};
+    constexpr std::array<uint32_t, 4> select{16, 0x30000005, 0xffffffff, 0};
+    engine.write(mono, std::bit_cast<std::array<uint8_t, 16>>(mono_setup));
+    for (unsigned i = 0; i < 3; ++i) {
+        engine.write(assignment + 16 * i, std::bit_cast<std::array<uint8_t, 16>>(select));
+        if (i < returns(mode))
+            calls.push_back({Service::voice_control, submixer::control_pc, 0x8029e5, 0x7ffeff88,
+                             i == 1 ? mono : stereo, 0x4000 + i});
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        if (returns(mode) <= 3 + 2 * i) break;
+        calls.push_back({Service::voice_control, submixer::control_pc, 0x802a25, 0x7ffeff88,
+                         assignment + 16 * i, 0x4000 + i});
+        if (returns(mode) <= 4 + 2 * i) break;
+        calls.push_back({Service::voice_run, reverb::run_pc, 0x802a55, 0x7ffeff88, reverb::event, 0x4000 + i, 1});
+    }
+}
+
+void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    const auto plays = mode == Mode::all_outputs ? 3u : mode == Mode::first_master_play ? 1u : 0u;
+    require(result.mastering_handle == 5 && result.voice_returns == 9 &&
+            result.voice_controls == 13 + returns(mode) - plays && result.play_events == 6 + plays &&
+            result.voice_playing, "wrong mastering control or play counts");
+    const auto written = mode == Mode::first_master_setup ? 0u : std::min(3u, plays + 1);
+    for (unsigned i = 0; i < 3; ++i) {
+        const std::array<uint32_t, 4> expected{16, 0x30000005, i < written ? i : 0xffffffff, 0};
+        std::array<uint8_t, 16> bytes{};
+        require(memory.read(assignment + i * 16, bytes) == cpu::CopyResult::ok &&
+                bytes == std::bit_cast<decltype(bytes)>(expected), "wrong mastering output index");
+    }
+    const auto& regs = result.exit.state;
+    require(result.exit.reason == cpu::Reason::service && result.target_identity &&
+            regs.rip == result.exit.trap_pc + 1 && regs.rax == 0, "wrong mastering service return");
+    if (mode == Mode::all_outputs) {
+        require(result.reason == "unresolved_call" && result.target == "nsYoNRywwNg#C#D" &&
+                result.target_identity->module == "libkernel.prx" && result.exit.trap_pc == lazy &&
+                result.return_pc == 0x802a85 && regs.rdi == attribute, "wrong pthread attr boundary");
+        return;
+    }
+    require(result.reason == "service_boundary" && result.target_identity->module == "libSceNgs2.prx",
+            "wrong mastering provider");
+    if (mode == Mode::first_output) {
+        require(result.target == "AbYvTOZ8Pts#G#H" && result.exit.trap_pc == reverb::run_pc &&
+                result.return_pc == 0x802a55 && regs.rdi == 0x4000 && regs.rsi == reverb::event &&
+                regs.rdx == 1, "wrong mastering play boundary");
+    } else {
+        require(result.target == "uu94irFOGpA#G#H" && result.exit.trap_pc == submixer::control_pc,
+                "wrong mastering voice control");
+        if (mode == Mode::first_master_setup) {
+            require(result.return_pc == 0x8029e5 && regs.rdi == 0x4001 && regs.rsi == mono,
+                    "wrong mono mastering setup");
+        } else {
+            require(result.return_pc == 0x802a25 && regs.rdi == 0x4000 + plays &&
+                    regs.rsi == assignment + 16 * plays, "wrong mastering output boundary");
+        }
+    }
+}
+}
+
 void verify_sampler(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    if (outputs::returns(mode)) return outputs::verify(mode, result, memory);
     if (mastering::returns(mode)) return mastering::verify(mode, result, memory);
     if (reverb::returns(mode)) return reverb::verify(mode, result, memory);
     if (submixer::returns(mode)) return submixer::verify(mode, result, memory);
@@ -707,7 +784,9 @@ void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const auto mastering_calls = mastering::returns(mode);
+    const auto output_calls = outputs::returns(mode);
+    const auto mastering_mode = output_calls ? Mode::all_routes : mode;
+    const auto mastering_calls = mastering::returns(mastering_mode);
     const auto reverb_mode = mastering_calls ? Mode::reverb_run : mode;
     const auto reverb_calls = reverb::returns(reverb_mode);
     const auto submixer_mode = reverb_calls ? Mode::all_voices : mode;
@@ -816,12 +895,14 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         if (reverb_mode == Mode::reverb_run || mode == Mode::bad_reverb_event)
             options.native_dependencies.back().exports.push_back({"AbYvTOZ8Pts", loader::SymbolKind::function,
                                                                     reverb::run_pc});
+        options.native_dependencies.push_back({"libkernel.prx", "libkernel", "libkernel",
+            0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
     }
     auto plan = loader::plan_typed("eboot.bin", read, options);
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 21 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 22 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -1028,7 +1109,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     }
     if (submixer_calls) submixer::prepare(submixer_mode, *engine, startup.main_call->calls);
     if (reverb_calls) reverb::prepare(reverb_mode, *engine, startup.main_call->calls);
-    if (mastering_calls) mastering::prepare(mode, *engine, startup.main_call->calls);
+    if (mastering_calls) mastering::prepare(mastering_mode, *engine, startup.main_call->calls);
+    if (output_calls) outputs::prepare(mode, *engine, startup.main_call->calls);
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -1054,7 +1136,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                 const bool sampler = submixer_calls || mode == Mode::sampler_create;
                 const unsigned count = 6 + initialized + queried + opened + returned +
                                        copied + loaded + sized + allocated + created +
-                                       rack_query + rack_allocate + sampler + submixer_calls + reverb_calls + mastering_calls;
+                                       rack_query + rack_allocate + sampler + submixer_calls + reverb_calls +
+                                       mastering_calls + output_calls;
                 if (result.main_services != count)
                     std::cerr << "case " << unsigned(mode) << " returned " << result.main_services
                               << " of " << count << ", stop " << result.reason << " at "
@@ -1406,6 +1489,11 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::first_route);
         check(bytes, Mode::first_play);
         check(bytes, Mode::all_routes);
+        check(bytes, Mode::first_master_setup);
+        check(bytes, Mode::master_setups);
+        check(bytes, Mode::first_output);
+        check(bytes, Mode::first_master_play);
+        check(bytes, Mode::all_outputs);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);
