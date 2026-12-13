@@ -24,8 +24,13 @@ struct Memory : cpu::GuestMemory {
     std::array<uint8_t, 128> bytes{};
     bool writable{true};
 
-    cpu::CopyResult read(uint64_t, std::span<uint8_t>) override {
-        throw std::runtime_error("unexpected read");
+    bool readable{true};
+    cpu::CopyResult read(uint64_t address, std::span<uint8_t> out) override {
+        if (!readable) return cpu::CopyResult::protected_access;
+        if (address > UINT64_MAX - out.size()) return cpu::CopyResult::overflow;
+        if (address + out.size() > bytes.size()) return cpu::CopyResult::unmapped;
+        std::copy_n(bytes.data() + address, out.size(), out.begin());
+        return cpu::CopyResult::ok;
     }
 
     cpu::CopyResult write(uint64_t address, std::span<const uint8_t> source) override {
@@ -84,6 +89,9 @@ int main() {
     binding_checks("hv1luiJrqQM#M#N", services::pad_init_binding);
     binding_checks("xk0AcarP3V4#M#N", services::pad_open_binding);
     binding_checks("gjP9-KQzoUk#M#N", services::pad_controller_information_binding);
+    binding_checks("q1cHNfGycLI#M#N", services::pad_read_binding);
+    binding_checks("RR4novUEENY#M#N", services::pad_set_light_bar_binding);
+    binding_checks("yFVnOdGxvZY#M#N", services::pad_set_vibration_binding);
     services::Pad pad, other;
     Memory memory;
     auto information = [&](uint64_t handle, uint64_t address) {
@@ -114,4 +122,55 @@ int main() {
         0xa4, 0x70, 0x33, 0x42, 0x80, 7, 0x38, 4, 13, 13, 0, 1, 1};
     check(memory.bytes[3] == 0xcc && memory.bytes[32] == 0xcc);
     check(std::equal(expected_info.begin(), expected_info.end(), memory.bytes.begin() + 4));
+
+    output_bounds(memory, 120, [&](uint64_t handle, uint64_t address) {
+        pad.read(memory, handle, address, 1);
+    });
+    rejects("unsupported_pad_count", [&] { pad.read(memory, 1, 8, 0); });
+    rejects("unsupported_pad_count", [&] { pad.read(memory, 1, 8, 65); });
+    std::array<uint8_t, 120> neutral{};
+    std::fill_n(neutral.begin() + 4, 4, 128);
+    neutral[26] = 0x80;
+    neutral[27] = 0x3f;
+    neutral[76] = neutral[104] = 1;
+    auto sample = neutral;
+    sample[1] = 0x40;
+    sample[4] = 7;
+    sample[5] = 8;
+    sample[6] = 9;
+    sample[7] = 10;
+    sample[8] = 11;
+    sample[9] = 12;
+    sample[80] = 1;
+    sample[87] = 2;
+    pad.set_input(1, {0x4000, 7, 8, 9, 10, 11, 12, 0x0200000000000001});
+    rejects("invalid_pad_handle", [&] { pad.set_input(0, {}); });
+    check(pad.read(memory, 1, 8, 64) == 1);
+    check(memory.bytes[7] == 0xcc);
+    check(std::equal(sample.begin(), sample.end(), memory.bytes.begin() + 8));
+    check(other.read(memory, 1, 8, 1) == 1);
+    check(std::equal(neutral.begin(), neutral.end(), memory.bytes.begin() + 8));
+
+    memory.bytes[125] = 20;
+    memory.bytes[126] = 30;
+    memory.bytes[127] = 40;
+    check(pad.set_light_bar(memory, 1, 125) == 0);
+    check(pad.set_vibration(memory, 1, 126) == 0);
+    memory.bytes.fill(0);
+    rejects("invalid_pad_handle", [&] { pad.set_light_bar(memory, 2, 4); });
+    rejects("pad_parameter_unreadable", [&] { pad.set_light_bar(memory, 1, 126); });
+    rejects("pad_parameter_unreadable", [&] { pad.set_vibration(memory, 1, 127); });
+    rejects("pad_parameter_unreadable", [&] { pad.set_vibration(memory, 1, 0); });
+    memory.readable = false;
+    rejects("pad_parameter_unreadable", [&] { pad.set_light_bar(memory, 1, 1); });
+    check(pad.outputs().rgb == std::array<uint8_t, 3>{20, 30, 40});
+    check(pad.outputs().motors == std::array<uint8_t, 2>{30, 40});
+    check(other.outputs().rgb == std::array<uint8_t, 3>{});
+    check(other.outputs().motors == std::array<uint8_t, 2>{});
+    pad = {};
+    check(!pad.connected(1) && !pad.initialized());
+    check(pad.initialize() == 0 && pad.open(1, 0, 0, 0) == 1);
+    check(pad.read(memory, 1, 8, 1) == 1);
+    check(std::equal(neutral.begin(), neutral.end(), memory.bytes.begin() + 8));
+    check(pad.outputs().motors == std::array<uint8_t, 2>{});
 }
