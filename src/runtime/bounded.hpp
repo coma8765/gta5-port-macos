@@ -17,7 +17,7 @@ struct Result {
     bool in_initializer{};
     bool init_env_returned{};
     bool main_entered{}, game_intent_returned{};
-    unsigned main_services{};
+    unsigned main_services{}, extra_fills{};
     std::optional<uint64_t> allocation, ngs2_handle;
     std::optional<uint64_t> sampler_handle;
     bool mastering_queried{};

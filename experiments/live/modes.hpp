@@ -61,7 +61,8 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      reader_free,
                      image_header,
                      image_data,
-                     image_workspace };
+                     image_workspace,
+                     image_inflate };
 }
 
 enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
@@ -126,7 +127,8 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_reader_free, reader_free,
                       prepare_image_header, image_header,
                       prepare_image_data, image_data,
-                      prepare_image_workspace, image_workspace , count };
+                      prepare_image_workspace, image_workspace,
+                      prepare_image_inflate, image_inflate , count };
 
 // A CLI flag selects one link profile. Grouped executions include the
 // preceding N commands in the same group, each in a fresh session.
@@ -440,6 +442,9 @@ inline constexpr LiveOption options[] = {
 
     {"--prepare-image-workspace", LiveMode::prepare_image_workspace, Through::image_workspace},
     {"--execute-image-workspace", LiveMode::image_workspace, Through::image_workspace},
+
+    {"--prepare-image-inflate", LiveMode::prepare_image_inflate, Through::image_inflate},
+    {"--execute-image-inflate", LiveMode::image_inflate, Through::image_inflate},
 };
 
 static_assert([] {

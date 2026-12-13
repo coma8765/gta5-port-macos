@@ -115,7 +115,7 @@ class Session {
     services::GameIntent game_intent;
     bool returned_intent{};
     bool entered_main{};
-    unsigned main_services{};
+    unsigned main_services{}, repeated_fills{};
     bool entered_init{}, finished_init{};
     unsigned completed_ctors{}, completed_services{};
     Event run_dt_init(Event, std::span<const Trap>, const PreparedStartup&, std::stop_token);
@@ -177,6 +177,7 @@ public:
     std::optional<uint32_t> video_out_handle() const { return returned_video_handle; }
     bool game_intent_returned() const { return returned_intent; }
     bool main_entered() const { return entered_main; }
+    unsigned extra_fills() const { return repeated_fills; }
     unsigned main_returns() const { return main_services; }
     bool dt_init_entered() const { return entered_init; }
     bool dt_init_returned() const { return finished_init; }

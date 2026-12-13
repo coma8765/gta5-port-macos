@@ -89,6 +89,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         result.game_intent_returned = session.game_intent_returned();
         result.main_entered = session.main_entered();
         result.main_services = session.main_returns();
+        result.extra_fills = session.extra_fills();
         result.dt_init_entered = session.dt_init_entered();
         result.dt_init_returned = session.dt_init_returned();
         result.constructors_returned = session.constructors_returned();
