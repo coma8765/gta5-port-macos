@@ -43,6 +43,22 @@ Exit run(Engine& cpu, unsigned thread, uint64_t budget = 32, uint64_t stop = 0) 
     return cpu.run(thread, budget, std::chrono::steady_clock::now() + 1s, stop);
 }
 
+void expand_bytes() {
+    auto cpu = program({
+        0xc4, 0xe2, 0x79, 0x31, 0x46, 0xd4, // vpmovzxbd -44(%rsi), %xmm0
+        0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+    });
+    constexpr auto operand = data + page - 4;
+    cpu->write(operand, std::array<uint8_t, 4>{0x80, 0, 0xff, 7});
+    const auto id = cpu->create({.rip = code, .rdi = data, .rsi = operand + 44});
+    check(run(*cpu, id).reason == Reason::service &&
+          read(*cpu, data) == std::bit_cast<Ymm>(std::array<uint32_t, 8>{128, 0, 255, 7}),
+          "VPMOVZXBD source width or zero extension");
+    auto fault = run(*cpu, cpu->create({.rip = code, .rdi = data, .rsi = operand + 45}));
+    check(fault.reason == Reason::fault && fault.state.rip == code &&
+          fault.fault_address == operand + 1, "VPMOVZXBD cross-page fault");
+}
+
 void unpack_low() {
     // Intel SDM vol. 2, VMOVQ, VPUNPCKLDQ and VMOVLPS.
     auto cpu = program({
@@ -408,6 +424,7 @@ void unsupported() {
         check(result.reason == Reason::fault && result.detail == "invalid_instruction" &&
               result.state.rip == code, "reserved VEX encoding accepted");
     };
+    invalid({0xc4, 0xe2, 0x71, 0x31, 0x02, 0xcc}); // VPMOVZXBD reserved vvvv
     invalid({0xc5, 0xf6, 0x6f, 0x02, 0xcc});       // VMOVDQU reserved vvvv
     invalid({0xc4, 0xe1, 0x72, 0x7e, 0x02, 0xcc}); // VMOVQ reserved vvvv
     invalid({0xc4, 0xe1, 0x7e, 0x7e, 0x02, 0xcc}); // VMOVQ reserved L
@@ -416,6 +433,7 @@ void unsupported() {
 }
 
 int main() try {
+    expand_bytes();
     unpack_low();
     interleaved();
     displacements();

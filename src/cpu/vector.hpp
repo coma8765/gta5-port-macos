@@ -51,7 +51,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                           UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
                           UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
     enum class Kind { load, store, to_gpr, xor_bits, equal, add, maximum, shift_left, shift_right, and_not,
-                      broadcast, blend, from_gpr, insert, extract, shuffle, bit_and, subtract, unpack_low };
+                      broadcast, blend, from_gpr, insert, extract, shuffle, bit_and, subtract, unpack_low, expand_bytes };
     Kind kind;
     unsigned length = wide ? 32 : 16;
     if (map == 1 && ((pp == 2 && (opcode == 0x6f || opcode == 0x7f)) ||
@@ -83,6 +83,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                (opcode == 0x58 || (opcode == 0x18 && relative))) {
         if (lhs) return {};
         kind = Kind::broadcast; // VPBROADCASTD or RIP-relative VBROADCASTSS
+        length = 4;
+    } else if (map == 2 && pp == 1 && !wide && opcode == 0x31 && !direct) {
+        if (lhs) return {};
+        kind = Kind::expand_bytes; // VPMOVZXBD xmm, m32
         length = 4;
     } else if (map == 3 && pp == 1 && !w && !wide && direct && opcode == 0x4a) {
         kind = Kind::blend;
@@ -157,7 +161,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (store) return {next};
     }
     if (kind == Kind::broadcast) std::fill_n(value.begin(), 4, rhs[0]);
-    else if (kind == Kind::blend) {
+    else if (kind == Kind::expand_bytes) {
+        for (unsigned i = 0; i < 4; ++i) value[i] = (rhs[0] >> (8 * i)) & 255;
+    } else if (kind == Kind::blend) {
         // VBLENDVPS: imm8[7:4] names the mask, bit 31 selects each word.
         // Snapshot both inputs before committing a potentially aliased destination.
         Vector mask{};
