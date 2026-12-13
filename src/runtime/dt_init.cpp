@@ -839,8 +839,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             // A single runnable context needs no rotation during long guest
             // loops. All service traps, checkpoints and the absolute deadline
             // still apply. Never reset the session dispatch count.
-            if (runnable.size() != 1) throw std::runtime_error("invalid_batch_schedule");
-            quantum = 4096;
+            if (runnable.size() != 1 ||
+                (call.batch_after_return != 4096 && call.batch_after_return != 16384))
+                throw std::runtime_error("invalid_batch_schedule");
+            quantum = call.batch_after_return;
         }
     }
     if (!stopped(main.return_pc)) return event;
