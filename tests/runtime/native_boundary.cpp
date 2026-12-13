@@ -1184,8 +1184,9 @@ constexpr PlatformCall create_shader{Service::shader, shader_pc, 0x803e35, attri
 constexpr uint64_t post_label = extra + 0xbc0, post_output = extra + 0xbf0, post_base = 0x56660000;
 constexpr uint64_t small_record = extra + 0xb60, large_record = extra + 0xc40;
 constexpr char post_name[] = "fixture8_64KB";
-using ExtraGuards = std::array<uint8_t, 0xd60>;
-constexpr std::array<PlatformCall, 72> calls{{
+constexpr uint64_t frequency_pc = first + 138, status_output = extra + 0xd80;
+using ExtraGuards = std::array<uint8_t, status_output + 136 + 8 - extra>;
+constexpr std::array<PlatformCall, 74> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1258,6 +1259,8 @@ constexpr std::array<PlatformCall, 72> calls{{
     {Service::fill, fill_pc, 0x803fd5, attribute_rsp, extra + 0xc10, 0, 8},
     {Service::fill, fill_pc, 0x803ff5, attribute_rsp, large_record, 0, 264},
     {Service::copy, copy_pc, 0x804045, attribute_rsp, post_base, large_record, 264},
+    {Service::copy, copy_pc, 0x804065, attribute_rsp, post_base + 512, small_record, 40},
+    {Service::counter_frequency, frequency_pc, 0x804085, attribute_rsp, 0},
 }};
 
 unsigned returns(Mode mode) {
@@ -1346,6 +1349,7 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         std::copy(code_data.begin(), code_data.end(), guards.begin() + (code_source - extra));
         engine.write(compare_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.write(shader_pc + 1, std::array<uint8_t, 1>{0xc3});
+        engine.write(frequency_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.map(extra, 4096, 6);
         engine.write(extra, guards);
     }
@@ -1424,11 +1428,10 @@ void verify_shader_boundary(const Result& result, cpu::Engine& engine) {
     std::array<uint8_t, 2> jump{};
     engine.read(shader_thunk + 33 + displacement, jump);
     require(jump == std::array<uint8_t, 2>{0xff, 0x25}, "wrong shader PLT jump");
-    require(result.reason == "service_boundary" && result.exit.trap_pc == copy_pc &&
-            result.target == "Q3VBxCXhUHs#D#E" && result.target_identity->module == "libc.prx" &&
-            result.return_pc == 0x804065 && regs.rsp == attribute_rsp && regs.rax == post_base &&
-            regs.rdi == post_base + 512 && regs.rsi == small_record && regs.rdx == 40,
-            "wrong 40-byte copy boundary after shader creation");
+    require(result.reason == "unresolved_call" && result.exit.trap_pc == lazy &&
+            result.target == "rPo6tV8D9bM#J#K" && result.target_identity->module == "libSceSystemService.prx" &&
+            result.return_pc == 0x8040a5 && regs.rsp == attribute_rsp && regs.rax == 1596300209ULL &&
+            regs.rdi == status_output, "wrong deferred SystemService call after counter frequency");
 }
 
 void verify_post_shader(cpu::Engine& engine, ExtraGuards& expected) {
@@ -1438,13 +1441,15 @@ void verify_post_shader(cpu::Engine& engine, ExtraGuards& expected) {
     std::fill_n(expected.begin() + (small_record - extra), 64, 0);
     std::fill_n(expected.begin() + 0xc10, 8, 0);
     // Guest verifies zero endpoints and stamps them before copying the record.
-    std::array<uint8_t, 552> mapped{}, wanted{};
+    std::array<uint8_t, 560> mapped{}, wanted{};
     wanted[0] = 0x31;
     wanted[263] = 0x75;
     std::copy_n(wanted.begin(), 264, expected.begin() + (large_record - extra));
+    expected[small_record - extra + 39] = 0x61;
+    wanted[512 + 39] = 0x61;
     require(engine.gpu_readable(post_base, 65536) &&
             engine.memory().read(post_base, mapped) == cpu::CopyResult::ok && mapped == wanted,
-            "wrong mapped 264-byte record or untouched 40-byte destination");
+            "wrong mapped 264-byte or 40-byte record extent");
 }
 
 void verify_post_registration(const Result& result, cpu::Engine& engine) {
@@ -2160,6 +2165,9 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         if (direct_calls >= 3)
             options.native_dependencies.back().exports.push_back({"NcaWUxfMNIQ", loader::SymbolKind::function,
                                                                     direct::calls[2].trap_pc});
+        if (mode == Mode::surface_map)
+            options.native_dependencies.back().exports.push_back({"BNowx2l588E", loader::SymbolKind::function,
+                                                                    direct::frequency_pc});
         dialogs::add_dependencies(options, dialog_calls);
         saves::bind_services(save_calls, options);
         uds::add_dependency(uds_calls, options);
@@ -2182,12 +2190,14 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         if (direct_calls >= 9)
             options.native_dependencies.back().exports.push_back({"uJziRsODk1c", loader::SymbolKind::function,
                                                                     direct::calls[8].trap_pc});
+        options.native_dependencies.push_back({"libSceSystemService.prx", "libSceSystemService", "libSceSystemService",
+            0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
     }
     auto plan = loader::plan_typed("eboot.bin", read, options);
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 52 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 54 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
