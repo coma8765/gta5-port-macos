@@ -140,6 +140,8 @@ void relocate(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& st
             continue;
         require(id.kind == loader::SymbolKind::function && b.value == provider.address,
                 "unsupported_runtime_binding");
+        if (b.type == 6 && !b.addend && !b.deferred && b.decision == loader::BindingDecision::bound)
+            startup.function_slots.emplace(b.target, provider.address);
         auto [it, added] = targets.emplace(provider.address, &b);
         if (!added) {
             const auto& prior = it->second->selected->identity;
