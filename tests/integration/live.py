@@ -71,6 +71,7 @@ DEFERRED = {
     "--prepare-resource-lookups": 348,
     "--prepare-resource-allocation": 348,
     "--prepare-bulk-copy": 348,
+    "--prepare-resource-tables": 348,
 }
 
 

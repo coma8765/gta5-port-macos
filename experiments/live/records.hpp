@@ -17,6 +17,7 @@ inline constexpr uint64_t shader_code = shader_header + 65536;
 inline constexpr uint64_t resource_workspace = services::Heap::base + 0x11430;
 inline constexpr uint64_t resource_table = 0x2272580 + 680;
 inline constexpr uint64_t resource_bytes = 256 * 7048;
+inline constexpr uint64_t second_table = resource_table + 1806212;
 
 inline constexpr uint64_t input_address = shader_code + 65536;
 
@@ -323,6 +324,16 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
         if (through >= Through::bulk_copy)
             calls.push_back({Service::bulk_copy, user_trap + 10, bias + 0x428e, frame + 536,
                              bias + resource_table + 4, resource_workspace + 32, resource_bytes});
+        if (through >= Through::resource_tables) {
+            auto reset_index = [&](uint64_t table) {
+                calls.push_back({Service::fill, service_base + 2, bias + 0x42ff, frame + 536,
+                                 bias + table + resource_bytes + 4, 255, 1920});
+            };
+            reset_index(resource_table);
+            calls.push_back({Service::copy, user_trap + 10, bias + 0x428e, frame + 536,
+                             bias + second_table + 4, bias + 0x1168100 + 16, 6 * 7048});
+            reset_index(second_table);
+        }
     }
 }
 
@@ -419,6 +430,12 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::resource_tables:
+        return next("libc.prx", "gQX+4GDQjpM#D#E", 0x2252690, 0x100d60, frame + 72) &&
+               r.rdi == 4634048 && r.rax == allocation_trap &&
+               read(bias + 0x2272580 + 648, allocation_trap) &&
+               read(bias + 0x2252620, allocation_trap) &&
+               read(bias + resource_table, uint16_t{256}) && read(bias + second_table, uint16_t{6});
     case Through::bulk_copy: {
         const auto table = bias + resource_table;
         if (!next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x42ff, frame + 536) ||

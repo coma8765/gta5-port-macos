@@ -40,6 +40,9 @@ NSString *startupDescription(NSString *launchFlag) {
     if ([launchFlag isEqual:@"--execute-create-shader"]) return @"Verify the guest shader header and stop at the driver query.";
     if ([launchFlag isEqual:@"--execute-callback-table"]) return @"Check both callback tables and stop at the counter frequency request.";
     if ([launchFlag isEqual:@"--execute-frequency"]) return @"Verify the guest clock rate and stop at the system status request.";
+    if ([launchFlag isEqual:@"--execute-resource-fill"]) return @"Verify the foreground status and the guest resource fill.";
+    if ([launchFlag isEqual:@"--execute-resource-lookups"]) return @"Check the two resource callbacks and stop at the heap request.";
+    if ([launchFlag isEqual:@"--execute-bulk-copy"]) return @"Verify the 256-entry table copied from the session heap.";
     return @"Run to the selected startup boundary.";
 }
 

@@ -42,7 +42,10 @@ int main(int argc, char **argv) {
                             @"--prepare-register-buffers",
                             @"--prepare-create-shader",
                             @"--prepare-callback-table",
-                            @"--prepare-frequency"];
+                            @"--prepare-frequency",
+                            @"--prepare-resource-fill",
+                            @"--prepare-resource-lookups",
+                            @"--prepare-bulk-copy"];
         NSArray *launch = @[@"--execute", @"--execute-init-env", @"--execute-atexit", @"--execute-dt-init", @"--execute-main", @"--execute-game-intent", @"--execute-video-out", @"--execute-user-service", @"--execute-pad-init", @"--execute-initial-user", @"--execute-pad-open", @"--execute-pad-info", @"--execute-copy", @"--execute-sysmodule", @"--execute-ngs2-query", @"--execute-allocate", @"--execute-ngs2-create", @"--execute-sampler", @"--execute-submixer", @"--execute-voices",
                             @"--execute-outputs", @"--execute-threads", @"--execute-records", @"--execute-dialogs",
                             @"--execute-missing", @"--execute-registration", @"--execute-graphics", @"--execute-agc",
@@ -56,7 +59,10 @@ int main(int argc, char **argv) {
                             @"--execute-register-buffers",
                             @"--execute-create-shader",
                             @"--execute-callback-table",
-                            @"--execute-frequency"];
+                            @"--execute-frequency",
+                            @"--execute-resource-fill",
+                            @"--execute-resource-lookups",
+                            @"--execute-bulk-copy"];
         if (startupModes.size() != launch.count) return 1;
         for (size_t i = 0; i < startupModes.size(); ++i) {
             if (![prepare[i] isEqual:@(startupModes[i].prepare)] ||

@@ -48,4 +48,7 @@ inline constexpr std::array startupModes{
     StartupMode{"5D · Create shader", "--prepare-create-shader", "--execute-create-shader"},
     StartupMode{"5D · Register callbacks", "--prepare-callback-table", "--execute-callback-table"},
     StartupMode{"5D · Read clock frequency", "--prepare-frequency", "--execute-frequency"},
+    StartupMode{"5D · Check system status", "--prepare-resource-fill", "--execute-resource-fill"},
+    StartupMode{"5D · Look up resources", "--prepare-resource-lookups", "--execute-resource-lookups"},
+    StartupMode{"5D · Copy resource table", "--prepare-bulk-copy", "--execute-bulk-copy"},
 };
