@@ -273,6 +273,10 @@ profiles raise the single-context instruction quantum to 4,096 after
 resource allocation and the pixel profile raises it to 16,384 after
 pixel allocation. The five-second and 65,536-dispatch limits still apply.
 
+Select `--execute-texture-upload` to follow the guest into the graphics
+callback. It maps the texture, checks the 832-pixel pitch and compares
+each uploaded row and its padding before the source pixels are freed.
+
 These modes stop at a service boundary. They open no host audio device and
 present no frames. See the [static inventory](tools/inventory.md) for a
 reproducible list of the VideoOut profile's callable and deferred imports.
