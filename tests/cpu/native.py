@@ -57,6 +57,42 @@ def native_imports(data, intent, video, user, pad):
     return data
 
 
+def route_calls():
+    # Each destination comes from a handle returned by an earlier guest call.
+    # The reverb link must be established before playing the third submixer voice.
+    links = [(0x2000, 0x740), (0x2001, 0x740), (0x2002, 0x720),
+             (0x3000, 0x740), (0x2003, 0x750), (0x2004, 0x748)]
+    site = 0x7d0
+    code = []
+    for index, (producer, target) in enumerate(links):
+        route = 0x62000a20 + index * 32
+        code.append(f"""
+            mov {0x62000000 + target:#x}, %rcx
+            mov %rcx, {route + 16:#x}
+            mov ${producer:#x}, %edi
+            mov ${route:#x}, %esi
+            .org {site:#x}, 0x90
+            call VoiceControlXXX@PLT
+            test %eax, %eax
+            jne fail
+        """)
+        site += 0x30
+        if producer == 0x2002:
+            continue
+        play = 0x2002 if producer == 0x3000 else producer
+        code.append(f"""
+            mov ${play:#x}, %edi
+            mov $0x62000a00, %esi
+            mov $1, %edx
+            .org {site:#x}, 0x90
+            call VoiceRunXXXXXXX@PLT
+            test %eax, %eax
+            jne fail
+        """)
+        site += 0x30
+    return "".join(code)
+
+
 def make_native(root, llvm, libc=False, constructors=False, intent=False, video=False, user=False, pad=False):
     flags = []
     if libc:
@@ -491,11 +527,10 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             inc %r12d
             cmp $3, %r12d
             jb mastering_loop
-            mov 0x62000740, %rcx
-            mov %rcx, 0x62000a30
-            mov $0x2000, %edi
-            mov $0x62000a20, %esi
-            .org 0x7d0, 0x90
+            {route_calls()}
+            mov 0x62000740, %rdi
+            mov $0x62000ae0, %esi
+            .org 0x9e0, 0x90
             call VoiceControlXXX@PLT
         .endif
         .endif
