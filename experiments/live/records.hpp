@@ -342,21 +342,29 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
         if (through >= Through::application_storage)
             calls.push_back({Service::bulk_zero, service_base + 2, bias + 0x15f573, frame + 104,
                              application_storage, 0, 4634048});
-        if (through >= Through::operator_new)
-            calls.push_back({Service::operator_new, activate(Through::operator_new, 0x2253288, "fJnpuVVBbKk#D#E"),
-                             bias + 0x168259, frame - 88, 0, 0, 16});
-        if (through >= Through::thread_pad_construct)
-            calls.push_back({Service::thread_pad_construct,
-                             activate(Through::thread_pad_construct, 0x2253290, "dGYo9mE8K2A#D#E"),
-                             bias + 0x16831d, frame - 200, frame - 88});
-        if (through >= Through::thread_pad_launch)
-            calls.push_back({Service::thread_pad_launch,
-                             activate(Through::thread_pad_launch, 0x2253280, "xZqiZvmcp9k#D#E"),
-                             bias + 0x1681f8, frame - 120, frame - 88, frame + 416, bias + 0x168380});
-        if (through >= Through::thread_pad_release)
-            calls.push_back({Service::thread_pad_release,
-                             activate(Through::thread_pad_release, 0x2253298, "a-z7wxuYO2E#D#E"),
-                             bias + 0x1684a4, 0x68042000 - 104, frame - 88});
+        const unsigned workers = through >= Through::worker_group ? 16 : 1;
+        for (unsigned i = 0; i < workers; ++i) {
+            const uint64_t child_top = 0x68042000 + i * 0x50000;
+            if (through >= Through::operator_new)
+                calls.push_back({Service::operator_new, activate(Through::operator_new, 0x2253288, "fJnpuVVBbKk#D#E"),
+                                 bias + 0x168259, frame - 88, 0, 0, 16});
+            if (through >= Through::thread_pad_construct)
+                calls.push_back({Service::thread_pad_construct,
+                                 activate(Through::thread_pad_construct, 0x2253290, "dGYo9mE8K2A#D#E"),
+                                 bias + 0x16831d, frame - 200, frame - 88});
+            if (through >= Through::thread_pad_launch)
+                calls.push_back({Service::thread_pad_launch,
+                                 activate(Through::thread_pad_launch, 0x2253280, "xZqiZvmcp9k#D#E"),
+                                 bias + 0x1681f8, frame - 120, frame - 88, frame + 416, bias + 0x168380});
+            if (through >= Through::thread_pad_release)
+                calls.push_back({Service::thread_pad_release,
+                                 activate(Through::thread_pad_release, 0x2253298, "a-z7wxuYO2E#D#E"),
+                                 bias + 0x1684a4, child_top - 104, frame - 88});
+            if (through >= Through::thread_pad_destroy)
+                calls.push_back({Service::thread_pad_destroy,
+                                 activate(Through::thread_pad_destroy, 0x22532a0, "gjLRZgfb3i0#D#E"),
+                                 bias + 0x168604, frame - 184, frame - 88});
+        }
     }
 }
 
@@ -453,6 +461,22 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::worker_group:
+        for (unsigned i = 0; i < 16; ++i) {
+            const uint64_t tls = 0x68000000 + i * 0x50000;
+            const uint64_t payload = first_worker_data + i * 16;
+            if (!read(frame + 512 + 8 * i, tls) || !read(tls, tls) ||
+                !read(tls + 0x42000 - 72, payload) || !read(payload, uint32_t(i)) ||
+                !read(payload + 8, bias + 0x159540)) return false;
+        }
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x15f688, frame + 104) &&
+               r.rdi == application_storage + 2392336 && !r.rsi && r.rdx == 1694176 &&
+               read(frame + 428, uint32_t{16});
+    case Through::thread_pad_destroy:
+        return next("libc.prx", "fJnpuVVBbKk#D#E", 0x2253288, 0x168259, frame - 88) &&
+               r.rdi == 16 && r.fs == 0x60000000 &&
+               read(frame + 512, uint64_t{0x68000000}) && read(frame + 428, uint32_t{1}) &&
+               read(0x68042000 - 72, first_worker_data);
     case Through::thread_pad_release:
         return next("libc.prx", "gjLRZgfb3i0#D#E", 0x22532a0, 0x168604, frame - 184) &&
                r.rdi == frame - 88 && r.fs == 0x60000000 &&

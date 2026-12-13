@@ -54,7 +54,9 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      operator_new,
                      thread_pad_construct,
                      thread_pad_launch,
-                     thread_pad_release };
+                     thread_pad_release,
+                     thread_pad_destroy,
+                     worker_group };
 }
 
 enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
@@ -112,7 +114,9 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_operator_new, operator_new,
                       prepare_thread_pad, thread_pad_construct,
                       prepare_worker_start, thread_pad_launch,
-                      prepare_worker_release, thread_pad_release , count };
+                      prepare_worker_release, thread_pad_release,
+                      prepare_worker_parent, thread_pad_destroy,
+                      prepare_worker_group, worker_group , count };
 
 // A CLI flag selects one link profile. Grouped executions include the
 // preceding N commands in the same group, each in a fresh session.
@@ -405,6 +409,12 @@ inline constexpr LiveOption options[] = {
 
     {"--prepare-worker-release", LiveMode::prepare_worker_release, Through::thread_pad_release},
     {"--execute-worker-release", LiveMode::thread_pad_release, Through::thread_pad_release},
+
+    {"--prepare-worker-parent", LiveMode::prepare_worker_parent, Through::thread_pad_destroy},
+    {"--execute-worker-parent", LiveMode::thread_pad_destroy, Through::thread_pad_destroy},
+
+    {"--prepare-worker-group", LiveMode::prepare_worker_group, Through::worker_group},
+    {"--execute-worker-group", LiveMode::worker_group, Through::worker_group},
 };
 
 static_assert([] {
