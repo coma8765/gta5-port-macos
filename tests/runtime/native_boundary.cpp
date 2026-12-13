@@ -2,6 +2,7 @@
 #include "runtime/generated_startup.hpp"
 #include "runtime/native_startup.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <fstream>
@@ -17,6 +18,8 @@ constexpr uint64_t fill_pc = first + 32, scratch = 0x62000000;
 constexpr uint64_t intent_pc = first + 40, params = scratch + 64;
 constexpr uint64_t video_pc = first + 42, handle = scratch + 0x80, priority = scratch + 0x88;
 constexpr uint64_t user_pc = first + 44;
+constexpr uint64_t pad_init_pc = first + 46, initial_user_pc = first + 48, pad_open_pc = first + 50;
+constexpr uint64_t user_output = scratch + 0x90;
 constexpr uint64_t callbacks = first + 4096, lazy = 0x71000000;
 
 void require(bool ok, const char* reason) {
@@ -42,12 +45,16 @@ enum class Mode {
     constructors, wrong_target, constructor_budget, main_fills, wrong_fill,
     intent, null_intent, intent_budget, bad_reserved, wrong_intent_site,
     video, bad_video, wrong_video_site, video_budget,
-    user, bad_priority, wrong_user_site, user_budget
+    user, bad_priority, wrong_user_site, user_budget,
+    pad, wrong_pad_site, wrong_user_output, protected_output, bad_pad_config, pad_budget
 };
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const bool user = mode == Mode::user || mode == Mode::bad_priority ||
+    const bool pad = mode == Mode::pad || mode == Mode::wrong_pad_site ||
+                     mode == Mode::wrong_user_output || mode == Mode::protected_output ||
+                     mode == Mode::bad_pad_config || mode == Mode::pad_budget;
+    const bool user = pad || mode == Mode::user || mode == Mode::bad_priority ||
                       mode == Mode::wrong_user_site || mode == Mode::user_budget;
     const bool video = user || mode == Mode::video || mode == Mode::bad_video ||
                        mode == Mode::wrong_video_site || mode == Mode::video_budget;
@@ -90,14 +97,22 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     }
     if (user) {
         options.native_dependencies.back().exports.push_back({"j3YMu1MVNNo", loader::SymbolKind::function, user_pc});
+        if (pad)
+            options.native_dependencies.back().exports.push_back({"CdWp0oHWGr0", loader::SymbolKind::function,
+                                                                    initial_user_pc});
         options.native_dependencies.push_back({"libScePad.prx", "libScePad", "libScePad",
             0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
+    }
+    if (pad) {
+        options.native_dependencies.back().exports = {
+            {"hv1luiJrqQM", loader::SymbolKind::function, pad_init_pc},
+            {"xk0AcarP3V4", loader::SymbolKind::function, pad_open_pc}};
     }
     auto plan = loader::plan_typed("eboot.bin", read, options);
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 10 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -219,6 +234,17 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         startup.main_call->user_service = UserServiceCall{user_pc, 0x8021b5, 0x7ffeff88};
         if (mode == Mode::wrong_user_site) ++startup.main_call->user_service->return_pc;
     }
+    if (pad) {
+        for (auto pc : {pad_init_pc, initial_user_pc, pad_open_pc})
+            engine->write(pc + 1, std::array<uint8_t, 1>{0xc3});
+        engine->write(user_output, std::bit_cast<std::array<uint8_t, 8>>(0xa5a5a5a5a5a5a5a5ull));
+        const auto output = mode == Mode::protected_output ? 0x802000 : user_output;
+        auto& calls = startup.main_call->calls;
+        calls = {{Service::pad_init, pad_init_pc, 0x8021d5, 0x7ffeff88, 0},
+                 {Service::initial_user, initial_user_pc, 0x8021ea, 0x7ffeff88, output},
+                 {Service::pad_open, pad_open_pc, 0x802215, 0x7ffeff88, 0}};
+        if (mode == Mode::wrong_pad_site) ++calls.front().return_pc;
+    }
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -231,7 +257,39 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
             const auto& regs = result.exit.state;
             require(result.main_entered && result.game_intent_returned && regs.rsp == 0x7ffeff88,
                     "wrong VideoOut frame");
-            if (user) {
+            if (pad) {
+                const bool initialized = mode != Mode::wrong_pad_site;
+                const bool queried = mode == Mode::pad || mode == Mode::pad_budget || mode == Mode::bad_pad_config;
+                const bool opened = mode == Mode::pad;
+                require(result.user_service_priority == 700 && result.pad_initialized == initialized &&
+                        result.main_services == unsigned(6 + initialized + queried + opened) &&
+                        word(user_output) == (queried ? 0xa5a5a5a500000001ull : 0xa5a5a5a5a5a5a5a5ull),
+                        "wrong platform state or user output extent");
+                if (opened) {
+                    require(result.initial_user == 1 && result.pad_handle == 1 &&
+                            result.exit.reason == cpu::Reason::service && result.reason == "unresolved_call" &&
+                            result.target == "gjP9-KQzoUk#M#N" && result.target_identity &&
+                            result.target_identity->module == "libScePad.prx" && result.return_pc == 0x802235 &&
+                            result.exit.trap_pc == lazy && regs.rip == lazy + 1 &&
+                            regs.rax == 1 && regs.rdi == 1 && regs.rsi == scratch + 0x100,
+                            "wrong controller information boundary");
+                } else {
+                    const auto pc = !initialized ? pad_init_pc : queried ? pad_open_pc : initial_user_pc;
+                    require(!result.pad_handle && regs.rip == pc + 1 &&
+                            word(regs.rsp) == (!initialized ? 0x8021d5 : queried ? 0x802215 : 0x8021ea),
+                            "wrong rejected platform frame");
+                    if (mode == Mode::pad_budget) {
+                        require(result.exit.reason == cpu::Reason::cancelled && result.reason == "dispatch_limit" &&
+                                result.dispatches == limits.max_dispatches, "pad budget reset");
+                    } else {
+                        const auto reason = mode == Mode::bad_pad_config ? "unsupported_pad_configuration" :
+                                            mode == Mode::protected_output ? "initial_user_write_denied" :
+                                                                             "invalid_platform_call";
+                        require(result.exit.reason == cpu::Reason::fault && result.exit.trap_pc == pc &&
+                                result.reason == reason, "wrong platform rejection");
+                    }
+                }
+            } else if (user) {
                 const bool returned = mode == Mode::user;
                 const auto expected = mode == Mode::bad_priority ? 701 : 700;
                 require(result.video_out_handle == 1 && word(handle) == 1 &&
@@ -420,6 +478,24 @@ int main(int argc, char** argv) try {
     if (argc != 2 && argc != 3) return 2;
     std::ifstream input(argv[1], std::ios::binary);
     const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(input), {}};
+    if (argc == 3 && std::string_view(argv[2]) == "--pad") {
+        check(bytes, Mode::pad);
+        check(bytes, Mode::wrong_pad_site);
+        auto bad = bytes;
+        ++bad.at(0x11e1); // Change the guest output address without changing the verified site.
+        check(bad, Mode::wrong_user_output);
+        bad = bytes;
+        const auto text = std::bit_cast<std::array<uint8_t, 4>>(uint32_t{0x802000});
+        std::copy(text.begin(), text.end(), bad.begin() + 0x11e1);
+        check(bad, Mode::protected_output);
+        bad = bytes;
+        bad.at(0x120e) = 0xff; // INC ECX in the padding before PadOpen.
+        bad.at(0x120f) = 0xc1;
+        const auto at_call = check(bad, Mode::bad_pad_config);
+        check(bytes, Mode::pad_budget, {.max_dispatches = at_call});
+        check(bytes, Mode::pad);
+        return 0;
+    }
     if (argc == 3 && std::string_view(argv[2]) == "--user") {
         check(bytes, Mode::user);
         auto bad = bytes;

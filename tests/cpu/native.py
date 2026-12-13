@@ -36,12 +36,15 @@ def native_imports(data, intent, video, user):
                         (b"GameIntentXXXXX", b"m87BHxt-H60#L#M"),
                         (b"VideoOpenXXXXXX", b"Up36PTk687E#K#L"),
                         (b"UserInitializeX", b"j3YMu1MVNNo#E#F"),
-                        (b"PadInitXXXXXXXX", b"hv1luiJrqQM#M#N")):
+                        (b"PadInitXXXXXXXX", b"hv1luiJrqQM#M#N"),
+                        (b"InitialUserXXXX", b"CdWp0oHWGr0#E#F"),
+                        (b"PadOpenXXXXXXXX", b"xk0AcarP3V4#M#N"),
+                        (b"ControllerInfoX", b"gjP9-KQzoUk#M#N")):
         data = data.replace(symbol, nid)
     return data
 
 
-def make_native(root, llvm, libc=False, constructors=False, intent=False, video=False, user=False):
+def make_native(root, llvm, libc=False, constructors=False, intent=False, video=False, user=False, pad=False):
     flags = []
     if libc:
         deps = ("libc.prx", "libc", "spare")
@@ -209,6 +212,29 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             jne fail
             .org 0x1d0, 0x90
             call PadInitXXXXXXXX@PLT
+        .if {int(pad)}
+            test %eax, %eax
+            jne fail
+            .org 0x1e0, 0x90
+            mov $0x62000090, %edi
+            call InitialUserXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov 0x62000090, %edi
+            cmp $1, %edi
+            jne fail
+            xor %esi, %esi
+            xor %edx, %edx
+            xor %ecx, %ecx
+            .org 0x210, 0x90
+            call PadOpenXXXXXXXX@PLT
+            cmp $1, %eax
+            jne fail
+            mov %eax, %edi
+            mov $0x62000100, %esi
+            .org 0x230, 0x90
+            call ControllerInfoX@PLT
+        .endif
         .endif
         .endif
             ud2
@@ -252,4 +278,8 @@ if __name__ == "__main__":
         if status == 0 and libc:
             make_native(root, Path(sys.argv[2]), libc=True, constructors=True, intent=True, video=True, user=True)
             status = subprocess.call([*command, "--user"])
+        if status == 0 and libc:
+            make_native(root, Path(sys.argv[2]), libc=True, constructors=True, intent=True,
+                        video=True, user=True, pad=True)
+            status = subprocess.call([*command, "--pad"])
         sys.exit(status)
