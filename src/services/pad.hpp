@@ -11,6 +11,9 @@ namespace ps5::services {
 inline constexpr auto pad_init_nid = "hv1luiJrqQM";
 inline constexpr auto pad_open_nid = "xk0AcarP3V4";
 inline constexpr auto pad_controller_information_nid = "gjP9-KQzoUk";
+inline constexpr auto pad_read_nid = "q1cHNfGycLI";
+inline constexpr auto pad_set_light_bar_nid = "RR4novUEENY";
+inline constexpr auto pad_set_vibration_nid = "yFVnOdGxvZY";
 
 inline bool pad_init_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX &&
@@ -25,6 +28,21 @@ inline bool pad_open_binding(const loader::Binding& binding, uint64_t trap) {
 inline bool pad_controller_information_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX &&
            runtime_function_binding(binding, trap, "libScePad.prx", pad_controller_information_nid);
+}
+
+inline bool pad_read_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libScePad.prx", pad_read_nid);
+}
+
+inline bool pad_set_light_bar_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libScePad.prx", pad_set_light_bar_nid);
+}
+
+inline bool pad_set_vibration_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libScePad.prx", pad_set_vibration_nid);
 }
 
 // One offline controller per session. Signature and success convention:
@@ -75,7 +93,73 @@ public:
         return 0;
     }
 
+    struct Input {
+        uint32_t buttons{};
+        uint8_t left_x{128}, left_y{128}, right_x{128}, right_y{128}, l2{}, r2{};
+        uint64_t timestamp{};
+    };
+
+    // Called synchronously between guest slices. This model samples the
+    // most recent input only, without queued transitions or motion sensors.
+    void set_input(uint64_t handle, Input input) {
+        require_controller(handle);
+        input_ = input;
+    }
+
+    // scePadRead returns a record count. The 120-byte PadData layout
+    // follows the same two public sources as PadControllerInformation.
+    uint32_t read(cpu::GuestMemory& memory, uint64_t handle, uint64_t address, uint64_t count) const {
+        require_controller(handle);
+        if (!count || count > 64) throw std::runtime_error("unsupported_pad_count");
+        std::array<uint8_t, 120> data{};
+        std::memcpy(data.data(), &input_.buttons, 4);
+        data[4] = input_.left_x;
+        data[5] = input_.left_y;
+        data[6] = input_.right_x;
+        data[7] = input_.right_y;
+        data[8] = input_.l2;
+        data[9] = input_.r2;
+        constexpr float orientation_w = 1.0f;
+        std::memcpy(data.data() + 24, &orientation_w, 4);
+        data[76] = 1; // connected
+        std::memcpy(data.data() + 80, &input_.timestamp, 8);
+        data[104] = 1; // connection count
+        write(memory, address, data);
+        return 1;
+    }
+
+    // Virtual device outputs only. PadLightBarParam in AnyPS5
+    // SceTypes.hpp contains RGB. Ignore any trailing host ABI padding.
+    struct Outputs {
+        std::array<uint8_t, 3> rgb{};
+        std::array<uint8_t, 2> motors{}; // large, small
+    };
+
+    const Outputs& outputs() const { return outputs_; }
+
+    uint32_t set_light_bar(cpu::GuestMemory& memory, uint64_t handle, uint64_t address) {
+        require_controller(handle);
+        outputs_.rgb = parameter<3>(memory, address);
+        return 0;
+    }
+
+    uint32_t set_vibration(cpu::GuestMemory& memory, uint64_t handle, uint64_t address) {
+        require_controller(handle);
+        outputs_.motors = parameter<2>(memory, address);
+        return 0;
+    }
+
 private:
+    template<size_t N>
+    static std::array<uint8_t, N> parameter(cpu::GuestMemory& memory, uint64_t address) {
+        std::array<uint8_t, N> bytes{};
+        if (!address || memory.read(address, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("pad_parameter_unreadable");
+        return bytes;
+    }
+
+    Input input_{};
+    Outputs outputs_{};
     static_assert(std::endian::native == std::endian::little && sizeof(float) == 4);
 
     void require_controller(uint64_t handle) const {
