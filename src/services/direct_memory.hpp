@@ -73,7 +73,10 @@ class DirectMemory {
 
 public:
     static constexpr uint64_t base = 0x52000000;
-    static constexpr uint64_t capacity = 64 * 1024 * 1024;
+    // Reserve enough offset space for two 4K color targets plus command
+    // storage. The backing is allocated only on a supported request.
+    static constexpr uint64_t capacity = 128 * 1024 * 1024;
+    static_assert(base + capacity <= 0x60000000);
 
     uint32_t allocate(cpu::GuestMemory& memory, uint64_t size, uint64_t alignment,
                       uint64_t type, uint64_t output) {
