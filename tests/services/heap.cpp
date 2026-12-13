@@ -104,6 +104,32 @@ void check_operator_new() {
     reject(1);
 }
 
+void check_contains() {
+    Heap heap;
+    const Heap& view = heap;
+    require(!view.contains(Heap::base, 1), "unused heap range");
+    const auto first = heap.malloc(32);
+    const auto adjacent = heap.operator_new(17);
+    const auto empty = heap.malloc(0);
+    require(view.contains(first, 32) && view.contains(first + 7, 25) &&
+            view.contains(adjacent, 17) && view.contains(adjacent + 16, 1), "live span rejected");
+    require(!view.contains(first, 0) && !view.contains(first - 1, 2) &&
+            !view.contains(first + 31, 2) && !view.contains(first, 49), "crossed live boundary");
+    require(!view.contains(adjacent, 18) && !view.contains(adjacent + 17, 1) &&
+            !view.contains(empty, 1), "exposed allocation padding");
+    require(!view.contains(UINT64_MAX - 1, 4) && !view.contains(first + 1, UINT64_MAX),
+            "accepted wrapping span");
+    heap.free(adjacent);
+    require(!view.contains(adjacent, 1) && view.contains(first, 32), "freed span retained");
+    require(heap.malloc(1) == adjacent && view.contains(adjacent, 1) &&
+            !view.contains(adjacent, 2), "stale extent after reuse");
+    heap.free(first);
+    heap.free(adjacent);
+    heap.free(empty);
+    require(heap.malloc(Heap::capacity) == Heap::base && view.contains(Heap::base, Heap::capacity),
+            "padding lost on free");
+}
+
 void check_bounds() {
     Heap heap;
     require(Heap::base == 0x50000000 && Heap::capacity == 16 * 1024 * 1024, "guest heap layout");
@@ -132,5 +158,6 @@ int main() {
     check_binding("fJnpuVVBbKk#D#E", operator_new_binding, free_binding);
     check_operator_new();
     check_first_fit();
+    check_contains();
     check_bounds();
 }
