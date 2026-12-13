@@ -79,7 +79,8 @@ enum class Mode {
     first_record_fill, first_record_copy, second_record_fill, second_record_copy, default_owner,
     max_name_length, second_allocate, second_label, second_map,
     repeat_owner, repeat_length, wrong_repeat_output,
-    first_surface_fill, second_surface_fill, wrong_surface_length
+    first_surface_fill, second_surface_fill, wrong_surface_length,
+    nested_surface_fill, surface_map
 };
 
 namespace submixer {
@@ -1094,7 +1095,10 @@ constexpr uint64_t second_output = scratch + 0x1a90, second_base = 0x52400000, s
 constexpr char second_name[] = "fixture1_64KB";
 constexpr uint64_t surface = scratch + 0x1ac0, surface_size = 848;
 constexpr uint64_t nested_rsp = 0x7ffeff88 - 0x800, nested_surface = nested_rsp + 24;
-constexpr std::array<PlatformCall, 16> calls{{
+constexpr uint64_t third_physical = scratch + 0x1e30, third_label = scratch + 0x1e50;
+constexpr uint64_t third_output = scratch + 0x1e80, third_base = 0x52410000, third_size = 510 * alignment;
+constexpr char third_name[] = "fixture2_32640KB";
+constexpr std::array<PlatformCall, 20> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1111,6 +1115,10 @@ constexpr std::array<PlatformCall, 16> calls{{
     {Service::max_name_length, first + 128, 0x803415, 0x7ffeff88, scratch + 0x1ab0, 0, 0, length_tail},
     {Service::fill, fill_pc, 0x803455, 0x7ffeff88, surface, 0, surface_size},
     {Service::fill, fill_pc, 0x8034a5, 0x7ffeff88, surface, 0, surface_size},
+    {Service::fill, fill_pc, 0x8034d5, nested_rsp, nested_surface, 0, surface_size},
+    {Service::direct_allocate, first + 120, 0x803515, nested_rsp, third_physical, alignment, third_size},
+    {Service::direct_label, first + 122, 0x803555, nested_rsp, third_label, format, 32},
+    {Service::direct_map, first + 124, 0x803595, nested_rsp, third_output, alignment, third_size, third_label},
 }};
 
 unsigned returns(Mode mode) {
@@ -1133,6 +1141,9 @@ unsigned returns(Mode mode) {
     case Mode::first_surface_fill:
     case Mode::wrong_surface_length: return 15;
     case Mode::second_surface_fill: return 16;
+    case Mode::nested_surface_fill: return 17;
+    // Run the large allocation, label and mapping in a single session.
+    case Mode::surface_map: return 20;
     default: return 0;
     }
 }
@@ -1164,9 +1175,51 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         engine.write(surface - 8, record);
         engine.write(nested_surface - 8, record);
     }
+    if (count >= 17) {
+        std::array<uint8_t, 104> third;
+        third.fill(0xa5);
+        std::fill_n(third.begin() + 88, 8, 0);
+        engine.write(third_physical - 8, third);
+    }
     for (unsigned i = 0; i < std::min(count, 9u); ++i)
         if (i < 3 || i >= 7) engine.write(calls[i].trap_pc + 1, std::array<uint8_t, 1>{0xc3});
     sites.insert(sites.end(), calls.begin(), calls.begin() + count);
+}
+
+void verify_surface_map(Mode mode, const Result& result, cpu::Engine& engine) {
+    const auto& regs = result.exit.state;
+    auto& memory = engine.memory();
+    const bool mapped = mode == Mode::surface_map;
+    std::array<uint8_t, 104> expected, actual{};
+    expected.fill(0xa5);
+    std::fill_n(expected.begin() + 88, 8, 0);
+    if (mapped) {
+        const auto offset = std::bit_cast<std::array<uint8_t, 8>>(size + second_size);
+        const auto address = std::bit_cast<std::array<uint8_t, 8>>(third_base);
+        std::copy(offset.begin(), offset.end(), expected.begin() + 8);
+        std::copy_n(third_name, sizeof(third_name), expected.begin() + 40);
+        std::copy(address.begin(), address.end(), expected.begin() + 88);
+    }
+    require(memory.read(third_physical - 8, actual) == cpu::CopyResult::ok && actual == expected,
+            "wrong third allocation, label, map address or guard");
+    require(regs.rsp == nested_rsp && engine.gpu_readable(third_base, third_size) == mapped &&
+            !engine.gpu_readable(third_base, third_size + 1), "wrong third GPU extent or stack frame");
+    if (!mapped) {
+        require(result.exit.trap_pc == calls[17].trap_pc && result.return_pc == calls[17].return_pc &&
+                result.target == "B+vc2AO2Zrc#C#D" && result.target_identity->module == "libkernel.prx" &&
+                regs.rax == nested_surface && regs.rdi == third_size && regs.rsi == alignment &&
+                regs.rdx == 12 && regs.rcx == third_physical, "wrong third allocation arguments");
+        return;
+    }
+    std::array<uint8_t, 1> byte{};
+    require(memory.read(third_base, byte) == cpu::CopyResult::ok && byte[0] == 0x85 &&
+            memory.read(third_base + third_size - 1, byte) == cpu::CopyResult::ok && byte[0] == 0x96 &&
+            memory.read(third_base + third_size, byte) == cpu::CopyResult::unmapped,
+            "wrong surface memory bounds or guest writes");
+    require(result.exit.trap_pc == fill_pc && result.return_pc == 0x8035e5 &&
+            result.target == "8zTFvBIAIN8#D#E" && result.target_identity->module == "libc.prx" &&
+            !regs.rax && regs.rdi == scratch + 0x1e90 && !regs.rsi && regs.rdx == 32,
+            "wrong memset after surface map");
 }
 
 void verify_surface(Mode mode, const Result& result, cpu::GuestMemory& memory) {
@@ -1174,8 +1227,9 @@ void verify_surface(Mode mode, const Result& result, cpu::GuestMemory& memory) {
     const auto count = returns(mode);
     std::array<uint8_t, surface_size + 16> expected, actual{};
     expected.fill(0xa5);
+    if (count >= 17) std::fill_n(expected.begin() + 8, surface_size, 0);
     require(memory.read(nested_surface - 8, actual) == cpu::CopyResult::ok && actual == expected,
-            "nested record changed before its memset");
+            "wrong nested record or guard");
     if (count >= 15) std::fill_n(expected.begin() + 8, surface_size, 0);
     if (count == 15) {
         // Guest checks both zeroes before dirtying the endpoints again.
@@ -1184,6 +1238,7 @@ void verify_surface(Mode mode, const Result& result, cpu::GuestMemory& memory) {
     }
     require(memory.read(surface - 8, actual) == cpu::CopyResult::ok && actual == expected,
             "wrong surface record or guard after memset");
+    if (count >= 17) return;
     const bool nested = count == 16;
     require(result.exit.trap_pc == fill_pc && regs.rip == fill_pc + 1 &&
             regs.rsp == (nested ? nested_rsp : 0x7ffeff88) &&
@@ -1265,11 +1320,13 @@ void verify_second(Mode mode, const Result& result, cpu::Engine& engine) {
                 memory.read(regs.rsp + 8, slot) == cpu::CopyResult::ok &&
                 std::bit_cast<uint64_t>(slot) == second_label, "wrong second map request");
     } else {
-        if (count >= 14) verify_surface(mode, result, memory);
-        else verify_repeat(mode, result);
+        if (count >= 14) {
+            verify_surface(mode, result, memory);
+            if (count >= 17) verify_surface_map(mode, result, engine);
+        } else verify_repeat(mode, result);
         std::array<uint8_t, 1> byte{};
         require(engine.gpu_readable(second_base, second_size) &&
-                !engine.gpu_readable(second_base, second_size + 1) &&
+                engine.gpu_readable(second_base, second_size + 1) == (count >= 20) &&
                 memory.read(second_base, byte) == cpu::CopyResult::ok && byte[0] == 0x63 &&
                 memory.read(second_base + second_size - 1, byte) == cpu::CopyResult::ok && byte[0] == 0x74,
                 "wrong second direct map permissions or writes");
@@ -2030,7 +2087,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                 word(scratch) == (both ? 0x2211 : 0x11), "wrong constructor order or service count");
         if (video) {
             const auto& regs = result.exit.state;
-            const auto expected_rsp = mode == Mode::second_surface_fill ? direct::nested_rsp : 0x7ffeff88;
+            const auto expected_rsp = direct_calls >= 16 ? direct::nested_rsp : 0x7ffeff88;
             require(result.main_entered && result.game_intent_returned && regs.rsp == expected_rsp,
                     "wrong VideoOut frame");
             if (pad) {
@@ -2458,6 +2515,8 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::first_surface_fill);
         check(bytes, Mode::wrong_surface_length);
         check(bytes, Mode::second_surface_fill);
+        check(bytes, Mode::nested_surface_fill);
+        check(bytes, Mode::surface_map);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);
