@@ -1571,7 +1571,15 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             cmp $0x50011430, %rax
             jne fail
             movb $0x53, (%rax)
+            movb $0x72, 2317024(%rax)
             movb $0x97, 4634047(%rax)
+            mov %rax, %rdi
+            xor %esi, %esi
+            mov -8(%rbp), %rdx
+            .org 0x28a0, 0x90
+            call FillServiceXXXX@PLT
+            cmp callback_result(%rip), %rax
+            jne fail
             mov -16(%rbp), %rax
             leave
             ret
