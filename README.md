@@ -192,6 +192,22 @@ On return, expect `user_service_priority` equal to 700, six `main_services`
 returns and a verified unresolved call to `scePadInit`. The offline service
 does not sign in a user or change the host scheduling priority.
 
+The next offline modes share one startup deadline and dispatch budget per run.
+Use `build/ps5_live "$SOURCE" --execute-pad-open` to reach the virtual controller.
+Replace `--execute-` with `--prepare-` for a read-only check of any row.
+
+| Mode | Last modeled operation | Expected next call |
+| --- | --- | --- |
+| `--execute-pad-init` | Initialize the session controller service | `sceUserServiceGetInitialUser` |
+| `--execute-initial-user` | Write offline user ID 1 | `scePadOpen` |
+| `--execute-pad-open` | Open the standard virtual port for user 1 | `scePadGetControllerInformation` |
+| `--execute-pad-info` | Write 28 bytes of controller capabilities | `memcpy` |
+| `--execute-copy` | Copy 152 bytes of guest callbacks | `sceSysmoduleLoadModule` |
+
+These modes stop at a service boundary. They open no host audio device and
+present no frames. See the [static inventory](tools/inventory.md) for a
+reproducible list of the VideoOut profile's callable and deferred imports.
+
 Generated tests exercise shared relocation and dispatch through dependency
 constructors, TLS and entry. Run `ctest --test-dir build -R 'runtime[.](bounded|gate|startup|native|traps|live)' -V`.
 The [5C notes](docs/plan/ps5-macos-platform/STEP5C.md) explain the narrower
