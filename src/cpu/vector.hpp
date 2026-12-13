@@ -51,7 +51,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                           UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
                           UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
     enum class Kind { load, store, to_gpr, xor_bits, equal, add, maximum, shift_left, shift_right, and_not,
-                      broadcast, from_gpr, insert, extract, shuffle, bit_and, subtract, unpack_low };
+                      broadcast, blend, from_gpr, insert, extract, shuffle, bit_and, subtract, unpack_low };
     Kind kind;
     unsigned length = wide ? 32 : 16;
     if (map == 1 && ((pp == 2 && (opcode == 0x6f || opcode == 0x7f)) ||
@@ -79,10 +79,13 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (lhs || wide) return {};
         kind = direct ? Kind::from_gpr : Kind::load;
         length = 4;
-    } else if (map == 2 && pp == 1 && opcode == 0x58 && !direct && !w && !wide) {
+    } else if (map == 2 && pp == 1 && !w && !wide &&
+               (opcode == 0x58 || (opcode == 0x18 && relative))) {
         if (lhs) return {};
-        kind = Kind::broadcast;
+        kind = Kind::broadcast; // VPBROADCASTD or RIP-relative VBROADCASTSS
         length = 4;
+    } else if (map == 3 && pp == 1 && !w && !wide && direct && opcode == 0x4a) {
+        kind = Kind::blend;
     } else if (map == 3 && pp == 1 && !w && !wide && direct && (opcode == 0x22 || opcode == 0x16)) {
         if (opcode == 0x16 && lhs) return {};
         kind = opcode == 0x22 ? Kind::insert : Kind::extract;
@@ -110,7 +113,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else return delegate;
 
     const unsigned displacement = relative || mod == 2 ? 4 : mod == 1 ? 1 : 0;
-    const bool immediate = kind == Kind::insert || kind == Kind::extract || kind == Kind::shuffle;
+    const bool immediate = kind == Kind::insert || kind == Kind::extract ||
+                           kind == Kind::shuffle || kind == Kind::blend;
     const unsigned size = prefix + 2 + displacement + immediate;
     // Invalid translations may first report just the prefix and opcode.
     // Let the invalid-instruction path fetch the full operand exactly once.
@@ -153,7 +157,15 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (store) return {next};
     }
     if (kind == Kind::broadcast) std::fill_n(value.begin(), 4, rhs[0]);
-    else if (kind == Kind::shuffle) {
+    else if (kind == Kind::blend) {
+        // VBLENDVPS: imm8[7:4] names the mask, bit 31 selects each word.
+        // Snapshot both inputs before committing a potentially aliased destination.
+        Vector mask{};
+        if (!read(UC_X86_REG_XMM0 + (selector >> 4), mask) ||
+            !read(UC_X86_REG_XMM0 + lhs, value)) return {};
+        for (unsigned i = 0; i < 4; ++i)
+            if (mask[i] >> 31) value[i] = rhs[i];
+    } else if (kind == Kind::shuffle) {
         for (unsigned i = 0; i < 4; ++i) value[i] = rhs[(selector >> (i * 2)) & 3];
     } else if (kind == Kind::load) value = rhs;
     else {
