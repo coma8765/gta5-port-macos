@@ -201,7 +201,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const unsigned extra = pad + initial + opened + info + copy + module + query + create +
                            sampler + sampler_create + rack_info + voice + control + run +
                            std::ranges::count_if(adapters, [&](const Adapter& a) {
-                               return a.since > Through::voice_run && a.since <= through;
+                               return a.since > Through::voice_run && a.since <= through && a.since != Through::reader_free;
                            });
     const bool user = through >= Through::user_service;
     const bool video = through >= Through::video_out;
@@ -240,7 +240,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     prep.check();
     relocate(*engine, plan, startup, std::array<uint64_t, 2>{object, guard});
     prep.check();
-    verify_eager_backing(plan, startup, allocate);
+    verify_eager_backing(plan, startup, allocate, through >= Through::reader_free);
     if (through >= Through::agc_defaults) services::Defaults::map(*engine);
     if (allocate) engine->map(services::Heap::base, services::Heap::capacity, 6);
     for (const auto& [pc, binding] : startup.targets) {
@@ -477,7 +477,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             result.voice_playing == run && (master || result.voice_controls == (voices ? 5u + setup_reverb + parameters : unsigned(control))) &&
             result.submixer_queried == mix_query && result.submixer_handle.has_value() == mix_create &&
             result.sampler_queried == sampler && result.sampler_handle.has_value() == sampler_create &&
-            result.allocation.has_value() == allocate && result.ngs2_handle.has_value() == create &&
+            result.allocation.has_value() == (allocate && through != Through::reader_free) && result.ngs2_handle.has_value() == create &&
             result.ngs2_loaded == module && result.ngs2_queried == query &&
             result.pad_info_returned == info && result.copied == copy &&
             result.pad_initialized == pad && result.initial_user.has_value() == initial &&
