@@ -63,7 +63,11 @@ def native_imports(data, intent, video, user, pad):
                         (b"StringCopyXXXXX", b"SfQIZcqvvms#D#E"),
                         (b"SaveDataInitXXX", b"TywrFKCoLGY#N#O"),
                         (b"CommonInitXXXXX", b"uoUpLGNkygk#O#P"),
-                        (b"SaveDialogInitX", b"s9e3+YpRnzw#P#Q")):
+                        (b"SaveDialogInitX", b"s9e3+YpRnzw#P#Q"),
+                        (b"SaveMountXXXXXX", b"ZP4e7rlzOUk#N#O"),
+                        (b"PathFormatXXXXX", b"eLdDw6l0-bU#D#E"),
+                        (b"SaveStatXXXXXXX", b"eV9wAD2riIA#C#D"),
+                        (b"SaveUnmountXXXX", b"uW4vfTwMQVo#N#O")):
         data = data.replace(symbol, nid)
     return data
 
@@ -673,10 +677,51 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             call SaveDialogInitX@PLT
             test %eax, %eax
             jne fail
-            mov $0x62000fc0, %edi
+            mov $0x62001100, %edi
+            xor %esi, %esi
+            mov $80, %edx
+            .org 0xcd0, 0x90
+            call FillServiceXXXX@PLT
+            cmp $0x62001100, %rax
+            jne fail
+            mov 0x62000fa0, %ecx
+            mov %ecx, (%rax)
+            movq $0x62000f40, 8(%rax)
+            movl $48, 16(%rax)
+            movl $1, 32(%rax)
+            movl $-1, 40(%rax)
+            mov %rax, %rdi
+            mov $0x62001200, %esi
+            .org 0xd40, 0x90
+            call SaveMountXXXXXX@PLT
+            cmp $0x809f0008, %eax
+            jne fail
+            mov $0x62001300, %edi
+            mov $64, %esi
+            mov $0x62001280, %edx
+            mov $0x62001200, %ecx
+            mov $0x62000f40, %r8d
+            xor %eax, %eax
+            .org 0xd80, 0x90
+            call PathFormatXXXXX@PLT
+            cmp $8, %eax
+            jne fail
+            mov $0x62001300, %edi
+            mov $0x62001400, %esi
+            .org 0xdb0, 0x90
+            call SaveStatXXXXXXX@PLT
+            cmp $0x80020002, %eax
+            jne fail
+            xor %edi, %edi
+            mov $0x62001200, %esi
+            .org 0xde0, 0x90
+            call SaveUnmountXXXX@PLT
+            cmp $0x809f0004, %eax
+            jne fail
+            mov $0x62001500, %edi
             xor %esi, %esi
             mov $32, %edx
-            .org 0xcd0, 0x90
+            .org 0xe10, 0x90
             call FillServiceXXXX@PLT
         .endif
         .endif

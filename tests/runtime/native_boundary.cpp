@@ -69,7 +69,8 @@ enum class Mode {
     first_master_setup, master_setups, first_output, first_master_play, all_outputs,
     attr_init, attr_stack, thread_create, attr_destroy,
     record_fill, record_copy, second_fill, strlcpy,
-    dialog_load, second_user, save_data, common_dialog, save_dialog
+    dialog_load, second_user, save_data, common_dialog, save_dialog,
+    mount_fill, save_mount, format_path, save_stat, save_unmount
 };
 
 namespace submixer {
@@ -810,7 +811,7 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 }
 
 namespace dialogs {
-constexpr uint64_t second_user = scratch + 0xfa0, destination = scratch + 0xfc0;
+constexpr uint64_t second_user = scratch + 0xfa0, destination = scratch + 0x1100;
 constexpr std::array<PlatformCall, 5> calls{{
     {Service::sysmodule, sysmodule_pc, 0x802c25, 0x7ffeff88, 160},
     {Service::initial_user, initial_user_pc, 0x802c45, 0x7ffeff88, second_user},
@@ -876,8 +877,8 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
     } else if (mode == Mode::save_dialog) {
         require(result.reason == "service_boundary" && result.target == "8zTFvBIAIN8#D#E" &&
                 result.target_identity->module == "libc.prx" && result.exit.trap_pc == fill_pc &&
-                result.return_pc == 0x802cd5 && regs.rdi == destination && regs.rsi == 0 && regs.rdx == 32,
-                "wrong synthetic memset after SaveDataDialog");
+                result.return_pc == 0x802cd5 && regs.rdi == destination && regs.rsi == 0 && regs.rdx == 80,
+                "wrong mount record memset after SaveDataDialog");
     } else {
         constexpr std::array nids{"TywrFKCoLGY#N#O", "uoUpLGNkygk#O#P", "s9e3+YpRnzw#P#Q"};
         constexpr std::array modules{"libSceSaveData.native.prx", "libSceCommonDialog.prx",
@@ -890,7 +891,99 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 }
 }
 
+namespace saves {
+constexpr uint64_t input = dialogs::destination, point = scratch + 0x1200, format = scratch + 0x1280;
+constexpr uint64_t path = scratch + 0x1300, stat_output = scratch + 0x1400, next = scratch + 0x1500;
+constexpr std::array<PlatformCall, 5> calls{{
+    {Service::fill, fill_pc, 0x802cd5, 0x7ffeff88, input, 0, 80},
+    {Service::save_mount, first + 92, 0x802d45, 0x7ffeff88, point, input},
+    {Service::format, first + 94, 0x802d85, 0x7ffeff88, path, format, 64, point},
+    {Service::save_stat, first + 96, 0x802db5, 0x7ffeff88, stat_output, path},
+    {Service::save_unmount, first + 98, 0x802de5, 0x7ffeff88, point},
+}};
+constexpr std::array names{"ZP4e7rlzOUk", "eLdDw6l0-bU", "eV9wAD2riIA", "uW4vfTwMQVo"};
+constexpr std::array modules{"libSceSaveData.native.prx", "libc.prx", "libkernel.prx", "libSceSaveData.native.prx"};
+constexpr std::array suffixes{"#N#O", "#D#E", "#C#D", "#N#O"};
+
+unsigned returns(Mode mode) {
+    switch (mode) {
+    case Mode::mount_fill: return 1;
+    case Mode::save_mount: return 2;
+    case Mode::format_path: return 3;
+    case Mode::save_stat: return 4;
+    case Mode::save_unmount: return 5;
+    default: return 0;
+    }
+}
+
+void bind_services(unsigned count, loader::LinkOptions& options) {
+    for (unsigned i = 1; i < count; ++i) {
+        auto& deps = options.native_dependencies;
+        auto it = std::find_if(deps.begin(), deps.end(), [&](const auto& dep) {
+            return dep.dependency == modules[i - 1];
+        });
+        require(it != deps.end(), "missing save fixture provider");
+        it->exports.push_back({names[i - 1], loader::SymbolKind::function, calls[i].trap_pc});
+    }
+}
+
+constexpr auto initial_bytes() {
+    std::array<uint8_t, next + 40 - (input - 8)> bytes;
+    bytes.fill(0xa5);
+    constexpr std::array<uint8_t, 6> pattern{'%', 's', '/', '%', 's', 0};
+    std::copy(pattern.begin(), pattern.end(), bytes.begin() + (format - input + 8));
+    bytes[point - input + 8] = 0; // empty mount point, all other output bytes guarded
+    return bytes;
+}
+
+void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sites) {
+    engine.write(input - 8, initial_bytes());
+    for (unsigned i = 0; i < count; ++i) {
+        if (i) engine.write(calls[i].trap_pc + 1, std::array<uint8_t, 1>{0xc3});
+        sites.push_back(calls[i]);
+    }
+}
+
+void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    auto expected = initial_bytes();
+    constexpr std::array<uint64_t, 10> fields{1, records::destination, 48, 0, 1, UINT32_MAX, 0, 0, 0, 0};
+    constexpr auto request = std::bit_cast<std::array<uint8_t, 80>>(fields);
+    std::copy(request.begin(), request.end(), expected.begin() + 8);
+    if (returns(mode) >= 3) {
+        constexpr std::array<uint8_t, 9> formatted{'/', 'f', 'i', 'x', 't', 'u', 'r', 'e', 0};
+        std::copy(formatted.begin(), formatted.end(), expected.begin() + (path - input + 8));
+    }
+    decltype(expected) actual{};
+    require(result.save_dialog_initialized && memory.read(input - 8, actual) == cpu::CopyResult::ok &&
+            expected == actual, "incorrect mount request, formatted path or unexpected guest write");
+    const auto& regs = result.exit.state;
+    require(result.exit.reason == cpu::Reason::service && result.target_identity &&
+            regs.rip == result.exit.trap_pc + 1, "wrong save filesystem service frame");
+    if (mode == Mode::save_unmount) {
+        require(result.reason == "service_boundary" && result.target == "8zTFvBIAIN8#D#E" &&
+                result.target_identity->module == "libc.prx" && result.exit.trap_pc == fill_pc &&
+                result.return_pc == 0x802e15 && regs.rax == 0x809f0004 && regs.rdi == next &&
+                regs.rsi == 0 && regs.rdx == 32, "wrong memset boundary after missing save");
+        return;
+    }
+    const auto index = returns(mode) - 1;
+    require(result.reason == "unresolved_call" && result.target == std::string(names[index]) + suffixes[index] &&
+            result.target_identity->module == modules[index] && result.exit.trap_pc == lazy &&
+            result.return_pc == calls[index + 1].return_pc, "wrong deferred save call");
+    if (mode == Mode::mount_fill)
+        require(regs.rax == input && regs.rdi == input && regs.rsi == point, "wrong mount input");
+    else if (mode == Mode::save_mount)
+        require(regs.rax == 0 && regs.rdi == path && regs.rsi == 64 && regs.rdx == format &&
+                regs.rcx == point && regs.r8 == records::destination, "wrong snprintf arguments");
+    else if (mode == Mode::format_path)
+        require(regs.rax == 8 && regs.rdi == path && regs.rsi == stat_output, "wrong stat arguments");
+    else
+        require(regs.rax == 0x80020002 && regs.rdi == 0 && regs.rsi == point, "wrong unmount arguments");
+}
+}
+
 void verify_sampler(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    if (saves::returns(mode)) return saves::verify(mode, result, memory);
     if (dialogs::returns(mode)) return dialogs::verify(mode, result, memory);
     if (records::returns(mode)) return records::verify(mode, result, memory);
     if (threading::returns(mode)) return threading::verify(mode, result, memory);
@@ -1020,9 +1113,10 @@ void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const auto dialog_calls = dialogs::returns(mode);
+    const auto save_calls = saves::returns(mode);
+    const auto dialog_calls = dialogs::returns(save_calls ? Mode::save_dialog : mode);
     const auto record_mode = dialog_calls ? Mode::strlcpy : mode;
-    const auto record_calls = records::returns(record_mode) + dialog_calls;
+    const auto record_calls = records::returns(record_mode) + dialog_calls + save_calls;
     const auto thread_calls = threading::returns(record_calls ? Mode::attr_destroy : mode);
     const auto output_mode = thread_calls ? Mode::all_outputs : mode;
     const auto output_calls = outputs::returns(output_mode) + thread_calls + record_calls;
@@ -1142,12 +1236,13 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
             0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
         threading::bind_services(thread_calls, options.native_dependencies.back());
         dialogs::add_dependencies(options, dialog_calls);
+        saves::bind_services(save_calls, options);
     }
     auto plan = loader::plan_typed("eboot.bin", read, options);
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 29 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 33 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -1236,7 +1331,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (constructors) {
         // Fixed .org offsets in the extended fixture. The PLT lives on a
         // separate executable page above the constructor bodies.
-        engine->map(scratch, 4096, 6);
+        engine->map(scratch, pad ? 8192 : 4096, 6);
         engine->write(fill_pc + 1, std::array<uint8_t, 1>{0xc3});
         auto& init = *startup.dt_init;
         init.indirect_call = 0x802090;
@@ -1359,6 +1454,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (thread_calls) threading::prepare(thread_calls, *engine, startup.main_call->calls);
     if (record_calls) records::prepare(record_mode, *engine, startup.main_call->calls);
     if (dialog_calls) dialogs::prepare(dialog_calls, *engine, startup.main_call->calls);
+    if (save_calls) saves::prepare(save_calls, *engine, startup.main_call->calls);
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -1755,6 +1851,11 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::save_data);
         check(bytes, Mode::common_dialog);
         check(bytes, Mode::save_dialog);
+        check(bytes, Mode::mount_fill);
+        check(bytes, Mode::save_mount);
+        check(bytes, Mode::format_path);
+        check(bytes, Mode::save_stat);
+        check(bytes, Mode::save_unmount);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);
