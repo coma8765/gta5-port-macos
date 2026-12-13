@@ -21,6 +21,11 @@ void check_binding(std::string symbol, auto accept, auto other) {
     b.decision = loader::BindingDecision::bound;
     require(accept(b, trap) && !other(b, trap), "wrong heap service");
     require(!accept(b, trap + 1), "wrong trap");
+    for (auto overload : {"ryUxD-60bKM#D#E", "3yxLpdKD0RA#D#E"}) {
+        auto different = b;
+        different.symbol = different.required.identifier = different.selected->identity.identifier = overload;
+        require(!accept(different, trap), "accepted nothrow or aligned new");
+    }
     b.deferred = true;
     require(!accept(b, trap), "deferred binding");
     b.deferred = false;
@@ -70,6 +75,35 @@ void check_first_fit() {
     reject_free(heap, second);
 }
 
+void check_operator_new() {
+    Heap heap;
+    auto reject = [&](uint64_t size) {
+        try {
+            heap.operator_new(size);
+        } catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) != "operator_new_exhausted") throw;
+            return;
+        }
+        throw std::runtime_error("throwing new returned on exhaustion");
+    };
+    reject(UINT64_MAX);
+    reject(Heap::capacity + 1);
+    const auto block = heap.malloc(17);
+    const auto object = heap.operator_new(16);
+    const auto empty = heap.operator_new(0);
+    require(block == Heap::base && object == block + 32 && empty == object + Heap::alignment,
+            "operator new did not share the aligned session heap");
+    const auto tail = heap.operator_new(Heap::capacity - 64);
+    require(tail == empty + Heap::alignment && !heap.malloc(1), "operator new extent");
+    reject(1);
+    reject(0);
+    Heap other;
+    require(other.operator_new(16) == Heap::base, "shared operator new state");
+    heap.free(object);
+    require(heap.operator_new(16) == object, "operator new did not reuse released storage");
+    reject(1);
+}
+
 void check_bounds() {
     Heap heap;
     require(Heap::base == 0x50000000 && Heap::capacity == 16 * 1024 * 1024, "guest heap layout");
@@ -94,6 +128,9 @@ void check_bounds() {
 int main() {
     check_binding("gQX+4GDQjpM#D#E", malloc_binding, free_binding);
     check_binding("tIhsqj0qsFE#D#E", free_binding, malloc_binding);
+    check_binding("fJnpuVVBbKk#D#E", operator_new_binding, malloc_binding);
+    check_binding("fJnpuVVBbKk#D#E", operator_new_binding, free_binding);
+    check_operator_new();
     check_first_fit();
     check_bounds();
 }
