@@ -80,7 +80,8 @@ enum class Mode {
     max_name_length, second_allocate, second_label, second_map,
     repeat_owner, repeat_length, wrong_repeat_output,
     first_surface_fill, second_surface_fill, wrong_surface_length,
-    nested_surface_fill, surface_map, wrong_buffer_count, wrong_shader_thunk, wrong_fill_byte, wrong_callback_slot
+    nested_surface_fill, surface_map, wrong_buffer_count, wrong_shader_thunk, wrong_fill_byte, wrong_callback_slot,
+    wrong_child_entry
 };
 
 namespace submixer {
@@ -1194,9 +1195,12 @@ constexpr uint64_t thread_vtable = 0x804900, child_entry = 0x804920;
 constexpr uint64_t launch_pc = first + 154, child_fs = 0x68000000, child_stack = 0x68002000;
 constexpr uint64_t child_rsp = 0x68042000 - 8, release_rsp = child_rsp - 16, release_return = 0x804935;
 constexpr uint64_t parent_marker = extra + 0xed0, release_pc = first + 156;
-constexpr uint64_t child_self = thread_pad + 88;
+constexpr uint64_t child_self = thread_pad + 88, destroy_pc = first + 158;
+constexpr PlatformCall construct_call{Service::thread_pad_construct, construct_pc, 0x804135, attribute_rsp, thread_pad};
+constexpr PlatformCall launch_call{Service::thread_pad_launch, launch_pc, 0x804185, attribute_rsp,
+                                   thread_pad, thread_output, child_entry};
 using ExtraGuards = std::array<uint8_t, child_self + 16 - extra>;
-constexpr std::array<PlatformCall, 80> calls{{
+constexpr std::array<PlatformCall, 81> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1274,9 +1278,9 @@ constexpr std::array<PlatformCall, 80> calls{{
     status_call,
     byte_fill,
     {Service::operator_new, new_pc, 0x804105, attribute_rsp, 0, 0, 16},
-    {Service::thread_pad_construct, construct_pc, 0x804135, attribute_rsp, thread_pad},
-    {Service::thread_pad_launch, launch_pc, 0x804185, attribute_rsp, thread_pad, thread_output, child_entry},
+    construct_call, launch_call,
     {Service::thread_pad_release, release_pc, release_return, release_rsp, thread_pad},
+    {Service::thread_pad_destroy, destroy_pc, 0x8041b5, attribute_rsp, thread_pad},
 }};
 
 unsigned returns(Mode mode) {
@@ -1301,6 +1305,7 @@ unsigned returns(Mode mode) {
     case Mode::second_surface_fill: return 16;
     case Mode::wrong_shader_thunk:
     case Mode::wrong_callback_slot:
+    case Mode::wrong_child_entry:
     case Mode::nested_surface_fill: return 17;
     case Mode::wrong_fill_byte: return 17 + 1; // Take status, then reject the fill.
     // Skip the two large allocations. Only the setter and clear return.
@@ -1387,6 +1392,7 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         engine.write(construct_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.write(launch_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.write(release_pc + 1, std::array<uint8_t, 1>{0xc3});
+        engine.write(destroy_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.write(status_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.map(extra, 4096, 6);
         engine.write(extra, guards);
@@ -1517,13 +1523,13 @@ void verify_shader_boundary(const Result& result, cpu::Engine& engine) {
     std::array<uint8_t, 1> end{};
     require(result.allocation == allocated && engine.memory().read(allocated + 15, end) == cpu::CopyResult::ok &&
             end[0] == 0x29, "wrong scalar new result or inaccessible object");
-    require(result.reason == "unresolved_call" && result.exit.trap_pc == lazy &&
-            result.target == "gjLRZgfb3i0#D#E" && result.target_identity->module == "libc.prx" &&
-            result.return_pc == 0x8041b5 && regs.rsp == attribute_rsp && regs.rdi == thread_pad &&
-            regs.fs == 0x60000000, "wrong parent thread pad destructor boundary");
+    require(result.reason == "service_boundary" && result.exit.trap_pc == new_pc &&
+            result.target == "fJnpuVVBbKk#D#E" && result.target_identity->module == "libc.prx" &&
+            result.return_pc == 0x8041f5 && regs.rsp == attribute_rsp && regs.rdi == 16 &&
+            regs.fs == 0x60000000, "wrong allocation boundary after thread pad destruction");
     std::array<uint8_t, 8> frame{};
     require(engine.memory().read(attribute_rsp, frame) == cpu::CopyResult::ok &&
-            std::bit_cast<uint64_t>(frame) == result.return_pc, "missing parent destructor frame");
+            std::bit_cast<uint64_t>(frame) == result.return_pc, "missing parent allocation frame");
 }
 
 void verify_bad_fill(const Result& result, cpu::GuestMemory& memory) {
@@ -1556,7 +1562,30 @@ void verify_post_shader(cpu::Engine& engine, ExtraGuards& expected) {
             "wrong mapped 264-byte or 40-byte record extent");
 }
 
-void verify_thread_pad(cpu::GuestMemory& memory, ExtraGuards& expected) {
+void prepare_bad_entry(cpu::Engine& engine, std::vector<PlatformCall>& sites) {
+    // Bypass the large allocations and enter the same constructor and launch.
+    engine.write(bad_group, std::array<uint8_t, 1>{5});
+    engine.map(extra, 4096, 6);
+    ExtraGuards guards;
+    guards.fill(0xa5);
+    engine.write(extra, guards);
+    engine.write(construct_pc + 1, std::array<uint8_t, 1>{0xc3});
+    engine.write(launch_pc + 1, std::array<uint8_t, 1>{0xc3});
+    auto wrong = launch_call;
+    wrong.length = release_return; // Valid executable address but not vtable[0].
+    sites.push_back(construct_call);
+    sites.push_back(wrong);
+}
+
+void verify_bad_entry(const Result& result, cpu::Engine& engine) {
+    auto& memory = engine.memory();
+    const auto& regs = result.exit.state;
+    std::array<uint8_t, 48> actual{}, guard;
+    guard.fill(0xa5);
+    require(result.exit.reason == cpu::Reason::fault && result.reason == "thread_pad_invalid_entry" &&
+            result.exit.trap_pc == launch_pc && regs.rdi == thread_pad && regs.rsi == thread_output &&
+            memory.read(thread_output - 8, actual) == cpu::CopyResult::ok && actual == guard &&
+            !engine.gpu_readable(third_base, 1), "mismatched entry published a child or changed its guards");
     std::array<uint8_t, 16> tokens{};
     require(memory.read(thread_pad + 8, tokens) == cpu::CopyResult::ok,
             "unreadable thread synchronization fields");
@@ -1564,10 +1593,13 @@ void verify_thread_pad(cpu::GuestMemory& memory, ExtraGuards& expected) {
     constexpr uint64_t untouched = 0xa5a5a5a5a5a5a5a5ULL;
     require(condition && mutex && condition != mutex && condition != untouched && mutex != untouched,
             "missing thread synchronization tokens");
+}
+
+void verify_thread_pad(cpu::GuestMemory& memory, ExtraGuards& expected) {
     const auto vptr = std::bit_cast<std::array<uint8_t, 8>>(thread_vtable);
     auto object = expected.begin() + (thread_pad - extra);
     std::copy(vptr.begin(), vptr.end(), object);
-    std::copy(tokens.begin(), tokens.end(), object + 8);
+    std::fill_n(object + 8, 16, 0);
     object[24] = 1;
     // Both RETs completed, but the child must park before its first
     // post-release instruction can change the marker at parent_marker + 1.
@@ -2175,7 +2207,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     const auto dialog_calls = dialogs::returns(save_calls ? Mode::save_dialog : mode);
     const auto record_mode = dialog_calls ? Mode::strlcpy : mode;
     const auto record_calls = records::returns(record_mode) + dialog_calls + save_calls + uds_calls +
-                              protection_calls + direct_calls + (mode == Mode::surface_map ? 2 : 0);
+                              protection_calls + direct_calls + (mode == Mode::surface_map ? 2 : 0) +
+                              (mode == Mode::wrong_child_entry ? 1 : 0);
     const auto thread_calls = threading::returns(record_calls ? Mode::attr_destroy : mode);
     const auto output_mode = thread_calls ? Mode::all_outputs : mode;
     const auto output_calls = outputs::returns(output_mode) + thread_calls + record_calls;
@@ -2229,9 +2262,12 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (mode == Mode::surface_map) {
         libc.exports.push_back({"Ovb2dSJOAuE", loader::SymbolKind::function, direct::compare_pc});
         libc.exports.push_back({"fJnpuVVBbKk", loader::SymbolKind::function, direct::new_pc});
+        libc.exports.push_back({"a-z7wxuYO2E", loader::SymbolKind::function, direct::release_pc});
+        libc.exports.push_back({"gjLRZgfb3i0", loader::SymbolKind::function, direct::destroy_pc});
+    }
+    if (mode == Mode::surface_map || mode == Mode::wrong_child_entry) {
         libc.exports.push_back({"dGYo9mE8K2A", loader::SymbolKind::function, direct::construct_pc});
         libc.exports.push_back({"xZqiZvmcp9k", loader::SymbolKind::function, direct::launch_pc});
-        libc.exports.push_back({"a-z7wxuYO2E", loader::SymbolKind::function, direct::release_pc});
     }
     if (direct_calls >= 2)
         libc.exports.push_back({"xEszJVGpybs", loader::SymbolKind::function, direct::calls[1].trap_pc});
@@ -2602,6 +2638,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
             sites.insert(fill + 1, {*callback, direct::callback_zero});
         }
     }
+    if (mode == Mode::wrong_child_entry) direct::prepare_bad_entry(*engine, startup.main_call->calls);
     if (mode == Mode::wrong_shader_thunk) direct::prepare_bad_thunk(*engine, startup.main_call->calls);
     if (mode == Mode::wrong_repeat_output || mode == Mode::wrong_surface_length) {
         auto rejected = direct::calls[direct_calls];
@@ -2621,7 +2658,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         if (video) {
             const auto& regs = result.exit.state;
             const bool outer_frame = mode == Mode::surface_map || mode == Mode::wrong_buffer_count ||
-                                     mode == Mode::wrong_shader_thunk || mode == Mode::wrong_fill_byte;
+                                     mode == Mode::wrong_shader_thunk || mode == Mode::wrong_fill_byte ||
+                                     mode == Mode::wrong_child_entry;
             const auto expected_rsp = mode == Mode::wrong_callback_slot ? direct::callback_rsp :
                                       outer_frame ? direct::attribute_rsp :
                                       direct_calls >= 16 ? direct::nested_rsp : 0x7ffeff88;
@@ -2671,6 +2709,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                                 actual == expected, "wrong memcpy extent or contents");
                         if (sysmodule) {
                             if (mode == Mode::wrong_callback_slot) direct::verify_surface(mode, result, engine->memory());
+                            else if (mode == Mode::wrong_child_entry) direct::verify_bad_entry(result, *engine);
                             else if (mode == Mode::wrong_fill_byte) direct::verify_bad_fill(result, engine->memory());
                             else if (mode == Mode::wrong_shader_thunk) direct::verify_bad_thunk(result, *engine);
                             else if (mode == Mode::wrong_buffer_count) direct::verify_bad_group(result, *engine);
@@ -3061,6 +3100,7 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::wrong_shader_thunk);
         check(bytes, Mode::wrong_fill_byte);
         check(bytes, Mode::wrong_callback_slot);
+        check(bytes, Mode::wrong_child_entry);
         check(bytes, Mode::surface_map);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
