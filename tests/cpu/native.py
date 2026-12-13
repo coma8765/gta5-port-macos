@@ -96,6 +96,7 @@ def native_imports(data, intent, video, user, pad):
                         (b"PadReleaseXXXXX", b"a-z7wxuYO2E#D#E"),
                         (b"PadDestroyXXXXX", b"gjLRZgfb3i0#D#E"),
                         (b"FreeServiceXXXX", b"tIhsqj0qsFE#D#E"),
+                        (b"ReallocServiceX", b"Y7aJ1uydPMo#D#E"),
                         (b"HideSplashXXXXX", b"Vo5V8KAwCmk#J#K")):
         data = data.replace(symbol, nid)
     return data
@@ -1686,6 +1687,14 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             jne fail
             movb $0x37, (%rax)
             movb $0x59, 15(%rax)
+            xor %edi, %edi
+            mov $112888, %esi
+            .org 0x2a50, 0x90
+            call ReallocServiceX@PLT
+            cmp $0x5047ca10, %rax
+            jne fail
+            movb $0x62, (%rax)
+            movb $0x94, 112887(%rax)
             jmp next_allocation
         .endif
         .data
