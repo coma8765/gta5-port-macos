@@ -26,7 +26,9 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      max_name_length,
                      sync_allocate, sync_label, sync_map,
                      sync_owner, sync_limit,
-                     layout_clear, layout_reset };
+                     layout_clear, layout_reset,
+                     surface_size, surface_allocate,
+                     surface_label, surface_map };
 }
 
 enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
@@ -56,7 +58,9 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_name_limit, max_name_length,
                       prepare_sync_buffer, sync_allocate, sync_label, sync_map,
                       prepare_sync_registration, sync_owner, sync_limit,
-                      prepare_surface_layout, layout_clear, layout_reset , count };
+                      prepare_surface_layout, layout_clear, layout_reset,
+                      prepare_surface_allocate, surface_size, surface_allocate,
+                      prepare_surface_map, surface_label, surface_map , count };
 
 // A CLI flag selects one link profile. Grouped executions include the
 // preceding N commands in the same group, each in a fresh session.
@@ -251,6 +255,14 @@ inline constexpr LiveOption options[] = {
     {"--prepare-surface-layout", LiveMode::prepare_surface_layout, Through::layout_reset},
     {"--execute-layout-clear", LiveMode::layout_clear, Through::layout_clear},
     {"--execute-surface-layout", LiveMode::layout_reset, Through::layout_reset, 1},
+
+    {"--prepare-surface-allocate", LiveMode::prepare_surface_allocate, Through::surface_allocate},
+    {"--execute-surface-size", LiveMode::surface_size, Through::surface_size},
+    {"--execute-surface-allocate", LiveMode::surface_allocate, Through::surface_allocate, 1},
+
+    {"--prepare-surface-map", LiveMode::prepare_surface_map, Through::surface_map},
+    {"--execute-surface-label", LiveMode::surface_label, Through::surface_label},
+    {"--execute-surface-map", LiveMode::surface_map, Through::surface_map, 1},
 };
 
 static_assert([] {

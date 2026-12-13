@@ -3,6 +3,10 @@
 #include "mastering.hpp"
 
 namespace ps5::runtime::live_profile {
+// The expected extent includes 17 complete rows of 128-pixel tiles.
+inline constexpr uint64_t surface_size = 30 * 17 * 65536;
+inline constexpr uint64_t first_color_offset = 4194304 + 65536;
+
 inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t bias,
                     uint64_t frame, auto activate) {
     const auto save = bias + 0x2d77670;
@@ -149,6 +153,17 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
         calls.push_back({Service::fill, service_base + 2, bias + 0x2e604, frame - 2024, frame - 2000, 0, 848});
     if (through >= Through::layout_reset)
         calls.push_back({Service::fill, service_base + 2, bias + 0x47fb3, frame - 2392, frame - 2000, 0, 848});
+    if (through >= Through::surface_size)
+        calls.push_back({Service::fill, service_base + 2, bias + 0x47fb3, frame - 2616, frame - 2024, 0, 848});
+    if (through >= Through::surface_allocate)
+        calls.push_back({Service::direct_allocate, user_trap + 76, bias + 0x1a105, allocation - 136,
+                         allocation - 56, 65536, surface_size});
+    if (through >= Through::surface_label)
+        calls.push_back({Service::direct_label, user_trap + 78, bias + 0x1a14f, allocation - 136,
+                         allocation - 48, bias + 0x21f1df1, 32});
+    if (through >= Through::surface_map)
+        calls.push_back({Service::direct_map, user_trap + 80, bias + 0x1a173, allocation - 136,
+                         allocation - 64, 65536, surface_size, allocation - 48});
 }
 
 inline bool verify_records(cpu::Engine& engine, const Result& result, Through through,
@@ -235,6 +250,26 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::surface_size:
+        return next("libkernel.prx", "B+vc2AO2Zrc#C#D", 0x2252770, 0x1a105, frame - 1064) &&
+               r.rdi == surface_size && r.rsi == 65536 && r.rdx == 12 && r.rcx == frame - 984 &&
+               read(frame - 496, surface_size);
+    case Through::surface_allocate:
+        return next("libc.prx", "xEszJVGpybs#D#E", 0x2252778, 0x1a14f, frame - 1064) &&
+               r.rdi == frame - 976 && r.rsi == 32 && r.rdx == bias + 0x21f1df1 &&
+               r.rcx == 2 && r.r8 == surface_size / 1024 && !(r.rax & 255) &&
+               read(frame - 984, first_color_offset);
+    case Through::surface_label:
+        return next("libkernel.prx", "NcaWUxfMNIQ#C#D", 0x2252780, 0x1a173, frame - 1064) &&
+               r.rdi == frame - 992 && r.rsi == surface_size && r.rdx == 50 && !r.rcx &&
+               r.r8 == first_color_offset && r.r9 == 65536 && read(r.rsp + 8, frame - 976) &&
+               read(r.rdi, uint64_t{});
+    case Through::surface_map: {
+        constexpr uint64_t address = services::DirectMemory::base + first_color_offset;
+        return next("libSceAgcDriver.prx", "F0ZXt5q0ZTA#A#B", 0x2252a78, 0x30e14, frame - 1192) &&
+               r.rdi == frame - 996 && read(frame - 760, address) && engine.gpu_readable(address, surface_size) &&
+               read(graphics + 1336, uint32_t(address >> 8));
+    }
     case Through::layout_clear:
         return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x47fb3, frame - 2392) &&
                r.rdi == frame - 2000 && !r.rsi && r.rdx == 848 && read(r.rdi, std::array<uint8_t, 848>{});

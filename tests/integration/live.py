@@ -50,6 +50,8 @@ DEFERRED = {
     "--prepare-sync-buffer": 354,
     "--prepare-sync-registration": 354,
     "--prepare-surface-layout": 354,
+    "--prepare-surface-allocate": 354,
+    "--prepare-surface-map": 354,
 }
 
 
