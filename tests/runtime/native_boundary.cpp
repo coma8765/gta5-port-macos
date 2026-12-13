@@ -59,10 +59,117 @@ enum class Mode {
     copy, wrong_copy_source, wrong_copy_length, protected_copy,
     sysmodule, bad_sysmodule_id, ngs2_query, bad_ngs2_options, wrong_ngs2_output,
     allocate, wrong_allocation_length, ngs2_create, wrong_handle_output,
-    sampler_query, sampler_allocate, sampler_create, wrong_sampler_output
+    sampler_query, sampler_allocate, sampler_create, wrong_sampler_output,
+    submixer_copy, submixer_query, submixer_allocate, submixer_create, wrong_submixer_options
 };
 
+namespace submixer {
+constexpr uint64_t source = scratch + 0x400, options = scratch + 0x500;
+constexpr uint64_t output = scratch + 0x2a0, workspace = 0x50011160;
+
+unsigned returns(Mode mode) {
+    switch (mode) {
+    case Mode::submixer_copy: return 1;
+    case Mode::submixer_query: return 2;
+    case Mode::submixer_allocate:
+    case Mode::wrong_submixer_options: return 3;
+    case Mode::submixer_create: return 4;
+    default: return 0;
+    }
+}
+
+// The generated 200-byte option has a 64-byte empty name, a 512-sample
+// grain, five voices and two output channels. All reserved fields are zero.
+constexpr auto option_bytes() {
+    std::array<uint8_t, 200> bytes{};
+    bytes[0] = 200;
+    bytes[77] = 2;
+    bytes[80] = 5;
+    bytes[84] = bytes[88] = 1;
+    bytes[92] = 8;
+    bytes[96] = 10;
+    bytes[100] = 2;
+    bytes[176] = bytes[184] = bytes[192] = 8;
+    bytes[180] = 4;
+    bytes[188] = 1;
+    return bytes;
+}
+
+void prepare(Mode mode, cpu::Engine& engine, std::vector<PlatformCall>& calls) {
+    std::array<uint8_t, 202> guard;
+    guard.fill(0xa5);
+    engine.write(source, option_bytes());
+    engine.write(options - 1, guard);
+    engine.write(output, std::span(guard).first(16));
+    calls.push_back({Service::copy, copy_pc, 0x8023d5, 0x7ffeff88, options, source, 200});
+    if (mode == Mode::submixer_copy) return;
+    calls.push_back({Service::rack_query, rack_query_pc, 0x802405, 0x7ffeff88, ngs2_output, 8192, 0, options});
+    if (mode == Mode::submixer_query) return;
+    calls.push_back({Service::allocate, malloc_pc, 0x802435, 0x7ffeff88, 0, 0, 262});
+    if (mode == Mode::submixer_allocate) return;
+    calls.push_back({Service::rack_create, rack_create_pc, 0x802475, 0x7ffeff88, output, ngs2_output, 8192, options});
+    if (mode == Mode::wrong_submixer_options) ++calls.back().options;
+}
+
+void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    const auto& regs = result.exit.state;
+    const bool queried = returns(mode) >= 2, allocated = returns(mode) >= 3, created = returns(mode) == 4;
+    constexpr uint64_t guard = 0xa5a5a5a5a5a5a5a5ull;
+    constexpr auto option = option_bytes();
+    std::array<uint8_t, 202> copied{};
+    require(memory.read(options - 1, copied) == cpu::CopyResult::ok &&
+            copied.front() == 0xa5 && copied.back() == 0xa5 &&
+            std::equal(option.begin(), option.end(), copied.begin() + 1), "wrong submixer option copy");
+
+    const std::array<uint64_t, 9> context{
+        guard, allocated ? workspace : queried ? 0 : sampler_workspace,
+        queried ? 262u : 4278u, 0, 0, 0, 0, 0, guard};
+    std::array<uint8_t, 72> bytes{};
+    require(result.submixer_queried == queried && result.allocation == (allocated ? workspace : sampler_workspace) &&
+            memory.read(ngs2_output - 8, bytes) == cpu::CopyResult::ok &&
+            bytes == std::bit_cast<decltype(bytes)>(context), "wrong submixer workspace");
+    const std::array<uint64_t, 7> handles{guard, 1, guard, 2, guard, created ? uint64_t{3} : guard, guard};
+    std::array<uint8_t, 56> actual{};
+    require(result.ngs2_handle == 1 && result.sampler_handle == 2 && result.submixer_handle.has_value() == created &&
+            memory.read(ngs2_handle - 8, actual) == cpu::CopyResult::ok &&
+            actual == std::bit_cast<decltype(actual)>(handles), "wrong submixer handle extent");
+
+    if (created) {
+        require(result.submixer_handle == 3 && result.exit.reason == cpu::Reason::service &&
+                result.reason == "unresolved_call" && result.target == "M4LYATRhRUE#G#H" &&
+                result.target_identity && result.target_identity->module == "libSceNgs2.prx" &&
+                result.return_pc == 0x8024a5 && result.exit.trap_pc == lazy && regs.rip == lazy + 1 &&
+                regs.rax == 0 && regs.rdi == 3 && regs.rsi == scratch + 0x600 && regs.rdx == 232,
+                "wrong rack information boundary");
+    } else if (allocated) {
+        require(regs.rax == workspace && regs.rdi == 1 && regs.rsi == 8192 && regs.rdx == options &&
+                regs.rcx == ngs2_output && regs.r8 == output && result.exit.trap_pc == rack_create_pc &&
+                regs.rip == rack_create_pc + 1, "wrong submixer create frame");
+        if (mode == Mode::wrong_submixer_options) {
+            require(result.exit.reason == cpu::Reason::fault && result.reason == "invalid_platform_call",
+                    "wrong submixer option rejection");
+        } else {
+            require(result.exit.reason == cpu::Reason::service && result.reason == "service_boundary" &&
+                    result.target == "cLV4aiT9JpA#G#H" && result.return_pc == 0x802475,
+                    "wrong submixer create boundary");
+        }
+    } else if (queried) {
+        require(result.exit.reason == cpu::Reason::service && result.reason == "service_boundary" &&
+                result.target == "gQX+4GDQjpM#D#E" && result.return_pc == 0x802435 &&
+                result.exit.trap_pc == malloc_pc && regs.rip == malloc_pc + 1 && regs.rax == 0 &&
+                regs.rdi == 262, "wrong submixer malloc boundary");
+    } else {
+        require(result.exit.reason == cpu::Reason::service && result.reason == "service_boundary" &&
+                result.target == "0eFLVCfWVds#G#H" && result.return_pc == 0x802405 &&
+                result.exit.trap_pc == rack_query_pc && regs.rip == rack_query_pc + 1 &&
+                regs.rax == options && regs.rdi == 8192 && regs.rsi == options && regs.rdx == ngs2_output,
+                "wrong submixer query boundary");
+    }
+}
+}
+
 void verify_sampler(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    if (submixer::returns(mode)) return submixer::verify(mode, result, memory);
     const auto& regs = result.exit.state;
     const bool allocated = mode != Mode::sampler_query;
     const bool created = mode == Mode::sampler_create;
@@ -185,7 +292,8 @@ void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const bool rack_create = mode == Mode::sampler_create || mode == Mode::wrong_sampler_output;
+    const auto submixer_calls = submixer::returns(mode);
+    const bool rack_create = submixer_calls || mode == Mode::sampler_create || mode == Mode::wrong_sampler_output;
     const bool rack_allocate = rack_create || mode == Mode::sampler_allocate;
     const bool rack_query = rack_allocate || mode == Mode::sampler_query;
     const bool create = rack_query || mode == Mode::ngs2_create || mode == Mode::wrong_handle_output;
@@ -282,7 +390,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 17 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 18 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -482,6 +590,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
             if (mode == Mode::wrong_sampler_output) ++calls.back().output;
         }
     }
+    if (submixer_calls) submixer::prepare(mode, *engine, startup.main_call->calls);
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -504,10 +613,10 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                 const bool sized = allocate || mode == Mode::ngs2_query;
                 const bool allocated = create || mode == Mode::allocate;
                 const bool created = rack_query || mode == Mode::ngs2_create;
-                const bool sampler = mode == Mode::sampler_create;
+                const bool sampler = submixer_calls || mode == Mode::sampler_create;
                 const unsigned count = 6 + initialized + queried + opened + returned +
                                        copied + loaded + sized + allocated + created +
-                                       rack_query + rack_allocate + sampler;
+                                       rack_query + rack_allocate + sampler + submixer_calls;
                 require(result.user_service_priority == 700 && result.pad_initialized == initialized &&
                         result.pad_info_returned == returned && result.copied == copied &&
                         result.ngs2_loaded == loaded && result.ngs2_queried == sized &&
@@ -827,6 +936,12 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::sampler_allocate);
         check(bytes, Mode::sampler_create);
         check(bytes, Mode::wrong_sampler_output);
+        check(bytes, Mode::submixer_copy);
+        check(bytes, Mode::submixer_query);
+        check(bytes, Mode::submixer_allocate);
+        check(bytes, Mode::submixer_create);
+        check(bytes, Mode::wrong_submixer_options);
+        check(bytes, Mode::submixer_create);
         check(bytes, Mode::sampler_create);
         check(bytes, Mode::ngs2_create);
         check(bytes, Mode::allocate);
