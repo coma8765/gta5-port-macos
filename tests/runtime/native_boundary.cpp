@@ -64,7 +64,8 @@ enum class Mode {
     rack_info, voice_handle, wrong_voice_output, first_voice, all_voices, bad_voice_command,
     reverb_query, reverb_allocate, reverb_create, reverb_voice,
     reverb_setup, reverb_copy, reverb_params, reverb_run, bad_reverb_event,
-    mastering_copy, mastering_query, mastering_allocate, mastering_create, mastering_voices
+    mastering_copy, mastering_query, mastering_allocate, mastering_create, mastering_voices,
+    first_route, first_play, all_routes
 };
 
 namespace submixer {
@@ -429,6 +430,9 @@ unsigned returns(Mode mode) {
     case Mode::mastering_allocate: return 3;
     case Mode::mastering_create: return 4;
     case Mode::mastering_voices: return 7;
+    case Mode::first_route: return 8;
+    case Mode::first_play: return 9;
+    case Mode::all_routes: return 18;
     default: return 0;
     }
 }
@@ -459,25 +463,72 @@ void prepare(Mode mode, cpu::Engine& engine, std::vector<PlatformCall>& calls) {
     if (mode == Mode::mastering_create) return;
 
     engine.write(voices - 8, std::span(guard).first(40));
-    engine.write(route, std::bit_cast<std::array<uint8_t, 24>>(std::array<uint32_t, 6>{24, 5, 0, 0, 0, 0}));
+    for (unsigned i = 0; i < 6; ++i)
+        engine.write(route + i * 32, std::bit_cast<std::array<uint8_t, 24>>(std::array<uint32_t, 6>{24, 5}));
+    constexpr std::array<uint32_t, 4> setup{16, 0x30000000, 2, 0};
+    engine.write(scratch + 0xae0, std::bit_cast<std::array<uint8_t, 16>>(setup));
     for (unsigned i = 0; i < 3; ++i)
         calls.push_back({Service::voice_handle, submixer::voice_pc, 0x802795, 0x7ffeff88, voices + 8 * i, i});
+    if (mode == Mode::mastering_voices) return;
+
+    auto connect = [&](uint64_t resume, uint64_t producer, unsigned record) {
+        calls.push_back({Service::voice_control, submixer::control_pc, resume, 0x7ffeff88,
+                         route + 32 * record, producer});
+    };
+    auto play = [&](uint64_t resume, uint64_t producer) {
+        calls.push_back({Service::voice_run, reverb::run_pc, resume, 0x7ffeff88, reverb::event, producer, 1});
+    };
+    connect(0x8027d5, 0x2000, 0);
+    if (mode == Mode::first_route) return;
+    play(0x802805, 0x2000);
+    if (mode == Mode::first_play) return;
+    connect(0x802835, 0x2001, 1);
+    play(0x802865, 0x2001);
+    connect(0x802895, 0x2002, 2);
+    connect(0x8028c5, 0x3000, 3);
+    play(0x8028f5, 0x2002);
+    connect(0x802925, 0x2003, 4);
+    play(0x802955, 0x2003);
+    connect(0x802985, 0x2004, 5);
+    play(0x8029b5, 0x2004);
 }
 
-void verify_voices(const Result& result, cpu::GuestMemory& memory) {
+void verify_voices(Mode mode, const Result& result, cpu::GuestMemory& memory) {
     constexpr uint64_t guard = 0xa5a5a5a5a5a5a5a5ull;
     constexpr std::array<uint64_t, 5> handles{guard, 0x4000, 0x4001, 0x4002, guard};
-    constexpr std::array<uint32_t, 6> command{24, 5, 0, 0, 0x4000, 0};
+    constexpr std::array<uint32_t, 6> targets{0x4000, 0x4000, 0x3000, 0x4000, 0x4002, 0x4001};
     std::array<uint8_t, 40> actual{};
     std::array<uint8_t, 24> bytes{};
     require(memory.read(voices - 8, actual) == cpu::CopyResult::ok &&
             actual == std::bit_cast<decltype(actual)>(handles), "wrong mastering voice handles");
-    require(memory.read(route, bytes) == cpu::CopyResult::ok &&
-            bytes == std::bit_cast<decltype(bytes)>(command), "wrong mastering route command");
+    const unsigned written = mode == Mode::all_routes ? 6 : mode == Mode::first_play ? 2 : 1;
+    for (unsigned i = 0; i < targets.size(); ++i) {
+        const std::array<uint32_t, 6> command{24, 5, 0, 0, i < written ? targets[i] : 0u, 0};
+        require(memory.read(route + 32 * i, bytes) == cpu::CopyResult::ok &&
+                bytes == std::bit_cast<decltype(bytes)>(command), "wrong mastering route command");
+    }
     const auto& regs = result.exit.state;
+    if (mode == Mode::first_route) {
+        require(result.target == "AbYvTOZ8Pts#G#H" && result.exit.trap_pc == reverb::run_pc &&
+                result.return_pc == 0x802805 && regs.rax == 0 && regs.rdi == 0x2000 &&
+                regs.rsi == reverb::event && regs.rdx == 1, "wrong submixer play boundary");
+        return;
+    }
     require(result.target == "uu94irFOGpA#G#H" && result.exit.trap_pc == submixer::control_pc &&
-            result.return_pc == 0x8027d5 && regs.rax == 0 && regs.rdi == 0x2000 && regs.rsi == route,
-            "wrong voice control boundary for mastering route");
+            regs.rax == 0, "wrong mastering control boundary");
+    if (mode == Mode::all_routes) {
+        constexpr std::array<uint32_t, 4> setup{16, 0x30000000, 2, 0};
+        std::array<uint8_t, 16> record{};
+        require(result.return_pc == 0x8029e5 && regs.rdi == 0x4000 && regs.rsi == scratch + 0xae0 &&
+                memory.read(regs.rsi, record) == cpu::CopyResult::ok &&
+                record == std::bit_cast<decltype(record)>(setup), "wrong mastering setup command");
+    } else if (mode == Mode::first_play) {
+        require(result.return_pc == 0x802835 && regs.rdi == 0x2001 && regs.rsi == route + 32,
+                "wrong second route boundary");
+    } else {
+        require(result.return_pc == 0x8027d5 && regs.rdi == 0x2000 && regs.rsi == route,
+                "wrong first route boundary");
+    }
 }
 
 void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
@@ -498,16 +549,19 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
             bytes == std::bit_cast<decltype(bytes)>(context), "wrong mastering workspace");
     const std::array<uint64_t, 3> handle{guard, created ? uint64_t{5} : guard, guard};
     std::array<uint8_t, 24> actual{};
-    require(result.reverb_handle == 4 && result.voice_playing && result.voice_controls == 7 &&
+    const unsigned routes = mode == Mode::all_routes ? 6 : returns(mode) >= 8 ? 1 : 0;
+    const unsigned plays = mode == Mode::all_routes ? 5 : mode == Mode::first_play ? 1 : 0;
+    require(result.reverb_handle == 4 && result.voice_playing && result.voice_controls == 7 + routes &&
+            result.play_events == 1 + plays &&
             result.mastering_handle.has_value() == created && (!created || result.mastering_handle == 5) &&
             memory.read(output - 8, actual) == cpu::CopyResult::ok &&
             actual == std::bit_cast<decltype(actual)>(handle), "wrong mastering rack handle");
-    const bool looked_up = mode == Mode::mastering_voices;
+    const bool looked_up = returns(mode) >= 7;
     require(result.voice_returns == (looked_up ? 9u : 6u) && result.exit.reason == cpu::Reason::service &&
             result.reason == "service_boundary" && result.target_identity &&
             result.target_identity->module == (mode == Mode::mastering_query ? "libc.prx" : "libSceNgs2.prx") &&
             regs.rip == result.exit.trap_pc + 1, "wrong mastering boundary");
-    if (looked_up) return verify_voices(result, memory);
+    if (looked_up) return verify_voices(mode, result, memory);
     if (created) {
         require(result.target == "MwmHz8pAdAo#G#H" && result.exit.trap_pc == submixer::voice_pc &&
                 result.return_pc == 0x802795 && regs.rax == 0 && regs.rdi == 5 && regs.rsi == 0 &&
@@ -1349,6 +1403,9 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::mastering_allocate);
         check(bytes, Mode::mastering_create);
         check(bytes, Mode::mastering_voices);
+        check(bytes, Mode::first_route);
+        check(bytes, Mode::first_play);
+        check(bytes, Mode::all_routes);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);
