@@ -36,21 +36,33 @@ public:
     static constexpr uint64_t alignment = 16;
 
 private:
-    // Both maps hold disjoint address -> length ranges. Adjacent free
-    // ranges are coalesced so address order implements first fit.
+    // Free ranges hold aligned lengths for first fit. Live entries retain
+    // requested lengths so callers cannot claim the allocator's padding.
     std::map<uint64_t, uint64_t> available_{{base, capacity}};
     std::map<uint64_t, uint64_t> live_;
 
+    static constexpr uint64_t extent(uint64_t size) {
+        return size ? (size + alignment - 1) & ~(alignment - 1) : alignment;
+    }
+
 public:
+    [[nodiscard]] bool contains(uint64_t address, uint64_t size) const {
+        const auto next = live_.upper_bound(address);
+        if (!size || next == live_.begin()) return false;
+        const auto& [start, requested] = *std::prev(next);
+        const auto offset = address - start;
+        return offset < requested && size <= requested - offset;
+    }
+
     uint64_t malloc(uint64_t size) {
         // Reject before rounding to prevent overflow. This model gives a
         // zero-size request one minimum-sized, individually freeable slot.
         if (size > capacity) return 0;
-        const auto length = size ? (size + alignment - 1) & ~(alignment - 1) : alignment;
+        const auto length = extent(size);
         for (auto it = available_.begin(); it != available_.end(); ++it) {
             if (it->second < length) continue;
             const auto address = it->first;
-            live_.emplace(address, length);
+            live_.emplace(address, size);
             auto remainder = available_.extract(it);
             if (remainder.mapped() > length) {
                 remainder.key() += length;
@@ -77,6 +89,7 @@ public:
         if (block.empty()) throw std::runtime_error("invalid_heap_free");
 
         // Reuse the allocation's node so free cannot need new metadata.
+        block.mapped() = extent(block.mapped());
         auto next = available_.lower_bound(address);
         if (next != available_.begin()) {
             auto prev = std::prev(next);
