@@ -60,7 +60,11 @@ void binding_checks() {
     b.symbol = b.required.identifier = b.selected->identity.identifier = "M4LYATRhRUE#B#A";
     check(services::ngs2_rack_info_binding(b, trap));
     check(!services::ngs2_rack_query_binding(b, trap));
+    b.symbol = b.required.identifier = b.selected->identity.identifier = "MwmHz8pAdAo#B#A";
+    check(services::ngs2_voice_handle_binding(b, trap));
+    check(!services::ngs2_rack_info_binding(b, trap));
     b.required.module = "libSceAudioOut.prx";
+    check(!services::ngs2_voice_handle_binding(b, trap));
     check(!services::ngs2_rack_info_binding(b, trap));
     check(!services::ngs2_rack_create_binding(b, trap));
     check(!services::ngs2_create_binding(b, trap));
@@ -234,7 +238,25 @@ void create_checks() {
     check(std::memcmp(mem.bytes.data() + result, expected.data(), 232) == 0);
     check(mem.bytes[result - 1] == 0xa5 && mem.bytes[result + 232] == 0xa5);
 
+    std::fill_n(mem.bytes.data() + result, 16, 0xa5);
+    auto voice = [&] { return system.voice_handle(mem, 3, 4, result); };
+    fails("invalid_ngs2_voice_index", [&] { system.voice_handle(mem, 3, 5, result); });
+    fails("invalid_ngs2_voice_index", [&] { system.voice_handle(mem, 2, UINT64_MAX, result); });
+    fails("invalid_ngs2_rack", [&] { system.voice_handle(mem, 4, 0, result); });
+    fails("ngs2_buffer_overlap", [&] { system.voice_handle(mem, 3, 0, work); });
+    mem.protected_address = result;
+    fails("ngs2_output_unwritable", voice);
+    mem.protected_address = 0;
+    mem.bytes[mix_info + 168 + 16 * 4] ^= 1;
+    fails("invalid_ngs2_voice_backing", voice);
+    mem.bytes[mix_info + 168 + 16 * 4] ^= 1;
+    check(voice() == 0 && word(result) == 0x2004);
+    check(system.voice_handle(mem, 3, 0, result) == 0 && word(result) == 0x2000);
+    check(system.voice_handle(mem, 2, 255, result) == 0 && word(result) == 0x10ff);
+    check(voice() == 0 && word(result) == 0x2004);
+    check(mem.bytes[result - 1] == 0xa5 && mem.bytes[result + 8] == 0xa5);
     Ngs2 fresh;
+    fails("invalid_ngs2_rack", [&] { fresh.voice_handle(mem, 3, 0, result); });
     check(!fresh.lookup_rack(2));
     fails("invalid_ngs2_system", [&] { fresh.rack_create(mem, 1, 4096, 0, context, rack_output); });
     check(!fresh.lookup(1));
