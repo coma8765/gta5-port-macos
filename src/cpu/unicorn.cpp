@@ -100,6 +100,14 @@ public:
         mappings.merge(replacement);
     }
 
+    // Fetch instruction bytes from executable mappings, including execute-only
+    // guest text. Data operands still go through read() and write().
+    CopyResult fetch(uint64_t address, std::span<uint8_t> bytes) {
+        auto result = validate(address, bytes.size(), 1);
+        if (result == CopyResult::ok) engine.read(address, bytes);
+        return result;
+    }
+
     CopyResult read(uint64_t address, std::span<uint8_t> bytes) override {
         auto result = validate(address, bytes.size(), 4);
         if (result == CopyResult::ok) engine.read(address, bytes);

@@ -33,7 +33,7 @@ Ymm read(Engine& cpu, uint64_t address) {
 
 auto program(std::initializer_list<uint8_t> bytes) {
     auto cpu = unicorn();
-    cpu->map(code, page, 5);
+    cpu->map(code, page, 1); // Execute-only like the live entry module.
     cpu->write(code, {bytes.begin(), bytes.size()});
     cpu->map(data, page, 6);
     return cpu;
