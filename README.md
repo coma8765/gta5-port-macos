@@ -234,7 +234,14 @@ namespace returns errors for read-only mount, stat and unmount. The
 local Universal Data System context and handle without network access.
 `--execute-graphics` checks graphics data permissions in guest memory.
 `--execute-agc` checks the version 13 initialization call and stops at
-the register defaults request. No AGC register values are synthesized.
+the register defaults request. Use `--execute-defaults` to follow the guest
+through its public and internal tables. The version 13 model combines 700
+measured register pairs with [one inferred reset](src/services/defaults.hpp).
+The remaining 32 missing pairs still hit an unmapped guard page.
+`--execute-driver` follows the unavailable registration path up to the
+first request for direct graphics memory. `--execute-direct` verifies a
+4 MiB allocation, its formatted label and the resulting non-executable
+mapping. Graphics memory and allocation offsets belong to the session.
 
 These modes stop at a service boundary. They open no host audio device and
 present no frames. See the [static inventory](tools/inventory.md) for a

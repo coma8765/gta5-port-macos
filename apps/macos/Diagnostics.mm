@@ -29,6 +29,9 @@ NSString *startupDescription(NSString *launchFlag) {
     if ([launchFlag isEqual:@"--execute-registration"]) return @"Associate a local UDS context and handle without network access.";
     if ([launchFlag isEqual:@"--execute-graphics"]) return @"Check graphics data permissions before AGC initialization.";
     if ([launchFlag isEqual:@"--execute-agc"]) return @"Check AGC version 13 setup and stop before querying register defaults.";
+    if ([launchFlag isEqual:@"--execute-defaults"]) return @"Check public and internal defaults before the driver registration query.";
+    if ([launchFlag isEqual:@"--execute-driver"]) return @"Check the unavailable registration result before allocating graphics memory.";
+    if ([launchFlag isEqual:@"--execute-direct"]) return @"Allocate, label and map a GPU-readable 4 MiB command buffer.";
     return @"Run to the selected startup boundary.";
 }
 
