@@ -62,6 +62,8 @@ DEFERRED = {
     "--prepare-resource-entry": 352,
     "--prepare-sections": 351,
     "--prepare-shader-input": 351,
+    "--prepare-create-shader": 350,
+    "--prepare-shader-inputs": 350,
 }
 
 

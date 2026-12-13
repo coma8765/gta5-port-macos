@@ -38,7 +38,9 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      static_map, static_copy,
                      resource_entry,
                      first_name, sections,
-                     shader_header, shader_code };
+                     shader_header, shader_code,
+                     shader,
+                     shader_owner, shader_inputs };
 }
 
 enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
@@ -80,7 +82,9 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_static_data, static_map, static_copy,
                       prepare_resource_entry, resource_entry,
                       prepare_sections, first_name, sections,
-                      prepare_shader_input, shader_header, shader_code , count };
+                      prepare_shader_input, shader_header, shader_code,
+                      prepare_create_shader, shader,
+                      prepare_shader_inputs, shader_owner, shader_inputs , count };
 
 // A CLI flag selects one link profile. Grouped executions include the
 // preceding N commands in the same group, each in a fresh session.
@@ -321,6 +325,13 @@ inline constexpr LiveOption options[] = {
     {"--prepare-shader-input", LiveMode::prepare_shader_input, Through::shader_code},
     {"--execute-shader-header", LiveMode::shader_header, Through::shader_header},
     {"--execute-shader-input", LiveMode::shader_code, Through::shader_code, 1},
+
+    {"--prepare-create-shader", LiveMode::prepare_create_shader, Through::shader},
+    {"--execute-create-shader", LiveMode::shader, Through::shader},
+
+    {"--prepare-shader-inputs", LiveMode::prepare_shader_inputs, Through::shader_inputs},
+    {"--execute-shader-owner", LiveMode::shader_owner, Through::shader_owner},
+    {"--execute-shader-inputs", LiveMode::shader_inputs, Through::shader_inputs, 1},
 };
 
 static_assert([] {
