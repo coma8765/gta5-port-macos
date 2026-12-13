@@ -25,7 +25,7 @@ def native_imports(data, intent, video, user, pad):
     if user:
         descriptors.append((13, 12))
     if pad:
-        descriptors.extend([(9, 8), (7, 6), (3, 2), (14, 13), (15, 14), (16, 15), (6, 5), (2, 1)])
+        descriptors.extend([(9, 8), (7, 6), (3, 2), (14, 13), (15, 14), (16, 15), (6, 5), (2, 1), (1, 0)])
     for i, (module, library_id) in enumerate(descriptors):
         base = dynamic + 48 * i
         assert all(struct.unpack_from("<Q", data, base + j * 16)[0] == 1 for j in range(3))
@@ -76,7 +76,9 @@ def native_imports(data, intent, video, user, pad):
                         (b"AgcInitXXXXXXXX", b"23LRUSvYu1M#B#C"),
                         (b"AgcNextXXXXXXXX", b"2JtWUUiYBXs#B#C"),
                         (b"AgcInternalXXXX", b"wRbq6ZjNop4#B#C"),
-                        (b"AgcTrinityXXXXX", b"BfBDZGbti7A#B#C")):
+                        (b"AgcTrinityXXXXX", b"BfBDZGbti7A#B#C"),
+                        (b"RegistrationXXX", b"AOLcoIkQDgM#A#B"),
+                        (b"KernelDirectXXX", b"B+vc2AO2Zrc#C#D")):
         data = data.replace(symbol, nid)
     return data
 
@@ -136,7 +138,8 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
                      "libSceCommonDialog.prx", "libSceCommonDialog", "spare10",
                      "libSceSaveDataDialog.native.prx", "libSceSaveDataDialog", "libSceSaveDataDialog.native",
                      "libSceNpUniversalDataSystem.prx", "libSceNpUniversalDataSystem", "spare11",
-                     "libSceAgc.prx", "libSceAgc", "spare12")
+                     "libSceAgc.prx", "libSceAgc", "spare12",
+                     "libSceAgcDriver.prx", "libSceAgcDriver", "spare13")
         for dep in deps:
             library(root, llvm, dep, ".text\nret")
         flags = ["--no-as-needed", *deps]
@@ -838,10 +841,25 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             cmpb $0, 0x62001740
             jne fail
             mov $0x62001760, %edi
-            xor %esi, %esi
-            mov $32, %edx
+            mov $128, %esi
+            mov $64, %edx
             .org 0x10b0, 0x90
-            call FillServiceXXXX@PLT
+            call registration_tail
+            cmp $0x8a6c9018, %eax
+            je registration_result
+            ud2
+            .org 0x10d0, 0x90
+        registration_tail:
+            jmp RegistrationXXX@PLT
+        registration_result:
+            cmpq $0, 0x62001760
+            jne fail
+            mov $4194304, %edi
+            mov $65536, %esi
+            mov $12, %edx
+            mov $0x62001780, %ecx
+            .org 0x1110, 0x90
+            call KernelDirectXXX@PLT
         .endif
         .endif
         .endif
