@@ -10,7 +10,7 @@
 
 namespace ps5::cpu {
 struct Registers {
-    uint64_t rip{}, rsp{}, fs{}, rax{}, rdi{}, r11{}, rsi{}, rdx{}, rcx{};
+    uint64_t rip{}, rsp{}, fs{}, rax{}, rdi{}, r11{}, rsi{}, rdx{}, rcx{}, r8{}, r9{};
 };
 enum class Reason { service, fault, cancelled, budget, stopped };
 struct Exit {
