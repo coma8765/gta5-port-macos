@@ -211,6 +211,8 @@ void integer_lanes() {
     arithmetic({0xc4, 0xe2, 0x79, 0x3f, 0x15, 0x09, 0x10, 0, 0},
                {UINT32_MAX, 0x80000001, 32, 33}, "VPMAXUD unsigned");
     arithmetic({0xc5, 0xf9, 0x76, 0xd1}, {0, 0, UINT32_MAX, 0}, "VPCMPEQD XMM");
+    arithmetic({0xc4, 0xe2, 0x79, 0x45, 0x15, 0x09, 0x10, 0, 0},
+               {UINT32_MAX, 1, 0, 0}, "VPSRLVD unsigned shift bounds");
     arithmetic({0xc4, 0xe2, 0x79, 0x47, 0x15, 0x09, 0x10, 0, 0},
                {UINT32_MAX, 0x80000000, 0, 0}, "VPSLLVD shift bounds");
     arithmetic({0xc5, 0xf9, 0xdf, 0xd1}, {0, 30, 0, 32}, "VPANDN operand order");
@@ -221,6 +223,25 @@ void integer_lanes() {
     arithmetic({0xc5, 0xf9, 0xfa, 0xd1}, {UINT32_MAX, 0x7fffffe2, 0, 0xffffffea}, "VPSUBD wrap");
     arithmetic({0xc5, 0xf9, 0x70, 0xd0, 0x1b}, {11, 32, 0x80000001, UINT32_MAX}, "VPSHUFD reverse");
     arithmetic({0xc5, 0xf9, 0x70, 0xd1, 0xb1}, {31, 0, 33, 32}, "VPSHUFD pair swap");
+}
+
+void broadcast_indirect() {
+    auto cpu = program({
+        0xc4, 0xe2, 0x79, 0x58, 0x07, // vpbroadcastd (%rdi), %xmm0
+        0xc5, 0xfc, 0x11, 0x02,       // vmovups %ymm0, (%rdx)
+        0xcc,
+    });
+    constexpr uint32_t sample = 0x87654321;
+    const auto source = data + page - 4;
+    cpu->write(source, std::bit_cast<std::array<uint8_t, 4>>(sample));
+    auto id = cpu->create({.rip = code, .rdi = source, .rdx = data});
+    check(run(*cpu, id, 3).reason == Reason::service &&
+          read(*cpu, data) == std::bit_cast<Ymm>(Words{sample, sample, sample, sample}),
+          "indirect broadcast width");
+    id = cpu->create({.rip = code, .rdi = source + 1, .rdx = data});
+    const auto fault = run(*cpu, id);
+    check(fault.reason == Reason::fault && fault.fault_address == source + 1 &&
+          fault.detail == "read_unmapped", "indirect broadcast overrun");
 }
 
 void dword_loads() {
@@ -357,6 +378,7 @@ int main() try {
     }
     scalar_moves();
     integer_lanes();
+    broadcast_indirect();
     dword_loads();
     insert_extract();
     vector_faults();
