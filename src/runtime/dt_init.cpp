@@ -201,6 +201,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         !valid_arguments(engine, startup, regs))
         throw std::runtime_error("invalid_main_frame");
     entered_main = true;
+    struct WaitingParent {
+        unsigned thread;
+        cpu::Registers state;
+        uint64_t return_pc;
+    };
+    std::optional<WaitingParent> waiting_parent;
+    uint64_t active_fs = caller.fs;
     // Platform calls return through a verified guest RET. Check the
     // frame, immutable CALL/PLT and current slot before changing session state.
     auto platform_call = [&](const auto& site, auto binding_matches, auto invoke,
@@ -214,7 +221,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         std::array<uint8_t, 8> slot{};
         std::array<uint8_t, 2> stub{};
         if (!binding_matches(binding, site.trap_pc) ||
-            before.fs != caller.fs || before.rsp != site.rsp || (before.rsp & 15) != 8 ||
+            before.fs != active_fs || before.rsp != site.rsp || (before.rsp & 15) != 8 ||
             before.rsp >= regs.rsp || stack_word(engine, before.rsp) != site.return_pc ||
             !(callback ? allocator_callback(engine, startup, *callback, before)
                        : service_call(engine, init, site.return_pc, binding.target, thunk, shader_guard)) ||
@@ -230,13 +237,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         }
 
         const auto status = invoke(before);
+        // Launch suspends the caller at its trap. Only _Release can
+        // enable that caller's RET after the worker owns its arguments.
+        if (waiting_parent && waiting_parent->thread == event.thread) return true;
         engine.set_rax(event.thread, status);
         last_state.rax = status;
         event = dispatch({}, site.return_pc);
         if (event.exit.reason != cpu::Reason::stopped) return false;
         const auto& after = event.exit.state;
         if (after.rip != site.return_pc || after.rsp != before.rsp + 8 ||
-            after.fs != caller.fs || after.rax != status)
+            after.fs != active_fs || after.rax != status)
             throw std::runtime_error(bad_return);
         ++main_services;
         return true;
@@ -367,6 +377,31 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return services::Ngs2::query(engine.memory(), args.rdi, args.rsi);
             })) return event;
             returned_query = true;
+            break;
+        case Service::thread_pad_launch:
+            if (!run(services::thread_pad_launch_binding, [&](const auto& args) {
+                if (runnable.size() != 1 || waiting_parent || args.rdi != call.output ||
+                    args.rsi != call.source || call.length < init.text_begin ||
+                    call.length >= init.text_end || active_fs != caller.fs)
+                    throw std::runtime_error("invalid_worker_launch");
+                constexpr uint64_t tls = 0x68000000, top = tls + 0x42000;
+                // A distinct TCB, an unmapped guard and a 256 KiB stack.
+                // All mappings and context snapshots die with the engine.
+                engine.map(tls, 4096, 6);
+                engine.map(top - 0x40000, 0x40000, 6);
+                auto put = [&](uint64_t address, uint64_t value) {
+                    if (engine.memory().write(address, std::bit_cast<std::array<uint8_t, 8>>(value))
+                        != cpu::CopyResult::ok) throw std::runtime_error("worker_stack_unwritable");
+                };
+                put(tls, tls);
+                put(top - 8, main.return_pc);
+                const auto child = engine.create({call.length, top - 8, tls, 0, args.rdi});
+                thread_pad.begin_launch(engine.memory(), args.rdi, args.rsi, tls, call.length);
+                waiting_parent = WaitingParent{event.thread, args, call.return_pc};
+                runnable.front() = child;
+                active_fs = tls;
+                return args.rax;
+            })) return event;
             break;
         case Service::thread_pad_construct:
             if (!run(services::thread_pad_construct_binding, [&](const auto& args) {
