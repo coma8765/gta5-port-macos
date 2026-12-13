@@ -210,7 +210,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                 require(result.exit.reason == cpu::Reason::service && result.reason == "unresolved_call" &&
                         result.target == "Up36PTk687E#K#L" && result.target_identity &&
                         result.target_identity->module == "libSceVideoOut.prx" &&
-                        result.return_pc == 0x802155 && regs.rax == expected_status && regs.rdi == 255 &&
+                        result.return_pc == 0x802165 && regs.rax == expected_status &&
+                        regs.rdi == 255 && !regs.rsi && !regs.rdx && !regs.rcx &&
                         result.exit.trap_pc == lazy && regs.rip == lazy + 1, "wrong video boundary");
             } else {
                 require(result.exit.reason == cpu::Reason::fault && result.exit.trap_pc == intent_pc &&

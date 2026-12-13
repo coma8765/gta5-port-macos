@@ -169,7 +169,10 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False):
             cmp 0x62000070, %eax
             jne fail
             mov $255, %edi
-            .org 0x150, 0x90
+            xor %esi, %esi
+            xor %edx, %edx
+            xor %ecx, %ecx
+            .org 0x160, 0x90
             call VideoOpenXXXXXX@PLT
             ud2
         .else
