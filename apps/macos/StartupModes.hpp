@@ -26,4 +26,5 @@ inline constexpr std::array startupModes{
     StartupMode{"5D · Query workspace", "--prepare-ngs2-query", "--execute-ngs2-query"},
     StartupMode{"5D · Allocate workspace", "--prepare-allocate", "--execute-allocate"},
     StartupMode{"5D · Create silent system", "--prepare-ngs2-create", "--execute-ngs2-create"},
+    StartupMode{"5D · Create silent sampler", "--prepare-sampler", "--execute-sampler"},
 };

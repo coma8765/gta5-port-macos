@@ -72,6 +72,10 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
               << R"(,"ngs2_queried":)" << r.ngs2_queried
               << R"(,"allocation":)" << number(r.allocation)
               << R"(,"ngs2_handle":)" << number(r.ngs2_handle)
+              << R"(,"sampler_queried":)" << r.sampler_queried
+              << R"(,"sampler_handle":)" << number(r.sampler_handle)
+              << R"(,"verified_prefixes":)" << report.verified_prefixes
+              << R"(,"prefix_dispatches":)" << report.prefix_dispatches
               << R"(,"main_services":)" << r.main_services
               << R"(,"verified":)" << report.verified
               << R"(,"last_stage":)" << std::quoted(r.stage)
@@ -151,6 +155,10 @@ int main(int argc, char** argv) {
         {"--execute-allocate", LiveMode::allocate},
         {"--prepare-ngs2-create", LiveMode::prepare_create},
         {"--execute-ngs2-create", LiveMode::ngs2_create},
+        {"--prepare-sampler", LiveMode::prepare_sampler},
+        {"--execute-sampler-query", LiveMode::sampler_query},
+        {"--execute-sampler-allocate", LiveMode::sampler_allocate},
+        {"--execute-sampler", LiveMode::sampler_create},
     };
     const auto option = std::ranges::find(options, flag, &Option::flag);
     if (option == std::end(options)) {

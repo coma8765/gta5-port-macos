@@ -9,6 +9,7 @@ struct LiveReport {
     std::optional<bool> unchanged;
     unsigned eager{}, relative{}, lazy{}, deferred{};
     bool verified{};
+    unsigned verified_prefixes{}, prefix_dispatches{};
 };
 enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
                       prepare_main, guest_main, prepare_intent, game_intent, prepare_video, video_out,
@@ -16,9 +17,10 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_initial, initial_user, prepare_open, pad_open,
                       prepare_info, pad_info, prepare_copy, copy,
                       prepare_module, sysmodule, prepare_query, ngs2_query,
-                      prepare_allocate, allocate, prepare_create, ngs2_create };
+                      prepare_allocate, allocate, prepare_create, ngs2_create,
+                      prepare_sampler, sampler_query, sampler_allocate, sampler_create };
 inline bool preparation_only(LiveMode mode) {
-    return mode == LiveMode::prepare_allocate || mode == LiveMode::prepare_create ||
+    return mode == LiveMode::prepare_sampler || mode == LiveMode::prepare_allocate || mode == LiveMode::prepare_create ||
            mode == LiveMode::prepare_module || mode == LiveMode::prepare_query ||
            mode == LiveMode::prepare_info || mode == LiveMode::prepare_copy ||
            mode == LiveMode::prepare_pad || mode == LiveMode::prepare_initial || mode == LiveMode::prepare_open ||

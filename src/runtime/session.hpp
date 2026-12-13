@@ -63,7 +63,8 @@ class Session {
     services::ConstructorServices constructor_services;
     services::Heap heap;
     services::Ngs2 ngs2;
-    std::optional<uint64_t> last_allocation, returned_system;
+    std::optional<uint64_t> last_allocation, returned_system, returned_sampler;
+    bool returned_sampler_query{};
     services::Sysmodule modules;
     bool returned_load{}, returned_query{};
     services::Pad pad;
@@ -104,6 +105,8 @@ public:
     Event run_entry(std::span<const Trap>, const PreparedStartup&, std::stop_token);
     std::optional<uint64_t> allocation() const { return last_allocation; }
     std::optional<uint64_t> ngs2_handle() const { return returned_system; }
+    std::optional<uint64_t> sampler_handle() const { return returned_sampler; }
+    bool sampler_queried() const { return returned_sampler_query; }
     bool ngs2_loaded() const { return returned_load && modules.ngs2_loaded(); }
     bool ngs2_queried() const { return returned_query; }
     bool pad_info_returned() const { return returned_pad_info; }

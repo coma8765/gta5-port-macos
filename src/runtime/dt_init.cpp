@@ -278,6 +278,27 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             returned_system = services::Ngs2::system_handle;
             break;
+        case Service::rack_query:
+            if (!returned_system) throw std::runtime_error("ngs2_missing_system");
+            if (!run(services::ngs2_rack_query_binding, [&](const auto& args) {
+                if (args.rdi != call.source || args.rdx != call.output)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.rack_query(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            returned_sampler_query = true;
+            break;
+        case Service::rack_create:
+            if (!returned_sampler_query || !last_allocation || !*last_allocation)
+                throw std::runtime_error("ngs2_missing_workspace");
+            if (!run(services::ngs2_rack_create_binding, [&](const auto& args) {
+                if (args.rsi != call.length || args.rcx != call.source || args.r8 != call.output ||
+                    stack_word(engine, args.rcx) != *last_allocation ||
+                    stack_word(engine, args.rcx + 8) != services::Ngs2::sampler_buffer_size)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.rack_create(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx, args.r8);
+            })) return event;
+            returned_sampler = services::Ngs2::sampler_handle;
+            break;
         default: throw std::runtime_error("unsupported_platform_service");
         }
     }

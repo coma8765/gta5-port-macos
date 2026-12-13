@@ -208,6 +208,12 @@ Replace `--execute-` with `--prepare-` for a read-only check of any row.
 | `--execute-allocate` | Allocate guest memory for the workspace | `sceNgs2SystemCreate` |
 | `--execute-ngs2-create` | Back the silent system with guest memory | `sceNgs2RackQueryBufferSize` |
 
+The sampler mode `--execute-sampler` verifies the query and allocation in
+fresh sessions before creating the sampler. The three sessions share one
+qualification, deadline and total dispatch budget. The JSON fields
+`verified_prefixes` and `prefix_dispatches` describe the earlier sessions.
+Use `--prepare-sampler` to check the final profile without running it.
+
 These modes stop at a service boundary. They open no host audio device and
 present no frames. See the [static inventory](tools/inventory.md) for a
 reproducible list of the VideoOut profile's callable and deferred imports.
