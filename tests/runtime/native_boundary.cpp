@@ -71,7 +71,8 @@ enum class Mode {
     record_fill, record_copy, second_fill, strlcpy,
     dialog_load, second_user, save_data, common_dialog, save_dialog,
     mount_fill, save_mount, format_path, save_stat, save_unmount,
-    uds_load, uds_fill, uds_init, uds_user, uds_context, uds_handle, uds_register
+    uds_load, uds_fill, uds_init, uds_user, uds_context, uds_handle, uds_register,
+    first_gpu_fill, second_gpu_fill, writable_data, readonly_data
 };
 
 namespace submixer {
@@ -1055,7 +1056,7 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
         require(result.reason == "service_boundary" && result.target == "8zTFvBIAIN8#D#E" &&
                 result.target_identity->module == "libc.prx" && result.exit.trap_pc == fill_pc &&
                 result.return_pc == (final ? 0x802f25 : 0x802e35) && regs.rdi == (final ? next : config) &&
-                regs.rsi == 0 && regs.rdx == (final ? 32u : 16u), "wrong UDS memset boundary");
+                regs.rsi == 0 && regs.rdx == (final ? 128u : 16u), "wrong UDS memset boundary");
     } else if (mode == Mode::uds_init) {
         require(result.reason == "service_boundary" && result.target == "CdWp0oHWGr0#E#F" &&
                 result.target_identity->module == "libSceUserService.prx" && result.exit.trap_pc == initial_user_pc &&
@@ -1070,6 +1071,89 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
         if (mode == Mode::uds_context) require(regs.rdi == handle_output, "wrong UDS handle output");
         if (mode == Mode::uds_handle)
             require(regs.rdi == 1 && regs.rsi == 1 && !regs.rdx, "wrong UDS register arguments");
+    }
+}
+}
+
+namespace protection {
+constexpr uint64_t second = scratch + 0x1600, next = scratch + 0x1700, pc = first + 108;
+constexpr uint64_t writable = 0x63000000, readonly = 0x63010000, extent = 0x8000;
+constexpr std::array<PlatformCall, 4> calls{{
+    {Service::fill, fill_pc, 0x802f25, 0x7ffeff88, uds::next, 0, 128},
+    {Service::fill, fill_pc, 0x802f55, 0x7ffeff88, second, 0, 128},
+    {Service::protect_data, pc, 0x802f85, 0x7ffeff88, writable, 18, 0x4c40},
+    {Service::protect_data, pc, 0x802fb5, 0x7ffeff88, readonly, 17, 0x69b0},
+}};
+
+unsigned returns(Mode mode) {
+    switch (mode) {
+    case Mode::first_gpu_fill: return 1;
+    case Mode::second_gpu_fill: return 2;
+    case Mode::writable_data: return 3;
+    case Mode::readonly_data: return 4;
+    default: return 0;
+    }
+}
+
+void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sites) {
+    std::array<uint8_t, 304> guard;
+    guard.fill(0xa5);
+    engine.write(uds::next - 8, guard);
+    for (auto address : {writable, readonly}) {
+        engine.map(address, extent, 6);
+        require(!engine.gpu_readable(address, extent) &&
+                engine.memory().write(address + extent - 1, std::array<uint8_t, 1>{0x52}) == cpu::CopyResult::ok,
+                "unexpected initial data access");
+    }
+    if (count >= 3) engine.write(pc + 1, std::array<uint8_t, 1>{0xc3});
+    sites.insert(sites.end(), calls.begin(), calls.begin() + count);
+}
+
+void verify(Mode mode, const Result& result, cpu::Engine& engine) {
+    const auto count = returns(mode);
+    auto& memory = engine.memory();
+    std::array<uint8_t, 304> expected, actual{};
+    expected.fill(0xa5);
+    std::fill_n(expected.begin() + 8, 128, 0);
+    if (count >= 2) std::fill_n(expected.begin() + 168, 128, 0);
+    require(result.uds_registered && memory.read(uds::next - 8, actual) == cpu::CopyResult::ok &&
+            expected == actual, "wrong 128-byte data fills");
+
+    // Both requests span two 16 KiB pages. Verify the last rounded byte
+    // through guest access checks as well as the GPU permission query.
+    for (unsigned i = 2; i < 4; ++i) {
+        const auto& request = calls[i];
+        const bool changed = count > i;
+        const bool denied = changed && request.output == readonly;
+        const uint64_t end = request.output + extent - 1;
+        std::array<uint8_t, 1> byte{};
+        require(engine.gpu_readable(request.output, request.length) == changed &&
+                engine.gpu_readable(request.output, extent) == changed &&
+                engine.gpu_readable(end, 1) == changed && !engine.gpu_readable(request.output, extent + 1),
+                "wrong GPU data range");
+        require(memory.read(end, byte) == cpu::CopyResult::ok &&
+                byte[0] == (changed && !denied ? 0x31 : 0x52), "wrong guest data byte");
+        const auto status = denied ? cpu::CopyResult::protected_access : cpu::CopyResult::ok;
+        require(memory.write(end, std::array<uint8_t, 1>{0x73}) == status &&
+                memory.read(end, byte) == cpu::CopyResult::ok && byte[0] == (denied ? 0x52 : 0x73),
+                "incorrect CPU write access at rounded end");
+    }
+    const auto& regs = result.exit.state;
+    require(result.exit.reason == cpu::Reason::service && result.target_identity &&
+            regs.rip == result.exit.trap_pc + 1, "wrong data protection frame");
+    if (count == 1 || count == 4) {
+        require(result.reason == "service_boundary" && result.target == "8zTFvBIAIN8#D#E" &&
+                result.target_identity->module == "libc.prx" && result.exit.trap_pc == fill_pc &&
+                result.return_pc == (count == 1 ? 0x802f55 : 0x802fe5) && regs.rax == (count == 1 ? uds::next : 0) &&
+                regs.rdi == (count == 1 ? second : next) && regs.rsi == 0 && regs.rdx == (count == 1 ? 128u : 32u),
+                "wrong fill boundary around data protection");
+    } else {
+        const auto& request = calls[count];
+        require(result.reason == (count == 2 ? "unresolved_call" : "service_boundary") &&
+                result.target == "vSMAm3cxYTY#C#D" && result.target_identity->module == "libkernel.prx" &&
+                result.exit.trap_pc == (count == 2 ? lazy : pc) && result.return_pc == request.return_pc &&
+                regs.rax == (count == 2 ? second : 0) && regs.rdi == request.output &&
+                regs.rsi == request.length && regs.rdx == request.source, "wrong sceKernelMprotect boundary");
     }
 }
 }
@@ -1206,11 +1290,12 @@ void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const auto uds_calls = uds::returns(mode);
+    const auto protection_calls = protection::returns(mode);
+    const auto uds_calls = uds::returns(protection_calls ? Mode::uds_register : mode);
     const auto save_calls = saves::returns(uds_calls ? Mode::save_unmount : mode);
     const auto dialog_calls = dialogs::returns(save_calls ? Mode::save_dialog : mode);
     const auto record_mode = dialog_calls ? Mode::strlcpy : mode;
-    const auto record_calls = records::returns(record_mode) + dialog_calls + save_calls + uds_calls;
+    const auto record_calls = records::returns(record_mode) + dialog_calls + save_calls + uds_calls + protection_calls;
     const auto thread_calls = threading::returns(record_calls ? Mode::attr_destroy : mode);
     const auto output_mode = thread_calls ? Mode::all_outputs : mode;
     const auto output_calls = outputs::returns(output_mode) + thread_calls + record_calls;
@@ -1329,6 +1414,9 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         options.native_dependencies.push_back({"libkernel.prx", "libkernel", "libkernel",
             0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
         threading::bind_services(thread_calls, options.native_dependencies.back());
+        if (protection_calls >= 3)
+            options.native_dependencies.back().exports.push_back({"vSMAm3cxYTY", loader::SymbolKind::function,
+                                                                    protection::pc});
         dialogs::add_dependencies(options, dialog_calls);
         saves::bind_services(save_calls, options);
         uds::add_dependency(uds_calls, options);
@@ -1337,7 +1425,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 37 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 38 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -1551,6 +1639,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (dialog_calls) dialogs::prepare(dialog_calls, *engine, startup.main_call->calls);
     if (save_calls) saves::prepare(save_calls, *engine, startup.main_call->calls);
     if (uds_calls) uds::prepare(uds_calls, *engine, startup.main_call->calls);
+    if (protection_calls) protection::prepare(protection_calls, *engine, startup.main_call->calls);
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -1606,7 +1695,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                         require(engine->memory().read(copy_output - 2, actual) == cpu::CopyResult::ok &&
                                 actual == expected, "wrong memcpy extent or contents");
                         if (sysmodule) {
-                            verify_ngs2(mode, result, engine->memory());
+                            if (protection_calls) protection::verify(mode, result, *engine);
+                            else verify_ngs2(mode, result, engine->memory());
                         } else if (copied) {
                             require(result.exit.reason == cpu::Reason::service && result.reason == "unresolved_call" &&
                                     result.target == "g8cM39EUZ6o#I#J" && result.target_identity &&
@@ -1959,6 +2049,10 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::uds_context);
         check(bytes, Mode::uds_handle);
         check(bytes, Mode::uds_register);
+        check(bytes, Mode::first_gpu_fill);
+        check(bytes, Mode::second_gpu_fill);
+        check(bytes, Mode::writable_data);
+        check(bytes, Mode::readonly_data);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);
