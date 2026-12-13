@@ -73,6 +73,7 @@ DEFERRED = {
     "--prepare-bulk-copy": 348,
     "--prepare-resource-tables": 348,
     "--prepare-callback-allocation": 348,
+    "--prepare-application-storage": 348,
 }
 
 
