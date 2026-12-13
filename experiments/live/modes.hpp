@@ -17,7 +17,8 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      save_mount, format, save_stat, save_unmount,
                      uds_module, uds_zero, uds_initialize, uds_user, uds_context, uds_handle, uds_register,
                      graphics_zero, graphics_reset, protect_write, protect_read,
-                     agc_init };
+                     agc_init,
+                     agc_defaults, agc_internal, agc_trinity };
 }
 
 enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
@@ -38,7 +39,8 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_missing, save_mount, format, save_stat, save_unmount,
                       prepare_universal, uds_module, uds_zero, uds_initialize, uds_user, prepare_registration, uds_context, uds_handle, uds_register,
                       prepare_graphics, graphics_zero, graphics_reset, protect_write, protect_read,
-                      prepare_agc, agc_init , count };
+                      prepare_agc, agc_init,
+                      prepare_defaults, agc_defaults, agc_internal, agc_trinity , count };
 
 // A CLI flag selects one link profile. Grouped executions include the
 // preceding N commands in the same group, each in a fresh session.
@@ -195,6 +197,11 @@ inline constexpr LiveOption options[] = {
 
     {"--prepare-agc", LiveMode::prepare_agc, Through::agc_init},
     {"--execute-agc", LiveMode::agc_init, Through::agc_init},
+
+    {"--prepare-defaults", LiveMode::prepare_defaults, Through::agc_trinity},
+    {"--execute-agc-defaults", LiveMode::agc_defaults, Through::agc_defaults},
+    {"--execute-agc-internal", LiveMode::agc_internal, Through::agc_internal, 1},
+    {"--execute-defaults", LiveMode::agc_trinity, Through::agc_trinity, 2},
 };
 
 static_assert([] {
