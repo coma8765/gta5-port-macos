@@ -68,6 +68,7 @@ DEFERRED = {
     "--prepare-callback-table": 350,
     "--prepare-frequency": 349,
     "--prepare-resource-fill": 348,
+    "--prepare-resource-lookups": 348,
 }
 
 
