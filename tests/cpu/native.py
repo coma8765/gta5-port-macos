@@ -25,7 +25,7 @@ def native_imports(data, intent, video, user, pad):
     if user:
         descriptors.append((13, 12))
     if pad:
-        descriptors.extend([(9, 8), (7, 6), (3, 2), (14, 13), (15, 14), (16, 15), (6, 5)])
+        descriptors.extend([(9, 8), (7, 6), (3, 2), (14, 13), (15, 14), (16, 15), (6, 5), (2, 1)])
     for i, (module, library_id) in enumerate(descriptors):
         base = dynamic + 48 * i
         assert all(struct.unpack_from("<Q", data, base + j * 16)[0] == 1 for j in range(3))
@@ -72,7 +72,9 @@ def native_imports(data, intent, video, user, pad):
                         (b"UdsContextXXXXX", b"5zBnau1uIEo#F#G"),
                         (b"UdsHandleXXXXXX", b"hT0IAEvN+M0#F#G"),
                         (b"UdsRegisterXXXX", b"tpFJ8LIKvPw#F#G"),
-                        (b"ProtectDataXXXX", b"vSMAm3cxYTY#C#D")):
+                        (b"ProtectDataXXXX", b"vSMAm3cxYTY#C#D"),
+                        (b"AgcInitXXXXXXXX", b"23LRUSvYu1M#B#C"),
+                        (b"AgcNextXXXXXXXX", b"2JtWUUiYBXs#B#C")):
         data = data.replace(symbol, nid)
     return data
 
@@ -131,7 +133,8 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
                      "libSceSaveData.native.prx", "libSceSaveData_native", "spare9",
                      "libSceCommonDialog.prx", "libSceCommonDialog", "spare10",
                      "libSceSaveDataDialog.native.prx", "libSceSaveDataDialog", "libSceSaveDataDialog.native",
-                     "libSceNpUniversalDataSystem.prx", "libSceNpUniversalDataSystem", "spare11")
+                     "libSceNpUniversalDataSystem.prx", "libSceNpUniversalDataSystem", "spare11",
+                     "libSceAgc.prx", "libSceAgc", "spare12")
         for dep in deps:
             library(root, llvm, dep, ".text\nret")
         flags = ["--no-as-needed", *deps]
@@ -800,10 +803,14 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             cmpb $0x52, 0x63017fff
             jne fail
             mov $0x62001700, %edi
-            xor %esi, %esi
-            mov $32, %edx
+            mov $13, %esi
             .org 0xfe0, 0x90
-            call FillServiceXXXX@PLT
+            call AgcInitXXXXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov $13, %edi
+            .org 0xff8, 0x90
+            call AgcNextXXXXXXXX@PLT
         .endif
         .endif
         .endif
