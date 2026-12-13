@@ -1014,6 +1014,49 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov $848, %edx
             .org 0x14d0, 0x90
             call FillServiceXXXX@PLT
+            cmp $0x7ffef7a0, %rax
+            jne fail
+            mov $33423360, %edi
+            mov $65536, %esi
+            mov $12, %edx
+            mov $0x62001e30, %ecx
+            .org 0x1510, 0x90
+            call KernelDirectXXX@PLT
+            test %eax, %eax
+            jne fail
+            cmpq $0x410000, 0x62001e30
+            jne fail
+            mov $0x62001e50, %edi
+            mov $32, %esi
+            mov $0x620017a0, %edx
+            mov $2, %ecx
+            mov $32640, %r8d
+            xor %eax, %eax
+            .org 0x1550, 0x90
+            call DirectLabelXXXX@PLT
+            cmp $16, %eax
+            jne fail
+            mov $0x62001e80, %edi
+            mov $33423360, %esi
+            mov $50, %edx
+            xor %ecx, %ecx
+            mov 0x62001e30, %r8
+            mov $65536, %r9d
+            movq $0x62001e50, (%rsp)
+            .org 0x1590, 0x90
+            call DirectMapXXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov 0x62001e80, %rcx
+            cmp $0x52410000, %rcx
+            jne fail
+            movb $0x85, (%rcx)
+            movb $0x96, 33423359(%rcx)
+            mov $0x62001e90, %edi
+            xor %esi, %esi
+            mov $32, %edx
+            .org 0x15e0, 0x90
+            call FillServiceXXXX@PLT
         .endif
         .endif
         .endif
