@@ -56,7 +56,8 @@ def native_imports(data, intent, video, user, pad):
                         (b"PthreadAttrInit", b"nsYoNRywwNg#C#D"),
                         (b"ThreadStackSize", b"UTXzJbWhhTE#C#D"),
                         (b"ThreadCreateXXX", b"6UgtwV+0zb4#C#D"),
-                        (b"ThreadDestroyXX", b"62KCwEMmzcM#C#D")):
+                        (b"ThreadDestroyXX", b"62KCwEMmzcM#C#D"),
+                        (b"StringCopyXXXXX", b"SfQIZcqvvms#D#E")):
         data = data.replace(symbol, nid)
     return data
 
@@ -609,6 +610,29 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov $112, %edx
             .org 0xb50, 0x90
             call FillServiceXXXX@PLT
+            cmp $0x62000e80, %rax
+            jne fail
+            mov %rax, %rdi
+            mov $0x62000d80, %esi
+            mov $112, %edx
+            .org 0xb80, 0x90
+            call CopyServiceXXXX@PLT
+            cmp $0x62000e80, %rax
+            jne fail
+            cmpb $112, 111(%rax)
+            jne fail
+            mov $0x62000f00, %edi
+            xor %esi, %esi
+            mov $32, %edx
+            .org 0xbb0, 0x90
+            call FillServiceXXXX@PLT
+            cmp $0x62000f00, %rax
+            jne fail
+            mov $0x62000f40, %edi
+            mov $0x62000f80, %esi
+            mov $32, %edx
+            .org 0xbe0, 0x90
+            call StringCopyXXXXX@PLT
         .endif
         .endif
         .endif

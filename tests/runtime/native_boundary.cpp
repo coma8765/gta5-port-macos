@@ -67,7 +67,8 @@ enum class Mode {
     mastering_copy, mastering_query, mastering_allocate, mastering_create, mastering_voices,
     first_route, first_play, all_routes,
     first_master_setup, master_setups, first_output, first_master_play, all_outputs,
-    attr_init, attr_stack, thread_create, attr_destroy
+    attr_init, attr_stack, thread_create, attr_destroy,
+    record_fill, record_copy, second_fill
 };
 
 namespace submixer {
@@ -737,7 +738,65 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 }
 }
 
+namespace records {
+constexpr uint64_t source = scratch + 0xd80, record = threading::zero_target, second = scratch + 0xf00;
+constexpr uint64_t destination = scratch + 0xf40, label = scratch + 0xf80;
+constexpr std::array<uint8_t, 8> text{'f','i','x','t','u','r','e',0};
+
+unsigned returns(Mode mode) {
+    switch (mode) {
+    case Mode::record_fill: return 1;
+    case Mode::record_copy: return 2;
+    case Mode::second_fill: return 3;
+    default: return 0;
+    }
+}
+
+void prepare(Mode mode, cpu::Engine& engine, std::vector<PlatformCall>& calls) {
+    std::array<uint8_t, 112> data;
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i + 1);
+    engine.write(source, data);
+    std::array<uint8_t, 240> guard;
+    guard.fill(0xa5);
+    engine.write(record - 8, guard);
+    engine.write(label, text);
+    calls.push_back({Service::fill, fill_pc, 0x802b55, 0x7ffeff88, record, 0, 112});
+    if (mode == Mode::record_fill) return;
+    calls.push_back({Service::copy, copy_pc, 0x802b85, 0x7ffeff88, record, source, 112});
+    if (mode == Mode::record_copy) return;
+    calls.push_back({Service::fill, fill_pc, 0x802bb5, 0x7ffeff88, second, 0, 32});
+}
+
+void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    std::array<uint8_t, 240> expected, actual{};
+    expected.fill(0xa5);
+    for (unsigned i = 0; i < 112; ++i)
+        expected[8 + i] = mode == Mode::record_fill ? 0 : static_cast<uint8_t>(i + 1);
+    if (returns(mode) >= 3) std::fill_n(expected.begin() + 136, 32, 0);
+    require(memory.read(record - 8, actual) == cpu::CopyResult::ok && actual == expected,
+            "wrong post-thread memory contents or write extent");
+    const auto& regs = result.exit.state;
+    require(result.thread_status == 0x80020023u && result.exit.reason == cpu::Reason::service &&
+            result.target_identity && result.target_identity->module == "libc.prx" &&
+            regs.rip == result.exit.trap_pc + 1, "wrong post-thread libc frame");
+    if (mode == Mode::record_fill) {
+        require(result.reason == "service_boundary" && result.target == "Q3VBxCXhUHs#D#E" &&
+                result.exit.trap_pc == copy_pc && result.return_pc == 0x802b85 && regs.rax == record &&
+                regs.rdi == record && regs.rsi == source && regs.rdx == 112, "wrong record copy boundary");
+    } else if (mode == Mode::record_copy) {
+        require(result.reason == "service_boundary" && result.target == "8zTFvBIAIN8#D#E" &&
+                result.exit.trap_pc == fill_pc && result.return_pc == 0x802bb5 && regs.rax == record &&
+                regs.rdi == second && regs.rsi == 0 && regs.rdx == 32, "wrong second memset boundary");
+    } else {
+        require(result.reason == "unresolved_call" && result.target == "SfQIZcqvvms#D#E" &&
+                result.exit.trap_pc == lazy && result.return_pc == 0x802be5 && regs.rax == second &&
+                regs.rdi == destination && regs.rsi == label && regs.rdx == 32, "wrong strlcpy boundary");
+    }
+}
+}
+
 void verify_sampler(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    if (records::returns(mode)) return records::verify(mode, result, memory);
     if (threading::returns(mode)) return threading::verify(mode, result, memory);
     if (outputs::returns(mode)) return outputs::verify(mode, result, memory);
     if (mastering::returns(mode)) return mastering::verify(mode, result, memory);
@@ -865,9 +924,10 @@ void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const auto thread_calls = threading::returns(mode);
+    const auto record_calls = records::returns(mode);
+    const auto thread_calls = threading::returns(record_calls ? Mode::attr_destroy : mode);
     const auto output_mode = thread_calls ? Mode::all_outputs : mode;
-    const auto output_calls = outputs::returns(output_mode) + thread_calls;
+    const auto output_calls = outputs::returns(output_mode) + thread_calls + record_calls;
     const auto mastering_mode = output_calls ? Mode::all_routes : mode;
     const auto mastering_calls = mastering::returns(mastering_mode);
     const auto reverb_mode = mastering_calls ? Mode::reverb_run : mode;
@@ -986,7 +1046,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 25 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 26 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -1196,6 +1256,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (mastering_calls) mastering::prepare(mastering_mode, *engine, startup.main_call->calls);
     if (output_calls) outputs::prepare(output_mode, *engine, startup.main_call->calls);
     if (thread_calls) threading::prepare(thread_calls, *engine, startup.main_call->calls);
+    if (record_calls) records::prepare(mode, *engine, startup.main_call->calls);
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -1583,6 +1644,9 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::attr_stack);
         check(bytes, Mode::thread_create);
         check(bytes, Mode::attr_destroy);
+        check(bytes, Mode::record_fill);
+        check(bytes, Mode::record_copy);
+        check(bytes, Mode::second_fill);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);
