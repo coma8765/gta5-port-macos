@@ -74,6 +74,10 @@ public:
     static constexpr uint64_t sampler_bytes = 168 + 16 * sampler_voices;
     static constexpr uint64_t sampler_buffer_size = sampler_bytes + 7 + 7;
 
+    static constexpr uint32_t submixer_id = 0x2000, submixer_voices = 5;
+    static constexpr uint64_t submixer_handle = 3;
+    static constexpr uint64_t submixer_buffer_size = 168 + 16 * submixer_voices + 7 + 7;
+
     struct Rack {
         System buffer;
         uint64_t owner, first_voice;
@@ -81,12 +85,16 @@ public:
     };
 
     const Rack* lookup_rack(uint64_t handle) const {
-        return handle == sampler_handle && sampler_ ? &*sampler_ : nullptr;
+        if (handle < sampler_handle || handle >= sampler_handle + racks_.size()) return nullptr;
+        const auto& rack = racks_[handle - sampler_handle];
+        return rack ? &*rack : nullptr;
     }
 
     static uint32_t rack_query(cpu::GuestMemory& memory, uint64_t id, uint64_t options, uint64_t output) {
-        require_sampler(id, options);
-        return query_size(memory, output, sampler_buffer_size);
+        const auto config = rack_config(memory, id, options);
+        if (options && overlap(options, config.option_size, output, 56))
+            throw std::runtime_error("ngs2_buffer_overlap");
+        return query_size(memory, output, config.buffer_size);
     }
 
     // One silent system per session. Guest storage stays caller-owned. No
@@ -94,7 +102,7 @@ public:
     uint32_t create(cpu::GuestMemory& memory, uint64_t options, uint64_t context, uint64_t output) {
         if (options) throw std::runtime_error("unsupported_ngs2_options");
         if (system_) throw std::runtime_error("ngs2_already_created");
-        system_ = allocate(memory, context, output, system_buffer_size, system_handle, 0,
+        system_ = allocate(memory, context, output, system_buffer_size, system_handle, 0, 0, 0,
                            [](auto put) {
             put(88, uint32_t{1});  // session UID
             put(92, uint32_t{64});
@@ -108,35 +116,72 @@ public:
 
     uint32_t rack_create(cpu::GuestMemory& memory, uint64_t owner, uint64_t id, uint64_t options,
                          uint64_t context, uint64_t output) {
-        require_sampler(id, options);
+        const auto config = rack_config(memory, id, options);
         if (!lookup(owner)) throw std::runtime_error("invalid_ngs2_system");
-        if (sampler_) throw std::runtime_error("ngs2_rack_already_created");
-        constexpr uint64_t first_voice = 0x1000;
-        const auto buffer = allocate(memory, context, output, sampler_buffer_size, sampler_handle, 1,
-                                     [&](auto put) {
+        auto& slot = racks_.at(config.handle - sampler_handle);
+        if (slot) throw std::runtime_error("ngs2_rack_already_created");
+        const auto buffer = allocate(memory, context, output, config.buffer_size, config.handle,
+                                     rack_count_ + 1, options, config.option_size, [&](auto put) {
+            // Private silent workspace metadata, independent of any public GetInfo layout.
             put(88, owner);
-            put(100, sampler_id);
-            put(104, uint32_t{2}); // UID
+            put(96, config.type);
+            put(100, static_cast<uint32_t>(id));
+            put(104, static_cast<uint32_t>(config.handle));
             put(108, uint32_t{64});
             put(112, uint32_t{512});
-            put(116, sampler_voices);
-            put(120, sampler_voices); // channel work slots
+            put(116, config.voices);
+            put(120, config.channel_works);
+            put(124, config.inputs);
             put(128, uint32_t{1}); // matrix count
             put(132, uint32_t{8}); // port count
             put(136, uint32_t{1}); // in use
-            for (uint32_t i = 0; i < sampler_voices; ++i)
-                put(168 + i * 16, first_voice + i);
+            for (uint32_t i = 0; i < config.voices; ++i)
+                put(168 + i * 16, config.first_voice + i);
         });
-        sampler_ = Rack{buffer, owner, first_voice, sampler_id, sampler_voices};
+        slot = Rack{buffer, owner, config.first_voice, static_cast<uint32_t>(id), config.voices};
+        ++rack_count_;
         return 0;
     }
 
 private:
     std::optional<System> system_;
-    std::optional<Rack> sampler_;
+    std::array<std::optional<Rack>, 2> racks_{};
+    uint32_t rack_count_{};
 
-    static void require_sampler(uint64_t id, uint64_t options) {
-        if (id != sampler_id || options) throw std::runtime_error("unsupported_ngs2_rack");
+    struct RackConfig {
+        uint64_t handle, first_voice, buffer_size, option_size;
+        uint32_t type, voices, channel_works, inputs;
+    };
+
+    static RackConfig rack_config(cpu::GuestMemory& memory, uint64_t id, uint64_t options) {
+        if (id == sampler_id && !options)
+            return {sampler_handle, 0x1000, sampler_buffer_size, 0, 0, sampler_voices, sampler_voices, 0};
+        if (id != submixer_id || !options) throw std::runtime_error("unsupported_ngs2_rack");
+
+        // PS5: size_t, 64-byte name, flags, limits, reserved, five extension
+        // words and trailing padding. Only this complete silent profile is supported.
+        // https://github.com/boykopovar/AnyPS5/blob/18251e626141b2f8d3b6e8459270738d8a61b1d1/core/libs/prx/libSceNgs2.native/include/Ngs2Types.hpp#L247-L282
+        std::array<uint8_t, 200> bytes{};
+        if (memory.read(options, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_options_unreadable");
+        std::array<uint32_t, 50> expected{};
+        expected[0] = bytes.size();
+        expected[76 / 4] = 512; // grain
+        expected[80 / 4] = submixer_voices;
+        expected[84 / 4] = 1;  // input delay blocks
+        expected[88 / 4] = 1;  // matrices
+        expected[92 / 4] = 8;  // ports
+        expected[96 / 4] = 10; // voice channels
+        expected[100 / 4] = 2; // output channels
+        expected[176 / 4] = 8; // channels
+        expected[180 / 4] = 4; // envelope points
+        expected[184 / 4] = 8; // filters
+        expected[188 / 4] = 1; // inputs
+        expected[192 / 4] = 8; // peak meter blocks
+        if (std::bit_cast<decltype(expected)>(bytes) != expected)
+            throw std::runtime_error("unsupported_ngs2_rack");
+        return {submixer_handle, 0x2000, submixer_buffer_size, bytes.size(), 1,
+                submixer_voices, 8 * submixer_voices, 1};
     }
 
     static uint32_t query_size(cpu::GuestMemory& memory, uint64_t output, uint64_t size) {
@@ -154,7 +199,8 @@ private:
 
     // The same caller-owned layout and validation apply to both system and rack.
     System allocate(cpu::GuestMemory& memory, uint64_t context, uint64_t output, size_t required,
-                    uint64_t handle, uint32_t rack_count, auto initialize) const {
+                    uint64_t handle, uint32_t rack_count, uint64_t options, uint64_t option_size,
+                    auto initialize) const {
         std::array<uint8_t, 64> bytes{};
         if (!context || memory.read(context, bytes) != cpu::CopyResult::ok)
             throw std::runtime_error("ngs2_context_unreadable");
@@ -172,10 +218,16 @@ private:
             overlap(next.workspace, next.size, output, 8))
             throw std::runtime_error("ngs2_buffer_overlap");
 
-        if (system_ && (overlap(system_->workspace, system_->size, next.workspace, next.size) ||
-                        overlap(system_->workspace, system_->size, context, 64) ||
-                        overlap(system_->workspace, system_->size, output, 8)))
+        auto conflicts = [&](uint64_t address, uint64_t size) {
+            return overlap(address, size, next.workspace, next.size) ||
+                   overlap(address, size, context, 64) || overlap(address, size, output, 8);
+        };
+        if ((system_ && conflicts(system_->workspace, system_->size)) ||
+            (options && conflicts(options, option_size)))
             throw std::runtime_error("ngs2_buffer_overlap");
+        for (const auto& rack : racks_)
+            if (rack && conflicts(rack->buffer.workspace, rack->buffer.size))
+                throw std::runtime_error("ngs2_buffer_overlap");
 
         // Only the aligned metadata and work area change. Preserve slack.
         std::vector<uint8_t> original(required);
@@ -183,7 +235,7 @@ private:
             throw std::runtime_error("ngs2_workspace_unreadable");
         auto initialized = original;
         auto info = initialized.data() + ((-next.workspace) & 7);
-        std::memset(info, 0, rack_count ? sampler_bytes : system_bytes);
+        std::memset(info, 0, rack_count ? required - 14 : system_bytes);
         auto put = [info](size_t offset, auto value) {
             std::memcpy(info + offset, &value, sizeof(value));
         };

@@ -164,6 +164,51 @@ void create_checks() {
         check(word(rack_info + 168 + 16 * i) == rack->first_voice + i &&
               word(rack_info + 176 + 16 * i) == 0);
     fails("ngs2_rack_already_created", sampler);
+    constexpr uint64_t options = 70400, mix_output = 70616, mix_work = 70633, mix_info = 70640;
+    mem.bytes.resize(mix_work + 263, 0xa5);
+    std::fill_n(mem.bytes.data() + options, 200, 0);
+    put(options, 200);
+    put(options + 76, uint64_t{5} << 32 | 512);
+    put(options + 84, uint64_t{1} << 32 | 1);
+    put(options + 92, uint64_t{10} << 32 | 8);
+    put(options + 100, 2);
+    put(options + 176, uint64_t{4} << 32 | 8);
+    put(options + 184, uint64_t{1} << 32 | 8);
+    put(options + 192, 8);
+    auto query = [&] { return Ngs2::rack_query(mem, 8192, options, context); };
+    auto create = [&] { return system.rack_create(mem, 1, 8192, options, context, mix_output); };
+    fails("ngs2_options_unreadable", [&] { Ngs2::rack_query(mem, 8192, UINT64_MAX, context); });
+    fails("ngs2_buffer_overlap", [&] { Ngs2::rack_query(mem, 8192, options, options + 199); });
+    for (size_t i = 0; i < 200; ++i) {
+        mem.bytes[options + i] ^= 1;
+        fails("unsupported_ngs2_rack", query);
+        mem.bytes[options + i] ^= 1;
+    }
+    check(query() == 0 && word(context + 8) == 262 && word(context + 56) == 0x12345678);
+    put(context, rack_info);
+    fails("ngs2_buffer_overlap", create);
+    put(context, options);
+    fails("ngs2_buffer_overlap", create);
+    put(context, mix_work);
+    mem.bytes[options + 80] = 6;
+    fails("unsupported_ngs2_rack", create);
+    mem.bytes[options + 80] = 5;
+    mem.protected_address = mix_output;
+    fails("ngs2_output_unwritable", create);
+    check(word(info + 104) == 1 && !system.lookup_rack(3));
+    mem.protected_address = 0;
+    check(create() == 0 && word(mix_output) == 3 && word(info + 104) == 2);
+    const auto* mixer = system.lookup_rack(3);
+    check(mixer && mixer->id == 8192 && mixer->voices == 5 && mixer->owner == 1);
+    check(system.lookup_rack(2) == rack && rack->voices == 256 && word(rack_output) == 2);
+    check(word(mix_info + 96) == (uint64_t{8192} << 32 | 1));
+    check(word(mix_info + 120) == (uint64_t{1} << 32 | 40));
+    check(mem.bytes[mix_info - 1] == 0xa5 && mem.bytes[mix_info + 248] == 0xa5);
+    for (unsigned i = 0; i < 5; ++i)
+        check(word(mix_info + 168 + 16 * i) == mixer->first_voice + i &&
+              word(mix_info + 176 + 16 * i) == 0);
+    fails("ngs2_rack_already_created", create);
+
     Ngs2 fresh;
     check(!fresh.lookup_rack(2));
     fails("invalid_ngs2_system", [&] { fresh.rack_create(mem, 1, 4096, 0, context, rack_output); });
