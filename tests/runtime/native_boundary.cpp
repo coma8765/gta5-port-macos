@@ -1118,8 +1118,13 @@ constexpr auto copy_bytes = [] {
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i + 1);
     return data;
 }();
-using ExtraGuards = std::array<uint8_t, 0x4d0>;
-constexpr std::array<PlatformCall, 50> calls{{
+constexpr uint64_t compare_pc = first + 134, strings = extra + 0x500;
+// Crossing the sign bit distinguishes unsigned byte order. The last
+// string differs from the first only after the terminating zero.
+constexpr std::array<uint8_t, 12> comparison_data{
+    'x', 0x01, 0, 0x42, 'x', 0xff, 0, 0x42, 'x', 0x01, 0, 0x19};
+using ExtraGuards = std::array<uint8_t, 0x520>;
+constexpr std::array<PlatformCall, 54> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1170,6 +1175,10 @@ constexpr std::array<PlatformCall, 50> calls{{
     {Service::default_owner, first + 126, 0x803b85, attribute_rsp, extra + 0x4b0, 0, 0, driver_tail},
     {Service::max_name_length, first + 128, 0x803ba5, attribute_rsp, extra + 0x4c0, 0, 0, length_tail},
     {Service::copy, copy_pc, 0x803bd5, attribute_rsp, sixth_base, staging, 192},
+    {Service::copy, copy_pc, 0x803bf5, attribute_rsp, sixth_base + 256, payload, 48},
+    {Service::compare, compare_pc, 0x803c15, attribute_rsp, strings, strings + 4},
+    {Service::compare, compare_pc, 0x803c35, attribute_rsp, strings + 4, strings},
+    {Service::compare, compare_pc, 0x803c55, attribute_rsp, strings, strings + 8},
 }};
 
 unsigned returns(Mode mode) {
@@ -1250,6 +1259,8 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         std::fill_n(guards.begin() + (fifth_output - extra), 8, 0);
         std::fill_n(guards.begin() + (sixth_output - extra), 8, 0);
         std::copy(copy_bytes.begin(), copy_bytes.end(), guards.begin() + (payload - extra));
+        std::copy(comparison_data.begin(), comparison_data.end(), guards.begin() + (strings - extra));
+        engine.write(compare_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.map(extra, 4096, 6);
         engine.write(extra, guards);
     }
@@ -1301,6 +1312,7 @@ void verify_post_registration(const Result& result, cpu::Engine& engine) {
         std::copy(copy_bytes.begin(), copy_bytes.end(), expected.begin() + (where - extra));
     std::fill_n(expected.begin() + 0x410, 40, 0);
     std::fill_n(expected.begin() + 0x450, 40, 0);
+    std::copy(comparison_data.begin(), comparison_data.end(), expected.begin() + (strings - extra));
     require(memory.read(extra, actual) == cpu::CopyResult::ok && actual == expected,
             "wrong post-registration mapping, staging copy, clears, driver outputs or guards");
     std::array<uint8_t, 1> byte{};
@@ -1310,15 +1322,16 @@ void verify_post_registration(const Result& result, cpu::Engine& engine) {
             memory.read(fifth_base + fifth_size - 1, byte) == cpu::CopyResult::ok && byte[0] == 0xda &&
             memory.read(sixth_base + sixth_size, byte) == cpu::CopyResult::unmapped,
             "wrong post-registration mapping extents or guest writes");
-    std::array<uint8_t, 304> mapped{}, wanted{};
+    std::array<uint8_t, 312> mapped{}, wanted{};
     std::copy(copy_bytes.begin(), copy_bytes.end(), wanted.begin());
+    std::copy_n(copy_bytes.begin(), 48, wanted.begin() + 256);
     require(memory.read(sixth_base, mapped) == cpu::CopyResult::ok && mapped == wanted,
-            "wrong mapped 192-byte copy or untouched next destination");
-    require(result.reason == "service_boundary" && result.exit.trap_pc == copy_pc &&
-            result.target == "Q3VBxCXhUHs#D#E" && result.target_identity->module == "libc.prx" &&
-            result.return_pc == 0x803bf5 && regs.rsp == attribute_rsp && regs.rax == sixth_base &&
-            regs.rdi == sixth_base + 256 && regs.rsi == payload && regs.rdx == 48,
-            "wrong 48-byte copy boundary");
+            "wrong mapped 192-byte or 48-byte copy extent");
+    require(result.reason == "service_boundary" && result.exit.trap_pc == calls[0].trap_pc &&
+            result.target == "B+vc2AO2Zrc#C#D" && result.target_identity->module == "libkernel.prx" &&
+            result.return_pc == 0x803c75 && regs.rsp == attribute_rsp && !regs.rax &&
+            regs.rdi == 65536 && regs.rsi == alignment && regs.rdx == 12 && regs.rcx == regs.rsp + 8,
+            "wrong direct allocation boundary after string comparisons");
 }
 
 void verify_bad_group(const Result& result, cpu::Engine& engine) {
@@ -1894,6 +1907,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (constructors) libc.exports.push_back({"8zTFvBIAIN8", loader::SymbolKind::function, fill_pc});
     if (copy) libc.exports.push_back({"Q3VBxCXhUHs", loader::SymbolKind::function, copy_pc});
     if (ngs2) libc.exports.push_back({"gQX+4GDQjpM", loader::SymbolKind::function, malloc_pc});
+    if (mode == Mode::surface_map)
+        libc.exports.push_back({"Ovb2dSJOAuE", loader::SymbolKind::function, direct::compare_pc});
     if (direct_calls >= 2)
         libc.exports.push_back({"xEszJVGpybs", loader::SymbolKind::function, direct::calls[1].trap_pc});
     if (record_mode == Mode::strlcpy)
@@ -2003,7 +2018,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 50 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 51 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
