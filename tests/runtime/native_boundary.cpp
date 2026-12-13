@@ -1098,7 +1098,13 @@ constexpr uint64_t nested_rsp = 0x7ffeff88 - 0x800, nested_surface = nested_rsp 
 constexpr uint64_t third_physical = scratch + 0x1e30, third_label = scratch + 0x1e50;
 constexpr uint64_t third_output = scratch + 0x1e80, third_base = 0x52410000, third_size = 510 * alignment;
 constexpr char third_name[] = "fixture2_32640KB";
-constexpr std::array<PlatformCall, 20> calls{{
+constexpr uint64_t fourth_physical = scratch + 0x1ec0, fourth_label = scratch + 0x1ee0;
+constexpr uint64_t fourth_output = scratch + 0x1f10, fourth_base = 0x543f0000;
+constexpr char fourth_name[] = "fixture3_32640KB";
+constexpr uint64_t attribute = scratch + 0x1f60, attribute_rsp = 0x7ffeff78;
+constexpr uint64_t guard_start = scratch + 0x1e88;
+using SurfaceGuards = std::array<uint8_t, attribute + 80 + 8 - guard_start>;
+constexpr std::array<PlatformCall, 27> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1119,6 +1125,13 @@ constexpr std::array<PlatformCall, 20> calls{{
     {Service::direct_allocate, first + 120, 0x803515, nested_rsp, third_physical, alignment, third_size},
     {Service::direct_label, first + 122, 0x803555, nested_rsp, third_label, format, 32},
     {Service::direct_map, first + 124, 0x803595, nested_rsp, third_output, alignment, third_size, third_label},
+    {Service::default_owner, first + 126, 0x8035e5, nested_rsp, scratch + 0x1e90, 0, 0, driver_tail},
+    {Service::max_name_length, first + 128, 0x803605, nested_rsp, scratch + 0x1ea0, 0, 0, length_tail},
+    {Service::direct_allocate, first + 120, 0x803635, nested_rsp, fourth_physical, alignment, third_size},
+    {Service::direct_label, first + 122, 0x803675, nested_rsp, fourth_label, format, 32},
+    {Service::direct_map, first + 124, 0x8036b5, nested_rsp, fourth_output, alignment, third_size, fourth_label},
+    {Service::default_owner, first + 126, 0x8036f5, nested_rsp, scratch + 0x1f20, 0, 0, driver_tail},
+    {Service::max_name_length, first + 128, 0x803715, nested_rsp, scratch + 0x1f30, 0, 0, length_tail},
 }};
 
 unsigned returns(Mode mode) {
@@ -1142,8 +1155,8 @@ unsigned returns(Mode mode) {
     case Mode::wrong_surface_length: return 15;
     case Mode::second_surface_fill: return 16;
     case Mode::nested_surface_fill: return 17;
-    // Run the large allocation, label and mapping in a single session.
-    case Mode::surface_map: return 20;
+    // Keep both large surface mappings in one session.
+    case Mode::surface_map: return calls.size();
     default: return 0;
     }
 }
@@ -1181,9 +1194,36 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         std::fill_n(third.begin() + 88, 8, 0);
         engine.write(third_physical - 8, third);
     }
+    if (count == calls.size()) {
+        SurfaceGuards fourth;
+        fourth.fill(0xa5);
+        std::fill_n(fourth.begin() + (fourth_output - guard_start), 8, 0);
+        engine.write(guard_start, fourth);
+    }
     for (unsigned i = 0; i < std::min(count, 9u); ++i)
         if (i < 3 || i >= 7) engine.write(calls[i].trap_pc + 1, std::array<uint8_t, 1>{0xc3});
     sites.insert(sites.end(), calls.begin(), calls.begin() + count);
+}
+
+void verify_video_attribute(const Result& result, cpu::GuestMemory& memory) {
+    const auto& regs = result.exit.state;
+    SurfaceGuards expected, actual{};
+    expected.fill(0xa5);
+    const auto offset = std::bit_cast<std::array<uint8_t, 8>>(size + second_size + third_size);
+    const auto address = std::bit_cast<std::array<uint8_t, 8>>(fourth_base);
+    std::copy(offset.begin(), offset.end(), expected.begin() + (fourth_physical - guard_start));
+    std::copy_n(fourth_name, sizeof(fourth_name), expected.begin() + (fourth_label - guard_start));
+    std::copy(address.begin(), address.end(), expected.begin() + (fourth_output - guard_start));
+    require(memory.read(guard_start, actual) == cpu::CopyResult::ok && actual == expected,
+            "wrong fourth allocation, label, driver outputs or attribute guard");
+    std::array<uint8_t, 16> options{};
+    require(result.reason == "unresolved_call" && result.exit.trap_pc == lazy &&
+            result.target == "PjS5uASwcV8#K#L" && result.target_identity->module == "libSceVideoOut.prx" &&
+            result.return_pc == 0x803775 && regs.rsp == attribute_rsp && regs.rax == 0x8a6c9018u &&
+            regs.rdi == attribute && regs.rsi == 0x8000000022000000ULL && !regs.rdx &&
+            regs.rcx == 3840 && regs.r8 == 2160 && !regs.r9 &&
+            memory.read(regs.rsp + 8, options) == cpu::CopyResult::ok && options == std::array<uint8_t, 16>{},
+            "wrong deferred VideoOut attribute call");
 }
 
 void verify_surface_map(Mode mode, const Result& result, cpu::Engine& engine) {
@@ -1202,8 +1242,9 @@ void verify_surface_map(Mode mode, const Result& result, cpu::Engine& engine) {
     }
     require(memory.read(third_physical - 8, actual) == cpu::CopyResult::ok && actual == expected,
             "wrong third allocation, label, map address or guard");
-    require(regs.rsp == nested_rsp && engine.gpu_readable(third_base, third_size) == mapped &&
-            !engine.gpu_readable(third_base, third_size + 1), "wrong third GPU extent or stack frame");
+    require(engine.gpu_readable(third_base, third_size) == mapped &&
+            engine.gpu_readable(fourth_base, third_size) == mapped &&
+            !engine.gpu_readable(fourth_base, third_size + 1), "wrong GPU surface extents");
     if (!mapped) {
         require(result.exit.trap_pc == calls[17].trap_pc && result.return_pc == calls[17].return_pc &&
                 result.target == "B+vc2AO2Zrc#C#D" && result.target_identity->module == "libkernel.prx" &&
@@ -1214,12 +1255,11 @@ void verify_surface_map(Mode mode, const Result& result, cpu::Engine& engine) {
     std::array<uint8_t, 1> byte{};
     require(memory.read(third_base, byte) == cpu::CopyResult::ok && byte[0] == 0x85 &&
             memory.read(third_base + third_size - 1, byte) == cpu::CopyResult::ok && byte[0] == 0x96 &&
-            memory.read(third_base + third_size, byte) == cpu::CopyResult::unmapped,
+            memory.read(fourth_base, byte) == cpu::CopyResult::ok && byte[0] == 0xa7 &&
+            memory.read(fourth_base + third_size - 1, byte) == cpu::CopyResult::ok && byte[0] == 0xb8 &&
+            memory.read(fourth_base + third_size, byte) == cpu::CopyResult::unmapped,
             "wrong surface memory bounds or guest writes");
-    require(result.exit.trap_pc == fill_pc && result.return_pc == 0x8035e5 &&
-            result.target == "8zTFvBIAIN8#D#E" && result.target_identity->module == "libc.prx" &&
-            !regs.rax && regs.rdi == scratch + 0x1e90 && !regs.rsi && regs.rdx == 32,
-            "wrong memset after surface map");
+    verify_video_attribute(result, memory);
 }
 
 void verify_surface(Mode mode, const Result& result, cpu::GuestMemory& memory) {
@@ -1299,7 +1339,7 @@ void verify_second(Mode mode, const Result& result, cpu::Engine& engine) {
                 "wrong deferred maximum name length query");
         return;
     }
-    if (mode != Mode::wrong_repeat_output)
+    if (mode != Mode::wrong_repeat_output && mode != Mode::surface_map)
         require(result.reason == "service_boundary", "expected bound call after maximum name length");
     if (count < 12)
         require(result.exit.trap_pc == calls[count].trap_pc && result.return_pc == calls[count].return_pc,
@@ -1853,7 +1893,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 48 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 49 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -2087,7 +2127,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                 word(scratch) == (both ? 0x2211 : 0x11), "wrong constructor order or service count");
         if (video) {
             const auto& regs = result.exit.state;
-            const auto expected_rsp = direct_calls >= 16 ? direct::nested_rsp : 0x7ffeff88;
+            const auto expected_rsp = mode == Mode::surface_map ? direct::attribute_rsp :
+                                      direct_calls >= 16 ? direct::nested_rsp : 0x7ffeff88;
             require(result.main_entered && result.game_intent_returned && regs.rsp == expected_rsp,
                     "wrong VideoOut frame");
             if (pad) {
