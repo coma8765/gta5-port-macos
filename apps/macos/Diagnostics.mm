@@ -25,12 +25,18 @@ NSString *startupDescription(NSString *launchFlag) {
     if ([launchFlag isEqual:@"--execute-threads"]) return @"Check the single-thread limit and guest cleanup.";
     if ([launchFlag isEqual:@"--execute-records"]) return @"Check the guest callback table and the save directory name.";
     if ([launchFlag isEqual:@"--execute-dialogs"]) return @"Initialize the offline services and stop before mounting a save.";
+    if ([launchFlag isEqual:@"--execute-missing"]) return @"Check the empty save namespace and guest cleanup.";
+    if ([launchFlag isEqual:@"--execute-registration"]) return @"Associate a local UDS context and handle without network access.";
+    if ([launchFlag isEqual:@"--execute-graphics"]) return @"Check graphics data permissions before AGC initialization.";
+    if ([launchFlag isEqual:@"--execute-agc"]) return @"Check AGC version 13 setup and stop before querying register defaults.";
     return @"Run to the selected startup boundary.";
 }
 
 // Report only observed progress, even if the selected mode aimed further.
 static NSString *progress(NSDictionary *report) {
     if (![report[@"executed"] isEqual:@YES]) return nil;
+    if ([report[@"agc_initialized"] isEqual:@YES]) return @"AGC version 13 initialized";
+    if ([report[@"uds_registered"] isEqual:@YES]) return @"Local UDS context registered";
     if ([report[@"save_dialog_initialized"] isEqual:@YES]) return @"Offline save services initialized";
     if ([report[@"save_dialog_loaded"] isEqual:@YES]) return @"Save dialog module loaded";
     if ([report[@"thread_status"] isEqual:@(0x80020023u)]) return @"Single-thread limit reached";
@@ -89,7 +95,7 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
                             @"pad_initialized", @"initial_user", @"pad_handle", @"pad_info_returned", @"copied", @"ngs2_loaded", @"ngs2_queried", @"allocation", @"ngs2_handle", @"sampler_handle", @"sampler_queried",
                             @"submixer_handle", @"submixer_queried", @"rack_info_returned", @"voice_returns", @"voice_controls",
                             @"reverb_handle", @"mastering_handle", @"play_events", @"thread_status",
-                            @"save_dialog_loaded", @"save_data_initialized", @"common_initialized", @"save_dialog_initialized",
+                            @"agc_initialized", @"uds_registered", @"save_dialog_loaded", @"save_data_initialized", @"common_initialized", @"save_dialog_initialized",
                             @"verified_prefixes", @"prefix_dispatches", @"provider", @"slot",
                             @"dispatch_count", @"elapsed_us",
                             @"relative", @"eager", @"plt", @"deferred", @"source_unchanged"]) {

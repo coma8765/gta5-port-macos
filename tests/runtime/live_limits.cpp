@@ -72,7 +72,8 @@ int main() {
                       LiveMode::prepare_save_user, LiveMode::dialog_module, LiveMode::save_user, LiveMode::prepare_dialogs, LiveMode::save_data, LiveMode::common_dialog, LiveMode::save_dialog, LiveMode::mount_zero,
                       LiveMode::prepare_missing, LiveMode::save_mount, LiveMode::format, LiveMode::save_stat, LiveMode::save_unmount,
                       LiveMode::prepare_universal, LiveMode::uds_module, LiveMode::uds_zero, LiveMode::uds_initialize, LiveMode::uds_user, LiveMode::prepare_registration, LiveMode::uds_context, LiveMode::uds_handle, LiveMode::uds_register,
-                      LiveMode::prepare_graphics, LiveMode::graphics_zero, LiveMode::graphics_reset, LiveMode::protect_write, LiveMode::protect_read}) {
+                      LiveMode::prepare_graphics, LiveMode::graphics_zero, LiveMode::graphics_reset, LiveMode::protect_write, LiveMode::protect_read,
+                      LiveMode::prepare_agc, LiveMode::agc_init}) {
         for (bool expired : {false, true}) {
             Limits limits;
             if (expired) limits.timeout = std::chrono::milliseconds::zero();

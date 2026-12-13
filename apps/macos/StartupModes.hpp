@@ -33,4 +33,8 @@ inline constexpr std::array startupModes{
     StartupMode{"5D · Check thread capacity", "--prepare-threads", "--execute-threads"},
     StartupMode{"5D · Prepare save name", "--prepare-records", "--execute-records"},
     StartupMode{"5D · Initialize save services", "--prepare-dialogs", "--execute-dialogs"},
+    StartupMode{"5D · Check missing save", "--prepare-missing", "--execute-missing"},
+    StartupMode{"5D · Register local context", "--prepare-registration", "--execute-registration"},
+    StartupMode{"5D · Prepare graphics data", "--prepare-graphics", "--execute-graphics"},
+    StartupMode{"5D · Initialize AGC", "--prepare-agc", "--execute-agc"},
 };

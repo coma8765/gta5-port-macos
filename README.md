@@ -218,6 +218,14 @@ user again. `--execute-dialogs` initializes the three session-local services
 and stops before a read-only mount. Each group has a matching `--prepare-`
 option. These checkpoints never access a host save directory.
 
+Use `--execute-missing` to exercise the missing save path. The empty
+namespace returns errors for read-only mount, stat and unmount. The
+`--execute-universal` and `--execute-registration` groups set up one
+local Universal Data System context and handle without network access.
+`--execute-graphics` checks graphics data permissions in guest memory.
+`--execute-agc` checks the version 13 initialization call and stops at
+the register defaults request. No AGC register values are synthesized.
+
 These modes stop at a service boundary. They open no host audio device and
 present no frames. See the [static inventory](tools/inventory.md) for a
 reproducible list of the VideoOut profile's callable and deferred imports.

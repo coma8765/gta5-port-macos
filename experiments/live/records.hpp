@@ -86,6 +86,9 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
             calls.push_back({Service::protect_data, protect, bias + 0x21c6b, frame - 952,
                              bias + 0x225c000, 17, 0x69b0});
     }
+    if (through >= Through::agc_init)
+        calls.push_back({Service::agc_init, activate(Through::agc_init, 0x2252c10, "23LRUSvYu1M#B#C"),
+                         bias + 0x21c82, frame - 952, bias + 0x2d77734});
 }
 
 inline bool verify_records(cpu::Engine& engine, const Result& result, Through through,
@@ -124,7 +127,11 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
         (!read(graphics + 1592, std::array<uint8_t, 128>{}) || !read(graphics, uint32_t{1}))) return false;
     if (through >= Through::protect_write && !engine.gpu_readable(bias + 0x2254000, 0x8000)) return false;
     if (through >= Through::protect_read && !engine.gpu_readable(bias + 0x225c000, 0x8000)) return false;
+    if (result.agc_initialized != (through >= Through::agc_init)) return false;
     switch (through) {
+    case Through::agc_init:
+        return next("libSceAgc.prx", "2JtWUUiYBXs#B#C", 0x2252c40, 0x1e869, frame - 968) &&
+               !r.rax && r.rdi == 13 && read(bias + 0x2d77734, std::array<uint32_t, 8>{0, 1});
     case Through::graphics_zero:
         return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x1a9d2, frame - 920) &&
                r.rdi == graphics + 1592 && !r.rsi && r.rdx == 128;
