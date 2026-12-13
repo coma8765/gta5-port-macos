@@ -84,7 +84,8 @@ def native_imports(data, intent, video, user, pad):
                         (b"DriverQueryXXXX", b"F0ZXt5q0ZTA#A#B"),
                         (b"DriverLengthXXX", b"uJziRsODk1c#A#B"),
                         (b"VideoAttrXXXXXX", b"PjS5uASwcV8#K#L"),
-                        (b"VideoBuffersXXX", b"rKBUtgRrtbk#K#L")):
+                        (b"VideoBuffersXXX", b"rKBUtgRrtbk#K#L"),
+                        (b"CompareXXXXXXXX", b"Ovb2dSJOAuE#D#E")):
         data = data.replace(symbol, nid)
     return data
 
@@ -1320,6 +1321,32 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov $48, %edx
             .org 0x1bf0, 0x90
             call CopyServiceXXXX@PLT
+            cmp $0x56630100, %rax
+            jne fail
+            mov $0x62002500, %edi
+            mov $0x62002504, %esi
+            .org 0x1c10, 0x90
+            call CompareXXXXXXXX@PLT
+            test %eax, %eax
+            jge fail
+            mov $0x62002504, %edi
+            mov $0x62002500, %esi
+            .org 0x1c30, 0x90
+            call CompareXXXXXXXX@PLT
+            test %eax, %eax
+            jle fail
+            mov $0x62002500, %edi
+            mov $0x62002508, %esi
+            .org 0x1c50, 0x90
+            call CompareXXXXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov $65536, %edi
+            mov $65536, %esi
+            mov $12, %edx
+            mov %rsp, %rcx
+            .org 0x1c70, 0x90
+            call KernelDirectXXX@PLT
         .endif
         .endif
         .endif
