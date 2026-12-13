@@ -110,6 +110,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     prep.check();
     const auto through = [&] {
         switch (mode) {
+        case LiveMode::mix_copy: return Through::mix_copy;
+        case LiveMode::mix_query: return Through::mix_query;
+        case LiveMode::mix_allocate: return Through::mix_allocate;
+        case LiveMode::prepare_mix: case LiveMode::mix_create: return Through::mix_create;
         case LiveMode::sampler_query: return Through::sampler_query;
         case LiveMode::sampler_allocate: return Through::sampler_allocate;
         case LiveMode::prepare_sampler: case LiveMode::sampler_create: return Through::sampler_create;
@@ -143,6 +147,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool sampler = through >= Through::sampler_query;
     const bool sampler_alloc = through >= Through::sampler_allocate;
     const bool sampler_create = through >= Through::sampler_create;
+    const bool mix = through >= Through::mix_copy;
+    const bool mix_query = through >= Through::mix_query;
+    const bool mix_alloc = through >= Through::mix_allocate;
+    const bool mix_create = through >= Through::mix_create;
     const unsigned extra = pad + initial + opened + info + copy + module + query + create + sampler + sampler_create;
     const bool user = through >= Through::user_service;
     const bool video = through >= Through::video_out;
@@ -342,6 +350,18 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                     if (sampler_create) calls.push_back({Service::rack_create,
                         activate(Through::sampler_create, 0x22527c8, "cLV4aiT9JpA#G#H"), image.bias + 0x16ad0,
                         audio_sp, image.bias + 0x2272508, inner_frame - 72, services::Ngs2::sampler_id});
+                    if (mix) calls.push_back({Service::copy,
+                        activate(Through::copy, 0x2252680, "Q3VBxCXhUHs#D#E"), image.bias + 0x17268,
+                        audio_sp - 32, inner_frame - 272, image.bias + 0x21f42b0, 200});
+                    if (mix_query) calls.push_back({Service::rack_query,
+                        activate(Through::sampler_query, 0x22527c0, "0eFLVCfWVds#G#H"), image.bias + 0x16b2b,
+                        audio_sp, inner_frame - 72, services::Ngs2::submixer_id, 0, inner_frame - 272});
+                    if (mix_alloc) calls.push_back({Service::allocate, allocation_trap, image.bias + 0x16b4c,
+                        audio_sp, 0, 0, services::Ngs2::submixer_buffer_size});
+                    if (mix_create) calls.push_back({Service::rack_create,
+                        activate(Through::sampler_create, 0x22527c8, "cLV4aiT9JpA#G#H"), image.bias + 0x16b8a,
+                        audio_sp, image.bias + 0x2272510, inner_frame - 72, services::Ngs2::submixer_id,
+                        inner_frame - 272});
                 }
             }
         }
@@ -362,6 +382,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         expected.front() = expected.size();
         report.verified = result.dt_init_returned && result.main_entered &&
             result.constructors_returned == startup.dt_init->targets.size() &&
+            result.submixer_queried == mix_query && result.submixer_handle.has_value() == mix_create &&
             result.sampler_queried == sampler && result.sampler_handle.has_value() == sampler_create &&
             result.allocation.has_value() == allocate && result.ngs2_handle.has_value() == create &&
             result.ngs2_loaded == module && result.ngs2_queried == query &&
@@ -370,7 +391,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             result.pad_handle.has_value() == opened &&
             result.game_intent_returned == intent && result.user_service_priority.has_value() == user &&
             result.main_services == unsigned(2 + intent + 2 * video + user + startup.main_call->calls.size()) &&
-            result.reason == ((query && !allocate) || (sampler && !sampler_alloc) || sampler_create ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
+            result.reason == ((query && !allocate) || (sampler && !sampler_alloc) || (sampler_create && !mix_create) ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
             regs.rip == trap->first + 1 && result.video_out_handle.has_value() == video &&
             engine->memory().read(frame - 48, params) == cpu::CopyResult::ok && params == expected;
         if (report.verified && intent) {
@@ -411,11 +432,58 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             }
             if (copy) {
                 std::array<uint8_t, 152> source{}, destination{};
-                report.verified = report.verified && regs.rsp == inner_frame - 752 - 8 - (sampler_create ? 32 : 0) &&
+                report.verified = report.verified && regs.rsp == inner_frame - 752 - 8 - (sampler_create && !mix ? 32 : 0) &&
                     engine->memory().read(inner_frame + 512, source) == cpu::CopyResult::ok &&
                     engine->memory().read(bias + 0x2272600, destination) == cpu::CopyResult::ok &&
                     destination == source;
-                if (sampler) {
+                if (mix) {
+                    constexpr auto size = services::Ngs2::submixer_buffer_size;
+                    constexpr auto workspace = services::Heap::base + 0x11160;
+                    std::array<uint8_t, 200> option{};
+                    constexpr std::array<uint32_t, 50> expected_option = [] {
+                        std::array<uint32_t, 50> values{};
+                        values[0] = 200;
+                        values[19] = 512;
+                        values[20] = 5;
+                        values[21] = values[22] = values[47] = 1;
+                        values[23] = values[44] = values[46] = values[48] = 8;
+                        values[24] = 10;
+                        values[25] = 2;
+                        values[45] = 4;
+                        return values;
+                    }();
+                    report.verified = report.verified && result.ngs2_handle == 1 && result.sampler_handle == 2 &&
+                        result.allocation == (mix_alloc ? workspace : services::Heap::base + 0x100a0) &&
+                        engine->memory().read(inner_frame - 272, option) == cpu::CopyResult::ok &&
+                        std::bit_cast<std::array<uint32_t, 50>>(option) == expected_option;
+                    if (mix_query) {
+                        std::array<uint8_t, 56> context{};
+                        const std::array<uint64_t, 7> layout{mix_alloc ? workspace : 0, size};
+                        report.verified = report.verified && word(inner_frame - 708, 0) &&
+                            engine->memory().read(inner_frame - 72, context) == cpu::CopyResult::ok &&
+                            std::bit_cast<std::array<uint64_t, 7>>(context) == layout;
+                    }
+                    if (mix_create) {
+                        report.verified = report.verified && result.submixer_handle == 3 && regs.rdi == 3 &&
+                            regs.rsi == inner_frame - 504 && regs.rdx == 232 && result.slot == bias + 0x22527d0 &&
+                            trap->second->required.module == "libSceNgs2.prx" &&
+                            result.target == "M4LYATRhRUE#G#H" && result.return_pc == bias + 0x16bba;
+                    } else if (mix_alloc) {
+                        report.verified = report.verified && regs.rdi == 1 && regs.rsi == 8192 &&
+                            regs.rdx == inner_frame - 272 && regs.rcx == inner_frame - 72 && regs.r8 == bias + 0x2272510 &&
+                            result.slot == bias + 0x22527c8 && services::ngs2_rack_create_binding(*trap->second, trap->first) &&
+                            result.target == "cLV4aiT9JpA#G#H" && result.return_pc == bias + 0x16b8a;
+                    } else if (mix_query) {
+                        report.verified = report.verified && regs.rdi == size && result.slot == bias + 0x2252690 &&
+                            services::malloc_binding(*trap->second, allocation_trap) &&
+                            result.target == "gQX+4GDQjpM#D#E" && result.return_pc == bias + 0x16b4c;
+                    } else {
+                        report.verified = report.verified && regs.rdi == 8192 && regs.rsi == inner_frame - 272 &&
+                            regs.rdx == inner_frame - 72 && result.slot == bias + 0x22527c0 &&
+                            services::ngs2_rack_query_binding(*trap->second, trap->first) &&
+                            result.target == "0eFLVCfWVds#G#H" && result.return_pc == bias + 0x16b2b;
+                    }
+                } else if (sampler) {
                     constexpr auto size = services::Ngs2::sampler_buffer_size;
                     constexpr auto workspace = services::Heap::base + 0x100a0;
                     std::array<uint8_t, 56> buffer{};
@@ -584,10 +652,14 @@ LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limit
             // pinned image, dispatch allowance and absolute deadline.
             constexpr std::array sampler_steps{LiveMode::sampler_query, LiveMode::sampler_allocate,
                                                  LiveMode::sampler_create};
-            auto step = std::ranges::find(sampler_steps, mode);
+            constexpr std::array mix_steps{LiveMode::mix_copy, LiveMode::mix_query,
+                                           LiveMode::mix_allocate, LiveMode::mix_create};
             std::span<const LiveMode> stages{&mode, 1};
-            if (step != sampler_steps.end())
-                stages = std::span(sampler_steps).first(step - sampler_steps.begin() + 1);
+            for (std::span<const LiveMode> group : {std::span<const LiveMode>(sampler_steps),
+                                                    std::span<const LiveMode>(mix_steps)}) {
+                auto step = std::ranges::find(group, mode);
+                if (step != group.end()) stages = group.first(step - group.begin() + 1);
+            }
             checkpoints(report, stages, limits.max_dispatches, [&](auto current, auto& next, auto budget) {
                 auto remaining = limits;
                 remaining.max_dispatches = budget;
