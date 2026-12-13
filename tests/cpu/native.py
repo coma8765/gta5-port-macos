@@ -1171,12 +1171,68 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             jne fail
             cmp $0x62001f60, %r9
             jne fail
+            mov (%rsp), %rdi
+            or 8(%rsp), %rdi
+            jne fail
             mov $2490368, %edi
             mov $65536, %esi
             mov $12, %edx
             mov %rsp, %rcx
             .org 0x1890, 0x90
             call KernelDirectXXX@PLT
+            test %eax, %eax
+            jne fail
+            cmpq $0x43d0000, (%rsp)
+            jne fail
+            mov $0x62002010, %edi
+            mov $32, %esi
+            mov $0x620017a0, %edx
+            mov $4, %ecx
+            mov $2432, %r8d
+            xor %eax, %eax
+            .org 0x18d0, 0x90
+            call DirectLabelXXXX@PLT
+            cmp $15, %eax
+            jne fail
+            mov $0x62002040, %edi
+            mov $2490368, %esi
+            mov $50, %edx
+            xor %ecx, %ecx
+            mov (%rsp), %r8
+            mov $65536, %r9d
+            movq $0x62002010, (%rsp)
+            .org 0x1910, 0x90
+            call DirectMapXXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov 0x62002040, %rcx
+            cmp $0x563d0000, %rcx
+            jne fail
+            movb $0xc9, (%rcx)
+            movb $0xda, 2490367(%rcx)
+            mov $0x62002060, %edi
+            xor %esi, %esi
+            mov $40, %edx
+            .org 0x1950, 0x90
+            call FillServiceXXXX@PLT
+            mov $0x620020a0, %edi
+            xor %esi, %esi
+            mov $40, %edx
+            .org 0x1970, 0x90
+            call FillServiceXXXX@PLT
+            mov $0x620020e0, %edi
+            .org 0x1990, 0x90
+            call driver_tail
+            cmp $0x8a6c9018, %eax
+            jne fail
+            mov $0x620020f0, %edi
+            .org 0x19b0, 0x90
+            call length_tail
+            cmp $0x8a6c9018, %eax
+            jne fail
+            mov $0x62002100, %edi
+            .org 0x19d0, 0x90
+            call driver_tail
         .endif
         .endif
         .endif

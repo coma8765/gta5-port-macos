@@ -1106,7 +1106,11 @@ constexpr uint64_t guard_start = scratch + 0x1e88;
 constexpr uint64_t descriptors = scratch + 0x1fb8, attribute_pc = first + 130;
 using SurfaceGuards = std::array<uint8_t, descriptors + 64 + 8 - guard_start>;
 constexpr uint64_t buffers_pc = first + 132, bad_group = scratch + 0x1e20;
-constexpr std::array<PlatformCall, 30> calls{{
+constexpr uint64_t extra = scratch + 0x2000, fifth_label = extra + 0x10, fifth_output = extra + 0x40;
+constexpr uint64_t fifth_base = 0x563d0000, fifth_size = 2490368;
+constexpr char fifth_name[] = "fixture4_2432KB";
+using ExtraGuards = std::array<uint8_t, 0x110>;
+constexpr std::array<PlatformCall, 37> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1137,6 +1141,13 @@ constexpr std::array<PlatformCall, 30> calls{{
     {Service::video_attribute, attribute_pc, 0x803775, attribute_rsp, attribute},
     {Service::fill, fill_pc, 0x8037a5, attribute_rsp, descriptors, 0, 64},
     {Service::video_buffers, buffers_pc, 0x803825, attribute_rsp, descriptors, attribute},
+    {Service::direct_allocate, first + 120, 0x803895, attribute_rsp, attribute_rsp + 8, alignment, fifth_size},
+    {Service::direct_label, first + 122, 0x8038d5, attribute_rsp, fifth_label, format, 32},
+    {Service::direct_map, first + 124, 0x803915, attribute_rsp, fifth_output, alignment, fifth_size, fifth_label},
+    {Service::fill, fill_pc, 0x803955, attribute_rsp, extra + 0x60, 0, 40},
+    {Service::fill, fill_pc, 0x803975, attribute_rsp, extra + 0xa0, 0, 40},
+    {Service::default_owner, first + 126, 0x803995, attribute_rsp, extra + 0xe0, 0, 0, driver_tail},
+    {Service::max_name_length, first + 128, 0x8039b5, attribute_rsp, extra + 0xf0, 0, 0, length_tail},
 }};
 
 unsigned returns(Mode mode) {
@@ -1211,18 +1222,25 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         engine.write(attribute_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.write(buffers_pc + 1, std::array<uint8_t, 1>{0xc3});
     }
+    if (count == calls.size()) {
+        ExtraGuards guards;
+        guards.fill(0xa5);
+        std::fill_n(guards.begin() + (fifth_output - extra), 8, 0);
+        engine.map(extra, 4096, 6);
+        engine.write(extra, guards);
+    }
     for (unsigned i = 0; i < std::min(count, 9u); ++i)
         if (i < 3 || i >= 7) engine.write(calls[i].trap_pc + 1, std::array<uint8_t, 1>{0xc3});
     if (invalid_group) {
         sites.insert(sites.end(), calls.begin(), calls.begin() + returns(Mode::nested_surface_fill));
-        sites.insert(sites.end(), calls.end() - 3, calls.end());
+        // Only the setter, descriptor clear and rejected registration.
+        sites.insert(sites.end(), calls.begin() + 27, calls.begin() + 30);
     } else {
         sites.insert(sites.end(), calls.begin(), calls.begin() + count);
     }
 }
 
-void verify_video_attribute(const Result& result, cpu::GuestMemory& memory) {
-    const auto& regs = result.exit.state;
+void verify_video_attribute(cpu::GuestMemory& memory) {
     SurfaceGuards expected, actual{};
     expected.fill(0xa5);
     const auto offset = std::bit_cast<std::array<uint8_t, 8>>(size + second_size + third_size);
@@ -1240,14 +1258,30 @@ void verify_video_attribute(const Result& result, cpu::GuestMemory& memory) {
     std::copy(buffers.begin(), buffers.end(), expected.begin() + (descriptors - guard_start));
     require(memory.read(guard_start, actual) == cpu::CopyResult::ok && actual == expected,
             "wrong fourth allocation, driver outputs, VideoOut attributes, descriptors or guards");
-    std::array<uint8_t, 16> options{};
-    require(result.reason == "service_boundary" && result.exit.trap_pc == calls[0].trap_pc &&
-            result.target == "B+vc2AO2Zrc#C#D" && result.target_identity->module == "libkernel.prx" &&
-            result.return_pc == 0x803895 && regs.rsp == attribute_rsp && !regs.rax &&
-            regs.rdi == 2490368 && regs.rsi == alignment && regs.rdx == 12 && regs.rcx == regs.rsp + 8 &&
-            regs.r8 == 2 && regs.r9 == attribute &&
-            memory.read(regs.rsp + 8, options) == cpu::CopyResult::ok && options == std::array<uint8_t, 16>{},
-            "wrong allocation boundary after VideoOut registration");
+}
+
+void verify_post_registration(const Result& result, cpu::Engine& engine) {
+    const auto& regs = result.exit.state;
+    auto& memory = engine.memory();
+    ExtraGuards expected, actual{};
+    expected.fill(0xa5);
+    const auto address = std::bit_cast<std::array<uint8_t, 8>>(fifth_base);
+    std::copy_n(fifth_name, sizeof(fifth_name), expected.begin() + (fifth_label - extra));
+    std::copy(address.begin(), address.end(), expected.begin() + (fifth_output - extra));
+    std::fill_n(expected.begin() + 0x60, 40, 0);
+    std::fill_n(expected.begin() + 0xa0, 40, 0);
+    require(memory.read(extra, actual) == cpu::CopyResult::ok && actual == expected,
+            "wrong fifth mapping, 40-byte clears, driver outputs or guards");
+    std::array<uint8_t, 1> byte{};
+    require(engine.gpu_readable(fifth_base, fifth_size) && !engine.gpu_readable(fifth_base, fifth_size + 1) &&
+            memory.read(fifth_base, byte) == cpu::CopyResult::ok && byte[0] == 0xc9 &&
+            memory.read(fifth_base + fifth_size - 1, byte) == cpu::CopyResult::ok && byte[0] == 0xda &&
+            memory.read(fifth_base + fifth_size, byte) == cpu::CopyResult::unmapped,
+            "wrong fifth mapping extent or guest writes");
+    require(result.reason == "service_boundary" && result.exit.trap_pc == first + 126 &&
+            result.target == "F0ZXt5q0ZTA#A#B" && result.target_identity->module == "libSceAgcDriver.prx" &&
+            result.return_pc == 0x8039d5 && regs.rsp == attribute_rsp && regs.rax == 0x8a6c9018u &&
+            regs.rdi == extra + 0x100, "wrong owner query after post-registration setup");
 }
 
 void verify_bad_group(const Result& result, cpu::Engine& engine) {
@@ -1277,7 +1311,7 @@ void verify_surface_map(Mode mode, const Result& result, cpu::Engine& engine) {
             "wrong third allocation, label, map address or guard");
     require(engine.gpu_readable(third_base, third_size) == mapped &&
             engine.gpu_readable(fourth_base, third_size) == mapped &&
-            !engine.gpu_readable(fourth_base, third_size + 1), "wrong GPU surface extents");
+            engine.gpu_readable(fourth_base, third_size + 1) == mapped, "wrong GPU surface extents");
     if (!mapped) {
         require(result.exit.trap_pc == calls[17].trap_pc && result.return_pc == calls[17].return_pc &&
                 result.target == "B+vc2AO2Zrc#C#D" && result.target_identity->module == "libkernel.prx" &&
@@ -1289,10 +1323,10 @@ void verify_surface_map(Mode mode, const Result& result, cpu::Engine& engine) {
     require(memory.read(third_base, byte) == cpu::CopyResult::ok && byte[0] == 0x85 &&
             memory.read(third_base + third_size - 1, byte) == cpu::CopyResult::ok && byte[0] == 0x96 &&
             memory.read(fourth_base, byte) == cpu::CopyResult::ok && byte[0] == 0xa7 &&
-            memory.read(fourth_base + third_size - 1, byte) == cpu::CopyResult::ok && byte[0] == 0xb8 &&
-            memory.read(fourth_base + third_size, byte) == cpu::CopyResult::unmapped,
+            memory.read(fourth_base + third_size - 1, byte) == cpu::CopyResult::ok && byte[0] == 0xb8,
             "wrong surface memory bounds or guest writes");
-    verify_video_attribute(result, memory);
+    verify_video_attribute(memory);
+    verify_post_registration(result, engine);
 }
 
 void verify_surface(Mode mode, const Result& result, cpu::GuestMemory& memory) {
