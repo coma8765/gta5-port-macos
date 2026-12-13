@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstring>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <vector>
 
@@ -63,6 +64,13 @@ inline constexpr auto ngs2_voice_control_nid = "uu94irFOGpA";
 inline bool ngs2_voice_control_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX &&
            runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_voice_control_nid);
+}
+
+// sceNgs2VoiceRunCommands(uintptr_t, const VoiceCommand*, size_t), ngs2.cpp:468.
+inline constexpr auto ngs2_voice_run_nid = "AbYvTOZ8Pts";
+inline bool ngs2_voice_run_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_voice_run_nid);
 }
 
 class Ngs2 {
@@ -252,7 +260,37 @@ public:
         return 0;
     }
 
+    bool voice_playing(uint64_t handle) const {
+        return playing_.contains(handle);
+    }
+
+    // AnyPS5 src/Voice.cpp:20,48-51,839-845,1353-1376 and
+    // include/Ngs2Types.hpp:89,828-840. Only one observed PLAY record.
+    // Retain logical state without claiming any rendered samples or output.
+    uint32_t voice_run(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, uint64_t count) {
+        if (count != 1) throw std::runtime_error("unsupported_ngs2_voice_count");
+        const auto* reverb = lookup_rack(reverb_handle);
+        const bool effect = reverb && handle == reverb->first_voice;
+        const auto& rack = checked_rack(memory, effect ? reverb_handle : submixer_handle);
+        if (handle < rack.first_voice || handle - rack.first_voice >= rack.voices)
+            throw std::runtime_error("invalid_ngs2_voice");
+        const auto index = handle - rack.first_voice;
+        checked_voice(memory, rack, index);
+        if (!(effect ? reverb_outputs_ : channels_[index]))
+            throw std::runtime_error("ngs2_voice_not_configured");
+        std::array<uint8_t, 16> bytes{};
+        if (!command || memory.read(command, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_command_unreadable");
+        const auto words = std::bit_cast<std::array<uint32_t, 4>>(bytes);
+        // flags 0, type 4, count 0. The event union consumes its low u32 only.
+        if (words[0] != 2 || words[1] != 0x400 || words[2] != 1)
+            throw std::runtime_error("unsupported_ngs2_voice_event");
+        playing_.insert(handle);
+        return 0;
+    }
+
 private:
+    std::set<uint64_t> playing_;
     std::array<uint32_t, submixer_voices> channels_{};
     uint32_t reverb_inputs_{}, reverb_outputs_{};
     std::optional<ReverbParameters> reverb_parameters_;

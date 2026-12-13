@@ -66,7 +66,11 @@ void binding_checks() {
     b.symbol = b.required.identifier = b.selected->identity.identifier = "uu94irFOGpA#B#A";
     check(services::ngs2_voice_control_binding(b, trap));
     check(!services::ngs2_voice_handle_binding(b, trap));
+    b.symbol = b.required.identifier = b.selected->identity.identifier = "AbYvTOZ8Pts#B#A";
+    check(services::ngs2_voice_run_binding(b, trap));
+    check(!services::ngs2_voice_control_binding(b, trap));
     b.required.module = "libSceAudioOut.prx";
+    check(!services::ngs2_voice_run_binding(b, trap));
     check(!services::ngs2_voice_control_binding(b, trap));
     check(!services::ngs2_voice_handle_binding(b, trap));
     check(!services::ngs2_rack_info_binding(b, trap));
@@ -307,6 +311,11 @@ void create_checks() {
     put(setup + 16, 0);
     put(params, uint64_t{0x20010001} << 32 | 96);
     for (unsigned i = 0; i != 88; ++i) mem.bytes[params + 8 + i] = i;
+    constexpr auto event = result + 48;
+    put(event, uint64_t{0x400} << 32 | 2);
+    put(event + 8, uint64_t{0xabcdef01} << 32 | 1);
+    auto play = [&] { return system.voice_run(mem, 0x3000, event, 1); };
+    fails("ngs2_voice_not_configured", play);
     auto configure = [&] { return system.voice_control(mem, 0x3000, setup); };
     auto apply = [&] { return system.voice_control(mem, 0x3000, params); };
     fails("ngs2_reverb_not_configured", apply);
@@ -327,8 +336,24 @@ void create_checks() {
     fails("ngs2_command_unreadable", [&] { system.voice_control(mem, 0x3000, truncated); });
     check(system.reverb_parameters() == saved);
     check(configure() == 0 && !system.reverb_parameters());
+    fails("unsupported_ngs2_voice_count", [&] { system.voice_run(mem, 0x3000, event, 2); });
+    fails("invalid_ngs2_voice", [&] { system.voice_run(mem, 0x3001, event, 1); });
+    fails("ngs2_command_unreadable", [&] { system.voice_run(mem, 0x3000, UINT64_MAX, 1); });
+    for (unsigned i = 0; i != 12; ++i) {
+        mem.bytes[event + i] ^= 1;
+        fails("unsupported_ngs2_voice_event", play);
+        mem.bytes[event + i] ^= 1;
+    }
+    check(!system.voice_playing(0x3000));
+    const auto before_play = mem.bytes;
+    check(play() == 0 && system.voice_playing(0x3000) && mem.bytes == before_play);
+    check(!system.voice_playing(0x2000));
+    put(event + 8, 1);
+    check(system.voice_run(mem, 0x2000, event, 1) == 0 && system.voice_playing(0x2000));
+    check(!system.voice_playing(0x2001));
 
     Ngs2 fresh;
+    check(!fresh.voice_playing(0x3000));
     check(!fresh.reverb_parameters() && fresh.reverb_output_channels() == 0);
     check(!fresh.lookup_rack(4));
     check(fresh.submixer_channels(0) == 0);
