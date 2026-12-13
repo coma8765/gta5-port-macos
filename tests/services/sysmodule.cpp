@@ -64,7 +64,10 @@ int main() {
     require(session.load(11) == 0 && session.ngs2_load_count() == 2, "repeated load");
     require(!session.save_dialog_loaded() && !session.load(160) && session.save_dialog_loaded() &&
             !other.save_dialog_loaded() && session.ngs2_load_count() == 2, "dialog module isolation");
+    require(!session.uds_loaded() && !session.load(261) && session.uds_loaded() &&
+            !other.uds_loaded() && session.ngs2_load_count() == 2, "UDS isolation");
     session = Sysmodule{};
+    require(!session.uds_loaded(), "UDS retained after restart");
     require(!session.save_dialog_loaded(), "dialog retained after restart");
     require(!session.ngs2_loaded() && !session.ngs2_load_count(), "restart retained module");
 }

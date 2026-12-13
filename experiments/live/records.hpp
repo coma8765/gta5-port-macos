@@ -54,6 +54,25 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
     if (through >= Through::save_unmount)
         calls.push_back({Service::save_unmount, activate(Through::save_unmount, 0x2252960, "uW4vfTwMQVo#N#O"),
                          bias + 0x1e02a, frame - 264, save + 120});
+    const auto sp_uds = frame - 72;
+    if (through >= Through::uds_module)
+        calls.push_back({Service::sysmodule, user_trap + 12, bias + 0x15f48, sp_uds, 261});
+    if (through >= Through::uds_zero)
+        calls.push_back({Service::fill, service_base + 2, bias + 0x15f66, sp_uds, frame - 24, 0, 16});
+    if (through >= Through::uds_initialize)
+        calls.push_back({Service::uds_initialize, activate(Through::uds_initialize, 0x2252700, "sjaobBgqeB4#F#G"),
+                         bias + 0x15f7f, sp_uds, frame - 24});
+    if (through >= Through::uds_user)
+        calls.push_back({Service::initial_user, user_trap + 4, bias + 0x15f88, sp_uds, frame - 28});
+    if (through >= Through::uds_context)
+        calls.push_back({Service::uds_context, activate(Through::uds_context, 0x2252710, "5zBnau1uIEo#F#G"),
+                         bias + 0x15fc5, sp_uds, bias + 0x2271ce4});
+    if (through >= Through::uds_handle)
+        calls.push_back({Service::uds_handle, activate(Through::uds_handle, 0x2252718, "hT0IAEvN+M0#F#G"),
+                         bias + 0x15fed, sp_uds, bias + 0x2271ce0});
+    if (through >= Through::uds_register)
+        calls.push_back({Service::uds_register, activate(Through::uds_register, 0x2252720, "tpFJ8LIKvPw#F#G"),
+                         bias + 0x16014, sp_uds, 0});
 }
 
 inline bool verify_records(cpu::GuestMemory& memory, const Result& result, Through through,
@@ -81,7 +100,33 @@ inline bool verify_records(cpu::GuestMemory& memory, const Result& result, Throu
         result.common_initialized != (through >= Through::common_dialog) ||
         result.save_dialog_initialized != (through >= Through::save_dialog) ||
         (through >= Through::save_user && !read(save + 32, uint32_t{1}))) return false;
+    constexpr auto uds = "libSceNpUniversalDataSystem.prx";
+    if (result.uds_registered != (through >= Through::uds_register) ||
+        (through >= Through::uds_context && !read(bias + 0x2271ce4, uint32_t{1})) ||
+        (through >= Through::uds_handle && !read(bias + 0x2271ce0, uint32_t{1}))) return false;
     switch (through) {
+    case Through::uds_module:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x15f66, frame - 72) &&
+               r.rdi == frame - 24 && !r.rsi && r.rdx == 16;
+    case Through::uds_zero:
+        return next(uds, "sjaobBgqeB4#F#G", 0x2252700, 0x15f7f, frame - 72) &&
+               r.rdi == frame - 24 && read(r.rdi, std::array<uint64_t, 2>{16, 16384});
+    case Through::uds_initialize:
+        return next("libSceUserService.prx", "CdWp0oHWGr0#E#F", 0x2252708, 0x15f88, frame - 72) &&
+               r.rdi == frame - 28 && !r.rax;
+    case Through::uds_user:
+        return next(uds, "5zBnau1uIEo#F#G", 0x2252710, 0x15fc5, frame - 72) &&
+               r.rdi == bias + 0x2271ce4 && r.rsi == 1 && !r.rdx && !r.rcx && read(r.rdi, UINT32_MAX);
+    case Through::uds_context:
+        return next(uds, "hT0IAEvN+M0#F#G", 0x2252718, 0x15fed, frame - 72) &&
+               r.rdi == bias + 0x2271ce0 && read(r.rdi, UINT32_MAX);
+    case Through::uds_handle:
+        return next(uds, "tpFJ8LIKvPw#F#G", 0x2252720, 0x16014, frame - 72) &&
+               r.rdi == 1 && r.rsi == 1 && !r.rdx;
+    case Through::uds_register:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x1a9b8, frame - 920) &&
+               r.rdi == bias + 0x2d74320 + 1720 && !r.rsi && r.rdx == 128;
+
     case Through::dialog_module:
         return next("libSceUserService.prx", "CdWp0oHWGr0#E#F", 0x2252708, 0x1dd0a, frame - 232) &&
                r.rdi == save + 32;

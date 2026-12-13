@@ -11,6 +11,7 @@
 #include "services/sysmodule.hpp"
 #include "services/threads.hpp"
 #include "services/dialogs.hpp"
+#include "services/uds.hpp"
 #include "services/heap.hpp"
 #include "services/ngs2.hpp"
 #include "services/atexit.hpp"
@@ -69,6 +70,7 @@ class Session {
     bool returned_info{};
     services::Threads guest_threads;
     services::Dialogs dialogs;
+    services::Uds uds;
     std::optional<uint32_t> thread_result;
     bool playing{};
     unsigned play_count{};
@@ -144,6 +146,7 @@ public:
     unsigned voice_returns() const { return looked_up; }
     unsigned voice_controls() const { return configured; }
     bool sampler_queried() const { return racks[0].queried; }
+    bool uds_registered() const { return uds.registered(); }
     bool save_data_initialized() const { return dialogs.save_data_initialized(); }
     bool common_initialized() const { return dialogs.common_initialized(); }
     bool save_dialog_initialized() const { return dialogs.save_dialog_initialized(); }
