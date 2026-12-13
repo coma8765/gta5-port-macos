@@ -80,7 +80,7 @@ enum class Mode {
     max_name_length, second_allocate, second_label, second_map,
     repeat_owner, repeat_length, wrong_repeat_output,
     first_surface_fill, second_surface_fill, wrong_surface_length,
-    nested_surface_fill, surface_map
+    nested_surface_fill, surface_map, wrong_buffer_count
 };
 
 namespace submixer {
@@ -1105,7 +1105,8 @@ constexpr uint64_t attribute = scratch + 0x1f60, attribute_rsp = 0x7ffeff78;
 constexpr uint64_t guard_start = scratch + 0x1e88;
 constexpr uint64_t descriptors = scratch + 0x1fb8, attribute_pc = first + 130;
 using SurfaceGuards = std::array<uint8_t, descriptors + 64 + 8 - guard_start>;
-constexpr std::array<PlatformCall, 29> calls{{
+constexpr uint64_t buffers_pc = first + 132, bad_group = scratch + 0x1e20;
+constexpr std::array<PlatformCall, 30> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1135,6 +1136,7 @@ constexpr std::array<PlatformCall, 29> calls{{
     {Service::max_name_length, first + 128, 0x803715, nested_rsp, scratch + 0x1f30, 0, 0, length_tail},
     {Service::video_attribute, attribute_pc, 0x803775, attribute_rsp, attribute},
     {Service::fill, fill_pc, 0x8037a5, attribute_rsp, descriptors, 0, 64},
+    {Service::video_buffers, buffers_pc, 0x803825, attribute_rsp, descriptors, attribute},
 }};
 
 unsigned returns(Mode mode) {
@@ -1158,6 +1160,8 @@ unsigned returns(Mode mode) {
     case Mode::wrong_surface_length: return 15;
     case Mode::second_surface_fill: return 16;
     case Mode::nested_surface_fill: return 17;
+    // Skip the two large allocations. Only the setter and clear return.
+    case Mode::wrong_buffer_count: return 17 + 2;
     // Keep both large surface mappings in one session.
     case Mode::surface_map: return calls.size();
     default: return 0;
@@ -1197,16 +1201,24 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         std::fill_n(third.begin() + 88, 8, 0);
         engine.write(third_physical - 8, third);
     }
-    if (count == calls.size()) {
+    const bool invalid_group = count == returns(Mode::wrong_buffer_count);
+    if (count >= 17) engine.write(bad_group, std::array<uint8_t, 1>{uint8_t(invalid_group)});
+    if (count == calls.size() || invalid_group) {
         SurfaceGuards fourth;
         fourth.fill(0xa5);
         std::fill_n(fourth.begin() + (fourth_output - guard_start), 8, 0);
         engine.write(guard_start, fourth);
         engine.write(attribute_pc + 1, std::array<uint8_t, 1>{0xc3});
+        engine.write(buffers_pc + 1, std::array<uint8_t, 1>{0xc3});
     }
     for (unsigned i = 0; i < std::min(count, 9u); ++i)
         if (i < 3 || i >= 7) engine.write(calls[i].trap_pc + 1, std::array<uint8_t, 1>{0xc3});
-    sites.insert(sites.end(), calls.begin(), calls.begin() + count);
+    if (invalid_group) {
+        sites.insert(sites.end(), calls.begin(), calls.begin() + returns(Mode::nested_surface_fill));
+        sites.insert(sites.end(), calls.end() - 3, calls.end());
+    } else {
+        sites.insert(sites.end(), calls.begin(), calls.begin() + count);
+    }
 }
 
 void verify_video_attribute(const Result& result, cpu::GuestMemory& memory) {
@@ -1229,13 +1241,22 @@ void verify_video_attribute(const Result& result, cpu::GuestMemory& memory) {
     require(memory.read(guard_start, actual) == cpu::CopyResult::ok && actual == expected,
             "wrong fourth allocation, driver outputs, VideoOut attributes, descriptors or guards");
     std::array<uint8_t, 16> options{};
-    require(result.reason == "unresolved_call" && result.exit.trap_pc == lazy &&
-            result.target == "rKBUtgRrtbk#K#L" && result.target_identity->module == "libSceVideoOut.prx" &&
-            result.return_pc == 0x803825 && regs.rsp == attribute_rsp && regs.rax == descriptors &&
-            regs.rdi == 1 && !regs.rsi && !regs.rdx && regs.rcx == descriptors &&
+    require(result.reason == "service_boundary" && result.exit.trap_pc == calls[0].trap_pc &&
+            result.target == "B+vc2AO2Zrc#C#D" && result.target_identity->module == "libkernel.prx" &&
+            result.return_pc == 0x803895 && regs.rsp == attribute_rsp && !regs.rax &&
+            regs.rdi == 2490368 && regs.rsi == alignment && regs.rdx == 12 && regs.rcx == regs.rsp + 8 &&
             regs.r8 == 2 && regs.r9 == attribute &&
             memory.read(regs.rsp + 8, options) == cpu::CopyResult::ok && options == std::array<uint8_t, 16>{},
-            "wrong deferred VideoOut registration call");
+            "wrong allocation boundary after VideoOut registration");
+}
+
+void verify_bad_group(const Result& result, cpu::Engine& engine) {
+    const auto& regs = result.exit.state;
+    require(result.exit.reason == cpu::Reason::fault && result.reason == "unsupported_video_buffer_group" &&
+            result.exit.trap_pc == buffers_pc && regs.rip == buffers_pc + 1 &&
+            regs.rdi == 1 && !regs.rsi && !regs.rdx && regs.rcx == descriptors &&
+            regs.r8 == 3 && regs.r9 == attribute && !engine.gpu_readable(third_base, 1),
+            "wrong registration group rejection");
 }
 
 void verify_surface_map(Mode mode, const Result& result, cpu::Engine& engine) {
@@ -1820,9 +1841,12 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     }
     if (video) {
         options.native_dependencies.back().exports.push_back({"Up36PTk687E", loader::SymbolKind::function, video_pc});
-        if (mode == Mode::surface_map)
+        if (mode == Mode::surface_map || mode == Mode::wrong_buffer_count) {
             options.native_dependencies.back().exports.push_back({"PjS5uASwcV8", loader::SymbolKind::function,
                                                                     direct::attribute_pc});
+            options.native_dependencies.back().exports.push_back({"rKBUtgRrtbk", loader::SymbolKind::function,
+                                                                    direct::buffers_pc});
+        }
         options.native_dependencies.push_back({"libSceUserService.prx", "libSceUserService", "libSceUserService",
             0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
     }
@@ -2142,7 +2166,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                 word(scratch) == (both ? 0x2211 : 0x11), "wrong constructor order or service count");
         if (video) {
             const auto& regs = result.exit.state;
-            const auto expected_rsp = mode == Mode::surface_map ? direct::attribute_rsp :
+            const auto expected_rsp = (mode == Mode::surface_map || mode == Mode::wrong_buffer_count)
+                                      ? direct::attribute_rsp :
                                       direct_calls >= 16 ? direct::nested_rsp : 0x7ffeff88;
             require(result.main_entered && result.game_intent_returned && regs.rsp == expected_rsp,
                     "wrong VideoOut frame");
@@ -2189,7 +2214,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                         require(engine->memory().read(copy_output - 2, actual) == cpu::CopyResult::ok &&
                                 actual == expected, "wrong memcpy extent or contents");
                         if (sysmodule) {
-                            if (mode == Mode::wrong_surface_length) direct::verify_surface(mode, result, engine->memory());
+                            if (mode == Mode::wrong_buffer_count) direct::verify_bad_group(result, *engine);
+                            else if (mode == Mode::wrong_surface_length) direct::verify_surface(mode, result, engine->memory());
                             else if (protection_calls) protection::verify(mode, result, *engine);
                             else verify_ngs2(mode, result, engine->memory());
                         } else if (copied) {
@@ -2572,6 +2598,7 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::wrong_surface_length);
         check(bytes, Mode::second_surface_fill);
         check(bytes, Mode::nested_surface_fill);
+        check(bytes, Mode::wrong_buffer_count);
         check(bytes, Mode::surface_map);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);

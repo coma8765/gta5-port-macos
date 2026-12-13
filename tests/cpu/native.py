@@ -1018,6 +1018,8 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             call FillServiceXXXX@PLT
             cmp $0x7ffef7a0, %rax
             jne fail
+            cmpb $1, 0x62001e20
+            je video_setup
             mov $33423360, %edi
             mov $65536, %esi
             mov $12, %edx
@@ -1110,6 +1112,7 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             call length_tail
             cmp $0x8a6c9018, %eax
             jne fail
+        video_setup:
             add $0x7f0, %rsp
             mov $0x62001f60, %edi
             movabs $0x8000000022000000, %rsi
@@ -1145,11 +1148,35 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             xor %edx, %edx
             mov %rax, %rcx
             mov $2, %r8d
+            cmpb $1, 0x62001e20
+            jne video_group
+            inc %r8d
+        video_group:
             mov $0x62001f60, %r9d
             movq $0, (%rsp)
             movq $0, 8(%rsp)
             .org 0x1820, 0x90
             call VideoBuffersXXX@PLT
+            test %rax, %rax
+            jne fail
+            cmp $1, %rdi
+            jne fail
+            test %rsi, %rsi
+            jne fail
+            test %rdx, %rdx
+            jne fail
+            cmp $0x62001fb8, %rcx
+            jne fail
+            cmp $2, %r8
+            jne fail
+            cmp $0x62001f60, %r9
+            jne fail
+            mov $2490368, %edi
+            mov $65536, %esi
+            mov $12, %edx
+            mov %rsp, %rcx
+            .org 0x1890, 0x90
+            call KernelDirectXXX@PLT
         .endif
         .endif
         .endif
