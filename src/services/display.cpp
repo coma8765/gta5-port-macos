@@ -68,7 +68,32 @@ const DisplayFlip& Display::front() const {
     return flip;
 }
 
+int Display::present_front(const std::function<int(const DisplayFlip&)>& present) {
+    if (presenting) throw std::runtime_error("display_presenting");
+    const auto& flip = front();
+    const auto fence = flip.fence;
+    if (!present) {
+        finish(fence, FlipResult::headless);
+        return 0;
+    }
+
+    // A presenter may pump events and reenter this session before it returns.
+    presenting = true;
+    int status;
+    try {
+        status = present(flip);
+    } catch (...) {
+        presenting = false;
+        finish(fence, FlipResult::failed);
+        throw;
+    }
+    presenting = false;
+    finish(fence, status ? FlipResult::failed : FlipResult::presented);
+    return status;
+}
+
 void Display::finish(uint32_t fence, FlipResult result) {
+    if (presenting) throw std::runtime_error("display_presenting");
     if (front().fence != fence) throw std::runtime_error("display_fence_mismatch");
     switch (result) {
     case FlipResult::presented:

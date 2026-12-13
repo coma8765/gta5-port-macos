@@ -88,7 +88,6 @@ int main() {
     second.register_buffer(handle, 0, a);
     second.submit(handle, 0, 7);
     check(second.front().rgba.back() == 0);
-    second.finish(7, FlipResult::presented);
 
     rejects([&]{ display.submit(handle, 0, 9); }, "display_slot_busy");
     rejects([&]{ display.unregister_buffer(handle, 1); }, "display_slot_busy");
@@ -101,10 +100,19 @@ int main() {
     display.submit(handle, 0, 9);
     check(macos::present_next(display, [&](const DisplayFrame& frame) {
         check(frame.fence == 8 && frame.rgba.front() == 33 && display.pending() == 2);
+        // AppKit can dispatch another drain while the presenter waits.
+        rejects([&]{ macos::present_next(display, {}); }, "display_presenting");
+        rejects([&]{ macos::present_next(display, [](const DisplayFrame&) -> int {
+            throw std::logic_error("nested presenter called");
+        }); }, "display_presenting");
+        rejects([&]{ display.finish(8, FlipResult::headless); }, "display_presenting");
+        check(macos::present_next(second, {}) == 0 && second.last_completed() == 7);
+        check(display.pending() == 2 && display.front().fence == 8);
         check(display.last_completed() == 7 && !display.last_presented());
         return 0;
     }) == 0);
-    check(display.front().rgba.back() == 44 && display.last_presented() == 8);
+    check(display.pending() == 1 && display.front().fence == 9 && display.front().rgba.back() == 44);
+    check(display.last_completed() == 8 && display.last_presented() == 8);
     check(macos::present_next(display, [](const DisplayFrame&) { return 77; }) == 77);
     check(!display.pending() && display.last_completed() == 8 && display.last_presented() == 8);
     display.unregister_buffer(handle, 0);
@@ -118,6 +126,6 @@ int main() {
     }, "presentation_error");
     check(!display.pending() && display.last_completed() == 8 && display.last_presented() == 8);
     display.submit(handle, 0, 11);
-    display.finish(11, FlipResult::headless);
+    check(macos::present_next(display, {}) == 0);
     check(display.last_completed() == 11 && display.last_presented() == 8);
 }

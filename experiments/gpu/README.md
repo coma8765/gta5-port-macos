@@ -281,6 +281,8 @@ RGBA8 (format 1) with a fixed 128-byte pitch. Registration checks the
 entire readable range and rejects overlaps. Submission snapshots 4,096
 bytes before the guest resumes. An outstanding flip prevents slot reuse
 or removal. Fences increase strictly and retire in submission order.
+While a presenter runs, the same display rejects nested drains and
+direct retirement with `display_presenting`. Other sessions can still drain.
 
 Without `--present`, successful retirement advances only the completion
 fence. With the window enabled, the same Metal viewport used by the app
