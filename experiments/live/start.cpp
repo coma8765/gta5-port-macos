@@ -110,6 +110,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     prep.check();
     const auto through = [&] {
         switch (mode) {
+        case LiveMode::prepare_allocate: case LiveMode::allocate: return Through::allocate;
+        case LiveMode::prepare_create: case LiveMode::ngs2_create: return Through::ngs2_create;
         case LiveMode::prepare_module: case LiveMode::sysmodule: return Through::sysmodule;
         case LiveMode::prepare_query: case LiveMode::ngs2_query: return Through::ngs2_query;
         case LiveMode::prepare_info: case LiveMode::pad_info: return Through::pad_info;
@@ -133,7 +135,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool copy = through >= Through::copy;
     const bool module = through >= Through::sysmodule;
     const bool query = through >= Through::ngs2_query;
-    const unsigned extra = pad + initial + opened + info + copy + module + query;
+    const bool allocate = through >= Through::allocate;
+    const bool create = through >= Through::ngs2_create;
+    const unsigned extra = pad + initial + opened + info + copy + module + query + create;
     const bool user = through >= Through::user_service;
     const bool video = through >= Through::video_out;
     const bool intent = through >= Through::game_intent;
@@ -173,7 +177,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     prep.check();
     relocate(*engine, plan, startup, std::array<uint64_t, 2>{object, guard});
     prep.check();
-    verify_eager_backing(plan, startup);
+    verify_eager_backing(plan, startup, allocate);
+    if (allocate) engine->map(services::Heap::base, services::Heap::capacity, 6);
     for (const auto& [pc, binding] : startup.targets) {
         uint8_t opcode{};
         engine->read(pc, {&opcode, 1});
@@ -315,6 +320,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                     if (query) calls.push_back({Service::ngs2_query,
                         activate(Through::ngs2_query, 0x22527b0, "pgFAiLR5qT4#G#H"), image.bias + 0x169fa, audio_sp,
                         inner_frame - 72});
+                    if (allocate) calls.push_back({Service::allocate,
+                        activate(Through::allocate, 0x2252690, "gQX+4GDQjpM#D#E"), image.bias + 0x16a1b,
+                        audio_sp, 0, 0, services::Ngs2::system_buffer_size});
+                    if (create) calls.push_back({Service::ngs2_create,
+                        activate(Through::ngs2_create, 0x22527b8, "koBbCMvOKWw#G#H"), image.bias + 0x16a4a,
+                        audio_sp, image.bias + 0x2272500, inner_frame - 72});
                 }
             }
         }
@@ -335,13 +346,14 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         expected.front() = expected.size();
         report.verified = result.dt_init_returned && result.main_entered &&
             result.constructors_returned == startup.dt_init->targets.size() &&
+            result.allocation.has_value() == allocate && result.ngs2_handle.has_value() == create &&
             result.ngs2_loaded == module && result.ngs2_queried == query &&
             result.pad_info_returned == info && result.copied == copy &&
             result.pad_initialized == pad && result.initial_user.has_value() == initial &&
             result.pad_handle.has_value() == opened &&
             result.game_intent_returned == intent && result.user_service_priority.has_value() == user &&
-            result.main_services == unsigned(2 + intent + 2 * video + user + extra) &&
-            result.reason == (query ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
+            result.main_services == unsigned(2 + intent + 2 * video + user + extra + allocate) &&
+            result.reason == (query && !allocate ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
             regs.rip == trap->first + 1 && result.video_out_handle.has_value() == video &&
             engine->memory().read(frame - 48, params) == cpu::CopyResult::ok && params == expected;
         if (report.verified && intent) {
@@ -386,7 +398,27 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                     engine->memory().read(inner_frame + 512, source) == cpu::CopyResult::ok &&
                     engine->memory().read(bias + 0x2272600, destination) == cpu::CopyResult::ok &&
                     destination == source;
-                if (query) {
+                if (allocate) {
+                    std::array<uint8_t, 56> buffer{};
+                    constexpr std::array<uint64_t, 7> layout{services::Heap::base, services::Ngs2::system_buffer_size};
+                    report.verified = report.verified && result.allocation == services::Heap::base &&
+                        engine->memory().read(inner_frame - 72, buffer) == cpu::CopyResult::ok &&
+                        std::bit_cast<std::array<uint64_t, 7>>(buffer) == layout &&
+                        trap->second->required.module == "libSceNgs2.prx";
+                    if (create) {
+                        std::array<uint8_t, 8> handle{};
+                        report.verified = report.verified && result.ngs2_handle == 1 &&
+                            engine->memory().read(bias + 0x2272500, handle) == cpu::CopyResult::ok &&
+                            std::bit_cast<uint64_t>(handle) == 1 && word(inner_frame - 708, 0) &&
+                            regs.rdi == 4096 && !regs.rsi && regs.rdx == inner_frame - 72 &&
+                            result.slot == bias + 0x22527c0 && result.target == "0eFLVCfWVds#G#H" &&
+                            result.return_pc == bias + 0x16a74;
+                    } else {
+                        report.verified = report.verified && !regs.rdi && regs.rsi == inner_frame - 72 &&
+                            regs.rdx == bias + 0x2272500 && result.slot == bias + 0x22527b8 &&
+                            result.target == "koBbCMvOKWw#G#H" && result.return_pc == bias + 0x16a4a;
+                    }
+                } else if (query) {
                     std::array<uint8_t, 56> buffer{};
                     constexpr auto size = services::Ngs2::system_buffer_size;
                     constexpr std::array<uint64_t, 7> layout{0, size};

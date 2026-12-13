@@ -2,6 +2,7 @@
 #include "../gpu/diagnostics.hpp"
 #include "../gpu/save.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <iomanip>
@@ -69,6 +70,8 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
               << R"(,"copied":)" << r.copied
               << R"(,"ngs2_loaded":)" << r.ngs2_loaded
               << R"(,"ngs2_queried":)" << r.ngs2_queried
+              << R"(,"allocation":)" << number(r.allocation)
+              << R"(,"ngs2_handle":)" << number(r.ngs2_handle)
               << R"(,"main_services":)" << r.main_services
               << R"(,"verified":)" << report.verified
               << R"(,"last_stage":)" << std::quoted(r.stage)
@@ -111,42 +114,51 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
 int main(int argc, char** argv) {
     using namespace std::literals;
     using ps5::runtime::LiveMode;
-    LiveMode mode;
     const bool capture = argc == 5 && std::string_view(argv[3]) == "--capture-submission";
     const std::string_view flag = (argc == 3 || capture) ? argv[2] : "";
-    if (flag == "--prepare") mode = LiveMode::prepare;
-    else if (flag == "--prepare-atexit") mode = LiveMode::prepare_atexit;
-    else if (flag == "--prepare-dt-init") mode = LiveMode::prepare_init;
-    else if (flag == "--execute-dt-init") mode = LiveMode::dt_init;
-    else if (flag == "--prepare-main") mode = LiveMode::prepare_main;
-    else if (flag == "--execute-main") mode = LiveMode::guest_main;
-    else if (flag == "--prepare-game-intent") mode = LiveMode::prepare_intent;
-    else if (flag == "--execute-game-intent") mode = LiveMode::game_intent;
-    else if (flag == "--prepare-video-out") mode = LiveMode::prepare_video;
-    else if (flag == "--execute-video-out") mode = LiveMode::video_out;
-    else if (flag == "--prepare-pad-init") mode = LiveMode::prepare_pad;
-    else if (flag == "--execute-pad-init") mode = LiveMode::pad_init;
-    else if (flag == "--prepare-initial-user") mode = LiveMode::prepare_initial;
-    else if (flag == "--execute-initial-user") mode = LiveMode::initial_user;
-    else if (flag == "--prepare-pad-open") mode = LiveMode::prepare_open;
-    else if (flag == "--execute-pad-open") mode = LiveMode::pad_open;
-    else if (flag == "--prepare-pad-info") mode = LiveMode::prepare_info;
-    else if (flag == "--execute-pad-info") mode = LiveMode::pad_info;
-    else if (flag == "--prepare-copy") mode = LiveMode::prepare_copy;
-    else if (flag == "--execute-copy") mode = LiveMode::copy;
-    else if (flag == "--prepare-sysmodule") mode = LiveMode::prepare_module;
-    else if (flag == "--execute-sysmodule") mode = LiveMode::sysmodule;
-    else if (flag == "--prepare-ngs2-query") mode = LiveMode::prepare_query;
-    else if (flag == "--execute-ngs2-query") mode = LiveMode::ngs2_query;
-    else if (flag == "--prepare-user-service") mode = LiveMode::prepare_user;
-    else if (flag == "--execute-user-service") mode = LiveMode::user_service;
-    else if (flag == "--execute") mode = LiveMode::first_call;
-    else if (flag == "--execute-init-env") mode = LiveMode::init_env;
-    else if (flag == "--execute-atexit") mode = LiveMode::register_callbacks;
-    else {
-        std::cerr << "usage: ps5_live IMAGE (--prepare|--prepare-atexit|--execute|--execute-init-env|--execute-atexit|--prepare-dt-init|--execute-dt-init|--prepare-main|--execute-main|--prepare-game-intent|--execute-game-intent|--prepare-video-out|--execute-video-out|--prepare-user-service|--execute-user-service|--prepare-pad-init|--execute-pad-init|--prepare-initial-user|--execute-initial-user|--prepare-pad-open|--execute-pad-open|--prepare-pad-info|--execute-pad-info|--prepare-copy|--execute-copy|--prepare-sysmodule|--execute-sysmodule|--prepare-ngs2-query|--execute-ngs2-query)\n";
+    struct Option { std::string_view flag; LiveMode mode; };
+    constexpr Option options[] = {
+        {"--prepare", LiveMode::prepare},
+        {"--prepare-atexit", LiveMode::prepare_atexit},
+        {"--prepare-dt-init", LiveMode::prepare_init},
+        {"--execute-dt-init", LiveMode::dt_init},
+        {"--prepare-main", LiveMode::prepare_main},
+        {"--execute-main", LiveMode::guest_main},
+        {"--prepare-game-intent", LiveMode::prepare_intent},
+        {"--execute-game-intent", LiveMode::game_intent},
+        {"--prepare-video-out", LiveMode::prepare_video},
+        {"--execute-video-out", LiveMode::video_out},
+        {"--prepare-pad-init", LiveMode::prepare_pad},
+        {"--execute-pad-init", LiveMode::pad_init},
+        {"--prepare-initial-user", LiveMode::prepare_initial},
+        {"--execute-initial-user", LiveMode::initial_user},
+        {"--prepare-pad-open", LiveMode::prepare_open},
+        {"--execute-pad-open", LiveMode::pad_open},
+        {"--prepare-pad-info", LiveMode::prepare_info},
+        {"--execute-pad-info", LiveMode::pad_info},
+        {"--prepare-copy", LiveMode::prepare_copy},
+        {"--execute-copy", LiveMode::copy},
+        {"--prepare-sysmodule", LiveMode::prepare_module},
+        {"--execute-sysmodule", LiveMode::sysmodule},
+        {"--prepare-ngs2-query", LiveMode::prepare_query},
+        {"--execute-ngs2-query", LiveMode::ngs2_query},
+        {"--prepare-user-service", LiveMode::prepare_user},
+        {"--execute-user-service", LiveMode::user_service},
+        {"--execute", LiveMode::first_call},
+        {"--execute-init-env", LiveMode::init_env},
+        {"--execute-atexit", LiveMode::register_callbacks},
+        {"--prepare-allocate", LiveMode::prepare_allocate},
+        {"--execute-allocate", LiveMode::allocate},
+        {"--prepare-ngs2-create", LiveMode::prepare_create},
+        {"--execute-ngs2-create", LiveMode::ngs2_create},
+    };
+    const auto option = std::ranges::find(options, flag, &Option::flag);
+    if (option == std::end(options)) {
+        std::cerr << "usage: ps5_live IMAGE MODE [--capture-submission NEW_FILE]\nAvailable modes\n";
+        for (const auto& item : options) std::cerr << "  " << item.flag << '\n';
         return 2;
     }
+    const auto mode = option->mode;
     bool execute = !preparation_only(mode);
     if (capture && !execute) return 2;
     std::signal(SIGINT, interrupt);

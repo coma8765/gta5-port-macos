@@ -16,12 +16,16 @@ NSString *startupDescription(NSString *launchFlag) {
     if ([launchFlag isEqual:@"--execute-copy"]) return @"Copy the guest callback table and stop before loading a system module.";
     if ([launchFlag isEqual:@"--execute-sysmodule"]) return @"Load the session's silent NGS2 model and stop at the workspace query.";
     if ([launchFlag isEqual:@"--execute-ngs2-query"]) return @"Return the workspace size and stop before allocation.";
+    if ([launchFlag isEqual:@"--execute-allocate"]) return @"Allocate the workspace on the guest heap and stop before system creation.";
+    if ([launchFlag isEqual:@"--execute-ngs2-create"]) return @"Create a silent system and stop at the sampler query.";
     return @"Run to the selected startup boundary.";
 }
 
 // Report only observed progress, even if the selected mode aimed further.
 static NSString *progress(NSDictionary *report) {
     if (![report[@"executed"] isEqual:@YES]) return nil;
+    if ([report[@"ngs2_handle"] isKindOfClass:NSNumber.class]) return @"Silent system created";
+    if ([report[@"allocation"] isKindOfClass:NSNumber.class]) return @"Guest workspace allocated";
     if ([report[@"ngs2_queried"] isEqual:@YES]) return @"Workspace size returned";
     if ([report[@"ngs2_loaded"] isEqual:@YES]) return @"Silent module loaded";
     if ([report[@"copied"] isEqual:@YES]) return @"Controller callback table copied";
@@ -64,10 +68,13 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
     for (NSString *key in @[@"track", @"status", @"last_stage", @"reason", @"executed",
                             @"verified", @"module", @"target", @"guest_pc", @"resume_pc",
                             @"return_pc", @"init_env_returned", @"atexit_returns",
+                            @"graphics_submission", @"graphics_source", @"queue_id",
+                            @"sequence", @"submit_pc", @"command_words", @"resource_count",
+                            @"graphics_error", @"capture_file",
                             @"callbacks_returned", @"dt_init_entered", @"dt_init_returned",
                             @"constructors_returned", @"constructor_services",
                             @"main_entered", @"main_services", @"game_intent_returned", @"video_out_handle", @"user_service_priority",
-                            @"pad_initialized", @"initial_user", @"pad_handle", @"pad_info_returned", @"copied", @"ngs2_loaded", @"ngs2_queried", @"provider", @"slot",
+                            @"pad_initialized", @"initial_user", @"pad_handle", @"pad_info_returned", @"copied", @"ngs2_loaded", @"ngs2_queried", @"allocation", @"ngs2_handle", @"provider", @"slot",
                             @"dispatch_count", @"elapsed_us",
                             @"relative", @"eager", @"plt", @"deferred", @"source_unchanged"]) {
         id value = report[key];
