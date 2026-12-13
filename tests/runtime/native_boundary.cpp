@@ -75,7 +75,8 @@ enum class Mode {
     uds_load, uds_fill, uds_init, uds_user, uds_context, uds_handle, uds_register,
     first_gpu_fill, second_gpu_fill, writable_data, readonly_data, agc_init,
     agc_defaults, agc_internal, agc_trinity, registration_query,
-    direct_allocate, direct_label, direct_map
+    direct_allocate, direct_label, direct_map,
+    first_record_fill, first_record_copy, second_record_fill, second_record_copy
 };
 
 namespace submixer {
@@ -1083,10 +1084,15 @@ constexpr uint64_t physical = scratch + 0x1780, format = scratch + 0x17a0, label
 constexpr uint64_t output = scratch + 0x17f0, next = scratch + 0x1800, base = 0x52000000;
 constexpr uint64_t size = 4194304, alignment = 65536;
 constexpr char pattern[] = "fixture%d_%zuKB", name[] = "fixture0_4096KB";
-constexpr std::array<PlatformCall, 3> calls{{
+constexpr uint64_t driver_output = scratch + 0x1a00, driver_tail = 0x803280;
+constexpr std::array<PlatformCall, 7> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
+    {Service::fill, fill_pc, 0x8031e5, 0x7ffeff88, next, 0, 96},
+    {Service::copy, copy_pc, 0x803205, 0x7ffeff88, next, scratch + 0x1900, 96},
+    {Service::fill, fill_pc, 0x803225, 0x7ffeff88, next + 128, 0, 96},
+    {Service::copy, copy_pc, 0x803245, 0x7ffeff88, next + 128, scratch + 0x1980, 96},
 }};
 
 unsigned returns(Mode mode) {
@@ -1094,6 +1100,10 @@ unsigned returns(Mode mode) {
     case Mode::direct_allocate: return 1;
     case Mode::direct_label: return 2;
     case Mode::direct_map: return 3;
+    case Mode::first_record_fill: return 4;
+    case Mode::first_record_copy: return 5;
+    case Mode::second_record_fill: return 6;
+    case Mode::second_record_copy: return 7;
     default: return 0;
     }
 }
@@ -1104,9 +1114,49 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
     std::copy_n(pattern, sizeof(pattern), guard.begin() + 8);
     std::fill_n(guard.begin() + 88, 8, 0);
     engine.write(format - 8, guard);
-    for (unsigned i = 0; i < count; ++i)
+    if (count >= 3) {
+        std::array<uint8_t, 0x220> records;
+        records.fill(0xa5);
+        for (unsigned i = 0; i < 96; ++i) {
+            records[0x108 + i] = i + 1;
+            records[0x188 + i] = 255 - i;
+        }
+        engine.write(next - 8, records);
+    }
+    for (unsigned i = 0; i < std::min(count, 3u); ++i)
         engine.write(calls[i].trap_pc + 1, std::array<uint8_t, 1>{0xc3});
     sites.insert(sites.end(), calls.begin(), calls.begin() + count);
+}
+
+void verify_records(unsigned count, const Result& result, cpu::Engine& engine) {
+    std::array<uint8_t, 0x220> expected, actual{};
+    expected.fill(0xa5);
+    for (unsigned i = 0; i < 96; ++i) {
+        expected[0x108 + i] = i + 1;
+        expected[0x188 + i] = 255 - i;
+        if (count >= 4) expected[8 + i] = count == 4 ? 0 : i + 1;
+        if (count >= 6) expected[0x88 + i] = count == 6 ? 0 : 255 - i;
+    }
+    require(engine.memory().read(next - 8, actual) == cpu::CopyResult::ok && actual == expected,
+            "wrong 96-byte record, source, or guard");
+    const auto& regs = result.exit.state;
+    require(regs.rax == (count == 3 ? 0 : calls[count - 1].output), "wrong record operation return");
+    if (count < calls.size()) {
+        const auto& call = calls[count];
+        require(result.reason == "service_boundary" && result.exit.trap_pc == call.trap_pc &&
+                result.target == (call.trap_pc == fill_pc ? "8zTFvBIAIN8#D#E" : "Q3VBxCXhUHs#D#E") &&
+                result.target_identity->module == "libc.prx" && result.return_pc == call.return_pc &&
+                regs.rdi == call.output && regs.rsi == call.source && regs.rdx == 96,
+                "wrong record memset or memcpy boundary");
+        return;
+    }
+    std::array<uint8_t, 5> call{}, jump{};
+    engine.read(0x803260, call);
+    engine.read(driver_tail, jump);
+    require(call == std::array<uint8_t, 5>{0xe8, 0x1b, 0, 0, 0} && jump[0] == 0xe9 &&
+            result.reason == "unresolved_call" && result.exit.trap_pc == lazy &&
+            result.target == "F0ZXt5q0ZTA#A#B" && result.target_identity->module == "libSceAgcDriver.prx" &&
+            result.return_pc == 0x803265 && regs.rdi == driver_output, "wrong deferred driver tail call");
 }
 
 void verify(Mode mode, const Result& result, cpu::Engine& engine) {
@@ -1116,7 +1166,7 @@ void verify(Mode mode, const Result& result, cpu::Engine& engine) {
     expected.fill(0xa5);
     std::copy_n(pattern, sizeof(pattern), expected.begin() + 8);
     if (mode != Mode::direct_allocate) std::copy_n(name, sizeof(name), expected.begin() + 40);
-    const auto address = std::bit_cast<std::array<uint8_t, 8>>(mode == Mode::direct_map ? base : uint64_t{});
+    const auto address = std::bit_cast<std::array<uint8_t, 8>>(returns(mode) >= 3 ? base : uint64_t{});
     std::copy(address.begin(), address.end(), expected.begin() + 88);
     require(memory.read(format - 8, actual) == cpu::CopyResult::ok && actual == expected,
             "wrong direct label or address write extent");
@@ -1134,10 +1184,7 @@ void verify(Mode mode, const Result& result, cpu::Engine& engine) {
                 memory.read(regs.rsp + 8, slot) == cpu::CopyResult::ok && std::bit_cast<uint64_t>(slot) == label,
                 "wrong named direct map arguments");
     } else {
-        require(result.reason == "service_boundary" && result.exit.trap_pc == fill_pc &&
-                result.target == "8zTFvBIAIN8#D#E" && result.target_identity->module == "libc.prx" &&
-                result.return_pc == 0x8031e5 && !regs.rax && regs.rdi == next && !regs.rsi && regs.rdx == 32,
-                "wrong memset after direct map");
+        verify_records(returns(mode), result, engine);
         std::array<uint8_t, 1> byte{};
         require(engine.gpu_readable(base, size) && !engine.gpu_readable(base, size + 1) &&
                 memory.read(base, byte) == cpu::CopyResult::ok && byte[0] == 0x41 &&
@@ -1588,7 +1635,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 46 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 47 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -2227,6 +2274,10 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::direct_allocate);
         check(bytes, Mode::direct_label);
         check(bytes, Mode::direct_map);
+        check(bytes, Mode::first_record_fill);
+        check(bytes, Mode::first_record_copy);
+        check(bytes, Mode::second_record_fill);
+        check(bytes, Mode::second_record_copy);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);
