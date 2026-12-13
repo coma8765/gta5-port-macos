@@ -50,6 +50,14 @@ inline bool ngs2_rack_info_binding(const loader::Binding& binding, uint64_t trap
            runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_rack_info_nid);
 }
 
+// sceNgs2RackGetVoiceHandle(uintptr_t, uint32_t, uintptr_t*).
+// shadPS4 ngs2.cpp:78-81,426 and ngs2_impl.cpp:1042-1059.
+inline constexpr auto ngs2_voice_handle_nid = "MwmHz8pAdAo";
+inline bool ngs2_voice_handle_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_voice_handle_nid);
+}
+
 class Ngs2 {
 public:
     // Silent workspace model. Reserve system metadata and 32 float channels
@@ -183,6 +191,21 @@ public:
         // No processing modules, rendered buffers, active voices or timings.
         put(200, uint32_t{1}); // in use
         write_result(memory, output, info);
+        return 0;
+    }
+
+    // An existing voice is indexed within its owning rack. Reject invalid
+    // indices before touching output until a caller error path is verified.
+    uint32_t voice_handle(cpu::GuestMemory& memory, uint64_t handle, uint64_t index,
+                          uint64_t output) const {
+        const auto& rack = checked_rack(memory, handle);
+        if (index >= rack.voices) throw std::runtime_error("invalid_ngs2_voice_index");
+        const auto base = (rack.buffer.workspace + 7) & ~uint64_t{7};
+        std::array<uint8_t, 8> voice{};
+        if (memory.read(base + 168 + 16 * index, voice) != cpu::CopyResult::ok ||
+            std::bit_cast<uint64_t>(voice) != rack.first_voice + index)
+            throw std::runtime_error("invalid_ngs2_voice_backing");
+        write_result(memory, output, voice);
         return 0;
     }
 
