@@ -167,87 +167,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         return tree.read(name, 0, item->size);
     };
     prep.check();
-    const auto through = [&] {
-        switch (mode) {
-        case LiveMode::prepare_agc: case LiveMode::agc_init: return Through::agc_init;
-        case LiveMode::graphics_zero: return Through::graphics_zero;
-        case LiveMode::graphics_reset: return Through::graphics_reset;
-        case LiveMode::protect_write: return Through::protect_write;
-        case LiveMode::prepare_graphics: case LiveMode::protect_read: return Through::protect_read;
-        case LiveMode::uds_module: return Through::uds_module;
-        case LiveMode::uds_zero: return Through::uds_zero;
-        case LiveMode::uds_initialize: return Through::uds_initialize;
-        case LiveMode::prepare_universal: case LiveMode::uds_user: return Through::uds_user;
-        case LiveMode::uds_context: return Through::uds_context;
-        case LiveMode::uds_handle: return Through::uds_handle;
-        case LiveMode::prepare_registration: case LiveMode::uds_register: return Through::uds_register;
-        case LiveMode::save_mount: return Through::save_mount;
-        case LiveMode::format: return Through::format;
-        case LiveMode::save_stat: return Through::save_stat;
-        case LiveMode::prepare_missing: case LiveMode::save_unmount: return Through::save_unmount;
-        case LiveMode::dialog_module: return Through::dialog_module;
-        case LiveMode::prepare_save_user: case LiveMode::save_user: return Through::save_user;
-        case LiveMode::save_data: return Through::save_data;
-        case LiveMode::common_dialog: return Through::common_dialog;
-        case LiveMode::save_dialog: return Through::save_dialog;
-        case LiveMode::prepare_dialogs: case LiveMode::mount_zero: return Through::mount_zero;
-        case LiveMode::attr_init: return Through::attr_init;
-        case LiveMode::attr_stack: return Through::attr_stack;
-        case LiveMode::thread_create: return Through::thread_create;
-        case LiveMode::prepare_threads: case LiveMode::attr_destroy: return Through::attr_destroy;
-        case LiveMode::audio_zero: return Through::audio_zero;
-        case LiveMode::audio_copy: return Through::audio_copy;
-        case LiveMode::save_zero: return Through::save_zero;
-        case LiveMode::prepare_records: case LiveMode::save_name: return Through::save_name;
-        case LiveMode::master_copy: return Through::master_copy;
-        case LiveMode::master_query: return Through::master_query;
-        case LiveMode::master_alloc: return Through::master_alloc;
-        case LiveMode::prepare_mastering: case LiveMode::master_create: return Through::master_create;
-        case LiveMode::master_voices: return Through::master_voices;
-        case LiveMode::first_route: return Through::first_route;
-        case LiveMode::first_play: return Through::first_play;
-        case LiveMode::prepare_routing: case LiveMode::routes: return Through::routes;
-        case LiveMode::master_setup: return Through::master_setup;
-        case LiveMode::output: return Through::output;
-        case LiveMode::output_play: return Through::output_play;
-        case LiveMode::prepare_outputs: case LiveMode::outputs: return Through::outputs;
-        case LiveMode::prepare_run: case LiveMode::voice_run: return Through::voice_run;
-        case LiveMode::reverb_setup: return Through::reverb_setup;
-        case LiveMode::parameter_copy: return Through::parameter_copy;
-        case LiveMode::parameters: return Through::parameters;
-        case LiveMode::prepare_reverb: case LiveMode::reverb_voice: return Through::reverb_voice;
-        case LiveMode::reverb_query: return Through::reverb_query;
-        case LiveMode::reverb_allocate: return Through::reverb_allocate;
-        case LiveMode::reverb_create: return Through::reverb_create;
-        case LiveMode::rack_info: return Through::rack_info;
-        case LiveMode::voice: return Through::voice;
-        case LiveMode::control: return Through::control;
-        case LiveMode::prepare_voices: case LiveMode::voices: return Through::voices;
-        case LiveMode::mix_copy: return Through::mix_copy;
-        case LiveMode::mix_query: return Through::mix_query;
-        case LiveMode::mix_allocate: return Through::mix_allocate;
-        case LiveMode::prepare_mix: case LiveMode::mix_create: return Through::mix_create;
-        case LiveMode::sampler_query: return Through::sampler_query;
-        case LiveMode::sampler_allocate: return Through::sampler_allocate;
-        case LiveMode::prepare_sampler: case LiveMode::sampler_create: return Through::sampler_create;
-        case LiveMode::prepare_allocate: case LiveMode::allocate: return Through::allocate;
-        case LiveMode::prepare_create: case LiveMode::ngs2_create: return Through::ngs2_create;
-        case LiveMode::prepare_module: case LiveMode::sysmodule: return Through::sysmodule;
-        case LiveMode::prepare_query: case LiveMode::ngs2_query: return Through::ngs2_query;
-        case LiveMode::prepare_info: case LiveMode::pad_info: return Through::pad_info;
-        case LiveMode::prepare_copy: case LiveMode::copy: return Through::copy;
-        case LiveMode::prepare_pad: case LiveMode::pad_init: return Through::pad_init;
-        case LiveMode::prepare_initial: case LiveMode::initial_user: return Through::initial_user;
-        case LiveMode::prepare_open: case LiveMode::pad_open: return Through::pad_open;
-        case LiveMode::prepare_user: case LiveMode::user_service: return Through::user_service;
-        case LiveMode::prepare_video: case LiveMode::video_out: return Through::video_out;
-        case LiveMode::prepare_intent: case LiveMode::game_intent: return Through::game_intent;
-        case LiveMode::prepare_main: case LiveMode::guest_main:
-        case LiveMode::prepare_init: case LiveMode::dt_init: return Through::constructors;
-        case LiveMode::prepare_atexit: case LiveMode::register_callbacks: return Through::callbacks;
-        default: return Through::first_call;
-        }
-    }();
+    const auto through = live_option(mode).through;
     const bool pad = through >= Through::pad_init;
     const bool initial = through >= Through::initial_user;
     const bool opened = through >= Through::pad_open;
@@ -869,48 +789,9 @@ LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limit
             // A grouped checkpoint verifies each shorter prefix in a fresh
             // session before advancing. The whole operation shares the same
             // pinned image, dispatch allowance and absolute deadline.
-            constexpr std::array sampler_steps{LiveMode::sampler_query, LiveMode::sampler_allocate,
-                                                 LiveMode::sampler_create};
-            constexpr std::array mix_steps{LiveMode::mix_copy, LiveMode::mix_query,
-                                           LiveMode::mix_allocate, LiveMode::mix_create};
-            constexpr std::array command_steps{LiveMode::reverb_setup, LiveMode::parameter_copy,
-                                               LiveMode::parameters, LiveMode::voice_run};
-            constexpr std::array reverb_steps{LiveMode::reverb_query, LiveMode::reverb_allocate,
-                                              LiveMode::reverb_create, LiveMode::reverb_voice};
-            constexpr std::array voice_steps{LiveMode::rack_info, LiveMode::voice, LiveMode::control, LiveMode::voices};
-            constexpr std::array mastering_steps{LiveMode::master_copy, LiveMode::master_query, LiveMode::master_alloc, LiveMode::master_create};
-            constexpr std::array routing_steps{LiveMode::master_voices, LiveMode::first_route, LiveMode::first_play, LiveMode::routes};
-            constexpr std::array outputs_steps{LiveMode::master_setup, LiveMode::output, LiveMode::output_play, LiveMode::outputs};
-            constexpr std::array threads_steps{LiveMode::attr_init, LiveMode::attr_stack, LiveMode::thread_create, LiveMode::attr_destroy};
-            constexpr std::array records_steps{LiveMode::audio_zero, LiveMode::audio_copy, LiveMode::save_zero, LiveMode::save_name};
-            constexpr std::array save_user_steps{LiveMode::dialog_module, LiveMode::save_user};
-            constexpr std::array dialogs_steps{LiveMode::save_data, LiveMode::common_dialog, LiveMode::save_dialog, LiveMode::mount_zero};
-            constexpr std::array missing_steps{LiveMode::save_mount, LiveMode::format, LiveMode::save_stat, LiveMode::save_unmount};
-            constexpr std::array universal_steps{LiveMode::uds_module, LiveMode::uds_zero, LiveMode::uds_initialize, LiveMode::uds_user};
-            constexpr std::array registration_steps{LiveMode::uds_context, LiveMode::uds_handle, LiveMode::uds_register};
-            constexpr std::array graphics_steps{LiveMode::graphics_zero, LiveMode::graphics_reset, LiveMode::protect_write, LiveMode::protect_read};
-            constexpr std::array agc_steps{LiveMode::agc_init};
-            std::span<const LiveMode> stages{&mode, 1};
-            for (std::span<const LiveMode> group : {std::span<const LiveMode>(sampler_steps),
-                                                    std::span<const LiveMode>(mix_steps),
-                                                    std::span<const LiveMode>(voice_steps),
-                                                    std::span<const LiveMode>(reverb_steps),
-                                                    std::span<const LiveMode>(command_steps),
-                                                    std::span<const LiveMode>(agc_steps),
-                                                    std::span<const LiveMode>(graphics_steps),
-                                                    std::span<const LiveMode>(universal_steps),
-                                                    std::span<const LiveMode>(registration_steps),
-                                                    std::span<const LiveMode>(missing_steps),
-                                                    std::span<const LiveMode>(save_user_steps),
-                                                    std::span<const LiveMode>(dialogs_steps),
-                                                    std::span<const LiveMode>(threads_steps),
-                                                    std::span<const LiveMode>(records_steps),
-                                                    std::span<const LiveMode>(mastering_steps),
-                                                    std::span<const LiveMode>(routing_steps),
-                                                    std::span<const LiveMode>(outputs_steps)}) {
-                auto step = std::ranges::find(group, mode);
-                if (step != group.end()) stages = group.first(step - group.begin() + 1);
-            }
+            const auto count = live_option(mode).prefixes + 1;
+            const auto stages = std::span(live_profile::ordered_modes).subspan(
+                static_cast<size_t>(mode) + 1 - count, count);
             checkpoints(report, stages, limits.max_dispatches, [&](auto current, auto& next, auto budget) {
                 auto remaining = limits;
                 remaining.max_dispatches = budget;

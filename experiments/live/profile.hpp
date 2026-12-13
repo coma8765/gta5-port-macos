@@ -1,4 +1,5 @@
 #pragma once
+#include "modes.hpp"
 #include "ps5/loader.hpp"
 #include "services/game_intent.hpp"
 #include "services/video_out.hpp"
@@ -30,20 +31,6 @@ inline constexpr uint64_t service_base = traps + 32;
 inline constexpr uint64_t intent_trap = service_base + 2 * constructor_nids.size();
 inline constexpr uint64_t video_trap = intent_trap + 2;
 inline constexpr uint64_t user_trap = video_trap + 2;
-
-// Each extension includes all earlier startup imports.
-enum class Through { first_call, callbacks, constructors, game_intent, video_out, user_service, pad_init, initial_user, pad_open, pad_info, copy, sysmodule, ngs2_query, allocate, ngs2_create,
-                     sampler_query, sampler_allocate, sampler_create,
-                     mix_copy, mix_query, mix_allocate, mix_create, rack_info, voice, control, voices,
-                     reverb_query, reverb_allocate, reverb_create, reverb_voice,
-                     reverb_setup, parameter_copy, parameters, voice_run,
-                     master_copy, master_query, master_alloc, master_create, master_voices, first_route, first_play, routes, master_setup, output, output_play, outputs,
-                     attr_init, attr_stack, thread_create, attr_destroy, audio_zero, audio_copy, save_zero, save_name,
-                     dialog_module, save_user, save_data, common_dialog, save_dialog, mount_zero,
-                     save_mount, format, save_stat, save_unmount,
-                     uds_module, uds_zero, uds_initialize, uds_user, uds_context, uds_handle, uds_register,
-                     graphics_zero, graphics_reset, protect_write, protect_read,
-                     agc_init };
 
 // Only for the existing 0x209, module 257/library 1 dependencies below.
 // Unlisted functions stay on the deferred diagnostic path.
