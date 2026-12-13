@@ -20,7 +20,8 @@ struct Result {
     unsigned main_services{};
     std::optional<uint64_t> allocation, ngs2_handle;
     std::optional<uint64_t> sampler_handle;
-    bool sampler_queried{};
+    bool sampler_queried{}, submixer_queried{};
+    std::optional<uint64_t> submixer_handle;
     bool ngs2_loaded{}, ngs2_queried{};
     bool pad_initialized{}, pad_info_returned{}, copied{};
     std::optional<uint32_t> initial_user, pad_handle;

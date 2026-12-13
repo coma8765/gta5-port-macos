@@ -74,6 +74,8 @@ void print(const ps5::runtime::LiveReport& report) {
               << R"(,"sampler_handle":)" << number(r.sampler_handle)
               << R"(,"verified_prefixes":)" << report.verified_prefixes
               << R"(,"prefix_dispatches":)" << report.prefix_dispatches
+              << R"(,"submixer_queried":)" << r.submixer_queried
+              << R"(,"submixer_handle":)" << number(r.submixer_handle)
               << R"(,"main_services":)" << r.main_services
               << R"(,"verified":)" << report.verified
               << R"(,"last_stage":)" << std::quoted(r.stage)
@@ -138,6 +140,11 @@ int main(int argc, char** argv) {
         {"--execute-sampler-query", LiveMode::sampler_query},
         {"--execute-sampler-allocate", LiveMode::sampler_allocate},
         {"--execute-sampler", LiveMode::sampler_create},
+        {"--prepare-submixer", LiveMode::prepare_mix},
+        {"--execute-submixer-copy", LiveMode::mix_copy},
+        {"--execute-submixer-query", LiveMode::mix_query},
+        {"--execute-submixer-allocate", LiveMode::mix_allocate},
+        {"--execute-submixer", LiveMode::mix_create},
     };
     const auto option = std::ranges::find(options, flag, &Option::flag);
     if (option == std::end(options)) {
