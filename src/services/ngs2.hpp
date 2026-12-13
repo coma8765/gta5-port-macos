@@ -100,6 +100,12 @@ public:
     static constexpr uint64_t submixer_handle = 3;
     static constexpr uint64_t submixer_buffer_size = 168 + 16 * submixer_voices + 7 + 7;
 
+    // AnyPS5 Ngs2Types.hpp:72,290-294. Null-option defaults and channel
+    // work sizing follow shadPS4 ngs2_impl.cpp:222-226,345-354.
+    static constexpr uint32_t reverb_id = 0x2001, reverb_voices = 1;
+    static constexpr uint64_t reverb_handle = 4;
+    static constexpr uint64_t reverb_buffer_size = 168 + 16 * reverb_voices + 7 + 7;
+
     struct Rack {
         System buffer;
         uint64_t owner, first_voice;
@@ -273,7 +279,7 @@ private:
     }
 
     std::optional<System> system_;
-    std::array<std::optional<Rack>, 2> racks_{};
+    std::array<std::optional<Rack>, 3> racks_{};
     uint32_t rack_count_{};
 
     struct RackConfig {
@@ -284,6 +290,8 @@ private:
     static RackConfig rack_config(cpu::GuestMemory& memory, uint64_t id, uint64_t options) {
         if (id == sampler_id && !options)
             return {sampler_handle, 0x1000, sampler_buffer_size, 0, 0, sampler_voices, sampler_voices, 0};
+        if (id == reverb_id && !options)
+            return {reverb_handle, 0x3000, reverb_buffer_size, 0, 1, reverb_voices, 8, 1};
         if (id != submixer_id || !options) throw std::runtime_error("unsupported_ngs2_rack");
 
         // PS5: size_t, 64-byte name, flags, limits, reserved, five extension
