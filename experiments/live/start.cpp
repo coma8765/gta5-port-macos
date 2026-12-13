@@ -1,4 +1,5 @@
 #include "live.hpp"
+#include "mastering.hpp"
 #include "services/atexit.hpp"
 #include "backing.hpp"
 #include "init.hpp"
@@ -167,6 +168,18 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     prep.check();
     const auto through = [&] {
         switch (mode) {
+        case LiveMode::master_copy: return Through::master_copy;
+        case LiveMode::master_query: return Through::master_query;
+        case LiveMode::master_alloc: return Through::master_alloc;
+        case LiveMode::prepare_mastering: case LiveMode::master_create: return Through::master_create;
+        case LiveMode::master_voices: return Through::master_voices;
+        case LiveMode::first_route: return Through::first_route;
+        case LiveMode::first_play: return Through::first_play;
+        case LiveMode::prepare_routing: case LiveMode::routes: return Through::routes;
+        case LiveMode::master_setup: return Through::master_setup;
+        case LiveMode::output: return Through::output;
+        case LiveMode::output_play: return Through::output_play;
+        case LiveMode::prepare_outputs: case LiveMode::outputs: return Through::outputs;
         case LiveMode::prepare_run: case LiveMode::voice_run: return Through::voice_run;
         case LiveMode::reverb_setup: return Through::reverb_setup;
         case LiveMode::parameter_copy: return Through::parameter_copy;
@@ -220,6 +233,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool mix_query = through >= Through::mix_query;
     const bool mix_alloc = through >= Through::mix_allocate;
     const bool mix_create = through >= Through::mix_create;
+    std::optional<Mastering> mastering;
+    const bool master = through >= Through::master_copy;
     const bool run = through >= Through::voice_run;
     const bool parameters = through >= Through::parameters;
     const bool param_copy = through >= Through::parameter_copy;
@@ -474,6 +489,11 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                         if (run) calls.push_back({Service::voice_run,
                             activate(Through::voice_run, 0x2252808, "AbYvTOZ8Pts#G#H"), image.bias + 0x17410,
                             audio_sp - 64, inner_frame - 792, 0x3000, 1});
+                        if (master) {
+                            mastering.emplace(image.bias, inner_frame, activate);
+                            for (const auto& step : mastering->steps)
+                                if (step.stage <= through) calls.push_back(step.site);
+                        }
                     }
                 }
             }
@@ -496,8 +516,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         report.verified = result.dt_init_returned && result.main_entered &&
             result.constructors_returned == startup.dt_init->targets.size() &&
             result.reverb_queried == reverb && result.reverb_handle.has_value() == reverb_create &&
-            result.rack_info_returned == rack_info && result.voice_returns == (voices ? 5u + reverb_voice : unsigned(voice)) &&
-            result.voice_playing == run && result.voice_controls == (voices ? 5u + setup_reverb + parameters : unsigned(control)) &&
+            result.rack_info_returned == rack_info && (master || result.voice_returns == (voices ? 5u + reverb_voice : unsigned(voice))) &&
+            result.voice_playing == run && (master || result.voice_controls == (voices ? 5u + setup_reverb + parameters : unsigned(control))) &&
             result.submixer_queried == mix_query && result.submixer_handle.has_value() == mix_create &&
             result.sampler_queried == sampler && result.sampler_handle.has_value() == sampler_create &&
             result.allocation.has_value() == allocate && result.ngs2_handle.has_value() == create &&
@@ -507,7 +527,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             result.pad_handle.has_value() == opened &&
             result.game_intent_returned == intent && result.user_service_priority.has_value() == user &&
             result.main_services == unsigned(2 + intent + 2 * video + user + startup.main_call->calls.size()) &&
-            result.reason == ((query && !allocate) || (sampler && !sampler_alloc) || (sampler_create && !mix_create) || (control && through != Through::parameters) ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
+            result.reason == ((query && !allocate) || (sampler && !sampler_alloc) || (sampler_create && !mix_create) || (control && through != Through::parameters && through != Through::outputs) ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
             regs.rip == trap->first + 1 && result.video_out_handle.has_value() == video &&
             engine->memory().read(frame - 48, params) == cpu::CopyResult::ok && params == expected;
         if (report.verified && intent) {
@@ -550,7 +570,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                 std::array<uint8_t, 152> source{}, destination{};
                 const auto extra_stack = run ? 32 : parameters ? 64 : param_copy ? 144 : setup_reverb ? 208 :
                     reverb_voice ? 80 : voice && !control ? 64 : sampler_create && !mix ? 32 : 0;
-                report.verified = report.verified && regs.rsp == inner_frame - 752 - 8 - extra_stack &&
+                report.verified = report.verified && (master || regs.rsp == inner_frame - 752 - 8 - extra_stack) &&
                     engine->memory().read(inner_frame + 512, source) == cpu::CopyResult::ok &&
                     engine->memory().read(bias + 0x2272600, destination) == cpu::CopyResult::ok &&
                     destination == source;
@@ -571,10 +591,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                         return values;
                     }();
                     report.verified = report.verified && result.ngs2_handle == 1 && result.sampler_handle == 2 &&
-                        result.allocation == (reverb_alloc ? services::Heap::base + 0x11270 : mix_alloc ? workspace : services::Heap::base + 0x100a0) &&
+                        (master || result.allocation == (reverb_alloc ? services::Heap::base + 0x11270 : mix_alloc ? workspace : services::Heap::base + 0x100a0)) &&
                         engine->memory().read(inner_frame - 272, option) == cpu::CopyResult::ok &&
                         std::bit_cast<std::array<uint32_t, 50>>(option) == expected_option;
-                    if (mix_query) {
+                    if (mix_query && !master) {
                         std::array<uint8_t, 56> context{};
                         const std::array<uint64_t, 7> layout{
                             reverb ? (reverb_alloc ? services::Heap::base + 0x11270 : 0) : (mix_alloc ? workspace : 0),
@@ -592,7 +612,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 engine->memory().read(bias + 0x2272548 + 8 * i, data) == cpu::CopyResult::ok &&
                                 std::bit_cast<uint64_t>(data) == 0x2000 + i;
                         }
-                        if (reverb) {
+                        if (master) {
+                            report.verified = report.verified && mastering->verify(engine->memory(), result, through);
+                        } else if (reverb) {
                             report.verified = report.verified && reverb_boundary(*engine, result, *trap->second,
                                 through, bias, inner_frame);
                         } else if (voices) {
@@ -810,12 +832,18 @@ LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limit
             constexpr std::array reverb_steps{LiveMode::reverb_query, LiveMode::reverb_allocate,
                                               LiveMode::reverb_create, LiveMode::reverb_voice};
             constexpr std::array voice_steps{LiveMode::rack_info, LiveMode::voice, LiveMode::control, LiveMode::voices};
+            constexpr std::array mastering_steps{LiveMode::master_copy, LiveMode::master_query, LiveMode::master_alloc, LiveMode::master_create};
+            constexpr std::array routing_steps{LiveMode::master_voices, LiveMode::first_route, LiveMode::first_play, LiveMode::routes};
+            constexpr std::array outputs_steps{LiveMode::master_setup, LiveMode::output, LiveMode::output_play, LiveMode::outputs};
             std::span<const LiveMode> stages{&mode, 1};
             for (std::span<const LiveMode> group : {std::span<const LiveMode>(sampler_steps),
                                                     std::span<const LiveMode>(mix_steps),
                                                     std::span<const LiveMode>(voice_steps),
                                                     std::span<const LiveMode>(reverb_steps),
-                                                    std::span<const LiveMode>(command_steps)}) {
+                                                    std::span<const LiveMode>(command_steps),
+                                                    std::span<const LiveMode>(mastering_steps),
+                                                    std::span<const LiveMode>(routing_steps),
+                                                    std::span<const LiveMode>(outputs_steps)}) {
                 auto step = std::ranges::find(group, mode);
                 if (step != group.end()) stages = group.first(step - group.begin() + 1);
             }

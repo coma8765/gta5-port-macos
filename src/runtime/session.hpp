@@ -63,6 +63,7 @@ class Session {
     std::optional<uint64_t> last_allocation, returned_system;
     bool returned_info{};
     bool playing{};
+    unsigned play_count{};
     unsigned looked_up{}, configured{};
     struct RackStatus {
         uint64_t id, size, handle;
@@ -127,6 +128,7 @@ public:
     bool reverb_queried() const { return racks[2].queried; }
     std::optional<uint64_t> reverb_handle() const { return racks[2].returned; }
     bool rack_info_returned() const { return returned_info; }
+    unsigned play_events() const { return play_count; }
     bool voice_playing() const { return playing; }
     unsigned voice_returns() const { return looked_up; }
     unsigned voice_controls() const { return configured; }

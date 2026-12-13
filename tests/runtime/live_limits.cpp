@@ -66,7 +66,8 @@ int main() {
                       LiveMode::prepare_voices, LiveMode::rack_info, LiveMode::voice, LiveMode::control, LiveMode::voices,
                       LiveMode::prepare_reverb, LiveMode::reverb_query, LiveMode::reverb_allocate,
                       LiveMode::reverb_create, LiveMode::reverb_voice, LiveMode::prepare_run,
-                      LiveMode::reverb_setup, LiveMode::parameter_copy, LiveMode::parameters, LiveMode::voice_run}) {
+                      LiveMode::reverb_setup, LiveMode::parameter_copy, LiveMode::parameters, LiveMode::voice_run,
+                      LiveMode::prepare_mastering, LiveMode::master_copy, LiveMode::master_query, LiveMode::master_alloc, LiveMode::master_create, LiveMode::prepare_routing, LiveMode::master_voices, LiveMode::first_route, LiveMode::first_play, LiveMode::routes, LiveMode::prepare_outputs, LiveMode::master_setup, LiveMode::output, LiveMode::output_play, LiveMode::outputs}) {
         for (bool expired : {false, true}) {
             Limits limits;
             if (expired) limits.timeout = std::chrono::milliseconds::zero();

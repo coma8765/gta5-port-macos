@@ -22,9 +22,11 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_mix, mix_copy, mix_query, mix_allocate, mix_create,
                       prepare_voices, rack_info, voice, control, voices,
                       prepare_reverb, reverb_query, reverb_allocate, reverb_create, reverb_voice,
-                      prepare_run, reverb_setup, parameter_copy, parameters, voice_run };
+                      prepare_run, reverb_setup, parameter_copy, parameters, voice_run,
+                      prepare_mastering, master_copy, master_query, master_alloc, master_create, prepare_routing, master_voices, first_route, first_play, routes, prepare_outputs, master_setup, output, output_play, outputs };
 inline bool preparation_only(LiveMode mode) {
-    return mode == LiveMode::prepare_run || mode == LiveMode::prepare_reverb || mode == LiveMode::prepare_voices || mode == LiveMode::prepare_mix || mode == LiveMode::prepare_sampler || mode == LiveMode::prepare_allocate || mode == LiveMode::prepare_create ||
+    return mode == LiveMode::prepare_mastering || mode == LiveMode::prepare_routing || mode == LiveMode::prepare_outputs ||
+           mode == LiveMode::prepare_run || mode == LiveMode::prepare_reverb || mode == LiveMode::prepare_voices || mode == LiveMode::prepare_mix || mode == LiveMode::prepare_sampler || mode == LiveMode::prepare_allocate || mode == LiveMode::prepare_create ||
            mode == LiveMode::prepare_module || mode == LiveMode::prepare_query ||
            mode == LiveMode::prepare_info || mode == LiveMode::prepare_copy ||
            mode == LiveMode::prepare_pad || mode == LiveMode::prepare_initial || mode == LiveMode::prepare_open ||
