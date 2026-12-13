@@ -18,6 +18,7 @@ struct Result {
     bool init_env_returned{};
     bool main_entered{}, game_intent_returned{};
     unsigned main_services{};
+    std::optional<uint32_t> video_out_handle;
     bool dt_init_entered{}, dt_init_returned{};
     unsigned constructors_returned{}, constructor_services{};
     unsigned atexit_returns{}, callbacks_returned{};

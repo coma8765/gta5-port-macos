@@ -236,3 +236,48 @@ The qualified pinned run observed 144 constructor returns, 1,123 constructor
 service returns and three main service returns in 15,361 dispatches.
 The source digest matched after teardown. Generated workload timing exceeded
 the frame budget, so real-time performance remains unqualified.
+
+## Open video output
+
+Choose **5D · Open video output** in the macOS launcher. The corresponding
+CLI flags are `--prepare-video-out` and `--execute-video-out`. The new
+profile binds one more import, leaving 396 deferred slots. The earlier
+game-intent mode still stops at the video call.
+
+The supported configuration is the exact tuple observed at the guest call.
+
+| Argument | Register | Supported value |
+| --- | --- | --- |
+| User | RDI | 255 |
+| Bus | RSI | 0 |
+| Index | RDX | 0 |
+| Optional parameter pointer | RCX | null |
+
+The runtime checks the typed `libSceVideoOut.prx` binding, import slot,
+guest call and return frame. A successful open creates one virtual port
+owned by the session and returns the positive handle 1. The report exposes
+the handle only after a checked guest return. A different tuple or another
+open of the occupied port stops locally without allocating a replacement.
+The same number in another session refers to that session's own port.
+
+This is an offline model. The [AnyPS5 trace](https://github.com/boykopovar/AnyPS5/issues/1455)
+also reports handle 1 for user 255 and bus 0. Hardware handle allocation and
+error codes for other configurations remain unverified. Opening the port
+does not allocate display buffers, submit graphics or present a frame.
+
+The guest stores the handle and passes it into a helper. A single additional
+checked memset clears four bytes before the guest sets priority 700. The
+next unresolved import is `sceUserServiceInitialize` (`j3YMu1MVNNo#E#F`).
+The check covers the saved and forwarded handle, priority address and value,
+stack depth, caller PC and deferred user-service slot. All calls share the
+startup deadline and dispatch budget.
+
+The generated guest checks the handle and cleared bytes before calling the
+user service. Tests also cover a wrong return site, a non-null parameter,
+budget exhaustion at the trap, a fresh run, invalid user, bus and index,
+duplicate opens and isolation between concurrent session objects.
+
+The qualified pinned run returned through 144 constructors, 1,123 constructor
+services and five services in main. It reached the verified user-service
+boundary after 15,377 dispatches. The source digest matched after teardown.
+The worst generated batch p95 exceeded the frame budget.

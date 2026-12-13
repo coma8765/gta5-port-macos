@@ -108,12 +108,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         return tree.read(name, 0, item->size);
     };
     prep.check();
-    const bool intent = mode == LiveMode::prepare_intent || mode == LiveMode::game_intent;
+    const bool video = mode == LiveMode::prepare_video || mode == LiveMode::video_out;
+    const bool intent = video || mode == LiveMode::prepare_intent || mode == LiveMode::game_intent;
     const bool enter_main = intent || mode == LiveMode::prepare_main || mode == LiveMode::guest_main;
     const bool initialize = enter_main || mode == LiveMode::dt_init || mode == LiveMode::prepare_init;
     const bool registration = initialize || mode == LiveMode::register_callbacks ||
                               mode == LiveMode::prepare_atexit;
-    auto plan = plan_typed(result.module, reader, profile(registration, initialize, intent));
+    auto plan = plan_typed(result.module, reader, profile(registration, initialize, intent, video));
     result.stage = "static_check";
     prep.check();
     auto blockers = startup_blockers(plan);
@@ -169,7 +170,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         }
     }
     require(report.relative == 2812 && report.eager == 5 && report.lazy == 406 &&
-            report.deferred == (intent ? 397 : initialize ? 398 : registration ? 402 : 403) &&
+            report.deferred == (video ? 396 : intent ? 397 : initialize ? 398 : registration ? 402 : 403) &&
             startup.targets.at(first)->target == prefix.slot,
             "unexpected_binding_set");
     prep.check();
@@ -237,6 +238,20 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                 startup.main_call->intent = GameIntentCall{intent_trap, image.bias + 0x18e54,
                                                            frame - 25120 - 8, frame - 48};
             }
+            if (video) {
+                const auto it = startup.targets.find(video_trap);
+                require(it != startup.targets.end() && !startup.targets.contains(video_trap + 1) &&
+                        it->second->target == image.bias + 0x2252878 &&
+                        it->second->symbol == "Up36PTk687E#K#L" &&
+                        services::video_out_binding(*it->second, video_trap), "unexpected_video_import");
+                engine->write(video_trap + 1, std::array<uint8_t, 1>{0xc3});
+                const auto main_sp = frame - 25120;
+                // Two nested frames below main. The inner helper clears a
+                // four-byte priority before invoking the user service.
+                const auto inner_frame = main_sp - 16 - 672 - 16;
+                startup.main_call->video = VideoOutCall{video_trap, image.bias + 0x18e7e,
+                    main_sp - 8, {image.bias + 0x19b92, inner_frame - 12, 4}};
+            }
         }
     }
     prep.check();
@@ -255,21 +270,39 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         expected.front() = expected.size();
         report.verified = result.dt_init_returned && result.main_entered &&
             result.constructors_returned == startup.dt_init->targets.size() &&
-            result.game_intent_returned == intent && result.main_services == (intent ? 3 : 2) &&
+            result.game_intent_returned == intent && result.main_services == (video ? 5 : intent ? 3 : 2) &&
             result.reason == "unresolved_call" && trap != startup.targets.end() &&
-            regs.rip == trap->first + 1 && regs.rsp == frame - 25120 - 8 &&
+            regs.rip == trap->first + 1 && result.video_out_handle.has_value() == video &&
             engine->memory().read(frame - 48, params) == cpu::CopyResult::ok && params == expected;
         if (report.verified && intent) {
             // Main stores the returned status before calling sceVideoOutOpen.
             std::array<uint8_t, 4> status{};
-            report.verified = trap->second->target == plan.modules.front().bias + 0x2252878 &&
+            report.verified = engine->memory().read(frame - 25100, status) == cpu::CopyResult::ok &&
+                              std::bit_cast<uint32_t>(status) == 0;
+        }
+        const auto bias = plan.modules.front().bias;
+        if (report.verified && video) {
+            const auto priority = startup.main_call->video->priority_fill.destination;
+            const auto inner_frame = priority + 12;
+            std::array<uint8_t, 4> stored{}, value{};
+            std::array<uint8_t, 8> forwarded{};
+            report.verified = trap->second->target == bias + 0x22528d0 &&
+                trap->second->required.module == "libSceUserService.prx" &&
+                result.target == "j3YMu1MVNNo#E#F" && result.return_pc == bias + 0x19ba2 &&
+                regs.rsp == inner_frame - 48 - 8 && regs.rdi == priority &&
+                engine->memory().read(priority, value) == cpu::CopyResult::ok &&
+                std::bit_cast<uint32_t>(value) == 700 &&
+                engine->memory().read(bias + 0x2d74200, stored) == cpu::CopyResult::ok &&
+                engine->memory().read(inner_frame - 24, forwarded) == cpu::CopyResult::ok &&
+                result.video_out_handle == 1 && std::bit_cast<uint32_t>(stored) == *result.video_out_handle &&
+                std::bit_cast<uint64_t>(forwarded) == *result.video_out_handle;
+        } else if (report.verified && intent) {
+            report.verified = trap->second->target == bias + 0x2252878 &&
                 trap->second->required.module == "libSceVideoOut.prx" &&
                 result.target == "Up36PTk687E#K#L" && result.return_pc == startup.main_call->address + 0x7e &&
-                regs.rdi == 255 && !regs.rsi && !regs.rdx && !regs.rcx &&
-                engine->memory().read(frame - 25100, status) == cpu::CopyResult::ok &&
-                std::bit_cast<uint32_t>(status) == 0;
+                regs.rsp == frame - 25120 - 8 && regs.rdi == 255 && !regs.rsi && !regs.rdx && !regs.rcx;
         } else if (report.verified) {
-            report.verified = trap->second->target == plan.modules.front().bias + 0x2252870 &&
+            report.verified = regs.rsp == frame - 25120 - 8 && trap->second->target == bias + 0x2252870 &&
                 result.target == "m87BHxt-H60#L#M" &&
                 result.return_pc == startup.main_call->address + 0x54 && regs.rdi == frame - 48;
         }

@@ -7,12 +7,16 @@ NSString *startupDescription(NSString *launchFlag) {
     if ([launchFlag isEqual:@"--execute-dt-init"]) return @"Run constructors and stop when DT_INIT returns.";
     if ([launchFlag isEqual:@"--execute-main"]) return @"Enter main and stop before game-intent initialization.";
     if ([launchFlag isEqual:@"--execute-game-intent"]) return @"Initialize game intent offline and stop before video output.";
+    if ([launchFlag isEqual:@"--execute-video-out"]) return @"Open a virtual video output and stop before user service initialization.";
     return @"Run to the selected startup boundary.";
 }
 
 // Report only observed progress, even if the selected mode aimed further.
 static NSString *progress(NSDictionary *report) {
     if (![report[@"executed"] isEqual:@YES]) return nil;
+    NSNumber *handle = report[@"video_out_handle"];
+    if ([handle isKindOfClass:NSNumber.class] && handle.integerValue > 0)
+        return [NSString stringWithFormat:@"Virtual video output opened · handle %@", handle];
     if ([report[@"game_intent_returned"] isEqual:@YES]) return @"Game-intent initialization returned";
     if ([report[@"main_entered"] isEqual:@YES]) {
         return [NSString stringWithFormat:@"Entered main · services %@", report[@"main_services"] ?: @"—"];
@@ -42,7 +46,7 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
                             @"return_pc", @"init_env_returned", @"atexit_returns",
                             @"callbacks_returned", @"dt_init_entered", @"dt_init_returned",
                             @"constructors_returned", @"constructor_services",
-                            @"main_entered", @"main_services", @"game_intent_returned",
+                            @"main_entered", @"main_services", @"game_intent_returned", @"video_out_handle",
                             @"dispatch_count", @"elapsed_us",
                             @"relative", @"eager", @"plt", @"deferred", @"source_unchanged"]) {
         id value = report[key];
