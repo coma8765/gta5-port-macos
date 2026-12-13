@@ -916,10 +916,20 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov $0x62001a00, %edi
             .org 0x1260, 0x90
             call driver_tail
-            ud2
+            cmp $0x8a6c9018, %eax
+            jne fail
+            jmp owner_result
             .org 0x1280, 0x90
         driver_tail:
             jmp DriverQueryXXXX@PLT
+        owner_result:
+            cmpl $0xa5a5a5a5, 0x62001a00
+            jne fail
+            mov $0x62001a20, %edi
+            xor %esi, %esi
+            mov $32, %edx
+            .org 0x12b0, 0x90
+            call FillServiceXXXX@PLT
         .endif
         .endif
         .endif
