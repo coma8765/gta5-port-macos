@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <iterator>
 #include <map>
 #include <sys/sysctl.h>
 #include <stdexcept>
@@ -20,7 +21,7 @@ void check(uc_err status) {
 
 class CheckedMemory final : public GuestMemory {
     Engine& engine;
-    struct Mapping { uint64_t start; unsigned flags; };
+    struct Mapping { uint64_t start; unsigned flags; bool gpu{}; };
     // Keyed by exclusive end. Unicorn rejects overlapping mappings.
     std::map<uint64_t, Mapping> mappings;
 
@@ -40,6 +41,62 @@ public:
 
     void record(uint64_t address, uint64_t size, unsigned flags) {
         mappings.emplace(address + size, Mapping{address, flags});
+    }
+
+    bool gpu_readable(uint64_t address, uint64_t size) const {
+        if (!size || size > UINT64_MAX - address) return false;
+        const auto end = address + size;
+        for (auto it = mappings.upper_bound(address); address < end; ++it) {
+            if (it == mappings.end() || it->second.start > address || !it->second.gpu) return false;
+            address = it->first;
+        }
+        return true;
+    }
+
+    void protect_data(uc_engine* uc, uint64_t address, uint64_t size, unsigned flags) {
+        constexpr uint64_t page = 16 * 1024;
+        auto data = [](unsigned f) { return f == 4 || f == 6; };
+        if (!data(flags) || !size || size > UINT64_MAX - address || (address | size) % page)
+            throw std::invalid_argument("invalid_data_protection");
+        const auto end = address + size;
+        const auto first = mappings.upper_bound(address);
+        auto last = first;
+        for (auto cursor = address; cursor < end; ++last) {
+            // A partial tail cannot participate even if Unicorn backs it
+            // with an entire physical page. Exclude guard and code pages.
+            if (last == mappings.end() || last->second.start > cursor ||
+                last->first % 4096 || !data(last->second.flags))
+                throw std::invalid_argument("invalid_data_range");
+            cursor = last->first;
+        }
+
+        // Allocate all replacement nodes before changing backend permissions.
+        // Preserve the original CPU and GPU state of the two outer fragments.
+        decltype(mappings) replacement;
+        if (first->second.start < address) replacement.emplace(address, first->second);
+        replacement.emplace(end, Mapping{address, flags, true});
+        const auto tail = std::prev(last);
+        if (tail->first > end)
+            replacement.emplace(tail->first, Mapping{end, tail->second.flags, tail->second.gpu});
+
+        auto protect = [&](auto it, unsigned f) {
+            const auto begin = std::max(address, it->second.start);
+            const auto length = std::min(end, it->first) - begin;
+            return uc_mem_protect(uc, begin, length, f == 4 ? UC_PROT_READ : UC_PROT_READ | UC_PROT_WRITE);
+        };
+        for (auto it = first; it != last; ++it) {
+            if (it->second.flags == flags) continue;
+            const auto status = protect(it, flags);
+            if (status != UC_ERR_OK) {
+                // A previous operation may have joined several Unicorn
+                // regions in one checked record. Restore that record too.
+                for (auto undo = first; undo != std::next(it); ++undo)
+                    if (undo->second.flags != flags) check(protect(undo, undo->second.flags));
+                check(status);
+            }
+        }
+        mappings.erase(first, last);
+        mappings.merge(replacement);
     }
 
     CopyResult read(uint64_t address, std::span<uint8_t> bytes) override {
@@ -204,6 +261,14 @@ public:
         unsigned prot = ((flags & 4) >> 2) | (flags & 2) | ((flags & 1) << 2);
         check(uc_mem_map(engine.get(), address, size, prot));
         checked.record(address, size, flags);
+    }
+
+    void protect_data(uint64_t address, uint64_t size, unsigned flags) override {
+        checked.protect_data(engine.get(), address, size, flags);
+    }
+
+    bool gpu_readable(uint64_t address, uint64_t size) const override {
+        return checked.gpu_readable(address, size);
     }
 
     void write(uint64_t address, std::span<const uint8_t> bytes) override {

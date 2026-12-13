@@ -34,6 +34,12 @@ struct Engine {
     // Privileged loader and diagnostic access. Never pass Engine to services.
     // Page-aligned guest mappings. ELF PF_R=4, PF_W=2, PF_X=1.
     virtual void map(uint64_t address, uint64_t size, unsigned flags) = 0;
+    // While paused, grant GPU reads and set ELF data permissions (4 or 6)
+    // on a nonempty 16 KiB-aligned guest range. Queries may cover subranges.
+    virtual void protect_data(uint64_t, uint64_t, unsigned) {
+        throw std::runtime_error("unsupported_data_protection");
+    }
+    [[nodiscard]] virtual bool gpu_readable(uint64_t, uint64_t) const { return false; }
     // Optional partial RW page and saved-context service ABI.
     virtual void map_tail(uint64_t, uint64_t) { throw std::runtime_error("unsupported_tail"); }
     virtual void set_rax(unsigned, uint64_t) { throw std::runtime_error("unsupported_rax"); }
