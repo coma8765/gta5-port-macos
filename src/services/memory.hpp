@@ -18,15 +18,15 @@ inline bool memmove_binding(const loader::Binding& binding, uint64_t trap) {
 }
 
 namespace detail {
-enum class Transfer { copy, move };
+enum class Transfer { copy, move, bulk_copy };
 
 inline uint64_t transfer(cpu::GuestMemory& memory, uint64_t dst, uint64_t src, uint64_t length,
                          Transfer operation) {
     if (!length) return dst;
-    const bool copy = operation == Transfer::copy;
-    // Match the bounded constructor memset policy. Compare distance without
-    // forming a potentially wrapping end address.
-    if (length > 1024 * 1024) throw std::runtime_error(copy ? "memcpy_limit" : "memmove_limit");
+    const bool copy = operation != Transfer::move;
+    const uint64_t limit = operation == Transfer::bulk_copy ? 2 * 1024 * 1024 : 1024 * 1024;
+    if (length > limit) throw std::runtime_error(copy ? "memcpy_limit" : "memmove_limit");
+    // Check overlap without forming a potentially wrapping end address.
     if (copy && (dst > src ? dst - src : src - dst) < length)
         throw std::runtime_error("memcpy_overlap");
 
@@ -43,6 +43,11 @@ inline uint64_t transfer(cpu::GuestMemory& memory, uint64_t dst, uint64_t src, u
 
 inline uint64_t guest_memcpy(cpu::GuestMemory& memory, uint64_t dst, uint64_t src, uint64_t length) {
     return detail::transfer(memory, dst, src, length, detail::Transfer::copy);
+}
+
+// Only explicitly opted-in calls may exceed the ordinary 1 MiB limit.
+inline uint64_t guest_bulk_memcpy(cpu::GuestMemory& memory, uint64_t dst, uint64_t src, uint64_t length) {
+    return detail::transfer(memory, dst, src, length, detail::Transfer::bulk_copy);
 }
 
 inline uint64_t guest_memmove(cpu::GuestMemory& memory, uint64_t dst, uint64_t src, uint64_t length) {
