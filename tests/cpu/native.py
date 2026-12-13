@@ -1560,10 +1560,11 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             jne fail
             lea thread_vtable(%rip), %rcx
             mov %rcx, (%rdi)
-            mov $0x62002ec0, %esi
+            call select_thread_output
             .org 0x2180, 0x90
             call PadLaunchXXXXXX@PLT
-            movb $1, 0x62002ed0
+            call select_thread_output
+            movb $1, 16(%rsi)
             mov $0x62002e80, %edi
             cmpb $1, 24(%rdi)
             jne fail
@@ -1576,6 +1577,8 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             jne fail
             cmpq $0x68000000, 64(%rdi)
             jne fail
+            jmp after_destroy
+        next_allocation:
             mov $16, %edi
             .org 0x21f0, 0x90
             call OperatorNewXXXX@PLT
@@ -1636,14 +1639,28 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             .org 0x2920, 0x90
         child_entry:
             push %rsp
+            call select_thread_output
             mov %fs:0, %rax
-            mov %rax, 88(%rdi)
-            .org 0x2930, 0x90
+            mov %rax, 24(%rsi)
+            .org 0x2940, 0x90
             call PadReleaseXXXXX@PLT
-            movb $1, 0x62002ed1
+            movb $1, 17(%rsi)
             add $8, %rsp
             xor %eax, %eax
             ret
+        select_thread_output:
+            mov $0x62002ec0, %esi
+            cmpb $1, 16(%rsi)
+            jne selected_thread_output
+            add $40, %esi
+        selected_thread_output:
+            ret
+        after_destroy:
+            cmpb $1, 0x62002ef8
+            je next_allocation
+            movabs $0xa5a5a5a5a5a5a5a5, %rax
+            mov %rax, (%rdi)
+            jmp thread_construct_args
         invalid_late_case:
             cmpb $5, 0x62001e20
             je thread_construct_args
