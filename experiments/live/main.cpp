@@ -102,6 +102,7 @@ void print(const ps5::runtime::LiveReport& report) {
               << R"(,"dispatch_count":)" << r.dispatches
               << R"(,"elapsed_us":)" << r.elapsed_us
               << R"(,"source_unchanged":)" << (report.unchanged ? (*report.unchanged ? "true" : "false") : "null")
+              << R"(,"fault_address":)" << number(r.exit.fault_address)
               << R"(,"guest_pc":)" << (r.executed ? std::to_string(r.exit.trap_pc ?
                   r.exit.trap_pc : r.exit.state.rip) : "null")
               << R"(,"resume_pc":)" << (r.target.empty() ? "null" : std::to_string(r.exit.state.rip))
