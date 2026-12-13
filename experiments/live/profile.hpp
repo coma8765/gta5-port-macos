@@ -4,6 +4,7 @@
 #include "services/video_out.hpp"
 #include "services/user_service.hpp"
 #include "services/pad.hpp"
+#include "services/memory.hpp"
 
 namespace ps5::runtime::live_profile {
 inline constexpr uint64_t page = 4096, object = 0x61000000, guard = object + page;
@@ -19,7 +20,7 @@ inline constexpr uint64_t video_trap = intent_trap + 2;
 inline constexpr uint64_t user_trap = video_trap + 2;
 
 // Each extension includes all earlier startup imports.
-enum class Through { first_call, callbacks, constructors, game_intent, video_out, user_service, pad_init, initial_user, pad_open };
+enum class Through { first_call, callbacks, constructors, game_intent, video_out, user_service, pad_init, initial_user, pad_open, pad_info, copy };
 
 // Only for the existing 0x209, module 257/library 1 dependencies below.
 // Unlisted functions stay on the deferred diagnostic path.
@@ -38,6 +39,9 @@ inline constexpr std::array adapters{
             user_trap + 4, services::initial_user_binding},
     Adapter{Through::pad_open, "libScePad", services::pad_open_nid,
             user_trap + 6, services::pad_open_binding},
+    Adapter{Through::pad_info, "libScePad", services::pad_controller_information_nid,
+            user_trap + 8, services::pad_controller_information_binding},
+    Adapter{Through::copy, "libc", services::memcpy_nid, user_trap + 10, services::memcpy_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     unsigned next = unsigned(Through::user_service);
@@ -59,6 +63,9 @@ inline loader::LinkOptions profile(Through through = Through::first_call) {
     LinkOptions options;
     auto add = [&](std::string name, std::string module, std::string library,
                    std::vector<NativeExport> exports = {}) {
+        for (const auto& entry : adapters)
+            if (through >= entry.since && entry.module == module && entry.module == library)
+                exports.push_back({std::string(entry.nid), SymbolKind::function, entry.trap});
         options.native_dependencies.push_back({name + ".prx", module, library,
             0x101, 1, 0x209, NativeStartup::stateless, std::move(exports)});
     };
@@ -67,10 +74,6 @@ inline loader::LinkOptions profile(Through through = Through::first_call) {
                       "libSceSysmodule", "libSceSystemService", "libSceVideoOut",
                       "libSceNpGameIntent", "libScePad", "libSceCommonDialog", "libSceRtc"}) {
         add(name, name, name);
-        for (const auto& entry : adapters)
-            if (through >= entry.since && entry.module == name)
-                options.native_dependencies.back().exports.push_back(
-                    {std::string(entry.nid), SymbolKind::function, entry.trap});
         if (through >= Through::video_out && std::string_view(name) == "libSceVideoOut")
             options.native_dependencies.back().exports.push_back(
                 {services::video_out_open_nid, SymbolKind::function, video_trap});

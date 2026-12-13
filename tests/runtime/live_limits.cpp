@@ -1,9 +1,21 @@
 #include "live.hpp"
+#include "profile.hpp"
 #include <iostream>
 
 using namespace ps5::runtime;
 
 int main() {
+    using namespace live_profile;
+    auto bad = adapters;
+    bad[1].trap = bad[0].trap + 1;
+    if (valid_registry(bad)) return 1;
+    bad = adapters;
+    bad[1].trap = bad[0].trap;
+    if (valid_registry(bad)) return 1;
+    bad = adapters;
+    bad[1].module = bad[0].module;
+    bad[1].nid = bad[0].nid;
+    if (valid_registry(bad)) return 1;
     std::stop_source cancelled;
     cancelled.request_stop();
     for (auto mode : {LiveMode::prepare, LiveMode::prepare_atexit, LiveMode::first_call,
@@ -12,7 +24,8 @@ int main() {
                       LiveMode::prepare_intent, LiveMode::game_intent,
                       LiveMode::prepare_video, LiveMode::video_out,
                       LiveMode::prepare_user, LiveMode::user_service, LiveMode::prepare_pad, LiveMode::pad_init,
-                      LiveMode::prepare_initial, LiveMode::initial_user, LiveMode::prepare_open, LiveMode::pad_open}) {
+                      LiveMode::prepare_initial, LiveMode::initial_user, LiveMode::prepare_open, LiveMode::pad_open,
+                      LiveMode::prepare_info, LiveMode::pad_info, LiveMode::prepare_copy, LiveMode::copy}) {
         for (bool expired : {false, true}) {
             Limits limits;
             if (expired) limits.timeout = std::chrono::milliseconds::zero();
