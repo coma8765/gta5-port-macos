@@ -80,7 +80,7 @@ enum class Mode {
     max_name_length, second_allocate, second_label, second_map,
     repeat_owner, repeat_length, wrong_repeat_output,
     first_surface_fill, second_surface_fill, wrong_surface_length,
-    nested_surface_fill, surface_map, wrong_buffer_count
+    nested_surface_fill, surface_map, wrong_buffer_count, wrong_shader_thunk
 };
 
 namespace submixer {
@@ -1127,17 +1127,60 @@ constexpr uint64_t shader_output = extra + 0x5e0, shader_thunk = 0x803e50;
 constexpr uint64_t header_label = extra + 0x540, header_slot = extra + 0x570, header_source = extra + 0x600;
 constexpr uint64_t code_label = extra + 0x590, code_slot = extra + 0x5c0, code_source = extra + 0x800;
 constexpr uint64_t shader_header = 0x56640000, shader_code = 0x56650000;
-// Independent synthetic bytes. The fixture checks transfer, not shader execution.
+constexpr uint64_t shader_pc = first + 136, shader_owner = extra + 0x5f0;
+// Invented pixel shader metadata. Source references are field-relative,
+// while the expected in-place image contains absolute guest addresses.
+constexpr auto shader_image(bool relocated) {
+    std::array<uint8_t, 376> bytes{};
+    auto put = [&](size_t at, auto value) {
+        const auto field = std::bit_cast<std::array<uint8_t, sizeof(value)>>(value);
+        std::copy(field.begin(), field.end(), bytes.begin() + at);
+    };
+    auto reference = [&](size_t field, uint64_t target) {
+        put(field, relocated ? shader_header + target : target - field);
+    };
+    put(0, 0x34333231u);
+    put(4, 0x18u);
+    reference(8, 96);
+    if (relocated) put(16, shader_code);
+    reference(24, 160);
+    reference(32, 168);
+    reference(40, 184);
+    reference(48, 232);
+    reference(56, 236);
+    put(64, 376u);
+    put(68, 800u);
+    put(80, 1u);
+    bytes[86] = 1;
+    bytes[88] = 48;
+    bytes[90] = 1;
+    bytes[91] = 1;
+    bytes[92] = 2;
+    reference(96, 240);
+    reference(104, 244);
+    reference(128, 376);
+    bytes[140] = 2;
+    bytes[142] = 1;
+    put(160, 0x2au);
+    put(168, 8u);
+    put(172, relocated ? 0x00566502u : 2u); // Entry at code + 512.
+    put(176, 9u);
+    put(180, 0x12340000u);
+    bytes.back() = 0x57;
+    return bytes;
+}
+
+// Independent opaque bytes. The fixture never executes shader code.
 template<size_t N>
 constexpr auto generated_bytes(unsigned seed) {
     std::array<uint8_t, N> bytes{};
     for (size_t i = 0; i < N; ++i) bytes[i] = static_cast<uint8_t>(1 + (seed + i * 37) % 255);
     return bytes;
 }
-constexpr auto header_data = generated_bytes<376>(21);
+constexpr auto header_data = shader_image(false);
 constexpr auto code_data = generated_bytes<800>(108);
 using ExtraGuards = std::array<uint8_t, 0xb30>;
-constexpr std::array<PlatformCall, 62> calls{{
+constexpr std::array<PlatformCall, 63> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1200,6 +1243,7 @@ constexpr std::array<PlatformCall, 62> calls{{
     {Service::direct_label, first + 122, 0x803d95, attribute_rsp, code_label, format, 32},
     {Service::direct_map, first + 124, 0x803dd5, attribute_rsp, code_slot, alignment, 65536, code_label},
     {Service::copy, copy_pc, 0x803e05, attribute_rsp, shader_code, code_source, code_data.size()},
+    {Service::shader, shader_pc, 0x803e35, attribute_rsp, shader_output, shader_header, shader_code, shader_thunk},
 }};
 
 unsigned returns(Mode mode) {
@@ -1222,6 +1266,7 @@ unsigned returns(Mode mode) {
     case Mode::first_surface_fill:
     case Mode::wrong_surface_length: return 15;
     case Mode::second_surface_fill: return 16;
+    case Mode::wrong_shader_thunk:
     case Mode::nested_surface_fill: return 17;
     // Skip the two large allocations. Only the setter and clear return.
     case Mode::wrong_buffer_count: return 17 + 2;
@@ -1286,6 +1331,7 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         std::copy(header_data.begin(), header_data.end(), guards.begin() + (header_source - extra));
         std::copy(code_data.begin(), code_data.end(), guards.begin() + (code_source - extra));
         engine.write(compare_pc + 1, std::array<uint8_t, 1>{0xc3});
+        engine.write(shader_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.map(extra, 4096, 6);
         engine.write(extra, guards);
     }
@@ -1320,6 +1366,32 @@ void verify_video_attribute(cpu::GuestMemory& memory) {
             "wrong fourth allocation, driver outputs, VideoOut attributes, descriptors or guards");
 }
 
+void prepare_bad_thunk(cpu::Engine& engine, std::vector<PlatformCall>& sites) {
+    // Take the same CALL without allocating the large surfaces. Change one
+    // immediate that is overwritten before the PLT jump, leaving arguments intact.
+    engine.write(bad_group, std::array<uint8_t, 1>{2});
+    engine.write(shader_thunk + 1, std::array<uint8_t, 1>{0x0b});
+    engine.write(shader_pc + 1, std::array<uint8_t, 1>{0xc3});
+    engine.map(extra, 4096, 6);
+    engine.write(header_slot, std::bit_cast<std::array<uint8_t, 8>>(shader_header));
+    engine.write(code_slot, std::bit_cast<std::array<uint8_t, 8>>(shader_code));
+    std::array<uint8_t, 24> guard;
+    guard.fill(0xa5);
+    engine.write(shader_output - 8, guard);
+    sites.push_back(calls.back());
+}
+
+void verify_bad_thunk(const Result& result, cpu::Engine& engine) {
+    const auto& regs = result.exit.state;
+    std::array<uint8_t, 24> guard, actual{};
+    guard.fill(0xa5);
+    require(result.exit.reason == cpu::Reason::fault && result.reason == "invalid_platform_call" &&
+            result.exit.trap_pc == shader_pc && regs.rip == shader_pc + 1 && regs.rax == 0x8a6c0002u &&
+            regs.rdi == shader_output && regs.rsi == shader_header && regs.rdx == shader_code &&
+            engine.memory().read(shader_output - 8, actual) == cpu::CopyResult::ok && actual == guard &&
+            !engine.gpu_readable(third_base, 1), "wrong malformed shader thunk rejection");
+}
+
 void verify_shader_boundary(const Result& result, cpu::Engine& engine) {
     const auto& regs = result.exit.state;
     std::array<uint8_t, 5> call{};
@@ -1337,11 +1409,11 @@ void verify_shader_boundary(const Result& result, cpu::Engine& engine) {
     const auto displacement = std::bit_cast<int32_t>(std::array{thunk[29], thunk[30], thunk[31], thunk[32]});
     std::array<uint8_t, 2> jump{};
     engine.read(shader_thunk + 33 + displacement, jump);
-    require(jump == std::array<uint8_t, 2>{0xff, 0x25} && result.reason == "unresolved_call" &&
-            result.exit.trap_pc == lazy && result.target == "f3dg2CSgRKY#B#C" &&
-            result.target_identity->module == "libSceAgc.prx" && result.return_pc == 0x803e35 &&
-            regs.rsp == attribute_rsp && regs.rax == 0x8a6c0002u && regs.rdi == shader_output &&
-            regs.rsi == shader_header && regs.rdx == shader_code, "wrong deferred shader creation call");
+    require(jump == std::array<uint8_t, 2>{0xff, 0x25} && result.reason == "service_boundary" &&
+            result.exit.trap_pc == first + 126 && result.target == "F0ZXt5q0ZTA#A#B" &&
+            result.target_identity->module == "libSceAgcDriver.prx" && result.return_pc == 0x803eb5 &&
+            regs.rsp == attribute_rsp && !regs.rax && regs.rdi == shader_owner,
+            "wrong owner query after shader creation");
 }
 
 void verify_post_registration(const Result& result, cpu::Engine& engine) {
@@ -1362,19 +1434,23 @@ void verify_post_registration(const Result& result, cpu::Engine& engine) {
     std::fill_n(expected.begin() + 0x450, 40, 0);
     std::copy(comparison_data.begin(), comparison_data.end(), expected.begin() + (strings - extra));
     auto check_transfer = [&]<size_t N>(uint64_t label_slot, const char (&text)[14], uint64_t slot,
-                                       uint64_t source, uint64_t base_address, const std::array<uint8_t, N>& bytes) {
+                                       uint64_t source, uint64_t base_address, const std::array<uint8_t, N>& bytes,
+                                       const std::array<uint8_t, N>& final_image) {
         const auto pointer = std::bit_cast<std::array<uint8_t, 8>>(base_address);
         std::copy_n(text, sizeof(text), expected.begin() + (label_slot - extra));
         std::copy(pointer.begin(), pointer.end(), expected.begin() + (slot - extra));
         std::copy(bytes.begin(), bytes.end(), expected.begin() + (source - extra));
         std::array<uint8_t, N + 8> mapped{}, wanted{};
-        std::copy(bytes.begin(), bytes.end(), wanted.begin());
+        std::copy(final_image.begin(), final_image.end(), wanted.begin());
         require(engine.gpu_readable(base_address, 65536) &&
                 memory.read(base_address, mapped) == cpu::CopyResult::ok && mapped == wanted,
                 "wrong generated shader data or copy extent");
     };
-    check_transfer(header_label, "fixture6_64KB", header_slot, header_source, shader_header, header_data);
-    check_transfer(code_label, "fixture7_64KB", code_slot, code_source, shader_code, code_data);
+    check_transfer(header_label, "fixture6_64KB", header_slot, header_source, shader_header,
+                   header_data, shader_image(true));
+    check_transfer(code_label, "fixture7_64KB", code_slot, code_source, shader_code, code_data, code_data);
+    const auto handle_bytes = std::bit_cast<std::array<uint8_t, 8>>(shader_header);
+    std::copy(handle_bytes.begin(), handle_bytes.end(), expected.begin() + (shader_output - extra));
     require(memory.read(extra, actual) == cpu::CopyResult::ok && actual == expected,
             "wrong post-registration mapping, staging copy, clears, driver outputs or guards");
     std::array<uint8_t, 1> byte{};
@@ -2060,6 +2136,9 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         for (unsigned i = 4; i < std::min(protection_calls, 8u); ++i)
             options.native_dependencies.back().exports.push_back({protection::agc_nids[i - 4],
                 loader::SymbolKind::function, protection::calls[i].trap_pc});
+        if (mode == Mode::surface_map || mode == Mode::wrong_shader_thunk)
+            options.native_dependencies.back().exports.push_back({"f3dg2CSgRKY", loader::SymbolKind::function,
+                                                                    direct::shader_pc});
         options.native_dependencies.push_back({"libSceAgcDriver.prx", "libSceAgcDriver", "libSceAgcDriver",
             0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
         if (protection_calls == 9)
@@ -2294,6 +2373,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (uds_calls) uds::prepare(uds_calls, *engine, startup.main_call->calls);
     if (protection_calls) protection::prepare(protection_calls, *engine, startup.main_call->calls);
     if (direct_calls) direct::prepare(direct_calls, *engine, startup.main_call->calls);
+    if (mode == Mode::wrong_shader_thunk) direct::prepare_bad_thunk(*engine, startup.main_call->calls);
     if (mode == Mode::wrong_repeat_output || mode == Mode::wrong_surface_length) {
         auto rejected = direct::calls[direct_calls];
         if (mode == Mode::wrong_repeat_output) rejected.output += 4;
@@ -2310,8 +2390,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                 word(scratch) == (both ? 0x2211 : 0x11), "wrong constructor order or service count");
         if (video) {
             const auto& regs = result.exit.state;
-            const auto expected_rsp = (mode == Mode::surface_map || mode == Mode::wrong_buffer_count)
-                                      ? direct::attribute_rsp :
+            const auto expected_rsp = (mode == Mode::surface_map || mode == Mode::wrong_buffer_count ||
+                                       mode == Mode::wrong_shader_thunk) ? direct::attribute_rsp :
                                       direct_calls >= 16 ? direct::nested_rsp : 0x7ffeff88;
             require(result.main_entered && result.game_intent_returned && regs.rsp == expected_rsp,
                     "wrong VideoOut frame");
@@ -2358,7 +2438,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                         require(engine->memory().read(copy_output - 2, actual) == cpu::CopyResult::ok &&
                                 actual == expected, "wrong memcpy extent or contents");
                         if (sysmodule) {
-                            if (mode == Mode::wrong_buffer_count) direct::verify_bad_group(result, *engine);
+                            if (mode == Mode::wrong_shader_thunk) direct::verify_bad_thunk(result, *engine);
+                            else if (mode == Mode::wrong_buffer_count) direct::verify_bad_group(result, *engine);
                             else if (mode == Mode::wrong_surface_length) direct::verify_surface(mode, result, engine->memory());
                             else if (protection_calls) protection::verify(mode, result, *engine);
                             else verify_ngs2(mode, result, engine->memory());
@@ -2743,6 +2824,7 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::second_surface_fill);
         check(bytes, Mode::nested_surface_fill);
         check(bytes, Mode::wrong_buffer_count);
+        check(bytes, Mode::wrong_shader_thunk);
         check(bytes, Mode::surface_map);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
