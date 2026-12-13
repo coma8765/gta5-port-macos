@@ -78,7 +78,9 @@ def native_imports(data, intent, video, user, pad):
                         (b"AgcInternalXXXX", b"wRbq6ZjNop4#B#C"),
                         (b"AgcTrinityXXXXX", b"BfBDZGbti7A#B#C"),
                         (b"RegistrationXXX", b"AOLcoIkQDgM#A#B"),
-                        (b"KernelDirectXXX", b"B+vc2AO2Zrc#C#D")):
+                        (b"KernelDirectXXX", b"B+vc2AO2Zrc#C#D"),
+                        (b"DirectLabelXXXX", b"xEszJVGpybs#D#E"),
+                        (b"DirectMapXXXXXX", b"NcaWUxfMNIQ#C#D")):
         data = data.replace(symbol, nid)
     return data
 
@@ -860,6 +862,41 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov $0x62001780, %ecx
             .org 0x1110, 0x90
             call KernelDirectXXX@PLT
+            test %eax, %eax
+            jne fail
+            cmpq $0, 0x62001780
+            jne fail
+            mov $0x620017c0, %edi
+            mov $32, %esi
+            mov $0x620017a0, %edx
+            xor %ecx, %ecx
+            mov $4096, %r8d
+            xor %eax, %eax
+            .org 0x1150, 0x90
+            call DirectLabelXXXX@PLT
+            cmp $15, %eax
+            jne fail
+            mov $0x620017f0, %edi
+            mov $4194304, %esi
+            mov $50, %edx
+            xor %ecx, %ecx
+            mov 0x62001780, %r8
+            mov $65536, %r9d
+            movq $0x620017c0, (%rsp)
+            .org 0x1190, 0x90
+            call DirectMapXXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov 0x620017f0, %rcx
+            cmp $0x52000000, %rcx
+            jne fail
+            movb $0x41, (%rcx)
+            movb $0x52, 4194303(%rcx)
+            mov $0x62001800, %edi
+            xor %esi, %esi
+            mov $32, %edx
+            .org 0x11e0, 0x90
+            call FillServiceXXXX@PLT
         .endif
         .endif
         .endif
