@@ -12,7 +12,7 @@ if(APPLE)
 endif()
 
 if(BUILD_TESTING)
-    foreach(test IN ITEMS pair queue capture replay)
+    foreach(test IN ITEMS pair queue capture replay submission)
         add_executable(gpu_${test}_test ../../tests/gpu/${test}.cpp)
         target_link_libraries(gpu_${test}_test PRIVATE ps5_gpu)
         add_test(NAME gpu.synthetic.${test} COMMAND gpu_${test}_test)
@@ -27,6 +27,8 @@ if(BUILD_TESTING)
     add_test(NAME gpu.c1 COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/gpu/c1.py" "$<TARGET_FILE:gpu_decode>")
     if(APPLE)
+        add_test(NAME gpu.synthetic.diagnose COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/gpu/roundtrip.py" "$<TARGET_FILE:gpu_replay>")
         add_executable(gpu_offscreen offscreen.cpp)
         target_link_libraries(gpu_offscreen PRIVATE gpu_readback)
         add_test(NAME gpu.offscreen COMMAND gpu_offscreen)

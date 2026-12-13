@@ -28,8 +28,12 @@ open build/apps/macos/ps5_ui.app
 build/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui --smoke
 ```
 
-**Open Capture…** below the viewport loads a [PS5G capture](experiments/gpu/README.md#generated-submission-capture-and-offline-replay)
-for offline replay. Use **Previous**, **Next** or the slider to select a frame.
+**Open Capture…** below the viewport loads a [PS5G frame history](experiments/gpu/README.md#generated-submission-capture-and-offline-replay)
+or a [PS5S submission](experiments/gpu/README.md#graphics-submission-bridge)
+for offline replay. PS5S records the source, command and shader buffers, and
+resource bytes before decoding. A rejected operation shows its stage, word
+offset, raw value and guest address when available. PS5G adds the following
+frame controls and event history. Use **Previous**, **Next** or the slider to select a frame.
 The caption tracks the last confirmed display. The details panel shows the
 queue, fence, submit and flip PCs, buffer addresses, texture version, shader
 operation, gain and recorded synchronization events. A recorded discard

@@ -12,7 +12,8 @@ def prepare(path, valid, mode="--prepare"):
     proc = subprocess.run([sys.argv[1], path, mode], stdout=subprocess.PIPE, timeout=15)
     report = json.loads(proc.stdout)
     if (proc.returncode != (0 if valid else 1) or report["executed"] is not False or
-            report["dispatch_count"] or report["atexit_returns"] or report["callbacks_returned"] or
+            report["graphics_submission"] != "not_reached" or "graphics_source" in report or
+            report["capture_file"] != "none" or report["dispatch_count"] or report["atexit_returns"] or report["callbacks_returned"] or
             report["verified"] is not False or report["game_intent_returned"] or
             report["source_unchanged"] is not True or hashlib.sha256(path.read_bytes()).digest() != before or
             any(report[k] is not None for k in ("guest_pc", "resume_pc", "return_pc", "target", "video_out_handle", "user_service_priority"))):
@@ -44,3 +45,7 @@ else:
         prepare(path, False, "--prepare-atexit")
         if subprocess.run([sys.argv[1], path], timeout=5).returncode != 2:
             raise ValueError("missing mode accepted")
+        capture = path.with_suffix(".ps5s")
+        if subprocess.run([sys.argv[1], path, "--prepare", "--capture-submission", capture],
+                          timeout=5).returncode != 2 or capture.exists():
+            raise ValueError("capture allowed during preparation")

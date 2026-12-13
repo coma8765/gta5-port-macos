@@ -241,6 +241,8 @@ Reproduce startup with fixture A and inspect the private entry and its dependenc
 
 **[6 Live UI](../../../README.md#step-6-live-ui)** — The persistent macOS app runs inspection and bounded startup through the CLI workers. It shares a Metal viewport with the generated frame experiment. Sample presentations and startup reports are separate. The game frame milestone remains open.
 
+**[Graphics submission bridge](../../../experiments/gpu/README.md#graphics-submission-bridge)** — The bounded runtime can snapshot a registered submission site and pass it to `ps5_gpu`. Generated tests exercise capture before decode, failure diagnostics and offline replay. The current live prefix initializes the user service and stops at `scePadInit`. No submission site has been verified there.
+
 Once 5D reaches a graphics submission, record the queue, guest PC, buffer ranges, resource snapshots and synchronization order privately. Replay the submission offscreen and isolate the first missing or divergent state. With 6B verified, trace a fresh live draw through buffer registration, display flip and presentation.
 
 **Pass** — Correlate a running game's own submission with the frame displayed in the window. Report capture, replay and live presentation separately. A synthetic draw or prerecorded replay earns no live-frame credit.

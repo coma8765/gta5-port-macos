@@ -3,9 +3,10 @@
 namespace ps5::gpu {
 const Frame& FrameQueue::submit(Submission input, std::span<const Word> vertex,
                                 std::span<const Word> fragment) {
-    if (stage != Stage::idle) throw Error{"queue_busy", 0};
+    if (stage != Stage::idle) throw Error{"queue_busy", 0, 0, 0, "queue"};
     const auto draw = decode_triangle(input);
-    if (draw.fence <= frame.draw.fence) throw Error{"stale_fence", draw.fence_offset + 1};
+    if (draw.fence <= frame.draw.fence)
+        throw Error{"stale_fence", draw.fence_offset + 1, 0, 0, "packet", draw.fence};
 
     const auto shaders = translate_pair(vertex, fragment);
     if (!frame.texture_version || draw.texture_address != frame.draw.texture_address ||

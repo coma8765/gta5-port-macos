@@ -143,7 +143,7 @@ struct ReplaySession {
     [root addSubview:_caption];
     _replayWorker = dispatch_queue_create("ps5.offline-replay", DISPATCH_QUEUE_SERIAL);
     _openCapture = button(@"Open Capture…", @selector(openCapture:));
-    _openCapture.toolTip = @"Replay a PS5G capture offline";
+    _openCapture.toolTip = @"Replay a PS5G or PS5S capture offline";
     _previous = button(@"Previous", @selector(navigate:));
     _next = button(@"Next", @selector(navigate:));
     _position = [NSSlider sliderWithValue:0 minValue:0 maxValue:1 target:self action:@selector(navigate:)];
@@ -326,7 +326,7 @@ struct ReplaySession {
 - (void)openCapture:(id)sender {
     if (_busy) return;
     NSOpenPanel *picker = NSOpenPanel.openPanel;
-    picker.message = @"Choose a PS5G capture for offline replay.";
+    picker.message = @"Choose a PS5G or PS5S capture for offline replay.";
     [picker beginSheetModalForWindow:_window completionHandler:^(NSModalResponse result) {
         if (result == NSModalResponseOK && picker.URL) [self replayFrame:0 opening:picker.URL];
     }];
@@ -362,8 +362,14 @@ struct ReplaySession {
             if (rc) error = rc == 77 ? @"Metal unavailable" : @"Replay render failed";
             details = @(session->data.diagnostics(index).c_str());
         } catch (const ps5::gpu::Error& e) {
-            error = [NSString stringWithFormat:@"%s\nOffset %zu   Address 0x%llx", e.reason,
-                     e.offset, (unsigned long long)e.address];
+            NSMutableString *message = [NSMutableString stringWithFormat:@"Offline replay · %s\n%s offset %zu",
+                e.reason, e.stage ?: "capture", e.offset];
+            if (e.operation) [message appendFormat:@"   Word 0x%08x", *e.operation];
+            if (e.word_address) [message appendFormat:@"\nWord address 0x%llx", (unsigned long long)*e.word_address];
+            if (e.draw_index) [message appendFormat:@"\nQueue %u   Submission %zu   PC 0x%llx",
+                e.queue_id, *e.draw_index + 1, (unsigned long long)e.submit_pc];
+            if (e.bytes) [message appendFormat:@"\nRange 0x%llx   %zu bytes", (unsigned long long)e.address, e.bytes];
+            error = message;
         } catch (const std::exception& e) {
             error = @(e.what());
         }

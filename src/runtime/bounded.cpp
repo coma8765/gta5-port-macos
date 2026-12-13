@@ -71,6 +71,26 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         if (result.exit.reason == cpu::Reason::service) boundary(engine, startup, result);
         else result.reason = result.exit.detail;
         if (result.main_entered) result.stage = "main";
+
+        const auto& site = startup.graphics;
+        if (!site || result.in_initializer || result.exit.reason != cpu::Reason::service ||
+            result.exit.trap_pc != site->trap_pc || result.return_pc != site->return_pc ||
+            startup.targets.at(site->trap_pc) != site->binding || !site->ranges) return;
+        result.stage = "graphics_submission";
+        if (limits.cancel.stop_requested() || Clock::now() >= deadline) {
+            result.reason = limits.cancel.stop_requested() ? "cancelled" : "deadline";
+            return;
+        }
+        try {
+            result.submission = snapshot_submission(engine.memory(), startup.origin,
+                site->trap_pc, 1, site->ranges(result.exit.state));
+            gpu::FrameQueue queue;
+            gpu::submit_snapshot(queue, *result.submission);
+            result.reason = "submission_decoded";
+        } catch (const gpu::Error& error) {
+            result.graphics_error = error;
+            result.reason = error.reason;
+        }
     };
     result.stage = "ready";
     auto interrupted = [&] {

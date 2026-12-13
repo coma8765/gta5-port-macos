@@ -1,22 +1,11 @@
 #include "runtime/session.hpp"
+#include "runtime/graphics.hpp"
 
-#include <bit>
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
 namespace ps5::runtime {
-namespace {
-// Fixed-size synthetic ABI. Never retain guest pointers across a CPU resume.
-template<class T>
-T snapshot(cpu::GuestMemory& memory, uint64_t address, const char* reason, size_t offset) {
-    static_assert(std::endian::native == std::endian::little);
-    std::array<uint8_t, sizeof(T)> bytes{};
-    if (memory.read(address, bytes) != cpu::CopyResult::ok)
-        throw gpu::Error{reason, offset, address, bytes.size()};
-    return std::bit_cast<T>(bytes);
-}
-}
-
 void Session::start_capture(gpu::Word queue_id) {
     if (!queue_id) throw std::invalid_argument("invalid_queue_id");
     if (recording) throw std::logic_error("capture_already_started");
@@ -50,7 +39,8 @@ int Session::dispatch_draw(Trap submit_site, Trap flip_site, const Submit& submi
         bool succeeded = false;
         ~CancelOnFailure() { if (!succeeded) engine.cancel(); }
     } guard{engine};
-    if (recording && recording->draws.size() >= gpu::max_capture_draws)
+    latest_submission.reset();
+    if (submission_count == UINT32_MAX || (recording && recording->draws.size() >= gpu::max_capture_draws))
         throw gpu::Error{"capture_limit", 0};
     const auto& args = request.exit.state;
     auto& memory = engine.memory();
@@ -59,12 +49,32 @@ int Session::dispatch_draw(Trap submit_site, Trap flip_site, const Submit& submi
     draw.commands_address = args.rdi;
     draw.shader_address = args.rax;
     draw.texture_address = args.r11;
-    draw.commands = snapshot<decltype(draw.commands)>(memory, args.rdi, "command_range", 0);
-    draw.shader = snapshot<decltype(draw.shader)>(memory, args.rax, "shader_range", 0);
-    draw.texture = snapshot<decltype(draw.texture)>(memory, args.r11, "texture_range", 4);
-    const gpu::Snapshot resources[]{{args.r11, draw.texture}};
-    const auto code = std::span(draw.shader);
-    const auto& frame = draw_queue.submit({draw.commands, resources}, code.last(3), code.first(3));
+    constexpr size_t stage_bytes = 3 * sizeof(gpu::Word);
+    if (args.rax > UINT64_MAX - stage_bytes)
+        throw gpu::Error{"shader_range", 0, args.rax, sizeof(draw.shader)};
+    const SubmissionRanges ranges{recording ? recording->queue_id : 1,
+        {args.rdi, sizeof(draw.commands)}, {args.rax + stage_bytes, stage_bytes},
+        {args.rax, stage_bytes}, {{args.r11, sizeof(draw.texture)}}};
+    gpu::SubmissionCapture local;
+    try {
+        local = snapshot_submission(memory, gpu::Origin::generated, draw.submit_pc,
+                                    ++submission_count, ranges);
+    } catch (gpu::Error& error) {
+        // The generated ABI's only external resource is texture slot zero.
+        if (std::string_view(error.reason) == "resource_range") {
+            error.reason = "texture_range";
+            error.offset = 4;
+        }
+        throw;
+    }
+    const auto& snapshot = recording ? latest_submission.emplace(std::move(local)) : local;
+    const auto& frame = gpu::submit_snapshot(draw_queue, snapshot);
+    if (recording) {
+        std::ranges::copy(snapshot.commands.words, draw.commands.begin());
+        std::ranges::copy(snapshot.fragment.words, draw.shader.begin());
+        std::ranges::copy(snapshot.vertex.words, draw.shader.begin() + 3);
+        std::ranges::copy(snapshot.resources.front().bytes, draw.texture.begin());
+    }
     const auto fence = frame.draw.fence;
     draw.texture_version = frame.texture_version;
     draw.sync[0] = {gpu::SyncKind::submit, fence};

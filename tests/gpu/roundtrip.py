@@ -1,4 +1,5 @@
 """Compare Metal output across independent generated guest and replay processes."""
+import json
 from pathlib import Path
 import struct
 import subprocess
@@ -40,14 +41,82 @@ def check_records(data, image, variant, count):
             raise RuntimeError(f"incorrect {variant} capture record {i}")
 
 
+def diagnose(path, source="generated", **expected):
+    result = subprocess.run([replay, path, "--diagnose"], capture_output=True, timeout=15)
+    ok = "reason" not in expected
+    expected.update(mode="offline_replay", presented=False, source=source, ok=ok)
+    report = json.loads(result.stdout)
+    if result.returncode != int(not ok) or not expected.items() <= report.items():
+        raise RuntimeError(f"expected {expected}, got {report}, stderr={result.stderr!r}")
+
+
+def checksum(data):
+    return data + struct.pack("<I", zlib.crc32(data))
+
+
+def check_headless(path):
+    # Build an independent snapshot before any Metal or Unicorn availability checks.
+    base = 0x100001000
+    image = (Path(directory) / "drawA.bin").read_bytes()
+    data = bytearray(struct.pack("<4s4IQI", b"PS5S", 1, 1, 1, 1, base + 64, 1))
+    for start, words in [(256, 18), (340, 3), (328, 3)]:
+        data += struct.pack("<QI", base + start, words) + image[start:start + words * 4]
+    data += struct.pack("<QI", base + 4096, 16) + image[4096:4112]
+    path.write_bytes(checksum(data))
+    diagnose(path, queue_id=1, sequence=1, submit_pc=base + 64, fence=7)
+
+    # Retagging an otherwise identical fixture cannot grant live presentation credit.
+    live = data.copy()
+    struct.pack_into("<III", live, 8, 2, 19, 42)
+    path.write_bytes(live + checksum(data)[-4:])
+    diagnose(path, "unknown", reason="submission_crc_mismatch")
+    path.write_bytes(checksum(live))
+    diagnose(path, "live", queue_id=19, sequence=42, submit_pc=base + 64, fence=7)
+
+    # Add failures in reverse order. Only the earliest is reported.
+    for stage, payload, start, index, word, reason in [
+        ("fragment", 152, 328, 2, 0xff0f0100, "unsupported_fragment_opcode"),
+        ("vertex", 128, 340, 1, 0xff030100, "unsupported_vertex_opcode"),
+        ("packet", 44, 256, 7, 0xc001ee00, "unsupported_operation"),
+    ]:
+        struct.pack_into("<I", live, payload + index * 4, word)
+        path.write_bytes(checksum(live))
+        diagnose(path, "live", stage=stage, reason=reason, operation=word,
+                 sequence=42, queue_id=19, submit_pc=base + 64, word_offset=index,
+                 word_address=base + start + index * 4,
+                 **({"packet_opcode": 0xee} if stage == "packet" else {}))
+        run(replay, path, reject=reason.encode())
+
+    missing = data.copy()
+    struct.pack_into("<Q", missing, 44 + 4 * 4, base + 4100)
+    path.write_bytes(checksum(missing))
+    diagnose(path, reason="missing_range", stage="packet", word_offset=0,
+             packet_opcode=0x76, address=base + 4112, bytes=4)
+    return checksum(data)
+
+
+if len(sys.argv) == 2:
+    replay = sys.argv[1]
+    with tempfile.TemporaryDirectory() as temp:
+        check_headless(Path(temp) / "headless")
+    sys.exit(0)
+
 record, replay, directory = sys.argv[1:]
 with tempfile.TemporaryDirectory() as temp:
+    snapshot = check_headless(Path(temp) / "headless")
     for variant, expected in (("A", [(120, 40, 60)]), ("B", [(35, 70, 45)]),
                               ("M", [(120, 40, 60), (40, 40, 140), (88, 48, 128)])):
         path = Path(temp) / variant
         original = run(record, directory, variant, path)
         image = (Path(directory) / f"draw{variant}.bin").read_bytes()
         check_records(path.read_bytes(), image, variant, len(expected))
+        diagnose(path, sequence=len(expected), queue_id=1, fence=8 if variant == "B" else 6 + len(expected))
+        raw = path.with_suffix(".ps5s")
+        first = run(record, directory, variant, raw, "--submission")
+        if first != original[:4096] or run(replay, raw) != first:
+            raise RuntimeError(f"submission replay diverged for {variant}")
+        if variant == "A" and raw.read_bytes() != snapshot:
+            raise RuntimeError("submission snapshot differs from guest bytes")
         if len(original) != len(expected) * 4096:
             raise RuntimeError("wrong readback length")
         for i, rgb in enumerate(expected):
@@ -74,6 +143,15 @@ with tempfile.TemporaryDirectory() as temp:
     alias[-4:] = struct.pack("<I", zlib.crc32(alias[:-4]))
     path.write_bytes(alias)
     run(replay, path, reject=b"snapshot_conflict offset=2")
+    diagnose(path, sequence=3, reason="snapshot_conflict", offset=2)
+
+    # A bad shader in the second draw must suppress the first draw's output too.
+    shader = data[:-4]
+    struct.pack_into("<I", shader, 16 + 192 + 40 + 72 + 8, 0xff0f0100)
+    path.write_bytes(checksum(shader))
+    diagnose(path, sequence=2, stage="fragment", reason="unsupported_fragment_opcode",
+             word_offset=2, operation=0xff0f0100, word_address=0x100001000 + 352 + 72 + 8)
+    run(replay, path, reject=b"unsupported_fragment_opcode offset=2")
 
     # Alter the final flip fence. First check the CRC, then exercise semantic validation.
     data[16 + 2 * 192 + 160 + 2 * 8 + 4] ^= 1

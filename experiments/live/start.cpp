@@ -153,6 +153,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     }
     provider_data(*engine, tree, prep, registration);
     PreparedStartup startup;
+    startup.origin = gpu::Origin::live;
+    // No verified submission ABI yet. VideoOutOpen is not a graphics submit.
     prep.check();
     relocate(*engine, plan, startup, std::array<uint64_t, 2>{object, guard});
     prep.check();

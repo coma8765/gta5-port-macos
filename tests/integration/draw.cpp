@@ -1,4 +1,6 @@
 #include "guest.hpp"
+#include "runtime/bounded.hpp"
+#include "runtime/generated_startup.hpp"
 #include "macos/presenter.hpp"
 
 #include <bit>
@@ -164,9 +166,62 @@ static void check_repeat(const std::filesystem::path& directory, bool advance) {
     cancelled(guest);
 }
 
+static void check_boundary(const std::filesystem::path& directory) {
+    using namespace std::chrono_literals;
+    for (int scenario = 0; scenario < 6; ++scenario) {
+        DrawGuest guest(directory, 'A');
+        const auto base = guest.base;
+        loader::Binding binding{}, other{};
+        binding.deferred = true;
+        runtime::PreparedStartup startup{};
+        // Supply a saved continuation on the fixture's readable data page.
+        startup.entry = {.rip = base, .rsp = base + 4200};
+        guest.engine->write(startup.entry.rsp, std::bit_cast<std::array<uint8_t, 8>>(base + 112));
+        startup.targets.emplace(base + 64, &binding);
+        unsigned calls = 0;
+        if (scenario) {
+            startup.graphics = runtime::GraphicsSite{
+                base + 64, base + (scenario == 1 ? 113 : 112), scenario == 2 ? &other : &binding,
+                [&](const cpu::Registers& regs) {
+                    ++calls;
+                    return runtime::SubmissionRanges{23, {regs.rdi, 72}, {regs.rax + 12, 12},
+                        {regs.rax, 12}, {{regs.r11, 16}, {base + (scenario == 3 ? 8192 : 4120), 4}}};
+                }};
+        }
+        if (scenario == 4)
+            guest.engine->write(base + 284, std::array<uint8_t, 4>{0, 0xff, 1, 0xc0});
+        runtime::Result result;
+        runtime::run_prepared(*guest.engine, startup, result, {}, std::chrono::steady_clock::now() + 5s);
+        check(result.exit.trap_pc == base + 64 && result.exit.state.rip == base + 65,
+              "submission resumed");
+        if (scenario < 3) {
+            check(!calls && !result.submission && !result.graphics_error &&
+                  result.reason == "unresolved_call", "captured unrelated service");
+            continue;
+        }
+        check(calls == 1 && result.stage == "graphics_submission", "missed submission site");
+        if (scenario == 3) {
+            check(!result.submission && result.reason == "resource_range" &&
+                  result.graphics_error && result.graphics_error->address == base + 8192,
+                  "published partial submission");
+            continue;
+        }
+        check(result.submission && result.submission->origin == gpu::Origin::generated &&
+              result.submission->resources.size() == 2 && result.submission->queue_id == 23,
+              "lost submission metadata");
+        if (scenario == 4)
+            check(result.reason == "unsupported_operation" && result.graphics_error &&
+                  result.graphics_error->operation == 0xc001ff00 &&
+                  result.graphics_error->word_address == base + 284, "lost unsupported packet");
+        else
+            check(result.reason == "submission_decoded" && !result.graphics_error, "decode failed");
+    }
+}
+
 static void check_failed_frame(const std::filesystem::path& directory, unsigned word,
                                uint32_t value, std::string_view reason, unsigned offset) {
     DrawGuest guest(directory, 'M');
+    guest.session.start_capture(42);
     unsigned submits = 0, flips = 0, presentations = 0;
     auto run = [&] {
         return guest.run([&](const auto&, const auto&) { ++submits; return 0; },
@@ -184,6 +239,25 @@ static void check_failed_frame(const std::filesystem::path& directory, unsigned 
     } catch (const gpu::Error& error) {
         check(error.reason == reason && error.offset == offset, "wrong second frame diagnostic");
     }
+    const auto& raw = guest.session.last_submission();
+    check(guest.session.capture().draws.size() == 1, "rejected frame credited");
+    if (reason == "texture_range") {
+        check(!raw, "retained previous submission after bad range");
+    } else {
+        check(raw && raw->sequence == 2 && raw->origin == gpu::Origin::generated,
+              "missing rejected submission");
+        guest.engine->write(guest.base + second + word * 4, std::array<uint8_t, 4>{});
+        gpu::FrameQueue queue;
+        try {
+            gpu::submit_snapshot(queue, gpu::decode_submission(gpu::encode_submission(*raw)));
+            throw std::runtime_error("replayed unsupported shader");
+        } catch (const gpu::Error& error) {
+            check(error.reason == reason && error.offset == offset && error.operation == value &&
+                  error.queue_id == 42 && error.draw_index == 1 && error.submit_pc == guest.base + 64 &&
+                  error.word_address == guest.base + second + word * 4 &&
+                  std::string_view(error.stage) == "fragment", "offline error diverged");
+        }
+    }
     check(submits == 1 && flips == 1 && presentations == 1, "invalid frame reached renderer");
     cancelled(guest);
 }
@@ -194,6 +268,7 @@ int main(int argc, char** argv) try {
     check_deadline();
     check_fixtures(directory);
     check_capture(directory);
+    check_boundary(directory);
     check_repeat(directory, false);
     check_repeat(directory, true);
     check_failed_frame(directory, 20, 0x050f0100, "unsupported_fragment_opcode", 2);
