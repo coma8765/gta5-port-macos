@@ -85,7 +85,8 @@ def native_imports(data, intent, video, user, pad):
                         (b"DriverLengthXXX", b"uJziRsODk1c#A#B"),
                         (b"VideoAttrXXXXXX", b"PjS5uASwcV8#K#L"),
                         (b"VideoBuffersXXX", b"rKBUtgRrtbk#K#L"),
-                        (b"CompareXXXXXXXX", b"Ovb2dSJOAuE#D#E")):
+                        (b"CompareXXXXXXXX", b"Ovb2dSJOAuE#D#E"),
+                        (b"ShaderCreateXXX", b"f3dg2CSgRKY#B#C")):
         data = data.replace(symbol, nid)
     return data
 
@@ -124,6 +125,52 @@ def route_calls():
         """)
         site += 0x30
     return "".join(code)
+
+
+def shader_mapping(site, index, label, output, source, size):
+    offset = 0x4640000 + (index - 6) * 65536
+    return f"""
+            mov $65536, %edi
+            mov $65536, %esi
+            mov $12, %edx
+            mov %rsp, %rcx
+            .org {site:#x}, 0x90
+            call KernelDirectXXX@PLT
+            test %eax, %eax
+            jne fail
+            cmpq ${offset:#x}, (%rsp)
+            jne fail
+            mov ${label:#x}, %edi
+            mov $32, %esi
+            mov $0x620017a0, %edx
+            mov ${index}, %ecx
+            mov $64, %r8d
+            xor %eax, %eax
+            .org {site + 0x40:#x}, 0x90
+            call DirectLabelXXXX@PLT
+            cmp $13, %eax
+            jne fail
+            mov ${output:#x}, %edi
+            mov $65536, %esi
+            mov $50, %edx
+            xor %ecx, %ecx
+            mov (%rsp), %r8
+            mov $65536, %r9d
+            movq ${label:#x}, (%rsp)
+            .org {site + 0x80:#x}, 0x90
+            call DirectMapXXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov {output:#x}, %rdi
+            cmp ${0x52000000 + offset:#x}, %rdi
+            jne fail
+            mov ${source:#x}, %esi
+            mov ${size}, %edx
+            .org {site + 0xb0:#x}, 0x90
+            call CopyServiceXXXX@PLT
+            cmp ${0x52000000 + offset:#x}, %rax
+            jne fail
+    """
 
 
 def make_native(root, llvm, libc=False, constructors=False, intent=False, video=False, user=False, pad=False):
@@ -1341,12 +1388,28 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             call CompareXXXXXXXX@PLT
             test %eax, %eax
             jne fail
-            mov $65536, %edi
-            mov $65536, %esi
-            mov $12, %edx
-            mov %rsp, %rcx
-            .org 0x1c70, 0x90
-            call KernelDirectXXX@PLT
+            {shader_mapping(0x1c70, 6, 0x62002540, 0x62002570, 0x62002600, 376)}
+            {shader_mapping(0x1d50, 7, 0x62002590, 0x620025c0, 0x62002800, 800)}
+            mov $0x620025e0, %edi
+            mov 0x62002570, %rsi
+            mov 0x620025c0, %rdx
+            .org 0x1e30, 0x90
+            call shader_thunk
+            ud2
+            .org 0x1e50, 0x90
+        shader_thunk:
+            mov $0x8a6c000a, %eax
+            test %rdi, %rdi
+            jz shader_invalid
+            test %rsi, %rsi
+            jz shader_invalid
+            test %rdx, %rdx
+            jz shader_invalid
+            mov $0x8a6c0002, %eax
+            test %dl, %dl
+            je ShaderCreateXXX@PLT
+        shader_invalid:
+            ret
         .endif
         .endif
         .endif
