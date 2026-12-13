@@ -112,7 +112,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         throw std::runtime_error("invalid_init_frame");
     entered_init = true;
 
-    auto serve = [&](uint64_t ceiling, const MainZeroFill* fill = nullptr) {
+    auto serve = [&](uint64_t ceiling, const MainZeroFill* fill = nullptr, uint64_t value = 0) {
         const auto pc = event.exit.trap_pc;
         if (event.exit.reason != cpu::Reason::service ||
             std::ranges::find(init.services, pc) == init.services.end()) return false;
@@ -125,7 +125,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             (binding.symbol.starts_with("tsvEmnenz48#") &&
              (regs.rdi < init.text_begin || regs.rdi >= init.text_end)))
             throw std::runtime_error("invalid_constructor_call");
-        if (fill && (ret != fill->return_pc || regs.rdi != fill->destination || regs.rsi ||
+        if (fill && (ret != fill->return_pc || regs.rdi != fill->destination ||
+                     (value != 0 && value != 255) || regs.rsi != value ||
                      regs.rdx != fill->length)) throw std::runtime_error("unexpected_main_memset");
         if (cancel.stop_requested() || elapsed == max_ticks ||
             std::chrono::steady_clock::now() >= deadline) {
@@ -209,16 +210,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         ++main_services;
         return true;
     };
-    auto zero_fill = [&](const MainZeroFill& fill, const PlatformCall* site = nullptr) {
+    auto main_fill = [&](const MainZeroFill& fill, const PlatformCall* site = nullptr) {
         if (stopped(main.return_pc)) throw std::runtime_error("missing_main_memset");
         if (site && (event.exit.trap_pc != site->trap_pc || event.exit.state.rsp != site->rsp))
             throw std::runtime_error("invalid_platform_call");
-        if (!serve(regs.rsp, &fill)) return false;
+        if (!serve(regs.rsp, &fill, site ? site->source : 0)) return false;
         ++main_services;
         return true;
     };
     for (const auto& fill : main.zero_fills)
-        if (!zero_fill(fill)) return event;
+        if (!main_fill(fill)) return event;
 
     if (main.intent) {
         auto initialize = [&](const cpu::Registers& before) {
@@ -238,7 +239,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (!platform_call(*main.video, services::video_out_binding, open,
                            "invalid_video_out_call", "invalid_video_out_return")) return event;
         returned_video_handle = static_cast<uint32_t>(event.exit.state.rax);
-        if (!zero_fill(main.video->priority_fill)) return event;
+        if (!main_fill(main.video->priority_fill)) return event;
     }
     if (main.user_service) {
         if (!returned_video_handle || !main.video || main.video->priority_fill.length != 4)
@@ -423,7 +424,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         case Service::fill:
-            if (!zero_fill({call.return_pc, call.output, call.length}, &call)) return event;
+            if (!main_fill({call.return_pc, call.output, call.length}, &call)) return event;
             break;
         case Service::strlcpy:
             if (!run(services::strlcpy_binding, [&](const auto& args) {
@@ -589,6 +590,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         }
+        case Service::system_status:
+            if (!run(services::system_status_binding, [&](const auto& args) {
+                if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                return system_status.get(engine.memory(), args.rdi);
+            })) return event;
+            break;
         case Service::counter_frequency:
             if (!run(services::counter_frequency_binding, [&](const auto&) {
                 return counter.frequency();

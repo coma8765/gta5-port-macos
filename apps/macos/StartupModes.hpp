@@ -45,4 +45,7 @@ inline constexpr std::array startupModes{
     StartupMode{"5D · Prepare two video buffers", "--prepare-display-buffers", "--execute-display-buffers"},
     StartupMode{"5D · Set video attributes", "--prepare-display-attributes", "--execute-display-attributes"},
     StartupMode{"5D · Register video buffers", "--prepare-register-buffers", "--execute-register-buffers"},
+    StartupMode{"5D · Create shader", "--prepare-create-shader", "--execute-create-shader"},
+    StartupMode{"5D · Register callbacks", "--prepare-callback-table", "--execute-callback-table"},
+    StartupMode{"5D · Read clock frequency", "--prepare-frequency", "--execute-frequency"},
 };

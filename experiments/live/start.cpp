@@ -539,10 +539,23 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                 std::array<uint8_t, 152> source{}, destination{};
                 const auto extra_stack = run ? 32 : parameters ? 64 : param_copy ? 144 : setup_reverb ? 208 :
                     reverb_voice ? 80 : voice && !control ? 64 : sampler_create && !mix ? 32 : 0;
-                report.verified = report.verified && (master || regs.rsp == inner_frame - 752 - 8 - extra_stack) &&
-                    engine->memory().read(inner_frame + 512, source) == cpu::CopyResult::ok &&
-                    engine->memory().read(bias + 0x2272600, destination) == cpu::CopyResult::ok &&
-                    destination == source;
+                if (through >= Through::resource_fill) {
+                    // The temporary table is out of scope. Verify the twelve
+                    // initialized callbacks in the persistent copy.
+                    constexpr std::array<uint64_t, 12> offsets{
+                        0x195b0, 0x19620, 0x196c0, 0x19810, 0x19880, 0x19920,
+                        0x19760, 0x199c0, 0x19a10, 0x19a70, 0x19b00, 0x19cc0};
+                    report.verified = report.verified &&
+                        engine->memory().read(bias + 0x2272600, destination) == cpu::CopyResult::ok;
+                    const auto entries = std::bit_cast<std::array<uint64_t, 19>>(destination);
+                    for (size_t i = 0; i < offsets.size(); ++i)
+                        report.verified = report.verified && entries[i] == bias + offsets[i];
+                } else {
+                    report.verified = report.verified && (master || regs.rsp == inner_frame - 752 - 8 - extra_stack) &&
+                        engine->memory().read(inner_frame + 512, source) == cpu::CopyResult::ok &&
+                        engine->memory().read(bias + 0x2272600, destination) == cpu::CopyResult::ok &&
+                        destination == source;
+                }
                 if (mix) {
                     constexpr auto size = services::Ngs2::submixer_buffer_size;
                     constexpr auto workspace = services::Heap::base + 0x11160;

@@ -299,7 +299,14 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
         if (through >= Through::counter_frequency)
             calls.push_back({Service::counter_frequency,
                              activate(Through::counter_frequency, 0x2252880, "BNowx2l588E#C#D"),
-                             bias + 0x18eb0, frame + 696});
+                             bias + 0x18eb0, frame + 696, 0});
+        if (through >= Through::system_status)
+            calls.push_back({Service::system_status,
+                             activate(Through::system_status, 0x2252888, "rPo6tV8D9bM#J#K"),
+                             bias + 0x18ec3, frame + 696, frame + 25640});
+        if (through >= Through::resource_fill)
+            calls.push_back({Service::fill, service_base + 2, bias + 0x100c61, frame + 664,
+                             bias + 0x2272580 + 9031752, 255, 1024});
     }
 }
 
@@ -319,7 +326,15 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     const auto sp = frame - 760, attr = frame - 696;
     if (through <= Through::attr_destroy && !read(attr, uint64_t(through < Through::attr_destroy))) return false;
     if (through >= Through::thread_create && result.thread_status != services::thread_eagain) return false;
-    if (through >= Through::audio_copy) {
+    if (through >= Through::resource_fill) {
+        // The caller now reuses both temporary stack tables. Check the
+        // published callbacks directly, including all silent audio entries.
+        if (!read(bias + 0x2272590, std::array<uint64_t, 14>{
+                bias + 0x17640, bias + 0x175f0, bias + 0x16620, bias + 0x177e0,
+                bias + 0x178c0, bias + 0x17910, bias + 0x17970, bias + 0x17a00,
+                bias + 0x17b10, bias + 0x17790, bias + 0x17ac0, bias + 0x17a40,
+                bias + 0x16990, bias + 0x16990})) return false;
+    } else if (through >= Through::audio_copy) {
         std::array<uint8_t, 112> source{};
         if (memory.read(frame + 400, source) != cpu::CopyResult::ok || !read(bias + 0x2272590, source)) return false;
     }
@@ -388,6 +403,18 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::system_status:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x100c61, frame + 664) &&
+               r.rdi == bias + 0x2272580 + 9031752 && r.rsi == 255 && r.rdx == 1024 &&
+               read(frame + 25640, std::array<uint8_t, 136>{}) &&
+               read(bias + 0x2d77938, bias + 0x2272580);
+    case Through::resource_fill: {
+        std::array<uint8_t, 1024> filled;
+        filled.fill(255);
+        return next("libc.prx", "Q3VBxCXhUHs#D#E", 0x2252680, 0xf86, frame + 504) &&
+               r.rdi == frame + 600 && r.rsi == bias + 0x2264030 + 254 * 48 && r.rdx == 48 &&
+               read(bias + 0x2272580 + 9031752, filled);
+    }
     case Through::counter_frequency:
         return next("libSceSystemService.prx", "rPo6tV8D9bM#J#K", 0x2252888, 0x18ec3, frame + 696) &&
                r.rdi == frame + 25640 && read(bias + 0x2b124e0, services::Counter::frequency());
