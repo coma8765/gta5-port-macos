@@ -1200,8 +1200,9 @@ constexpr PlatformCall construct_call{Service::thread_pad_construct, construct_p
 constexpr PlatformCall launch_call{Service::thread_pad_launch, launch_pc, 0x804185, attribute_rsp,
                                    thread_pad, thread_output, child_entry};
 constexpr uint64_t output_stride = 40, worker_stride = 0x50000;
+constexpr uint64_t free_pc = first + 160, recycled = 0x5047ca00;
 using ExtraGuards = std::array<uint8_t, child_self + output_stride + 16 - extra>;
-constexpr std::array<PlatformCall, 85> calls{{
+constexpr std::array<PlatformCall, 88> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1287,6 +1288,9 @@ constexpr std::array<PlatformCall, 85> calls{{
      thread_pad, thread_output + output_stride, child_entry},
     {Service::thread_pad_release, release_pc, release_return, release_rsp + worker_stride, thread_pad},
     {Service::thread_pad_destroy, destroy_pc, 0x8041b5, attribute_rsp, thread_pad},
+    {Service::allocate, malloc_pc, 0x8049c5, attribute_rsp, 0, 0, 16},
+    {Service::deallocate, free_pc, 0x8049f5, attribute_rsp, recycled},
+    {Service::allocate, malloc_pc, 0x804a25, attribute_rsp, 0, 0, 16},
 }};
 
 unsigned returns(Mode mode) {
@@ -1399,6 +1403,7 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         engine.write(launch_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.write(release_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.write(destroy_pc + 1, std::array<uint8_t, 1>{0xc3});
+        engine.write(free_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.write(status_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.map(extra, 4096, 6);
         engine.write(extra, guards);
@@ -1526,9 +1531,12 @@ void verify_shader_boundary(const Result& result, cpu::Engine& engine) {
     engine.read(shader_thunk + 33 + displacement, jump);
     require(jump == std::array<uint8_t, 2>{0xff, 0x25}, "wrong shader PLT jump");
     constexpr auto allocated = callback_result + callback_size;
-    std::array<uint8_t, 1> end{};
-    require(result.allocation == allocated && engine.memory().read(allocated + 15, end) == cpu::CopyResult::ok &&
-            end[0] == 0x29, "wrong scalar new result or inaccessible object");
+    static_assert(recycled == allocated + 16);
+    std::array<uint8_t, 17> block{};
+    require(result.allocation == recycled && regs.rax == recycled &&
+            engine.memory().read(recycled - 1, block) == cpu::CopyResult::ok &&
+            block[0] == 0x29 && block[1] == 0x37 && block[16] == 0x59,
+            "wrong malloc reuse, inaccessible block or overwritten scalar allocation");
     require(result.reason == "service_boundary" && result.exit.trap_pc == new_pc &&
             result.target == "fJnpuVVBbKk#D#E" && result.target_identity->module == "libc.prx" &&
             result.return_pc == 0x8041f5 && regs.rsp == attribute_rsp && regs.rdi == 16 &&
@@ -2273,6 +2281,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         libc.exports.push_back({"fJnpuVVBbKk", loader::SymbolKind::function, direct::new_pc});
         libc.exports.push_back({"a-z7wxuYO2E", loader::SymbolKind::function, direct::release_pc});
         libc.exports.push_back({"gjLRZgfb3i0", loader::SymbolKind::function, direct::destroy_pc});
+        libc.exports.push_back({"tIhsqj0qsFE", loader::SymbolKind::function, direct::free_pc});
     }
     if (mode == Mode::surface_map || mode == Mode::wrong_child_entry) {
         libc.exports.push_back({"dGYo9mE8K2A", loader::SymbolKind::function, direct::construct_pc});
@@ -2400,7 +2409,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
     const auto entry_binding = std::ranges::find(plan.bindings, prefix.slot, &loader::Binding::target);
     const auto exit_binding = std::ranges::find(plan.bindings, prefix.slot + 8, &loader::Binding::target);
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 61 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 62 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             entry_binding != plan.bindings.end() && exit_binding != plan.bindings.end() &&
             entry_binding->deferred == !provide && exit_binding->deferred == !bind_exit &&
             exit_binding->symbol == "8G2LB+A3rzg#D#E",
