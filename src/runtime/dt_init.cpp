@@ -6,6 +6,7 @@
 #include "services/protection.hpp"
 #include "services/defaults.hpp"
 #include "services/registration.hpp"
+#include "services/label.hpp"
 #include "services/memory.hpp"
 #include "services/ngs2.hpp"
 #include "runtime/generated_startup.hpp"
@@ -513,6 +514,34 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!agc.initialized() || args.rdi != call.output || !call.options)
                     throw std::runtime_error("invalid_driver_query");
                 return services::registration_query(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            break;
+        case Service::direct_allocate:
+            if (!run(services::direct_allocate_binding, [&](const auto& args) {
+                if (args.rdi != call.length || args.rsi != call.source || args.rcx != call.output)
+                    throw std::runtime_error("invalid_platform_call");
+                return direct_memory.allocate(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx);
+            })) return event;
+            break;
+        case Service::direct_label:
+            if (!run(services::sprintf_s_binding, [&](const auto& args) {
+                if (args.rdi != call.output || args.rsi != call.length || args.rdx != call.source)
+                    throw std::runtime_error("invalid_platform_call");
+                return services::guest_sprintf_s(engine.memory(), args.rdi, args.rsi, args.rdx,
+                                                 args.rcx, args.r8, args.rax);
+            })) return event;
+            break;
+        case Service::direct_map:
+            if (!run(services::direct_map_binding, [&](const auto& args) {
+                if (args.rdi != call.output || args.rsi != call.length || args.r9 != call.source ||
+                    stack_word(engine, args.rsp + 8) != call.options)
+                    throw std::runtime_error("invalid_platform_call");
+                return direct_memory.map_named(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx,
+                    args.r8, args.r9, call.options, [&](uint64_t address, auto bytes) {
+                        engine.map(address, bytes.size(), 6);
+                        engine.write(address, bytes);
+                        engine.protect_data(address, bytes.size(), 6);
+                    });
             })) return event;
             break;
         default: throw std::runtime_error("unsupported_platform_service");

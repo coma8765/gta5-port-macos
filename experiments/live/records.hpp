@@ -102,6 +102,17 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
         calls.push_back({Service::registration_query,
                          activate(Through::registration_query, 0x2252ae0, "AOLcoIkQDgM#A#B"),
                          bias + 0x1aa22, frame - 920, frame - 368, 0, 0, bias + 0x22a40});
+    const auto allocation = frame - 928;
+    if (through >= Through::direct_allocate)
+        calls.push_back({Service::direct_allocate,
+                         activate(Through::direct_allocate, 0x2252770, "B+vc2AO2Zrc#C#D"),
+                         bias + 0x1a105, allocation - 136, allocation - 56, 65536, 4194304});
+    if (through >= Through::direct_label)
+        calls.push_back({Service::direct_label, activate(Through::direct_label, 0x2252778, "xEszJVGpybs#D#E"),
+                         bias + 0x1a14f, allocation - 136, allocation - 48, bias + 0x21f1df1, 32});
+    if (through >= Through::direct_map)
+        calls.push_back({Service::direct_map, activate(Through::direct_map, 0x2252780, "NcaWUxfMNIQ#C#D"),
+                         bias + 0x1a173, allocation - 136, allocation - 64, 65536, 4194304, allocation - 48});
 }
 
 inline bool verify_records(cpu::Engine& engine, const Result& result, Through through,
@@ -146,6 +157,19 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
         !read(bias + 0x226f270, std::array<uint32_t, 2>{0x216, UINT32_MAX})) return false;
     if (result.agc_initialized != (through >= Through::agc_init)) return false;
     switch (through) {
+    case Through::direct_allocate:
+        return next("libc.prx", "xEszJVGpybs#D#E", 0x2252778, 0x1a14f, frame - 1064) &&
+               r.rdi == frame - 976 && r.rsi == 32 && r.rdx == bias + 0x21f1df1 &&
+               !r.rcx && r.r8 == 4096 && !(r.rax & 255) && read(frame - 984, uint64_t{});
+    case Through::direct_label:
+        return next("libkernel.prx", "NcaWUxfMNIQ#C#D", 0x2252780, 0x1a173, frame - 1064) &&
+               r.rdi == frame - 992 && r.rsi == 4194304 && r.rdx == 50 && !r.rcx && !r.r8 &&
+               r.r9 == 65536 && read(r.rsp + 8, frame - 976) && read(r.rdi, uint64_t{});
+    case Through::direct_map:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x1b416, frame - 1192) &&
+               r.rdi == frame - 1032 && !r.rsi && r.rdx == 96 &&
+               read(frame - 736, services::DirectMemory::base) &&
+               engine.gpu_readable(services::DirectMemory::base, 4194304);
     case Through::registration_query:
         return next("libkernel.prx", "B+vc2AO2Zrc#C#D", 0x2252770, 0x1a105, frame - 1064) &&
                r.rdi == 4194304 && r.rsi == 65536 && r.rdx == 12 && r.rcx == frame - 984 &&

@@ -13,6 +13,7 @@
 #include "services/dialogs.hpp"
 #include "services/uds.hpp"
 #include "services/agc.hpp"
+#include "services/direct_memory.hpp"
 #include "services/heap.hpp"
 #include "services/ngs2.hpp"
 #include "services/atexit.hpp"
@@ -73,6 +74,7 @@ class Session {
     services::Dialogs dialogs;
     services::Uds uds;
     services::Agc agc;
+    services::DirectMemory direct_memory;
     std::optional<uint32_t> thread_result;
     bool playing{};
     unsigned play_count{};

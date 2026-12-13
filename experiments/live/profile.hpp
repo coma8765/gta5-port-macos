@@ -15,6 +15,8 @@
 #include "services/agc.hpp"
 #include "services/defaults.hpp"
 #include "services/registration.hpp"
+#include "services/direct_memory.hpp"
+#include "services/label.hpp"
 #include "services/protection.hpp"
 #include "services/mount.hpp"
 #include "services/save_stat.hpp"
@@ -120,6 +122,12 @@ inline constexpr std::array adapters{
             user_trap + 72, services::agc_trinity_binding},
     Adapter{Through::registration_query, "libSceAgcDriver", services::registration_query_nid,
             user_trap + 74, services::registration_query_binding},
+    Adapter{Through::direct_allocate, "libkernel", services::direct_allocate_nid,
+            user_trap + 76, services::direct_allocate_binding},
+    Adapter{Through::direct_label, "libc", services::sprintf_s_nid,
+            user_trap + 78, services::sprintf_s_binding},
+    Adapter{Through::direct_map, "libkernel", services::direct_map_nid,
+            user_trap + 80, services::direct_map_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {
