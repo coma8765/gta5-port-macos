@@ -1299,6 +1299,9 @@ void verify(Mode mode, const Result& result, cpu::Engine& engine) {
                 memory.read(base, byte) == cpu::CopyResult::ok && byte[0] == 0x41 &&
                 memory.read(base + size - 1, byte) == cpu::CopyResult::ok && byte[0] == 0x52,
                 "wrong direct map permissions or guest writes");
+        // Rejection cancels the session. Probe execution only while the
+        // backend can dispatch. Both successful mapping cases run this.
+        if (mode == Mode::wrong_repeat_output) return;
         const auto probe = engine.create({.rip = base});
         const auto exit = engine.run(probe, 1, std::chrono::steady_clock::now() + std::chrono::seconds(1));
         require(exit.reason == cpu::Reason::fault && exit.detail == "execute_protected",

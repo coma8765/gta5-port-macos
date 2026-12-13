@@ -56,7 +56,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     if (map == 1 && ((pp == 2 && (opcode == 0x6f || opcode == 0x7f)) ||
                      (pp == 0 && (opcode == 0x10 || opcode == 0x11)))) {
         if (lhs) return {};
-        if (direct) return delegate;
+        if (direct || decoded_size) return delegate;
         kind = opcode == 0x7f || opcode == 0x11 ? Kind::store : Kind::load;
     } else if (map == 1 && ((pp == 2 && opcode == 0x7e) || (pp == 1 && opcode == 0xd6) ||
                             (pp == 1 && w && (opcode == 0x6e || opcode == 0x7e)))) {
@@ -81,7 +81,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
 
     const unsigned displacement = relative || mod == 2 ? 4 : mod == 1 ? 1 : 0;
     const unsigned size = prefix + 2 + displacement;
-    if ((decoded_size && size != decoded_size) || (displacement && !fetch(size))) return {};
+    // Invalid translations may first report just the prefix and opcode.
+    // Let the invalid-instruction path fetch the full operand exactly once.
+    if (decoded_size && size != decoded_size) return delegate;
+    if (displacement && !fetch(size)) return {};
     const auto next = pc + size;
     Vector value{}, rhs{};
     if (kind == Kind::to_gpr) {
