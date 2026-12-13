@@ -77,7 +77,8 @@ enum class Mode {
     agc_defaults, agc_internal, agc_trinity, registration_query,
     direct_allocate, direct_label, direct_map,
     first_record_fill, first_record_copy, second_record_fill, second_record_copy, default_owner,
-    max_name_length, second_allocate, second_label, second_map
+    max_name_length, second_allocate, second_label, second_map,
+    repeat_owner, repeat_length, wrong_repeat_output
 };
 
 namespace submixer {
@@ -1090,7 +1091,7 @@ constexpr uint64_t length_output = scratch + 0x1a20, length_tail = 0x8032d0;
 constexpr uint64_t second_physical = scratch + 0x1a40, second_label = scratch + 0x1a60;
 constexpr uint64_t second_output = scratch + 0x1a90, second_base = 0x52400000, second_size = 65536;
 constexpr char second_name[] = "fixture1_64KB";
-constexpr std::array<PlatformCall, 12> calls{{
+constexpr std::array<PlatformCall, 14> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1103,6 +1104,8 @@ constexpr std::array<PlatformCall, 12> calls{{
     {Service::direct_allocate, first + 120, 0x803315, 0x7ffeff88, second_physical, alignment, second_size},
     {Service::direct_label, first + 122, 0x803355, 0x7ffeff88, second_label, format, 32},
     {Service::direct_map, first + 124, 0x803395, 0x7ffeff88, second_output, alignment, second_size, second_label},
+    {Service::default_owner, first + 126, 0x8033e5, 0x7ffeff88, scratch + 0x1aa0, 0, 0, driver_tail},
+    {Service::max_name_length, first + 128, 0x803415, 0x7ffeff88, scratch + 0x1ab0, 0, 0, length_tail},
 }};
 
 unsigned returns(Mode mode) {
@@ -1119,6 +1122,9 @@ unsigned returns(Mode mode) {
     case Mode::second_allocate: return 10;
     case Mode::second_label: return 11;
     case Mode::second_map: return 12;
+    case Mode::repeat_owner:
+    case Mode::wrong_repeat_output: return 13;
+    case Mode::repeat_length: return 14;
     default: return 0;
     }
 }
@@ -1139,7 +1145,7 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         engine.write(next - 8, records);
     }
     if (count >= 8) {
-        std::array<uint8_t, 136> second;
+        std::array<uint8_t, 168> second;
         second.fill(0xa5);
         std::fill_n(second.begin() + 120, 8, 0);
         engine.write(length_output - 8, second);
@@ -1149,10 +1155,33 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
     sites.insert(sites.end(), calls.begin(), calls.begin() + count);
 }
 
-void verify_second(unsigned count, const Result& result, cpu::Engine& engine) {
+void verify_repeat(Mode mode, const Result& result) {
+    const auto& regs = result.exit.state;
+    if (mode == Mode::wrong_repeat_output) {
+        require(result.exit.reason == cpu::Reason::fault && result.reason == "invalid_driver_query" &&
+                result.exit.trap_pc == calls[13].trap_pc && regs.rdi == calls[13].output &&
+                regs.rax == 0x8a6c9018u, "wrong repeated name length rejection");
+    } else if (mode == Mode::repeat_length) {
+        require(result.exit.trap_pc == fill_pc && result.target == "8zTFvBIAIN8#D#E" &&
+                result.target_identity->module == "libc.prx" && result.return_pc == 0x803455 &&
+                regs.rax == 0x8a6c9018u && regs.rdi == scratch + 0x1ac0 && !regs.rsi && regs.rdx == 32,
+                "wrong memset after repeated driver queries");
+    } else {
+        const bool owner = mode == Mode::second_map;
+        const auto& call = calls[returns(mode)];
+        require(result.exit.trap_pc == call.trap_pc && result.return_pc == call.return_pc &&
+                result.target == (owner ? "F0ZXt5q0ZTA#A#B" : "uJziRsODk1c#A#B") &&
+                result.target_identity->module == "libSceAgcDriver.prx" &&
+                regs.rax == (owner ? 0 : 0x8a6c9018u) && regs.rdi == call.output,
+                "wrong repeated driver boundary");
+    }
+}
+
+void verify_second(Mode mode, const Result& result, cpu::Engine& engine) {
+    const auto count = returns(mode);
     const auto& regs = result.exit.state;
     auto& memory = engine.memory();
-    std::array<uint8_t, 136> expected, actual{};
+    std::array<uint8_t, 168> expected, actual{};
     expected.fill(0xa5);
     if (count >= 10) {
         const auto offset = std::bit_cast<std::array<uint8_t, 8>>(size);
@@ -1174,7 +1203,8 @@ void verify_second(unsigned count, const Result& result, cpu::Engine& engine) {
                 "wrong deferred maximum name length query");
         return;
     }
-    require(result.reason == "service_boundary", "expected bound call after maximum name length");
+    if (mode != Mode::wrong_repeat_output)
+        require(result.reason == "service_boundary", "expected bound call after maximum name length");
     if (count < 12)
         require(result.exit.trap_pc == calls[count].trap_pc && result.return_pc == calls[count].return_pc,
                 "wrong second allocation call site");
@@ -1194,10 +1224,7 @@ void verify_second(unsigned count, const Result& result, cpu::Engine& engine) {
                 memory.read(regs.rsp + 8, slot) == cpu::CopyResult::ok &&
                 std::bit_cast<uint64_t>(slot) == second_label, "wrong second map request");
     } else {
-        require(result.exit.trap_pc == fill_pc && result.target == "8zTFvBIAIN8#D#E" &&
-                result.target_identity->module == "libc.prx" && result.return_pc == 0x8033e5 &&
-                !regs.rax && regs.rdi == scratch + 0x1aa0 && !regs.rsi && regs.rdx == 32,
-                "wrong memset after second map");
+        verify_repeat(mode, result);
         std::array<uint8_t, 1> byte{};
         require(engine.gpu_readable(second_base, second_size) &&
                 !engine.gpu_readable(second_base, second_size + 1) &&
@@ -1207,7 +1234,8 @@ void verify_second(unsigned count, const Result& result, cpu::Engine& engine) {
     }
 }
 
-void verify_records(unsigned count, const Result& result, cpu::Engine& engine) {
+void verify_records(Mode mode, const Result& result, cpu::Engine& engine) {
+    const auto count = returns(mode);
     std::array<uint8_t, 0x220> expected, actual{};
     expected.fill(0xa5);
     for (unsigned i = 0; i < 96; ++i) {
@@ -1219,7 +1247,7 @@ void verify_records(unsigned count, const Result& result, cpu::Engine& engine) {
     require(engine.memory().read(next - 8, actual) == cpu::CopyResult::ok && actual == expected,
             "wrong 96-byte record, source, or guard");
     const auto& regs = result.exit.state;
-    if (count >= 8) return verify_second(count, result, engine);
+    if (count >= 8) return verify_second(mode, result, engine);
     require(regs.rax == (count == 3 ? 0 : calls[count - 1].output), "wrong record operation return");
     if (count < 7) {
         const auto& call = calls[count];
@@ -1264,7 +1292,7 @@ void verify(Mode mode, const Result& result, cpu::Engine& engine) {
                 memory.read(regs.rsp + 8, slot) == cpu::CopyResult::ok && std::bit_cast<uint64_t>(slot) == label,
                 "wrong named direct map arguments");
     } else {
-        verify_records(returns(mode), result, engine);
+        verify_records(mode, result, engine);
         std::array<uint8_t, 1> byte{};
         require(engine.gpu_readable(base, size) &&
                 engine.gpu_readable(base, size + 1) == (returns(mode) >= 12) &&
@@ -1372,8 +1400,9 @@ void verify(Mode mode, const Result& result, cpu::Engine& engine) {
                 "incorrect CPU write access at rounded end");
     }
     const auto& regs = result.exit.state;
-    require(result.exit.reason == cpu::Reason::service && result.target_identity &&
-            regs.rip == result.exit.trap_pc + 1, "wrong data protection frame");
+    const bool valid_frame = mode == Mode::wrong_repeat_output ? result.exit.reason == cpu::Reason::fault :
+                             result.exit.reason == cpu::Reason::service && result.target_identity;
+    require(valid_frame && regs.rip == result.exit.trap_pc + 1, "wrong data protection frame");
     if (count >= 4) {
         std::array<uint8_t, 40> state{};
         require(memory.read(agc_state - 4, state) == cpu::CopyResult::ok &&
@@ -1940,6 +1969,11 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (uds_calls) uds::prepare(uds_calls, *engine, startup.main_call->calls);
     if (protection_calls) protection::prepare(protection_calls, *engine, startup.main_call->calls);
     if (direct_calls) direct::prepare(direct_calls, *engine, startup.main_call->calls);
+    if (mode == Mode::wrong_repeat_output) {
+        auto rejected = direct::calls[direct_calls];
+        rejected.output += 4;
+        startup.main_call->calls.push_back(rejected);
+    }
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -2370,6 +2404,9 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::second_allocate);
         check(bytes, Mode::second_label);
         check(bytes, Mode::second_map);
+        check(bytes, Mode::repeat_owner);
+        check(bytes, Mode::repeat_length);
+        check(bytes, Mode::wrong_repeat_output);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);

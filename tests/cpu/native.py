@@ -975,9 +975,23 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             movb $0x63, (%rcx)
             movb $0x74, 65535(%rcx)
             mov $0x62001aa0, %edi
+            .org 0x13e0, 0x90
+            call driver_tail
+            cmp $0x8a6c9018, %eax
+            jne fail
+            cmpl $0xa5a5a5a5, 0x62001aa0
+            jne fail
+            mov $0x62001ab0, %edi
+            .org 0x1410, 0x90
+            call length_tail
+            cmp $0x8a6c9018, %eax
+            jne fail
+            cmpl $0xa5a5a5a5, 0x62001ab0
+            jne fail
+            mov $0x62001ac0, %edi
             xor %esi, %esi
             mov $32, %edx
-            .org 0x13e0, 0x90
+            .org 0x1450, 0x90
             call FillServiceXXXX@PLT
         .endif
         .endif
