@@ -1,0 +1,125 @@
+#pragma once
+
+#include "ps5/cpu.hpp"
+#include "services/libc_binding.hpp"
+
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <span>
+#include <stdexcept>
+
+namespace ps5::services {
+// DNNDHH/PS5-3.20_Libs@b2a77c09cd71c01f34c790cfbe98c751a13262ad
+// libkernel.c:8253,8551.
+inline constexpr auto direct_allocate_nid = "B+vc2AO2Zrc";
+inline constexpr auto direct_map_nid = "NcaWUxfMNIQ";
+
+inline bool direct_allocate_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libkernel.prx", direct_allocate_nid);
+}
+inline bool direct_map_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libkernel.prx", direct_map_nid);
+}
+
+// boykopovar/AnyPS5@18251e626141b2f8d3b6e8459270738d8a61b1d1
+// core/libs/prx/libkernel/DirectMemory/Export.cpp:329-348,448-458,
+// MemoryPool.cpp:60-90 and DirectMemory.cpp:1554-1570.
+// Guest offsets are session-local. Limit this model to one named mapping
+// of each whole type-12 allocation. No release, fixed mappings or aliases.
+class DirectMemory {
+    struct Allocation {
+        uint64_t size;
+        std::unique_ptr<uint8_t[]> backing;
+        uint64_t address{};
+        std::array<uint8_t, 32> name{};
+    };
+    std::map<uint64_t, Allocation> allocations;
+    uint64_t next_physical{}, next_virtual{base};
+
+    static uint64_t aligned(uint64_t start, uint64_t size, uint64_t alignment, uint64_t limit) {
+        constexpr uint64_t page = 16384;
+        if (!alignment) alignment = page;
+        if (!size || size % page || alignment < page || alignment > capacity ||
+            !std::has_single_bit(alignment))
+            throw std::runtime_error("invalid_direct_range");
+        const auto address = (start + alignment - 1) & ~(alignment - 1);
+        if (address >= limit || size > limit - address)
+            throw std::runtime_error("direct_memory_exhausted");
+        return address;
+    }
+
+    static void store(cpu::GuestMemory& memory, uint64_t output, uint64_t value) {
+        static_assert(std::endian::native == std::endian::little);
+        const auto bytes = std::bit_cast<std::array<uint8_t, 8>>(value);
+        if (!output || memory.write(output, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("direct_output_unwritable");
+    }
+
+    static std::array<uint8_t, 32> read_name(cpu::GuestMemory& memory, uint64_t name) {
+        std::array<uint8_t, 32> bytes{};
+        for (size_t i = 0; i < bytes.size(); ++i) {
+            if (!name || name > UINT64_MAX - i ||
+                memory.read(name + i, std::span(bytes).subspan(i, 1)) != cpu::CopyResult::ok)
+                throw std::runtime_error("direct_name_unreadable");
+            if (!bytes[i]) return bytes;
+        }
+        throw std::runtime_error("unsupported_direct_name");
+    }
+
+public:
+    static constexpr uint64_t base = 0x52000000;
+    static constexpr uint64_t capacity = 64 * 1024 * 1024;
+
+    uint32_t allocate(cpu::GuestMemory& memory, uint64_t size, uint64_t alignment,
+                      uint64_t type, uint64_t output) {
+        if (type != 12) throw std::runtime_error("unsupported_direct_type");
+        const auto offset = aligned(next_physical, size, alignment, capacity);
+        auto [it, added] = allocations.emplace(offset, Allocation{size, std::make_unique<uint8_t[]>(size)});
+        if (!added) throw std::runtime_error("direct_allocation_conflict");
+        try {
+            store(memory, output, offset);
+        } catch (...) {
+            allocations.erase(it);
+            throw;
+        }
+        next_physical = offset + size;
+        return 0;
+    }
+
+    // OpenAGC/OpenAGC@3c7e8072f0d7684e930454794fd5c02056946d73
+    // examples/cube/ps5_platform.c:14-17. 0x32 requests CPU RW and GPU RW.
+    // The paused runtime installs non-executable RW pages, copies the backing
+    // and marks GPU visibility. A backend failure ends the session.
+    template<class Map>
+    uint32_t map_named(cpu::GuestMemory& memory, uint64_t output, uint64_t size,
+                       uint64_t protection, uint64_t flags, uint64_t physical,
+                       uint64_t alignment, uint64_t name, Map map) {
+        if (protection != 0x32 || flags)
+            throw std::runtime_error("unsupported_direct_mapping");
+        auto it = allocations.find(physical);
+        if (it == allocations.end() || size != it->second.size || !it->second.backing)
+            throw std::runtime_error("invalid_direct_allocation");
+        auto& allocation = it->second;
+        const auto address = aligned(next_virtual, size, alignment, base + capacity);
+        const auto label = read_name(memory, name);
+        std::array<uint8_t, 8> hint{};
+        if (!output || memory.read(output, hint) != cpu::CopyResult::ok ||
+            std::bit_cast<uint64_t>(hint) != 0)
+            throw std::runtime_error("unsupported_direct_hint");
+        // Check write access before installing the separate guest mapping.
+        store(memory, output, 0);
+        map(address, std::span<const uint8_t>(allocation.backing.get(), size));
+        store(memory, output, address);
+        allocation.address = address;
+        allocation.name = label;
+        allocation.backing.reset();
+        next_virtual = address + size;
+        return 0;
+    }
+};
+}
