@@ -307,6 +307,12 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
         if (through >= Through::resource_fill)
             calls.push_back({Service::fill, service_base + 2, bias + 0x100c61, frame + 664,
                              bias + 0x2272580 + 9031752, 255, 1024});
+        if (through >= Through::first_lookup)
+            calls.push_back({Service::copy, user_trap + 10, bias + 0xf86, frame + 504,
+                             frame + 600, bias + 0x2264030 + 254 * 48, 48});
+        if (through >= Through::resource_lookups)
+            calls.push_back({Service::copy, user_trap + 10, bias + 0xf86, frame + 488,
+                             frame + 600, bias + 0x2264030 + 179 * 48, 48});
     }
 }
 
@@ -403,6 +409,13 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::first_lookup:
+        return next("libc.prx", "Q3VBxCXhUHs#D#E", 0x2252680, 0xf86, frame + 488) &&
+               r.rdi == frame + 600 && r.rsi == bias + 0x2264030 + 179 * 48 && r.rdx == 48 &&
+               read(bias + 0x2272580 + 9031744, bias + 0x1b29000 + 12);
+    case Through::resource_lookups:
+        return next("libc.prx", "gQX+4GDQjpM#D#E", 0x2252690, 0x58dd, frame + 248) &&
+               r.rdi == 1804320 && read(bias + 0x2272580 + 9032776, bias + 0x150c100 + 12);
     case Through::system_status:
         return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x100c61, frame + 664) &&
                r.rdi == bias + 0x2272580 + 9031752 && r.rsi == 255 && r.rdx == 1024 &&
