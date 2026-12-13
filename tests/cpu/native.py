@@ -11,7 +11,7 @@ from plan import assemble, library
 
 def native_imports(data, intent, video, user, pad):
     # Per module, keep DT_NEEDED and repurpose two extra dependency slots
-    # for the module and library descriptors using the same string offset.
+    # for the module and library descriptors.
     phoff, = struct.unpack_from("<Q", data, 32)
     count, = struct.unpack_from("<H", data, 56)
     dynamic, = (struct.unpack_from("<Q", data, h + 8)[0]
@@ -25,12 +25,15 @@ def native_imports(data, intent, video, user, pad):
     if user:
         descriptors.append((13, 12))
     if pad:
-        descriptors.extend([(9, 8), (7, 6), (3, 2)])
+        descriptors.extend([(9, 8), (7, 6), (3, 2), (14, 13), (15, 14), (16, 15)])
     for i, (module, library_id) in enumerate(descriptors):
         base = dynamic + 48 * i
         assert all(struct.unpack_from("<Q", data, base + j * 16)[0] == 1 for j in range(3))
         offset, = struct.unpack_from("<Q", data, base + 24)
         struct.pack_into("<QQ", data, base + 16, 0x61000045, module << 48 | 0x101 << 32 | offset)
+        # SaveDataDialog uses different module and library names.
+        if module == 16:
+            offset, = struct.unpack_from("<Q", data, base + 40)
         struct.pack_into("<QQ", data, base + 32, 0x61000049, library_id << 48 | 1 << 32 | offset)
     for symbol, nid in ((b"FirstImportXXXX", b"bzQExy189ZI#D#E"),
                         (b"ExitHandlerXXXX", b"8G2LB+A3rzg#D#E"),
@@ -57,7 +60,10 @@ def native_imports(data, intent, video, user, pad):
                         (b"ThreadStackSize", b"UTXzJbWhhTE#C#D"),
                         (b"ThreadCreateXXX", b"6UgtwV+0zb4#C#D"),
                         (b"ThreadDestroyXX", b"62KCwEMmzcM#C#D"),
-                        (b"StringCopyXXXXX", b"SfQIZcqvvms#D#E")):
+                        (b"StringCopyXXXXX", b"SfQIZcqvvms#D#E"),
+                        (b"SaveDataInitXXX", b"TywrFKCoLGY#N#O"),
+                        (b"CommonInitXXXXX", b"uoUpLGNkygk#O#P"),
+                        (b"SaveDialogInitX", b"s9e3+YpRnzw#P#Q")):
         data = data.replace(symbol, nid)
     return data
 
@@ -112,7 +118,10 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
         if pad:
             deps += ("libSceSysmodule.prx", "libSceSysmodule", "spare6",
                      "libSceNgs2.prx", "libSceNgs2", "spare7",
-                     "libkernel.prx", "libkernel", "spare8")
+                     "libkernel.prx", "libkernel", "spare8",
+                     "libSceSaveData.native.prx", "libSceSaveData_native", "spare9",
+                     "libSceCommonDialog.prx", "libSceCommonDialog", "spare10",
+                     "libSceSaveDataDialog.native.prx", "libSceSaveDataDialog", "libSceSaveDataDialog.native")
         for dep in deps:
             library(root, llvm, dep, ".text\nret")
         flags = ["--no-as-needed", *deps]
@@ -642,6 +651,33 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov $160, %edi
             .org 0xc20, 0x90
             call SysmoduleLoadXX@PLT
+            test %eax, %eax
+            jne fail
+            mov $0x62000fa0, %edi
+            .org 0xc40, 0x90
+            call InitialUserXXXX@PLT
+            test %eax, %eax
+            jne fail
+            cmpl $1, 0x62000fa0
+            jne fail
+            xor %edi, %edi
+            .org 0xc70, 0x90
+            call SaveDataInitXXX@PLT
+            test %eax, %eax
+            jne fail
+            .org 0xc90, 0x90
+            call CommonInitXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            .org 0xcb0, 0x90
+            call SaveDialogInitX@PLT
+            test %eax, %eax
+            jne fail
+            mov $0x62000fc0, %edi
+            xor %esi, %esi
+            mov $32, %edx
+            .org 0xcd0, 0x90
+            call FillServiceXXXX@PLT
         .endif
         .endif
         .endif
