@@ -57,11 +57,15 @@ def checksum(data):
 def check_headless(path):
     # Build an independent snapshot before any Metal or Unicorn availability checks.
     base = 0x100001000
-    image = (Path(directory) / "drawA.bin").read_bytes()
+    commands = [0xc0057600, 0, 0xff3c2814, 1, 0x2000, 1, 1, 0xc0012d00, 3, 2,
+                0xc0064900, 7, 0, 0, 0, 0, 0, 0]
+    vertex = [0x01030000, 0x01030100, 0x01030001]
+    fragment = [0x7e0002ff, 0x3f800000, 0x020f0100]
+    texture = bytes([220, 40, 60, 128, 20, 240, 60, 128, 20, 40, 220, 128, 255, 255, 255, 255])
     data = bytearray(struct.pack("<4s4IQI", b"PS5S", 1, 1, 1, 1, base + 64, 1))
-    for start, words in [(256, 18), (340, 3), (328, 3)]:
-        data += struct.pack("<QI", base + start, words) + image[start:start + words * 4]
-    data += struct.pack("<QI", base + 4096, 16) + image[4096:4112]
+    for start, words in [(256, commands), (340, vertex), (328, fragment)]:
+        data += struct.pack(f"<QI{len(words)}I", base + start, len(words), *words)
+    data += struct.pack("<QI", base + 4096, len(texture)) + texture
     path.write_bytes(checksum(data))
     diagnose(path, queue_id=1, sequence=1, submit_pc=base + 64, fence=7)
 
