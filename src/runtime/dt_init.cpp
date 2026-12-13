@@ -304,6 +304,30 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (call.length == services::Ngs2::sampler_id) returned_sampler = services::Ngs2::sampler_handle;
             else returned_submixer = services::Ngs2::submixer_handle;
             break;
+        case Service::rack_info:
+            if (!run(services::ngs2_rack_info_binding, [&](const auto& args) {
+                if (args.rsi != call.output || args.rdx != call.length)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.rack_info(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            returned_info = true;
+            break;
+        case Service::voice_handle:
+            if (!run(services::ngs2_voice_handle_binding, [&](const auto& args) {
+                if (args.rsi != call.source || args.rdx != call.output)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.voice_handle(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            ++looked_up;
+            break;
+        case Service::voice_control:
+            if (!run(services::ngs2_voice_control_binding, [&](const auto& args) {
+                if (args.rdi != call.source || args.rsi != call.output)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.voice_control(engine.memory(), args.rdi, args.rsi);
+            })) return event;
+            ++configured;
+            break;
         default: throw std::runtime_error("unsupported_platform_service");
         }
     }

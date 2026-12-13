@@ -110,6 +110,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     prep.check();
     const auto through = [&] {
         switch (mode) {
+        case LiveMode::rack_info: return Through::rack_info;
+        case LiveMode::voice: return Through::voice;
+        case LiveMode::control: return Through::control;
+        case LiveMode::prepare_voices: case LiveMode::voices: return Through::voices;
         case LiveMode::mix_copy: return Through::mix_copy;
         case LiveMode::mix_query: return Through::mix_query;
         case LiveMode::mix_allocate: return Through::mix_allocate;
@@ -151,7 +155,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool mix_query = through >= Through::mix_query;
     const bool mix_alloc = through >= Through::mix_allocate;
     const bool mix_create = through >= Through::mix_create;
-    const unsigned extra = pad + initial + opened + info + copy + module + query + create + sampler + sampler_create;
+    const bool rack_info = through >= Through::rack_info;
+    const bool voice = through >= Through::voice;
+    const bool control = through >= Through::control;
+    const bool voices = through >= Through::voices;
+    const unsigned extra = pad + initial + opened + info + copy + module + query + create +
+                           sampler + sampler_create + rack_info + voice + control;
     const bool user = through >= Through::user_service;
     const bool video = through >= Through::video_out;
     const bool intent = through >= Through::game_intent;
@@ -360,6 +369,19 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                         activate(Through::sampler_create, 0x22527c8, "cLV4aiT9JpA#G#H"), image.bias + 0x16b8a,
                         audio_sp, image.bias + 0x2272510, inner_frame - 72, services::Ngs2::submixer_id,
                         inner_frame - 272});
+                    if (rack_info) calls.push_back({Service::rack_info,
+                        activate(Through::rack_info, 0x22527d0, "M4LYATRhRUE#G#H"), image.bias + 0x16bba,
+                        audio_sp, inner_frame - 504, 0, 232});
+                    if (voice) {
+                        const auto lookup = activate(Through::voice, 0x22527d8, "MwmHz8pAdAo#G#H");
+                        const auto setup = control ? activate(Through::control, 0x2252800, "uu94irFOGpA#G#H") : 0;
+                        for (uint64_t i = 0; i < (voices ? 5 : 1); ++i) {
+                            calls.push_back({Service::voice_handle, lookup, image.bias + 0x16bff,
+                                             audio_sp, image.bias + 0x2272548 + 8 * i, i});
+                            if (control) calls.push_back({Service::voice_control, setup, image.bias + 0x172be,
+                                audio_sp - 64, inner_frame - 792, 0x2000 + i});
+                        }
+                    }
                 }
             }
         }
@@ -380,6 +402,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         expected.front() = expected.size();
         report.verified = result.dt_init_returned && result.main_entered &&
             result.constructors_returned == startup.dt_init->targets.size() &&
+            result.rack_info_returned == rack_info && result.voice_returns == (voices ? 5u : unsigned(voice)) &&
+            result.voice_controls == (voices ? 5u : unsigned(control)) &&
             result.submixer_queried == mix_query && result.submixer_handle.has_value() == mix_create &&
             result.sampler_queried == sampler && result.sampler_handle.has_value() == sampler_create &&
             result.allocation.has_value() == allocate && result.ngs2_handle.has_value() == create &&
@@ -389,7 +413,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             result.pad_handle.has_value() == opened &&
             result.game_intent_returned == intent && result.user_service_priority.has_value() == user &&
             result.main_services == unsigned(2 + intent + 2 * video + user + startup.main_call->calls.size()) &&
-            result.reason == ((query && !allocate) || (sampler && !sampler_alloc) || (sampler_create && !mix_create) ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
+            result.reason == ((query && !allocate) || (sampler && !sampler_alloc) || (sampler_create && !mix_create) || control ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
             regs.rip == trap->first + 1 && result.video_out_handle.has_value() == video &&
             engine->memory().read(frame - 48, params) == cpu::CopyResult::ok && params == expected;
         if (report.verified && intent) {
@@ -430,7 +454,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             }
             if (copy) {
                 std::array<uint8_t, 152> source{}, destination{};
-                report.verified = report.verified && regs.rsp == inner_frame - 752 - 8 - (sampler_create && !mix ? 32 : 0) &&
+                report.verified = report.verified && regs.rsp == inner_frame - 752 - 8 - (sampler_create && !mix ? 32 : voice && !control ? 64 : 0) &&
                     engine->memory().read(inner_frame + 512, source) == cpu::CopyResult::ok &&
                     engine->memory().read(bias + 0x2272600, destination) == cpu::CopyResult::ok &&
                     destination == source;
@@ -461,7 +485,35 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                             engine->memory().read(inner_frame - 72, context) == cpu::CopyResult::ok &&
                             std::bit_cast<std::array<uint64_t, 7>>(context) == layout;
                     }
-                    if (mix_create) {
+                    if (rack_info) {
+                        report.verified = report.verified && result.submixer_handle == 3 &&
+                            word(inner_frame - 504 + 164, 5) && word(inner_frame - 504 + 148, 8192);
+                        for (uint64_t i = 0; i < result.voice_returns; ++i) {
+                            std::array<uint8_t, 8> data{};
+                            report.verified = report.verified &&
+                                engine->memory().read(bias + 0x2272548 + 8 * i, data) == cpu::CopyResult::ok &&
+                                std::bit_cast<uint64_t>(data) == 0x2000 + i;
+                        }
+                        if (voices) {
+                            report.verified = report.verified && regs.rdi == 8193 && !regs.rsi &&
+                                regs.rdx == inner_frame - 72 && result.slot == bias + 0x22527c0 &&
+                                services::ngs2_rack_query_binding(*trap->second, trap->first) &&
+                                result.target == "0eFLVCfWVds#G#H" && result.return_pc == bias + 0x16c7c;
+                        } else if (voice && !control) {
+                            std::array<uint8_t, 16> data{};
+                            constexpr std::array<uint32_t, 4> words{16, 0x20000000, 2, 0};
+                            report.verified = report.verified && regs.rdi == 0x2000 && regs.rsi == inner_frame - 792 &&
+                                engine->memory().read(regs.rsi, data) == cpu::CopyResult::ok &&
+                                std::bit_cast<std::array<uint32_t, 4>>(data) == words &&
+                                result.slot == bias + 0x2252800 && trap->second->required.module == "libSceNgs2.prx" &&
+                                result.target == "uu94irFOGpA#G#H" && result.return_pc == bias + 0x172be;
+                        } else {
+                            report.verified = report.verified && regs.rdi == 3 && regs.rsi == unsigned(control) &&
+                                regs.rdx == bias + 0x2272548 + 8 * unsigned(control) &&
+                                result.slot == bias + 0x22527d8 && trap->second->required.module == "libSceNgs2.prx" &&
+                                result.target == "MwmHz8pAdAo#G#H" && result.return_pc == bias + 0x16bff;
+                        }
+                    } else if (mix_create) {
                         report.verified = report.verified && result.submixer_handle == 3 && regs.rdi == 3 &&
                             regs.rsi == inner_frame - 504 && regs.rdx == 232 && result.slot == bias + 0x22527d0 &&
                             trap->second->required.module == "libSceNgs2.prx" &&
@@ -652,9 +704,11 @@ LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limit
                                                  LiveMode::sampler_create};
             constexpr std::array mix_steps{LiveMode::mix_copy, LiveMode::mix_query,
                                            LiveMode::mix_allocate, LiveMode::mix_create};
+            constexpr std::array voice_steps{LiveMode::rack_info, LiveMode::voice, LiveMode::control, LiveMode::voices};
             std::span<const LiveMode> stages{&mode, 1};
             for (std::span<const LiveMode> group : {std::span<const LiveMode>(sampler_steps),
-                                                    std::span<const LiveMode>(mix_steps)}) {
+                                                    std::span<const LiveMode>(mix_steps),
+                                                    std::span<const LiveMode>(voice_steps)}) {
                 auto step = std::ranges::find(group, mode);
                 if (step != group.end()) stages = group.first(step - group.begin() + 1);
             }

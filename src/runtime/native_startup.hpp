@@ -37,7 +37,7 @@ struct VideoOutCall {
 struct UserServiceCall {
     uint64_t trap_pc, return_pc, rsp;
 };
-enum class Service { pad_init, initial_user, pad_open, pad_info, copy, sysmodule, ngs2_query, allocate, ngs2_create, rack_query, rack_create };
+enum class Service { pad_init, initial_user, pad_open, pad_info, copy, sysmodule, ngs2_query, allocate, ngs2_create, rack_query, rack_create, rack_info, voice_handle, voice_control };
 struct PlatformCall {
     Service service;
     uint64_t trap_pc, return_pc, rsp, output;

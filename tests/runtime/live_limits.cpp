@@ -62,7 +62,8 @@ int main() {
                       LiveMode::prepare_module, LiveMode::sysmodule, LiveMode::prepare_query, LiveMode::ngs2_query,
                       LiveMode::prepare_allocate, LiveMode::allocate, LiveMode::prepare_create, LiveMode::ngs2_create,
                       LiveMode::prepare_sampler, LiveMode::sampler_query, LiveMode::sampler_allocate, LiveMode::sampler_create,
-                      LiveMode::prepare_mix, LiveMode::mix_copy, LiveMode::mix_query, LiveMode::mix_allocate, LiveMode::mix_create}) {
+                      LiveMode::prepare_mix, LiveMode::mix_copy, LiveMode::mix_query, LiveMode::mix_allocate, LiveMode::mix_create,
+                      LiveMode::prepare_voices, LiveMode::rack_info, LiveMode::voice, LiveMode::control, LiveMode::voices}) {
         for (bool expired : {false, true}) {
             Limits limits;
             if (expired) limits.timeout = std::chrono::milliseconds::zero();

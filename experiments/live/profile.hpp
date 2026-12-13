@@ -25,7 +25,7 @@ inline constexpr uint64_t user_trap = video_trap + 2;
 // Each extension includes all earlier startup imports.
 enum class Through { first_call, callbacks, constructors, game_intent, video_out, user_service, pad_init, initial_user, pad_open, pad_info, copy, sysmodule, ngs2_query, allocate, ngs2_create,
                      sampler_query, sampler_allocate, sampler_create,
-                     mix_copy, mix_query, mix_allocate, mix_create };
+                     mix_copy, mix_query, mix_allocate, mix_create, rack_info, voice, control, voices };
 
 // Only for the existing 0x209, module 257/library 1 dependencies below.
 // Unlisted functions stay on the deferred diagnostic path.
@@ -61,6 +61,12 @@ inline constexpr std::array adapters{
             user_trap + 20, services::ngs2_rack_query_binding},
     Adapter{Through::sampler_create, "libSceNgs2", services::ngs2_rack_create_nid,
             user_trap + 22, services::ngs2_rack_create_binding},
+    Adapter{Through::rack_info, "libSceNgs2", services::ngs2_rack_info_nid,
+            user_trap + 24, services::ngs2_rack_info_binding},
+    Adapter{Through::voice, "libSceNgs2", services::ngs2_voice_handle_nid,
+            user_trap + 26, services::ngs2_voice_handle_binding},
+    Adapter{Through::control, "libSceNgs2", services::ngs2_voice_control_nid,
+            user_trap + 28, services::ngs2_voice_control_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {
