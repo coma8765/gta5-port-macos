@@ -425,6 +425,9 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
             for (auto pc : {0x192306, 0x19231f, 0x192338})
                 calls.push_back({Service::deallocate, free_trap, bias + pc, frame - 792, 0});
         }
+        if (through >= Through::texture_layout)
+            calls.push_back({Service::fill, service_base + 2, bias + 0x47fb3, frame - 1656,
+                             frame - 1280, 0, 848});
     }
 }
 
@@ -521,6 +524,10 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::texture_layout:
+        return next("libkernel.prx", "B+vc2AO2Zrc#C#D", 0x2252770, 0x1a105, frame - 360) &&
+               r.rdi == 28 * 65536 && r.rsi == 65536 && r.rdx == 12 && r.rcx == frame - 280 &&
+               result.allocation == pixel_address;
     case Through::image_release:
         return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x47fb3, frame - 1656) &&
                r.rdi == frame - 1280 && !r.rsi && r.rdx == 848 &&
