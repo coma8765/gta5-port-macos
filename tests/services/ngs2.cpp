@@ -415,7 +415,34 @@ void create_checks() {
     for (size_t i = 0; i < producers.size(); ++i)
         check(system.voice_destination(producers[i]) == destinations[i]);
     check(patch_first() == 0 && system.voice_destination(0x2000) == 0x4002);
+    constexpr std::array<uint32_t, 3> master_channels{2, 1, 2};
+    for (size_t i = 0; i < master_channels.size(); ++i) {
+        const uint64_t handle = 0x4000 + i;
+        auto send = [&] { return system.voice_control(mem, handle, command); };
+        auto start = [&] { return system.voice_run(mem, handle, event, 1); };
+        put(command, uint64_t{0x30000005} << 32 | 16);
+        put(command + 8, i);
+        fails("unsupported_ngs2_master_output", send);
+        put(command, uint64_t{0x30000000} << 32 | 16);
+        put(command + 8, 3);
+        fails("unsupported_ngs2_master_setup", send);
+        check(system.mastering_channels(i) == 0);
+        put(command + 8, master_channels[i]);
+        check(send() == 0 && system.mastering_channels(i) == master_channels[i]);
+        fails("ngs2_voice_not_configured", start);
+        put(command, uint64_t{0x30000005} << 32 | 16);
+        put(command + 8, i + 1);
+        fails("unsupported_ngs2_master_output", send);
+        put(command + 8, uint64_t{1} << 32 | i);
+        fails("unsupported_ngs2_voice_command", send);
+        check(!system.mastering_output(i) && !system.voice_playing(handle));
+        put(command + 8, i);
+        const auto before_master = mem.bytes;
+        check(send() == 0 && system.mastering_output(i) == i);
+        check(start() == 0 && system.voice_playing(handle) && mem.bytes == before_master);
+    }
     Ngs2 fresh;
+    check(!fresh.mastering_output(0) && fresh.mastering_channels(1) == 0 && !fresh.voice_playing(0x4000));
     check(!fresh.voice_destination(0x2000));
     check(!fresh.lookup_rack(5));
     check(!fresh.voice_playing(0x3000));
