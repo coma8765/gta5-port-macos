@@ -74,7 +74,9 @@ def native_imports(data, intent, video, user, pad):
                         (b"UdsRegisterXXXX", b"tpFJ8LIKvPw#F#G"),
                         (b"ProtectDataXXXX", b"vSMAm3cxYTY#C#D"),
                         (b"AgcInitXXXXXXXX", b"23LRUSvYu1M#B#C"),
-                        (b"AgcNextXXXXXXXX", b"2JtWUUiYBXs#B#C")):
+                        (b"AgcNextXXXXXXXX", b"2JtWUUiYBXs#B#C"),
+                        (b"AgcInternalXXXX", b"wRbq6ZjNop4#B#C"),
+                        (b"AgcTrinityXXXXX", b"BfBDZGbti7A#B#C")):
         data = data.replace(symbol, nid)
     return data
 
@@ -811,6 +813,35 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov $13, %edi
             .org 0xff8, 0x90
             call AgcNextXXXXXXXX@PLT
+            cmp $0x51000000, %rax
+            jne fail
+            cmpl $137, 56(%rax)
+            jne fail
+            mov 48(%rax), %rcx
+            cmpl $0xe24f806d, (%rcx)
+            jne fail
+            mov $13, %edi
+            .org 0x1040, 0x90
+            call AgcInternalXXXX@PLT
+            cmp $0x51200000, %rax
+            jne fail
+            cmpl $24, 56(%rax)
+            jne fail
+            mov 48(%rax), %rcx
+            cmpl $0x6ac156ef, 96(%rcx)
+            jne fail
+            mov $0x62001740, %edi
+            .org 0x1080, 0x90
+            call AgcTrinityXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            cmpb $0, 0x62001740
+            jne fail
+            mov $0x62001760, %edi
+            xor %esi, %esi
+            mov $32, %edx
+            .org 0x10b0, 0x90
+            call FillServiceXXXX@PLT
         .endif
         .endif
         .endif
