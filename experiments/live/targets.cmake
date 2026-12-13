@@ -1,5 +1,5 @@
 if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
-    foreach(service IN ITEMS pad user_service memory sysmodule ngs2 heap threads strings dialogs mount format save_stat uds registration protection agc direct_memory label)
+    foreach(service IN ITEMS pad user_service memory sysmodule ngs2 heap threads strings dialogs mount format save_stat uds registration protection agc direct_memory label driver_state)
         add_executable(${service}_test tests/services/${service}.cpp)
         target_link_libraries(${service}_test PRIVATE ps5_runtime)
         add_test(NAME services.${service} COMMAND ${service}_test)

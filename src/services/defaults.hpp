@@ -78,13 +78,29 @@ private:
                     throw "invalid measured AGC record";
                 result.records[index] = {r.key, r.location, 0};
                 header.counts[bank] += r.requested;
-                result.slots[index] = end(base, segment) - (known[segment] - used) * sizeof(Pair);
+                const size_t extra = base == internal_base && bank == 3 ? 1 : 0;
+                result.slots[index] = end(base, segment) - (known[segment] + extra - used) * sizeof(Pair);
                 used += r.known;
             }
         }
         if (index != N || result.used != known) throw "incomplete measured AGC table";
         return result;
     }
+
+    // The probe reports only the first two pairs of internal bank 3 slot 2.
+    // Model the third with the GE_USER_VGPR_EN reset value. Keep this
+    // separate from the measured header and require the exact layout.
+    // https://github.com/OpenAGC/OpenAGC/blob/3c7e8072f0d7684e930454794fd5c02056946d73/src/register_defaults_v11.c#L1375-L1379
+    // https://github.com/torvalds/linux/blob/v6.15/drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_3_0_default.h#L3595
+    static constexpr auto internal_bank = [] {
+        constexpr auto last = agc_measured::internal_records.back();
+        static_assert(last.key == 0x929fd95d && last.location == 0x40c0b &&
+                      last.known == 2 && last.requested == 3 && last.first == 698);
+        std::array<Pair, 6> bank{};
+        for (size_t i = 0; i < 5; ++i) bank[i] = agc_measured::pairs[695 + i];
+        bank.back() = Pair{0x262, 0};
+        return bank;
+    }();
 
     static void visit(bool internal, auto block) {
         static constexpr auto external = build(public_base, agc_measured::public_records,
@@ -100,6 +116,10 @@ private:
             block(layout.header.records, bytes(layout.records));
             block(base + 4096, bytes(layout.slots));
             for (size_t i = 0; i < layout.used.size(); ++i) {
+                if (internal && i == 3) {
+                    block(end(base, i) - sizeof(internal_bank), bytes(internal_bank));
+                    continue;
+                }
                 const auto size = layout.used[i] * sizeof(Pair);
                 if (size) block(end(base, i) - size,
                                 bytes(agc_measured::pairs).subspan(layout.first[i] * sizeof(Pair), size));

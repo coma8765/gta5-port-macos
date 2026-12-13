@@ -41,7 +41,7 @@ enum class Service { pad_init, initial_user, pad_open, pad_info, copy, sysmodule
                      attr_init, attr_stack, thread_create, attr_destroy, fill, strlcpy, save_data, common_dialog, save_dialog,
                      save_mount, format, save_stat, save_unmount,
                      uds_initialize, uds_context, uds_handle, uds_register, protect_data, agc_init, agc_defaults, agc_internal, agc_trinity, registration_query,
-                     direct_allocate, direct_label, direct_map };
+                     direct_allocate, direct_label, direct_map, default_owner, max_name_length };
 struct PlatformCall {
     Service service;
     uint64_t trap_pc, return_pc, rsp, output;

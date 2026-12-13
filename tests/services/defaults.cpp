@@ -77,7 +77,11 @@ void inspect(cpu::Engine& engine, bool internal, const auto& records,
                         read<uint32_t>(memory, data + 8 * i + 4) == pair.value, "register pair");
             }
             if (r.known < r.requested || slot + 1 == lengths[bank]) {
-                const auto end = data + 8 * r.known;
+                auto end = data + 8 * r.known;
+                if (internal && r.key == 0x929fd95d) {
+                    require(read<uint64_t>(memory, end) == 0x262, "modeled GE_USER_VGPR_EN");
+                    end += 8;
+                }
                 std::array<uint8_t, 8> bytes{};
                 require(end % 0x4000 == 0 && memory.read(end - 4, bytes) == cpu::CopyResult::unmapped,
                         "defaults prefix ends inside mapped memory");

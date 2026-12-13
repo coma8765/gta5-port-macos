@@ -6,6 +6,7 @@
 #include "services/protection.hpp"
 #include "services/defaults.hpp"
 #include "services/registration.hpp"
+#include "services/driver_state.hpp"
 #include "services/label.hpp"
 #include "services/memory.hpp"
 #include "services/ngs2.hpp"
@@ -49,7 +50,7 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
     };
     auto plt = ret + displacement(call);
     if (thunk) {
-        // Only the driver query may pass through the pinned tail jump.
+        // Only driver queries may pass through the pinned tail jump.
         if (plt != thunk || thunk < init.text_begin || thunk > init.text_end - 5) return false;
         engine.read(thunk, call);
         if (call[0] != 0xe9) return false;
@@ -230,7 +231,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (!returned_user_service) throw std::runtime_error("invalid_platform_setup");
         auto run = [&](auto matches, auto invoke) {
             return platform_call(call, matches, invoke, "invalid_platform_call", "invalid_platform_return",
-                                 call.service == Service::registration_query ? call.options : 0);
+                                 (call.service == Service::registration_query || call.service == Service::default_owner ||
+                                  call.service == Service::max_name_length) ? call.options : 0);
         };
         switch (call.service) {
         case Service::pad_init:
@@ -544,6 +546,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     });
             })) return event;
             break;
+        case Service::default_owner:
+        case Service::max_name_length: {
+            const bool owner = call.service == Service::default_owner;
+            if (!run(owner ? services::default_owner_binding : services::max_name_length_binding,
+                     [&](const auto& args) {
+                if (!agc.initialized() || args.rdi != call.output || !call.options)
+                    throw std::runtime_error("invalid_driver_query");
+                return owner ? services::default_owner(engine.memory(), args.rdi)
+                             : services::max_name_length(engine.memory(), args.rdi);
+            })) return event;
+            break;
+        }
         default: throw std::runtime_error("unsupported_platform_service");
         }
     }

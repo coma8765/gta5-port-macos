@@ -113,6 +113,32 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
     if (through >= Through::direct_map)
         calls.push_back({Service::direct_map, activate(Through::direct_map, 0x2252780, "NcaWUxfMNIQ#C#D"),
                          bias + 0x1a173, allocation - 136, allocation - 64, 65536, 4194304, allocation - 48});
+
+    const auto command = graphics + 72;
+    if (through >= Through::first_clear)
+        calls.push_back({Service::fill, service_base + 2, bias + 0x1b416, frame - 1192, frame - 1032, 0, 96});
+    if (through >= Through::first_copy)
+        calls.push_back({Service::copy, user_trap + 10, bias + 0x1b432, frame - 1192, command + 1152, frame - 1032, 96});
+    if (through >= Through::second_clear)
+        calls.push_back({Service::fill, service_base + 2, bias + 0x1b445, frame - 1192, frame - 1128, 0, 96});
+    if (through >= Through::second_copy)
+        calls.push_back({Service::copy, user_trap + 10, bias + 0x1b464, frame - 1192, command + 1056, frame - 1128, 96});
+    const auto local = ((frame - 1240) & ~uint64_t{31}) - 64;
+    if (through >= Through::default_owner)
+        calls.push_back({Service::default_owner, activate(Through::default_owner, 0x2252a78, "F0ZXt5q0ZTA#A#B"),
+                         bias + 0x30fd4, frame - 1192, frame - 996, 0, 0, bias + 0x22ae0});
+    if (through >= Through::max_name_length)
+        calls.push_back({Service::max_name_length, activate(Through::max_name_length, 0x2252a88, "uJziRsODk1c#A#B"),
+                         bias + 0x2feff, local - 8, local + 28, 0, 0, bias + 0x22a60});
+    if (through >= Through::sync_allocate)
+        calls.push_back({Service::direct_allocate, user_trap + 76, bias + 0x1a105, allocation - 136,
+                         allocation - 56, 65536, 65536});
+    if (through >= Through::sync_label)
+        calls.push_back({Service::direct_label, user_trap + 78, bias + 0x1a14f, allocation - 136,
+                         allocation - 48, bias + 0x21f1df1, 32});
+    if (through >= Through::sync_map)
+        calls.push_back({Service::direct_map, user_trap + 80, bias + 0x1a173, allocation - 136,
+                         allocation - 64, 65536, 65536, allocation - 48});
 }
 
 inline bool verify_records(cpu::Engine& engine, const Result& result, Through through,
@@ -155,8 +181,46 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
         !read(bias + 0x226eb90, std::array<uint32_t, 2>{0x202, 0x00cc0010})) return false;
     if (through >= Through::agc_internal &&
         !read(bias + 0x226f270, std::array<uint32_t, 2>{0x216, UINT32_MAX})) return false;
+    if (through >= Through::agc_internal && !read(bias + 0x226f340, uint64_t{0x262})) return false;
     if (result.agc_initialized != (through >= Through::agc_init)) return false;
+    const auto command = graphics + 72;
+    const auto local = ((frame - 1240) & ~uint64_t{31}) - 64;
+    if (through >= Through::direct_map && !engine.gpu_readable(services::DirectMemory::base, 4194304)) return false;
+    if (through >= Through::first_copy && !read(command + 1152, std::array<uint8_t, 96>{})) return false;
+    if (through >= Through::second_copy && !read(command + 1056, std::array<uint8_t, 96>{})) return false;
     switch (through) {
+    case Through::first_clear:
+    case Through::second_clear: {
+        const bool first = through == Through::first_clear;
+        return next("libc.prx", "Q3VBxCXhUHs#D#E", 0x2252680, first ? 0x1b432 : 0x1b464, frame - 1192) &&
+               r.rdi == command + (first ? 1152 : 1056) && r.rsi == frame - (first ? 1032 : 1128) &&
+               r.rdx == 96 && read(r.rsi, std::array<uint8_t, 96>{});
+    }
+    case Through::first_copy:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x1b445, frame - 1192) &&
+               r.rdi == frame - 1128 && !r.rsi && r.rdx == 96;
+    case Through::second_copy:
+        return next("libSceAgcDriver.prx", "F0ZXt5q0ZTA#A#B", 0x2252a78, 0x30fd4, frame - 1192) &&
+               r.rdi == frame - 996;
+    case Through::default_owner:
+        return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x2feff, local - 8) &&
+               r.rdi == local + 28;
+    case Through::max_name_length:
+        return next("libkernel.prx", "B+vc2AO2Zrc#C#D", 0x2252770, 0x1a105, frame - 1064) &&
+               r.rdi == 65536 && r.rsi == 65536 && r.rdx == 12 && r.rcx == frame - 984;
+    case Through::sync_allocate:
+        return next("libc.prx", "xEszJVGpybs#D#E", 0x2252778, 0x1a14f, frame - 1064) &&
+               r.rdi == frame - 976 && r.rsi == 32 && r.rdx == bias + 0x21f1df1 &&
+               r.rcx == 1 && r.r8 == 64 && !(r.rax & 255) && read(frame - 984, uint64_t{4194304});
+    case Through::sync_label:
+        return next("libkernel.prx", "NcaWUxfMNIQ#C#D", 0x2252780, 0x1a173, frame - 1064) &&
+               r.rdi == frame - 992 && r.rsi == 65536 && r.rdx == 50 && !r.rcx && r.r8 == 4194304 &&
+               r.r9 == 65536 && read(r.rsp + 8, frame - 976) && read(r.rdi, uint64_t{});
+    case Through::sync_map:
+        return next("libSceAgcDriver.prx", "F0ZXt5q0ZTA#A#B", 0x2252a78, 0x31194, frame - 1192) &&
+               r.rdi == frame - 996 && read(bias + 0x2d76f98, uint64_t{0x52400000}) &&
+               read(0x52400000, uint64_t{2}) && engine.gpu_readable(0x52400000, 65536);
+
     case Through::direct_allocate:
         return next("libc.prx", "xEszJVGpybs#D#E", 0x2252778, 0x1a14f, frame - 1064) &&
                r.rdi == frame - 976 && r.rsi == 32 && r.rdx == bias + 0x21f1df1 &&
