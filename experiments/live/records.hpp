@@ -420,6 +420,11 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
             calls.push_back({Service::allocate, allocation_trap, bias + 0x16a235, frame - 2584,
                              0, 0, 800 * 540 * 4, 0, 16384});
         }
+        if (through >= Through::image_release) {
+            calls.push_back({Service::deallocate, free_trap, bias + 0x19326a, frame - 1992, image_workspace});
+            for (auto pc : {0x192306, 0x19231f, 0x192338})
+                calls.push_back({Service::deallocate, free_trap, bias + pc, frame - 792, 0});
+        }
     }
 }
 
@@ -516,6 +521,11 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::image_release:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x47fb3, frame - 1656) &&
+               r.rdi == frame - 1280 && !r.rsi && r.rdx == 848 &&
+               result.allocation == pixel_address && read(frame - 128, pixel_address) &&
+               read(frame - 132, uint32_t{800}) && read(frame - 136, uint32_t{540});
     case Through::image_pixels: {
         if (!next("libc.prx", "tIhsqj0qsFE#D#E", 0x2252698, 0x19326a, frame - 1992) ||
             r.rdi != image_workspace || result.allocation != pixel_address) return false;
