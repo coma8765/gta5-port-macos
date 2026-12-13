@@ -18,6 +18,7 @@
 #include "services/shader.hpp"
 #include "services/counter.hpp"
 #include "services/system_status.hpp"
+#include "services/thread_pad.hpp"
 #include "services/defaults.hpp"
 #include "services/registration.hpp"
 #include "services/driver_state.hpp"
@@ -153,6 +154,8 @@ inline constexpr std::array adapters{
             user_trap + 96, services::system_status_binding},
     Adapter{Through::operator_new, "libc", services::operator_new_nid,
             user_trap + 98, services::operator_new_binding},
+    Adapter{Through::thread_pad_construct, "libc", services::thread_pad_construct_nid,
+            user_trap + 100, services::thread_pad_construct_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

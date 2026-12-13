@@ -75,6 +75,7 @@ DEFERRED = {
     "--prepare-callback-allocation": 348,
     "--prepare-application-storage": 348,
     "--prepare-operator-new": 347,
+    "--prepare-thread-pad": 346,
 }
 
 
