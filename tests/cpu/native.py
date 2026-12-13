@@ -94,6 +94,7 @@ def native_imports(data, intent, video, user, pad):
                         (b"PadConstructXXX", b"dGYo9mE8K2A#D#E"),
                         (b"PadLaunchXXXXXX", b"xZqiZvmcp9k#D#E"),
                         (b"PadReleaseXXXXX", b"a-z7wxuYO2E#D#E"),
+                        (b"PadDestroyXXXXX", b"gjLRZgfb3i0#D#E"),
                         (b"HideSplashXXXXX", b"Vo5V8KAwCmk#J#K")):
         data = data.replace(symbol, nid)
     return data
@@ -1562,6 +1563,11 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             .org 0x2180, 0x90
             call PadLaunchXXXXXX@PLT
             movb $1, 0x62002ed0
+            mov $0x62002e80, %edi
+            cmpb $1, 24(%rdi)
+            jne fail
+            .org 0x21b0, 0x90
+            call PadDestroyXXXXX@PLT
             .org 0x2200, 0x90
             call HideSplashXXXXX@PLT
         .endif
@@ -1620,6 +1626,7 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
         child_entry:
             push %rsp
             mov %fs:0, %rax
+            mov %rax, 88(%rdi)
             .org 0x2930, 0x90
             call PadReleaseXXXXX@PLT
             movb $1, 0x62002ed1
