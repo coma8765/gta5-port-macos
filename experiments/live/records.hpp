@@ -21,6 +21,9 @@ inline constexpr uint64_t resource_table = 0x2272580 + 680;
 inline constexpr uint64_t resource_bytes = 256 * 7048;
 inline constexpr uint64_t second_table = resource_table + 1806212;
 
+inline constexpr uint64_t image_data = first_worker_data + 16 * 16;
+inline constexpr uint64_t image_workspace = image_data + 112896;
+inline constexpr uint64_t scanline_bytes = (800 * 4 + 1) * 540;
 inline constexpr uint64_t input_address = shader_code + 65536;
 
 inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t bias,
@@ -385,6 +388,12 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
             calls.push_back({Service::reallocate,
                              activate(Through::image_data, 0x22526c0, "Y7aJ1uydPMo#D#E"),
                              bias + 0x192e3f, frame - 1992, 0, 0, 112888});
+        if (through >= Through::image_workspace) {
+            calls.push_back({Service::copy, user_trap + 10, bias + 0x19411f, frame - 2056,
+                             image_data, bias + 0xb78800 + 62, 112888});
+            calls.push_back({Service::allocate, allocation_trap, bias + 0x16a235, frame - 6200,
+                             0, 0, scanline_bytes});
+        }
     }
 }
 
@@ -481,6 +490,11 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::image_workspace:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x199df5, frame - 8872) &&
+               r.rdi == frame - 8800 && !r.rsi && r.rdx == 19 &&
+               result.allocation == image_workspace && read(frame - 1888, uint32_t{112888}) &&
+               read(frame - 1856, uint32_t{scanline_bytes});
     case Through::image_data:
         return next("libc.prx", "Q3VBxCXhUHs#D#E", 0x2252680, 0x19411f, frame - 2056) &&
                result.allocation == first_worker_data + 16 * 16 && r.rdi == *result.allocation &&
