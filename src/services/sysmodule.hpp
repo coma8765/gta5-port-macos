@@ -7,6 +7,8 @@
 
 namespace ps5::services {
 inline constexpr auto sysmodule_load_nid = "g8cM39EUZ6o";
+// libSceSysmodule/ModuleTable.hpp:51,361 at AnyPS5 18251e626141b2f8d3b6e8459270738d8a61b1d1
+inline constexpr uint16_t save_dialog_module_id = 160;
 inline constexpr uint16_t ngs2_module_id = 0x000b;
 
 inline bool sysmodule_load_binding(const loader::Binding& binding, uint64_t trap) {
@@ -16,22 +18,25 @@ inline bool sysmodule_load_binding(const loader::Binding& binding, uint64_t trap
 
 // Public module ID and counted load semantics:
 // https://github.com/boykopovar/AnyPS5/blob/18251e626141b2f8d3b6e8459270738d8a61b1d1/docs/dev/debt/libSceSysmodule.md
-// Only register this model alongside the session's built-in NGS2 query service.
+// Only register this model alongside the session's built-in NGS2 and save dialog services.
 // A load enables access to that service until session teardown. It starts
 // neither a host audio device nor guest module constructors.
 class Sysmodule {
-    uint32_t ngs2_loads_{};
+    uint32_t ngs2_loads_{}, dialog_loads_{};
 
 public:
+    bool save_dialog_loaded() const { return dialog_loads_ != 0; }
     bool ngs2_loaded() const { return ngs2_loads_ != 0; }
     uint32_t ngs2_load_count() const { return ngs2_loads_; }
 
     uint32_t load(uint64_t id) {
         // Require the verified zero-extended public ID. Never truncate a
         // different or internal module ID to its low 16 bits.
-        if (id != ngs2_module_id) throw std::runtime_error("unsupported_sysmodule_id");
-        if (ngs2_loads_ == UINT32_MAX) throw std::runtime_error("sysmodule_load_limit");
-        ++ngs2_loads_;
+        if (id != ngs2_module_id && id != save_dialog_module_id)
+            throw std::runtime_error("unsupported_sysmodule_id");
+        auto& count = id == ngs2_module_id ? ngs2_loads_ : dialog_loads_;
+        if (count == UINT32_MAX) throw std::runtime_error("sysmodule_load_limit");
+        ++count;
         return 0;
     }
 };

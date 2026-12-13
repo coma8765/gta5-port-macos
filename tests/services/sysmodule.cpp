@@ -62,6 +62,9 @@ int main() {
     require(!other.ngs2_loaded(), "module leaked across sessions");
     reject_unknown(session);
     require(session.load(11) == 0 && session.ngs2_load_count() == 2, "repeated load");
+    require(!session.save_dialog_loaded() && !session.load(160) && session.save_dialog_loaded() &&
+            !other.save_dialog_loaded() && session.ngs2_load_count() == 2, "dialog module isolation");
     session = Sysmodule{};
+    require(!session.save_dialog_loaded(), "dialog retained after restart");
     require(!session.ngs2_loaded() && !session.ngs2_load_count(), "restart retained module");
 }

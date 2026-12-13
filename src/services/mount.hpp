@@ -45,10 +45,9 @@ struct SaveMount {
             throw std::runtime_error("save_mount_unreadable");
         static_assert(std::endian::native == std::endian::little);
         const auto fields = std::bit_cast<std::array<uint64_t, 10>>(bytes);
-        // User 1, no requested blocks, read-only mode, resource -1.
-        // +48 is reserved in the reference. Accept only the observed value.
+        // User 1, 48 requested blocks, read-only mode, resource -1.
         const auto name = fields[1];
-        if (!name || fields != std::array<uint64_t, 10>{1, name, 0, 0, 1, UINT32_MAX, 48, 0, 0, 0})
+        if (!name || fields != std::array<uint64_t, 10>{1, name, 48, 0, 1, UINT32_MAX, 0, 0, 0, 0})
             throw std::runtime_error("unsupported_save_mount");
         std::array<uint8_t, 32> directory{};
         if (memory.read(name, directory) != cpu::CopyResult::ok)

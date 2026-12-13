@@ -61,6 +61,10 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         result.reverb_queried = session.reverb_queried();
         result.reverb_handle = session.reverb_handle();
         result.rack_info_returned = session.rack_info_returned();
+        result.save_data_initialized = session.save_data_initialized();
+        result.common_initialized = session.common_initialized();
+        result.save_dialog_initialized = session.save_dialog_initialized();
+        result.save_dialog_loaded = session.save_dialog_loaded();
         result.play_events = session.play_events();
         result.thread_status = session.thread_status();
         result.voice_playing = session.voice_playing();
