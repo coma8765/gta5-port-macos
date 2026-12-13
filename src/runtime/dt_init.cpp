@@ -441,6 +441,31 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             missing_point = formatted_address = 0;
             break;
+        case Service::uds_initialize:
+            if (!run(services::uds_initialize_binding, [&](const auto& args) {
+                if (!modules.uds_loaded() || args.rdi != call.output)
+                    throw std::runtime_error("invalid_uds_setup");
+                return uds.initialize(engine.memory(), args.rdi);
+            })) return event;
+            break;
+        case Service::uds_context:
+            if (!run(services::uds_create_context_binding, [&](const auto& args) {
+                if (args.rdi != call.output || !returned_user || args.rsi != *returned_user)
+                    throw std::runtime_error("invalid_platform_call");
+                return uds.create_context(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx);
+            })) return event;
+            break;
+        case Service::uds_handle:
+            if (!run(services::uds_create_handle_binding, [&](const auto& args) {
+                if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                return uds.create_handle(engine.memory(), args.rdi);
+            })) return event;
+            break;
+        case Service::uds_register:
+            if (!run(services::uds_register_context_binding, [&](const auto& args) {
+                return uds.register_context(args.rdi, args.rsi, args.rdx);
+            })) return event;
+            break;
         default: throw std::runtime_error("unsupported_platform_service");
         }
     }

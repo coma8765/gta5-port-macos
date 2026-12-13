@@ -27,6 +27,7 @@ struct Result {
     bool rack_info_returned{};
     bool voice_playing{};
     std::optional<uint32_t> thread_status;
+    bool uds_registered{};
     bool save_data_initialized{}, common_initialized{}, save_dialog_initialized{}, save_dialog_loaded{};
     unsigned play_events{};
     unsigned voice_returns{}, voice_controls{};

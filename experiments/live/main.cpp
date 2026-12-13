@@ -89,6 +89,7 @@ void print(const ps5::runtime::LiveReport& report) {
               << R"(,"common_initialized":)" << r.common_initialized
               << R"(,"save_dialog_initialized":)" << r.save_dialog_initialized
               << R"(,"save_dialog_loaded":)" << r.save_dialog_loaded
+              << R"(,"uds_registered":)" << r.uds_registered
               << R"(,"play_events":)" << r.play_events
               << R"(,"main_services":)" << r.main_services
               << R"(,"verified":)" << report.verified
@@ -212,6 +213,15 @@ int main(int argc, char** argv) {
         {"--execute-format", LiveMode::format},
         {"--execute-save-stat", LiveMode::save_stat},
         {"--execute-missing", LiveMode::save_unmount},
+        {"--prepare-universal", LiveMode::prepare_universal},
+        {"--execute-uds-module", LiveMode::uds_module},
+        {"--execute-uds-zero", LiveMode::uds_zero},
+        {"--execute-uds-initialize", LiveMode::uds_initialize},
+        {"--execute-universal", LiveMode::uds_user},
+        {"--prepare-registration", LiveMode::prepare_registration},
+        {"--execute-uds-context", LiveMode::uds_context},
+        {"--execute-uds-handle", LiveMode::uds_handle},
+        {"--execute-registration", LiveMode::uds_register},
     };
     const auto option = std::ranges::find(options, flag, &Option::flag);
     if (option == std::end(options)) {

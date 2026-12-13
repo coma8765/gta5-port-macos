@@ -169,6 +169,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     prep.check();
     const auto through = [&] {
         switch (mode) {
+        case LiveMode::uds_module: return Through::uds_module;
+        case LiveMode::uds_zero: return Through::uds_zero;
+        case LiveMode::uds_initialize: return Through::uds_initialize;
+        case LiveMode::prepare_universal: case LiveMode::uds_user: return Through::uds_user;
+        case LiveMode::uds_context: return Through::uds_context;
+        case LiveMode::uds_handle: return Through::uds_handle;
+        case LiveMode::prepare_registration: case LiveMode::uds_register: return Through::uds_register;
         case LiveMode::save_mount: return Through::save_mount;
         case LiveMode::format: return Through::format;
         case LiveMode::save_stat: return Through::save_stat;
@@ -554,7 +561,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             result.reason == ((query && !allocate) || (sampler && !sampler_alloc) || (sampler_create && !mix_create) || (control && through != Through::parameters && through < Through::outputs) ||
                               (through >= Through::attr_destroy && through <= Through::dialog_module &&
                                through != Through::save_zero) || through == Through::save_dialog ||
-                              through == Through::save_unmount ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
+                              through == Through::save_unmount || through == Through::uds_module ||
+                              through == Through::uds_initialize || through == Through::uds_register ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
             regs.rip == trap->first + 1 && result.video_out_handle.has_value() == video &&
             engine->memory().read(frame - 48, params) == cpu::CopyResult::ok && params == expected;
         if (report.verified && intent) {
@@ -870,12 +878,16 @@ LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limit
             constexpr std::array save_user_steps{LiveMode::dialog_module, LiveMode::save_user};
             constexpr std::array dialogs_steps{LiveMode::save_data, LiveMode::common_dialog, LiveMode::save_dialog, LiveMode::mount_zero};
             constexpr std::array missing_steps{LiveMode::save_mount, LiveMode::format, LiveMode::save_stat, LiveMode::save_unmount};
+            constexpr std::array universal_steps{LiveMode::uds_module, LiveMode::uds_zero, LiveMode::uds_initialize, LiveMode::uds_user};
+            constexpr std::array registration_steps{LiveMode::uds_context, LiveMode::uds_handle, LiveMode::uds_register};
             std::span<const LiveMode> stages{&mode, 1};
             for (std::span<const LiveMode> group : {std::span<const LiveMode>(sampler_steps),
                                                     std::span<const LiveMode>(mix_steps),
                                                     std::span<const LiveMode>(voice_steps),
                                                     std::span<const LiveMode>(reverb_steps),
                                                     std::span<const LiveMode>(command_steps),
+                                                    std::span<const LiveMode>(universal_steps),
+                                                    std::span<const LiveMode>(registration_steps),
                                                     std::span<const LiveMode>(missing_steps),
                                                     std::span<const LiveMode>(save_user_steps),
                                                     std::span<const LiveMode>(dialogs_steps),
