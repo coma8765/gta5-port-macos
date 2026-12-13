@@ -139,6 +139,12 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
     if (through >= Through::sync_map)
         calls.push_back({Service::direct_map, user_trap + 80, bias + 0x1a173, allocation - 136,
                          allocation - 64, 65536, 65536, allocation - 48});
+    if (through >= Through::sync_owner)
+        calls.push_back({Service::default_owner, user_trap + 82, bias + 0x31194,
+                         frame - 1192, frame - 996, 0, 0, bias + 0x22ae0});
+    if (through >= Through::sync_limit)
+        calls.push_back({Service::max_name_length, user_trap + 84, bias + 0x30260,
+                         local - 8, local + 28, 0, 0, bias + 0x22a60});
 }
 
 inline bool verify_records(cpu::Engine& engine, const Result& result, Through through,
@@ -188,6 +194,9 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     if (through >= Through::direct_map && !engine.gpu_readable(services::DirectMemory::base, 4194304)) return false;
     if (through >= Through::first_copy && !read(command + 1152, std::array<uint8_t, 96>{})) return false;
     if (through >= Through::second_copy && !read(command + 1056, std::array<uint8_t, 96>{})) return false;
+    if (through >= Through::sync_map &&
+        (!read(bias + 0x2d76f98, uint64_t{0x52400000}) || !read(0x52400000, uint64_t{2}) ||
+         !engine.gpu_readable(0x52400000, 65536))) return false;
     switch (through) {
     case Through::first_clear:
     case Through::second_clear: {
@@ -218,8 +227,15 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
                r.r9 == 65536 && read(r.rsp + 8, frame - 976) && read(r.rdi, uint64_t{});
     case Through::sync_map:
         return next("libSceAgcDriver.prx", "F0ZXt5q0ZTA#A#B", 0x2252a78, 0x31194, frame - 1192) &&
-               r.rdi == frame - 996 && read(bias + 0x2d76f98, uint64_t{0x52400000}) &&
-               read(0x52400000, uint64_t{2}) && engine.gpu_readable(0x52400000, 65536);
+               r.rdi == frame - 996;
+    case Through::sync_owner:
+        return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
+               r.rdi == local + 28;
+    case Through::sync_limit:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x2e604, frame - 2024) &&
+               r.rdi == frame - 2000 && !r.rsi && r.rdx == 848 &&
+               read(frame - 464, std::array<uint32_t, 2>{3840, 2160}) &&
+               read(frame - 748, uint32_t{});
 
     case Through::direct_allocate:
         return next("libc.prx", "xEszJVGpybs#D#E", 0x2252778, 0x1a14f, frame - 1064) &&

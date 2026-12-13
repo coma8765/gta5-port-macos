@@ -7,6 +7,51 @@ import sys
 import tempfile
 
 
+DEFERRED = {
+    "--prepare": 403,
+    "--prepare-atexit": 402,
+    "--prepare-dt-init": 398,
+    "--prepare-main": 398,
+    "--prepare-game-intent": 397,
+    "--prepare-video-out": 396,
+    "--prepare-user-service": 395,
+    "--prepare-pad-init": 394,
+    "--prepare-initial-user": 393,
+    "--prepare-pad-open": 392,
+    "--prepare-pad-info": 391,
+    "--prepare-copy": 390,
+    "--prepare-sysmodule": 389,
+    "--prepare-ngs2-query": 388,
+    "--prepare-allocate": 388,
+    "--prepare-ngs2-create": 387,
+    "--prepare-sampler": 385,
+    "--prepare-submixer": 385,
+    "--prepare-voices": 382,
+    "--prepare-reverb": 382,
+    "--prepare-voice-run": 381,
+    "--prepare-mastering": 381,
+    "--prepare-routing": 381,
+    "--prepare-outputs": 381,
+    "--prepare-threads": 377,
+    "--prepare-records": 376,
+    "--prepare-save-user": 376,
+    "--prepare-dialogs": 373,
+    "--prepare-missing": 369,
+    "--prepare-universal": 368,
+    "--prepare-registration": 365,
+    "--prepare-graphics": 364,
+    "--prepare-agc": 363,
+    "--prepare-defaults": 360,
+    "--prepare-driver": 359,
+    "--prepare-direct": 356,
+    "--prepare-buffers": 356,
+    "--prepare-owner": 355,
+    "--prepare-name-limit": 354,
+    "--prepare-sync-buffer": 354,
+    "--prepare-sync-registration": 354,
+}
+
+
 def prepare(path, valid, mode="--prepare"):
     before = hashlib.sha256(path.read_bytes()).digest()
     proc = subprocess.run([sys.argv[1], path, mode], stdout=subprocess.PIPE, timeout=15)
@@ -24,30 +69,16 @@ def prepare(path, valid, mode="--prepare"):
         raise ValueError("invalid preparation report")
     if valid:
         expected = dict(last_stage="ready", reason="prepared", relative=2812, eager=5,
-                        plt=406, deferred={"--prepare": 403, "--prepare-atexit": 402, "--prepare-dt-init": 398, "--prepare-main": 398,
-                                           "--prepare-game-intent": 397, "--prepare-video-out": 396,
-                                           "--prepare-user-service": 395, "--prepare-pad-init": 394,
-                                           "--prepare-initial-user": 393, "--prepare-pad-open": 392,
-                                           "--prepare-pad-info": 391, "--prepare-copy": 390,
-                                           "--prepare-sysmodule": 389, "--prepare-ngs2-query": 388,
-                                           "--prepare-allocate": 388, "--prepare-ngs2-create": 387,
-                                           "--prepare-sampler": 385, "--prepare-submixer": 385,
-                                           "--prepare-voices": 382, "--prepare-reverb": 382, "--prepare-voice-run": 381, "--prepare-mastering": 381, "--prepare-routing": 381, "--prepare-outputs": 381, "--prepare-threads": 377, "--prepare-records": 376, "--prepare-save-user": 376, "--prepare-dialogs": 373, "--prepare-missing": 369, "--prepare-universal": 368, "--prepare-registration": 365, "--prepare-graphics": 364, "--prepare-agc": 363, "--prepare-defaults": 360, "--prepare-driver": 359, "--prepare-direct": 356, "--prepare-buffers": 356, "--prepare-owner": 355, "--prepare-name-limit": 354, "--prepare-sync-buffer": 354}[mode], module="eboot.bin")
+                        plt=406, deferred=DEFERRED[mode], module="eboot.bin")
         if any(report[k] != v for k, v in expected.items()):
-            raise ValueError("unexpected startup plan")
+            raise ValueError(f"unexpected startup plan for {mode}")
     elif report["reason"] != "unsupported_source":
         raise ValueError("source gate failed")
 
 
 if len(sys.argv) == 3:
-    prepare(Path(sys.argv[2]), True)
-    prepare(Path(sys.argv[2]), True, "--prepare-atexit")
-    prepare(Path(sys.argv[2]), True, "--prepare-dt-init")
-    prepare(Path(sys.argv[2]), True, "--prepare-main")
-    prepare(Path(sys.argv[2]), True, "--prepare-game-intent")
-    prepare(Path(sys.argv[2]), True, "--prepare-video-out")
-    for service in ("user-service", "pad-init", "initial-user", "pad-open", "pad-info", "copy", "sysmodule", "ngs2-query", "allocate", "ngs2-create", "sampler", "submixer", "voices", "reverb", "voice-run", "mastering", "routing", "outputs", "threads", "records", "save-user", "dialogs", "missing", "universal", "registration", "graphics", "agc", "defaults", "driver", "direct", "buffers", "owner", "name-limit", "sync-buffer"):
-        prepare(Path(sys.argv[2]), True, "--prepare-" + service)
+    for mode in DEFERRED:
+        prepare(Path(sys.argv[2]), True, mode)
 else:
     with tempfile.TemporaryDirectory() as scratch:
         path = Path(scratch) / "other.ffpfsc"

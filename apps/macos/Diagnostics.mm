@@ -32,6 +32,8 @@ NSString *startupDescription(NSString *launchFlag) {
     if ([launchFlag isEqual:@"--execute-defaults"]) return @"Check public and internal defaults before the driver registration query.";
     if ([launchFlag isEqual:@"--execute-driver"]) return @"Check the unavailable registration result before allocating graphics memory.";
     if ([launchFlag isEqual:@"--execute-direct"]) return @"Allocate, label and map a GPU-readable 4 MiB command buffer.";
+    if ([launchFlag isEqual:@"--execute-buffers"]) return @"Check the two command records before the driver owner query.";
+    if ([launchFlag isEqual:@"--execute-sync-buffer"]) return @"Check driver registration and a separate 64 KiB synchronization buffer.";
     return @"Run to the selected startup boundary.";
 }
 
