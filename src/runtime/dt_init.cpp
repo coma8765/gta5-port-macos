@@ -347,8 +347,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return services::libc_function_binding(b, pc, "8zTFvBIAIN8");
             }, [&](const auto& args) {
                 if (args.rdi != call.output || args.rsi || args.rdx != call.length ||
-                    !last_allocation || !*last_allocation || args.rdi < *last_allocation ||
-                    args.rdx > allocation_size || args.rdi - *last_allocation > allocation_size - args.rdx)
+                    !heap.contains(args.rdi, args.rdx))
                     throw std::runtime_error("invalid_bulk_zero");
                 return services::guest_bulk_zero(engine.memory(), args.rdi, args.rdx);
             })) return event;
