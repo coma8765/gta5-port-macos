@@ -1,4 +1,5 @@
 #include "gpu/submission.hpp"
+#include "gpu/alias.hpp"
 
 #include <limits>
 #include <zlib.h>
@@ -51,7 +52,7 @@ struct Reader {
 }
 
 void validate_ranges(BufferRange commands, BufferRange vertex, BufferRange fragment,
-                     std::span<const BufferRange> resources) {
+                     std::span<const BufferRange> resources, Layout layout) {
     check_count(resources.size());
     std::array<BufferRange, 3 + max_submission_resources> seen;
     std::size_t count = 0, offset = header_bytes;
@@ -74,7 +75,9 @@ void validate_ranges(BufferRange commands, BufferRange vertex, BufferRange fragm
                 if (start <= address ? address - start < length : start - address < size)
                     throw Error{"overlapping_submission_buffers", offset, address, size};
             }
-            seen[count++] = range;
+            // Resources must remain mutually disjoint for the GPU memory map.
+            // Check generated word buffers against all copies after the read.
+            if (!words || layout == Layout::disjoint) seen[count++] = range;
         }
         offset += descriptor_bytes + size;
     };
@@ -84,7 +87,7 @@ void validate_ranges(BufferRange commands, BufferRange vertex, BufferRange fragm
     for (auto range : resources) add(range, false, false);
 }
 
-void validate_submission(const SubmissionCapture& capture) {
+void validate_submission(const SubmissionCapture& capture, Layout layout) {
     check_header(capture);
     check_count(capture.resources.size());
     std::array<BufferRange, max_submission_resources> resources;
@@ -95,7 +98,19 @@ void validate_submission(const SubmissionCapture& capture) {
         return BufferRange{buffer.address, buffer.words.size() * sizeof(Word)};
     };
     validate_ranges(range(capture.commands), range(capture.vertex), range(capture.fragment),
-                    std::span{resources}.first(count));
+                    std::span{resources}.first(count), layout);
+    if (layout == Layout::generated_draw) {
+        const WordBuffer* buffers[]{&capture.commands, &capture.vertex, &capture.fragment};
+        for (std::size_t i = 0; i < std::size(buffers); ++i) {
+            const auto& buffer = *buffers[i];
+            for (std::size_t j = 0; j < i; ++j)
+                check_alias(buffer.address, buffer.words, buffers[j]->address, buffers[j]->words,
+                            capture.sequence - 1);
+            for (const auto& resource : capture.resources)
+                check_alias(buffer.address, buffer.words, resource.address, resource.bytes,
+                            capture.sequence - 1);
+        }
+    }
 }
 
 std::vector<uint8_t> encode_submission(const SubmissionCapture& capture) {

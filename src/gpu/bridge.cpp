@@ -2,7 +2,7 @@
 
 namespace ps5::gpu {
 const Frame& submit_snapshot(FrameQueue& queue, const SubmissionCapture& capture) {
-    validate_submission(capture);
+    validate_submission(capture, runtime_layout(capture.origin));
     std::vector<Snapshot> resources;
     resources.reserve(capture.resources.size());
     for (const auto& resource : capture.resources)

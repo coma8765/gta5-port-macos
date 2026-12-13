@@ -193,6 +193,9 @@ With recording enabled, `Session::last_submission()` retains a complete copy
 even when the decoder rejects it. A failed read leaves no partial snapshot.
 PS5S contains one submission, so replay cannot establish prior queue state,
 completion, flip or presentation. Use PS5G for generated frame histories.
+Generated draws and PS5G replay allow a texture to overlap command or shader
+memory when the shared bytes match. PS5S v1 requires disjoint ranges even
+when overlapping bytes match.
 
 The bounded startup owner can register a `GraphicsSite` after verifying its
 import binding, trap, CALL continuation and argument layout. At the matching

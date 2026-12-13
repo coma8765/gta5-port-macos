@@ -36,10 +36,17 @@ struct BufferRange {
     std::size_t bytes;
 };
 
+// PS5S requires disjoint ranges. Generated draws may share bytes between
+// commands, shaders and textures if every copy agrees.
+enum class Layout { disjoint, generated_draw };
+constexpr Layout runtime_layout(Origin origin) {
+    return origin == Origin::generated ? Layout::generated_draw : Layout::disjoint;
+}
+
 // Preflight the entire guest layout before allocating or reading any payload.
 void validate_ranges(BufferRange commands, BufferRange vertex, BufferRange fragment,
-                     std::span<const BufferRange> resources);
-void validate_submission(const SubmissionCapture&);
+                     std::span<const BufferRange> resources, Layout = Layout::disjoint);
+void validate_submission(const SubmissionCapture&, Layout = Layout::disjoint);
 std::vector<uint8_t> encode_submission(const SubmissionCapture&);
 SubmissionCapture decode_submission(std::span<const uint8_t> bytes);
 }
