@@ -12,6 +12,10 @@ if(APPLE)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(display_test ../../tests/gpu/display.cpp ../../src/macos/display.cpp)
+    target_link_libraries(display_test PRIVATE ps5_display)
+    add_test(NAME video.synthetic.buffers COMMAND display_test)
+
     foreach(test IN ITEMS pair queue capture replay)
         add_executable(gpu_${test}_test ../../tests/gpu/${test}.cpp)
         target_link_libraries(gpu_${test}_test PRIVATE ps5_gpu)
@@ -69,7 +73,23 @@ if(BUILD_TESTING)
             target_link_libraries(gpu_frames PRIVATE generated_frames)
             add_executable(gpu_multiframe multiframe.cpp)
             target_link_libraries(gpu_multiframe PRIVATE draw_guest gpu_readback)
-            foreach(target IN ITEMS gpu_frames gpu_multiframe)
+            set(video "${draw_dir}/video")
+            add_custom_command(OUTPUT "${video}.inc"
+                BYPRODUCTS "${video}.o" "${video}.bin"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${draw_dir}"
+                COMMAND "${CMAKE_CXX_COMPILER}" -target x86_64-none-elf -c
+                    "${PROJECT_SOURCE_DIR}/tools/fixtures/video.S" -o "${video}.o"
+                COMMAND "${CPU_OBJCOPY}" -O binary -j .text "${video}.o" "${video}.bin"
+                COMMAND "${CMAKE_COMMAND}" -E chdir "${draw_dir}"
+                    /usr/bin/xxd -i video.bin video.inc
+                DEPENDS "${PROJECT_SOURCE_DIR}/tools/fixtures/video.S" VERBATIM)
+            add_executable(gpu_video video.cpp ../../src/macos/display.cpp "${video}.inc")
+            target_include_directories(gpu_video PRIVATE "${draw_dir}")
+            target_link_libraries(gpu_video PRIVATE ps5_runtime ps5_display)
+            add_test(NAME video.synthetic.guest COMMAND gpu_video)
+            set_tests_properties(video.synthetic.guest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
+            foreach(target IN ITEMS gpu_frames gpu_multiframe gpu_video)
                 target_sources(${target} PRIVATE ../../src/macos/presenter.mm)
                 set_target_properties(${target} PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
                 target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")

@@ -244,3 +244,47 @@ replays each capture twice in fresh processes and compares every pixel byte.
 It also checks repeatable M captures and rejects a changed final flip fence
 even after CRC repair. Exact output is tested on the same host and Metal
 configuration. This synthetic format makes no claim about game submissions.
+
+## Generated video output
+
+Run the display checks from a CPU-enabled Release test build. The buffer
+test also runs without CPU support, a display or Metal.
+
+```sh
+ctest --test-dir build -R 'video[.]synthetic' -V
+build/experiments/gpu/gpu_video --present
+```
+
+[Guest V](../../tools/fixtures/video.S) draws three stages of a pixel-art
+launch into two guest pages. The guest opens a virtual port using the
+same session-local `VideoOut` implementation as Step 5D. It registers
+two buffers, fills them with ordinary guest stores and submits flips
+for slots 0, 1 and 0 with fences 7, 8 and 9. It checks each returned
+completion before continuing. The harness checks the selected buffer,
+fence and independent pixel samples on each flip.
+
+The fixed test protocol uses four INT3 sites relative to the embedded
+fixture entry. Its registers describe a generated test only. The private
+registration and flip ABIs remain unverified.
+
+| Offset | Operation | Arguments | R11 on return |
+| --- | --- | --- | --- |
+| 64 | Open | RDI, RSI, RDX, RCX supply the supported tuple (255, 0, 0, 0) | Port handle |
+| 96 | Register | RDI handle, RSI slot, RDX address, RCX width, RAX height, R11 format | Zero |
+| 128 | Flip | RDI handle, RSI slot, RDX fence | Completed fence |
+| 160 | Done | Guest has checked the final fence | No resume |
+
+One `services::Display` belongs to one port table and guest memory.
+It validates handles with `VideoOut::lookup` and stores the owning handle
+and descriptor for each of eight slots. This profile accepts 32×32 linear
+RGBA8 (format 1) with a fixed 128-byte pitch. Registration checks the
+entire readable range and rejects overlaps. Submission snapshots 4,096
+bytes before the guest resumes. An outstanding flip prevents slot reuse
+or removal. Fences increase strictly and retire in submission order.
+
+Without `--present`, successful retirement advances only the completion
+fence. With the window enabled, the same Metal viewport used by the app
+must confirm a drawable before the adapter reports presentation. Failure
+releases the queued slot without crediting either fence. The final
+headless result is `completed=9 presented=0`. The window result is
+`completed=9 presented=9`. Neither run opens a private image.

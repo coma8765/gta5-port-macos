@@ -1,3 +1,6 @@
+add_library(ps5_display STATIC src/services/display.cpp)
+target_include_directories(ps5_display PUBLIC include src)
+
 add_library(ps5_runtime STATIC src/runtime/preflight.cpp src/runtime/startup.cpp)
 target_include_directories(ps5_runtime PUBLIC src)
 target_link_libraries(ps5_runtime PRIVATE ps5_content PUBLIC ps5_loader)
