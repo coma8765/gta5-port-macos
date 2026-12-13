@@ -51,7 +51,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                           UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
                           UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
     enum class Kind { load, store, to_gpr, xor_bits, equal, add, maximum, shift_left, shift_right, and_not,
-                      broadcast, from_gpr, insert, extract, shuffle, bit_and, subtract };
+                      broadcast, from_gpr, insert, extract, shuffle, bit_and, subtract, unpack_low };
     Kind kind;
     unsigned length = wide ? 32 : 16;
     if (map == 1 && ((pp == 2 && (opcode == 0x6f || opcode == 0x7f)) ||
@@ -59,6 +59,16 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (lhs) return {};
         if (direct || decoded_size) return delegate;
         kind = opcode == 0x7f || opcode == 0x11 ? Kind::store : Kind::load;
+    } else if (map == 1 && pp == 1 && opcode == 0x62 && !wide && direct) {
+        kind = Kind::unpack_low;
+    } else if (map == 1 && pp == 0 && opcode == 0x13 && !direct) {
+        if (lhs || wide) return {};
+        kind = Kind::store; // VMOVLPS m64, xmm
+        length = 8;
+    } else if (map == 1 && pp == 1 && w && opcode == 0x6e && direct) {
+        if (lhs || wide) return {};
+        kind = Kind::from_gpr;
+        length = 8;
     } else if (map == 1 && ((pp == 2 && opcode == 0x7e) || (pp == 1 && opcode == 0xd6) ||
                             (pp == 1 && w && (opcode == 0x6e || opcode == 0x7e)))) {
         if (lhs || wide) return {};
@@ -114,6 +124,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!read(bases[rm], source)) return {};
         if (kind == Kind::insert && !read(UC_X86_REG_XMM0 + lhs, value)) return {};
         value[selector & 3] = static_cast<uint32_t>(source);
+        if (length == 8) value[1] = source >> 32;
         if (!write(UC_X86_REG_YMM0 + reg, value)) return {};
         return {next};
     }
@@ -150,6 +161,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!read(UC_X86_REG_YMM0 + lhs, x)) return {};
         for (unsigned i = 0; i < length / 4; ++i) {
             switch (kind) {
+            case Kind::unpack_low: value[i] = (i & 1 ? rhs : x)[i / 2]; break;
             case Kind::xor_bits: value[i] = x[i] ^ rhs[i]; break;
             case Kind::equal: value[i] = x[i] == rhs[i] ? UINT32_MAX : 0; break;
             case Kind::add: value[i] = x[i] + rhs[i]; break;

@@ -43,6 +43,30 @@ Exit run(Engine& cpu, unsigned thread, uint64_t budget = 32, uint64_t stop = 0) 
     return cpu.run(thread, budget, std::chrono::steady_clock::now() + 1s, stop);
 }
 
+void unpack_low() {
+    // Intel SDM vol. 2, VMOVQ, VPUNPCKLDQ and VMOVLPS.
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x07,             // vmovdqu (%rdi), %ymm0
+        0xc4, 0xe1, 0xf9, 0x6e, 0xc6,       // vmovq %rsi, %xmm0
+        0xc4, 0xe1, 0xf9, 0x6e, 0xca,       // vmovq %rdx, %xmm1
+        0xc5, 0xfe, 0x7f, 0x47, 0x20,       // vmovdqu %ymm0, 32(%rdi)
+        0xc5, 0xf9, 0x62, 0xc1,             // vpunpckldq %xmm1, %xmm0, %xmm0
+        0xc5, 0xf8, 0x13, 0x47, 0x01,       // vmovlps %xmm0, 1(%rdi)
+        0xc5, 0xfe, 0x7f, 0x47, 0x40, 0xcc, // vmovdqu %ymm0, 64(%rdi)
+    });
+    auto guard = pattern(47);
+    cpu->write(data, guard);
+    auto thread = cpu->create({.rip = code, .rdi = data, .rsi = 0xffffffff12345678,
+                               .rdx = 0x13579bdf80000000});
+    check(run(*cpu, thread).reason == Reason::service, "low dword unpack");
+    using Words = std::array<uint32_t, 8>;
+    const auto packed = std::bit_cast<Ymm>(Words{0x12345678, 0x80000000, 0xffffffff, 0x13579bdf});
+    std::copy_n(packed.begin(), 8, guard.begin() + 1);
+    check(read(*cpu, data) == guard && read(*cpu, data + 64) == packed &&
+          read(*cpu, data + 32) == std::bit_cast<Ymm>(Words{0x12345678, 0xffffffff}),
+          "low lanes, upper clearing or store width");
+}
+
 void interleaved() {
     auto cpu = program({
         0xc5, 0xfe, 0x6f, 0x02,                         // vmovdqu (%rdx), %ymm0
@@ -392,6 +416,7 @@ void unsupported() {
 }
 
 int main() try {
+    unpack_low();
     interleaved();
     displacements();
     lanes();
