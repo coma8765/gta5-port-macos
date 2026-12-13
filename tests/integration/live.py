@@ -15,14 +15,17 @@ def prepare(path, valid, mode="--prepare"):
             report["graphics_submission"] != "not_reached" or "graphics_source" in report or
             report["capture_file"] != "none" or report["dispatch_count"] or report["atexit_returns"] or report["callbacks_returned"] or
             report["verified"] is not False or report["game_intent_returned"] or
+            report["pad_initialized"] or report["provider"] or
             report["source_unchanged"] is not True or hashlib.sha256(path.read_bytes()).digest() != before or
-            any(report[k] is not None for k in ("guest_pc", "resume_pc", "return_pc", "target", "video_out_handle", "user_service_priority"))):
+            any(report[k] is not None for k in ("guest_pc", "resume_pc", "return_pc", "target", "video_out_handle", "user_service_priority",
+                                                "initial_user", "pad_handle", "slot"))):
         raise ValueError("invalid preparation report")
     if valid:
         expected = dict(last_stage="ready", reason="prepared", relative=2812, eager=5,
                         plt=406, deferred={"--prepare": 403, "--prepare-atexit": 402, "--prepare-dt-init": 398, "--prepare-main": 398,
                                            "--prepare-game-intent": 397, "--prepare-video-out": 396,
-                                           "--prepare-user-service": 395}[mode], module="eboot.bin")
+                                           "--prepare-user-service": 395, "--prepare-pad-init": 394,
+                                           "--prepare-initial-user": 393, "--prepare-pad-open": 392}[mode], module="eboot.bin")
         if any(report[k] != v for k, v in expected.items()):
             raise ValueError("unexpected startup plan")
     elif report["reason"] != "unsupported_source":
@@ -36,7 +39,8 @@ if len(sys.argv) == 3:
     prepare(Path(sys.argv[2]), True, "--prepare-main")
     prepare(Path(sys.argv[2]), True, "--prepare-game-intent")
     prepare(Path(sys.argv[2]), True, "--prepare-video-out")
-    prepare(Path(sys.argv[2]), True, "--prepare-user-service")
+    for service in ("user-service", "pad-init", "initial-user", "pad-open"):
+        prepare(Path(sys.argv[2]), True, "--prepare-" + service)
 else:
     with tempfile.TemporaryDirectory() as scratch:
         path = Path(scratch) / "other.ffpfsc"

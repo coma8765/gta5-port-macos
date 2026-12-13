@@ -37,12 +37,18 @@ struct VideoOutCall {
 struct UserServiceCall {
     uint64_t trap_pc, return_pc, rsp;
 };
+enum class Service { pad_init, initial_user, pad_open };
+struct PlatformCall {
+    Service service;
+    uint64_t trap_pc, return_pc, rsp, output;
+};
 struct MainCall {
     uint64_t address, return_pc;
     std::vector<MainZeroFill> zero_fills{};
     std::optional<GameIntentCall> intent{};
     std::optional<VideoOutCall> video{};
     std::optional<UserServiceCall> user_service{};
+    std::vector<PlatformCall> calls{};
 };
 MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);
 

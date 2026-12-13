@@ -19,6 +19,9 @@ struct Result {
     bool init_env_returned{};
     bool main_entered{}, game_intent_returned{};
     unsigned main_services{};
+    bool pad_initialized{};
+    std::optional<uint32_t> initial_user, pad_handle;
+    std::optional<uint64_t> slot;
     std::optional<uint32_t> video_out_handle, user_service_priority;
     bool dt_init_entered{}, dt_init_returned{};
     unsigned constructors_returned{}, constructor_services{};

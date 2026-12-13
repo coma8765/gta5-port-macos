@@ -9,12 +9,20 @@ NSString *startupDescription(NSString *launchFlag) {
     if ([launchFlag isEqual:@"--execute-game-intent"]) return @"Initialize game intent offline and stop before video output.";
     if ([launchFlag isEqual:@"--execute-video-out"]) return @"Open a virtual video output and stop before user service initialization.";
     if ([launchFlag isEqual:@"--execute-user-service"]) return @"Initialize the user service offline and stop before controller initialization.";
+    if ([launchFlag isEqual:@"--execute-pad-init"]) return @"Initialize controller support and stop before user lookup.";
+    if ([launchFlag isEqual:@"--execute-initial-user"]) return @"Read the offline user ID and stop before opening the controller.";
+    if ([launchFlag isEqual:@"--execute-pad-open"]) return @"Open a virtual controller and stop before the controller information query.";
     return @"Run to the selected startup boundary.";
 }
 
 // Report only observed progress, even if the selected mode aimed further.
 static NSString *progress(NSDictionary *report) {
     if (![report[@"executed"] isEqual:@YES]) return nil;
+    if ([report[@"pad_handle"] isKindOfClass:NSNumber.class])
+        return [NSString stringWithFormat:@"Virtual controller opened · handle %@", report[@"pad_handle"]];
+    if ([report[@"initial_user"] isKindOfClass:NSNumber.class])
+        return [NSString stringWithFormat:@"Offline user ID %@", report[@"initial_user"]];
+    if ([report[@"pad_initialized"] isEqual:@YES]) return @"Controller support initialized";
     NSNumber *priority = report[@"user_service_priority"];
     if ([priority isKindOfClass:NSNumber.class])
         return [NSString stringWithFormat:@"User service initialized · priority %@", priority];
@@ -51,9 +59,8 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
                             @"callbacks_returned", @"dt_init_entered", @"dt_init_returned",
                             @"constructors_returned", @"constructor_services",
                             @"main_entered", @"main_services", @"game_intent_returned", @"video_out_handle", @"user_service_priority",
-                            @"graphics_submission", @"graphics_source", @"queue_id",
-                            @"sequence", @"submit_pc", @"command_words", @"resource_count",
-                            @"graphics_error", @"capture_file", @"dispatch_count", @"elapsed_us",
+                            @"pad_initialized", @"initial_user", @"pad_handle", @"provider", @"slot",
+                            @"dispatch_count", @"elapsed_us",
                             @"relative", @"eager", @"plt", @"deferred", @"source_unchanged"]) {
         id value = report[key];
         if (!value || value == NSNull.null) continue;

@@ -3,6 +3,7 @@
 #include "services/game_intent.hpp"
 #include "services/video_out.hpp"
 #include "services/user_service.hpp"
+#include "services/pad.hpp"
 
 namespace ps5::runtime::live_profile {
 inline constexpr uint64_t page = 4096, object = 0x61000000, guard = object + page;
@@ -18,7 +19,41 @@ inline constexpr uint64_t video_trap = intent_trap + 2;
 inline constexpr uint64_t user_trap = video_trap + 2;
 
 // Each extension includes all earlier startup imports.
-enum class Through { first_call, callbacks, constructors, game_intent, video_out, user_service };
+enum class Through { first_call, callbacks, constructors, game_intent, video_out, user_service, pad_init, initial_user, pad_open };
+
+// Only for the existing 0x209, module 257/library 1 dependencies below.
+// Unlisted functions stay on the deferred diagnostic path.
+struct Adapter {
+    Through since;
+    std::string_view module, nid;
+    uint64_t trap;
+    bool (*matches)(const loader::Binding&, uint64_t);
+};
+inline constexpr std::array adapters{
+    Adapter{Through::user_service, "libSceUserService", services::user_service_initialize_nid,
+            user_trap, services::user_service_binding},
+    Adapter{Through::pad_init, "libScePad", services::pad_init_nid,
+            user_trap + 2, services::pad_init_binding},
+    Adapter{Through::initial_user, "libSceUserService", services::initial_user_nid,
+            user_trap + 4, services::initial_user_binding},
+    Adapter{Through::pad_open, "libScePad", services::pad_open_nid,
+            user_trap + 6, services::pad_open_binding},
+};
+constexpr bool valid_registry(std::span<const Adapter> entries) {
+    unsigned next = unsigned(Through::user_service);
+    for (const auto& a : entries) {
+        if (unsigned(a.since) != next++) return false;
+        if (!a.matches || a.nid.size() != 11 || a.module.empty() ||
+            a.trap < user_trap || a.trap >= callbacks - 1) return false;
+        for (const auto& b : entries) {
+            if (&a == &b) continue;
+            if ((a.module == b.module && a.nid == b.nid) ||
+                (a.trap <= b.trap + 1 && b.trap <= a.trap + 1)) return false;
+        }
+    }
+    return true;
+}
+static_assert(valid_registry(adapters));
 inline loader::LinkOptions profile(Through through = Through::first_call) {
     using namespace loader;
     LinkOptions options;
@@ -32,9 +67,10 @@ inline loader::LinkOptions profile(Through through = Through::first_call) {
                       "libSceSysmodule", "libSceSystemService", "libSceVideoOut",
                       "libSceNpGameIntent", "libScePad", "libSceCommonDialog", "libSceRtc"}) {
         add(name, name, name);
-        if (through >= Through::user_service && std::string_view(name) == "libSceUserService")
-            options.native_dependencies.back().exports.push_back(
-                {services::user_service_initialize_nid, SymbolKind::function, user_trap});
+        for (const auto& entry : adapters)
+            if (through >= entry.since && entry.module == name)
+                options.native_dependencies.back().exports.push_back(
+                    {std::string(entry.nid), SymbolKind::function, entry.trap});
         if (through >= Through::video_out && std::string_view(name) == "libSceVideoOut")
             options.native_dependencies.back().exports.push_back(
                 {services::video_out_open_nid, SymbolKind::function, video_trap});

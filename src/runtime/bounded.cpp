@@ -19,6 +19,7 @@ void boundary(cpu::Engine& engine, const PreparedStartup& startup, Result& resul
     result.stage = "boundary";
     result.module = binding.module;
     result.target = binding.symbol;
+    result.slot = binding.target;
     result.target_identity = binding.deferred ? binding.required : binding.selected->identity;
     result.reason = binding.deferred ? "unresolved_call" : "service_boundary";
     std::array<uint8_t, 8> bytes;
@@ -53,6 +54,9 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             result.exit = {cpu::Reason::fault, {}, error.what()};
         }
         result.init_env_returned = session.init_env_returned();
+        result.pad_initialized = session.pad_initialized();
+        result.initial_user = session.initial_user();
+        result.pad_handle = session.pad_handle();
         result.user_service_priority = session.user_service_priority();
         result.video_out_handle = session.video_out_handle();
         result.game_intent_returned = session.game_intent_returned();
