@@ -28,11 +28,6 @@ open build/apps/macos/ps5_ui.app
 build/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui --smoke
 ```
 
-The [generated video output demo](experiments/gpu/README.md#generated-video-output)
-uses the same Metal viewport to display three guest-written frames from
-two registered buffers. Run `build/experiments/gpu/gpu_video --present`
-with CPU support and tests enabled.
-
 **Open Capture…** below the viewport loads a [PS5G capture](experiments/gpu/README.md#generated-submission-capture-and-offline-replay)
 for offline replay. Use **Previous**, **Next** or the slider to select a frame.
 The caption tracks the last confirmed display. The details panel shows the
@@ -92,6 +87,11 @@ The worker timer includes qualification. The final report shows guest timing,
 stage, stop reason, execution and verification flags, PCs, call target and
 dispatch count when available. Starting a source operation clears the sample
 viewport. The current private startup path has no graphics submission.
+
+The [generated video output demo](experiments/gpu/README.md#generated-video-output)
+uses the same Metal viewport to display three guest-written frames from
+two registered buffers. Run `build/experiments/gpu/gpu_video --present`
+with CPU support and tests enabled.
 
 **Draw** displays a labeled synthetic sample or a generated guest flip. The
 display test waits for a visible window, checks both gains, resizes, interrupts

@@ -4,6 +4,7 @@
 
 #include <array>
 #include <deque>
+#include <functional>
 #include <optional>
 
 namespace ps5::services {
@@ -37,6 +38,7 @@ public:
 
     void submit(uint32_t handle, uint32_t slot, uint32_t fence);
     const DisplayFlip& front() const; // Valid until this flip is retired.
+    int present_front(const std::function<int(const DisplayFlip&)>& present);
     void finish(uint32_t fence, FlipResult result);
     std::size_t pending() const { return queue.size(); }
     uint32_t last_completed() const { return completed; }
@@ -51,6 +53,7 @@ private:
     };
     std::array<std::optional<Registration>, max_slots> slots;
     std::deque<DisplayFlip> queue;
+    bool presenting{};
     uint32_t submitted{}, completed{}, presented{};
 
     void validate(uint32_t handle, uint32_t slot) const;
