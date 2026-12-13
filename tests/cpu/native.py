@@ -25,7 +25,7 @@ def native_imports(data, intent, video, user, pad):
     if user:
         descriptors.append((13, 12))
     if pad:
-        descriptors.extend([(9, 8), (7, 6)])
+        descriptors.extend([(9, 8), (7, 6), (3, 2)])
     for i, (module, library_id) in enumerate(descriptors):
         base = dynamic + 48 * i
         assert all(struct.unpack_from("<Q", data, base + j * 16)[0] == 1 for j in range(3))
@@ -52,7 +52,8 @@ def native_imports(data, intent, video, user, pad):
                         (b"RackGetInfoXXXX", b"M4LYATRhRUE#G#H"),
                         (b"GetVoiceHandleX", b"MwmHz8pAdAo#G#H"),
                         (b"VoiceControlXXX", b"uu94irFOGpA#G#H"),
-                        (b"VoiceRunXXXXXXX", b"AbYvTOZ8Pts#G#H")):
+                        (b"VoiceRunXXXXXXX", b"AbYvTOZ8Pts#G#H"),
+                        (b"PthreadAttrInit", b"nsYoNRywwNg#C#D")):
         data = data.replace(symbol, nid)
     return data
 
@@ -106,7 +107,8 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             deps += ("libScePad.prx", "libScePad", "spare5")
         if pad:
             deps += ("libSceSysmodule.prx", "libSceSysmodule", "spare6",
-                     "libSceNgs2.prx", "libSceNgs2", "spare7")
+                     "libSceNgs2.prx", "libSceNgs2", "spare7",
+                     "libkernel.prx", "libkernel", "spare8")
         for dep in deps:
             library(root, llvm, dep, ".text\nret")
         flags = ["--no-as-needed", *deps]
@@ -528,10 +530,45 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             cmp $3, %r12d
             jb mastering_loop
             {route_calls()}
-            mov 0x62000740, %rdi
+            xor %r12d, %r12d
+        master_setup:
+            mov 0x62000740(,%r12,8), %rdi
             mov $0x62000ae0, %esi
+            cmp $1, %r12d
+            jne master_setup_call
+            add $16, %esi
+        master_setup_call:
             .org 0x9e0, 0x90
             call VoiceControlXXX@PLT
+            test %eax, %eax
+            jne fail
+            inc %r12d
+            cmp $3, %r12d
+            jb master_setup
+            xor %r12d, %r12d
+            mov $0x62000d00, %r13d
+        master_output:
+            mov 0x62000740(,%r12,8), %rdi
+            mov %r13, %rsi
+            mov %r12d, 8(%rsi)
+            .org 0xa20, 0x90
+            call VoiceControlXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov 0x62000740(,%r12,8), %rdi
+            mov $0x62000a00, %esi
+            mov $1, %edx
+            .org 0xa50, 0x90
+            call VoiceRunXXXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            inc %r12d
+            add $16, %r13d
+            cmp $3, %r12d
+            jb master_output
+            mov $0x62000e00, %edi
+            .org 0xa80, 0x90
+            call PthreadAttrInit@PLT
         .endif
         .endif
         .endif
