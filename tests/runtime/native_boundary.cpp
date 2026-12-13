@@ -1179,8 +1179,13 @@ constexpr auto generated_bytes(unsigned seed) {
 }
 constexpr auto header_data = shader_image(false);
 constexpr auto code_data = generated_bytes<800>(108);
-using ExtraGuards = std::array<uint8_t, 0xb30>;
-constexpr std::array<PlatformCall, 63> calls{{
+constexpr PlatformCall create_shader{Service::shader, shader_pc, 0x803e35, attribute_rsp,
+                                     shader_output, shader_header, shader_code, shader_thunk};
+constexpr uint64_t post_label = extra + 0xbc0, post_output = extra + 0xbf0, post_base = 0x56660000;
+constexpr uint64_t small_record = extra + 0xb60, large_record = extra + 0xc40;
+constexpr char post_name[] = "fixture8_64KB";
+using ExtraGuards = std::array<uint8_t, 0xd60>;
+constexpr std::array<PlatformCall, 72> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1243,7 +1248,16 @@ constexpr std::array<PlatformCall, 63> calls{{
     {Service::direct_label, first + 122, 0x803d95, attribute_rsp, code_label, format, 32},
     {Service::direct_map, first + 124, 0x803dd5, attribute_rsp, code_slot, alignment, 65536, code_label},
     {Service::copy, copy_pc, 0x803e05, attribute_rsp, shader_code, code_source, code_data.size()},
-    {Service::shader, shader_pc, 0x803e35, attribute_rsp, shader_output, shader_header, shader_code, shader_thunk},
+    create_shader,
+    {Service::default_owner, first + 126, 0x803eb5, attribute_rsp, shader_owner, 0, 0, driver_tail},
+    {Service::max_name_length, first + 128, 0x803ed5, attribute_rsp, extra + 0xb40, 0, 0, length_tail},
+    {Service::fill, fill_pc, 0x803ef5, attribute_rsp, small_record, 0, 64},
+    {Service::direct_allocate, first + 120, 0x803f25, attribute_rsp, attribute_rsp + 8, alignment, 65536},
+    {Service::direct_label, first + 122, 0x803f65, attribute_rsp, post_label, format, 32},
+    {Service::direct_map, first + 124, 0x803fa5, attribute_rsp, post_output, alignment, 65536, post_label},
+    {Service::fill, fill_pc, 0x803fd5, attribute_rsp, extra + 0xc10, 0, 8},
+    {Service::fill, fill_pc, 0x803ff5, attribute_rsp, large_record, 0, 264},
+    {Service::copy, copy_pc, 0x804045, attribute_rsp, post_base, large_record, 264},
 }};
 
 unsigned returns(Mode mode) {
@@ -1326,7 +1340,7 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         std::fill_n(guards.begin() + (sixth_output - extra), 8, 0);
         std::copy(copy_bytes.begin(), copy_bytes.end(), guards.begin() + (payload - extra));
         std::copy(comparison_data.begin(), comparison_data.end(), guards.begin() + (strings - extra));
-        for (const auto slot : {header_slot, code_slot})
+        for (const auto slot : {header_slot, code_slot, post_output})
             std::fill_n(guards.begin() + (slot - extra), 8, 0);
         std::copy(header_data.begin(), header_data.end(), guards.begin() + (header_source - extra));
         std::copy(code_data.begin(), code_data.end(), guards.begin() + (code_source - extra));
@@ -1378,7 +1392,7 @@ void prepare_bad_thunk(cpu::Engine& engine, std::vector<PlatformCall>& sites) {
     std::array<uint8_t, 24> guard;
     guard.fill(0xa5);
     engine.write(shader_output - 8, guard);
-    sites.push_back(calls.back());
+    sites.push_back(create_shader);
 }
 
 void verify_bad_thunk(const Result& result, cpu::Engine& engine) {
@@ -1409,11 +1423,28 @@ void verify_shader_boundary(const Result& result, cpu::Engine& engine) {
     const auto displacement = std::bit_cast<int32_t>(std::array{thunk[29], thunk[30], thunk[31], thunk[32]});
     std::array<uint8_t, 2> jump{};
     engine.read(shader_thunk + 33 + displacement, jump);
-    require(jump == std::array<uint8_t, 2>{0xff, 0x25} && result.reason == "service_boundary" &&
-            result.exit.trap_pc == first + 126 && result.target == "F0ZXt5q0ZTA#A#B" &&
-            result.target_identity->module == "libSceAgcDriver.prx" && result.return_pc == 0x803eb5 &&
-            regs.rsp == attribute_rsp && !regs.rax && regs.rdi == shader_owner,
-            "wrong owner query after shader creation");
+    require(jump == std::array<uint8_t, 2>{0xff, 0x25}, "wrong shader PLT jump");
+    require(result.reason == "service_boundary" && result.exit.trap_pc == copy_pc &&
+            result.target == "Q3VBxCXhUHs#D#E" && result.target_identity->module == "libc.prx" &&
+            result.return_pc == 0x804065 && regs.rsp == attribute_rsp && regs.rax == post_base &&
+            regs.rdi == post_base + 512 && regs.rsi == small_record && regs.rdx == 40,
+            "wrong 40-byte copy boundary after shader creation");
+}
+
+void verify_post_shader(cpu::Engine& engine, ExtraGuards& expected) {
+    const auto address = std::bit_cast<std::array<uint8_t, 8>>(post_base);
+    std::copy_n(post_name, sizeof(post_name), expected.begin() + (post_label - extra));
+    std::copy(address.begin(), address.end(), expected.begin() + (post_output - extra));
+    std::fill_n(expected.begin() + (small_record - extra), 64, 0);
+    std::fill_n(expected.begin() + 0xc10, 8, 0);
+    // Guest verifies zero endpoints and stamps them before copying the record.
+    std::array<uint8_t, 552> mapped{}, wanted{};
+    wanted[0] = 0x31;
+    wanted[263] = 0x75;
+    std::copy_n(wanted.begin(), 264, expected.begin() + (large_record - extra));
+    require(engine.gpu_readable(post_base, 65536) &&
+            engine.memory().read(post_base, mapped) == cpu::CopyResult::ok && mapped == wanted,
+            "wrong mapped 264-byte record or untouched 40-byte destination");
 }
 
 void verify_post_registration(const Result& result, cpu::Engine& engine) {
@@ -1451,14 +1482,15 @@ void verify_post_registration(const Result& result, cpu::Engine& engine) {
     check_transfer(code_label, "fixture7_64KB", code_slot, code_source, shader_code, code_data, code_data);
     const auto handle_bytes = std::bit_cast<std::array<uint8_t, 8>>(shader_header);
     std::copy(handle_bytes.begin(), handle_bytes.end(), expected.begin() + (shader_output - extra));
+    verify_post_shader(engine, expected);
     require(memory.read(extra, actual) == cpu::CopyResult::ok && actual == expected,
             "wrong post-registration mapping, staging copy, clears, driver outputs or guards");
     std::array<uint8_t, 1> byte{};
     require(engine.gpu_readable(fifth_base, fifth_size + sixth_size) &&
-            !engine.gpu_readable(shader_code, 65536 + 1) &&
+            !engine.gpu_readable(post_base, 65536 + 1) &&
             memory.read(fifth_base, byte) == cpu::CopyResult::ok && byte[0] == 0xc9 &&
             memory.read(fifth_base + fifth_size - 1, byte) == cpu::CopyResult::ok && byte[0] == 0xda &&
-            memory.read(shader_code + 65536, byte) == cpu::CopyResult::unmapped,
+            memory.read(post_base + 65536, byte) == cpu::CopyResult::unmapped,
             "wrong post-registration mapping extents or guest writes");
     std::array<uint8_t, 312> mapped{}, wanted{};
     std::copy(copy_bytes.begin(), copy_bytes.end(), wanted.begin());
