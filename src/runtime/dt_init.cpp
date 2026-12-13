@@ -1,5 +1,8 @@
 #include "runtime/session.hpp"
 #include "services/strings.hpp"
+#include "services/format.hpp"
+#include "services/mount.hpp"
+#include "services/save_stat.hpp"
 #include "services/memory.hpp"
 #include "services/ngs2.hpp"
 #include "runtime/generated_startup.hpp"
@@ -207,6 +210,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                            "invalid_user_service_call", "invalid_user_service_return")) return event;
         returned_user_service = true;
     }
+    // The only supported filesystem sequence is a failed read-only mount
+    // followed by a lookup in this session's empty save namespace.
+    uint64_t missing_point{}, formatted_address{};
+    std::array<uint8_t, 64> formatted{};
+    size_t formatted_length{};
     for (const auto& call : main.calls) {
         if (!returned_user_service) throw std::runtime_error("invalid_platform_setup");
         auto run = [&](auto matches, auto invoke) {
@@ -393,6 +401,45 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::save_dialog_initialize_binding, [&](const auto&) {
                 return dialogs.initialize_save_dialog(modules.save_dialog_loaded());
             })) return event;
+            break;
+        case Service::save_mount:
+            if (!run(services::save_mount_binding, [&](const auto& args) {
+                if (args.rdi != call.source || args.rsi != call.output)
+                    throw std::runtime_error("invalid_platform_call");
+                return services::SaveMount::mount(engine.memory(), args.rdi, args.rsi, save_data_initialized());
+            })) return event;
+            if (event.exit.state.rax == services::SaveMount::not_found) missing_point = call.output;
+            break;
+        case Service::format:
+            if (!run(services::snprintf_binding, [&](const auto& args) {
+                if (!missing_point || args.rdi != call.output || args.rsi != call.length ||
+                    args.rdx != call.source || args.rcx != call.options || args.rcx != missing_point)
+                    throw std::runtime_error("invalid_platform_call");
+                return services::guest_snprintf(engine.memory(), args.rdi, args.rsi, args.rdx,
+                                                args.rcx, args.r8, args.rax);
+            })) return event;
+            formatted_length = event.exit.state.rax;
+            if (formatted_length >= call.length || formatted_length >= formatted.size() ||
+                engine.memory().read(call.output, std::span(formatted).first(formatted_length + 1)) != cpu::CopyResult::ok ||
+                formatted[formatted_length]) throw std::runtime_error("invalid_save_path");
+            formatted_address = call.output;
+            break;
+        case Service::save_stat:
+            if (!run(services::kernel_stat_binding, [&](const auto& args) {
+                if (!missing_point || !formatted_address || args.rdi != formatted_address ||
+                    args.rdi != call.source || args.rsi != call.output)
+                    throw std::runtime_error("invalid_platform_call");
+                return services::save_stat(engine.memory(), args.rdi, args.rsi,
+                    {reinterpret_cast<const char*>(formatted.data()), formatted_length});
+            })) return event;
+            break;
+        case Service::save_unmount:
+            if (!run(services::save_unmount_binding, [&](const auto& args) {
+                if (!missing_point || args.rsi != call.output || args.rsi != missing_point)
+                    throw std::runtime_error("invalid_platform_call");
+                return services::SaveMount::unmount(engine.memory(), args.rdi, args.rsi, save_data_initialized());
+            })) return event;
+            missing_point = formatted_address = 0;
             break;
         default: throw std::runtime_error("unsupported_platform_service");
         }

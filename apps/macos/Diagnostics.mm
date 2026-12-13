@@ -21,12 +21,20 @@ NSString *startupDescription(NSString *launchFlag) {
     if ([launchFlag isEqual:@"--execute-sampler"]) return @"Verify the sampler workspace and create a silent rack.";
     if ([launchFlag isEqual:@"--execute-submixer"]) return @"Check the guest configuration and create a silent submixer.";
     if ([launchFlag isEqual:@"--execute-voices"]) return @"Configure five silent voices and stop at the reverb workspace query.";
+    if ([launchFlag isEqual:@"--execute-outputs"]) return @"Check silent routing and stop before thread setup.";
+    if ([launchFlag isEqual:@"--execute-threads"]) return @"Check the single-thread limit and guest cleanup.";
+    if ([launchFlag isEqual:@"--execute-records"]) return @"Check the guest callback table and the save directory name.";
+    if ([launchFlag isEqual:@"--execute-dialogs"]) return @"Initialize the offline services and stop before mounting a save.";
     return @"Run to the selected startup boundary.";
 }
 
 // Report only observed progress, even if the selected mode aimed further.
 static NSString *progress(NSDictionary *report) {
     if (![report[@"executed"] isEqual:@YES]) return nil;
+    if ([report[@"save_dialog_initialized"] isEqual:@YES]) return @"Offline save services initialized";
+    if ([report[@"save_dialog_loaded"] isEqual:@YES]) return @"Save dialog module loaded";
+    if ([report[@"thread_status"] isEqual:@(0x80020023u)]) return @"Single-thread limit reached";
+    if ([report[@"mastering_handle"] isKindOfClass:NSNumber.class]) return @"Silent output rack created";
     if ([report[@"voice_controls"] unsignedIntegerValue])
         return [NSString stringWithFormat:@"Silent voices configured · %@", report[@"voice_controls"]];
     if ([report[@"submixer_handle"] isKindOfClass:NSNumber.class]) return @"Silent submixer created";
@@ -83,6 +91,8 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
                             @"main_entered", @"main_services", @"game_intent_returned", @"video_out_handle", @"user_service_priority",
                             @"pad_initialized", @"initial_user", @"pad_handle", @"pad_info_returned", @"copied", @"ngs2_loaded", @"ngs2_queried", @"allocation", @"ngs2_handle", @"sampler_handle", @"sampler_queried",
                             @"submixer_handle", @"submixer_queried", @"rack_info_returned", @"voice_returns", @"voice_controls",
+                            @"reverb_handle", @"mastering_handle", @"play_events", @"thread_status",
+                            @"save_dialog_loaded", @"save_data_initialized", @"common_initialized", @"save_dialog_initialized",
                             @"verified_prefixes", @"prefix_dispatches", @"provider", @"slot",
                             @"dispatch_count", @"elapsed_us",
                             @"relative", @"eager", @"plt", @"deferred", @"source_unchanged"]) {

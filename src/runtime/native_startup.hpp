@@ -38,7 +38,8 @@ struct UserServiceCall {
     uint64_t trap_pc, return_pc, rsp;
 };
 enum class Service { pad_init, initial_user, pad_open, pad_info, copy, sysmodule, ngs2_query, allocate, ngs2_create, rack_query, rack_create, rack_info, voice_handle, voice_control, voice_run,
-                     attr_init, attr_stack, thread_create, attr_destroy, fill, strlcpy, save_data, common_dialog, save_dialog };
+                     attr_init, attr_stack, thread_create, attr_destroy, fill, strlcpy, save_data, common_dialog, save_dialog,
+                     save_mount, format, save_stat, save_unmount };
 struct PlatformCall {
     Service service;
     uint64_t trap_pc, return_pc, rsp, output;

@@ -42,6 +42,18 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
                          bias + 0x1dd65, frame - 232, 0});
     if (through >= Through::mount_zero)
         calls.push_back({Service::fill, service_base + 2, bias + 0x1de7e, frame - 584, save + 40, 0, 80});
+    if (through >= Through::save_mount)
+        calls.push_back({Service::save_mount, activate(Through::save_mount, 0x2252950, "ZP4e7rlzOUk#N#O"),
+                         bias + 0x1dedd, frame - 584, save + 120, save + 40});
+    if (through >= Through::format)
+        calls.push_back({Service::format, activate(Through::format, 0x2252920, "eLdDw6l0-bU#D#E"),
+                         bias + 0x1dc88, frame - 264, frame - 80, bias + 0x21f12d7, 64, save + 120});
+    if (through >= Through::save_stat)
+        calls.push_back({Service::save_stat, activate(Through::save_stat, 0x2252948, "eV9wAD2riIA#C#D"),
+                         bias + 0x1ddaa, frame - 232, frame - 200, frame - 80});
+    if (through >= Through::save_unmount)
+        calls.push_back({Service::save_unmount, activate(Through::save_unmount, 0x2252960, "uW4vfTwMQVo#N#O"),
+                         bias + 0x1e02a, frame - 264, save + 120});
 }
 
 inline bool verify_records(cpu::GuestMemory& memory, const Result& result, Through through,
@@ -82,6 +94,20 @@ inline bool verify_records(cpu::GuestMemory& memory, const Result& result, Throu
     case Through::save_dialog:
         return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x1de7e, frame - 584) &&
                r.rdi == save + 40 && !r.rsi && r.rdx == 80;
+    case Through::save_mount:
+        return next("libc.prx", "eLdDw6l0-bU#D#E", 0x2252920, 0x1dc88, frame - 264) &&
+               r.rdi == frame - 80 && r.rsi == 64 && r.rdx == bias + 0x21f12d7 &&
+               r.rcx == save + 120 && !(r.rax & 255) && r.r8 &&
+               read(bias + 0x226eb88, r.r8) && read(save + 120, std::array<uint8_t, 16>{});
+    case Through::format:
+        return next("libkernel.prx", "eV9wAD2riIA#C#D", 0x2252948, 0x1ddaa, frame - 232) &&
+               r.rdi == frame - 80 && r.rsi == frame - 200 && r.rax && r.rax < 64 && read(r.rdi + r.rax, uint8_t{});
+    case Through::save_stat:
+        return next("libSceSaveData.native.prx", "uW4vfTwMQVo#N#O", 0x2252960, 0x1e02a, frame - 264) &&
+               !r.rdi && r.rsi == save + 120 && read(frame - 208, services::kernel_enoent);
+    case Through::save_unmount:
+        return next("libSceSysmodule.prx", "g8cM39EUZ6o#I#J", 0x22526f8, 0x15f48, frame - 72) &&
+               r.rdi == 261 && read(save + 184, uint8_t{});
     case Through::mount_zero:
         return next("libSceSaveData.native.prx", "ZP4e7rlzOUk#N#O", 0x2252950, 0x1dedd, frame - 584) &&
                r.rdi == save + 40 && r.rsi == save + 120 &&

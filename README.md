@@ -218,6 +218,16 @@ verify three earlier checkpoints before the final run. They validate the
 200-byte submixer configuration and five stereo voice setups. They do
 not render samples or open audio hardware.
 
+Further silent checkpoints cover reverb, voice commands, mastering and
+routing. Use `--execute-outputs` to reach the thread attribute call.
+`--execute-threads` checks a 256 KiB stack request and the guest cleanup
+after the single runnable slot is exhausted. No worker is started.
+`--execute-records` checks the callback table and bounded save name copy.
+`--execute-save-user` loads the offline dialog module and reads the initial
+user again. `--execute-dialogs` initializes the three session-local services
+and stops before a read-only mount. Each group has a matching `--prepare-`
+option. These checkpoints never access a host save directory.
+
 These modes stop at a service boundary. They open no host audio device and
 present no frames. See the [static inventory](tools/inventory.md) for a
 reproducible list of the VideoOut profile's callable and deferred imports.
