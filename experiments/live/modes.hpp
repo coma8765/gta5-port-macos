@@ -28,7 +28,9 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      sync_owner, sync_limit,
                      layout_clear, layout_reset,
                      surface_size, surface_allocate,
-                     surface_label, surface_map };
+                     surface_label, surface_map,
+                     surface_registration, second_surface,
+                     video_attribute, video_entries };
 }
 
 enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
@@ -60,7 +62,9 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_sync_registration, sync_owner, sync_limit,
                       prepare_surface_layout, layout_clear, layout_reset,
                       prepare_surface_allocate, surface_size, surface_allocate,
-                      prepare_surface_map, surface_label, surface_map , count };
+                      prepare_surface_map, surface_label, surface_map,
+                      prepare_display_buffers, surface_registration, second_surface,
+                      prepare_display_attributes, video_attribute, video_entries , count };
 
 // A CLI flag selects one link profile. Grouped executions include the
 // preceding N commands in the same group, each in a fresh session.
@@ -263,6 +267,14 @@ inline constexpr LiveOption options[] = {
     {"--prepare-surface-map", LiveMode::prepare_surface_map, Through::surface_map},
     {"--execute-surface-label", LiveMode::surface_label, Through::surface_label},
     {"--execute-surface-map", LiveMode::surface_map, Through::surface_map, 1},
+
+    {"--prepare-display-buffers", LiveMode::prepare_display_buffers, Through::second_surface},
+    {"--execute-surface-registration", LiveMode::surface_registration, Through::surface_registration},
+    {"--execute-display-buffers", LiveMode::second_surface, Through::second_surface, 1},
+
+    {"--prepare-display-attributes", LiveMode::prepare_display_attributes, Through::video_entries},
+    {"--execute-video-attribute", LiveMode::video_attribute, Through::video_attribute},
+    {"--execute-display-attributes", LiveMode::video_entries, Through::video_entries, 1},
 };
 
 static_assert([] {

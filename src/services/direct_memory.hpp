@@ -78,6 +78,17 @@ public:
     static constexpr uint64_t capacity = 128 * 1024 * 1024;
     static_assert(base + capacity <= 0x60000000);
 
+    // Registration requires an entire named allocation owned by this
+    // session. Adjacent mappings do not form one larger surface.
+    bool mapped(uint64_t address, uint64_t size) const {
+        if (!address || !size) return false;
+        for (const auto& [_, allocation] : allocations) {
+            if (allocation.address == address && allocation.size == size)
+                return true;
+        }
+        return false;
+    }
+
     uint32_t allocate(cpu::GuestMemory& memory, uint64_t size, uint64_t alignment,
                       uint64_t type, uint64_t output) {
         if (type != 12) throw std::runtime_error("unsupported_direct_type");

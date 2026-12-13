@@ -8,6 +8,7 @@
 #include "services/registration.hpp"
 #include "services/driver_state.hpp"
 #include "services/label.hpp"
+#include "services/video_attribute.hpp"
 #include "services/memory.hpp"
 #include "services/ngs2.hpp"
 #include "runtime/generated_startup.hpp"
@@ -558,6 +559,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         }
+        case Service::video_attribute:
+            if (!run(services::video_attribute_binding, [&](const auto& args) {
+                if (!returned_video_handle || args.rdi != call.output)
+                    throw std::runtime_error("invalid_video_attribute");
+                services::video_attribute(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx, args.r8,
+                                          args.r9, stack_word(engine, args.rsp + 8),
+                                          stack_word(engine, args.rsp + 16));
+                return args.rax; // The setter has a void return convention.
+            })) return event;
+            break;
         default: throw std::runtime_error("unsupported_platform_service");
         }
     }
