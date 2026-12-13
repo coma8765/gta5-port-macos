@@ -25,7 +25,7 @@ def native_imports(data, intent, video, user, pad):
     if user:
         descriptors.append((13, 12))
     if pad:
-        descriptors.extend([(9, 8), (7, 6), (3, 2), (14, 13), (15, 14), (16, 15), (6, 5), (2, 1), (1, 0)])
+        descriptors.extend([(9, 8), (7, 6), (3, 2), (14, 13), (15, 14), (16, 15), (6, 5), (2, 1), (1, 0), (10, 9)])
     for i, (module, library_id) in enumerate(descriptors):
         base = dynamic + 48 * i
         assert all(struct.unpack_from("<Q", data, base + j * 16)[0] == 1 for j in range(3))
@@ -86,7 +86,9 @@ def native_imports(data, intent, video, user, pad):
                         (b"VideoAttrXXXXXX", b"PjS5uASwcV8#K#L"),
                         (b"VideoBuffersXXX", b"rKBUtgRrtbk#K#L"),
                         (b"CompareXXXXXXXX", b"Ovb2dSJOAuE#D#E"),
-                        (b"ShaderCreateXXX", b"f3dg2CSgRKY#B#C")):
+                        (b"ShaderCreateXXX", b"f3dg2CSgRKY#B#C"),
+                        (b"CounterFreqXXXX", b"BNowx2l588E#C#D"),
+                        (b"SystemStatusXXX", b"rPo6tV8D9bM#J#K")):
         data = data.replace(symbol, nid)
     return data
 
@@ -193,7 +195,8 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
                      "libSceSaveDataDialog.native.prx", "libSceSaveDataDialog", "libSceSaveDataDialog.native",
                      "libSceNpUniversalDataSystem.prx", "libSceNpUniversalDataSystem", "spare11",
                      "libSceAgc.prx", "libSceAgc", "spare12",
-                     "libSceAgcDriver.prx", "libSceAgcDriver", "spare13")
+                     "libSceAgcDriver.prx", "libSceAgcDriver", "spare13",
+                     "libSceSystemService.prx", "libSceSystemService", "spare14")
         for dep in deps:
             library(root, llvm, dep, ".text\nret")
         flags = ["--no-as-needed", *deps]
@@ -1495,9 +1498,19 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             call CopyServiceXXXX@PLT
             lea 512(%rax), %rdi
             mov $0x62002b60, %esi
+            movb $0x61, 39(%rsi)
             mov $40, %edx
             .org 0x2060, 0x90
             call CopyServiceXXXX@PLT
+            cmp $0x56660200, %rax
+            jne fail
+            .org 0x2080, 0x90
+            call CounterFreqXXXX@PLT
+            cmp $1596300209, %rax
+            jne fail
+            mov $0x62002d80, %edi
+            .org 0x20a0, 0x90
+            call SystemStatusXXX@PLT
         .endif
         .endif
         .endif
