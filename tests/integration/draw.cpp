@@ -130,6 +130,57 @@ static void check_capture(const std::filesystem::path& directory) {
     rejects([&]{ late.session.start_capture(1); }, "capture_started_late");
 }
 
+static void check_matching_alias(const std::filesystem::path& directory) {
+    // The texture spans the last two command words and first two shader words.
+    const std::array<uint8_t, 16> expected{0, 0, 0, 0, 0, 0, 0, 0, 0xff, 2, 0, 0x7e, 0, 0, 0x80, 0x3f};
+    for (bool record : {false, true}) {
+        DrawGuest guest(directory, 'A');
+        const auto address = guest.base + 320;
+        for (unsigned offset : {160u, 272u})
+            guest.engine->write(guest.base + offset, std::bit_cast<std::array<uint8_t, 8>>(address));
+        if (record) guest.session.start_capture(42);
+        unsigned submits = 0, flips = 0;
+        check(guest.run([&](const gpu::Triangle& draw, const auto&) {
+            ++submits;
+            check(draw.texture_address == address && draw.texture == expected, "wrong aliased texture");
+            return 0;
+        }, [&](unsigned fence) {
+            ++flips;
+            check(fence == 7, "wrong aliased fence");
+            return 0;
+        }) == 0 && submits == 1 && flips == 1, "aliased draw failed");
+        if (!record) continue;
+
+        const auto captured = gpu::decode_capture(gpu::encode_capture(guest.session.capture()));
+        unsigned frames = 0;
+        check(gpu::replay(captured, [&](const gpu::Frame& frame) {
+            ++frames;
+            check(frame.draw.texture == expected, "aliased replay diverged");
+            return 0;
+        }) == 0 && frames == 1, "missing aliased replay");
+
+        auto snapshot = guest.session.last_submission().value();
+        try {
+            gpu::encode_submission(snapshot);
+            throw std::runtime_error("PS5S accepted overlapping ranges");
+        } catch (const gpu::Error& error) {
+            check(std::string_view(error.reason) == "overlapping_submission_buffers", "wrong PS5S error");
+        }
+        for (unsigned byte : {7u, 15u}) {
+            auto bad = snapshot;
+            bad.resources.front().bytes[byte] ^= 1;
+            gpu::FrameQueue queue;
+            try {
+                gpu::submit_snapshot(queue, bad);
+                throw std::runtime_error("bridge accepted conflicting bytes");
+            } catch (const gpu::Error& error) {
+                check(std::string_view(error.reason) == "snapshot_conflict" &&
+                      error.address == address + byte, "wrong conflicting byte");
+            }
+        }
+    }
+}
+
 static void check_repeat(const std::filesystem::path& directory, bool advance) {
     DrawGuest guest(directory, 'A');
     // Replace the post-flip UD2 at +97 with a short jump back to +0.
@@ -268,6 +319,7 @@ int main(int argc, char** argv) try {
     check_deadline();
     check_fixtures(directory);
     check_capture(directory);
+    check_matching_alias(directory);
     check_boundary(directory);
     check_repeat(directory, false);
     check_repeat(directory, true);

@@ -7,7 +7,8 @@ gpu::SubmissionCapture snapshot_submission(cpu::GuestMemory& memory, gpu::Origin
                                            gpu::Address pc, gpu::Word sequence,
                                            const SubmissionRanges& ranges) {
     static_assert(std::endian::native == std::endian::little);
-    gpu::validate_ranges(ranges.commands, ranges.vertex, ranges.fragment, ranges.resources);
+    gpu::validate_ranges(ranges.commands, ranges.vertex, ranges.fragment, ranges.resources,
+                         gpu::runtime_layout(origin));
     gpu::SubmissionCapture capture{origin, ranges.queue_id, sequence, pc};
     auto copy = [&](gpu::BufferRange range, auto& data, const char* reason, size_t index = 0) {
         if (!range.bytes) return;
@@ -28,7 +29,7 @@ gpu::SubmissionCapture snapshot_submission(cpu::GuestMemory& memory, gpu::Origin
         copy(range, resource.bytes, "resource_range", capture.resources.size());
         capture.resources.push_back(std::move(resource));
     }
-    gpu::validate_submission(capture);
+    gpu::validate_submission(capture, gpu::runtime_layout(origin));
     return capture;
 }
 }
