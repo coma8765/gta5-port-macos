@@ -81,6 +81,7 @@ void print(const ps5::runtime::LiveReport& report) {
               << R"(,"voice_controls":)" << r.voice_controls
               << R"(,"reverb_queried":)" << r.reverb_queried
               << R"(,"reverb_handle":)" << number(r.reverb_handle)
+              << R"(,"voice_playing":)" << r.voice_playing
               << R"(,"main_services":)" << r.main_services
               << R"(,"verified":)" << report.verified
               << R"(,"last_stage":)" << std::quoted(r.stage)
@@ -160,6 +161,11 @@ int main(int argc, char** argv) {
         {"--execute-reverb-allocate", LiveMode::reverb_allocate},
         {"--execute-reverb-create", LiveMode::reverb_create},
         {"--execute-reverb", LiveMode::reverb_voice},
+        {"--prepare-voice-run", LiveMode::prepare_run},
+        {"--execute-reverb-setup", LiveMode::reverb_setup},
+        {"--execute-parameter-copy", LiveMode::parameter_copy},
+        {"--execute-parameters", LiveMode::parameters},
+        {"--execute-voice-run", LiveMode::voice_run},
     };
     const auto option = std::ranges::find(options, flag, &Option::flag);
     if (option == std::end(options)) {

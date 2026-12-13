@@ -108,6 +108,34 @@ bool reverb_boundary(cpu::Engine& engine, const Result& result, const loader::Bi
         return result.reverb_handle == 4 && regs.rdi == 4 && !regs.rsi && regs.rdx == bias + 0x2272520 &&
                result.slot == bias + 0x22527d8 && services::ngs2_voice_handle_binding(binding, pc) &&
                result.return_pc == bias + 0x16d2c;
+    case Through::reverb_setup:
+        return regs.rdi == frame - 864 && regs.rsi == bias + 0x226e120 && regs.rdx == 88 &&
+               result.slot == bias + 0x2252680 && services::memcpy_binding(binding, pc) &&
+               result.return_pc == bias + 0x18057;
+    case Through::parameter_copy: {
+        std::array<uint8_t, 88> parameters{}, original{};
+        std::array<uint8_t, 8> header{};
+        return regs.rdi == 0x3000 && regs.rsi == frame - 872 &&
+               engine.memory().read(regs.rsi, header) == cpu::CopyResult::ok &&
+               std::bit_cast<uint64_t>(header) == 0x2001000100000060ull &&
+               engine.memory().read(regs.rsi + 8, parameters) == cpu::CopyResult::ok &&
+               engine.memory().read(bias + 0x226e120, original) == cpu::CopyResult::ok && original == parameters &&
+               result.slot == bias + 0x2252800 && services::ngs2_voice_control_binding(binding, pc) &&
+               result.return_pc == bias + 0x1739d;
+    }
+    case Through::parameters: {
+        std::array<uint8_t, 12> event{};
+        constexpr std::array<uint32_t, 3> words{2, 1024, 1};
+        return regs.rdi == 0x3000 && regs.rsi == frame - 792 && regs.rdx == 1 &&
+               engine.memory().read(regs.rsi, event) == cpu::CopyResult::ok &&
+               std::bit_cast<std::array<uint32_t, 3>>(event) == words &&
+               result.slot == bias + 0x2252808 && binding.required.module == "libSceNgs2.prx" &&
+               result.target == "AbYvTOZ8Pts#G#H" && result.return_pc == bias + 0x17410;
+    }
+    case Through::voice_run:
+        return result.voice_playing && regs.rdi == frame - 688 && regs.rsi == bias + 0x21f4378 &&
+               regs.rdx == 184 && result.slot == bias + 0x2252680 &&
+               services::memcpy_binding(binding, pc) && result.return_pc == bias + 0x17478;
     case Through::reverb_voice: {
         std::array<uint8_t, 24> setup{};
         constexpr std::array<uint32_t, 6> words{24, 0x20010000, 2, 2, 0, 0};
@@ -139,6 +167,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     prep.check();
     const auto through = [&] {
         switch (mode) {
+        case LiveMode::prepare_run: case LiveMode::voice_run: return Through::voice_run;
+        case LiveMode::reverb_setup: return Through::reverb_setup;
+        case LiveMode::parameter_copy: return Through::parameter_copy;
+        case LiveMode::parameters: return Through::parameters;
         case LiveMode::prepare_reverb: case LiveMode::reverb_voice: return Through::reverb_voice;
         case LiveMode::reverb_query: return Through::reverb_query;
         case LiveMode::reverb_allocate: return Through::reverb_allocate;
@@ -188,6 +220,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool mix_query = through >= Through::mix_query;
     const bool mix_alloc = through >= Through::mix_allocate;
     const bool mix_create = through >= Through::mix_create;
+    const bool run = through >= Through::voice_run;
+    const bool parameters = through >= Through::parameters;
+    const bool param_copy = through >= Through::parameter_copy;
+    const bool setup_reverb = through >= Through::reverb_setup;
     const bool reverb = through >= Through::reverb_query;
     const bool reverb_alloc = through >= Through::reverb_allocate;
     const bool reverb_create = through >= Through::reverb_create;
@@ -197,7 +233,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool control = through >= Through::control;
     const bool voices = through >= Through::voices;
     const unsigned extra = pad + initial + opened + info + copy + module + query + create +
-                           sampler + sampler_create + rack_info + voice + control;
+                           sampler + sampler_create + rack_info + voice + control + run;
     const bool user = through >= Through::user_service;
     const bool video = through >= Through::video_out;
     const bool intent = through >= Through::game_intent;
@@ -428,6 +464,16 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                             audio_sp, image.bias + 0x2272518, inner_frame - 72, services::Ngs2::reverb_id});
                         if (reverb_voice) calls.push_back({Service::voice_handle, lookup, image.bias + 0x16d2c,
                             audio_sp, image.bias + 0x2272520, 0});
+                        if (setup_reverb) calls.push_back({Service::voice_control, setup, image.bias + 0x17335,
+                            audio_sp - 80, inner_frame - 800, 0x3000});
+                        if (param_copy) calls.push_back({Service::copy,
+                            activate(Through::copy, 0x2252680, "Q3VBxCXhUHs#D#E"), image.bias + 0x18057,
+                            audio_sp - 208, inner_frame - 864, image.bias + 0x226e120, 88});
+                        if (parameters) calls.push_back({Service::voice_control, setup, image.bias + 0x1739d,
+                            audio_sp - 144, inner_frame - 872, 0x3000});
+                        if (run) calls.push_back({Service::voice_run,
+                            activate(Through::voice_run, 0x2252808, "AbYvTOZ8Pts#G#H"), image.bias + 0x17410,
+                            audio_sp - 64, inner_frame - 792, 0x3000, 1});
                     }
                 }
             }
@@ -451,7 +497,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             result.constructors_returned == startup.dt_init->targets.size() &&
             result.reverb_queried == reverb && result.reverb_handle.has_value() == reverb_create &&
             result.rack_info_returned == rack_info && result.voice_returns == (voices ? 5u + reverb_voice : unsigned(voice)) &&
-            result.voice_controls == (voices ? 5u : unsigned(control)) &&
+            result.voice_playing == run && result.voice_controls == (voices ? 5u + setup_reverb + parameters : unsigned(control)) &&
             result.submixer_queried == mix_query && result.submixer_handle.has_value() == mix_create &&
             result.sampler_queried == sampler && result.sampler_handle.has_value() == sampler_create &&
             result.allocation.has_value() == allocate && result.ngs2_handle.has_value() == create &&
@@ -461,7 +507,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             result.pad_handle.has_value() == opened &&
             result.game_intent_returned == intent && result.user_service_priority.has_value() == user &&
             result.main_services == unsigned(2 + intent + 2 * video + user + startup.main_call->calls.size()) &&
-            result.reason == ((query && !allocate) || (sampler && !sampler_alloc) || (sampler_create && !mix_create) || control ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
+            result.reason == ((query && !allocate) || (sampler && !sampler_alloc) || (sampler_create && !mix_create) || (control && through != Through::parameters) ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
             regs.rip == trap->first + 1 && result.video_out_handle.has_value() == video &&
             engine->memory().read(frame - 48, params) == cpu::CopyResult::ok && params == expected;
         if (report.verified && intent) {
@@ -502,7 +548,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             }
             if (copy) {
                 std::array<uint8_t, 152> source{}, destination{};
-                report.verified = report.verified && regs.rsp == inner_frame - 752 - 8 - (sampler_create && !mix ? 32 : voice && !control ? 64 : reverb_voice ? 80 : 0) &&
+                const auto extra_stack = run ? 32 : parameters ? 64 : param_copy ? 144 : setup_reverb ? 208 :
+                    reverb_voice ? 80 : voice && !control ? 64 : sampler_create && !mix ? 32 : 0;
+                report.verified = report.verified && regs.rsp == inner_frame - 752 - 8 - extra_stack &&
                     engine->memory().read(inner_frame + 512, source) == cpu::CopyResult::ok &&
                     engine->memory().read(bias + 0x2272600, destination) == cpu::CopyResult::ok &&
                     destination == source;
@@ -757,6 +805,8 @@ LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limit
                                                  LiveMode::sampler_create};
             constexpr std::array mix_steps{LiveMode::mix_copy, LiveMode::mix_query,
                                            LiveMode::mix_allocate, LiveMode::mix_create};
+            constexpr std::array command_steps{LiveMode::reverb_setup, LiveMode::parameter_copy,
+                                               LiveMode::parameters, LiveMode::voice_run};
             constexpr std::array reverb_steps{LiveMode::reverb_query, LiveMode::reverb_allocate,
                                               LiveMode::reverb_create, LiveMode::reverb_voice};
             constexpr std::array voice_steps{LiveMode::rack_info, LiveMode::voice, LiveMode::control, LiveMode::voices};
@@ -764,7 +814,8 @@ LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limit
             for (std::span<const LiveMode> group : {std::span<const LiveMode>(sampler_steps),
                                                     std::span<const LiveMode>(mix_steps),
                                                     std::span<const LiveMode>(voice_steps),
-                                                    std::span<const LiveMode>(reverb_steps)}) {
+                                                    std::span<const LiveMode>(reverb_steps),
+                                                    std::span<const LiveMode>(command_steps)}) {
                 auto step = std::ranges::find(group, mode);
                 if (step != group.end()) stages = group.first(step - group.begin() + 1);
             }

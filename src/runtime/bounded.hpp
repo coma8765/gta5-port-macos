@@ -23,6 +23,7 @@ struct Result {
     bool reverb_queried{};
     std::optional<uint64_t> reverb_handle;
     bool rack_info_returned{};
+    bool voice_playing{};
     unsigned voice_returns{}, voice_controls{};
     bool sampler_queried{}, submixer_queried{};
     std::optional<uint64_t> submixer_handle;
