@@ -352,7 +352,39 @@ void create_checks() {
     check(system.voice_run(mem, 0x2000, event, 1) == 0 && system.voice_playing(0x2000));
     check(!system.voice_playing(0x2001));
 
+    constexpr uint64_t master_work = 71505, master_output = result + 88, master_base = 71512;
+    mem.bytes.resize(master_work + 231, 0xa5);
+    std::fill_n(mem.bytes.data() + options, 184, 0);
+    put(options, 184);
+    put(options + 76, uint64_t{3} << 32 | 512);
+    put(options + 84, 1);
+    put(options + 176, uint64_t{8} << 32 | 8);
+    auto master_query = [&] { return Ngs2::rack_query(mem, 12288, options, context); };
+    auto master = [&] { return system.rack_create(mem, 1, 12288, options, context, master_output); };
+    fails("unsupported_ngs2_rack", [&] { Ngs2::rack_query(mem, 12288, 0, context); });
+    for (unsigned i = 0; i < 184; ++i) {
+        mem.bytes[options + i] ^= 1;
+        fails("unsupported_ngs2_rack", master_query);
+        mem.bytes[options + i] ^= 1;
+    }
+    check(master_query() == 0 && word(context + 8) == 230);
+    put(context, reverb_work);
+    fails("ngs2_buffer_overlap", master);
+    put(context, master_work);
+    mem.protected_address = master_output;
+    fails("ngs2_output_unwritable", master);
+    mem.protected_address = 0;
+    check(!system.lookup_rack(5) && word(info + 104) == 3);
+    check(master() == 0 && word(master_output) == 5 && word(info + 104) == 4);
+    check(word(master_base + 96) == (uint64_t{12288} << 32 | 2));
+    check(!word(master_base + 128)); // no matrices or ports
+    check(mem.bytes[master_base - 1] == 0xa5 && mem.bytes[master_base + 216] == 0xa5);
+    for (unsigned i = 0; i < 3; ++i)
+        check(system.voice_handle(mem, 5, i, result) == 0 && word(result) == 0x4000 + i);
+    fails("invalid_ngs2_voice_index", [&] { system.voice_handle(mem, 5, 3, result); });
+    fails("ngs2_rack_already_created", master);
     Ngs2 fresh;
+    check(!fresh.lookup_rack(5));
     check(!fresh.voice_playing(0x3000));
     check(!fresh.reverb_parameters() && fresh.reverb_output_channels() == 0);
     check(!fresh.lookup_rack(4));
