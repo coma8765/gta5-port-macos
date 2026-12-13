@@ -1428,7 +1428,7 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             add $0x7f0, %rsp
             cmpb $3, 0x62001e20
             je status_arguments
-            ja callback_begin
+            ja invalid_late_case
             jmp shader_arguments
         shader_created:
             cmpq $0x56640000, 0x620025e0
@@ -1544,6 +1544,7 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             jne fail
             mov %rax, 0x62002e70
             movb $0x29, 15(%rax)
+        thread_construct_args:
             mov $0x62002e80, %edi
             .org 0x2130, 0x90
             call PadConstructXXX@PLT
@@ -1568,6 +1569,16 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             jne fail
             .org 0x21b0, 0x90
             call PadDestroyXXXXX@PLT
+            mov $0x62002e80, %edi
+            cmpq $0, 8(%rdi)
+            jne fail
+            cmpq $0, 16(%rdi)
+            jne fail
+            cmpq $0x68000000, 64(%rdi)
+            jne fail
+            mov $16, %edi
+            .org 0x21f0, 0x90
+            call OperatorNewXXXX@PLT
             .org 0x2200, 0x90
             call HideSplashXXXXX@PLT
         .endif
@@ -1633,6 +1644,10 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             add $8, %rsp
             xor %eax, %eax
             ret
+        invalid_late_case:
+            cmpb $5, 0x62001e20
+            je thread_construct_args
+            jmp callback_begin
         .endif
         .data
         marker: .long 0
