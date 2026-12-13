@@ -48,7 +48,8 @@ def native_imports(data, intent, video, user, pad):
                         (b"MallocServiceXX", b"gQX+4GDQjpM#D#E"),
                         (b"Ngs2CreateXXXXX", b"koBbCMvOKWw#G#H"),
                         (b"RackQueryXXXXXX", b"0eFLVCfWVds#G#H"),
-                        (b"RackCreateXXXXX", b"cLV4aiT9JpA#G#H")):
+                        (b"RackCreateXXXXX", b"cLV4aiT9JpA#G#H"),
+                        (b"RackGetInfoXXXX", b"M4LYATRhRUE#G#H")):
         data = data.replace(symbol, nid)
     return data
 
@@ -323,6 +324,39 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov $200, %edx
             .org 0x3d0, 0x90
             call CopyServiceXXXX@PLT
+            cmp $0x62000500, %rax
+            jne fail
+            mov $8192, %edi
+            mov %rax, %rsi
+            mov $0x62000180, %edx
+            .org 0x400, 0x90
+            call RackQueryXXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov 0x62000188, %rdi
+            cmp $262, %rdi
+            jne fail
+            .org 0x430, 0x90
+            call MallocServiceXX@PLT
+            test %rax, %rax
+            je fail
+            mov %rax, 0x62000180
+            mov 0x62000280, %rdi
+            mov $8192, %esi
+            mov $0x62000500, %edx
+            mov $0x62000180, %ecx
+            mov $0x620002a0, %r8d
+            .org 0x470, 0x90
+            call RackCreateXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov 0x620002a0, %rdi
+            cmp $3, %rdi
+            jne fail
+            mov $0x62000600, %esi
+            mov $232, %edx
+            .org 0x4a0, 0x90
+            call RackGetInfoXXXX@PLT
         .endif
         .endif
         .endif
