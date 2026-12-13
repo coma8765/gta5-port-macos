@@ -57,7 +57,11 @@ void binding_checks() {
     b.symbol = b.required.identifier = b.selected->identity.identifier = "cLV4aiT9JpA#B#A";
     check(services::ngs2_rack_create_binding(b, trap));
     check(!services::ngs2_rack_query_binding(b, trap));
+    b.symbol = b.required.identifier = b.selected->identity.identifier = "M4LYATRhRUE#B#A";
+    check(services::ngs2_rack_info_binding(b, trap));
+    check(!services::ngs2_rack_query_binding(b, trap));
     b.required.module = "libSceAudioOut.prx";
+    check(!services::ngs2_rack_info_binding(b, trap));
     check(!services::ngs2_rack_create_binding(b, trap));
     check(!services::ngs2_create_binding(b, trap));
 }
@@ -208,6 +212,27 @@ void create_checks() {
         check(word(mix_info + 168 + 16 * i) == mixer->first_voice + i &&
               word(mix_info + 176 + 16 * i) == 0);
     fails("ngs2_rack_already_created", create);
+
+    constexpr uint64_t result = 71000;
+    mem.bytes.resize(result + 233, 0xa5);
+    auto get = [&] { return system.rack_info(mem, 3, result, 232); };
+    fails("invalid_ngs2_rack", [&] { system.rack_info(mem, 1, result, 232); });
+    fails("unsupported_ngs2_rack_info_size", [&] { system.rack_info(mem, 3, result, 231); });
+    fails("ngs2_buffer_overlap", [&] { system.rack_info(mem, 3, rack_work, 232); });
+    fails("ngs2_output_unwritable", [&] { system.rack_info(mem, 3, result + 2, 232); });
+    mem.protected_address = result;
+    fails("ngs2_output_unwritable", get);
+    mem.protected_address = 0;
+    mem.bytes[mix_info + 16] ^= 1;
+    fails("invalid_ngs2_rack_backing", get);
+    mem.bytes[mix_info + 16] ^= 1;
+    check(get() == 0);
+    const std::array<uint32_t, 58> expected{
+        0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, // name
+        3,0, 70633,0,262,0, 0,0,0,0,0,0,0,0,0,0, 0x12345678,0, 1,0,
+        1,8192,3,64,512,5,40,1,1,8,10,2,0,0,1};
+    check(std::memcmp(mem.bytes.data() + result, expected.data(), 232) == 0);
+    check(mem.bytes[result - 1] == 0xa5 && mem.bytes[result + 232] == 0xa5);
 
     Ngs2 fresh;
     check(!fresh.lookup_rack(2));
