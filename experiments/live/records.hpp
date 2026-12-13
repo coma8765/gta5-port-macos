@@ -365,6 +365,16 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
                                  activate(Through::thread_pad_destroy, 0x22532a0, "gjLRZgfb3i0#D#E"),
                                  bias + 0x168604, frame - 184, frame - 88});
         }
+        if (through >= Through::resource_reader) {
+            calls.push_back({Service::bulk_zero, service_base + 2, bias + 0x15f688, frame + 104,
+                             application_storage + 2392336, 0, 1694176});
+            calls.push_back({Service::copy, user_trap + 10, bias + 0xf86, frame - 104,
+                             frame + 40, bias + 0x2264030 + 114 * 48, 48});
+            calls.push_back({Service::fill, service_base + 2, bias + 0x1816e3, frame - 584,
+                             frame - 356, 0, 12});
+            calls.push_back({Service::allocate, allocation_trap, bias + 0x16a235, frame - 664,
+                             0, 0, 18568});
+        }
     }
 }
 
@@ -461,6 +471,12 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::resource_reader:
+        return next("libc.prx", "tIhsqj0qsFE#D#E", 0x2252698, 0x181c91, frame - 632) &&
+               result.allocation == first_worker_data + 16 * 16 && r.rdi == *result.allocation &&
+               read(frame - 356, uint32_t{8}) &&
+               read(application_storage + 2392336, uint64_t{}) &&
+               read(application_storage + 2392336 + 1694176 - 8, uint64_t{});
     case Through::worker_group:
         for (unsigned i = 0; i < 16; ++i) {
             const uint64_t tls = 0x68000000 + i * 0x50000;

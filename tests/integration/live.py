@@ -80,6 +80,7 @@ DEFERRED = {
     "--prepare-worker-release": 344,
     "--prepare-worker-parent": 343,
     "--prepare-worker-group": 343,
+    "--prepare-resource-reader": 343,
 }
 
 
