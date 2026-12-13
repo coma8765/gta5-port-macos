@@ -269,6 +269,7 @@ void create_checks() {
     auto control = [&] { return system.voice_control(mem, 0x2000, command); };
     fails("invalid_ngs2_voice", [&] { system.voice_control(mem, 0x1000, command); });
     fails("invalid_ngs2_voice", [&] { system.voice_control(mem, 0x2005, command); });
+    put(result + 218, word(command)); // readable header, one byte short in the payload
     fails("ngs2_command_unreadable", [&] { system.voice_control(mem, 0x2000, result + 218); });
     for (size_t i = 0; i < 16; ++i) {
         mem.bytes[command + i] ^= 1;
@@ -383,7 +384,39 @@ void create_checks() {
         check(system.voice_handle(mem, 5, i, result) == 0 && word(result) == 0x4000 + i);
     fails("invalid_ngs2_voice_index", [&] { system.voice_handle(mem, 5, 3, result); });
     fails("ngs2_rack_already_created", master);
+    constexpr auto patch = result + 160;
+    put(patch, uint64_t{5} << 32 | 24);
+    put(patch + 8, 0);
+    auto connect = [&](uint64_t source) { return system.voice_control(mem, source, patch); };
+    constexpr std::array<uint64_t, 6> producers{0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x3000};
+    constexpr std::array<uint64_t, 6> destinations{0x4000, 0x4000, 0x3000, 0x4002, 0x4001, 0x4000};
+    for (size_t i = 0; i < producers.size(); ++i) {
+        put(patch + 16, destinations[i]);
+        const auto before_patch = mem.bytes;
+        check(!system.voice_destination(producers[i]) && connect(producers[i]) == 0);
+        check(mem.bytes == before_patch);
+    }
+    auto patch_first = [&] { return connect(0x2000); };
+    for (auto invalid : {0, 1, 0x1000, 0x2000, 0x4003}) {
+        put(patch + 16, invalid);
+        fails("unsupported_ngs2_patch", patch_first);
+    }
+    put(patch + 16, 0x3000);
+    fails("unsupported_ngs2_patch", [&] { connect(0x3000); });
+    put(patch + 16, 0x4002);
+    for (auto offset : {8, 12}) {
+        mem.bytes[patch + offset] = 1;
+        fails("unsupported_ngs2_patch", patch_first);
+        mem.bytes[patch + offset] = 0;
+    }
+    mem.bytes[master_base + 168 + 32] ^= 1;
+    fails("invalid_ngs2_voice_backing", patch_first);
+    mem.bytes[master_base + 168 + 32] ^= 1;
+    for (size_t i = 0; i < producers.size(); ++i)
+        check(system.voice_destination(producers[i]) == destinations[i]);
+    check(patch_first() == 0 && system.voice_destination(0x2000) == 0x4002);
     Ngs2 fresh;
+    check(!fresh.voice_destination(0x2000));
     check(!fresh.lookup_rack(5));
     check(!fresh.voice_playing(0x3000));
     check(!fresh.reverb_parameters() && fresh.reverb_output_channels() == 0);
