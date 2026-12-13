@@ -59,6 +59,7 @@ DEFERRED = {
     "--prepare-stream-map": 352,
     "--prepare-stream-views": 352,
     "--prepare-static-data": 352,
+    "--prepare-resource-entry": 352,
 }
 
 
