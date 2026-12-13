@@ -15,7 +15,7 @@ def prepare(path, valid, mode="--prepare"):
             report["graphics_submission"] != "not_reached" or "graphics_source" in report or
             report["capture_file"] != "none" or report["dispatch_count"] or report["atexit_returns"] or report["callbacks_returned"] or
             report["verified"] is not False or report["game_intent_returned"] or
-            report["uds_registered"] or report["thread_status"] is not None or report["save_data_initialized"] or
+            report["agc_initialized"] or report["uds_registered"] or report["thread_status"] is not None or report["save_data_initialized"] or
             report["save_dialog_initialized"] or report["common_initialized"] or report["save_dialog_loaded"] or
             report["pad_initialized"] or report["provider"] or
             report["source_unchanged"] is not True or hashlib.sha256(path.read_bytes()).digest() != before or
@@ -32,7 +32,7 @@ def prepare(path, valid, mode="--prepare"):
                                            "--prepare-sysmodule": 389, "--prepare-ngs2-query": 388,
                                            "--prepare-allocate": 388, "--prepare-ngs2-create": 387,
                                            "--prepare-sampler": 385, "--prepare-submixer": 385,
-                                           "--prepare-voices": 382, "--prepare-reverb": 382, "--prepare-voice-run": 381, "--prepare-mastering": 381, "--prepare-routing": 381, "--prepare-outputs": 381, "--prepare-threads": 377, "--prepare-records": 376, "--prepare-save-user": 376, "--prepare-dialogs": 373, "--prepare-missing": 369, "--prepare-universal": 368, "--prepare-registration": 365, "--prepare-graphics": 364}[mode], module="eboot.bin")
+                                           "--prepare-voices": 382, "--prepare-reverb": 382, "--prepare-voice-run": 381, "--prepare-mastering": 381, "--prepare-routing": 381, "--prepare-outputs": 381, "--prepare-threads": 377, "--prepare-records": 376, "--prepare-save-user": 376, "--prepare-dialogs": 373, "--prepare-missing": 369, "--prepare-universal": 368, "--prepare-registration": 365, "--prepare-graphics": 364, "--prepare-agc": 363}[mode], module="eboot.bin")
         if any(report[k] != v for k, v in expected.items()):
             raise ValueError("unexpected startup plan")
     elif report["reason"] != "unsupported_source":
@@ -46,7 +46,7 @@ if len(sys.argv) == 3:
     prepare(Path(sys.argv[2]), True, "--prepare-main")
     prepare(Path(sys.argv[2]), True, "--prepare-game-intent")
     prepare(Path(sys.argv[2]), True, "--prepare-video-out")
-    for service in ("user-service", "pad-init", "initial-user", "pad-open", "pad-info", "copy", "sysmodule", "ngs2-query", "allocate", "ngs2-create", "sampler", "submixer", "voices", "reverb", "voice-run", "mastering", "routing", "outputs", "threads", "records", "save-user", "dialogs", "missing", "universal", "registration", "graphics"):
+    for service in ("user-service", "pad-init", "initial-user", "pad-open", "pad-info", "copy", "sysmodule", "ngs2-query", "allocate", "ngs2-create", "sampler", "submixer", "voices", "reverb", "voice-run", "mastering", "routing", "outputs", "threads", "records", "save-user", "dialogs", "missing", "universal", "registration", "graphics", "agc"):
         prepare(Path(sys.argv[2]), True, "--prepare-" + service)
 else:
     with tempfile.TemporaryDirectory() as scratch:

@@ -28,9 +28,11 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_save_user, dialog_module, save_user, prepare_dialogs, save_data, common_dialog, save_dialog, mount_zero,
                       prepare_missing, save_mount, format, save_stat, save_unmount,
                       prepare_universal, uds_module, uds_zero, uds_initialize, uds_user, prepare_registration, uds_context, uds_handle, uds_register,
-                      prepare_graphics, graphics_zero, graphics_reset, protect_write, protect_read };
+                      prepare_graphics, graphics_zero, graphics_reset, protect_write, protect_read,
+                      prepare_agc, agc_init };
 inline bool preparation_only(LiveMode mode) {
-    return mode == LiveMode::prepare_graphics ||
+    return mode == LiveMode::prepare_agc ||
+           mode == LiveMode::prepare_graphics ||
            mode == LiveMode::prepare_universal || mode == LiveMode::prepare_registration ||
            mode == LiveMode::prepare_missing ||
            mode == LiveMode::prepare_save_user || mode == LiveMode::prepare_dialogs ||

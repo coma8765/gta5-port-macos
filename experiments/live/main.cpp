@@ -92,6 +92,7 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
               << R"(,"save_dialog_initialized":)" << r.save_dialog_initialized
               << R"(,"save_dialog_loaded":)" << r.save_dialog_loaded
               << R"(,"uds_registered":)" << r.uds_registered
+              << R"(,"agc_initialized":)" << r.agc_initialized
               << R"(,"play_events":)" << r.play_events
               << R"(,"main_services":)" << r.main_services
               << R"(,"verified":)" << report.verified
@@ -248,6 +249,8 @@ int main(int argc, char** argv) {
         {"--execute-graphics-reset", LiveMode::graphics_reset},
         {"--execute-protect-write", LiveMode::protect_write},
         {"--execute-graphics", LiveMode::protect_read},
+        {"--prepare-agc", LiveMode::prepare_agc},
+        {"--execute-agc", LiveMode::agc_init},
     };
     const auto option = std::ranges::find(options, flag, &Option::flag);
     if (option == std::end(options)) {

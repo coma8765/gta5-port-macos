@@ -61,6 +61,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         result.reverb_queried = session.reverb_queried();
         result.reverb_handle = session.reverb_handle();
         result.rack_info_returned = session.rack_info_returned();
+        result.agc_initialized = session.agc_initialized();
         result.uds_registered = session.uds_registered();
         result.save_data_initialized = session.save_data_initialized();
         result.common_initialized = session.common_initialized();

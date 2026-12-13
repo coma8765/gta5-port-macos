@@ -474,6 +474,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return services::protect_data(engine, args.rdi, args.rsi, args.rdx);
             })) return event;
             break;
+        case Service::agc_init:
+            if (!run(services::agc_init_binding, [&](const auto& args) {
+                if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                return agc.initialize(engine.memory(), args.rdi, args.rsi);
+            })) return event;
+            break;
         default: throw std::runtime_error("unsupported_platform_service");
         }
     }

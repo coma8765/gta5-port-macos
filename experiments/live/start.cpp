@@ -169,6 +169,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     prep.check();
     const auto through = [&] {
         switch (mode) {
+        case LiveMode::prepare_agc: case LiveMode::agc_init: return Through::agc_init;
         case LiveMode::graphics_zero: return Through::graphics_zero;
         case LiveMode::graphics_reset: return Through::graphics_reset;
         case LiveMode::protect_write: return Through::protect_write;
@@ -888,12 +889,14 @@ LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limit
             constexpr std::array universal_steps{LiveMode::uds_module, LiveMode::uds_zero, LiveMode::uds_initialize, LiveMode::uds_user};
             constexpr std::array registration_steps{LiveMode::uds_context, LiveMode::uds_handle, LiveMode::uds_register};
             constexpr std::array graphics_steps{LiveMode::graphics_zero, LiveMode::graphics_reset, LiveMode::protect_write, LiveMode::protect_read};
+            constexpr std::array agc_steps{LiveMode::agc_init};
             std::span<const LiveMode> stages{&mode, 1};
             for (std::span<const LiveMode> group : {std::span<const LiveMode>(sampler_steps),
                                                     std::span<const LiveMode>(mix_steps),
                                                     std::span<const LiveMode>(voice_steps),
                                                     std::span<const LiveMode>(reverb_steps),
                                                     std::span<const LiveMode>(command_steps),
+                                                    std::span<const LiveMode>(agc_steps),
                                                     std::span<const LiveMode>(graphics_steps),
                                                     std::span<const LiveMode>(universal_steps),
                                                     std::span<const LiveMode>(registration_steps),
