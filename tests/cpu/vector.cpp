@@ -216,6 +216,58 @@ void integer_lanes() {
     arithmetic({0xc5, 0xf9, 0xdf, 0xd1}, {0, 30, 0, 32}, "VPANDN operand order");
     arithmetic({0xc5, 0xf1, 0xfe, 0xd1}, {0, 62, 64, 66}, "VPADDD vvvv");
     arithmetic({0xc5, 0xf9, 0xfe, 0xd0}, {0xfffffffe, 2, 64, 22}, "VPADDD wrap");
+    arithmetic({0xc5, 0xf9, 0xdb, 0xd1}, {0, 1, 32, 1}, "VPAND register");
+    arithmetic({0xc5, 0xf9, 0xdb, 0x15, 0x0a, 0x10, 0, 0}, {0, 1, 32, 1}, "VPAND relative");
+    arithmetic({0xc5, 0xf9, 0xfa, 0xd1}, {UINT32_MAX, 0x7fffffe2, 0, 0xffffffea}, "VPSUBD wrap");
+    arithmetic({0xc5, 0xf9, 0x70, 0xd0, 0x1b}, {11, 32, 0x80000001, UINT32_MAX}, "VPSHUFD reverse");
+    arithmetic({0xc5, 0xf9, 0x70, 0xd1, 0xb1}, {31, 0, 33, 32}, "VPSHUFD pair swap");
+}
+
+void dword_loads() {
+    auto cpu = program({
+        0xc5, 0xfd, 0x76, 0xc0,                        // vpcmpeqd %ymm0, %ymm0, %ymm0
+        0xc4, 0xe2, 0x79, 0x58, 0x05, 0xef, 0x1f, 0, 0, // vpbroadcastd 8175(%rip), %xmm0
+        0xc5, 0xfc, 0x11, 0x47, 0x00,                  // vmovups %ymm0, 0(%rdi)
+        0xc5, 0xfd, 0x76, 0xc0,                        // vpcmpeqd %ymm0, %ymm0, %ymm0
+        0xc5, 0xf9, 0x6e, 0x02,                        // vmovd (%rdx), %xmm0
+        0xc5, 0xfc, 0x11, 0x47, 0x20,                  // vmovups %ymm0, 32(%rdi)
+        0xc5, 0xfd, 0x76, 0xc0,                        // vpcmpeqd %ymm0, %ymm0, %ymm0
+        0xc5, 0xf9, 0x6e, 0xc0,                        // vmovd %eax, %xmm0
+        0xc5, 0xfc, 0x11, 0x47, 0x40,                  // vmovups %ymm0, 64(%rdi)
+        0xcc,
+    });
+    constexpr uint32_t word = 0x99887766;
+    constexpr auto end = data + page - 4;
+    cpu->write(end, std::bit_cast<std::array<uint8_t, 4>>(word));
+    const auto id = cpu->create({.rip = code, .rax = 0xabcdef1289abcdef, .rdi = data, .rdx = end});
+    auto result = run(*cpu, id, 2);
+    check(result.reason == Reason::budget && result.state.rip == code + 13, "VPBROADCASTD width");
+    result = run(*cpu, id, 8);
+    check(result.reason == Reason::service && result.state.rax == 0xabcdef1289abcdef, "VMOVD source");
+    check(read(*cpu, data) == std::bit_cast<Ymm>(Words{word, word, word, word}), "VPBROADCASTD lanes");
+    check(read(*cpu, data + 32) == std::bit_cast<Ymm>(Words{word}), "VMOVD memory width");
+    check(read(*cpu, data + 64) == std::bit_cast<Ymm>(Words{0x89abcdef}), "VMOVD GPR upper bits");
+}
+
+void insert_extract() {
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x0a,             // vmovdqu (%rdx), %ymm1
+        0xc5, 0xed, 0x76, 0xd2,             // vpcmpeqd %ymm2, %ymm2, %ymm2
+        0xc4, 0xe3, 0x71, 0x22, 0xd0, 0xfe, // vpinsrd $254, %eax, %xmm1, %xmm2
+        0xc4, 0xe3, 0x79, 0x16, 0xd1, 0x86, // vpextrd $134, %xmm2, %ecx
+        0xc5, 0xfc, 0x11, 0x57, 0x00,       // vmovups %ymm2, 0(%rdi)
+        0xc5, 0xfc, 0x11, 0x4f, 0x20,       // vmovups %ymm1, 32(%rdi)
+        0xcc,
+    });
+    const Words source_words{1, 2, 3, 4, 5, 6, 7, 8};
+    cpu->write(data, std::bit_cast<Ymm>(source_words));
+    const auto id = cpu->create({.rip = code, .rax = 0x1122334487654321,
+                                 .rdi = data + 64, .rdx = data, .rcx = UINT64_MAX});
+    const auto result = run(*cpu, id, 7);
+    check(result.reason == Reason::service && result.state.rcx == 0x87654321, "VPEXTRD mask or extension");
+    check(read(*cpu, data + 64) == std::bit_cast<Ymm>(Words{1, 2, 0x87654321, 4}),
+          "VPINSRD mask or upper lanes");
+    check(read(*cpu, data + 96) == std::bit_cast<Ymm>(source_words), "VPINSRD changed source");
 }
 
 void vector_faults() {
@@ -262,6 +314,8 @@ int main() try {
     }
     scalar_moves();
     integer_lanes();
+    dword_loads();
+    insert_extract();
     vector_faults();
     unsupported();
 } catch (const std::runtime_error& error) {
