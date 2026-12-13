@@ -19,7 +19,8 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      graphics_zero, graphics_reset, protect_write, protect_read,
                      agc_init,
                      agc_defaults, agc_internal, agc_trinity,
-                     registration_query };
+                     registration_query,
+                     direct_allocate, direct_label, direct_map };
 }
 
 enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
@@ -42,7 +43,8 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_graphics, graphics_zero, graphics_reset, protect_write, protect_read,
                       prepare_agc, agc_init,
                       prepare_defaults, agc_defaults, agc_internal, agc_trinity,
-                      prepare_driver, registration_query , count };
+                      prepare_driver, registration_query,
+                      prepare_direct, direct_allocate, direct_label, direct_map , count };
 
 // A CLI flag selects one link profile. Grouped executions include the
 // preceding N commands in the same group, each in a fresh session.
@@ -207,6 +209,11 @@ inline constexpr LiveOption options[] = {
 
     {"--prepare-driver", LiveMode::prepare_driver, Through::registration_query},
     {"--execute-driver", LiveMode::registration_query, Through::registration_query},
+
+    {"--prepare-direct", LiveMode::prepare_direct, Through::direct_map},
+    {"--execute-direct-allocate", LiveMode::direct_allocate, Through::direct_allocate},
+    {"--execute-direct-label", LiveMode::direct_label, Through::direct_label},
+    {"--execute-direct", LiveMode::direct_map, Through::direct_map},
 };
 
 static_assert([] {
