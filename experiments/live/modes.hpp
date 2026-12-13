@@ -47,7 +47,8 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      system_status, resource_fill,
                      first_lookup, resource_lookups,
                      resource_allocation,
-                     bulk_copy };
+                     bulk_copy,
+                     resource_tables };
 }
 
 enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
@@ -98,7 +99,8 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_resource_fill, system_status, resource_fill,
                       prepare_resource_lookups, first_lookup, resource_lookups,
                       prepare_resource_allocation, resource_allocation,
-                      prepare_bulk_copy, bulk_copy , count };
+                      prepare_bulk_copy, bulk_copy,
+                      prepare_resource_tables, resource_tables , count };
 
 // A CLI flag selects one link profile. Grouped executions include the
 // preceding N commands in the same group, each in a fresh session.
@@ -370,6 +372,9 @@ inline constexpr LiveOption options[] = {
 
     {"--prepare-bulk-copy", LiveMode::prepare_bulk_copy, Through::bulk_copy},
     {"--execute-bulk-copy", LiveMode::bulk_copy, Through::bulk_copy},
+
+    {"--prepare-resource-tables", LiveMode::prepare_resource_tables, Through::resource_tables},
+    {"--execute-resource-tables", LiveMode::resource_tables, Through::resource_tables},
 };
 
 static_assert([] {
