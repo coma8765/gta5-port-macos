@@ -11,6 +11,8 @@ namespace ps5::services {
 inline constexpr auto save_data_initialize_nid = "TywrFKCoLGY";
 inline constexpr auto common_dialog_initialize_nid = "uoUpLGNkygk";
 inline constexpr auto save_dialog_initialize_nid = "s9e3+YpRnzw";
+// https://github.com/DNNDHH/PS5-3.20_Libs/blob/b2a77c09cd71c01f34c790cfbe98c751a13262ad/libSceSaveDataDialog.c#L92
+inline constexpr auto save_dialog_update_nid = "KK3Bdg1RWK0";
 
 // The loader already matched the native module and library tags. Match
 // the exact dependency names here, including both .native suffixes.
@@ -27,6 +29,11 @@ inline bool common_dialog_initialize_binding(const loader::Binding& binding, uin
 inline bool save_dialog_initialize_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX &&
            runtime_function_binding(binding, trap, "libSceSaveDataDialog.native.prx", save_dialog_initialize_nid);
+}
+
+inline bool save_dialog_update_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceSaveDataDialog.native.prx", save_dialog_update_nid);
 }
 
 // Empty, session-local save service with no recovery work, mounts, callbacks
@@ -65,6 +72,15 @@ public:
         if (save_dialog_) throw std::runtime_error("save_dialog_already_initialized");
         save_dialog_ = true;
         return 0;
+    }
+
+    // int sceSaveDataDialogUpdateStatus(void). No dialog has been opened
+    // in this profile, so polling preserves the INITIALIZED state.
+    // https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/prx/libSceSaveDataDialog.native/Export.cpp#L38-L55
+    // https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/prx/libSceSaveDataDialog.native/SaveDataDialog.hpp#L16-L19
+    uint32_t update_save_dialog() const {
+        if (!save_dialog_) throw std::runtime_error("save_dialog_not_initialized");
+        return 1;
     }
 };
 }
