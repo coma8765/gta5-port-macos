@@ -10,7 +10,8 @@ int main() {
                       LiveMode::init_env, LiveMode::register_callbacks, LiveMode::prepare_init, LiveMode::dt_init,
                       LiveMode::prepare_main, LiveMode::guest_main,
                       LiveMode::prepare_intent, LiveMode::game_intent,
-                      LiveMode::prepare_video, LiveMode::video_out}) {
+                      LiveMode::prepare_video, LiveMode::video_out,
+                      LiveMode::prepare_user, LiveMode::user_service}) {
         for (bool expired : {false, true}) {
             Limits limits;
             if (expired) limits.timeout = std::chrono::milliseconds::zero();

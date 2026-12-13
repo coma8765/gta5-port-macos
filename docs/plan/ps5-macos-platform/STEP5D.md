@@ -281,3 +281,34 @@ The qualified pinned run returned through 144 constructors, 1,123 constructor
 services and five services in main. It reached the verified user-service
 boundary after 15,377 dispatches. The source digest matched after teardown.
 The worst generated batch p95 exceeded the frame budget.
+
+## Initialize the user service
+
+Choose **5D · Initialize user service** or use `--prepare-user-service` and
+`--execute-user-service`. The new mode binds `sceUserServiceInitialize`
+and leaves 395 deferred slots. VideoOut mode still stops before this call.
+
+The session checks the typed import and guest return frame before dispatch.
+RDI must point at the four bytes cleared by the preceding helper. Read the
+entire little-endian priority through checked guest memory and accept only
+700. Retain the priority in the session and return zero without changing
+the input. The [obSCEne hardware report](https://github.com/project-oops/obSCEne/blob/de5efc406319ade18df00654025494804405a7fb/reports/hardware/report-20261018-gt-census.log#L1517-L1536)
+records a successful initialization returning zero. The pinned guest supplies
+the priority evidence. The offline model leaves other parameter shapes,
+repeated initialization, sign-in and user enumeration unsupported.
+
+Only a verified guest return exposes `user_service_priority`. The guest
+compares the status and both branches converge, so the next check also
+requires zero in EAX, the unchanged priority, the saved video handle and
+the original stack depth. Verify the deferred slot, NID and caller address
+for `scePadInit` (`hv1luiJrqQM#M#N`). Controller initialization stays pending.
+
+Generated tests exercise a normal return, priority 701, a mismatched call
+site, budget exhaustion and a fresh session. Service tests also cover a
+four-byte record ending at a read-only page boundary, a partial mapping,
+a null pointer, repeat initialization and independent service instances.
+
+The qualified pinned run reported priority 700 and six service returns in
+main. It verified the unresolved controller import after 15,380 dispatches.
+The source digest matched after teardown. The worst generated batch p95
+exceeded the frame budget, so real-time performance remains unqualified.

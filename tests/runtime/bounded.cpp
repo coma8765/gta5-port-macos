@@ -2,6 +2,7 @@
 #include "constructor_services.hpp"
 #include "services/game_intent.hpp"
 #include "services/video_out.hpp"
+#include "services/user_service.hpp"
 #include "runtime/generated_startup.hpp"
 
 #include <bit>
@@ -367,6 +368,32 @@ int main(int argc, char** argv) {
     init_env_checks();
     atexit_checks();
     constructor_service_checks();
+    {
+        auto engine = cpu::unicorn();
+        engine->map(0x2000, 4096, 4);
+        auto& memory = engine->memory();
+        services::UserService user, independent;
+        auto reject = [&](uint64_t address, std::string_view reason) {
+            try {
+                user.initialize(memory, address);
+            } catch (const std::runtime_error& error) {
+                if (reason == error.what()) return;
+                throw;
+            }
+            throw std::runtime_error("unexpected user service initialization");
+        };
+        reject(0, "user_service_unreadable");
+        reject(0x2ffd, "user_service_unreadable");
+        reject(0x2ffc, "unsupported_user_service_priority");
+        require(!user.priority(), "failed user initialization changed state");
+        // End exactly at a read-only page boundary. Only four bytes are required.
+        engine->write(0x2ffc, std::array<uint8_t, 4>{0xbc, 2, 0, 0});
+        require(!user.initialize(memory, 0x2ffc) && user.priority() == 700 && !independent.priority(),
+                "wrong user service state");
+        reject(0x2ffc, "user_service_already_initialized");
+        require(!independent.initialize(memory, 0x2ffc) && independent.priority() == 700 &&
+                user.priority() == 700, "user service session leak");
+    }
     {
         services::VideoOut output, other;
         auto reject = [&](uint64_t user, uint64_t bus, uint64_t index, uint64_t param,

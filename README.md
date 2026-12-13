@@ -65,6 +65,7 @@ the constructor table or **Enter main** to reach game-intent initialization.
 Choose **Initialize game intent** to run the offline model and stop before video output.
 Choose **Open video output** to obtain a virtual port and stop at user service initialization.
 This mode reports the handle in the launcher. It does not present a game frame.
+Choose **Initialize user service** to validate priority 700 and continue to controller initialization.
 Press **Launch** to opt into
 the selected [bounded experiment](#step-5c-bounded-startup). The report counts
 `atexit_returns` and `callbacks_returned` separately. Run it without concurrent
@@ -124,6 +125,8 @@ build/ps5_live "$SOURCE" --prepare-game-intent
 build/ps5_live "$SOURCE" --execute-game-intent
 build/ps5_live "$SOURCE" --prepare-video-out
 build/ps5_live "$SOURCE" --execute-video-out
+build/ps5_live "$SOURCE" --prepare-user-service
+build/ps5_live "$SOURCE" --execute-user-service
 ```
 
 Preparation checks the source digest, provider set, entry instructions, mappings,
@@ -172,6 +175,12 @@ Use `--prepare-video-out` to check the video binding without guest execution.
 arguments (255, 0, 0, null). Expect `video_out_handle` equal to 1 and
 `main_services` equal to 5. Verification includes the handle stored by the
 guest and its subsequent unresolved call to `sceUserServiceInitialize`.
+
+Use `--prepare-user-service` to verify the user-service binding without executing.
+`--execute-user-service` accepts the observed four-byte priority of 700.
+On return, expect `user_service_priority` equal to 700, six `main_services`
+returns and a verified unresolved call to `scePadInit`. The offline service
+does not sign in a user or change the host scheduling priority.
 
 Generated tests exercise shared relocation and dispatch through dependency
 constructors, TLS and entry. Run `ctest --test-dir build -R 'runtime[.](bounded|gate|startup|native|traps|live)' -V`.

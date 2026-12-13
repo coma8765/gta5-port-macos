@@ -108,13 +108,24 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         return tree.read(name, 0, item->size);
     };
     prep.check();
-    const bool video = mode == LiveMode::prepare_video || mode == LiveMode::video_out;
-    const bool intent = video || mode == LiveMode::prepare_intent || mode == LiveMode::game_intent;
+    const auto through = [&] {
+        switch (mode) {
+        case LiveMode::prepare_user: case LiveMode::user_service: return Through::user_service;
+        case LiveMode::prepare_video: case LiveMode::video_out: return Through::video_out;
+        case LiveMode::prepare_intent: case LiveMode::game_intent: return Through::game_intent;
+        case LiveMode::prepare_main: case LiveMode::guest_main:
+        case LiveMode::prepare_init: case LiveMode::dt_init: return Through::constructors;
+        case LiveMode::prepare_atexit: case LiveMode::register_callbacks: return Through::callbacks;
+        default: return Through::first_call;
+        }
+    }();
+    const bool user = through >= Through::user_service;
+    const bool video = through >= Through::video_out;
+    const bool intent = through >= Through::game_intent;
     const bool enter_main = intent || mode == LiveMode::prepare_main || mode == LiveMode::guest_main;
-    const bool initialize = enter_main || mode == LiveMode::dt_init || mode == LiveMode::prepare_init;
-    const bool registration = initialize || mode == LiveMode::register_callbacks ||
-                              mode == LiveMode::prepare_atexit;
-    auto plan = plan_typed(result.module, reader, profile(registration, initialize, intent, video));
+    const bool initialize = through >= Through::constructors;
+    const bool registration = through >= Through::callbacks;
+    auto plan = plan_typed(result.module, reader, profile(through));
     result.stage = "static_check";
     prep.check();
     auto blockers = startup_blockers(plan);
@@ -169,8 +180,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             ++report.eager;
         }
     }
+    const unsigned expected_deferred = 403 - registration - 4 * initialize - intent - video - user;
     require(report.relative == 2812 && report.eager == 5 && report.lazy == 406 &&
-            report.deferred == (video ? 396 : intent ? 397 : initialize ? 398 : registration ? 402 : 403) &&
+            report.deferred == expected_deferred &&
             startup.targets.at(first)->target == prefix.slot,
             "unexpected_binding_set");
     prep.check();
@@ -251,6 +263,16 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                 const auto inner_frame = main_sp - 16 - 672 - 16;
                 startup.main_call->video = VideoOutCall{video_trap, image.bias + 0x18e7e,
                     main_sp - 8, {image.bias + 0x19b92, inner_frame - 12, 4}};
+                if (user) {
+                    const auto slot = startup.targets.find(user_trap);
+                    require(slot != startup.targets.end() && !startup.targets.contains(user_trap + 1) &&
+                            slot->second->target == image.bias + 0x22528d0 &&
+                            slot->second->symbol == "j3YMu1MVNNo#E#F" &&
+                            services::user_service_binding(*slot->second, user_trap), "unexpected_user_import");
+                    engine->write(user_trap + 1, std::array<uint8_t, 1>{0xc3});
+                    startup.main_call->user_service = UserServiceCall{user_trap, image.bias + 0x19ba2,
+                                                                     inner_frame - 48 - 8};
+                }
             }
         }
     }
@@ -270,7 +292,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         expected.front() = expected.size();
         report.verified = result.dt_init_returned && result.main_entered &&
             result.constructors_returned == startup.dt_init->targets.size() &&
-            result.game_intent_returned == intent && result.main_services == (video ? 5 : intent ? 3 : 2) &&
+            result.game_intent_returned == intent && result.user_service_priority.has_value() == user &&
+            result.main_services == unsigned(2 + intent + 2 * video + user) &&
             result.reason == "unresolved_call" && trap != startup.targets.end() &&
             regs.rip == trap->first + 1 && result.video_out_handle.has_value() == video &&
             engine->memory().read(frame - 48, params) == cpu::CopyResult::ok && params == expected;
@@ -286,16 +309,25 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             const auto inner_frame = priority + 12;
             std::array<uint8_t, 4> stored{}, value{};
             std::array<uint8_t, 8> forwarded{};
-            report.verified = trap->second->target == bias + 0x22528d0 &&
-                trap->second->required.module == "libSceUserService.prx" &&
-                result.target == "j3YMu1MVNNo#E#F" && result.return_pc == bias + 0x19ba2 &&
-                regs.rsp == inner_frame - 48 - 8 && regs.rdi == priority &&
+            report.verified = regs.rsp == inner_frame - 48 - 8 &&
                 engine->memory().read(priority, value) == cpu::CopyResult::ok &&
                 std::bit_cast<uint32_t>(value) == 700 &&
                 engine->memory().read(bias + 0x2d74200, stored) == cpu::CopyResult::ok &&
                 engine->memory().read(inner_frame - 24, forwarded) == cpu::CopyResult::ok &&
                 result.video_out_handle == 1 && std::bit_cast<uint32_t>(stored) == *result.video_out_handle &&
                 std::bit_cast<uint64_t>(forwarded) == *result.video_out_handle;
+            if (user) {
+                // The guest compares EAX, then calls scePadInit without changing it.
+                report.verified = report.verified && result.user_service_priority == 700 && !regs.rax &&
+                    trap->second->target == bias + 0x22528d8 &&
+                    trap->second->required.module == "libScePad.prx" &&
+                    result.target == "hv1luiJrqQM#M#N" && result.return_pc == bias + 0x19bb5;
+            } else {
+                report.verified = report.verified && regs.rdi == priority &&
+                    trap->second->target == bias + 0x22528d0 &&
+                    trap->second->required.module == "libSceUserService.prx" &&
+                    result.target == "j3YMu1MVNNo#E#F" && result.return_pc == bias + 0x19ba2;
+            }
         } else if (report.verified && intent) {
             report.verified = trap->second->target == bias + 0x2252878 &&
                 trap->second->required.module == "libSceVideoOut.prx" &&

@@ -5,6 +5,7 @@
 #include "services/constructors.hpp"
 #include "services/game_intent.hpp"
 #include "services/video_out.hpp"
+#include "services/user_service.hpp"
 #include "services/atexit.hpp"
 
 #include <functional>
@@ -53,6 +54,8 @@ class Session {
     bool returned{};
     services::ExitHandlers handlers;
     services::ConstructorServices constructor_services;
+    services::UserService user_service;
+    bool returned_user_service{};
     services::VideoOut video_out;
     std::optional<uint32_t> returned_video_handle;
     services::GameIntent game_intent;
@@ -82,6 +85,9 @@ public:
     void register_read(Trap);
     void register_init_env(const PreparedStartup&);
     Event run_entry(std::span<const Trap>, const PreparedStartup&, std::stop_token);
+    std::optional<uint32_t> user_service_priority() const {
+        return returned_user_service ? user_service.priority() : std::nullopt;
+    }
     std::optional<uint32_t> video_out_handle() const { return returned_video_handle; }
     bool game_intent_returned() const { return returned_intent; }
     bool main_entered() const { return entered_main; }

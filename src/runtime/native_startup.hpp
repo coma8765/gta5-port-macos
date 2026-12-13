@@ -34,11 +34,15 @@ struct VideoOutCall {
     uint64_t trap_pc, return_pc, rsp;
     MainZeroFill priority_fill;
 };
+struct UserServiceCall {
+    uint64_t trap_pc, return_pc, rsp;
+};
 struct MainCall {
     uint64_t address, return_pc;
     std::vector<MainZeroFill> zero_fills{};
     std::optional<GameIntentCall> intent{};
     std::optional<VideoOutCall> video{};
+    std::optional<UserServiceCall> user_service{};
 };
 MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);
 
