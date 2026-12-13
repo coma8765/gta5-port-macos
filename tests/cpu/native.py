@@ -990,8 +990,29 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             jne fail
             mov $0x62001ac0, %edi
             xor %esi, %esi
-            mov $32, %edx
+            mov $848, %edx
             .org 0x1450, 0x90
+            call FillServiceXXXX@PLT
+            cmp $0x62001ac0, %rax
+            jne fail
+            cmpb $0, (%rax)
+            jne fail
+            cmpb $0, 847(%rax)
+            jne fail
+            movb $0x31, (%rax)
+            movb $0x42, 847(%rax)
+            mov %rax, %rdi
+            xor %esi, %esi
+            mov $848, %edx
+            .org 0x14a0, 0x90
+            call FillServiceXXXX@PLT
+            cmp $0x62001ac0, %rax
+            jne fail
+            sub $0x800, %rsp
+            lea 16(%rsp), %rdi
+            xor %esi, %esi
+            mov $848, %edx
+            .org 0x14d0, 0x90
             call FillServiceXXXX@PLT
         .endif
         .endif
