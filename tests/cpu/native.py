@@ -47,7 +47,8 @@ def native_imports(data, intent, video, user, pad):
                         (b"Ngs2QueryXXXXXX", b"pgFAiLR5qT4#G#H"),
                         (b"MallocServiceXX", b"gQX+4GDQjpM#D#E"),
                         (b"Ngs2CreateXXXXX", b"koBbCMvOKWw#G#H"),
-                        (b"RackQueryXXXXXX", b"0eFLVCfWVds#G#H")):
+                        (b"RackQueryXXXXXX", b"0eFLVCfWVds#G#H"),
+                        (b"RackCreateXXXXX", b"cLV4aiT9JpA#G#H")):
         data = data.replace(symbol, nid)
     return data
 
@@ -296,6 +297,32 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov $0x62000180, %edx
             .org 0x330, 0x90
             call RackQueryXXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov 0x62000188, %rdi
+            cmp $4278, %rdi
+            jne fail
+            .org 0x360, 0x90
+            call MallocServiceXX@PLT
+            test %rax, %rax
+            je fail
+            mov %rax, 0x62000180
+            mov 0x62000280, %rdi
+            mov $4096, %esi
+            xor %edx, %edx
+            mov $0x62000180, %ecx
+            mov $0x62000290, %r8d
+            .org 0x3a0, 0x90
+            call RackCreateXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            cmpq $2, 0x62000290
+            jne fail
+            mov $0x62000500, %edi
+            mov $0x62000400, %esi
+            mov $200, %edx
+            .org 0x3d0, 0x90
+            call CopyServiceXXXX@PLT
         .endif
         .endif
         .endif

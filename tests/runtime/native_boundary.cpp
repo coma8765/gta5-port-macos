@@ -26,6 +26,8 @@ constexpr uint64_t copy_pc = first + 54, copy_output = scratch + 0x140;
 constexpr uint64_t sysmodule_pc = first + 56, ngs2_pc = first + 58, malloc_pc = first + 60;
 constexpr uint64_t ngs2_output = scratch + 0x180;
 constexpr uint64_t ngs2_create_pc = first + 62, ngs2_handle = scratch + 0x280;
+constexpr uint64_t rack_query_pc = first + 64, rack_create_pc = first + 66;
+constexpr uint64_t sampler_output = scratch + 0x290, sampler_workspace = 0x500100a0;
 constexpr uint64_t callbacks = first + 4096, lazy = 0x71000000;
 
 void require(bool ok, const char* reason) {
@@ -56,10 +58,59 @@ enum class Mode {
     pad_info, wrong_info_output, protected_info, info_budget,
     copy, wrong_copy_source, wrong_copy_length, protected_copy,
     sysmodule, bad_sysmodule_id, ngs2_query, bad_ngs2_options, wrong_ngs2_output,
-    allocate, wrong_allocation_length, ngs2_create, wrong_handle_output
+    allocate, wrong_allocation_length, ngs2_create, wrong_handle_output,
+    sampler_query, sampler_allocate, sampler_create, wrong_sampler_output
 };
 
+void verify_sampler(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    const auto& regs = result.exit.state;
+    const bool allocated = mode != Mode::sampler_query;
+    const bool created = mode == Mode::sampler_create;
+    // Query reuses the context record. The caller stores the second
+    // aligned heap address in it only after consuming the returned size.
+    constexpr uint64_t guard = 0xa5a5a5a5a5a5a5a5ull;
+    const std::array<uint64_t, 9> context{
+        guard, allocated ? sampler_workspace : 0, 4278, 0, 0, 0, 0, 0, guard};
+    std::array<uint8_t, 72> bytes{};
+    require(result.allocation == (allocated ? sampler_workspace : 0x50000000) &&
+            memory.read(ngs2_output - 8, bytes) == cpu::CopyResult::ok &&
+            bytes == std::bit_cast<decltype(bytes)>(context), "wrong sampler workspace");
+    const std::array<uint64_t, 5> handles{guard, 1, guard, created ? uint64_t{2} : guard, guard};
+    std::array<uint8_t, 40> actual{};
+    require(result.ngs2_handle == 1 && memory.read(ngs2_handle - 8, actual) == cpu::CopyResult::ok &&
+            actual == std::bit_cast<decltype(actual)>(handles), "wrong system or sampler handle extent");
+    if (mode == Mode::sampler_query) {
+        require(result.exit.reason == cpu::Reason::service && result.reason == "service_boundary" &&
+                result.target == "gQX+4GDQjpM#D#E" && result.target_identity &&
+                result.target_identity->module == "libc.prx" && result.return_pc == 0x802365 &&
+                result.exit.trap_pc == malloc_pc && regs.rip == malloc_pc + 1 &&
+                regs.rax == 0 && regs.rdi == 4278, "wrong sampler malloc boundary");
+    } else if (created) {
+        require(result.sampler_handle == 2 && result.exit.reason == cpu::Reason::service &&
+                result.reason == "service_boundary" && result.target == "Q3VBxCXhUHs#D#E" &&
+                result.target_identity && result.target_identity->module == "libc.prx" &&
+                result.return_pc == 0x8023d5 && result.exit.trap_pc == copy_pc && regs.rip == copy_pc + 1 &&
+                regs.rax == 0 && regs.rdi == scratch + 0x500 && regs.rsi == scratch + 0x400 && regs.rdx == 200,
+                "wrong memcpy boundary after sampler creation");
+    } else {
+        require(regs.rax == sampler_workspace && regs.rdi == 1 && regs.rsi == 4096 &&
+                regs.rdx == 0 && regs.rcx == ngs2_output && regs.r8 == sampler_output,
+                "wrong sampler create arguments");
+        if (mode == Mode::wrong_sampler_output) {
+            require(result.exit.reason == cpu::Reason::fault && result.reason == "invalid_platform_call" &&
+                    result.exit.trap_pc == rack_create_pc && regs.rip == rack_create_pc + 1,
+                    "wrong sampler output rejection");
+        } else {
+            require(result.exit.reason == cpu::Reason::service && result.reason == "unresolved_call" &&
+                    result.target == "cLV4aiT9JpA#G#H" && result.target_identity &&
+                    result.target_identity->module == "libSceNgs2.prx" && result.return_pc == 0x8023a5 &&
+                    result.exit.trap_pc == lazy && regs.rip == lazy + 1, "wrong sampler create boundary");
+        }
+    }
+}
+
 void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    if (result.sampler_queried) return verify_sampler(mode, result, memory);
     const auto& regs = result.exit.state;
     std::array<uint8_t, 72> expected, actual;
     expected.fill(0xa5);
@@ -134,7 +185,10 @@ void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const bool create = mode == Mode::ngs2_create || mode == Mode::wrong_handle_output;
+    const bool rack_create = mode == Mode::sampler_create || mode == Mode::wrong_sampler_output;
+    const bool rack_allocate = rack_create || mode == Mode::sampler_allocate;
+    const bool rack_query = rack_allocate || mode == Mode::sampler_query;
+    const bool create = rack_query || mode == Mode::ngs2_create || mode == Mode::wrong_handle_output;
     const bool allocate = create || mode == Mode::allocate || mode == Mode::wrong_allocation_length;
     const bool ngs2 = allocate || mode == Mode::ngs2_query ||
                       mode == Mode::bad_ngs2_options || mode == Mode::wrong_ngs2_output;
@@ -217,12 +271,18 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         if (create)
             options.native_dependencies.back().exports.push_back({"koBbCMvOKWw", loader::SymbolKind::function,
                                                                     ngs2_create_pc});
+        if (rack_query)
+            options.native_dependencies.back().exports.push_back({"0eFLVCfWVds", loader::SymbolKind::function,
+                                                                    rack_query_pc});
+        if (rack_create)
+            options.native_dependencies.back().exports.push_back({"cLV4aiT9JpA", loader::SymbolKind::function,
+                                                                    rack_create_pc});
     }
     auto plan = loader::plan_typed("eboot.bin", read, options);
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 16 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 17 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -406,6 +466,22 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         calls.push_back({Service::ngs2_create, ngs2_create_pc, 0x802305, 0x7ffeff88, ngs2_handle, ngs2_output});
         if (mode == Mode::wrong_handle_output) ++calls.back().output;
     }
+    if (rack_query) {
+        std::array<uint8_t, 16> guard;
+        guard.fill(0xa5);
+        engine->write(sampler_output, guard);
+        engine->write(rack_query_pc + 1, std::array<uint8_t, 1>{0xc3});
+        auto& calls = startup.main_call->calls;
+        calls.push_back({Service::rack_query, rack_query_pc, 0x802335, 0x7ffeff88, ngs2_output, 4096});
+        if (rack_allocate)
+            calls.push_back({Service::allocate, malloc_pc, 0x802365, 0x7ffeff88, 0, 0, 4278});
+        if (rack_create) {
+            engine->write(rack_create_pc + 1, std::array<uint8_t, 1>{0xc3});
+            calls.push_back({Service::rack_create, rack_create_pc, 0x8023a5, 0x7ffeff88,
+                             sampler_output, ngs2_output, 4096});
+            if (mode == Mode::wrong_sampler_output) ++calls.back().output;
+        }
+    }
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -427,13 +503,16 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                 const bool loaded = ngs2 || mode == Mode::sysmodule;
                 const bool sized = allocate || mode == Mode::ngs2_query;
                 const bool allocated = create || mode == Mode::allocate;
-                const bool created = mode == Mode::ngs2_create;
+                const bool created = rack_query || mode == Mode::ngs2_create;
+                const bool sampler = mode == Mode::sampler_create;
                 const unsigned count = 6 + initialized + queried + opened + returned +
-                                       copied + loaded + sized + allocated + created;
+                                       copied + loaded + sized + allocated + created +
+                                       rack_query + rack_allocate + sampler;
                 require(result.user_service_priority == 700 && result.pad_initialized == initialized &&
                         result.pad_info_returned == returned && result.copied == copied &&
                         result.ngs2_loaded == loaded && result.ngs2_queried == sized &&
                         result.allocation.has_value() == allocated && result.ngs2_handle.has_value() == created &&
+                        result.sampler_queried == rack_query && result.sampler_handle.has_value() == sampler &&
                         result.main_services == count &&
                         word(user_output) == (queried ? 0xa5a5a5a500000001ull : 0xa5a5a5a5a5a5a5a5ull),
                         "wrong platform state or user output extent");
@@ -744,6 +823,11 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::wrong_allocation_length);
         check(bytes, Mode::ngs2_create);
         check(bytes, Mode::wrong_handle_output);
+        check(bytes, Mode::sampler_query);
+        check(bytes, Mode::sampler_allocate);
+        check(bytes, Mode::sampler_create);
+        check(bytes, Mode::wrong_sampler_output);
+        check(bytes, Mode::sampler_create);
         check(bytes, Mode::ngs2_create);
         check(bytes, Mode::allocate);
         check(bytes, Mode::ngs2_query);
