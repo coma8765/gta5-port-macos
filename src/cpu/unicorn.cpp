@@ -25,6 +25,10 @@ class CheckedMemory final : public GuestMemory {
     struct Mapping { uint64_t start; unsigned flags; bool gpu{}; };
     // Keyed by exclusive end. Unicorn rejects overlapping mappings.
     std::map<uint64_t, Mapping> mappings;
+    // A single engine-local page of prefix flags, never decoded operands
+    // or register state. UINT64_MAX cannot be an aligned guest page.
+    uint64_t prefix_base = UINT64_MAX;
+    std::array<uint8_t, 4096> prefixes{};
 
     CopyResult validate(uint64_t address, size_t size, unsigned permission) const {
         if (size > UINT64_MAX - address) return CopyResult::overflow;
@@ -40,7 +44,28 @@ class CheckedMemory final : public GuestMemory {
 public:
     explicit CheckedMemory(Engine& owner) : engine(owner) {}
 
+    void invalidate_prefixes() { prefix_base = UINT64_MAX; }
+
+    // Only a whole executable page without guest write permission can
+    // provide a negative result. Otherwise use the ordinary decoder, also
+    // on a read failure. A positive match still checks the instruction.
+    bool possible_vex(uc_engine* uc, uint64_t pc) {
+        const auto base = pc & ~uint64_t{4095};
+        if (base != prefix_base) {
+            const auto it = mappings.upper_bound(base);
+            if (it == mappings.end() || it->second.start > base || it->first - base < prefixes.size() ||
+                (it->second.flags & 3) != 1)
+                return true;
+            invalidate_prefixes();
+            if (uc_mem_read(uc, base, prefixes.data(), prefixes.size()) != UC_ERR_OK) return true;
+            for (auto& byte : prefixes) byte = (byte & 0xfe) == 0xc4;
+            prefix_base = base;
+        }
+        return prefixes[pc - base];
+    }
+
     void record(uint64_t address, uint64_t size, unsigned flags) {
+        invalidate_prefixes();
         mappings.emplace(address + size, Mapping{address, flags});
     }
 
@@ -55,6 +80,7 @@ public:
     }
 
     void protect_data(uc_engine* uc, uint64_t address, uint64_t size, unsigned flags) {
+        invalidate_prefixes();
         constexpr uint64_t page = 16 * 1024;
         auto data = [](unsigned f) { return f == 4 || f == 6; };
         if (!data(flags) || !size || size > UINT64_MAX - address || (address | size) % page)
@@ -164,6 +190,7 @@ class Unicorn final : public Engine {
             self.halt(Reason::cancelled, "deadline");
         else {
             self.started = true;
+            if (size < 3 || size > 9 || size == 7 || !self.checked.possible_vex(uc, pc)) return;
             const auto step = correct_vex(uc, self.checked, pc, size);
             if (step.next) {
                 if (uc_reg_write(uc, UC_X86_REG_RIP, &step.next) != UC_ERR_OK)
@@ -287,7 +314,9 @@ public:
     }
 
     void write(uint64_t address, std::span<const uint8_t> bytes) override {
-        if (!bytes.empty()) check(uc_mem_write(engine.get(), address, bytes.data(), bytes.size()));
+        if (bytes.empty()) return;
+        checked.invalidate_prefixes();
+        check(uc_mem_write(engine.get(), address, bytes.data(), bytes.size()));
     }
 
     void read(uint64_t address, std::span<uint8_t> bytes) override {
@@ -391,7 +420,7 @@ public:
         // the saved bytes belong to a store that already completed.
         if (saved_start && (rejected_tail_write || result == UC_ERR_WRITE_UNMAPPED ||
                             result == UC_ERR_WRITE_PROT))
-            check(uc_mem_write(engine.get(), *saved_start, saved.data(), tail_end - *saved_start));
+            write(*saved_start, std::span(saved).first(tail_end - *saved_start));
         check(uc_context_save(engine.get(), context));
         regs = state();
         switch (result) {
