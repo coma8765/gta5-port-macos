@@ -326,6 +326,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             ++configured;
             break;
+        case Service::voice_run:
+            if (!run(services::ngs2_voice_run_binding, [&](const auto& args) {
+                if (args.rdi != call.source || args.rsi != call.output || args.rdx != call.length)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.voice_run(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            playing = ngs2.voice_playing(call.source);
+            break;
         default: throw std::runtime_error("unsupported_platform_service");
         }
     }
