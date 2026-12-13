@@ -39,7 +39,8 @@ def native_imports(data, intent, video, user):
                         (b"PadInitXXXXXXXX", b"hv1luiJrqQM#M#N"),
                         (b"InitialUserXXXX", b"CdWp0oHWGr0#E#F"),
                         (b"PadOpenXXXXXXXX", b"xk0AcarP3V4#M#N"),
-                        (b"ControllerInfoX", b"gjP9-KQzoUk#M#N")):
+                        (b"ControllerInfoX", b"gjP9-KQzoUk#M#N"),
+                        (b"CopyServiceXXXX", b"Q3VBxCXhUHs#D#E")):
         data = data.replace(symbol, nid)
     return data
 
@@ -231,9 +232,19 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             cmp $1, %eax
             jne fail
             mov %eax, %edi
+            .org 0x224, 0x90
             mov $0x62000100, %esi
             .org 0x230, 0x90
             call ControllerInfoX@PLT
+            test %eax, %eax
+            jne fail
+            mov $0x62000100, %esi
+            cmpb $1, 12(%rsi)
+            jne fail
+            mov $0x62000140, %edi
+            mov $28, %edx
+            .org 0x260, 0x90
+            call CopyServiceXXXX@PLT
         .endif
         .endif
         .endif
