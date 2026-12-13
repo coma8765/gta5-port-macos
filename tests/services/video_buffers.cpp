@@ -1,0 +1,157 @@
+#include "services/video_buffers.hpp"
+
+#include <algorithm>
+#include <string_view>
+
+using namespace ps5;
+using namespace ps5::services;
+
+namespace {
+void check(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+void binding() {
+    constexpr uint64_t trap = 0x4000;
+    loader::Binding b{};
+    b.type = 7;
+    b.value = trap;
+    b.symbol = "rKBUtgRrtbk#A#B";
+    b.required = {"libSceVideoOut.prx", 0x209, "257/1", loader::SymbolKind::function, b.symbol};
+    b.selected = loader::Provider{b.required, loader::ProviderSource::runtime, trap};
+    b.decision = loader::BindingDecision::bound;
+    check(video_buffers_binding(b, trap), "unrecognized registration");
+    check(!video_buffers_binding(b, trap + 1), "accepted wrong trap");
+    b.required.version = "257/2";
+    check(!video_buffers_binding(b, trap), "accepted different version");
+    b.required.version = "257/1";
+    b.selected->identity.module = "libSceAgc.prx";
+    check(!video_buffers_binding(b, trap), "accepted wrong provider");
+    b.selected->identity.module = "libSceVideoOut.prx";
+    b.symbol = b.selected->identity.identifier = b.required.identifier = "PjS5uASwcV8#A#B";
+    check(!video_buffers_binding(b, trap), "accepted setter");
+}
+
+constexpr uint64_t first = 0x20000000, footprint = 33423360, second = first + footprint;
+constexpr uint64_t descriptors = 8, attributes = 80;
+struct Memory final : cpu::GuestMemory {
+    std::array<uint8_t, 160> bytes{};
+    uint64_t denied{};
+    unsigned writes{};
+
+    void address(size_t slot, uint64_t value) {
+        const auto raw = std::bit_cast<std::array<uint8_t, 8>>(value);
+        std::copy(raw.begin(), raw.end(), bytes.begin() + descriptors + slot * 32);
+    }
+
+    Memory() {
+        address(0, first);
+        address(1, second);
+        bytes[attributes + 13] = 15;
+        bytes[attributes + 16] = 0x70;
+        bytes[attributes + 17] = 8;
+        bytes[attributes + 35] = 0x22;
+        bytes[attributes + 39] = 0x80;
+    }
+
+    cpu::CopyResult read(uint64_t at, std::span<uint8_t> out) override {
+        if (at > bytes.size() || out.size() > bytes.size() - at) return cpu::CopyResult::unmapped;
+        if (denied >= at && denied < at + out.size()) return cpu::CopyResult::protected_access;
+        std::copy_n(bytes.data() + at, out.size(), out.data());
+        return cpu::CopyResult::ok;
+    }
+    cpu::CopyResult write(uint64_t, std::span<const uint8_t>) override {
+        ++writes;
+        return cpu::CopyResult::protected_access;
+    }
+};
+
+struct Args {
+    uint64_t handle{1}, set{}, start{}, buffers{descriptors}, count{2}, attribute{attributes};
+    uint64_t category{}, option{};
+};
+}
+
+int main() {
+    binding();
+    VideoBuffers buffers;
+    VideoOut video;
+    Memory memory;
+    uint64_t missing{};
+    auto apply = [&](Args a) {
+        return buffers.register_buffers(memory, video, a.handle, a.set, a.start, a.buffers, a.count,
+                                        a.attribute, a.category, a.option,
+                                        [&](uint64_t address, uint64_t size) {
+            return size == footprint && (address == first || address == second) && address != missing;
+        });
+    };
+    auto reject = [&](Args args, std::string_view reason) {
+        const auto before = memory.bytes;
+        const auto prior = buffers.lookup(1);
+        try {
+            apply(args);
+        } catch (const std::runtime_error& error) {
+            check(reason == error.what(), "unexpected rejection");
+            check(buffers.lookup(1) == prior && memory.bytes == before && !memory.writes,
+                  "failed registration changed state");
+            return;
+        }
+        throw std::runtime_error("accepted invalid registration");
+    };
+    reject({}, "invalid_video_port");
+    check(video.open(255, 0, 0, 0) == 1, "port open");
+    for (uint64_t handle : std::array<uint64_t, 3>{0, 2, 0x100000001})
+        reject({.handle = handle}, "invalid_video_port");
+    for (Args bad : {Args{.set = 1}, Args{.start = 1}, Args{.count = 1}, Args{.count = 3},
+                     Args{.category = 1}, Args{.option = 1ULL << 32}})
+        reject(bad, "unsupported_video_buffer_group");
+    for (uint64_t pointer : std::array<uint64_t, 4>{0, 9, 104, UINT64_MAX - 7}) {
+        reject({.buffers = pointer}, "video_buffers_unreadable");
+        reject({.attribute = pointer}, "video_buffer_attribute_unreadable");
+    }
+    memory.denied = descriptors + 63;
+    reject({}, "video_buffers_unreadable");
+    memory.denied = attributes + 79;
+    reject({}, "video_buffer_attribute_unreadable");
+    memory.denied = 0;
+    for (size_t i = 0; i < 80; ++i) {
+        memory.bytes[attributes + i] ^= 1;
+        reject({}, "unsupported_video_buffer_attribute");
+        memory.bytes[attributes + i] ^= 1;
+    }
+    for (size_t slot = 0; slot < 2; ++slot) {
+        const auto address = slot ? second : first;
+        for (uint64_t bad : std::array<uint64_t, 3>{0, address + 1, UINT64_MAX - 65535}) {
+            memory.address(slot, bad);
+            reject({}, "unsupported_video_buffer");
+        }
+        memory.address(slot, address);
+        for (size_t i = 8; i < 32; ++i) {
+            auto& byte = memory.bytes[descriptors + 32 * slot + i];
+            byte = 1;
+            reject({}, "unsupported_video_buffer");
+            byte = 0;
+        }
+        missing = address;
+        reject({}, "video_buffer_unmapped");
+        missing = 0;
+    }
+    memory.address(1, first);
+    reject({}, "overlapping_video_buffers");
+    memory.address(1, second - 65536);
+    reject({}, "overlapping_video_buffers");
+
+    // Adjacent allocations in reverse order must preserve guest slot order.
+    memory.address(0, second);
+    memory.address(1, first);
+    const auto before = memory.bytes;
+    check(apply({}) == 0 && !memory.writes && memory.bytes == before, "registration changed memory");
+    const auto* group = buffers.lookup(1);
+    check(group && group->handle == 1 && group->addresses == std::array{second, first}, "wrong slots");
+    check(!buffers.lookup(0) && !buffers.lookup(2) && !VideoBuffers{}.lookup(1), "group escaped port");
+    memory.bytes.fill(0xff);
+    reject({}, "video_buffers_already_registered");
+    check(group->addresses == std::array{second, first} &&
+          std::equal(group->attribute.begin(), group->attribute.end(), before.begin() + attributes),
+          "descriptor lifetime");
+}
