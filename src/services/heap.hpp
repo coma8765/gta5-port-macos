@@ -11,6 +11,9 @@
 namespace ps5::services {
 inline constexpr auto malloc_nid = "gQX+4GDQjpM";
 inline constexpr auto free_nid = "tIhsqj0qsFE";
+// _Znwm: scalar operator new(size_t), distinct from aligned and nothrow forms.
+// https://github.com/claimore22/ps5rs/blob/6122a08e05bebf74f997358fa6ed3138e11fedeb/data/stubs/by_library/libc.txt#L1985
+inline constexpr auto operator_new_nid = "fJnpuVVBbKk";
 
 inline bool malloc_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, malloc_nid);
@@ -20,8 +23,12 @@ inline bool free_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, free_nid);
 }
 
+inline bool operator_new_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, operator_new_nid);
+}
+
 // One allocator per guest session. The caller reserves and maps this entire
-// range RW before enabling either service. Metadata stays outside guest RAM.
+// range RW before enabling heap services. Metadata stays outside guest RAM.
 class Heap {
 public:
     static constexpr uint64_t base = 0x50000000;
@@ -53,6 +60,15 @@ public:
             return address;
         }
         return 0;
+    }
+
+    // https://eel.is/c++draft/new.delete.single
+    // Guest new_handler and bad_alloc unwinding are unsupported. Stop the
+    // session on exhaustion so the throwing overload never returns null.
+    uint64_t operator_new(uint64_t size) {
+        const auto address = malloc(size);
+        if (!address) throw std::runtime_error("operator_new_exhausted");
+        return address;
     }
 
     void free(uint64_t address) {
