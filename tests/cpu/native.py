@@ -49,6 +49,7 @@ def native_imports(data, intent, video, user, pad):
                         (b"SysmoduleLoadXX", b"g8cM39EUZ6o#I#J"),
                         (b"Ngs2QueryXXXXXX", b"pgFAiLR5qT4#G#H"),
                         (b"MallocServiceXX", b"gQX+4GDQjpM#D#E"),
+                        (b"EagerMallocXXXX", b"gQX+4GDQjpM#D#E"),
                         (b"Ngs2CreateXXXXX", b"koBbCMvOKWw#G#H"),
                         (b"RackQueryXXXXXX", b"0eFLVCfWVds#G#H"),
                         (b"RackCreateXXXXX", b"cLV4aiT9JpA#G#H"),
@@ -1422,6 +1423,7 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             add $0x7f0, %rsp
             cmpb $3, 0x62001e20
             je status_arguments
+            ja callback_begin
             jmp shader_arguments
         shader_created:
             cmpq $0x56640000, 0x620025e0
@@ -1528,6 +1530,8 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             call FillServiceXXXX@PLT
             cmp $0x62002e20, %rax
             jne fail
+        callback_begin:
+            call allocate_callback
             .org 0x2100, 0x90
             call HideSplashXXXXX@PLT
         .endif
@@ -1544,8 +1548,42 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
         fail:
             ud2
         .endif
+        .if {int(pad)}
+            .type EagerMallocXXXX,@function
+            .org 0x2800, 0x90
+        allocate_callback:
+            push %rbp
+            mov %rsp, %rbp
+            sub $16, %rsp
+            mov %rax, -16(%rbp)
+            lea callback_table(%rip), %rdx
+            mov %rdx, callback_global(%rip)
+            mov EagerMallocXXXX@GOTPCREL(%rip), %rax
+            mov %rax, 648(%rdx)
+            mov $4634048, %edi
+            mov %rdi, -8(%rbp)
+            .org 0x2840, 0x90
+            mov callback_global(%rip), %rax
+            mov 648(%rax), %rax
+            mov -8(%rbp), %rdi
+            call *%rax
+            mov %rax, callback_result(%rip)
+            cmp $0x50011430, %rax
+            jne fail
+            movb $0x53, (%rax)
+            movb $0x97, 4634047(%rax)
+            mov -16(%rbp), %rax
+            leave
+            ret
+        .endif
         .data
         marker: .long 0
+        .if {int(pad)}
+            .p2align 3
+        callback_global: .quad 0
+        callback_table: .zero 656
+        callback_result: .quad 0
+        .endif
     """, "-pie", "-Ttext=0x2000", "-init", "begin", "-z", "lazy",
              "--unresolved-symbols=ignore-all", *flags)
     path = root / "eboot.bin"
