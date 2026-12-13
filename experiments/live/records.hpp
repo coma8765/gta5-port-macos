@@ -381,6 +381,10 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
         if (through >= Through::image_header)
             calls.push_back({Service::fill, service_base + 2, bias + 0x1923ad, frame - 1992,
                              frame - 1843, 0, 3});
+        if (through >= Through::image_data)
+            calls.push_back({Service::reallocate,
+                             activate(Through::image_data, 0x22526c0, "Y7aJ1uydPMo#D#E"),
+                             bias + 0x192e3f, frame - 1992, 0, 0, 112888});
     }
 }
 
@@ -477,6 +481,11 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::image_data:
+        return next("libc.prx", "Q3VBxCXhUHs#D#E", 0x2252680, 0x19411f, frame - 2056) &&
+               result.allocation == first_worker_data + 16 * 16 && r.rdi == *result.allocation &&
+               r.rsi == bias + 0xb78800 + 62 && r.rdx == 112888 &&
+               read(frame - 1960, *result.allocation);
     case Through::image_header:
         return next("libc.prx", "Y7aJ1uydPMo#D#E", 0x22526c0, 0x192e3f, frame - 1992) &&
                !r.rdi && r.rsi == 112888 && read(frame - 1888, uint32_t{}) &&

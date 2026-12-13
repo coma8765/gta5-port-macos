@@ -165,6 +165,8 @@ inline constexpr std::array adapters{
             user_trap + 106, services::thread_pad_destroy_binding},
     Adapter{Through::reader_free, "libc", services::free_nid,
             free_trap, services::free_binding},
+    Adapter{Through::image_data, "libc", services::realloc_nid,
+            user_trap + 110, services::realloc_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

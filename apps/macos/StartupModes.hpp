@@ -51,4 +51,7 @@ inline constexpr std::array startupModes{
     StartupMode{"5D · Check system status", "--prepare-resource-fill", "--execute-resource-fill"},
     StartupMode{"5D · Look up resources", "--prepare-resource-lookups", "--execute-resource-lookups"},
     StartupMode{"5D · Copy resource table", "--prepare-bulk-copy", "--execute-bulk-copy"},
+    StartupMode{"5D · Initialize application storage", "--prepare-application-storage", "--execute-application-storage"},
+    StartupMode{"5D · Start guest workers", "--prepare-worker-group", "--execute-worker-group"},
+    StartupMode{"5D · Read image header", "--prepare-image-header", "--execute-image-header"},
 };

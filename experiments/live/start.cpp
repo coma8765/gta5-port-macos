@@ -470,6 +470,25 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         const auto trap = startup.targets.find(result.exit.trap_pc);
         std::array<uint8_t, 40> params{}, expected{};
         expected.front() = expected.size();
+        // Earlier groups stop at a mixture of already bound and deferred
+        // services. From registration onwards, list each new import stop.
+        const bool bound_after_registration = [&] {
+            switch (through) {
+            case Through::resource_entry:
+            case Through::shader_code:
+            case Through::callback_table:
+            case Through::counter_frequency:
+            case Through::application_storage:
+            case Through::operator_new:
+            case Through::thread_pad_construct:
+            case Through::thread_pad_launch:
+            case Through::thread_pad_release:
+            case Through::image_header:
+                return false;
+            default:
+                return through >= Through::video_buffers;
+            }
+        }();
         report.verified = result.dt_init_returned && result.main_entered &&
             result.constructors_returned == startup.dt_init->targets.size() &&
             result.reverb_queried == reverb && result.reverb_handle.has_value() == reverb_create &&
@@ -477,7 +496,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             result.voice_playing == run && (master || result.voice_controls == (voices ? 5u + setup_reverb + parameters : unsigned(control))) &&
             result.submixer_queried == mix_query && result.submixer_handle.has_value() == mix_create &&
             result.sampler_queried == sampler && result.sampler_handle.has_value() == sampler_create &&
-            result.allocation.has_value() == (allocate && through < Through::reader_free) && result.ngs2_handle.has_value() == create &&
+            result.allocation.has_value() == (allocate && (through < Through::reader_free || through >= Through::image_data)) && result.ngs2_handle.has_value() == create &&
             result.ngs2_loaded == module && result.ngs2_queried == query &&
             result.pad_info_returned == info && result.copied == copy &&
             result.pad_initialized == pad && result.initial_user.has_value() == initial &&
@@ -492,9 +511,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                               through == Through::graphics_zero || through == Through::protect_write ||
                               (through >= Through::direct_map && through < Through::second_copy) ||
                               (through >= Through::max_name_length && through < Through::second_surface) ||
-                              through == Through::video_attribute || (through >= Through::video_buffers && through != Through::resource_entry &&
-                               through != Through::shader_code && through != Through::callback_table &&
-                               through != Through::counter_frequency && (through < Through::application_storage || (through >= Through::thread_pad_destroy && through < Through::image_header))) ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
+                              through == Through::video_attribute || bound_after_registration ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
             regs.rip == trap->first + 1 && result.video_out_handle.has_value() == video &&
             engine->memory().read(frame - 48, params) == cpu::CopyResult::ok && params == expected;
         if (report.verified && intent) {
