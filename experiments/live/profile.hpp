@@ -5,6 +5,8 @@
 #include "services/user_service.hpp"
 #include "services/pad.hpp"
 #include "services/memory.hpp"
+#include "services/sysmodule.hpp"
+#include "services/ngs2.hpp"
 
 namespace ps5::runtime::live_profile {
 inline constexpr uint64_t page = 4096, object = 0x61000000, guard = object + page;
@@ -20,7 +22,7 @@ inline constexpr uint64_t video_trap = intent_trap + 2;
 inline constexpr uint64_t user_trap = video_trap + 2;
 
 // Each extension includes all earlier startup imports.
-enum class Through { first_call, callbacks, constructors, game_intent, video_out, user_service, pad_init, initial_user, pad_open, pad_info, copy };
+enum class Through { first_call, callbacks, constructors, game_intent, video_out, user_service, pad_init, initial_user, pad_open, pad_info, copy, sysmodule, ngs2_query };
 
 // Only for the existing 0x209, module 257/library 1 dependencies below.
 // Unlisted functions stay on the deferred diagnostic path.
@@ -42,6 +44,10 @@ inline constexpr std::array adapters{
     Adapter{Through::pad_info, "libScePad", services::pad_controller_information_nid,
             user_trap + 8, services::pad_controller_information_binding},
     Adapter{Through::copy, "libc", services::memcpy_nid, user_trap + 10, services::memcpy_binding},
+    Adapter{Through::sysmodule, "libSceSysmodule", services::sysmodule_load_nid,
+            user_trap + 12, services::sysmodule_load_binding},
+    Adapter{Through::ngs2_query, "libSceNgs2", services::ngs2_query_nid,
+            user_trap + 14, services::ngs2_query_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     unsigned next = unsigned(Through::user_service);

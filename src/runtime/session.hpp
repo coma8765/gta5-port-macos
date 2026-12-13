@@ -8,6 +8,7 @@
 #include "services/video_out.hpp"
 #include "services/user_service.hpp"
 #include "services/pad.hpp"
+#include "services/sysmodule.hpp"
 #include "services/atexit.hpp"
 
 #include <functional>
@@ -58,6 +59,8 @@ class Session {
     bool returned{};
     services::ExitHandlers handlers;
     services::ConstructorServices constructor_services;
+    services::Sysmodule modules;
+    bool returned_load{}, returned_query{};
     services::Pad pad;
     bool returned_pad_init{}, returned_pad_info{}, returned_copy{};
     std::optional<uint32_t> returned_user, returned_pad;
@@ -94,6 +97,8 @@ public:
     void register_read(Trap);
     void register_init_env(const PreparedStartup&);
     Event run_entry(std::span<const Trap>, const PreparedStartup&, std::stop_token);
+    bool ngs2_loaded() const { return returned_load && modules.ngs2_loaded(); }
+    bool ngs2_queried() const { return returned_query; }
     bool pad_info_returned() const { return returned_pad_info; }
     bool copied() const { return returned_copy; }
     bool pad_initialized() const { return returned_pad_init; }

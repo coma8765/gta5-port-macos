@@ -22,4 +22,6 @@ inline constexpr std::array startupModes{
     StartupMode{"5D · Open controller", "--prepare-pad-open", "--execute-pad-open"},
     StartupMode{"5D · Query controller", "--prepare-pad-info", "--execute-pad-info"},
     StartupMode{"5D · Copy controller callbacks", "--prepare-copy", "--execute-copy"},
+    StartupMode{"5D · Load silent module", "--prepare-sysmodule", "--execute-sysmodule"},
+    StartupMode{"5D · Query workspace", "--prepare-ngs2-query", "--execute-ngs2-query"},
 };

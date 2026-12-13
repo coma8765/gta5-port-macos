@@ -14,9 +14,11 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_main, guest_main, prepare_intent, game_intent, prepare_video, video_out,
                       prepare_user, user_service, prepare_pad, pad_init,
                       prepare_initial, initial_user, prepare_open, pad_open,
-                      prepare_info, pad_info, prepare_copy, copy };
+                      prepare_info, pad_info, prepare_copy, copy,
+                      prepare_module, sysmodule, prepare_query, ngs2_query };
 inline bool preparation_only(LiveMode mode) {
-    return mode == LiveMode::prepare_info || mode == LiveMode::prepare_copy ||
+    return mode == LiveMode::prepare_module || mode == LiveMode::prepare_query ||
+           mode == LiveMode::prepare_info || mode == LiveMode::prepare_copy ||
            mode == LiveMode::prepare_pad || mode == LiveMode::prepare_initial || mode == LiveMode::prepare_open ||
            mode == LiveMode::prepare_user || mode == LiveMode::prepare_video || mode == LiveMode::prepare_intent || mode == LiveMode::prepare_main ||
            mode == LiveMode::prepare_init || mode == LiveMode::prepare || mode == LiveMode::prepare_atexit;
