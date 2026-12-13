@@ -248,14 +248,12 @@ public:
         return it == routes_.end() ? 0 : it->second;
     }
 
+    uint32_t mastering_channels(size_t index) const { return masters_.at(index).channels; }
+    std::optional<uint32_t> mastering_output(size_t index) const { return masters_.at(index).output; }
+
     uint32_t voice_control(cpu::GuestMemory& memory, uint64_t handle, uint64_t command) {
-        const auto* reverb = lookup_rack(reverb_handle);
-        const bool effect = reverb && handle == reverb->first_voice;
-        const auto& rack = checked_rack(memory, effect ? reverb_handle : submixer_handle);
-        if (handle < rack.first_voice || handle - rack.first_voice >= rack.voices)
-            throw std::runtime_error("invalid_ngs2_voice");
+        const auto& rack = checked_mixer(memory, handle);
         const auto index = handle - rack.first_voice;
-        checked_voice(memory, rack, index);
 
         std::array<uint8_t, 8> header{};
         if (!command || command > UINT64_MAX - 8 ||
@@ -263,9 +261,11 @@ public:
             throw std::runtime_error("ngs2_command_unreadable");
         // The first word packs uint16_t size and int16_t next (zero).
         const auto words = std::bit_cast<std::array<uint32_t, 2>>(header);
+        if (rack.id == mastering_id)
+            return configure_master(memory, command + 8, words, index);
         if (words == std::array<uint32_t, 2>{24, 5})
             return patch_voice(memory, handle, rack, command + 8);
-        if (effect) return configure_reverb(memory, command, words);
+        if (rack.id == reverb_id) return configure_reverb(memory, command, words);
 
         // AnyPS5 Ngs2Types.hpp at the revision above, lines 115,470-474,636-641.
         // One terminal setup command. Record the I/O configuration without
@@ -291,14 +291,11 @@ public:
     // Retain logical state without claiming any rendered samples or output.
     uint32_t voice_run(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, uint64_t count) {
         if (count != 1) throw std::runtime_error("unsupported_ngs2_voice_count");
-        const auto* reverb = lookup_rack(reverb_handle);
-        const bool effect = reverb && handle == reverb->first_voice;
-        const auto& rack = checked_rack(memory, effect ? reverb_handle : submixer_handle);
-        if (handle < rack.first_voice || handle - rack.first_voice >= rack.voices)
-            throw std::runtime_error("invalid_ngs2_voice");
+        const auto& rack = checked_mixer(memory, handle);
         const auto index = handle - rack.first_voice;
-        checked_voice(memory, rack, index);
-        if (!(effect ? reverb_outputs_ : channels_[index]))
+        if ((rack.id == mastering_id && !masters_[index].output) ||
+            (rack.id == reverb_id && !reverb_outputs_) ||
+            (rack.id == submixer_id && !channels_[index]))
             throw std::runtime_error("ngs2_voice_not_configured");
         std::array<uint8_t, 16> bytes{};
         if (!command || memory.read(command, bytes) != cpu::CopyResult::ok)
@@ -312,11 +309,53 @@ public:
     }
 
 private:
+    struct Master {
+        uint32_t channels{};
+        std::optional<uint32_t> output;
+    };
+    std::array<Master, mastering_voices> masters_{};
     std::map<uint64_t, uint64_t> routes_;
     std::set<uint64_t> playing_;
     std::array<uint32_t, submixer_voices> channels_{};
     uint32_t reverb_inputs_{}, reverb_outputs_{};
     std::optional<ReverbParameters> reverb_parameters_;
+
+    const Rack& checked_mixer(cpu::GuestMemory& memory, uint64_t handle) const {
+        for (auto owner : {submixer_handle, reverb_handle, mastering_handle}) {
+            const auto* rack = lookup_rack(owner);
+            if (!rack || handle < rack->first_voice || handle - rack->first_voice >= rack->voices)
+                continue;
+            checked_voice(memory, checked_rack(memory, owner), handle - rack->first_voice);
+            return *rack;
+        }
+        throw std::runtime_error(system_ ? "invalid_ngs2_voice" : "invalid_ngs2_rack");
+    }
+
+    // AnyPS5 Ngs2Types.hpp:122-126,802-806,822-826 and src/Voice.cpp:1248-1266.
+    // Output IDs are logical mixer destinations only. This narrow profile
+    // checks the supported channel layout and order before changing state.
+    uint32_t configure_master(cpu::GuestMemory& memory, uint64_t payload,
+                              const std::array<uint32_t, 2>& header, size_t index) {
+        if (header[0] != 16 || (header[1] != 0x30000000 && header[1] != 0x30000005))
+            throw std::runtime_error("unsupported_ngs2_voice_command");
+        std::array<uint8_t, 8> bytes{};
+        if (memory.read(payload, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_command_unreadable");
+        const auto [value, flags] = std::bit_cast<std::array<uint32_t, 2>>(bytes);
+        if (flags) throw std::runtime_error("unsupported_ngs2_voice_command");
+        auto& master = masters_[index];
+        if (header[1] == 0x30000000) {
+            constexpr std::array<uint32_t, mastering_voices> supported{2, 1, 2};
+            if (value != supported[index] || master.output)
+                throw std::runtime_error("unsupported_ngs2_master_setup");
+            master.channels = value;
+        } else {
+            if (!master.channels || value != index)
+                throw std::runtime_error("unsupported_ngs2_master_output");
+            master.output = value;
+        }
+        return 0;
+    }
 
     // AnyPS5 Ngs2Types.hpp:106,514-519 and src/Voice.cpp:949-974.
     // Only port 0 to input 0. The allowed directions form an acyclic graph
