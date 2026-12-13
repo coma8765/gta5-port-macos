@@ -65,7 +65,8 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      image_inflate,
                      image_pixels,
                      image_release,
-                     texture_layout };
+                     texture_layout,
+                     texture_map };
 }
 
 enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
@@ -134,7 +135,8 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_image_inflate, image_inflate,
                       prepare_image_pixels, image_pixels,
                       prepare_image_release, image_release,
-                      prepare_texture_layout, texture_layout , count };
+                      prepare_texture_layout, texture_layout,
+                      prepare_texture_map, texture_map , count };
 
 // A CLI flag selects one link profile. Grouped executions include the
 // preceding N commands in the same group, each in a fresh session.
@@ -460,6 +462,9 @@ inline constexpr LiveOption options[] = {
 
     {"--prepare-texture-layout", LiveMode::prepare_texture_layout, Through::texture_layout},
     {"--execute-texture-layout", LiveMode::texture_layout, Through::texture_layout},
+
+    {"--prepare-texture-map", LiveMode::prepare_texture_map, Through::texture_map},
+    {"--execute-texture-map", LiveMode::texture_map, Through::texture_map},
 };
 
 static_assert([] {
