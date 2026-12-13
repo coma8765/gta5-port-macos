@@ -1189,8 +1189,10 @@ constexpr uint64_t status_pc = first + 140, byte_record = extra + 0xe20;
 constexpr PlatformCall status_call{Service::system_status, status_pc, 0x8040a5, attribute_rsp, status_output};
 constexpr PlatformCall byte_fill{Service::fill, fill_pc, 0x8040e5, attribute_rsp, byte_record, 255, 64};
 constexpr uint64_t new_pc = first + 150, new_slot = extra + 0xe70, thread_pad = extra + 0xe80;
-using ExtraGuards = std::array<uint8_t, thread_pad + 40 + 8 - extra>;
-constexpr std::array<PlatformCall, 77> calls{{
+constexpr uint64_t construct_pc = first + 152, thread_output = extra + 0xec0;
+constexpr uint64_t thread_vtable = 0x804900, child_entry = 0x804920;
+using ExtraGuards = std::array<uint8_t, thread_output + 16 - extra>;
+constexpr std::array<PlatformCall, 78> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1268,6 +1270,7 @@ constexpr std::array<PlatformCall, 77> calls{{
     status_call,
     byte_fill,
     {Service::operator_new, new_pc, 0x804105, attribute_rsp, 0, 0, 16},
+    {Service::thread_pad_construct, construct_pc, 0x804135, attribute_rsp, thread_pad},
 }};
 
 unsigned returns(Mode mode) {
@@ -1375,6 +1378,7 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         engine.write(shader_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.write(frequency_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.write(new_pc + 1, std::array<uint8_t, 1>{0xc3});
+        engine.write(construct_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.write(status_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine.map(extra, 4096, 6);
         engine.write(extra, guards);
@@ -1506,9 +1510,9 @@ void verify_shader_boundary(const Result& result, cpu::Engine& engine) {
     require(result.allocation == allocated && engine.memory().read(allocated + 15, end) == cpu::CopyResult::ok &&
             end[0] == 0x29, "wrong scalar new result or inaccessible object");
     require(result.reason == "unresolved_call" && result.exit.trap_pc == lazy &&
-            result.target == "dGYo9mE8K2A#D#E" && result.target_identity->module == "libc.prx" &&
-            result.return_pc == 0x804135 && regs.rsp == attribute_rsp && regs.rax == allocated &&
-            regs.rdi == thread_pad, "wrong deferred thread pad construction");
+            result.target == "xZqiZvmcp9k#D#E" && result.target_identity->module == "libc.prx" &&
+            result.return_pc == 0x804185 && regs.rsp == attribute_rsp && regs.rdi == thread_pad &&
+            regs.rsi == thread_output, "wrong deferred thread pad launch");
 }
 
 void verify_bad_fill(const Result& result, cpu::GuestMemory& memory) {
@@ -1539,6 +1543,30 @@ void verify_post_shader(cpu::Engine& engine, ExtraGuards& expected) {
     require(engine.gpu_readable(post_base, 65536) &&
             engine.memory().read(post_base, mapped) == cpu::CopyResult::ok && mapped == wanted,
             "wrong mapped 264-byte or 40-byte record extent");
+}
+
+void verify_thread_pad(cpu::GuestMemory& memory, ExtraGuards& expected) {
+    std::array<uint8_t, 16> tokens{};
+    require(memory.read(thread_pad + 8, tokens) == cpu::CopyResult::ok,
+            "unreadable thread synchronization fields");
+    const auto [condition, mutex] = std::bit_cast<std::array<uint64_t, 2>>(tokens);
+    constexpr uint64_t untouched = 0xa5a5a5a5a5a5a5a5ULL;
+    require(condition && mutex && condition != mutex && condition != untouched && mutex != untouched,
+            "missing thread synchronization tokens");
+    const auto vptr = std::bit_cast<std::array<uint8_t, 8>>(thread_vtable);
+    auto object = expected.begin() + (thread_pad - extra);
+    std::copy(vptr.begin(), vptr.end(), object);
+    std::copy(tokens.begin(), tokens.end(), object + 8);
+    object[24] = 0;
+    std::array<uint8_t, 8> slot{};
+    std::array<uint8_t, 3> code{};
+    require(memory.read(thread_vtable, slot) == cpu::CopyResult::ok &&
+            std::bit_cast<uint64_t>(slot) == child_entry &&
+            memory.read(child_entry, code) == cpu::CopyResult::ok &&
+            code == std::array<uint8_t, 3>{0x31, 0xc0, 0xc3} &&
+            memory.write(thread_vtable, slot) == cpu::CopyResult::protected_access &&
+            memory.write(child_entry, code) == cpu::CopyResult::protected_access,
+            "wrong thread pad vtable or mutable child entry");
 }
 
 void verify_post_registration(const Result& result, cpu::Engine& engine) {
@@ -1581,6 +1609,7 @@ void verify_post_registration(const Result& result, cpu::Engine& engine) {
     std::fill_n(expected.begin() + (byte_record - extra), 64, 0xff);
     const auto allocated = std::bit_cast<std::array<uint8_t, 8>>(callback_result + callback_size);
     std::copy(allocated.begin(), allocated.end(), expected.begin() + (new_slot - extra));
+    verify_thread_pad(memory, expected);
     require(memory.read(extra, actual) == cpu::CopyResult::ok && actual == expected,
             "wrong post-registration mapping, staging copy, clears, driver outputs or guards");
     std::array<uint8_t, 1> byte{};
@@ -2175,6 +2204,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (mode == Mode::surface_map) {
         libc.exports.push_back({"Ovb2dSJOAuE", loader::SymbolKind::function, direct::compare_pc});
         libc.exports.push_back({"fJnpuVVBbKk", loader::SymbolKind::function, direct::new_pc});
+        libc.exports.push_back({"dGYo9mE8K2A", loader::SymbolKind::function, direct::construct_pc});
     }
     if (direct_calls >= 2)
         libc.exports.push_back({"xEszJVGpybs", loader::SymbolKind::function, direct::calls[1].trap_pc});
@@ -2298,7 +2328,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
     const auto entry_binding = std::ranges::find(plan.bindings, prefix.slot, &loader::Binding::target);
     const auto exit_binding = std::ranges::find(plan.bindings, prefix.slot + 8, &loader::Binding::target);
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 58 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 59 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             entry_binding != plan.bindings.end() && exit_binding != plan.bindings.end() &&
             entry_binding->deferred == !provide && exit_binding->deferred == !bind_exit &&
             exit_binding->symbol == "8G2LB+A3rzg#D#E",
@@ -2307,6 +2337,12 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     auto engine = cpu::unicorn();
     if (protection_calls >= 6) services::Defaults::map(*engine);
     const auto& main = plan.modules.front();
+    if (mode == Mode::surface_map)
+        require(std::ranges::any_of(main.module.segments, [&](const auto& segment) {
+            const auto start = main.bias + segment.vaddr;
+            return (segment.flags & 7) == 5 && start <= direct::thread_vtable &&
+                   direct::child_entry + 3 <= start + segment.filesz;
+        }), "thread vtable and child must be in readable executable text");
     for (const auto& s : main.module.segments) {
         auto address = main.bias + s.vaddr;
         const auto page_start = address & ~4095ull;
