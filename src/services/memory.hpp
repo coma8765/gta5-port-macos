@@ -50,6 +50,17 @@ inline uint64_t guest_bulk_memcpy(cpu::GuestMemory& memory, uint64_t dst, uint64
     return detail::transfer(memory, dst, src, length, detail::Transfer::bulk_copy);
 }
 
+// Large zero fills are opt-in. One checked write covers every page.
+inline uint64_t guest_bulk_zero(cpu::GuestMemory& memory, uint64_t dst, uint64_t length) {
+    if (length > 8 * 1024 * 1024) throw std::runtime_error("memset_limit");
+    if (!dst) throw std::runtime_error("memset_write_denied");
+    if (!length) return dst;
+    const std::vector<uint8_t> zeros(length, 0);
+    if (memory.write(dst, zeros) != cpu::CopyResult::ok)
+        throw std::runtime_error("memset_write_denied");
+    return dst;
+}
+
 inline uint64_t guest_memmove(cpu::GuestMemory& memory, uint64_t dst, uint64_t src, uint64_t length) {
     return detail::transfer(memory, dst, src, length, detail::Transfer::move);
 }

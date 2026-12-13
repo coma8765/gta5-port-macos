@@ -143,6 +143,36 @@ void check_bulk_copy(size_t length) {
             "bulk copy changed guards or source");
     require(memory.reads == 1 && memory.writes == 1, "split bulk access");
 }
+
+void check_bulk_zero(size_t length) {
+    Memory memory;
+    memory.bytes.assign(length + 2, 0xa5);
+    memory.writable_end = length;
+    const auto original = memory.bytes;
+    auto reject = [&](uint64_t dst, uint64_t count, std::string_view reason) {
+        try {
+            guest_bulk_zero(memory, dst, count);
+        } catch (const std::runtime_error& e) {
+            if (e.what() != reason) throw;
+            require(memory.bytes == original, "partial zero fill on failure");
+            return;
+        }
+        throw std::runtime_error("unexpected zero fill success");
+    };
+    require(guest_bulk_zero(memory, 1, 0) == 1, "empty zero fill");
+    reject(1, 8 * 1024 * 1024 + 1, "memset_limit");
+    reject(0, length, "memset_write_denied");
+    reject(0, 0, "memset_write_denied");
+    require(!memory.writes, "unexpected zero fill access");
+    reject(1, length, "memset_write_denied"); // final byte protected
+    ++memory.writable_end;
+    memory.writes = 0;
+    require(guest_bulk_zero(memory, 1, length) == 1, "zero fill return");
+    require(memory.bytes.front() == 0xa5 && memory.bytes.back() == 0xa5 &&
+            std::all_of(memory.bytes.begin() + 1, memory.bytes.end() - 1,
+                        [](uint8_t byte) { return !byte; }), "zero fill or guard bytes");
+    require(!memory.reads && memory.writes == 1, "split zero fill");
+}
 }
 
 int main() {
@@ -152,4 +182,6 @@ int main() {
     check_transfer(false);
     check_bulk_copy(1'804'288);
     check_bulk_copy(2 * 1024 * 1024);
+    check_bulk_zero(4'634'048);
+    check_bulk_zero(8 * 1024 * 1024);
 }
