@@ -50,7 +50,8 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      bulk_copy,
                      resource_tables,
                      callback_allocation,
-                     application_storage };
+                     application_storage,
+                     operator_new };
 }
 
 enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
@@ -104,7 +105,8 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_bulk_copy, bulk_copy,
                       prepare_resource_tables, resource_tables,
                       prepare_callback_allocation, callback_allocation,
-                      prepare_application_storage, application_storage , count };
+                      prepare_application_storage, application_storage,
+                      prepare_operator_new, operator_new , count };
 
 // A CLI flag selects one link profile. Grouped executions include the
 // preceding N commands in the same group, each in a fresh session.
@@ -385,6 +387,9 @@ inline constexpr LiveOption options[] = {
 
     {"--prepare-application-storage", LiveMode::prepare_application_storage, Through::application_storage},
     {"--execute-application-storage", LiveMode::application_storage, Through::application_storage},
+
+    {"--prepare-operator-new", LiveMode::prepare_operator_new, Through::operator_new},
+    {"--execute-operator-new", LiveMode::operator_new, Through::operator_new},
 };
 
 static_assert([] {

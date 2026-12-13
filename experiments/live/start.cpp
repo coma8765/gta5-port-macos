@@ -496,7 +496,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                               (through >= Through::max_name_length && through < Through::second_surface) ||
                               through == Through::video_attribute || (through >= Through::video_buffers && through != Through::resource_entry &&
                                through != Through::shader_code && through != Through::callback_table &&
-                               through != Through::counter_frequency && through != Through::application_storage) ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
+                               through != Through::counter_frequency && through < Through::application_storage) ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
             regs.rip == trap->first + 1 && result.video_out_handle.has_value() == video &&
             engine->memory().read(frame - 48, params) == cpu::CopyResult::ok && params == expected;
         if (report.verified && intent) {

@@ -368,11 +368,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             returned_query = true;
             break;
+        case Service::operator_new:
         case Service::callback_allocate:
         case Service::allocate:
-            if (!run(services::malloc_binding, [&](const auto& args) {
+            if (!run(call.service == Service::operator_new ? services::operator_new_binding : services::malloc_binding, [&](const auto& args) {
                 if (args.rdi != call.length) throw std::runtime_error("invalid_platform_call");
-                return heap.malloc(args.rdi);
+                return call.service == Service::operator_new ? heap.operator_new(args.rdi) : heap.malloc(args.rdi);
             })) return event;
             last_allocation = event.exit.state.rax;
             allocation_size = call.length;
