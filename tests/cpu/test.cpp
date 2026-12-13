@@ -43,6 +43,13 @@ static void smoke() {
     result = cpu->run(id, 5, limit, code + 5);
     expect(result.reason == Reason::stopped && result.state.rax == 42, "service_return");
 
+    // Exercise both RCX initialization and capture of a guest-modified value.
+    cpu->write(code + 32, std::array<uint8_t, 4>{0x48, 0xff, 0xc1, 0xcc}); // inc rcx, int3
+    auto fourth = cpu->create({.rip = code + 32, .rcx = 0x100000000ull});
+    result = cpu->run(fourth, 4, limit);
+    expect(result.reason == Reason::service && result.trap_pc == code + 35 &&
+           result.state.rcx == 0x100000001ull, "fourth_argument_rcx");
+
     // Reuse a cached block with a different stop in its interior.
     auto warm = cpu->create({code});
     expect(cpu->run(warm, 4, limit).reason == Reason::service, "warm_service");
