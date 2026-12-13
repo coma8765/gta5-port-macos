@@ -25,7 +25,7 @@ def native_imports(data, intent, video, user, pad):
     if user:
         descriptors.append((13, 12))
     if pad:
-        descriptors.extend([(9, 8), (7, 6), (3, 2), (14, 13), (15, 14), (16, 15)])
+        descriptors.extend([(9, 8), (7, 6), (3, 2), (14, 13), (15, 14), (16, 15), (6, 5)])
     for i, (module, library_id) in enumerate(descriptors):
         base = dynamic + 48 * i
         assert all(struct.unpack_from("<Q", data, base + j * 16)[0] == 1 for j in range(3))
@@ -67,7 +67,11 @@ def native_imports(data, intent, video, user, pad):
                         (b"SaveMountXXXXXX", b"ZP4e7rlzOUk#N#O"),
                         (b"PathFormatXXXXX", b"eLdDw6l0-bU#D#E"),
                         (b"SaveStatXXXXXXX", b"eV9wAD2riIA#C#D"),
-                        (b"SaveUnmountXXXX", b"uW4vfTwMQVo#N#O")):
+                        (b"SaveUnmountXXXX", b"uW4vfTwMQVo#N#O"),
+                        (b"UdsInitializeXX", b"sjaobBgqeB4#F#G"),
+                        (b"UdsContextXXXXX", b"5zBnau1uIEo#F#G"),
+                        (b"UdsHandleXXXXXX", b"hT0IAEvN+M0#F#G"),
+                        (b"UdsRegisterXXXX", b"tpFJ8LIKvPw#F#G")):
         data = data.replace(symbol, nid)
     return data
 
@@ -125,7 +129,8 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
                      "libkernel.prx", "libkernel", "spare8",
                      "libSceSaveData.native.prx", "libSceSaveData_native", "spare9",
                      "libSceCommonDialog.prx", "libSceCommonDialog", "spare10",
-                     "libSceSaveDataDialog.native.prx", "libSceSaveDataDialog", "libSceSaveDataDialog.native")
+                     "libSceSaveDataDialog.native.prx", "libSceSaveDataDialog", "libSceSaveDataDialog.native",
+                     "libSceNpUniversalDataSystem.prx", "libSceNpUniversalDataSystem", "spare11")
         for dep in deps:
             library(root, llvm, dep, ".text\nret")
         flags = ["--no-as-needed", *deps]
@@ -718,10 +723,54 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             call SaveUnmountXXXX@PLT
             cmp $0x809f0004, %eax
             jne fail
+            mov $261, %edi
+            .org 0xe10, 0x90
+            call SysmoduleLoadXX@PLT
+            test %eax, %eax
+            jne fail
             mov $0x62001500, %edi
             xor %esi, %esi
+            mov $16, %edx
+            .org 0xe30, 0x90
+            call FillServiceXXXX@PLT
+            cmp $0x62001500, %rax
+            jne fail
+            movl $16, (%rax)
+            movl $16384, 8(%rax)
+            mov %rax, %rdi
+            .org 0xe60, 0x90
+            call UdsInitializeXX@PLT
+            test %eax, %eax
+            jne fail
+            mov $0x62001520, %edi
+            .org 0xe80, 0x90
+            call InitialUserXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov $0x62001530, %edi
+            mov 0x62001520, %esi
+            xor %edx, %edx
+            xor %ecx, %ecx
+            .org 0xeb0, 0x90
+            call UdsContextXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov $0x62001540, %edi
+            .org 0xed0, 0x90
+            call UdsHandleXXXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov 0x62001530, %edi
+            mov 0x62001540, %esi
+            xor %edx, %edx
+            .org 0xf00, 0x90
+            call UdsRegisterXXXX@PLT
+            test %eax, %eax
+            jne fail
+            mov $0x62001560, %edi
+            xor %esi, %esi
             mov $32, %edx
-            .org 0xe10, 0x90
+            .org 0xf20, 0x90
             call FillServiceXXXX@PLT
         .endif
         .endif
