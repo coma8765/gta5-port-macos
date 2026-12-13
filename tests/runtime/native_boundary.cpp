@@ -63,7 +63,8 @@ enum class Mode {
     submixer_copy, submixer_query, submixer_allocate, submixer_create, wrong_submixer_options,
     rack_info, voice_handle, wrong_voice_output, first_voice, all_voices, bad_voice_command,
     reverb_query, reverb_allocate, reverb_create, reverb_voice,
-    reverb_setup, reverb_copy, reverb_params, reverb_run, bad_reverb_event
+    reverb_setup, reverb_copy, reverb_params, reverb_run, bad_reverb_event,
+    mastering_copy, mastering_query, mastering_allocate, mastering_create
 };
 
 namespace submixer {
@@ -417,7 +418,92 @@ void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 }
 }
 
+namespace mastering {
+constexpr uint64_t source = scratch + 0xb00, options = scratch + 0xc00;
+constexpr uint64_t output = scratch + 0x2c0, workspace = 0x50011340, voices = scratch + 0x740;
+
+unsigned returns(Mode mode) {
+    switch (mode) {
+    case Mode::mastering_copy: return 1;
+    case Mode::mastering_query: return 2;
+    case Mode::mastering_allocate: return 3;
+    case Mode::mastering_create: return 4;
+    default: return 0;
+    }
+}
+
+constexpr auto option_bytes() {
+    std::array<uint8_t, 184> bytes{};
+    bytes[0] = 184;
+    bytes[77] = 2; // 512 samples
+    bytes[80] = 3; // voices
+    bytes[84] = 1;
+    bytes[176] = bytes[180] = 8;
+    return bytes;
+}
+
+void prepare(Mode mode, cpu::Engine& engine, std::vector<PlatformCall>& calls) {
+    std::array<uint8_t, 186> guard;
+    guard.fill(0xa5);
+    engine.write(source, option_bytes());
+    engine.write(options - 1, guard);
+    engine.write(output - 8, std::span(guard).first(24));
+    calls.push_back({Service::copy, copy_pc, 0x8026c5, 0x7ffeff88, options, source, 184});
+    if (mode == Mode::mastering_copy) return;
+    calls.push_back({Service::rack_query, rack_query_pc, 0x8026f5, 0x7ffeff88, ngs2_output, 12288, 0, options});
+    if (mode == Mode::mastering_query) return;
+    calls.push_back({Service::allocate, malloc_pc, 0x802725, 0x7ffeff88, 0, 0, 230});
+    if (mode == Mode::mastering_allocate) return;
+    calls.push_back({Service::rack_create, rack_create_pc, 0x802765, 0x7ffeff88, output, ngs2_output, 12288, options});
+}
+
+void verify(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    const auto& regs = result.exit.state;
+    const bool queried = returns(mode) >= 2, allocated = returns(mode) >= 3, created = returns(mode) >= 4;
+    constexpr uint64_t guard = 0xa5a5a5a5a5a5a5a5ull;
+    constexpr auto option = option_bytes();
+    std::array<uint8_t, 186> copied{};
+    require(memory.read(options - 1, copied) == cpu::CopyResult::ok &&
+            copied.front() == 0xa5 && copied.back() == 0xa5 &&
+            std::equal(option.begin(), option.end(), copied.begin() + 1), "wrong mastering option copy");
+    const std::array<uint64_t, 9> context{
+        guard, allocated ? workspace : queried ? 0 : reverb::workspace,
+        queried ? 230u : 198u, 0, 0, 0, 0, 0, guard};
+    std::array<uint8_t, 72> bytes{};
+    require(result.mastering_queried == queried && result.allocation == (allocated ? workspace : reverb::workspace) &&
+            memory.read(ngs2_output - 8, bytes) == cpu::CopyResult::ok &&
+            bytes == std::bit_cast<decltype(bytes)>(context), "wrong mastering workspace");
+    const std::array<uint64_t, 3> handle{guard, created ? uint64_t{5} : guard, guard};
+    std::array<uint8_t, 24> actual{};
+    require(result.reverb_handle == 4 && result.voice_playing && result.voice_controls == 7 &&
+            result.mastering_handle.has_value() == created && (!created || result.mastering_handle == 5) &&
+            memory.read(output - 8, actual) == cpu::CopyResult::ok &&
+            actual == std::bit_cast<decltype(actual)>(handle), "wrong mastering rack handle");
+    require(result.voice_returns == 6 && result.exit.reason == cpu::Reason::service &&
+            result.reason == "service_boundary" && result.target_identity &&
+            result.target_identity->module == (mode == Mode::mastering_query ? "libc.prx" : "libSceNgs2.prx") &&
+            regs.rip == result.exit.trap_pc + 1, "wrong mastering boundary");
+    if (created) {
+        require(result.target == "MwmHz8pAdAo#G#H" && result.exit.trap_pc == submixer::voice_pc &&
+                result.return_pc == 0x802795 && regs.rax == 0 && regs.rdi == 5 && regs.rsi == 0 &&
+                regs.rdx == voices, "wrong mastering voice lookup");
+    } else if (allocated) {
+        require(result.target == "cLV4aiT9JpA#G#H" && result.exit.trap_pc == rack_create_pc &&
+                result.return_pc == 0x802765 && regs.rax == workspace && regs.rdi == 1 && regs.rsi == 12288 &&
+                regs.rdx == options && regs.rcx == ngs2_output && regs.r8 == output, "wrong mastering rack create");
+    } else if (queried) {
+        require(result.target == "gQX+4GDQjpM#D#E" && result.exit.trap_pc == malloc_pc &&
+                result.return_pc == 0x802725 && regs.rax == 0 && regs.rdi == 230, "wrong mastering allocation");
+    } else {
+        require(result.target == "0eFLVCfWVds#G#H" && result.exit.trap_pc == rack_query_pc &&
+                result.return_pc == 0x8026f5 && regs.rax == options && regs.rdi == 12288 &&
+                regs.rsi == options && regs.rdx == ngs2_output, "wrong mastering query");
+    }
+}
+}
+
 void verify_sampler(Mode mode, const Result& result, cpu::GuestMemory& memory) {
+    if (mastering::returns(mode)) return mastering::verify(mode, result, memory);
     if (reverb::returns(mode)) return reverb::verify(mode, result, memory);
     if (submixer::returns(mode)) return submixer::verify(mode, result, memory);
     const auto& regs = result.exit.state;
@@ -542,7 +628,9 @@ void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const auto reverb_calls = reverb::returns(mode);
+    const auto mastering_calls = mastering::returns(mode);
+    const auto reverb_mode = mastering_calls ? Mode::reverb_run : mode;
+    const auto reverb_calls = reverb::returns(reverb_mode);
     const auto submixer_mode = reverb_calls ? Mode::all_voices : mode;
     const auto submixer_calls = submixer::returns(submixer_mode);
     const bool rack_create = submixer_calls || mode == Mode::sampler_create || mode == Mode::wrong_sampler_output;
@@ -646,7 +734,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         if (submixer::controls(submixer_mode) || mode == Mode::bad_voice_command)
             options.native_dependencies.back().exports.push_back({"uu94irFOGpA", loader::SymbolKind::function,
                                                                     submixer::control_pc});
-        if (mode == Mode::reverb_run || mode == Mode::bad_reverb_event)
+        if (reverb_mode == Mode::reverb_run || mode == Mode::bad_reverb_event)
             options.native_dependencies.back().exports.push_back({"AbYvTOZ8Pts", loader::SymbolKind::function,
                                                                     reverb::run_pc});
     }
@@ -857,7 +945,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         }
     }
     if (submixer_calls) submixer::prepare(submixer_mode, *engine, startup.main_call->calls);
-    if (reverb_calls) reverb::prepare(mode, *engine, startup.main_call->calls);
+    if (reverb_calls) reverb::prepare(reverb_mode, *engine, startup.main_call->calls);
+    if (mastering_calls) mastering::prepare(mode, *engine, startup.main_call->calls);
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -883,7 +972,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                 const bool sampler = submixer_calls || mode == Mode::sampler_create;
                 const unsigned count = 6 + initialized + queried + opened + returned +
                                        copied + loaded + sized + allocated + created +
-                                       rack_query + rack_allocate + sampler + submixer_calls + reverb_calls;
+                                       rack_query + rack_allocate + sampler + submixer_calls + reverb_calls + mastering_calls;
                 require(result.user_service_priority == 700 && result.pad_initialized == initialized &&
                         result.pad_info_returned == returned && result.copied == copied &&
                         result.ngs2_loaded == loaded && result.ngs2_queried == sized &&
@@ -1223,6 +1312,10 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::reverb_params);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::bad_reverb_event);
+        check(bytes, Mode::mastering_copy);
+        check(bytes, Mode::mastering_query);
+        check(bytes, Mode::mastering_allocate);
+        check(bytes, Mode::mastering_create);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);
