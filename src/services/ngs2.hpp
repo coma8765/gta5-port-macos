@@ -43,6 +43,13 @@ inline bool ngs2_rack_create_binding(const loader::Binding& binding, uint64_t tr
            runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_rack_create_nid);
 }
 
+// sceNgs2RackGetInfo(uintptr_t, RackInfo*, size_t), ngs2.cpp:69-72,424.
+inline constexpr auto ngs2_rack_info_nid = "M4LYATRhRUE";
+inline bool ngs2_rack_info_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_rack_info_nid);
+}
+
 class Ngs2 {
 public:
     // Silent workspace model. Reserve system metadata and 32 float channels
@@ -81,7 +88,7 @@ public:
     struct Rack {
         System buffer;
         uint64_t owner, first_voice;
-        uint32_t id, voices;
+        uint32_t id, voices, type, channel_works, inputs;
     };
 
     const Rack* lookup_rack(uint64_t handle) const {
@@ -138,12 +145,71 @@ public:
             for (uint32_t i = 0; i < config.voices; ++i)
                 put(168 + i * 16, config.first_voice + i);
         });
-        slot = Rack{buffer, owner, config.first_voice, static_cast<uint32_t>(id), config.voices};
+        slot = Rack{buffer, owner, config.first_voice, static_cast<uint32_t>(id), config.voices,
+                    config.type, config.channel_works, config.inputs};
         ++rack_count_;
         return 0;
     }
 
+    // PS5 RackInfo uses a 64-byte name and additional channel counts.
+    // https://github.com/boykopovar/AnyPS5/blob/18251e626141b2f8d3b6e8459270738d8a61b1d1/core/libs/prx/libSceNgs2.native/include/Ngs2Types.hpp#L442-L468
+    // shadPS4 ngs2_impl.cpp:1119-1163 copies the fixed prefix for a base query.
+    static constexpr size_t rack_info_size = 232;
+    uint32_t rack_info(cpu::GuestMemory& memory, uint64_t handle, uint64_t output, uint64_t size) const {
+        if (size != rack_info_size) throw std::runtime_error("unsupported_ngs2_rack_info_size");
+        const auto& rack = checked_rack(memory, handle);
+        if (rack.id != submixer_id) throw std::runtime_error("unsupported_ngs2_rack_info");
+        std::array<uint8_t, rack_info_size> info{};
+        auto put = [&](size_t offset, auto value) {
+            std::memcpy(info.data() + offset, &value, sizeof(value));
+        };
+        put(64, handle);
+        put(72, rack.buffer.workspace);
+        put(80, rack.buffer.size);
+        put(128, rack.buffer.user_data);
+        put(136, rack.owner);
+        put(144, rack.type);
+        put(148, rack.id);
+        put(152, static_cast<uint32_t>(handle)); // UID
+        put(156, uint32_t{64});
+        put(160, uint32_t{512});
+        put(164, rack.voices);
+        put(168, rack.channel_works);
+        put(172, rack.inputs);
+        put(176, uint32_t{1});
+        put(180, uint32_t{8});
+        put(184, uint32_t{10}); // supported submixer voice/output channels
+        put(188, uint32_t{2});
+        // No processing modules, rendered buffers, active voices or timings.
+        put(200, uint32_t{1}); // in use
+        write_result(memory, output, info);
+        return 0;
+    }
+
 private:
+    const Rack& checked_rack(cpu::GuestMemory& memory, uint64_t handle) const {
+        const auto* rack = lookup_rack(handle);
+        if (!rack || !lookup(rack->owner)) throw std::runtime_error("invalid_ngs2_rack");
+        const auto base = (rack->buffer.workspace + 7) & ~uint64_t{7};
+        std::array<uint8_t, 80> header{};
+        const std::array<uint64_t, 10> expected{handle, rack->buffer.workspace, rack->buffer.size,
+                                              0, 0, 0, 0, 0, rack->buffer.user_data, rack->owner};
+        if (memory.read(base + 16, header) != cpu::CopyResult::ok ||
+            header != std::bit_cast<decltype(header)>(expected))
+            throw std::runtime_error("invalid_ngs2_rack_backing");
+        return *rack;
+    }
+
+    void write_result(cpu::GuestMemory& memory, uint64_t output, std::span<const uint8_t> data) const {
+        if (overlap(system_->workspace, system_->size, output, data.size()))
+            throw std::runtime_error("ngs2_buffer_overlap");
+        for (const auto& rack : racks_)
+            if (rack && overlap(rack->buffer.workspace, rack->buffer.size, output, data.size()))
+                throw std::runtime_error("ngs2_buffer_overlap");
+        if (!output || memory.write(output, data) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_output_unwritable");
+    }
+
     std::optional<System> system_;
     std::array<std::optional<Rack>, 2> racks_{};
     uint32_t rack_count_{};
