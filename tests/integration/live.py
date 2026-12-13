@@ -67,6 +67,7 @@ DEFERRED = {
     "--prepare-graphics-callbacks": 350,
     "--prepare-callback-table": 350,
     "--prepare-frequency": 349,
+    "--prepare-resource-fill": 348,
 }
 
 

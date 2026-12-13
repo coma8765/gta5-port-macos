@@ -248,6 +248,12 @@ offers `--execute-register-buffers`. It checks both backing allocations
 against the open port and reports `video_buffers_registered` only after
 publishing the pair in the current session.
 
+Select `--execute-create-shader` to check the first shader's header and
+code allocations and its relocated input table. `--execute-callback-table`
+checks the subsequent callback registration and returns to the main
+function. `--execute-frequency` verifies that the guest stores the
+modeled 1,596,300,209 Hz counter rate before requesting system status.
+
 These modes stop at a service boundary. They open no host audio device and
 present no frames. See the [static inventory](tools/inventory.md) for a
 reproducible list of the VideoOut profile's callable and deferred imports.

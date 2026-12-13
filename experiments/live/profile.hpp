@@ -17,6 +17,7 @@
 #include "services/agc.hpp"
 #include "services/shader.hpp"
 #include "services/counter.hpp"
+#include "services/system_status.hpp"
 #include "services/defaults.hpp"
 #include "services/registration.hpp"
 #include "services/driver_state.hpp"
@@ -148,6 +149,8 @@ inline constexpr std::array adapters{
             user_trap + 92, services::shader_binding},
     Adapter{Through::counter_frequency, "libkernel", services::counter_frequency_nid,
             user_trap + 94, services::counter_frequency_binding},
+    Adapter{Through::system_status, "libSceSystemService", services::system_status_nid,
+            user_trap + 96, services::system_status_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

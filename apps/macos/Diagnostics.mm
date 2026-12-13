@@ -37,6 +37,9 @@ NSString *startupDescription(NSString *launchFlag) {
     if ([launchFlag isEqual:@"--execute-display-buffers"]) return @"Check two separate 4K tiled mappings and stop at the attribute request.";
     if ([launchFlag isEqual:@"--execute-display-attributes"]) return @"Check the 80-byte attribute record and the pair of guest buffer descriptors.";
     if ([launchFlag isEqual:@"--execute-register-buffers"]) return @"Register both tiled surfaces with the virtual output. No frames are presented.";
+    if ([launchFlag isEqual:@"--execute-create-shader"]) return @"Verify the guest shader header and stop at the driver query.";
+    if ([launchFlag isEqual:@"--execute-callback-table"]) return @"Check both callback tables and stop at the counter frequency request.";
+    if ([launchFlag isEqual:@"--execute-frequency"]) return @"Verify the guest clock rate and stop at the system status request.";
     return @"Run to the selected startup boundary.";
 }
 
