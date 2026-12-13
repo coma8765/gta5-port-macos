@@ -1,68 +1,130 @@
 #pragma once
 #include "ps5/cpu.hpp"
 #include <unicorn/unicorn.h>
+#include <algorithm>
 #include <bit>
 
 namespace ps5::cpu {
-// Narrow two-byte VEX fallback. Ordinary execution remains with Unicorn.
-// Never use privileged host writes for guest memory operands.
+// Checked VEX subset. A null detail with no result delegates unrelated
+// instructions to Unicorn. Never use privileged writes for guest operands.
 struct VectorStep {
     uint64_t next{};
     std::optional<uint64_t> fault;
     const char* detail = "invalid_instruction";
 };
 
-inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc) {
+inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned decoded_size = 0) {
     using Vector = std::array<uint32_t, 8>;
     auto read = [&](int id, auto& value) { return uc_reg_read(uc, id, &value) == UC_ERR_OK; };
     auto write = [&](int id, const auto& value) { return uc_reg_write(uc, id, &value) == UC_ERR_OK; };
-    std::array<uint8_t, 8> op{};
-    if (memory.fetch(pc, std::span(op).first(3)) != CopyResult::ok || op[0] != 0xc5) return {};
-    if (op[1] == 0xf8 && op[2] == 0x77) {
+    constexpr VectorStep delegate{0, {}, nullptr};
+    std::array<uint8_t, 9> op{};
+    auto fetch = [&](size_t n) { return memory.fetch(pc, std::span(op).first(n)) == CopyResult::ok; };
+    if (!fetch(3) || (op[0] != 0xc5 && op[0] != 0xc4)) return delegate;
+    if (op[0] == 0xc5 && op[1] == 0xf8 && op[2] == 0x77) {
+        if (decoded_size && decoded_size != 3) return {};
         for (int i = 0; i < 16; ++i) {
             Vector lanes{};
             if (!read(UC_X86_REG_XMM0 + i, lanes) || !write(UC_X86_REG_YMM0 + i, lanes)) return {};
         }
         return {pc + 3};
     }
-    if (memory.fetch(pc, std::span(op).first(4)) != CopyResult::ok) return {};
-    const int reg = (op[3] >> 3 & 7) | ((~op[1] & 128) >> 4);
-    const int rm = op[3] & 7, mod = op[3] >> 6;
-    const auto pp = op[1] & 3;
-    const bool wide = op[1] & 4;
-    const auto length = wide ? 32u : 16u;
-    Vector value{};
-    if (mod == 3 && ((op[2] == 0x57 && pp == 0) || (op[2] == 0x76 && pp == 1))) {
-        const auto lhs = (~op[1] & 120) >> 3;
-        Vector x{}, y{};
-        if (!read(UC_X86_REG_YMM0 + lhs, x) || !read(UC_X86_REG_YMM0 + rm, y)) return {};
-        for (unsigned i = 0; i < length / 4; ++i)
-            value[i] = op[2] == 0x57 ? (x[i] ^ y[i]) : (x[i] == y[i] ? UINT32_MAX : 0);
-        if (!write(UC_X86_REG_YMM0 + reg, value)) return {};
-        return {pc + 4};
-    }
-    if ((op[1] & 0x78) != 0x78 || mod == 3 || rm == 4) return {};
-    if (!(pp == 2 && (op[2] == 0x6f || op[2] == 0x7f)) &&
-        !(pp == 0 && (op[2] == 0x10 || op[2] == 0x11))) return {};
-    const bool store = op[2] == 0x7f || op[2] == 0x11;
+
+    const bool vex3 = op[0] == 0xc4;
+    const unsigned prefix = vex3 ? 3 : 2;
+    if (!fetch(prefix + 2)) return delegate;
+    const auto map = vex3 ? op[1] & 31 : 1;
+    const auto control = op[prefix - 1];
+    const auto opcode = op[prefix], modrm = op[prefix + 1];
+    const int mod = modrm >> 6, low = modrm & 7;
+    const int reg = ((modrm >> 3) & 7) | ((~op[1] & 128) >> 4);
+    const int rm = low | (vex3 ? (~op[1] & 32) >> 2 : 0);
+    const int lhs = (~control & 120) >> 3;
+    const auto pp = control & 3;
+    const bool wide = control & 4;
+    const bool w = vex3 && (control & 128);
+    const bool relative = mod == 0 && low == 5;
+    const bool direct = mod == 3;
+    if ((vex3 && !(op[1] & 64)) || (!direct && low == 4)) return delegate; // no SIB or X
     constexpr int bases[]{UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
-                          UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI};
-    const bool relative = mod == 0 && rm == 5;
-    const auto bytes = relative || mod == 2 ? 8u : mod == 1 ? 5u : 4u;
-    if (memory.fetch(pc, std::span(op).first(bytes)) != CopyResult::ok) return {};
-    uint64_t address = pc + bytes;
-    if (!relative && !read(bases[rm], address)) return {};
-    if (bytes == 5) address += static_cast<int8_t>(op[4]);
-    if (bytes == 8) address += std::bit_cast<int32_t>(std::array{op[4], op[5], op[6], op[7]});
-    auto data = std::span(reinterpret_cast<uint8_t*>(value.data()), length);
-    if (store && !read(UC_X86_REG_YMM0 + reg, value)) return {};
-    const auto status = store ? memory.write(address, data) : memory.read(address, data);
-    if (status != CopyResult::ok) {
-        const bool denied = status == CopyResult::protected_access;
-        return {0, address, store ? (denied ? "write_protected" : "write_unmapped") :
-                                    (denied ? "read_protected" : "read_unmapped")};
+                          UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+                          UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
+                          UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
+    enum class Kind { load, store, to_gpr, xor_bits, equal, add, maximum, shift, and_not };
+    Kind kind;
+    unsigned length = wide ? 32 : 16;
+    if (map == 1 && ((pp == 2 && (opcode == 0x6f || opcode == 0x7f)) ||
+                     (pp == 0 && (opcode == 0x10 || opcode == 0x11)))) {
+        if (lhs) return {};
+        if (direct) return delegate;
+        kind = opcode == 0x7f || opcode == 0x11 ? Kind::store : Kind::load;
+    } else if (map == 1 && ((pp == 2 && opcode == 0x7e) || (pp == 1 && opcode == 0xd6) ||
+                            (pp == 1 && w && (opcode == 0x6e || opcode == 0x7e)))) {
+        if (lhs || wide) return {};
+        if (direct) return delegate;
+        kind = opcode == 0xd6 || (pp == 1 && opcode == 0x7e) ? Kind::store : Kind::load;
+        length = 8;
+    } else if (map == 1 && pp == 1 && opcode == 0x7e && direct) {
+        if (lhs || wide) return {};
+        kind = Kind::to_gpr;
+    } else if (map == 1 && pp == 0 && opcode == 0x57 && direct) {
+        kind = Kind::xor_bits;
+    } else if (map == 1 && pp == 1 && opcode == 0x76 && direct) {
+        kind = Kind::equal;
+    } else if (map == 1 && pp == 1 && opcode == 0xfe && !wide && (direct || relative)) {
+        kind = Kind::add;
+    } else if (map == 1 && pp == 1 && opcode == 0xdf && !wide && direct) {
+        kind = Kind::and_not;
+    } else if (map == 2 && pp == 1 && !wide && !w && relative && (opcode == 0x3f || opcode == 0x47)) {
+        kind = opcode == 0x3f ? Kind::maximum : Kind::shift;
+    } else return delegate;
+
+    const unsigned displacement = relative || mod == 2 ? 4 : mod == 1 ? 1 : 0;
+    const unsigned size = prefix + 2 + displacement;
+    if ((decoded_size && size != decoded_size) || (displacement && !fetch(size))) return {};
+    const auto next = pc + size;
+    Vector value{}, rhs{};
+    if (kind == Kind::to_gpr) {
+        // VMOVD to a 32-bit register zero-extends into its 64-bit parent.
+        if (!read(UC_X86_REG_XMM0 + reg, value) || !write(bases[rm], uint64_t(value[0]))) return {};
+        return {next};
     }
-    if (!store && !write(UC_X86_REG_YMM0 + reg, value)) return {};
-    return {pc + bytes};
+    if (direct) {
+        if (!read(UC_X86_REG_YMM0 + rm, rhs)) return {};
+    } else {
+        uint64_t address = next;
+        if (!relative && !read(bases[rm], address)) return {};
+        const auto* d = op.data() + prefix + 2;
+        if (displacement == 1) address += static_cast<int8_t>(*d);
+        if (displacement == 4) address += std::bit_cast<int32_t>(std::array{d[0], d[1], d[2], d[3]});
+        auto data = std::span(reinterpret_cast<uint8_t*>(rhs.data()), length);
+        const bool store = kind == Kind::store;
+        if (store && !read(UC_X86_REG_YMM0 + reg, rhs)) return {};
+        const auto status = store ? memory.write(address, data) : memory.read(address, data);
+        if (status != CopyResult::ok) {
+            const bool denied = status == CopyResult::protected_access;
+            return {0, address, store ? (denied ? "write_protected" : "write_unmapped") :
+                                        (denied ? "read_protected" : "read_unmapped")};
+        }
+        if (store) return {next};
+    }
+    if (kind == Kind::load) value = rhs;
+    else {
+        Vector x{};
+        if (!read(UC_X86_REG_YMM0 + lhs, x)) return {};
+        for (unsigned i = 0; i < length / 4; ++i) {
+            switch (kind) {
+            case Kind::xor_bits: value[i] = x[i] ^ rhs[i]; break;
+            case Kind::equal: value[i] = x[i] == rhs[i] ? UINT32_MAX : 0; break;
+            case Kind::add: value[i] = x[i] + rhs[i]; break;
+            case Kind::maximum: value[i] = std::max(x[i], rhs[i]); break;
+            case Kind::shift: value[i] = rhs[i] >= 32 ? 0 : x[i] << rhs[i]; break;
+            case Kind::and_not: value[i] = ~x[i] & rhs[i]; break;
+            default: return {};
+            }
+        }
+    }
+    if (!write(UC_X86_REG_YMM0 + reg, value)) return {};
+    return {next};
 }
 }
