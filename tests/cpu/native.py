@@ -95,6 +95,7 @@ def native_imports(data, intent, video, user, pad):
                         (b"PadLaunchXXXXXX", b"xZqiZvmcp9k#D#E"),
                         (b"PadReleaseXXXXX", b"a-z7wxuYO2E#D#E"),
                         (b"PadDestroyXXXXX", b"gjLRZgfb3i0#D#E"),
+                        (b"FreeServiceXXXX", b"tIhsqj0qsFE#D#E"),
                         (b"HideSplashXXXXX", b"Vo5V8KAwCmk#J#K")):
         data = data.replace(symbol, nid)
     return data
@@ -1657,7 +1658,7 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             ret
         after_destroy:
             cmpb $1, 0x62002ef8
-            je next_allocation
+            je recycle_allocation
             movabs $0xa5a5a5a5a5a5a5a5, %rax
             mov %rax, (%rdi)
             jmp thread_construct_args
@@ -1665,6 +1666,27 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             cmpb $5, 0x62001e20
             je thread_construct_args
             jmp callback_begin
+        recycle_allocation:
+            mov $16, %edi
+            .org 0x29c0, 0x90
+            call MallocServiceXX@PLT
+            cmp $0x5047ca00, %rax
+            jne fail
+            mov %rax, %rdi
+            movabs $0x8a76543210fedcba, %rax
+            .org 0x29f0, 0x90
+            call FreeServiceXXXX@PLT
+            movabs $0x8a76543210fedcba, %rcx
+            cmp %rcx, %rax
+            jne fail
+            mov $16, %edi
+            .org 0x2a20, 0x90
+            call MallocServiceXX@PLT
+            cmp $0x5047ca00, %rax
+            jne fail
+            movb $0x37, (%rax)
+            movb $0x59, 15(%rax)
+            jmp next_allocation
         .endif
         .data
         marker: .long 0
