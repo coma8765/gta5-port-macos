@@ -149,21 +149,38 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
     if (through >= Through::sync_limit)
         calls.push_back({Service::max_name_length, user_trap + 84, bias + 0x30260,
                          local - 8, local + 28, 0, 0, bias + 0x22a60});
-    if (through >= Through::layout_clear)
-        calls.push_back({Service::fill, service_base + 2, bias + 0x2e604, frame - 2024, frame - 2000, 0, 848});
-    if (through >= Through::layout_reset)
-        calls.push_back({Service::fill, service_base + 2, bias + 0x47fb3, frame - 2392, frame - 2000, 0, 848});
-    if (through >= Through::surface_size)
-        calls.push_back({Service::fill, service_base + 2, bias + 0x47fb3, frame - 2616, frame - 2024, 0, 848});
-    if (through >= Through::surface_allocate)
-        calls.push_back({Service::direct_allocate, user_trap + 76, bias + 0x1a105, allocation - 136,
-                         allocation - 56, 65536, surface_size});
-    if (through >= Through::surface_label)
-        calls.push_back({Service::direct_label, user_trap + 78, bias + 0x1a14f, allocation - 136,
-                         allocation - 48, bias + 0x21f1df1, 32});
-    if (through >= Through::surface_map)
-        calls.push_back({Service::direct_map, user_trap + 80, bias + 0x1a173, allocation - 136,
-                         allocation - 64, 65536, surface_size, allocation - 48});
+    // The guest runs the same creation sequence for each display slot.
+    // The second pass is enabled only after verifying the first pass.
+    auto color_buffer = [&]() {
+        if (through >= Through::layout_clear)
+            calls.push_back({Service::fill, service_base + 2, bias + 0x2e604, frame - 2024, frame - 2000, 0, 848});
+        if (through >= Through::layout_reset)
+            calls.push_back({Service::fill, service_base + 2, bias + 0x47fb3, frame - 2392, frame - 2000, 0, 848});
+        if (through >= Through::surface_size)
+            calls.push_back({Service::fill, service_base + 2, bias + 0x47fb3, frame - 2616, frame - 2024, 0, 848});
+        if (through >= Through::surface_allocate)
+            calls.push_back({Service::direct_allocate, user_trap + 76, bias + 0x1a105, allocation - 136,
+                             allocation - 56, 65536, surface_size});
+        if (through >= Through::surface_label)
+            calls.push_back({Service::direct_label, user_trap + 78, bias + 0x1a14f, allocation - 136,
+                             allocation - 48, bias + 0x21f1df1, 32});
+        if (through >= Through::surface_map)
+            calls.push_back({Service::direct_map, user_trap + 80, bias + 0x1a173, allocation - 136,
+                             allocation - 64, 65536, surface_size, allocation - 48});
+        if (through >= Through::surface_registration) {
+            calls.push_back({Service::default_owner, user_trap + 82, bias + 0x30e14,
+                             frame - 1192, frame - 996, 0, 0, bias + 0x22ae0});
+            calls.push_back({Service::max_name_length, user_trap + 84, bias + 0x2f9b0,
+                             local - 8, local + 28, 0, 0, bias + 0x22a60});
+        }
+    };
+    color_buffer();
+    if (through >= Through::second_surface) color_buffer();
+    if (through >= Through::video_attribute)
+        calls.push_back({Service::video_attribute, activate(Through::video_attribute, 0x2252908, "PjS5uASwcV8#K#L"),
+                         bias + 0x1ad1d, frame - 920, frame - 88});
+    if (through >= Through::video_entries)
+        calls.push_back({Service::fill, service_base + 2, bias + 0x1ad30, frame - 920, frame - 160, 0, 64});
 }
 
 inline bool verify_records(cpu::Engine& engine, const Result& result, Through through,
@@ -250,6 +267,34 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::video_attribute:
+    case Through::video_entries: {
+        constexpr auto first = services::DirectMemory::base + first_color_offset;
+        constexpr std::array<uint64_t, 10> attributes{0, uint64_t{3840} << 32, 2160, 0, 0x8000000022000000ULL};
+        if (!read(frame - 88, attributes)) return false;
+        if (through == Through::video_attribute)
+            return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x1ad30, frame - 920) &&
+                   r.rdi == frame - 160 && !r.rsi && r.rdx == 64;
+        return next("libSceVideoOut.prx", "rKBUtgRrtbk#K#L", 0x2252910, 0x1add3, frame - 920) &&
+               r.rdi == 1 && !r.rsi && !r.rdx && r.rcx == frame - 160 && r.r8 == 2 &&
+               r.r9 == frame - 88 && read(r.rsp + 8, uint32_t{}) && read(r.rsp + 16, uint64_t{}) &&
+               read(r.rcx, std::array<uint64_t, 8>{first, 0, 0, 0, first + surface_size});
+    }
+    case Through::surface_registration:
+        return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x2e604, frame - 2024) &&
+               r.rdi == frame - 2000 && !r.rsi && r.rdx == 848 && read(frame - 748, uint32_t{1});
+    case Through::second_surface: {
+        constexpr auto first = services::DirectMemory::base + first_color_offset;
+        for (unsigned i = 0; i != 2; ++i) {
+            const auto address = first + i * surface_size;
+            if (!engine.gpu_readable(address, surface_size) ||
+                !read(graphics + 1336 + i * 128, uint32_t(address >> 8))) return false;
+        }
+        return next("libSceVideoOut.prx", "PjS5uASwcV8#K#L", 0x2252908, 0x1ad1d, frame - 920) &&
+               read(frame - 748, uint32_t{2}) && r.rdi == frame - 88 &&
+               r.rsi == 0x8000000022000000ULL && !r.rdx && r.rcx == 3840 && r.r8 == 2160 && !r.r9 &&
+               read(r.rsp + 8, uint32_t{}) && read(r.rsp + 16, uint64_t{});
+    }
     case Through::surface_size:
         return next("libkernel.prx", "B+vc2AO2Zrc#C#D", 0x2252770, 0x1a105, frame - 1064) &&
                r.rdi == surface_size && r.rsi == 65536 && r.rdx == 12 && r.rcx == frame - 984 &&

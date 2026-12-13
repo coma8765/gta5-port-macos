@@ -52,6 +52,8 @@ DEFERRED = {
     "--prepare-surface-layout": 354,
     "--prepare-surface-allocate": 354,
     "--prepare-surface-map": 354,
+    "--prepare-display-buffers": 354,
+    "--prepare-display-attributes": 353,
 }
 
 

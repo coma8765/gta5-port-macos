@@ -126,6 +126,7 @@ int main() {
         session.map_named(memory, 16, size, 0x32, 0, 0, alignment, 32,
                           [](auto, auto) { throw std::runtime_error("backend failure"); });
     });
+    check(!session.mapped(DirectMemory::base, size));
     check(map() == 0 && memory.word(16) == DirectMemory::base && calls == 1);
     std::fill_n(memory.bytes.begin() + 16, 8, 0);
     rejects([&] { map(); });
@@ -144,6 +145,13 @@ int main() {
                             }) == 0);
     check(memory.word(16) == virtual_address);
     rejects([&] { allocate(page, halfway); });
+    check(session.mapped(DirectMemory::base, size));
+    check(session.mapped(DirectMemory::base + size, page));
+    check(!session.mapped(DirectMemory::base, size + page));
+    check(!session.mapped(DirectMemory::base + page, size - page));
+    check(!session.mapped(0, page));
+    check(session.mapped(virtual_address, page));
     DirectMemory other;
+    check(!other.mapped(DirectMemory::base, size));
     check(other.allocate(memory, page, 0, 12, 8) == 0 && memory.word(8) == 0);
 }
