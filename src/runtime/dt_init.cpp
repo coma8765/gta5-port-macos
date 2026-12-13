@@ -294,10 +294,17 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             returned_pad_info = true;
             break;
+        case Service::bulk_copy:
         case Service::copy:
             if (!run(services::memcpy_binding, [&](const auto& args) {
                 if (args.rdi != call.output || args.rsi != call.source || args.rdx != call.length)
                     throw std::runtime_error("invalid_platform_call");
+                if (call.service == Service::bulk_copy) {
+                    if (!last_allocation || !*last_allocation || args.rsi < *last_allocation ||
+                        args.rdx > allocation_size || args.rsi - *last_allocation > allocation_size - args.rdx)
+                        throw std::runtime_error("invalid_bulk_source");
+                    return services::guest_bulk_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+                }
                 return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
             returned_copy = true;

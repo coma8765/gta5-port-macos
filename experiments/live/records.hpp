@@ -14,6 +14,10 @@ inline constexpr uint64_t static_address = services::DirectMemory::base + stream
 inline constexpr uint64_t shader_header = static_address + 65536;
 inline constexpr uint64_t shader_code = shader_header + 65536;
 
+inline constexpr uint64_t resource_workspace = services::Heap::base + 0x11430;
+inline constexpr uint64_t resource_table = 0x2272580 + 680;
+inline constexpr uint64_t resource_bytes = 256 * 7048;
+
 inline constexpr uint64_t input_address = shader_code + 65536;
 
 inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t bias,
@@ -316,6 +320,9 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
         if (through >= Through::resource_allocation)
             calls.push_back({Service::allocate, allocation_trap, bias + 0x58dd, frame + 248,
                              0, 0, 1804320, 0, true});
+        if (through >= Through::bulk_copy)
+            calls.push_back({Service::bulk_copy, user_trap + 10, bias + 0x428e, frame + 536,
+                             bias + resource_table + 4, resource_workspace + 32, resource_bytes});
     }
 }
 
@@ -412,11 +419,24 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::bulk_copy: {
+        const auto table = bias + resource_table;
+        if (!next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x42ff, frame + 536) ||
+            r.rdi != table + 4 + resource_bytes || r.rsi != 255 || r.rdx != 1920 ||
+            result.allocation != resource_workspace || !read(table, uint16_t{256})) return false;
+        std::array<uint8_t, 2048> chunk{};
+        static_assert(resource_bytes % chunk.size() == 0);
+        for (size_t i = 0; i < resource_bytes; i += chunk.size()) {
+            if (memory.read(resource_workspace + 32 + i, chunk) != cpu::CopyResult::ok ||
+                !read(table + 4 + i, chunk)) return false;
+        }
+        return true;
+    }
     case Through::resource_allocation:
         return next("libc.prx", "Q3VBxCXhUHs#D#E", 0x2252680, 0x428e, frame + 536) &&
-               result.allocation == services::Heap::base + 0x11430 &&
-               r.rdi == bias + 0x2272580 + 684 && r.rsi == *result.allocation + 32 &&
-               r.rdx == 256 * 7048;
+               result.allocation == resource_workspace &&
+               r.rdi == bias + resource_table + 4 && r.rsi == *result.allocation + 32 &&
+               r.rdx == resource_bytes;
     case Through::first_lookup:
         return next("libc.prx", "Q3VBxCXhUHs#D#E", 0x2252680, 0xf86, frame + 488) &&
                r.rdi == frame + 600 && r.rsi == bias + 0x2264030 + 179 * 48 && r.rdx == 48 &&
