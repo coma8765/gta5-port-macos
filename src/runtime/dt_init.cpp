@@ -123,7 +123,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         !valid_arguments(engine, startup, regs))
         throw std::runtime_error("invalid_main_frame");
     entered_main = true;
-    // Both platform calls return through a verified guest RET. Check the
+    // Platform calls return through a verified guest RET. Check the
     // frame, immutable CALL/PLT and current slot before changing session state.
     auto platform_call = [&](const auto& site, auto binding_matches, auto invoke,
                              const char* bad_call, const char* bad_return) {
@@ -189,6 +189,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                            "invalid_video_out_call", "invalid_video_out_return")) return event;
         returned_video_handle = static_cast<uint32_t>(event.exit.state.rax);
         if (!zero_fill(main.video->priority_fill)) return event;
+    }
+    if (main.user_service) {
+        if (!returned_video_handle || !main.video || main.video->priority_fill.length != 4)
+            throw std::runtime_error("invalid_user_service_setup");
+        auto initialize = [&](const cpu::Registers& before) {
+            if (before.rdi != main.video->priority_fill.destination)
+                throw std::runtime_error("invalid_user_service_call");
+            return user_service.initialize(engine.memory(), before.rdi);
+        };
+        if (!platform_call(*main.user_service, services::user_service_binding, initialize,
+                           "invalid_user_service_call", "invalid_user_service_return")) return event;
+        returned_user_service = true;
     }
     if (!stopped(main.return_pc)) return event;
     if (event.exit.state.rsp != caller.rsp) throw std::runtime_error("invalid_main_return");

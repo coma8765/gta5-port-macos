@@ -16,6 +16,7 @@ constexpr uint64_t first = 0x70000000, on_exit_pc = first + 16;
 constexpr uint64_t fill_pc = first + 32, scratch = 0x62000000;
 constexpr uint64_t intent_pc = first + 40, params = scratch + 64;
 constexpr uint64_t video_pc = first + 42, handle = scratch + 0x80, priority = scratch + 0x88;
+constexpr uint64_t user_pc = first + 44;
 constexpr uint64_t callbacks = first + 4096, lazy = 0x71000000;
 
 void require(bool ok, const char* reason) {
@@ -40,12 +41,15 @@ enum class Mode {
     bad_argc, bad_argv, bad_terminator,
     constructors, wrong_target, constructor_budget, main_fills, wrong_fill,
     intent, null_intent, intent_budget, bad_reserved, wrong_intent_site,
-    video, bad_video, wrong_video_site, video_budget
+    video, bad_video, wrong_video_site, video_budget,
+    user, bad_priority, wrong_user_site, user_budget
 };
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
     const bool provide = mode != Mode::unresolved;
-    const bool video = mode == Mode::video || mode == Mode::bad_video ||
+    const bool user = mode == Mode::user || mode == Mode::bad_priority ||
+                      mode == Mode::wrong_user_site || mode == Mode::user_budget;
+    const bool video = user || mode == Mode::video || mode == Mode::bad_video ||
                        mode == Mode::wrong_video_site || mode == Mode::video_budget;
     const bool intent = video || mode == Mode::intent || mode == Mode::null_intent ||
                         mode == Mode::intent_budget || mode == Mode::bad_reserved || mode == Mode::wrong_intent_site;
@@ -84,11 +88,16 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         options.native_dependencies.push_back({"libSceUserService.prx", "libSceUserService", "libSceUserService",
             0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
     }
+    if (user) {
+        options.native_dependencies.back().exports.push_back({"j3YMu1MVNNo", loader::SymbolKind::function, user_pc});
+        options.native_dependencies.push_back({"libScePad.prx", "libScePad", "libScePad",
+            0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
+    }
     auto plan = loader::plan_typed("eboot.bin", read, options);
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
@@ -205,6 +214,11 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         startup.main_call->video = VideoOutCall{video_pc, 0x802165, 0x7ffeff88, {0x80218d, priority, 4}};
         if (mode == Mode::wrong_video_site) ++startup.main_call->video->return_pc;
     }
+    if (user) {
+        engine->write(user_pc + 1, std::array<uint8_t, 1>{0xc3});
+        startup.main_call->user_service = UserServiceCall{user_pc, 0x8021b5, 0x7ffeff88};
+        if (mode == Mode::wrong_user_site) ++startup.main_call->user_service->return_pc;
+    }
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -217,7 +231,32 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
             const auto& regs = result.exit.state;
             require(result.main_entered && result.game_intent_returned && regs.rsp == 0x7ffeff88,
                     "wrong VideoOut frame");
-            if (mode == Mode::video) {
+            if (user) {
+                const bool returned = mode == Mode::user;
+                const auto expected = mode == Mode::bad_priority ? 701 : 700;
+                require(result.video_out_handle == 1 && word(handle) == 1 &&
+                        result.main_services == (returned ? 6 : 5) &&
+                        word(priority) == 0xa5a5a5a500000000ull + expected, "wrong user service effects");
+                if (returned) {
+                    require(result.user_service_priority == 700 && regs.rax == 0 &&
+                            result.exit.reason == cpu::Reason::service && result.reason == "unresolved_call" &&
+                            result.target == "hv1luiJrqQM#M#N" && result.target_identity &&
+                            result.target_identity->module == "libScePad.prx" && result.return_pc == 0x8021d5 &&
+                            result.exit.trap_pc == lazy && regs.rip == lazy + 1, "wrong pad boundary");
+                } else {
+                    require(!result.user_service_priority && regs.rip == user_pc + 1 &&
+                            regs.rdi == priority && word(regs.rsp) == 0x8021b5, "wrong user service frame");
+                    if (mode == Mode::user_budget) {
+                        require(result.exit.reason == cpu::Reason::cancelled && result.reason == "dispatch_limit" &&
+                                result.dispatches == limits.max_dispatches, "user service budget reset");
+                    } else {
+                        require(result.exit.reason == cpu::Reason::fault && result.exit.trap_pc == user_pc &&
+                                result.reason == (mode == Mode::bad_priority ? "unsupported_user_service_priority"
+                                                                            : "invalid_user_service_call"),
+                                "wrong user service rejection");
+                    }
+                }
+            } else if (mode == Mode::video) {
                 require(result.video_out_handle == 1 && result.main_services == 5 && word(handle) == 1 &&
                         word(priority) == 0xa5a5a5a5000002bc, "wrong VideoOut handle or priority");
                 require(result.exit.reason == cpu::Reason::service && result.reason == "unresolved_call" &&
@@ -381,6 +420,16 @@ int main(int argc, char** argv) try {
     if (argc != 2 && argc != 3) return 2;
     std::ifstream input(argv[1], std::ios::binary);
     const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(input), {}};
+    if (argc == 3 && std::string_view(argv[2]) == "--user") {
+        check(bytes, Mode::user);
+        auto bad = bytes;
+        ++bad.at(0x11ac); // MOV immediate at .org 0x1aa, change 700 to 701.
+        check(bad, Mode::bad_priority);
+        const auto at_call = check(bytes, Mode::wrong_user_site);
+        check(bytes, Mode::user_budget, {.max_dispatches = at_call});
+        check(bytes, Mode::user);
+        return 0;
+    }
     if (argc == 3 && std::string_view(argv[2]) == "--video") {
         check(bytes, Mode::video);
         auto bad = bytes;

@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "loader"))
 from plan import assemble, library
 
 
-def native_imports(data, intent, video):
+def native_imports(data, intent, video, user):
     # Per module, keep DT_NEEDED and repurpose two extra dependency slots
     # for the module and library descriptors using the same string offset.
     phoff, = struct.unpack_from("<Q", data, 32)
@@ -22,6 +22,8 @@ def native_imports(data, intent, video):
         descriptors.extend([(12, 11), (11, 10)])
     if video:
         descriptors.append((5, 4))
+    if user:
+        descriptors.append((13, 12))
     for i, (module, library_id) in enumerate(descriptors):
         base = dynamic + 48 * i
         assert all(struct.unpack_from("<Q", data, base + j * 16)[0] == 1 for j in range(3))
@@ -33,12 +35,13 @@ def native_imports(data, intent, video):
                         (b"FillServiceXXXX", b"8zTFvBIAIN8#D#E"),
                         (b"GameIntentXXXXX", b"m87BHxt-H60#L#M"),
                         (b"VideoOpenXXXXXX", b"Up36PTk687E#K#L"),
-                        (b"UserInitializeX", b"j3YMu1MVNNo#E#F")):
+                        (b"UserInitializeX", b"j3YMu1MVNNo#E#F"),
+                        (b"PadInitXXXXXXXX", b"hv1luiJrqQM#M#N")):
         data = data.replace(symbol, nid)
     return data
 
 
-def make_native(root, llvm, libc=False, constructors=False, intent=False, video=False):
+def make_native(root, llvm, libc=False, constructors=False, intent=False, video=False, user=False):
     flags = []
     if libc:
         deps = ("libc.prx", "libc", "spare")
@@ -47,6 +50,8 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
                      "libSceVideoOut.prx", "libSceVideoOut", "spare3")
         if video:
             deps += ("libSceUserService.prx", "libSceUserService", "spare4")
+        if user:
+            deps += ("libScePad.prx", "libScePad", "spare5")
         for dep in deps:
             library(root, llvm, dep, ".text\nret")
         flags = ["--no-as-needed", *deps]
@@ -193,9 +198,18 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             jne fail
             cmpl $0, (%rdi)
             jne fail
+            .org 0x1aa, 0x90
             movl $700, (%rdi)
             .org 0x1b0, 0x90
             call UserInitializeX@PLT
+        .if {int(user)}
+            test %eax, %eax
+            jne fail
+            cmpl $700, 0x62000088
+            jne fail
+            .org 0x1d0, 0x90
+            call PadInitXXXXXXXX@PLT
+        .endif
         .endif
             ud2
         .else
@@ -216,7 +230,7 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
     data = bytearray(path.read_bytes())
     struct.pack_into("<H", data, 7, 0x209)
     struct.pack_into("<H", data, 16, 0xfe10)
-    path.write_bytes(native_imports(data, intent, video) if libc else data)
+    path.write_bytes(native_imports(data, intent, video, user) if libc else data)
 
 
 if __name__ == "__main__":
@@ -235,4 +249,7 @@ if __name__ == "__main__":
         if status == 0 and libc:
             make_native(root, Path(sys.argv[2]), libc=True, constructors=True, intent=True, video=True)
             status = subprocess.call([*command, "--video"])
+        if status == 0 and libc:
+            make_native(root, Path(sys.argv[2]), libc=True, constructors=True, intent=True, video=True, user=True)
+            status = subprocess.call([*command, "--user"])
         sys.exit(status)

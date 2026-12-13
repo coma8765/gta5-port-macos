@@ -29,8 +29,8 @@ int main(int argc, char **argv) {
     if (argc == 2) return qualify(std::string_view(argv[1]) == "report");
     if (argc != 4) return 1;
     @autoreleasepool {
-        NSArray *prepare = @[@"--prepare", @"--prepare", @"--prepare-atexit", @"--prepare-dt-init", @"--prepare-main", @"--prepare-game-intent", @"--prepare-video-out"];
-        NSArray *launch = @[@"--execute", @"--execute-init-env", @"--execute-atexit", @"--execute-dt-init", @"--execute-main", @"--execute-game-intent", @"--execute-video-out"];
+        NSArray *prepare = @[@"--prepare", @"--prepare", @"--prepare-atexit", @"--prepare-dt-init", @"--prepare-main", @"--prepare-game-intent", @"--prepare-video-out", @"--prepare-user-service"];
+        NSArray *launch = @[@"--execute", @"--execute-init-env", @"--execute-atexit", @"--execute-dt-init", @"--execute-main", @"--execute-game-intent", @"--execute-video-out", @"--execute-user-service"];
         if (startupModes.size() != launch.count) return 1;
         for (size_t i = 0; i < startupModes.size(); ++i) {
             if (![prepare[i] isEqual:@(startupModes[i].prepare)] ||
@@ -83,8 +83,11 @@ int main(int argc, char **argv) {
 
         NSString *intent = diagnostics(@{@"executed": @YES, @"game_intent_returned": @YES}, nil, NO);
         if (![intent containsString:@"Game-intent initialization returned"]) return 1;
+        NSString *user = diagnostics(@{@"executed": @YES, @"video_out_handle": @1,
+                                       @"user_service_priority": @700}, nil, NO);
+        if (![user containsString:@"User service initialized · priority 700"]) return 1;
         NSString *video = diagnostics(@{@"executed": @YES, @"game_intent_returned": @YES,
-                                        @"video_out_handle": @1}, nil, NO);
+                                        @"video_out_handle": @1, @"user_service_priority": NSNull.null}, nil, NO);
         if (![video containsString:@"Virtual video output opened · handle 1"]) return 1;
         NSString *failed = diagnostics(@{@"executed": @YES, @"video_out_handle": NSNull.null}, nil, NO);
         if ([failed containsString:@"video output opened"]) return 1;

@@ -16,4 +16,5 @@ inline constexpr std::array startupModes{
     StartupMode{"5D · Enter main", "--prepare-main", "--execute-main"},
     StartupMode{"5D · Initialize game intent", "--prepare-game-intent", "--execute-game-intent"},
     StartupMode{"5D · Open video output", "--prepare-video-out", "--execute-video-out"},
+    StartupMode{"5D · Initialize user service", "--prepare-user-service", "--execute-user-service"},
 };

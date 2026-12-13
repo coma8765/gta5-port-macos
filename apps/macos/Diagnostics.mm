@@ -8,12 +8,16 @@ NSString *startupDescription(NSString *launchFlag) {
     if ([launchFlag isEqual:@"--execute-main"]) return @"Enter main and stop before game-intent initialization.";
     if ([launchFlag isEqual:@"--execute-game-intent"]) return @"Initialize game intent offline and stop before video output.";
     if ([launchFlag isEqual:@"--execute-video-out"]) return @"Open a virtual video output and stop before user service initialization.";
+    if ([launchFlag isEqual:@"--execute-user-service"]) return @"Initialize the user service offline and stop before controller initialization.";
     return @"Run to the selected startup boundary.";
 }
 
 // Report only observed progress, even if the selected mode aimed further.
 static NSString *progress(NSDictionary *report) {
     if (![report[@"executed"] isEqual:@YES]) return nil;
+    NSNumber *priority = report[@"user_service_priority"];
+    if ([priority isKindOfClass:NSNumber.class])
+        return [NSString stringWithFormat:@"User service initialized · priority %@", priority];
     NSNumber *handle = report[@"video_out_handle"];
     if ([handle isKindOfClass:NSNumber.class] && handle.integerValue > 0)
         return [NSString stringWithFormat:@"Virtual video output opened · handle %@", handle];
@@ -46,7 +50,7 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
                             @"return_pc", @"init_env_returned", @"atexit_returns",
                             @"callbacks_returned", @"dt_init_entered", @"dt_init_returned",
                             @"constructors_returned", @"constructor_services",
-                            @"main_entered", @"main_services", @"game_intent_returned", @"video_out_handle",
+                            @"main_entered", @"main_services", @"game_intent_returned", @"video_out_handle", @"user_service_priority",
                             @"dispatch_count", @"elapsed_us",
                             @"relative", @"eager", @"plt", @"deferred", @"source_unchanged"]) {
         id value = report[key];
