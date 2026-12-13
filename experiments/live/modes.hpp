@@ -20,7 +20,11 @@ enum class Through { first_call, callbacks, constructors, game_intent, video_out
                      agc_init,
                      agc_defaults, agc_internal, agc_trinity,
                      registration_query,
-                     direct_allocate, direct_label, direct_map };
+                     direct_allocate, direct_label, direct_map,
+                     first_clear, first_copy, second_clear, second_copy,
+                     default_owner,
+                     max_name_length,
+                     sync_allocate, sync_label, sync_map };
 }
 
 enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
@@ -44,7 +48,11 @@ enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_ca
                       prepare_agc, agc_init,
                       prepare_defaults, agc_defaults, agc_internal, agc_trinity,
                       prepare_driver, registration_query,
-                      prepare_direct, direct_allocate, direct_label, direct_map , count };
+                      prepare_direct, direct_allocate, direct_label, direct_map,
+                      prepare_buffers, first_clear, first_copy, second_clear, second_copy,
+                      prepare_owner, default_owner,
+                      prepare_name_limit, max_name_length,
+                      prepare_sync_buffer, sync_allocate, sync_label, sync_map , count };
 
 // A CLI flag selects one link profile. Grouped executions include the
 // preceding N commands in the same group, each in a fresh session.
@@ -205,7 +213,7 @@ inline constexpr LiveOption options[] = {
     {"--prepare-defaults", LiveMode::prepare_defaults, Through::agc_trinity},
     {"--execute-agc-defaults", LiveMode::agc_defaults, Through::agc_defaults},
     {"--execute-agc-internal", LiveMode::agc_internal, Through::agc_internal},
-    {"--execute-defaults", LiveMode::agc_trinity, Through::agc_trinity},
+    {"--execute-defaults", LiveMode::agc_trinity, Through::agc_trinity, 1},
 
     {"--prepare-driver", LiveMode::prepare_driver, Through::registration_query},
     {"--execute-driver", LiveMode::registration_query, Through::registration_query},
@@ -213,7 +221,24 @@ inline constexpr LiveOption options[] = {
     {"--prepare-direct", LiveMode::prepare_direct, Through::direct_map},
     {"--execute-direct-allocate", LiveMode::direct_allocate, Through::direct_allocate},
     {"--execute-direct-label", LiveMode::direct_label, Through::direct_label},
-    {"--execute-direct", LiveMode::direct_map, Through::direct_map},
+    {"--execute-direct", LiveMode::direct_map, Through::direct_map, 1},
+
+    {"--prepare-buffers", LiveMode::prepare_buffers, Through::second_copy},
+    {"--execute-first-clear", LiveMode::first_clear, Through::first_clear},
+    {"--execute-first-copy", LiveMode::first_copy, Through::first_copy, 1},
+    {"--execute-second-clear", LiveMode::second_clear, Through::second_clear},
+    {"--execute-buffers", LiveMode::second_copy, Through::second_copy, 1},
+
+    {"--prepare-owner", LiveMode::prepare_owner, Through::default_owner},
+    {"--execute-owner", LiveMode::default_owner, Through::default_owner},
+
+    {"--prepare-name-limit", LiveMode::prepare_name_limit, Through::max_name_length},
+    {"--execute-name-limit", LiveMode::max_name_length, Through::max_name_length},
+
+    {"--prepare-sync-buffer", LiveMode::prepare_sync_buffer, Through::sync_map},
+    {"--execute-sync-allocate", LiveMode::sync_allocate, Through::sync_allocate},
+    {"--execute-sync-label", LiveMode::sync_label, Through::sync_label, 1},
+    {"--execute-sync-buffer", LiveMode::sync_map, Through::sync_map},
 };
 
 static_assert([] {

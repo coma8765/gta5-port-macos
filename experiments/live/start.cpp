@@ -490,7 +490,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                               through == Through::save_unmount || through == Through::uds_module ||
                               through == Through::uds_initialize || through == Through::uds_register ||
                               through == Through::graphics_zero || through == Through::protect_write ||
-                              through == Through::direct_map ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
+                              (through >= Through::direct_map && through < Through::second_copy) ||
+                              through >= Through::max_name_length ? "service_boundary" : "unresolved_call") && trap != startup.targets.end() &&
             regs.rip == trap->first + 1 && result.video_out_handle.has_value() == video &&
             engine->memory().read(frame - 48, params) == cpu::CopyResult::ok && params == expected;
         if (report.verified && intent) {
