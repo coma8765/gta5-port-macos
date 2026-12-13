@@ -56,6 +56,8 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         result.init_env_returned = session.init_env_returned();
         result.allocation = session.allocation();
         result.ngs2_handle = session.ngs2_handle();
+        result.mastering_queried = session.mastering_queried();
+        result.mastering_handle = session.mastering_handle();
         result.reverb_queried = session.reverb_queried();
         result.reverb_handle = session.reverb_handle();
         result.rack_info_returned = session.rack_info_returned();

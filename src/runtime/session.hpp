@@ -73,10 +73,11 @@ class Session {
         std::optional<uint64_t> returned{};
     };
     using Audio = services::Ngs2;
-    std::array<RackStatus, 3> racks{{
+    std::array<RackStatus, 4> racks{{
         {Audio::sampler_id, Audio::sampler_buffer_size, Audio::sampler_handle},
         {Audio::submixer_id, Audio::submixer_buffer_size, Audio::submixer_handle},
         {Audio::reverb_id, Audio::reverb_buffer_size, Audio::reverb_handle},
+        {Audio::mastering_id, Audio::mastering_buffer_size, Audio::mastering_handle},
     }};
     RackStatus& rack(uint64_t id) {
         for (auto& item : racks) if (item.id == id) return item;
@@ -126,6 +127,8 @@ public:
     std::optional<uint64_t> sampler_handle() const { return racks[0].returned; }
     std::optional<uint64_t> submixer_handle() const { return racks[1].returned; }
     bool submixer_queried() const { return racks[1].queried; }
+    bool mastering_queried() const { return racks[3].queried; }
+    std::optional<uint64_t> mastering_handle() const { return racks[3].returned; }
     bool reverb_queried() const { return racks[2].queried; }
     std::optional<uint64_t> reverb_handle() const { return racks[2].returned; }
     bool rack_info_returned() const { return returned_info; }

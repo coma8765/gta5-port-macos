@@ -109,7 +109,7 @@ bool reverb_boundary(cpu::Engine& engine, const Result& result, const loader::Bi
                result.slot == bias + 0x22527d8 && services::ngs2_voice_handle_binding(binding, pc) &&
                result.return_pc == bias + 0x16d2c;
     case Through::reverb_setup:
-        return regs.rdi == frame - 864 && regs.rsi == bias + 0x226e120 && regs.rdx == 88 &&
+        return regs.rdi == frame - 864 && regs.rsi == bias + 0x226e438 && regs.rdx == 88 &&
                result.slot == bias + 0x2252680 && services::memcpy_binding(binding, pc) &&
                result.return_pc == bias + 0x18057;
     case Through::parameter_copy: {
@@ -119,7 +119,7 @@ bool reverb_boundary(cpu::Engine& engine, const Result& result, const loader::Bi
                engine.memory().read(regs.rsi, header) == cpu::CopyResult::ok &&
                std::bit_cast<uint64_t>(header) == 0x2001000100000060ull &&
                engine.memory().read(regs.rsi + 8, parameters) == cpu::CopyResult::ok &&
-               engine.memory().read(bias + 0x226e120, original) == cpu::CopyResult::ok && original == parameters &&
+               engine.memory().read(bias + 0x226e438, original) == cpu::CopyResult::ok && original == parameters &&
                result.slot == bias + 0x2252800 && services::ngs2_voice_control_binding(binding, pc) &&
                result.return_pc == bias + 0x1739d;
     }
@@ -470,7 +470,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                             audio_sp - 80, inner_frame - 800, 0x3000});
                         if (param_copy) calls.push_back({Service::copy,
                             activate(Through::copy, 0x2252680, "Q3VBxCXhUHs#D#E"), image.bias + 0x18057,
-                            audio_sp - 208, inner_frame - 864, image.bias + 0x226e120, 88});
+                            audio_sp - 208, inner_frame - 864, image.bias + 0x226e438, 88});
                         if (parameters) calls.push_back({Service::voice_control, setup, image.bias + 0x1739d,
                             audio_sp - 144, inner_frame - 872, 0x3000});
                         if (run) calls.push_back({Service::voice_run,

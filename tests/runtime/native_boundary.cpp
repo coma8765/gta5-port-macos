@@ -861,7 +861,10 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         auto& init = *startup.dt_init;
         init.indirect_call = 0x802090;
         init.text_begin = 0x802000;
-        init.text_end = 0x805000;
+        init.text_end = init.text_begin;
+        for (const auto& segment : main.module.segments)
+            if ((segment.flags & 3) == 1)
+                init.text_end = std::max(init.text_end, main.bias + segment.vaddr + segment.filesz);
         init.targets = {0x8020b0, 0x8020e0};
         if (mode == Mode::wrong_target) init.targets[1] = init.targets[0];
         init.services = {fill_pc};
@@ -998,6 +1001,10 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
                 const unsigned count = 6 + initialized + queried + opened + returned +
                                        copied + loaded + sized + allocated + created +
                                        rack_query + rack_allocate + sampler + submixer_calls + reverb_calls + mastering_calls;
+                if (result.main_services != count)
+                    std::cerr << "case " << unsigned(mode) << " returned " << result.main_services
+                              << " of " << count << ", stop " << result.reason << " at "
+                              << result.return_pc.value_or(result.exit.state.rip) << '\n';
                 require(result.user_service_priority == 700 && result.pad_initialized == initialized &&
                         result.pad_info_returned == returned && result.copied == copied &&
                         result.ngs2_loaded == loaded && result.ngs2_queried == sized &&
