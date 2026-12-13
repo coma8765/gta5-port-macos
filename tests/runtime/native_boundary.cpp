@@ -1103,8 +1103,9 @@ constexpr uint64_t fourth_output = scratch + 0x1f10, fourth_base = 0x543f0000;
 constexpr char fourth_name[] = "fixture3_32640KB";
 constexpr uint64_t attribute = scratch + 0x1f60, attribute_rsp = 0x7ffeff78;
 constexpr uint64_t guard_start = scratch + 0x1e88;
-using SurfaceGuards = std::array<uint8_t, attribute + 80 + 8 - guard_start>;
-constexpr std::array<PlatformCall, 27> calls{{
+constexpr uint64_t descriptors = scratch + 0x1fb8, attribute_pc = first + 130;
+using SurfaceGuards = std::array<uint8_t, descriptors + 64 + 8 - guard_start>;
+constexpr std::array<PlatformCall, 29> calls{{
     {Service::direct_allocate, first + 120, 0x803115, 0x7ffeff88, physical, alignment, size},
     {Service::direct_label, first + 122, 0x803155, 0x7ffeff88, label, format, 32},
     {Service::direct_map, first + 124, 0x803195, 0x7ffeff88, output, alignment, size, label},
@@ -1132,6 +1133,8 @@ constexpr std::array<PlatformCall, 27> calls{{
     {Service::direct_map, first + 124, 0x8036b5, nested_rsp, fourth_output, alignment, third_size, fourth_label},
     {Service::default_owner, first + 126, 0x8036f5, nested_rsp, scratch + 0x1f20, 0, 0, driver_tail},
     {Service::max_name_length, first + 128, 0x803715, nested_rsp, scratch + 0x1f30, 0, 0, length_tail},
+    {Service::video_attribute, attribute_pc, 0x803775, attribute_rsp, attribute},
+    {Service::fill, fill_pc, 0x8037a5, attribute_rsp, descriptors, 0, 64},
 }};
 
 unsigned returns(Mode mode) {
@@ -1199,6 +1202,7 @@ void prepare(unsigned count, cpu::Engine& engine, std::vector<PlatformCall>& sit
         fourth.fill(0xa5);
         std::fill_n(fourth.begin() + (fourth_output - guard_start), 8, 0);
         engine.write(guard_start, fourth);
+        engine.write(attribute_pc + 1, std::array<uint8_t, 1>{0xc3});
     }
     for (unsigned i = 0; i < std::min(count, 9u); ++i)
         if (i < 3 || i >= 7) engine.write(calls[i].trap_pc + 1, std::array<uint8_t, 1>{0xc3});
@@ -1214,16 +1218,24 @@ void verify_video_attribute(const Result& result, cpu::GuestMemory& memory) {
     std::copy(offset.begin(), offset.end(), expected.begin() + (fourth_physical - guard_start));
     std::copy_n(fourth_name, sizeof(fourth_name), expected.begin() + (fourth_label - guard_start));
     std::copy(address.begin(), address.end(), expected.begin() + (fourth_output - guard_start));
+    // The 80-byte setter record stores width at +12, height at +16,
+    // zero pitch at +20 and the 64-bit format at +32.
+    const auto attr = std::bit_cast<std::array<uint8_t, 80>>(std::array<uint32_t, 20>{
+        0, 0, 0, 3840, 2160, 0, 0, 0, 0x22000000, 0x80000000u});
+    const auto buffers = std::bit_cast<std::array<uint8_t, 64>>(
+        std::array<uint64_t, 8>{third_base, 0, 0, 0, fourth_base, 0, 0, 0});
+    std::copy(attr.begin(), attr.end(), expected.begin() + (attribute - guard_start));
+    std::copy(buffers.begin(), buffers.end(), expected.begin() + (descriptors - guard_start));
     require(memory.read(guard_start, actual) == cpu::CopyResult::ok && actual == expected,
-            "wrong fourth allocation, label, driver outputs or attribute guard");
+            "wrong fourth allocation, driver outputs, VideoOut attributes, descriptors or guards");
     std::array<uint8_t, 16> options{};
     require(result.reason == "unresolved_call" && result.exit.trap_pc == lazy &&
-            result.target == "PjS5uASwcV8#K#L" && result.target_identity->module == "libSceVideoOut.prx" &&
-            result.return_pc == 0x803775 && regs.rsp == attribute_rsp && regs.rax == 0x8a6c9018u &&
-            regs.rdi == attribute && regs.rsi == 0x8000000022000000ULL && !regs.rdx &&
-            regs.rcx == 3840 && regs.r8 == 2160 && !regs.r9 &&
+            result.target == "rKBUtgRrtbk#K#L" && result.target_identity->module == "libSceVideoOut.prx" &&
+            result.return_pc == 0x803825 && regs.rsp == attribute_rsp && regs.rax == descriptors &&
+            regs.rdi == 1 && !regs.rsi && !regs.rdx && regs.rcx == descriptors &&
+            regs.r8 == 2 && regs.r9 == attribute &&
             memory.read(regs.rsp + 8, options) == cpu::CopyResult::ok && options == std::array<uint8_t, 16>{},
-            "wrong deferred VideoOut attribute call");
+            "wrong deferred VideoOut registration call");
 }
 
 void verify_surface_map(Mode mode, const Result& result, cpu::Engine& engine) {
@@ -1808,6 +1820,9 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     }
     if (video) {
         options.native_dependencies.back().exports.push_back({"Up36PTk687E", loader::SymbolKind::function, video_pc});
+        if (mode == Mode::surface_map)
+            options.native_dependencies.back().exports.push_back({"PjS5uASwcV8", loader::SymbolKind::function,
+                                                                    direct::attribute_pc});
         options.native_dependencies.push_back({"libSceUserService.prx", "libSceUserService", "libSceUserService",
             0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
     }
@@ -1893,7 +1908,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
     auto prefix = verify_native_prefix(plan, bytes);
     // Independent LLD map and disassembly of the --libc variant in native.py.
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 49 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 50 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             plan.bindings[0].target == prefix.slot &&
             plan.bindings[0].deferred == !provide && plan.bindings[1].deferred == !bind_exit &&
             plan.bindings[1].target == prefix.slot + 8 && plan.bindings[1].symbol == "8G2LB+A3rzg#D#E",
