@@ -1,5 +1,6 @@
 #include "records.hpp"
 #include "runtime/agc_flip.hpp"
+#include "agc_indirect.hpp"
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
 #include "runtime/shader_upload.hpp"
@@ -1191,6 +1192,7 @@ int main(int argc, char** argv) try {
     if (argc != 1) return 2;
     sample_decoder();
     reset_queue();
+    test_agc_indirect();
     decoded_upload();
     layout();
     mapping();

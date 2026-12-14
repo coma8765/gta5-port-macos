@@ -502,6 +502,27 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     {Service::set_flip, activate(Through::launch, 0x2252ed0, "YUeqkyT7mEQ#B#C"),
                                      image.bias + 0x1a485, main_sp - 72, image.bias + 0x2d74368,
                                      0, 0, image.bias + 0x236a0}};
+                                // First shader bind. Both register lists are allocated from the DCB tail.
+                                auto registers = [&](Service op, uint64_t pc, uint64_t ret, uint64_t thunk,
+                                                     uint64_t caller) {
+                                    startup.main_call->frame_calls.push_back({
+                                        op, pc, image.bias + ret, main_sp - 504, image.bias + 0x2d74368,
+                                        image.bias + 0x2d76fc0, image.bias + caller, thunk ? image.bias + thunk : 0});
+                                };
+                                registers(Service::cx_indirect, activate(Through::launch, 0x2253180, "ZvwO9euwYzc#B#C"),
+                                          0x3229f, 0x23270, 0x26890c);
+                                registers(Service::cx_address, activate(Through::launch, 0x2252bf0, "vcmNN+AAXnY#B#C"),
+                                          0x3234d, 0x27ce0, 0x26890c);
+                                registers(Service::cx_copy, user_trap + 10, 0x32372, 0, 0x26890c);
+                                registers(Service::cx_add, activate(Through::launch, 0x2252dd8, "d-6uF9sZDIU#B#C"),
+                                          0x32382, 0x27d00, 0x26890c);
+                                registers(Service::sh_indirect, activate(Through::launch, 0x2252ca0, "-HOOCn0JY48#B#C"),
+                                          0x323ef, 0x23260, 0x26891c);
+                                registers(Service::sh_address, activate(Through::launch, 0x2253068, "Qrj4c+61z4A#B#C"),
+                                          0x3249d, 0x27cb0, 0x26891c);
+                                registers(Service::sh_copy, user_trap + 10, 0x324c2, 0, 0x26891c);
+                                registers(Service::sh_add, activate(Through::launch, 0x2253040, "z2duB-hHQSM#B#C"),
+                                          0x324d2, 0x27cd0, 0x26891c);
                                 if (services::vorbis_available()) {
                                     // The one-shot caller obtains the complete interleaved stream,
                                     // queries the error and closes the decoder without another read.

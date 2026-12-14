@@ -1,0 +1,113 @@
+#pragma once
+#include "runtime/agc_queue.hpp"
+
+#include <stdexcept>
+
+namespace ps5::runtime {
+// https://github.com/StonedModder/ps5-3.20_libs/blob/main/libSceAgc.c#L1508-L1567
+inline constexpr auto cx_indirect_nid = "ZvwO9euwYzc";
+inline constexpr auto sh_indirect_nid = "-HOOCn0JY48";
+inline constexpr auto cx_address_nid = "vcmNN+AAXnY";
+inline constexpr auto sh_address_nid = "Qrj4c+61z4A";
+inline constexpr auto cx_add_nid = "d-6uF9sZDIU";
+inline constexpr auto sh_add_nid = "z2duB-hHQSM";
+
+namespace indirect {
+inline bool binding(const loader::Binding& b, uint64_t trap, const char* nid) {
+    return trap && trap != UINT64_MAX &&
+           services::runtime_function_binding(b, trap, "libSceAgc.prx", nid);
+}
+
+// AnyPS5 7251c7a862859da6026950850db2287ae027ba14, core/libs/prx/libSceAgc/
+// DcbState/src/Registers.cpp:27-51, Command/src/Packet.cpp:309-328,
+// Patch/src/IndirectRegisters.cpp:12-35 and tests/RegisterCommands.cpp:211-252.
+inline constexpr uint32_t cx = 0xc0039f00, sh = 0xc0036300;
+using Packet = std::array<uint32_t, 5>;
+
+inline uint64_t emit(cpu::Engine& engine, const cpu::Registers& args, uint32_t header) {
+    // The list may still be a placeholder. Only encode its address here.
+    if (args.rdx > UINT32_MAX) throw std::runtime_error("unsupported_agc_indirect_count");
+    if (!args.rsi && args.rdx) throw std::runtime_error("unsupported_agc_indirect_address");
+    return append_agc_packet(engine, args.rdi, Packet{
+        header, uint32_t(args.rsi) & ~3u, uint32_t(args.rsi >> 32),
+        0x80000000u, uint32_t(args.rdx) & 0x3fffu});
+}
+
+inline Packet checked_packet(cpu::Engine& engine, uint64_t command, uint32_t header) {
+    std::array<uint8_t, sizeof(Packet)> bytes{};
+    if (!command || command % 4 || command > UINT64_MAX - bytes.size() ||
+        !engine.gpu_readable(command, bytes.size()) ||
+        engine.memory().read(command, bytes) != cpu::CopyResult::ok)
+        throw std::runtime_error("invalid_agc_indirect_packet");
+    const auto words = std::bit_cast<Packet>(bytes);
+    if (words[0] != header || words[3] != 0x80000000u || words[4] > 0x3fff)
+        throw std::runtime_error("invalid_agc_indirect_packet");
+    return words;
+}
+
+// Guest execution resumes between the address patch, table copy and count
+// update. Recheck the complete pointer and count before either mutation.
+inline void verify_list(cpu::Engine& engine, uint64_t packet, uint32_t header,
+                        uint64_t table, uint64_t count) {
+    const auto words = checked_packet(engine, packet, header);
+    if ((uint64_t(words[2]) << 32 | words[1]) != table || words[4] != count)
+        throw std::runtime_error("changed_register_list");
+}
+
+inline uint64_t address(cpu::Engine& engine, const cpu::Registers& args, uint32_t header) {
+    checked_packet(engine, args.rdi, header);
+    if (!args.rsi || args.rsi % 4) throw std::runtime_error("unsupported_agc_indirect_address");
+    const auto bytes = std::bit_cast<std::array<uint8_t, 8>>(args.rsi);
+    if (engine.memory().write(args.rdi + 4, bytes) != cpu::CopyResult::ok)
+        throw std::runtime_error("agc_packet_unwritable");
+    return 0;
+}
+
+inline uint64_t add(cpu::Engine& engine, const cpu::Registers& args, uint32_t header) {
+    const auto words = checked_packet(engine, args.rdi, header);
+    if (args.rsi > 0x3fff - words[4]) throw std::runtime_error("unsupported_agc_indirect_count");
+    const auto bytes = std::bit_cast<std::array<uint8_t, 4>>(words[4] + uint32_t(args.rsi));
+    if (engine.memory().write(args.rdi + 16, bytes) != cpu::CopyResult::ok)
+        throw std::runtime_error("agc_packet_unwritable");
+    return 0;
+}
+}
+
+inline bool cx_indirect_binding(const loader::Binding& b, uint64_t trap) {
+    return indirect::binding(b, trap, cx_indirect_nid);
+}
+inline bool cx_address_binding(const loader::Binding& b, uint64_t trap) {
+    return indirect::binding(b, trap, cx_address_nid);
+}
+inline bool cx_add_binding(const loader::Binding& b, uint64_t trap) {
+    return indirect::binding(b, trap, cx_add_nid);
+}
+inline uint64_t agc_cx_indirect(cpu::Engine& engine, const cpu::Registers& args) {
+    return indirect::emit(engine, args, indirect::cx);
+}
+inline uint64_t agc_cx_address(cpu::Engine& engine, const cpu::Registers& args) {
+    return indirect::address(engine, args, indirect::cx);
+}
+inline uint64_t agc_cx_add(cpu::Engine& engine, const cpu::Registers& args) {
+    return indirect::add(engine, args, indirect::cx);
+}
+
+inline bool sh_indirect_binding(const loader::Binding& b, uint64_t trap) {
+    return indirect::binding(b, trap, sh_indirect_nid);
+}
+inline bool sh_address_binding(const loader::Binding& b, uint64_t trap) {
+    return indirect::binding(b, trap, sh_address_nid);
+}
+inline bool sh_add_binding(const loader::Binding& b, uint64_t trap) {
+    return indirect::binding(b, trap, sh_add_nid);
+}
+inline uint64_t agc_sh_indirect(cpu::Engine& engine, const cpu::Registers& args) {
+    return indirect::emit(engine, args, indirect::sh);
+}
+inline uint64_t agc_sh_address(cpu::Engine& engine, const cpu::Registers& args) {
+    return indirect::address(engine, args, indirect::sh);
+}
+inline uint64_t agc_sh_add(cpu::Engine& engine, const cpu::Registers& args) {
+    return indirect::add(engine, args, indirect::sh);
+}
+}
