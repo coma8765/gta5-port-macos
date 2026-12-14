@@ -48,6 +48,8 @@ The AppKit restart at `1f4bbfc` reached the worker deadline at 94,790 dispatches
 
 The worker requested 1,440,000 stereo frames at 48 kHz from a memory-backed Vorbis stream. The optional [decoder #70](https://github.com/coma8765/gta5-port-macos/pull/70) returned the requested count. A temporary in-memory comparison of the first 8,192 signed samples with the guest found 309 differences of one unit each. This is approximate. No audio playback is enabled. The [per-context stop #69](https://github.com/coma8765/gta5-port-macos/pull/69) checks the library entry and the saved context before executing the actual guest RET under the original budget. After two stereo streams the same worker reached a 2,667-frame mono stream at dispatch 114,803. The first two streams requested 5,760,000 and 10,944,000 bytes of output. No media or private trace is stored in Git.
 
+At `7ebf259` the first worker completed three streams before decoder setup reached the 122,284 dispatch limit. Returning verified stream metadata from the bounded library let the guest complete **27 streams** in 77,813 dispatches. Only the worker that received the 16-byte callable can delete it. After the guest released that object and returned, the parent resumed and joined the next worker. The next allocation reached the 128 MiB direct-memory limit at 77,832 dispatches. The image remained unchanged. No GPU submission was reached.
+
 ## Automatic launch on the integrated platform
 
 Master at `d0a5811` contains the application services, upload checks and #42 window. The branch integration checklist below records the earlier sequence. Do not replay those patches.

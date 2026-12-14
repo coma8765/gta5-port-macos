@@ -18,6 +18,7 @@ inline constexpr auto realloc_nid = "Y7aJ1uydPMo";
 inline constexpr auto free_nid = "tIhsqj0qsFE";
 // _Znwm: scalar operator new(size_t), distinct from aligned and nothrow forms.
 // https://github.com/claimore22/ps5rs/blob/6122a08e05bebf74f997358fa6ed3138e11fedeb/data/stubs/by_library/libc.txt#L1985
+inline constexpr auto operator_delete_nid = "z+P+xCnWLBk";
 inline constexpr auto operator_new_nid = "fJnpuVVBbKk";
 
 inline bool malloc_binding(const loader::Binding& binding, uint64_t trap) {
@@ -30,6 +31,10 @@ inline bool realloc_binding(const loader::Binding& binding, uint64_t trap) {
 
 inline bool free_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, free_nid);
+}
+
+inline bool operator_delete_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, operator_delete_nid);
 }
 
 inline bool operator_new_binding(const loader::Binding& binding, uint64_t trap) {

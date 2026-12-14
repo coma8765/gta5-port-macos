@@ -4,6 +4,9 @@
 #include "runtime/shader_upload.hpp"
 #include "runtime/sample_decoder.hpp"
 
+#include <algorithm>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <string_view>
 
@@ -79,6 +82,151 @@ void sample_decoder() {
     reject("invalid_decoder_arguments", sentinel.size() - 1);
     reject("invalid_decoder_arguments", size + 1);
     reject(services::vorbis_available() ? "invalid_vorbis_stream" : "vorbis_unavailable");
+
+    SampleStream stream;
+    services::Heap heap;
+    r.rdi = input;
+    r.rsi = 32;
+    r.rdx = r.rbp - 12;
+    r.rcx = 0;
+    put(12, 0x12345678u);
+    auto reject_open = [&](std::string_view reason, std::stop_token cancel = {}) {
+        try {
+            stream.invoke(*engine, site, r, fs, heap, 0, 0, direct, cancel,
+                          std::chrono::steady_clock::time_point::max());
+        } catch (const std::runtime_error& e) {
+            if (reason != e.what()) throw;
+            std::array<uint8_t, 4> error{};
+            check(!stream.active() && !stream.index() && !heap.owns(services::Heap::base) &&
+                  memory.read(r.rbp - 12, error) == cpu::CopyResult::ok &&
+                  std::bit_cast<uint32_t>(error) == 0x12345678u, "failed decoder open published success");
+            return;
+        }
+        throw std::runtime_error("accepted invalid decoder open");
+    };
+    for (auto reg : {&r.rdi, &r.rsi, &r.rdx, &r.rcx}) {
+        ++*reg;
+        reject_open("invalid_decoder_arguments");
+        --*reg;
+    }
+    ++r.rip;
+    reject_open("invalid_decoder_frame");
+    --r.rip;
+    auto verified = site.verified;
+    site.verified = nullptr;
+    reject_open("invalid_decoder_frame");
+    site.verified = verified;
+    --site.source_end;
+    reject_open("invalid_decoder_arguments");
+    ++site.source_end;
+    std::stop_source cancelled;
+    cancelled.request_stop();
+    reject_open("cancelled", cancelled.get_token());
+    reject_open(services::vorbis_available() ? "invalid_vorbis_stream" : "vorbis_unavailable");
+}
+
+// The optional CTest fixture is a 256 ms, 48 kHz stereo tone.
+void sample_stream(const char* path) {
+    std::ifstream file(path, std::ios::binary);
+    std::vector<uint8_t> tone(std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{});
+    constexpr uint64_t stack = 0x404000, input = 0x800000, size = 65536;
+    constexpr uint32_t frames = 12288, samples = frames * 2, bytes = samples * 2;
+    constexpr auto output = services::DirectMemory::base;
+    check(!tone.empty() && tone.size() <= size, "invalid generated tone");
+    auto engine = cpu::unicorn();
+    auto& memory = engine->memory();
+    engine->map(stack, 16384, 6);
+    engine->map(input, size, 4);
+    engine->write(input, tone);
+    services::Heap heap;
+    services::DirectMemory direct;
+    direct.allocate(memory, size, size, 12, stack);
+    direct.map_named(memory, stack + 8, size, 2, 0, 0, size, stack + 16,
+                     [&](uint64_t address, auto data) { engine->map(address, data.size(), 6); }, true);
+    SampleStream stream;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (unsigned pass : {0u, 1u}) {
+        // Reopen on a different worker frame to detect stale ownership.
+        const auto fs = stack - 0x2000 - pass * 4096, base = stack + 256 + pass * 256;
+        cpu::Registers r{.rsp = base - 120, .fs = fs, .rbp = base};
+        auto put = [&](unsigned offset, auto value) {
+            engine->write(base - offset, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+        };
+        auto read = [&](uint64_t address, auto& value) {
+            check(memory.read(address, {reinterpret_cast<uint8_t*>(&value), sizeof(value)}) == cpu::CopyResult::ok,
+                  "unreadable sample result");
+        };
+        auto invoke = [&] {
+            const uint64_t entry = 0x1000 + 32 * stream.index();
+            SampleDecoder site{entry, entry + 8, entry + 16, input, input + tone.size(),
+                [](cpu::Engine&, uint64_t pc, uint64_t caller) { return caller == pc + 16; }};
+            r.rip = entry;
+            put(120, site.caller);
+            return stream.invoke(*engine, site, r, r.fs, heap, output, size, direct, {}, deadline);
+        };
+        auto step = [&](unsigned index) {
+            check(stream.index() == index, "wrong decoder stage");
+            const auto result = invoke();
+            stream.returned();
+            return result;
+        };
+        auto reject_handle = [&] {
+            try {
+                invoke();
+            } catch (const std::runtime_error& error) {
+                if (std::string_view(error.what()) != "invalid_decoder_handle") throw;
+                check(stream.active() && stream.index() == 1, "invalid handle advanced decoder");
+                return;
+            }
+            throw std::runtime_error("accepted foreign decoder handle");
+        };
+        put(64, input);
+        put(68, uint32_t(tone.size()));
+        put(12, 99u);
+        r.rdi = input;
+        r.rsi = tone.size();
+        r.rdx = base - 12;
+        const auto token = step(0);
+        uint32_t error{};
+        read(base - 12, error);
+        check(!error && stream.active() && heap.owns(token, 16), "decoder open");
+        put(88, token);
+        r.rdi = base - 36;
+        r.rsi = token + 16;
+        reject_handle();
+        r.rsi = token;
+        put(88, token + 16);
+        reject_handle();
+        put(88, token);
+        r.fs = fs - 4096;
+        reject_handle();
+        r.fs = fs;
+        check(step(1) == base - 36, "decoder info pointer");
+        std::array<uint32_t, 6> info{};
+        read(base - 36, info);
+        check(info[0] == 48000 && info[1] == 2 && std::ranges::all_of(info, [](auto x) { return x != 0; }),
+              "decoder info words");
+        r.rdi = token;
+        check(step(2) == 0 && step(3) == frames, "decoder status or length");
+        put(92, frames);
+        put(96, bytes);
+        put(104, output);
+        r.rsi = info[1];
+        r.rdx = output;
+        r.rcx = samples;
+        std::array<int16_t, samples + 1> pcm;
+        pcm.fill(12345);
+        engine->write(output, {reinterpret_cast<const uint8_t*>(pcm.data()), sizeof(pcm)});
+        check(step(4) == frames, "decoder frame count");
+        read(output, pcm);
+        check(pcm.back() == 12345, "decoder overran output");
+        for (unsigned i = 0; i < samples; i += 8192) {
+            const auto [lo, hi] = std::ranges::minmax(std::span(pcm).subspan(i, 8192));
+            check(lo < -100 && hi > 100 && hi < 12345, "missing decoded samples");
+        }
+        check(step(5) == 0 && step(6) == 0 && !stream.active() && !stream.index() && !heap.owns(token),
+              "decoder close did not release guest handle");
+    }
 }
 
 void layout() {
@@ -726,7 +874,12 @@ void upload() {
 }
 }
 
-int main() try {
+int main(int argc, char** argv) try {
+    if (argc == 2) {
+        sample_stream(argv[1]);
+        return 0;
+    }
+    if (argc != 1) return 2;
     sample_decoder();
     layout();
     mapping();
