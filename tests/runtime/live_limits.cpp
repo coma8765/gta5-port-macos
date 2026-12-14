@@ -1,5 +1,6 @@
 #include "live.hpp"
 #include "profile.hpp"
+#include <algorithm>
 #include <iostream>
 
 using namespace ps5::runtime;
@@ -147,6 +148,10 @@ int main() {
     using namespace live_profile;
     // Launch shares one mode across imports. The activation key is
     // (mode, NID), so distinct modules cannot make it ambiguous.
+    const auto splash = std::ranges::find(adapters, std::string_view{"Vo5V8KAwCmk"}, &Adapter::nid);
+    if (splash == adapters.end() || splash->since != Through::launch ||
+        splash->module != "libSceSystemService" || splash->matches != ps5::services::hide_splash_binding)
+        return 1;
     auto bad = adapters;
     bad.back().module = "other";
     bad.back().nid = bad[bad.size() - 2].nid;

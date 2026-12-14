@@ -129,7 +129,8 @@ inline void finish_continuation(const std::optional<PlatformCall>& next, bool la
     if (launch_step) {
         ++lookup;
         ++platform_calls;
-    } else if (next->service == Service::sampler_pitch || next->service == Service::voice_control ||
+    } else if (next->service == Service::counter_read ||
+               next->service == Service::sampler_pitch || next->service == Service::voice_control ||
                next->service == Service::sampler_gain || next->service == Service::mixer_gain) {
         ++platform_calls;
     } else if (next->service != Service::fill_run) ++libc_calls;

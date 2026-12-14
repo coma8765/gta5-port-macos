@@ -483,6 +483,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 launch.push_back({Service::pad_light_bar,
                                                   activate(Through::launch, 0x22528f0, "RR4novUEENY#M#N"),
                                                   image.bias + 0x19d08, inner_frame - 35400, inner_frame - 35388});
+                                launch.push_back({Service::hide_splash,
+                                                  activate(Through::launch, 0x22528a8, "Vo5V8KAwCmk#J#K"),
+                                                  image.bias + 0x18fb8, main_sp - 8, 0});
+                                const auto clock_trap = activate(Through::launch, 0x22528b0, "fgxnMeTNUtY#C#D");
+                                launch.push_back({Service::counter_read, clock_trap, image.bias + 0x18fbd, main_sp - 8, 0});
+                                startup.main_call->frame_clock = PlatformCall{
+                                    Service::counter_read, clock_trap, image.bias + 0x18fde, main_sp - 8, 0};
                                 if (services::vorbis_available()) {
                                     // The one-shot caller obtains the complete interleaved stream,
                                     // queries the error and closes the decoder without another read.

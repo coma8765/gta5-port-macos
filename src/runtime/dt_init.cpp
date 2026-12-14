@@ -570,6 +570,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (main.gain && ret == main.gain->return_pc && event.exit.state.rsp == main.gain->rsp &&
                        stack_word(engine, main.gain->rsp + 64) == main.gain->source) {
                 next = *main.gain;
+            } else if (main.frame_clock && system_status.splash_hidden() &&
+                       ret == main.frame_clock->return_pc && event.exit.state.rsp == main.frame_clock->rsp) {
+                next = *main.frame_clock;
             } else if (lookup != main.launch_calls.end() && ret == lookup->return_pc) {
                 // The ordered parent state copies follow this clear. No
                 // worker may still be outstanding when that sequence starts.
@@ -1264,10 +1267,20 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return system_status.language(engine.memory(), args.rdi, args.rsi);
             })) return event;
             break;
+        case Service::hide_splash:
+            if (!launch_step || !run(services::hide_splash_binding, [&](const auto&) {
+                return system_status.hide_splash();
+            })) return event;
+            break;
         case Service::system_status:
             if (!run(services::system_status_binding, [&](const auto& args) {
                 if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
                 return system_status.get(engine.memory(), args.rdi);
+            })) return event;
+            break;
+        case Service::counter_read:
+            if (!system_status.splash_hidden() || !run(services::counter_binding, [&](const auto&) {
+                return counter.read();
             })) return event;
             break;
         case Service::counter_frequency:
