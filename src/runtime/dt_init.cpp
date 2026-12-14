@@ -8,6 +8,7 @@
 #include "runtime/agc_viewport.hpp"
 #include "runtime/agc_pair.hpp"
 #include "runtime/agc_uc_pair.hpp"
+#include "runtime/agc_topology.hpp"
 #include "runtime/agc_rebind.hpp"
 #include "runtime/agc_pixel_frame.hpp"
 #include "runtime/agc_acquire.hpp"
@@ -431,6 +432,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t compute_parent{}, compute_cursor{};
     uint64_t direct_packet{}, direct_outer{};
     uint32_t direct_offset{};
+    bool topology_step = false;
     size_t prim_index{};
     uint64_t prim_pair{};
     PixelRebind rebind;
@@ -686,12 +688,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 next->source = r.rdi;
             } else if (update_active && main.prim_update.size() == 4 && joined_workers == parked.size() &&
                        lookup == main.launch_calls.end() && (prim_index || ret == main.prim_update.front().return_pc)) {
-                const auto& op = main.prim_update[prim_index];
-                const auto sp = main.prim_update.front().rsp;
+                if (!prim_index) topology_step = main.topology_update.size() == 4 &&
+                                                 event.exit.state.rsp == main.topology_update.front().rsp;
+                const auto& group = topology_step ? main.topology_update : main.prim_update;
+                const auto& op = group[prim_index];
+                const auto sp = group.front().rsp;
                 if (ret != op.return_pc || event.exit.state.rsp != op.rsp || !op.callers ||
                     !op.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
-                    stack_word(engine, sp + 0x1a8) != sp + 0x1f8 || stack_word(engine, sp + 0x200) != main.context_return ||
-                    command_buffer != main.prim_update.front().output || stack_word(engine, sp + 0x1d0) != command_buffer)
+                    command_buffer != group.front().output) return event;
+                if (topology_step) {
+                    if (!valid_topology(engine, sp, command_buffer, main.topology_bias)) return event;
+                } else if (stack_word(engine, sp + 0x1a8) != sp + 0x1f8 ||
+                           stack_word(engine, sp + 0x200) != main.context_return ||
+                           stack_word(engine, sp + 0x1d0) != command_buffer)
                     return event;
                 next = op;
                 prim_step = true;
@@ -1736,6 +1745,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (call.output != 1 || !prim_pair || stack_word(engine, call.source) != prim_pair ||
                         (add && stack_word(engine, dst) != prim_pair))
                         throw std::runtime_error("invalid_primitive_pair");
+                } else if (config_pair && !main.topology_update.empty() && sp == main.topology_update.front().rsp) {
+                    if (call.output != 1 || !valid_topology(engine, sp, command_buffer, main.topology_bias) ||
+                        !valid_uc_pair(engine, main.uc_template, command_buffer + 0x41c, call.source, dst, add))
+                        throw std::runtime_error("invalid_topology_pair");
                 } else if (config_pair) {
                     const auto state = stack_word(engine, sp + 0x1e0);
                     if (call.output != 1 || stack_word(engine, sp + 0x1a8) != sp + 0x1f8 ||

@@ -3,19 +3,19 @@
 #include "runtime/native_startup.hpp"
 
 namespace ps5::runtime::live_profile {
-inline void append_prim_update(std::vector<PlatformCall>& calls, uint64_t bias, uint64_t main_sp) {
-    const auto sp = main_sp - 0x6c8;
+inline void append_prim_update(std::vector<PlatformCall>& calls, uint64_t bias, uint64_t sp, bool topology) {
     const auto frame = sp + 0x1a8;
     const auto dcb = bias + 0x2d74368;
     const auto geometry = bias + 0x2d76fc0;
-    const auto resume = bias + 0x1d4b3;
+    const auto resume = bias + (topology ? 0x1c839 : 0x1d4b3);
 
     calls.push_back({Service::interpolant, user_trap + 178, bias + 0x321af, sp,
                      dcb, geometry, bias + 0x2d76fc8, bias + 0x22c70});
     calls.back().callers = PlatformCall::Callers{sp + 0x38, frame, bias + 0x267700, resume};
     calls.push_back({Service::prim, user_trap + 170, bias + 0x267700, sp + 0x40,
                      dcb, geometry, bias + 0x32160, bias + 0x22ce0});
-    calls.back().callers = PlatformCall::Callers{frame, sp + 0x1f8, resume, bias + 0x261637};
+    calls.back().callers = PlatformCall::Callers{frame, sp + (topology ? 0x1d8 : 0x1f8), resume,
+                                                 bias + (topology ? 0x26165a : 0x261637)};
 
     // The guest appends one stack-resident pair to the existing CX table.
     const PlatformCall::Callers callers{sp + 0x38, frame, bias + 0x267711, resume};

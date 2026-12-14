@@ -585,7 +585,6 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 pixel_list(true, 0x268802, true);
                                 append_post_pixel(frame, image.bias, main_sp);
                                 append_pixel_rebind(startup.main_call->rebind_calls, image.bias, main_sp);
-                                append_prim_update(startup.main_call->prim_update, image.bias, main_sp);
                                 const auto guard_sp = main_sp - 0x898;
                                 startup.main_call->update_calls = {
                                     {Service::guard_acquire, activate(Through::launch, 0x2253200, "3GPpjQdAMTw#D#E"),
@@ -641,15 +640,20 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                                    reserve_sp, dcb, image.bias + 0x24793, image.bias, image.bias + 0x23010});
                                 updates.push_back({Service::payload, user_trap + 182, image.bias + 0x247a0,
                                                    reserve_sp + 32, reserve_sp + 48, dcb, image.bias, image.bias + 0x27e00});
-                                const auto uc_sp = main_sp - 0x6c8;
                                 startup.main_call->uc_template = image.bias + 0x226ee18;
-                                for (bool add : {false, true}) {
-                                    PlatformCall site{add ? Service::uc_add : Service::uc_copy,
-                                        user_trap + (add ? 176 : 10), image.bias + (add ? 0x32622 : 0x32612),
-                                        uc_sp, 1, uc_sp + 0x170, image.bias + 0x2676ae, add ? image.bias + 0x27d30 : 0};
-                                    site.callers = PlatformCall::Callers{uc_sp + 0x38, uc_sp + 0x1a8,
-                                                                         site.length, image.bias + 0x1d4b3};
-                                    updates.push_back(site);
+                                startup.main_call->topology_bias = image.bias;
+                                for (bool topology : {false, true}) {
+                                    const auto uc_sp = main_sp - (topology ? 0x6a8 : 0x6c8);
+                                    auto& group = topology ? startup.main_call->topology_update : startup.main_call->prim_update;
+                                    append_prim_update(group, image.bias, uc_sp, topology);
+                                    for (bool add : {false, true}) {
+                                        PlatformCall site{add ? Service::uc_add : Service::uc_copy,
+                                            user_trap + (add ? 176 : 10), image.bias + (add ? 0x32622 : 0x32612),
+                                            uc_sp, 1, uc_sp + 0x170, image.bias + 0x2676ae, add ? image.bias + 0x27d30 : 0};
+                                        site.callers = PlatformCall::Callers{uc_sp + 0x38, uc_sp + 0x1a8,
+                                                                             site.length, group.front().callers->parent_resume};
+                                        updates.push_back(site);
+                                    }
                                 }
                                 const auto pair_sp = main_sp - 0x588;
                                 startup.main_call->context_return = image.bias + 0x261637;
