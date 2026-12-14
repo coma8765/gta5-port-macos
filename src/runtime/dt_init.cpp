@@ -3,6 +3,7 @@
 #include "services/random.hpp"
 #include "runtime/agc_flip.hpp"
 #include "runtime/agc_event.hpp"
+#include "runtime/agc_acquire.hpp"
 #include "runtime/agc_scratch.hpp"
 #include "runtime/agc_patch.hpp"
 #include "runtime/agc_relocate.hpp"
@@ -107,7 +108,7 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
     auto plt = ret + displacement(call);
     if (queue && (queue->service == Service::set_flip || queue->service == Service::sh_direct ||
                   queue->service == Service::pixel_direct || queue->service == Service::event_write ||
-                  queue->service == Service::scratch || queue->service == Service::scratch_patch ||
+                  queue->service == Service::acquire || queue->service == Service::scratch || queue->service == Service::scratch_patch ||
                   (queue->service >= Service::cx_indirect && queue->service <= Service::uc_add)))
         thunk = queue->options;
     if (queue && queue->service == Service::reset_queue) {
@@ -400,7 +401,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t update_voice{}, update_gain_sp{};
     struct RegisterList { uint64_t packet{}, table{}, count{}, pending{}; };
     RegisterList context{}, shader_list{}, config{};
-    uint64_t scratch_ready{}, relocated{};
+    uint64_t scratch_ready{}, relocated{}, acquire_label{};
+    bool global_pending = false;
     PatchOp next_patch = PatchOp::payload;
     uint64_t direct_packet{};
     uint32_t direct_offset{};
@@ -1447,11 +1449,24 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_scratch_patch");
                 return agc_patch(engine, args, op, relocated);
             })) return event;
-            if (op == PatchOp::release) relocated = 0;
-            else next_patch = op == PatchOp::payload ? PatchOp::write :
+            if (op == PatchOp::release) {
+                acquire_label = (relocated + 11) & ~uint64_t{7};
+                relocated = 0;
+            } else next_patch = op == PatchOp::payload ? PatchOp::write :
                               op == PatchOp::write ? PatchOp::wait : PatchOp::release;
             break;
         }
+        case Service::acquire:
+            if (!update_active || !run(acquire_binding, [&](const auto& args) {
+                if (!agc.initialized() || args.rdi != command_buffer || args.rdi != call.output ||
+                    (call.source ? !acquire_label : !global_pending) || !call.callers ||
+                    !call.callers->matches(args, [&](uint64_t a) { return stack_word(engine, a); }))
+                    throw std::runtime_error("invalid_acquire_caller");
+                return agc_acquire(engine, args, call.source ? acquire_label : 0);
+            })) return event;
+            acquire_label = 0;
+            global_pending = call.source != 0;
+            break;
         case Service::event_write:
             if (!update_active || !run(event_write_binding, [&](const auto& args) {
                 if (!agc.initialized() || args.rdi != command_buffer || args.rdi != call.output ||

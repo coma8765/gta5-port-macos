@@ -634,6 +634,17 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 patch(PatchOp::write, activate(Through::launch, 0x2252b48, "fPSCdQxgpSw#B#C"), 0x32cbc, 0x27ec0);
                                 patch(PatchOp::wait, activate(Through::launch, 0x2252d88, "3KDcnM3lrcU#B#C"), 0x32cc7, 0x27e30);
                                 patch(PatchOp::release, activate(Through::launch, 0x2252be8, "0fWWK5uG9rQ#B#C"), 0x32cd2, 0x27e70);
+                                const auto acquire = activate(Through::launch, 0x2252ea8, "57labkp+rSQ#B#C");
+                                PlatformCall label{Service::acquire, acquire, image.bias + 0x32cf8, builder - 0x498,
+                                                   dcb, 1, 0, image.bias + 0x23190};
+                                label.callers = PlatformCall::Callers{builder, builder + 0x80,
+                                                                      image.bias + 0x32a03, image.bias + 0x1cffe};
+                                updates.push_back(label);
+                                PlatformCall global{Service::acquire, acquire, image.bias + 0x32aa9, builder - 8,
+                                                    dcb, 0, 0, image.bias + 0x23190};
+                                global.callers = PlatformCall::Callers{builder + 0x80, builder + 0x100,
+                                                                       image.bias + 0x1cffe, image.bias + 0x261efd};
+                                updates.push_back(global);
                                 const auto copies = update_copy_sites(image.bias, main_sp);
                                 updates.insert(updates.end(), copies.begin(), copies.end());
                                 startup.main_call->stream_upload = PlatformCall{Service::copy, user_trap + 10,
