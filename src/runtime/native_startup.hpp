@@ -112,7 +112,7 @@ struct MainCall {
     struct StreamLayout { uint64_t root, pool_offset; };
     StreamLayout stream_layout{};
     std::optional<PlatformCall> stream_upload{};
-    std::vector<PlatformCall> rebind_calls{}, prim_update{}, topology_update{};
+    std::vector<PlatformCall> rebind_calls{}, prim_update{}, topology_update{}, nested_prim{}, nested_topology{};
     uint64_t topology_bias{};
     uint64_t viewport_template{}, uc_template{}, surface_template{};
     struct ContextPair { uint64_t id, wrapper, caller; bool byte; };
@@ -130,6 +130,13 @@ struct MainCall {
     std::optional<PlatformCall> gain{}, post_join_gain{}, nested_gain{}, nested_mixer{}, mixer_gain{}, master_gain{}, pitch{}, join{}, worker_sort{}, stack_sort{}, worker_delete{};
     bool (*unsigned_comparator)(cpu::Engine&, uint64_t, uint64_t, bool){};
 };
+
+inline const std::vector<PlatformCall>* select_primitive_group(const MainCall& main, uint64_t sp) {
+    for (const auto* group : {&main.prim_update, &main.topology_update, &main.nested_prim, &main.nested_topology})
+        if (group->size() == 4 && group->front().rsp == sp) return group;
+    return nullptr;
+}
+
 inline uint64_t first_decoder_entry(const SampleDecoder& decoder) { return decoder.entry; }
 
 MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);

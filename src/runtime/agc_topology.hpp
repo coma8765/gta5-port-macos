@@ -1,5 +1,6 @@
 #pragma once
 #include "ps5/cpu.hpp"
+#include "runtime/agc_pair.hpp"
 
 #include <array>
 #include <bit>
@@ -7,9 +8,10 @@
 namespace ps5::runtime {
 // Use the UC copy's stack pointer as the common anchor. The inner frames
 // change during interpolation and primitive setup, but these callers remain.
-inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t bias) {
+inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t bias,
+                           const NestedContext* nested = nullptr, const NestedSurface* surface = nullptr) {
     static_assert(std::endian::native == std::endian::little);
-    if (!sp || sp > UINT64_MAX - 0x28f || bias > UINT64_MAX - 0x2d74368 - 0x41c - 3 ||
+    if (bool(nested) != bool(surface) || !sp || sp > UINT64_MAX - 0x2a8 || bias > UINT64_MAX - 0x2d74368 - 0x41c - 3 ||
         dcb != bias + 0x2d74368) return false;
     auto read = [&](uint64_t address, auto& value) {
         return engine.memory().read(address, {reinterpret_cast<uint8_t*>(&value), sizeof(value)}) ==
@@ -20,20 +22,31 @@ inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint6
         return read(sp + offset, words) && words[0] == sp + parent && words[1] == bias + resume;
     };
     if (!frame(0x1a8, 0x1d8, 0x1c839) || !frame(0x1d8, 0x208, 0x26165a)) return false;
-    if (!frame(0x208, 0x278, 0x2621e1)) {
+    if (nested) {
+        uint64_t target{}, selected{};
+        if (!surface || nested->sp != sp + 0x120 || surface->sp != sp + 0x110 ||
+            !nested->state || !nested->resume || !surface->parent_resume ||
+            !surface->storage || surface->storage > UINT64_MAX - 0xdf7 ||
+            !read(surface->storage + 0xdf0, selected) || selected != nested->state ||
+            !read(sp + 0x220, target) || !target || target != surface->target ||
+            !frame(0x208, 0x238, nested->resume - bias) ||
+            !frame(0x238, 0x2a8, surface->parent_resume - bias)) return false;
+    } else if (!frame(0x208, 0x278, 0x2621e1)) {
         // The second bind is qualified only for the path that skipped the optional draw.
         uint64_t input{};
         if (!frame(0x208, 0x278, 0x2622b2) || !read(sp + 0x288, input) || input) return false;
     }
-    // The outer caller passes constant index 0x26. Selector zero chooses
+    // Both callers use their own selector slot. Selector zero chooses
     // topology four, which the guest stores before writing the UC pair.
-    constexpr uint64_t selector_offset = 0x948 + 0x26 * 32;
+    const uint32_t expected = nested ? 0x25 : 0x26;
+    const uint64_t selector_offset = 0x948 + expected * 32;
     uint64_t saved_dcb{}, state{}, outer_state{};
     uint32_t index{}, selector{}, saved_selector{}, topology{};
     return read(sp + 0x1c8, saved_dcb) && saved_dcb == dcb &&
-           read(sp + 0x1f4, index) && index == 0x26 &&
+           read(sp + 0x1f4, index) && index == expected &&
            read(sp + 0x1f8, state) && state && state <= UINT64_MAX - selector_offset - 3 &&
-           read(sp + 0x258, outer_state) && outer_state == state &&
+           (!nested || state == surface->storage) &&
+           read(sp + (nested ? 0x228 : 0x258), outer_state) && outer_state == state &&
            read(state + selector_offset, selector) && selector == 0 &&
            read(sp + 0x1d4, saved_selector) && saved_selector == selector &&
            read(dcb + 0x41c, topology) && topology == 4;

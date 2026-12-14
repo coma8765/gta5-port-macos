@@ -441,9 +441,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     bool wide_pixel{};
     uint32_t direct_offset{};
     const MainCall::SurfacePass* surface_pass{};
-    bool topology_step = false;
+    // A primitive bind spans four verified returns. Select its caller
+    // once, since the second service runs at a different stack depth.
+    const std::vector<PlatformCall>* prim_group{};
     size_t prim_index{};
     uint64_t prim_pair{};
+    auto topology_owner = [&](uint64_t sp, bool nested) {
+        if (nested)
+            return !surface_pass && valid_topology(engine, sp, command_buffer, main.topology_bias,
+                                                    &main.nested_context, &main.nested_surface);
+        return surface_pass && stack_word(engine, sp + 0x210) == surface_pass->state_return &&
+               valid_topology(engine, sp, command_buffer, main.topology_bias);
+    };
     PixelRebind rebind;
     ShaderBind primitive_bind{2}, pixel_bind{1};
     auto sample = main.sample_upload.begin();
@@ -698,21 +707,23 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 next->source = r.rdi;
             } else if (update_active && main.prim_update.size() == 4 && joined_workers == parked.size() &&
                        lookup == main.launch_calls.end() && (prim_index || ret == main.prim_update.front().return_pc)) {
-                if (!prim_index) topology_step = main.topology_update.size() == 4 &&
-                                                 event.exit.state.rsp == main.topology_update.front().rsp;
-                const auto& group = topology_step ? main.topology_update : main.prim_update;
-                const auto& op = group[prim_index];
-                const auto sp = group.front().rsp;
+                if (!prim_index) prim_group = select_primitive_group(main, event.exit.state.rsp);
+                if (!prim_group) return event;
+                const auto& op = (*prim_group)[prim_index];
+                const auto sp = prim_group->front().rsp;
                 if (ret != op.return_pc || event.exit.state.rsp != op.rsp || !op.callers ||
                     !op.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
-                    command_buffer != group.front().output) return event;
-                if (topology_step) {
-                    if (!surface_pass || stack_word(engine, sp + 0x210) != surface_pass->state_return ||
-                        !valid_topology(engine, sp, command_buffer, main.topology_bias)) return event;
+                    command_buffer != prim_group->front().output) return event;
+                if (prim_group == &main.topology_update || prim_group == &main.nested_topology) {
+                    if (!topology_owner(sp, prim_group == &main.nested_topology)) return event;
                 } else if (stack_word(engine, sp + 0x1a8) != sp + 0x1f8 ||
                            stack_word(engine, sp + 0x200) != main.context_return ||
                            stack_word(engine, sp + 0x1d0) != command_buffer)
                     return event;
+                if (prim_group == &main.nested_prim &&
+                    (surface_pass || sp > UINT64_MAX - 0x140 ||
+                     !main.nested_context.matches(sp + 0x140, main.nested_surface, command_buffer,
+                        [&](uint64_t a) { return stack_word(engine, a); }))) return event;
                 next = op;
                 prim_step = true;
             } else if (auto bind = std::ranges::find_if(main.rebind_calls, [&](const auto& site) {
@@ -1797,12 +1808,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (call.output != 1 || !prim_pair || stack_word(engine, call.source) != prim_pair ||
                         (add && stack_word(engine, dst) != prim_pair))
                         throw std::runtime_error("invalid_primitive_pair");
-                } else if (config_pair && !main.topology_update.empty() && sp == main.topology_update.front().rsp) {
-                    if (call.output != 1 || !surface_pass || stack_word(engine, sp + 0x210) != surface_pass->state_return ||
-                        !valid_topology(engine, sp, command_buffer, main.topology_bias) ||
+                } else if (config_pair && ((!main.topology_update.empty() && sp == main.topology_update.front().rsp) ||
+                                           (!main.nested_topology.empty() && sp == main.nested_topology.front().rsp))) {
+                    const bool nested = !main.nested_topology.empty() && sp == main.nested_topology.front().rsp;
+                    if (call.output != 1 || !topology_owner(sp, nested) ||
                         !valid_uc_pair(engine, main.uc_template, command_buffer + 0x41c, call.source, dst, add))
                         throw std::runtime_error("invalid_topology_pair");
                 } else if (config_pair) {
+                    if (!main.nested_prim.empty() && sp == main.nested_prim.front().rsp &&
+                        (surface_pass || sp > UINT64_MAX - 0x140 ||
+                         !main.nested_context.matches(sp + 0x140, main.nested_surface, command_buffer,
+                            [&](uint64_t a) { return stack_word(engine, a); })))
+                        throw std::runtime_error("invalid_nested_config");
                     const auto state = stack_word(engine, sp + 0x1e0);
                     if (call.output != 1 || stack_word(engine, sp + 0x1a8) != sp + 0x1f8 ||
                         stack_word(engine, sp + 0x200) != main.context_return ||
@@ -2077,7 +2094,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 update_gain_sp = call.rsp;
             }
             if (rebind_step) rebind.advance(rebind_site);
-            if (prim_step && ++prim_index == main.prim_update.size()) {
+            if (prim_step && ++prim_index == prim_group->size()) {
+                prim_group = nullptr;
                 prim_index = 0;
                 prim_pair = 0;
             }

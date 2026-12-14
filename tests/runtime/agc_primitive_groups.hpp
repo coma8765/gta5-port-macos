@@ -1,0 +1,52 @@
+#pragma once
+#include "prim_update.hpp"
+#include <map>
+
+inline void test_primitive_groups() {
+    using namespace ps5::runtime;
+    constexpr uint64_t bias = 0x800000, frame = 0x100000;
+    MainCall main{};
+    live_profile::append_prim_update(main.prim_update, bias, frame - 0x6c8, false);
+    live_profile::append_prim_update(main.topology_update, bias, frame - 0x6a8, true);
+    live_profile::append_prim_update(main.nested_prim, bias, frame - 0x6f8, false);
+
+    live_profile::append_prim_update(main.nested_topology, bias, frame - 0x6d8, true);
+    for (const auto* group : {&main.prim_update, &main.topology_update, &main.nested_prim, &main.nested_topology}) {
+        const auto sp = group->front().rsp;
+        if (select_primitive_group(main, sp) != group)
+            throw std::runtime_error("unrecognized primitive group");
+        if (select_primitive_group(main, sp + 8))
+            throw std::runtime_error("misaligned primitive group accepted");
+    }
+    constexpr uint64_t sp = frame - 0x6f8;
+    constexpr std::array sequence{Service::interpolant, Service::prim, Service::cx_copy, Service::cx_add};
+    for (size_t i = 0; i < sequence.size(); ++i) {
+        const auto& nested = main.nested_prim[i];
+        const auto& regular = main.prim_update[i];
+        if (nested.service != sequence[i] || nested.rsp != sp + (i == 1 ? 0x40 : 0) ||
+            nested.return_pc != regular.return_pc || nested.trap_pc != regular.trap_pc ||
+            nested.output != regular.output || !nested.callers || !regular.callers ||
+            (i >= 2 && nested.source != sp + 0x168))
+            throw std::runtime_error("wrong nested primitive site");
+
+        const auto rbp = sp + (i == 1 ? 0x1a8 : 0x38);
+        const auto parent = sp + (i == 1 ? 0x1f8 : 0x1a8);
+        const auto resume = bias + (i == 0 ? 0x267700 : i == 1 ? 0x1d4b3 : 0x267711);
+        const auto outer = bias + (i == 1 ? 0x261637 : 0x1d4b3);
+        std::map<uint64_t, uint64_t> saved{{rbp, parent}, {rbp + 8, resume}, {parent + 8, outer}};
+        auto matches = [&](const auto& call) {
+            return call.callers->matches(ps5::cpu::Registers{.rbp = rbp},
+                                         [&](uint64_t address) { return saved.at(address); });
+        };
+        if (!matches(nested) || matches(regular) || matches(main.topology_update[i]))
+            throw std::runtime_error("crossed primitive frame");
+        for (auto& entry : saved) {
+            ++entry.second;
+            if (matches(nested)) throw std::runtime_error("changed primitive caller");
+            --entry.second;
+        }
+    }
+    main.nested_prim.pop_back();
+    if (select_primitive_group(main, sp))
+        throw std::runtime_error("partial nested primitive group accepted");
+}

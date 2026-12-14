@@ -663,9 +663,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 }
                                 startup.main_call->uc_template = image.bias + 0x226ee18;
                                 startup.main_call->topology_bias = image.bias;
-                                for (bool topology : {false, true}) {
-                                    const auto uc_sp = main_sp - (topology ? 0x6a8 : 0x6c8);
-                                    auto& group = topology ? startup.main_call->topology_update : startup.main_call->prim_update;
+                                auto primitive_sites = [&](auto& group, uint64_t uc_sp, bool topology) {
                                     append_prim_update(group, image.bias, uc_sp, topology);
                                     for (bool add : {false, true}) {
                                         PlatformCall site{add ? Service::uc_add : Service::uc_copy,
@@ -675,7 +673,11 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                                                              site.length, group.front().callers->parent_resume};
                                         updates.push_back(site);
                                     }
-                                }
+                                };
+                                primitive_sites(startup.main_call->prim_update, main_sp - 0x6c8, false);
+                                primitive_sites(startup.main_call->topology_update, main_sp - 0x6a8, true);
+                                primitive_sites(startup.main_call->nested_prim, main_sp - 0x6f8, false);
+                                primitive_sites(startup.main_call->nested_topology, main_sp - 0x6d8, true);
                                 startup.main_call->nested_context = {
                                     main_sp - 0x5b8, image.bias + 0x261d95, image.bias + 0x2d773b0};
                                 startup.main_call->context_return = image.bias + 0x261637;
