@@ -6,6 +6,7 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <cmath>
 #include <map>
 #include <optional>
 #include <set>
@@ -365,6 +366,24 @@ public:
         return 0;
     }
 
+    uint32_t sampler_gain(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, uint64_t count) {
+        if (count != 1 || checked_sampler(memory, handle) != SamplerStage::ready)
+            throw std::runtime_error("invalid_ngs2_sampler_sequence");
+        const auto record = sampler_command<std::array<uint32_t, 4>>(memory, command);
+        const float gain = std::bit_cast<float>(record[2]);
+        if (record[0] != 6 || record[1] != 0x100 || !std::isfinite(gain) || gain < 0 || gain > 1)
+            throw std::runtime_error("unsupported_ngs2_voice_command");
+        checked_submixer(memory, voice_destination(handle));
+        gains_.insert_or_assign(handle, gain);
+        return 0;
+    }
+
+    float gain(uint64_t handle) const {
+        if (!sampler_ready(handle)) throw std::runtime_error("invalid_ngs2_sampler_sequence");
+        auto it = gains_.find(handle);
+        return it == gains_.end() ? 1.0f : it->second;
+    }
+
     bool sampler_ready(uint64_t handle) const {
         const auto* rack = lookup_rack(sampler_handle);
         return rack && handle >= rack->first_voice && handle - rack->first_voice < rack->voices &&
@@ -374,6 +393,7 @@ public:
 private:
     enum class SamplerStage : uint8_t { empty, configured, matrix, patched, ready };
     std::array<SamplerStage, sampler_voices> samplers_{};
+    std::map<uint64_t, float> gains_;
 
     template<class T> static T sampler_command(cpu::GuestMemory& memory, uint64_t command) {
         std::array<uint8_t, sizeof(T)> bytes{};

@@ -489,6 +489,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->remainder = PlatformCall{Service::fmodf,
                                     activate(Through::launch, 0x2252828, "88Vv-AzHVj8#D#E"),
                                     image.bias + 0x19bc56, inner_frame - 184, 0};
+                                startup.main_call->gain = PlatformCall{Service::sampler_gain,
+                                    user_trap + 30, image.bias + 0x184be, inner_frame - 200,
+                                    inner_frame - 168, image.bias + 0x1794a, 1};
                                 startup.main_call->sampler_depths = {0, 32, 128};
                                 startup.main_call->sampler_setup = {
                                     {Service::voice_handle, user_trap + 26, image.bias + 0x176b2,

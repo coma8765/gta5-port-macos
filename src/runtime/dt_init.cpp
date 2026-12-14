@@ -384,6 +384,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     next->output -= sampler_depth;
                     next->source += sampler_index;
                 }
+            } else if (main.gain && ret == main.gain->return_pc && event.exit.state.rsp == main.gain->rsp &&
+                       stack_word(engine, main.gain->rsp + 64) == main.gain->source) {
+                next = *main.gain;
             } else if (main.remainder && ret == main.remainder->return_pc &&
                        event.exit.state.rsp == main.remainder->rsp) {
                 next = *main.remainder;
@@ -656,6 +659,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return ngs2.voice_control(engine.memory(), args.rdi, args.rsi);
             })) return event;
             ++configured;
+            break;
+        case Service::sampler_gain:
+            if (!run(services::ngs2_voice_run_binding, [&](const auto& args) {
+                if (args.rsi != call.output || args.rdx != call.length ||
+                    stack_word(engine, args.rsp + 24) != args.rdi)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.sampler_gain(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
             break;
         case Service::voice_run:
             if (!run(services::ngs2_voice_run_binding, [&](const auto& args) {
@@ -1014,6 +1025,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 sampler = main.sampler_setup.begin();
                 ++sampler_index;
             }
+            ++platform_calls;
+        } else if (call.service == Service::sampler_gain) {
             ++platform_calls;
         } else if (launch_step) {
             if (call.service == Service::direct_allocate) cpu_physical = stack_word(engine, call.output);

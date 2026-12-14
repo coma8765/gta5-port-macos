@@ -345,6 +345,17 @@ void create_checks() {
     corrupt(unity, 12, set_volume);
     check(!system.sampler_ready(0x1000) && !set_volume() && system.sampler_ready(0x1000));
     fails("invalid_ngs2_sampler_sequence", set_volume);
+    check(system.gain(0x1000) == 1);
+    auto update = [&] { return system.sampler_gain(mem, 0x1000, unity, 1); };
+    put(unity + 8, 0x3f000000);
+    check(!update() && system.gain(0x1000) == 0.5f);
+    for (auto invalid : {0x7fc00000u, 0xbf800000u, 0x40000000u}) {
+        put(unity + 8, invalid);
+        fails("unsupported_ngs2_voice_command", update);
+        check(system.gain(0x1000) == 0.5f);
+    }
+    put(unity + 8, uint64_t{0xcccc} << 32 | 0x3f800000);
+    fails("invalid_ngs2_sampler_sequence", [&] { system.sampler_gain(mem, 0x1001, unity, 1); });
     check(!system.voice_playing(0x1000) && !system.sampler_ready(0x1001));
     put(pcm + 8, uint64_t{3} << 32 | 0x12);
     fails("unsupported_ngs2_voice_command", [&] { system.sampler_control(mem, 0x10ff, pcm); });
