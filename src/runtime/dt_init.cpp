@@ -426,6 +426,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t update_voice{}, update_gain_sp{};
     struct RegisterList { uint64_t packet{}, table{}, count{}, pending{}; };
     PendingUcPair uc_pair;
+    PendingContextPair cx_pair;
     RegisterList context{}, shader_list{}, config{};
     SyncBuilder sync_builder;
     uint64_t scratch_ready{}, relocated{}, acquire_label{};
@@ -815,6 +816,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (prim_index && !prim_step) return event;
         if (update_active && config.pending && call.service != Service::uc_add) return event;
         if (acquire_builder && call.service != Service::acquire) return event;
+        if (cx_pair.pending() && (frame_step || rebind_step || prim_step ||
+            call.service != Service::cx_add || call.output != 1)) return event;
         if (direct_outer && (frame_step || call.service != Service::payload)) return event;
 
         if (!returned_user_service) throw std::runtime_error("invalid_platform_setup");
@@ -1759,6 +1762,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::uc_add: {
             if (!agc.initialized() || stack_word(engine, call.rsp + 64) != call.length)
                 throw std::runtime_error("invalid_register_caller");
+            const bool context_pair = !frame_step && !rebind_step && !prim_step && call.output == 1 &&
+                                      (call.service == Service::cx_copy || call.service == Service::cx_add);
             if (!frame_step && !rebind_step) {
                 const bool config_pair = call.service == Service::uc_copy || call.service == Service::uc_add;
                 const auto& list = config_pair ? config : context;
@@ -1868,6 +1873,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         args.rdx != pending * 8 || args.rsi != source)
                         throw std::runtime_error("invalid_register_copy");
                     const auto result = services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+                    if (context_pair) cx_pair.copied(args.rsp, call.length, source, stack_word(engine, source));
                     if (uc && !frame_step) uc_pair.copied(args.rsp, source, stack_word(engine, source));
                     return result;
                 })) return event;
@@ -1875,7 +1881,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 indirect::verify_list(engine, packet, header, table, count);
                 if (args.rdi != packet || args.rsi != pending)
                     throw std::runtime_error("invalid_register_count");
-                const auto status = uc && !frame_step
+                const auto status = context_pair
+                    ? cx_pair.add(engine, args, call.length, call.source, stack_word(engine, call.source))
+                    : uc && !frame_step
                     ? uc_pair.add(engine, args, call.source, stack_word(engine, call.source))
                     : (cx ? agc_cx_add : uc ? agc_uc_add : agc_sh_add)(engine, args);
                 count += pending;

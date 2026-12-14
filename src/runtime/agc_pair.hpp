@@ -1,11 +1,37 @@
 #pragma once
 #include "ps5/cpu.hpp"
+#include "runtime/agc_indirect.hpp"
 #include "runtime/agc_viewport.hpp"
 
 #include <array>
 #include <span>
 
 namespace ps5::runtime {
+// Both context wrappers can reuse the same stack record. Match the
+// producer and the exact copied bytes before publishing a new list count.
+class PendingContextPair {
+    uint64_t frame{}, wrapper{}, source{}, pair{};
+public:
+    bool pending() const { return frame != 0; }
+
+    void copied(uint64_t sp, uint64_t caller, uint64_t address, uint64_t word) {
+        if (pending() || !sp || !caller || !address) throw std::runtime_error("invalid_context_copy");
+        frame = sp;
+        wrapper = caller;
+        source = address;
+        pair = word;
+    }
+
+    uint64_t add(cpu::Engine& engine, const cpu::Registers& args, uint64_t caller,
+                 uint64_t address, uint64_t word) {
+        if (!pending() || args.rsp != frame || caller != wrapper || address != source ||
+            word != pair || args.rsi != 1) throw std::runtime_error("invalid_context_add");
+        const auto result = agc_cx_add(engine, args);
+        *this = {};
+        return result;
+    }
+};
+
 struct NestedContext {
     uint64_t sp{}, resume{}, state{};
 
