@@ -590,18 +590,27 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 activate(Through::launch, 0x22531e8, "Q4rRL34CEeE#D#E");
                                 activate(Through::launch, 0x22531e0, "-P6FNMzk2Kc#D#E");
                                 auto& updates = startup.main_call->update_calls;
+                                const auto copies = update_copy_sites(image.bias, main_sp);
+                                updates.insert(updates.end(), copies.begin(), copies.end());
                                 const auto vibration_sp = main_sp - 0x3f8;
                                 updates.push_back({Service::pad_vibration, activate(Through::launch, 0x22528c8, "yFVnOdGxvZY#M#N"),
                                                    image.bias + 0x197eb, vibration_sp, vibration_sp + 30});
-                                const auto port_sp = main_sp - 0x428;
-                                updates.push_back({Service::port_info, activate(Through::launch, 0x2252810, "WCayTgob7-o#G#H"),
-                                                   image.bias + 0x179b7, port_sp, port_sp + 40, image.bias + 0x2271ce8});
+                                const auto port = activate(Through::launch, 0x2252810, "WCayTgob7-o#G#H");
+                                for (const auto depth : {0x428, 0x558}) {
+                                    const auto sp = main_sp - depth;
+                                    updates.push_back({Service::port_info, port, image.bias + 0x179b7,
+                                                       sp, sp + 40, image.bias + 0x2271ce8});
+                                }
                                 updates.push_back({Service::random, random, image.bias + 0xfe577,
                                                    guard_sp - 48, guard_sp - 8});
                                 updates.push_back({Service::random, random, image.bias + 0xfe2c2,
                                                    guard_sp - 32, guard_sp - 8});
 
-                                for (const auto depth : {0x448, 0x848}) {
+                                const auto mix_sp = main_sp - 0x408;
+                                startup.main_call->update_gains.push_back({Service::mixer_gain, user_trap + 30,
+                                    image.bias + 0x184be, mix_sp, mix_sp + 32, image.bias + 0x17aef, 1,
+                                    services::Ngs2::submixer_id + 2});
+                                for (const auto depth : {0x448, 0x578, 0x5b8, 0x848}) {
                                     const auto sp = main_sp - depth;
                                     startup.main_call->update_gains.push_back({Service::sampler_gain, user_trap + 30,
                                         image.bias + 0x184be, sp, sp + 32, image.bias + 0x1794a, 1});
@@ -712,6 +721,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     user_trap + 28, image.bias + 0x188cc, inner_frame - 136,
                                     inner_frame - 104};
                                 startup.main_call->sampler_depths = {0, 32, 64, 128};
+                                startup.main_call->update_sampler_depths = {0x230, 0x2b0};
                                 startup.main_call->sampler_setup = {
                                     {Service::voice_handle, user_trap + 26, image.bias + 0x176b2,
                                      inner_frame - 56, image.bias + 0x2271ce8, 0, services::Ngs2::sampler_handle},

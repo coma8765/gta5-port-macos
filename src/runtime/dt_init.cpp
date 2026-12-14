@@ -576,12 +576,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (sampler_index >= services::Ngs2::sampler_voices || r.rsp > sampler->rsp) return event;
                 // Select the stack layout at voice lookup and retain it
                 // through both command records and both control records.
-                if (sampler == main.sampler_setup.begin()) {
-                    sampler_depth = sampler->rsp - r.rsp;
-                    if (std::ranges::find(main.sampler_depths, sampler_depth) == main.sampler_depths.end())
-                        return event;
-                }
-                if (sampler->rsp - r.rsp != sampler_depth) return event;
+                if (sampler == main.sampler_setup.begin()) sampler_depth = sampler->rsp - r.rsp;
+                const auto& depths = update_active ? main.update_sampler_depths : main.sampler_depths;
+                if (sampler->rsp - r.rsp != sampler_depth ||
+                    std::ranges::find(depths, sampler_depth) == depths.end()) return event;
                 sampler_step = true;
                 next = *sampler;
                 next->rsp = r.rsp;
@@ -623,16 +621,23 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     r.rdi - next->source >= next->length || stack_word(engine, r.rsp + 24) != r.rdi ||
                     stack_word(engine, r.rsi) != 0x3000000400000010ull) return event;
                 next->source = r.rdi;
-            } else if (auto callback = std::ranges::find(main.update_calls, ret, &PlatformCall::return_pc);
-                       callback != main.update_calls.end() && joined_workers == parked.size() &&
-                       update_active && lookup == main.launch_calls.end() && event.exit.state.rsp == callback->rsp) {
+            } else if (auto callback = std::ranges::find_if(main.update_calls, [&](const auto& site) {
+                           return site.return_pc == ret && (site.service == Service::copy || site.rsp == event.exit.state.rsp);
+                       }); callback != main.update_calls.end() && joined_workers == parked.size() &&
+                       update_active && lookup == main.launch_calls.end()) {
+                if (callback->service == Service::copy &&
+                    !matches_update_copy(*callback, event.exit.state, *main.continuation, heap))
+                    return event;
                 next = *callback;
             } else if (auto gain = std::ranges::find(main.update_gains, event.exit.state.rsp, &PlatformCall::rsp);
                        gain != main.update_gains.end() && joined_workers == parked.size() &&
                        update_active && lookup == main.launch_calls.end() &&
                        matches_nested_gain(*gain, event.exit, ret, engine.memory(),
-                                           [&](uint64_t voice) { return ngs2.sampler_ready(voice); })) {
-                gain_step = true;
+                                           [&](uint64_t voice) {
+                                               return gain->service == Service::mixer_gain
+                                                   ? voice == gain->options : ngs2.sampler_ready(voice);
+                                           })) {
+                gain_step = gain->service == Service::sampler_gain;
                 next = *gain;
             } else if (main.nested_gain && joined_workers == parked.size() &&
                        matches_nested_gain(*main.nested_gain, event.exit, ret, engine.memory(),
