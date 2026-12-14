@@ -91,6 +91,9 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         result.main_services = session.main_returns();
         result.continued_libc_calls = session.continued_libc_calls();
         result.verified_releases = session.verified_releases();
+        result.continued_texture_calls = session.continued_texture_calls();
+        result.continued_texture_rows = session.continued_texture_rows();
+        result.continued_texture_uploads = session.continued_texture_uploads();
         result.extra_fills = session.extra_fills();
         result.dt_init_entered = session.dt_init_entered();
         result.dt_init_returned = session.dt_init_returned();

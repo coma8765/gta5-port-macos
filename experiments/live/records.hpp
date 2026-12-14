@@ -40,6 +40,18 @@ inline PlatformCall decoder_fill_run(uint64_t bias, uint64_t frame) {
             frame - 8768, 15, 318, 138};
 }
 
+inline TextureSites texture_sites(uint64_t bias, uint64_t frame) {
+    return {
+        {Service::direct_allocate, user_trap + 76, bias + 0x1a105, frame - 360, frame - 280, 65536, texture_size},
+        {Service::direct_label, user_trap + 78, bias + 0x1a14f, frame - 360, frame - 272, bias + 0x21f1df1, 32},
+        {Service::direct_map, user_trap + 80, bias + 0x1a173, frame - 360, frame - 288, 65536, texture_size, frame - 272},
+        {Service::fill, service_base + 2, bias + 0x47fb3, frame - 1608, frame - 1112, 0, 848},
+        {Service::copy, user_trap + 10, bias + 0x1ce0f, frame - 216, 0},
+        {Service::deallocate, free_trap, bias + 0x168995, frame - 56, 0},
+        frame - 192
+    };
+}
+
 inline PlatformCall allocator_site(uint64_t bias, uint64_t rsp, uint64_t size) {
     return {Service::callback_allocate, allocation_trap, bias + 0x100d60, rsp,
             bias + 0x2d77938, bias + 0x2272580, size, bias + 0x2252620};
@@ -446,23 +458,21 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
         if (through >= Through::texture_layout)
             calls.push_back({Service::fill, service_base + 2, bias + 0x47fb3, frame - 1656,
                              frame - 1280, 0, 848});
-        if (through >= Through::texture_map) {
-            calls.push_back({Service::direct_allocate, user_trap + 76, bias + 0x1a105, frame - 360,
-                             frame - 280, 65536, texture_size});
-            calls.push_back({Service::direct_label, user_trap + 78, bias + 0x1a14f, frame - 360,
-                             frame - 272, bias + 0x21f1df1, 32});
-            calls.push_back({Service::direct_map, user_trap + 80, bias + 0x1a173, frame - 360,
-                             frame - 288, 65536, texture_size, frame - 272});
-            calls.push_back({Service::fill, service_base + 2, bias + 0x47fb3,
-                             frame - 1608, frame - 1112, 0, 848});
-        }
+        const auto sites = texture_sites(bias, frame);
+        if (through >= Through::texture_map)
+            calls.insert(calls.end(), {sites.allocate, sites.label, sites.map, sites.clear});
         if (through >= Through::texture_upload) {
-            for (uint64_t y = 0; y < 540; ++y)
-                calls.push_back({Service::copy, user_trap + 10, bias + 0x1ce0f, frame - 216,
-                                 texture_address + y * texture_pitch, pixel_address + y * 3200, 3200});
+            auto copy = sites.copy;
+            copy.length = 3200;
+            for (uint64_t y = 0; y < 540; ++y) {
+                copy.output = texture_address + y * texture_pitch;
+                copy.source = pixel_address + y * copy.length;
+                calls.push_back(copy);
+            }
         }
         if (through == Through::launch) {
-            calls.push_back({Service::deallocate, free_trap, bias + 0x168995, frame - 56, pixel_address});
+            calls.push_back(sites.release);
+            calls.back().output = pixel_address;
             calls.back().before_free = verify_texture_release;
             calls.push_back({Service::allocate, allocation_trap, bias + 0x58dd, frame - 344,
                              0, 0, 565184});
