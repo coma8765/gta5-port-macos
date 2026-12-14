@@ -468,6 +468,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::deallocate:
             if (!run(services::free_binding, [&](const auto& args) {
                 if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                if (call.before_free &&
+                    (last_allocation != args.rdi || !heap.contains(args.rdi, allocation_size) ||
+                     !call.before_free(engine, args.rdi, allocation_size)))
+                    throw std::runtime_error("invalid_release_source");
                 heap.free(args.rdi);
                 return args.rax;
             })) return event;

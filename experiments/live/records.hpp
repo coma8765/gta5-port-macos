@@ -31,6 +31,8 @@ inline constexpr uint64_t texture_address = input_address + 65536;
 inline constexpr uint64_t texture_pitch = 832 * 4;
 inline constexpr uint64_t texture_size = 28 * 65536;
 
+inline bool verify_texture_release(cpu::Engine&, uint64_t pointer, uint64_t size);
+
 inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t bias,
                     uint64_t frame, auto activate) {
     const auto save = bias + 0x2d77670;
@@ -446,6 +448,10 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
                 calls.push_back({Service::copy, user_trap + 10, bias + 0x1ce0f, frame - 216,
                                  texture_address + y * texture_pitch, pixel_address + y * 3200, 3200});
         }
+        if (through == Through::launch) {
+            calls.push_back({Service::deallocate, free_trap, bias + 0x168995, frame - 56, pixel_address});
+            calls.back().before_free = verify_texture_release;
+        }
     }
 }
 
@@ -474,6 +480,11 @@ inline bool verify_texture_rows(cpu::GuestMemory& memory) {
             actual != expected) return false;
     }
     return true;
+}
+
+inline bool verify_texture_release(cpu::Engine& engine, uint64_t pointer, uint64_t size) {
+    return pointer == pixel_address && size == 540 * 3200 &&
+           engine.gpu_readable(texture_address, texture_size) && verify_texture_rows(engine.memory());
 }
 
 inline bool verify_records(cpu::Engine& engine, const Result& result, Through through,
@@ -569,6 +580,10 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::launch:
+        // Never compare against freed heap bytes. An unqualified next trap
+        // remains diagnostic, even after the upload and release returned.
+        return false;
     case Through::texture_upload: {
         if (!next("libc.prx", "tIhsqj0qsFE#D#E", 0x2252698, 0x168995, frame - 56) ||
             r.rdi != pixel_address || result.allocation != pixel_address ||

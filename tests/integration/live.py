@@ -91,6 +91,7 @@ DEFERRED = {
     "--prepare-texture-layout": 342,
     "--prepare-texture-map": 342,
     "--prepare-texture-upload": 342,
+    "--prepare-launch": 342,
 }
 
 
@@ -127,6 +128,7 @@ else:
         path.write_bytes(b"unrecognized")
         prepare(path, False)
         prepare(path, False, "--prepare-atexit")
+        prepare(path, False, "--prepare-launch")
         if subprocess.run([sys.argv[1], path], timeout=5).returncode != 2:
             raise ValueError("missing mode accepted")
         capture = path.with_suffix(".ps5s")

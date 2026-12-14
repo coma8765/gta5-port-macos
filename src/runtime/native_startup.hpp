@@ -49,6 +49,8 @@ struct PlatformCall {
     uint64_t source{}, length{}, options{};
     // Opt-in only after the service and its guest RET have been verified.
     unsigned batch_after_return{};
+    // Optional live profile invariant checked while the allocation is still owned.
+    bool (*before_free)(cpu::Engine&, uint64_t pointer, uint64_t size){};
 };
 struct MainCall {
     uint64_t address, return_pc;

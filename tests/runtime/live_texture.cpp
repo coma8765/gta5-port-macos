@@ -72,12 +72,20 @@ void upload() {
         engine->write(texture_address + y * 3328, pixels);
     }
     check(verify_texture_rows(memory), "valid upload");
+    constexpr auto size = 540 * 3200;
+    auto release = [&] { return verify_texture_release(*engine, pixel_address, size); };
+    check(!release(), "release without GPU visibility");
+    engine->protect_data(texture_address, texture_size, 6);
+    check(!verify_texture_release(*engine, pixel_address + 16, size), "wrong allocation");
+    check(!verify_texture_release(*engine, pixel_address, size - 1), "short allocation");
+    check(release(), "valid release");
     const auto last = texture_address + 539 * 3328;
     engine->write(last + 3199, std::array<uint8_t, 1>{uint8_t(pixels.back() ^ 1)});
     check(!verify_texture_rows(memory), "last pixel byte mismatch");
     engine->write(last + 3199, std::array<uint8_t, 1>{pixels.back()});
     engine->write(last + 3327, std::array<uint8_t, 1>{1});
     check(!verify_texture_rows(memory), "last padding byte mismatch");
+    check(!release(), "release with corrupt padding");
     engine->write(last + 3327, std::array<uint8_t, 1>{0});
     check(verify_texture_rows(memory), "restored upload");
 
@@ -99,6 +107,19 @@ void upload() {
     FailedRead unreadable_texture(memory, last);
     check(!verify_texture_rows(unreadable_source), "ignored source read failure");
     check(!verify_texture_rows(unreadable_texture), "ignored destination read failure");
+
+    services::Heap heap;
+    heap.malloc(pixel_address - services::Heap::base);
+    const auto source = heap.malloc(size);
+    check(source == pixel_address && release(), "owned upload source");
+    heap.free(source);
+    check(!heap.contains(source, 1), "source still owned");
+    check(heap.malloc(size) == source, "source not reusable");
+    engine->write(source + size - 1, std::array<uint8_t, 1>{uint8_t(pixels.back() ^ 1)});
+    std::array<uint8_t, 3200> retained{};
+    check(engine->gpu_readable(texture_address, texture_size) &&
+          memory.read(last, retained) == cpu::CopyResult::ok && retained == pixels,
+          "reusing source modified destination");
 }
 }
 

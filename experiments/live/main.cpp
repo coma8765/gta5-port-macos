@@ -113,6 +113,12 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
               << R"(,"target":)";
     if (r.target.empty()) std::cout << "null";
     else std::cout << std::quoted(r.target);
+    if (r.target_identity) {
+        const auto& regs = r.exit.state;
+        std::cout << R"(,"rsp":)" << regs.rsp
+                  << R"(,"arguments":[)" << regs.rdi << ',' << regs.rsi << ',' << regs.rdx
+                  << ',' << regs.rcx << ',' << regs.r8 << ',' << regs.r9 << ']';
+    }
     const char* status = r.graphics_error ? "rejected" : r.submission ? "decoded" : "not_reached";
     std::cout << R"(,"graphics_submission":)" << std::quoted(status)
               << R"(,"capture_file":)" << std::quoted(file_status);
