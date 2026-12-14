@@ -29,7 +29,7 @@ int main(int argc, char **argv) {
     if (argc == 2) return qualify(std::string_view(argv[1]) == "report");
     if (argc != 4) return 1;
     @autoreleasepool {
-        NSArray *prepare = @[@"--prepare", @"--prepare", @"--prepare-atexit", @"--prepare-dt-init", @"--prepare-main", @"--prepare-game-intent", @"--prepare-video-out", @"--prepare-user-service", @"--prepare-pad-init", @"--prepare-initial-user", @"--prepare-pad-open", @"--prepare-pad-info", @"--prepare-copy", @"--prepare-sysmodule", @"--prepare-ngs2-query", @"--prepare-allocate", @"--prepare-ngs2-create", @"--prepare-sampler", @"--prepare-submixer", @"--prepare-voices",
+        NSArray *prepare = @[@"--prepare-launch", @"--prepare", @"--prepare", @"--prepare-atexit", @"--prepare-dt-init", @"--prepare-main", @"--prepare-game-intent", @"--prepare-video-out", @"--prepare-user-service", @"--prepare-pad-init", @"--prepare-initial-user", @"--prepare-pad-open", @"--prepare-pad-info", @"--prepare-copy", @"--prepare-sysmodule", @"--prepare-ngs2-query", @"--prepare-allocate", @"--prepare-ngs2-create", @"--prepare-sampler", @"--prepare-submixer", @"--prepare-voices",
                             @"--prepare-outputs", @"--prepare-threads", @"--prepare-records", @"--prepare-dialogs",
                             @"--prepare-missing", @"--prepare-registration", @"--prepare-graphics", @"--prepare-agc",
                             @"--prepare-defaults",
@@ -52,7 +52,7 @@ int main(int argc, char **argv) {
                             @"--prepare-image-inflate",
                             @"--prepare-image-pixels",
                             @"--prepare-texture-upload"];
-        NSArray *launch = @[@"--execute", @"--execute-init-env", @"--execute-atexit", @"--execute-dt-init", @"--execute-main", @"--execute-game-intent", @"--execute-video-out", @"--execute-user-service", @"--execute-pad-init", @"--execute-initial-user", @"--execute-pad-open", @"--execute-pad-info", @"--execute-copy", @"--execute-sysmodule", @"--execute-ngs2-query", @"--execute-allocate", @"--execute-ngs2-create", @"--execute-sampler", @"--execute-submixer", @"--execute-voices",
+        NSArray *launch = @[@"--execute-launch", @"--execute", @"--execute-init-env", @"--execute-atexit", @"--execute-dt-init", @"--execute-main", @"--execute-game-intent", @"--execute-video-out", @"--execute-user-service", @"--execute-pad-init", @"--execute-initial-user", @"--execute-pad-open", @"--execute-pad-info", @"--execute-copy", @"--execute-sysmodule", @"--execute-ngs2-query", @"--execute-allocate", @"--execute-ngs2-create", @"--execute-sampler", @"--execute-submixer", @"--execute-voices",
                             @"--execute-outputs", @"--execute-threads", @"--execute-records", @"--execute-dialogs",
                             @"--execute-missing", @"--execute-registration", @"--execute-graphics", @"--execute-agc",
                             @"--execute-defaults",
@@ -80,6 +80,50 @@ int main(int argc, char **argv) {
             if (![prepare[i] isEqual:@(startupModes[i].prepare)] ||
                 ![launch[i] isEqual:@(startupModes[i].launch)]) return 1;
         }
+        NSDictionary *boundary = @{@"executed": @YES, @"verified": @NO, @"video_buffers_registered": @YES,
+            @"graphics_submission": @"not_reached", @"reason": @"unresolved_call", @"provider": @"Example",
+            @"target": @"next", @"slot": @10, @"fault_address": @1024};
+        NSString *blocked = diagnostics(boundary, @"worker_exit_1", NO);
+        for (NSString *field in @[@"reason  unresolved_call", @"provider  Example", @"target  next",
+                                  @"slot  10", @"fault_address  0x400", @"graphics_submission  not_reached"])
+            if (![blocked containsString:field]) return 1;
+        if ([blocked containsString:@"submission decoded"]) return 1;
+        NSMutableDictionary *restart = boundary.mutableCopy;
+        restart[@"source_unchanged"] = @YES;
+        restart[@"texture_source_released"] = @YES;
+        restart[@"continued_libc_calls"] = @23;
+        NSString *released = diagnostics(restart, @"worker_exit_1", NO);
+        if (![released hasPrefix:@"Texture uploaded and source pixels released"] ||
+            ![released containsString:@"continued_libc_calls  23"] ||
+            ![released containsString:@"verified  no"]) return 1;
+        if (!expectedLaunchStop(restart, @"worker_exit_1", NO) ||
+            expectedLaunchStop(restart, @"worker_exit_1", YES) ||
+            expectedLaunchStop(restart, @"worker_signal", NO) || expectedLaunchStop(restart, nil, NO)) return 1;
+        restart[@"reason"] = @"service_boundary";
+        if (!expectedLaunchStop(restart, @"worker_exit_1", NO)) return 1;
+        for (NSString *field in @[@"executed", @"source_unchanged", @"texture_source_released", @"verified", @"reason"]) {
+            NSMutableDictionary *failed = restart.mutableCopy;
+            failed[field] = [field isEqual:@"reason"] ? (id)@"deadline" : @(![restart[field] boolValue]);
+            if (expectedLaunchStop(failed, @"worker_exit_1", NO)) return 1;
+        }
+        if ([released containsString:@"continued_texture_"]) return 1;
+        restart[@"continued_texture_calls"] = @37;
+        restart[@"continued_texture_rows"] = @24;
+        restart[@"continued_texture_uploads"] = @0;
+        NSString *partialUpload = diagnostics(restart, @"worker_exit_1", NO);
+        if (![partialUpload hasPrefix:@"Texture uploaded and source pixels released"] ||
+            ![partialUpload containsString:@"continued_texture_uploads  0"]) return 1;
+        restart[@"continued_texture_uploads"] = @2;
+        NSString *uploads = diagnostics(restart, @"worker_exit_1", NO);
+        if (![uploads hasPrefix:@"Additional texture uploads confirmed · 2"] ||
+            ![uploads containsString:@"continued_texture_calls  37"] ||
+            ![uploads containsString:@"continued_texture_rows  24"] ||
+            ![uploads containsString:@"continued_texture_uploads  2"] ||
+            [uploads containsString:@"submission decoded"]) return 1;
+        restart[@"graphics_submission"] = @"decoded";
+        restart[@"graphics_source"] = @"live";
+        NSString *submitted = diagnostics(restart, @"worker_exit_1", NO);
+        if (![submitted hasPrefix:@"Guest graphics submission decoded"]) return 1;
         NSString *init = diagnostics(@{@"dt_init_returned": @YES, @"constructors_returned": @144}, nil, NO);
         if (![init containsString:@"dt_init_returned  yes"] ||
             ![init containsString:@"constructors_returned  144"]) return 1;

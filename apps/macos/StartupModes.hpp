@@ -7,8 +7,9 @@ struct StartupMode {
     const char *launch;
 };
 
-// Keep the first import as the default.
+// Default to automatic progression. Keep the diagnostic stops opt-in.
 inline constexpr std::array startupModes{
+    StartupMode{"Automatic", "--prepare-launch", "--execute-launch"},
     StartupMode{"5C · First import", "--prepare", "--execute"},
     StartupMode{"5D · Return from _init_env", "--prepare", "--execute-init-env"},
     StartupMode{"5D · Register atexit · Before DT_INIT", "--prepare-atexit", "--execute-atexit"},

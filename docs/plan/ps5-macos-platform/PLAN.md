@@ -2,15 +2,17 @@
 
 Build one macOS runtime for multiple PS5 games. ANIMAL WELL is the first private integration fixture. Select behavior by capability and keep title-specific expectations in tests.
 
-**Current milestone after #40** — The [merged Step 5D run](STEP5D.md) returned through 144 constructors, entered main, opened a virtual video port and initialized UserService at priority 700. It stopped at `scePadInit` after 15,380 dispatches. The running game has yet to submit and present a verified frame.
+**Current milestone** — Master at `d0a5811` includes #41 and #42. A qualified private run of the upload profile verified 540 rows at an 832-pixel pitch, including all padding, in 56,336 dispatches. The guest had registered two video buffers but had yet to submit a frame.
 
-**Next action** — Follow the [parallel service integration sequence](../parallel-platform-services/PLAN.md#1-integrate-the-current-branches). Check that the rebased application-services branch includes the upload changes, then verify all rows at the stop before the source image is freed. Keep draft PR observations separate from results on master.
+**Integrated branch evidence** — [Automatic launch](../parallel-platform-services/PLAN.md) from AppKit confirmed cancellation during qualification and a fresh launch. [Decoder profiling](../parallel-platform-services/PLAN.md#resource-decode-profile) showed that the guest spends much of the next resource decode copying overlapping byte ranges. The optimized CPU and runtime passed the resize and code-length table fills. The app confirmed four uploads and reached another PNG filter loop. No game frame or guest input sample has been observed.
+
+**Next action** — Measure the remaining cost of guest PNG filtering and verify the next guest operation after the fourth upload. Continue to the first submission, fault or budget stop.
 
 ### Parallel workstreams
 
 | Workstream | Current work | Evidence to advance |
 | --- | --- | --- |
-| [5D · Runtime](#5d-implement-services-as-the-guest-reaches-them) | Integrate #41 with the #45 row checks and retain the earlier [launcher modes](../../../apps/macos/StartupModes.hpp) | Verify the mapped texture, 540 rows and padding at the stop before freeing the source. Validate the release separately and identify the next guest boundary |
+| [5D · Runtime](#5d-implement-services-as-the-guest-reaches-them) | Continue through the resource loader after the first texture upload | Check source release, destination lifetime and the next guest operation within the existing limits |
 | [6 Live · Graphics](#step-6-live-present-a-frame-from-a-running-game) | Preserve generated display and replay coverage while identifying the first actual submission | Verify the binding, caller and ABI. Retain checked snapshots and reproduce the first unsupported operation offline |
 | [7 · Input](#step-7--add-interaction-audio-and-persistent-state) | Test #42 window and controller handling alongside runtime work | Verify focus changes, guest-visible input and buffer conversion independently. Confirm a fresh guest flip on the integrated runtime |
 
@@ -19,8 +21,8 @@ Build one macOS runtime for multiple PS5 games. ANIMAL WELL is the first private
 | Area | Verified result | Remaining limit |
 | --- | --- | --- |
 | [Loader and providers](STEP5AB.md) | The main module has 3,223 relocations. The opt-in startup profile supplies the five eager writes | The unmodified static check still reports its own blockers. Compare counts within a named profile |
-| [CPU and bounded execution](STEP5C.md) | Generated isolation and scheduling tests gate private startup. The first import and later checkpoints remain selectable | The latest [5D timing](STEP5D.md) exceeded the frame budget. Sustained game performance is unknown |
-| [Application services](STEP5D.md) | Six services returned in main. The UserService profile leaves 395 deferred slots versus 396 for VideoOut | Controller initialization and later texture checkpoints are branch work |
+| [CPU and bounded execution](STEP5C.md) | Generated isolation and scheduling tests gate private startup. The upload run took 4.707 seconds | Single-run timing varies. Sustained game performance is unknown |
+| [Application services](STEP5D.md) | The upload profile returned through 919 main services, including the virtual controller setup and graphics initialization | No confirmed guest controller sample or displayed frame |
 | [Renderer](../../../experiments/gpu/compare/README.md) | Generated workloads exercise shader translation, blending and resource reuse. Direct Metal was selected for this workload | No live workload comparison |
 | [Display and replay](../../../experiments/gpu/README.md#graphics-submission-bridge) | Generated V presents ordered flips. PS5S records a submission attempt and PS5G records generated frame history | Offline replay and generated presentation do not establish a live game frame |
 
