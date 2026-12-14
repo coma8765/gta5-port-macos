@@ -618,6 +618,22 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                         0x22fec, 0x4f8, 0);
                                 scratch(ScratchOp::wait, activate(Through::launch, 0x2252f68, "VmW0Tdpy420#B#C"),
                                         0x32c5c, 0x4a8, 0x234b0);
+                                PlatformCall relocate{Service::scratch_copy, user_trap + 10, image.bias + 0x230db,
+                                                      builder - 0x4b8, dcb, builder - 0x468};
+                                relocate.callers = PlatformCall::Callers{builder - 0x490, builder,
+                                                                         image.bias + 0x32c80, image.bias + 0x32a03};
+                                updates.push_back(relocate);
+                                auto patch = [&](PatchOp op, uint64_t trap, uint64_t ret, uint64_t thunk) {
+                                    PlatformCall site{Service::scratch_patch, trap, image.bias + ret, builder - 0x488,
+                                                      builder - 0x478, dcb, uint64_t(op), image.bias + thunk};
+                                    site.callers = PlatformCall::Callers{builder, builder + 0x80,
+                                                                         image.bias + 0x32a03, image.bias + 0x1cffe};
+                                    updates.push_back(site);
+                                };
+                                patch(PatchOp::payload, user_trap + 182, 0x32ca2, 0x27de0);
+                                patch(PatchOp::write, activate(Through::launch, 0x2252b48, "fPSCdQxgpSw#B#C"), 0x32cbc, 0x27ec0);
+                                patch(PatchOp::wait, activate(Through::launch, 0x2252d88, "3KDcnM3lrcU#B#C"), 0x32cc7, 0x27e30);
+                                patch(PatchOp::release, activate(Through::launch, 0x2252be8, "0fWWK5uG9rQ#B#C"), 0x32cd2, 0x27e70);
                                 const auto copies = update_copy_sites(image.bias, main_sp);
                                 updates.insert(updates.end(), copies.begin(), copies.end());
                                 startup.main_call->stream_upload = PlatformCall{Service::copy, user_trap + 10,

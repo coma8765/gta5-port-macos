@@ -11,6 +11,8 @@
 #include "agc_payload.hpp"
 #include "agc_event.hpp"
 #include "agc_scratch.hpp"
+#include "agc_relocate.hpp"
+#include "agc_patch.hpp"
 #include "agc_interpolant.hpp"
 #include "agc_tables.hpp"
 #include "agc_shaders.hpp"
@@ -1543,6 +1545,8 @@ int main(int argc, char** argv) try {
     test_agc_payload();
     test_agc_event();
     test_agc_scratch();
+    test_agc_relocate();
+    test_agc_patch();
     test_agc_interpolant();
     test_agc_tables();
     test_agc_shaders();
