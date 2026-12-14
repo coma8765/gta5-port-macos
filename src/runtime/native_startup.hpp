@@ -45,7 +45,7 @@ enum class Service { pad_init, initial_user, pad_open, pad_info, copy, bulk_copy
                      direct_allocate, direct_label, direct_map, cpu_map, default_owner, max_name_length,
                      video_attribute, video_buffers, compare, shader, counter_frequency, system_status, language, mutex_lock, mutex_unlock, thread_id, thread_join, sort_u32, scalar_math, ldexp, memcmp, powf, fmodf, sampler_gain, mixer_gain, sampler_pitch, sampler_block, sampler_play, pad_light_bar, hide_splash, counter_read, pad_read, dialog_update, reset_queue, set_flip,
                      cx_indirect, cx_address, cx_copy, cx_add, sh_indirect, sh_address, sh_copy, sh_add,
-                     uc_indirect, uc_address, uc_copy, uc_add, prim, interpolant, sh_direct, pixel_direct, payload, guard_acquire, guard_release, random, sinf, cosf, port_info, pad_vibration, event_write, scratch, scratch_copy, scratch_patch, acquire };
+                     uc_indirect, uc_address, uc_copy, uc_add, prim, interpolant, sh_direct, pixel_direct, payload, guard_acquire, guard_release, random, sinf, cosf, port_info, pad_vibration, event_write, scratch, scratch_copy, scratch_patch, acquire, embedded_shader };
 struct PlatformCall {
     Service service;
     uint64_t trap_pc, return_pc, rsp, output;
@@ -65,6 +65,8 @@ struct PlatformCall {
     std::optional<Callers> callers{};
     bool surface_sync{};
     uint64_t parent_return{};
+    uint32_t embedded_header_bytes{}, embedded_code_bytes{};
+    uint8_t embedded_type{};
 };
 struct TextureSites {
     PlatformCall allocate, label, map, clear, copy, release;
@@ -105,6 +107,7 @@ struct MainCall {
     std::vector<PlatformCall> update_buffers{};
     std::optional<PlatformCall> stream_upload{};
     uint64_t viewport_template{};
+    std::vector<PlatformCall> embedded_shaders{};
     uint64_t worker_lock_depth{};
     std::optional<std::array<SampleDecoder, 7>> decoder{};
     std::vector<PlatformCall> frame_calls{}, update_gains{}, update_upload{}, update_calls{};

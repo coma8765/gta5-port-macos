@@ -163,23 +163,42 @@ public:
     // Alignment, allocation and size checks are this profile's restrictions.
     uint32_t create(cpu::GuestMemory& memory, uint64_t output, uint64_t header, uint64_t code,
                     auto&& mapped, std::optional<Sizes> copied = std::nullopt) {
+        // Variable pixel headers require independently checked copies.
+        if (copied && !copied->valid_pixel())
+            throw std::runtime_error("unsupported_shader_header");
+        return create_checked(memory, output, header, code, mapped, copied, std::nullopt);
+    }
+
+    // The live profile pins the sizes and stage independently of the guest
+    // header. These image sections can occupy the same 64 KiB page.
+    uint32_t create_embedded(cpu::GuestMemory& memory, uint64_t output, uint64_t header, uint64_t code,
+                             Sizes sizes, uint8_t type, auto&& mapped) {
+        const bool known = (type == 0 && (sizes.header == 304 || sizes.header == 328)) ||
+                           (type == 1 && sizes.header == 344) || (type == 2 && sizes.header == 352);
+        if (!known || sizes.code < 160 || sizes.code > 1232 || sizes.code % 16)
+            throw std::runtime_error("unsupported_shader_header");
+        return create_checked(memory, output, header, code, mapped, sizes, type);
+    }
+
+private:
+    uint32_t create_checked(cpu::GuestMemory& memory, uint64_t output, uint64_t header, uint64_t code,
+                            auto& mapped, std::optional<Sizes> expected, std::optional<uint8_t> embedded) {
         constexpr uint64_t end = 1ull << 48;
         auto fits = [&](uint64_t base, size_t bytes) {
-            return base && base <= end - bytes && (base & 0xffff) + bytes <= 0x10000;
+            return base && base <= end - bytes && (embedded || (base & 0xffff) + bytes <= 0x10000);
         };
         auto aliases = [&](uint64_t address, size_t length) {
             return output < address + length && address < output + 8;
         };
-        // Variable pixel headers require independently checked copies of
-        // both sections. Without those extents retain the two fixed profiles.
-        if (copied && !copied->valid_pixel())
-            throw std::runtime_error("unsupported_shader_header");
-        const auto minimum_code = copied ? copied->code : pixel.code;
+        auto overlaps = [](uint64_t a, size_t n, uint64_t b, size_t m) {
+            return a < b + m && b < a + n;
+        };
+        const auto minimum_code = expected ? expected->code : pixel.code;
         constexpr size_t fixed = 96;
         if (!output || output % 8 || output > end - 8 ||
             !fits(header, fixed) || header % 8 || !fits(code, minimum_code) || code % 256 ||
-            (header >> 16) == (code >> 16) || aliases(header, fixed) || aliases(code, minimum_code) ||
-            !mapped(header, fixed))
+            (!embedded && (header >> 16) == (code >> 16)) || aliases(header, fixed) ||
+            aliases(code, minimum_code) || !mapped(header, fixed))
             throw std::runtime_error("invalid_shader_mapping");
         Image original{};
         if (memory.read(header, std::span(original).first(fixed)) != cpu::CopyResult::ok)
@@ -187,24 +206,22 @@ public:
         Sizes sizes{};
         std::memcpy(&sizes.header, original.data() + 64, 4);
         std::memcpy(&sizes.code, original.data() + 68, 4);
-        if (copied) {
-            if (sizes.header != copied->header || sizes.code != copied->code)
+        if (expected) {
+            if (sizes.header != expected->header || sizes.code != expected->code)
                 throw std::runtime_error("unsupported_shader_header");
         } else if ((sizes.header != header_bytes || sizes.code != code_bytes) &&
                    (sizes.header != pixel.header || sizes.code != pixel.code)) {
             throw std::runtime_error("unsupported_shader_header");
         }
-        if ((copied || sizes.header == pixel.header) && original[90] != 1)
+        if ((expected || sizes.header == pixel.header) && original[90] != embedded.value_or(1))
             throw std::runtime_error("unsupported_shader_type");
         if (!fits(header, sizes.header) || !fits(code, sizes.code) ||
+            overlaps(header, sizes.header, code, sizes.code) ||
             aliases(header, sizes.header) || aliases(code, sizes.code) ||
             !mapped(header, sizes.header) || !mapped(code, sizes.code))
             throw std::runtime_error("invalid_shader_mapping");
 
         for (const auto& [base, item] : live_) {
-            auto overlaps = [](uint64_t a, size_t n, uint64_t b, size_t m) {
-                return a < b + m && b < a + n;
-            };
             if (aliases(base, item.sizes.header) || aliases(item.record.code, item.sizes.code) ||
                 (header != base && overlaps(header, sizes.header, base, item.sizes.header)) ||
                 overlaps(code, sizes.code, base, item.sizes.header) ||
