@@ -57,6 +57,21 @@ void mapping() {
     check(!verify_texture_map(*engine, r, frame + 16384), "unreadable locals");
 }
 
+void continuation() {
+    constexpr uint64_t bias = 0x800000;
+    std::vector<PlatformCall> calls;
+    records(calls, Through::launch, bias, frame, [](Through step, uint64_t, std::string_view) {
+        return std::ranges::find(adapters, step, &Adapter::since)->trap;
+    });
+    auto release = std::ranges::find(calls, verify_texture_release, &PlatformCall::before_free);
+    check(release != calls.end() && release->output == pixel_address &&
+          release->service == Service::deallocate && release->trap_pc == free_trap &&
+          release->return_pc == bias + 0x168995 && release->rsp == frame - 56, "release site");
+    check(++release != calls.end() && release->service == Service::allocate &&
+          release->trap_pc == allocation_trap && release->length == 565184 &&
+          release->return_pc == bias + 0x58dd && release->rsp == frame - 344, "allocation site");
+}
+
 void upload() {
     auto engine = cpu::unicorn();
     const auto start = pixel_address & ~(page - 1);
@@ -126,6 +141,7 @@ void upload() {
 int main() try {
     layout();
     mapping();
+    continuation();
     upload();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;

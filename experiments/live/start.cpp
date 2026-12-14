@@ -498,7 +498,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             result.voice_playing == run && (master || result.voice_controls == (voices ? 5u + setup_reverb + parameters : unsigned(control))) &&
             result.submixer_queried == mix_query && result.submixer_handle.has_value() == mix_create &&
             result.sampler_queried == sampler && result.sampler_handle.has_value() == sampler_create &&
-            result.allocation.has_value() == (allocate && (through < Through::reader_free || (through >= Through::image_data && through < Through::launch))) && result.ngs2_handle.has_value() == create &&
+            result.allocation.has_value() == (allocate && (through < Through::reader_free || through >= Through::image_data)) && result.ngs2_handle.has_value() == create &&
             result.ngs2_loaded == module && result.ngs2_queried == query &&
             result.pad_info_returned == info && result.copied == copy &&
             result.pad_initialized == pad && result.initial_user.has_value() == initial &&

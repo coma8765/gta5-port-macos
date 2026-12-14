@@ -451,6 +451,8 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
         if (through == Through::launch) {
             calls.push_back({Service::deallocate, free_trap, bias + 0x168995, frame - 56, pixel_address});
             calls.back().before_free = verify_texture_release;
+            calls.push_back({Service::allocate, allocation_trap, bias + 0x58dd, frame - 344,
+                             0, 0, 565184});
         }
     }
 }
