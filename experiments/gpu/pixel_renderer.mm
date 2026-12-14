@@ -1,6 +1,7 @@
 #import <Metal/Metal.h>
 #include "pixel_renderer.hpp"
 #include "gpu/shader/pixel.hpp"
+#include "gpu/shader/vertex.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -45,19 +46,21 @@ struct PixelRenderer::Resources {
     id<MTLCommandQueue> queue;
     id<MTLSamplerState> sampler;
 
-    // Only the shader words and blend mode can vary in this session.
-    // The device, vertex stage, math mode, layout and format stay fixed.
+    // Match both stages exactly. An empty vertex key denotes the control.
+    // Invocation data and addresses never become compilation inputs.
     struct Variant {
-        std::vector<Word> code;
+        std::vector<Word> code, vertex;
         id<MTLLibrary> library;
         id<MTLRenderPipelineState> pipeline[2]{};
     };
     std::array<Variant, 4> variants{};
     unsigned translations{}, pipelines{};
 
-    int prepare(std::span<const Word> code, bool blend, Variant*& result) {
+    int prepare(std::span<const Word> code, std::span<const Word> vertex,
+                bool blend, Variant*& result) {
         for (auto& v : variants) {
-            if (v.library && std::ranges::equal(v.code, code)) {
+            if (v.library && std::ranges::equal(v.code, code) &&
+                std::ranges::equal(v.vertex, vertex)) {
                 result = &v;
                 break;
             }
@@ -65,14 +68,18 @@ struct PixelRenderer::Resources {
         Variant candidate{};
         if (!result) {
             // Decode before touching Metal, and retain owned code on success.
-            const auto program = decode_pixel(code);
+            auto source = emit_pixel(decode_pixel(code));
+            if (vertex.empty()) source += control_vertex;
+            else {
+                source += emit_vertex(decode_vertex(vertex));
+                candidate.vertex.assign(vertex.begin(), vertex.end());
+            }
             candidate.code.assign(code.begin(), code.end());
             if (!device) device = MTLCreateSystemDefaultDevice();
             if (!device) return 77;
             if (!queue) queue = [device newCommandQueue];
             if (!sampler) sampler = [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
             if (!queue || !sampler) return fail("pixel_resources");
-            auto source = emit_pixel(program) + control_vertex;
             auto options = [MTLCompileOptions new];
             if (@available(macOS 15, *)) options.mathMode = MTLMathModeSafe;
 #if __MAC_OS_X_VERSION_MIN_REQUIRED < 150000
@@ -116,14 +123,18 @@ unsigned PixelRenderer::pipelines() const { return resources->pipelines; }
 unsigned PixelRenderer::translations() const { return resources->translations; }
 
 int PixelRenderer::draw(std::span<const Word> code, const ImageView& texture,
-                        const ImageView& target, const RasterState& state, std::vector<uint8_t>& out) {
+                        const ImageView& target, const RasterState& state, std::vector<uint8_t>& out,
+                        std::span<const Word> vertex, std::span<const uint8_t> vertices) {
+    constexpr auto bytes = 3 * VertexFetch::words * sizeof(Word);
+    if (vertices.size() != (vertex.empty() ? 0 : bytes))
+        throw Error{"invalid_vertex_buffer", 0, 0, vertices.size(), "resource"};
     validate(texture);
     validate(target);
     validate_raster(state, target.width, target.height, 0);
     @autoreleasepool {
         auto& r = *resources;
         Resources::Variant* variant = nullptr;
-        if (int rc = r.prepare(code, state.source_over, variant)) return rc;
+        if (int rc = r.prepare(code, vertex, state.source_over, variant)) return rc;
         auto src = upload(r.device, texture, MTLTextureUsageShaderRead);
         auto dst = upload(r.device, target, MTLTextureUsageRenderTarget);
         if (!src || !dst) return fail("pixel_textures");
@@ -138,6 +149,8 @@ int PixelRenderer::draw(std::span<const Word> code, const ImageView& texture,
         [encoder setRenderPipelineState:variant->pipeline[state.source_over]];
         [encoder setViewport:MTLViewport{state.x, state.y, state.width, state.height, 0, 1}];
         [encoder setScissorRect:MTLScissorRect{state.left, state.top, state.scissor_width, state.scissor_height}];
+        if (!vertex.empty())
+            [encoder setVertexBytes:vertices.data() length:vertices.size() atIndex:VertexFetch::buffer_slot];
         [encoder setFragmentTexture:src atIndex:PixelSample::texture_slot];
         [encoder setFragmentSamplerState:r.sampler atIndex:PixelSample::sampler_slot];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];

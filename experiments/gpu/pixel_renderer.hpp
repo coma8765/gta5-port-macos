@@ -13,10 +13,13 @@ class PixelRenderer {
 public:
     PixelRenderer();
     ~PixelRenderer();
+    // Omit both vertex arguments for the control. A guest program needs
+    // exactly three packed 16-byte xyuv records in the vertex buffer.
     // On success replace out with the target readback, preserving row padding.
     int draw(std::span<const ps5::gpu::Word> pixel_code, const ps5::gpu::ImageView& texture,
              const ps5::gpu::ImageView& target, const ps5::gpu::RasterState& raster,
-             std::vector<uint8_t>& out);
+             std::vector<uint8_t>& out, std::span<const ps5::gpu::Word> vertex = {},
+             std::span<const uint8_t> vertices = {});
     unsigned pipelines() const;
     unsigned translations() const;
 };

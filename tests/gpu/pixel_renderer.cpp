@@ -1,6 +1,8 @@
 #include "pixel_renderer.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <string_view>
 #include <iostream>
 #include <stdexcept>
 
@@ -9,6 +11,84 @@ using Pixel = std::array<uint8_t, 4>;
 
 static void check(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
+}
+
+static int guest_triangle(std::span<const Word> pixel, const ImageView& texture,
+                          const ImageView& target, const RasterState& state,
+                          const std::vector<uint8_t>& control) {
+    Word vertex[]{
+        0xe0382000, 0x80000100, 0xbf8c3f70, // load xyuv and wait
+        0x7e0a0280, 0x7e0c02f2,             // z = 0, w = 1
+        0xf80008cf, 0x06050201,             // position
+        0xf8000203, 0x00000403, 0xbf810000  // parameter 0 = uv
+    };
+    using Records = std::array<float, 12>;
+    using Bytes = std::array<uint8_t, 48>;
+    auto bytes = std::bit_cast<Bytes>(Records{-1,1,0,0, 1,1,1,0, -1,-1,0,1});
+    PixelRenderer renderer;
+    std::vector<uint8_t> out;
+    auto render = [&](unsigned variants) {
+        if (int rc = renderer.draw(pixel, texture, target, state, out, vertex, bytes)) return rc;
+        check(renderer.translations() == variants && renderer.pipelines() == variants,
+              "incorrect vertex program cache key");
+        return 0;
+    };
+    auto at = [&](Word x, Word y, Pixel expected) {
+        const auto offset = target.row_bytes * y + x * 4;
+        check(out.size() == target.bytes.size() &&
+              std::equal(expected.begin(), expected.end(), out.begin() + offset),
+              "unexpected vertex program output");
+    };
+    if (int rc = renderer.draw(pixel, texture, target, state, out)) return rc;
+    if (int rc = render(2)) return rc;
+    check(out == control, "guest triangle differs from control");
+    at(10, 1, {10,120,30,128});
+    at(1, 10, {10,20,110,128});
+
+    // Move the triangle to the opposite half with identical shader code.
+    // Uncovered pixels retain the value loaded from the target.
+    bytes = std::bit_cast<Bytes>(Records{1,-1,0,0, -1,-1,1,0, 1,1,0,1});
+    if (int rc = render(2)) return rc;
+    at(1, 1, {20,40,60,255});
+    at(14, 14, {110,20,30,128});
+
+    // Same shader words, new UV data at the same host address.
+    bytes = std::bit_cast<Bytes>(Records{-1,1,0,0, 1,1,0,1, -1,-1,1,0});
+    if (int rc = render(2)) return rc;
+    at(10, 1, {10,20,110,128});
+    at(1, 10, {10,120,30,128});
+    const auto swapped = out;
+    // A changed parameter export restores the original UV order.
+    vertex[8] = 0x00000304;
+    if (int rc = render(3)) return rc;
+    check(out == control, "ignored parameter routing");
+    vertex[8] = 0x00000403;
+    if (int rc = render(3)) return rc;
+    check(out == swapped, "lost owned vertex code");
+
+    auto reject = [&](std::span<const Word> program, std::span<const uint8_t> data,
+                      std::string_view stage) {
+        try {
+            renderer.draw(pixel, texture, target, state, out, program, data);
+        } catch (const Error& e) {
+            check(e.stage && e.stage == stage && out == swapped &&
+                  renderer.translations() == 3 && renderer.pipelines() == 3,
+                  "invalid vertex request changed output or cache");
+            return;
+        }
+        throw std::runtime_error("accepted invalid vertex request");
+    };
+    reject({}, bytes, "resource");
+    reject(vertex, {}, "resource");
+    reject(vertex, std::span(bytes).first(47), "resource");
+    reject(vertex, std::array<uint8_t, 49>{}, "resource");
+    reject(std::span(vertex).first(9), bytes, "vertex");
+
+    // Revisit the control. It has no implicit binding to the last buffer.
+    if (int rc = renderer.draw(pixel, texture, target, state, out)) return rc;
+    check(out == control && renderer.translations() == 3 && renderer.pipelines() == 3,
+          "guest program contaminated the control");
+    return 0;
 }
 
 int main() try {
@@ -51,6 +131,7 @@ int main() try {
     at(10, 1, {10,120,30,128});
     at(1, 10, {10,20,110,128});
     at(15, 15, clear);
+    if (int rc = guest_triangle(code, src, dst, raster, out)) return rc;
     raster.source_over = true;
     if (int rc = draw(1, 2)) return rc;
     at(1, 1, {65,30,45,255});
