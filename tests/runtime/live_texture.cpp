@@ -5,6 +5,7 @@
 #include "runtime/agc_flip.hpp"
 #include "agc_indirect.hpp"
 #include "agc_prim.hpp"
+#include "agc_primitive_groups.hpp"
 #include "agc_pixel.hpp"
 #include "agc_prim_tail.hpp"
 #include "post_pixel.hpp"
@@ -1808,6 +1809,7 @@ int main(int argc, char** argv) try {
     reset_queue();
     test_agc_indirect();
     test_agc_prim();
+    test_primitive_groups();
     test_agc_pixel();
     test_agc_prim_tail();
     test_agc_direct();
