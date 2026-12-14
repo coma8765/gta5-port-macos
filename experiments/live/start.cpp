@@ -354,7 +354,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                 if (user) {
                     const auto sp = inner_frame - 48 - 8;
                     auto activate = [&](Through step, uint64_t offset, std::string_view symbol) {
-                        auto entry = std::ranges::find(adapters, step, &Adapter::since);
+                        auto entry = std::ranges::find_if(adapters, [&](const Adapter& a) {
+                            return a.since == step && a.nid == symbol.substr(0, 11);
+                        });
                         require(entry != adapters.end(), "missing_platform_adapter");
                         const auto& adapter = *entry;
                         const auto pc = adapter.trap;
@@ -473,7 +475,21 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     {Service::language, activate(Through::launch, 0x22529b0, "fZo48un7LK4#J#K"),
                                      image.bias + 0x1e5f4, inner_frame + 24, inner_frame + 52},
                                     {Service::copy, user_trap + 10, image.bias + 0x16121c, inner_frame + 104,
-                                     application_storage + 0x75448, inner_frame + 300, 36}};
+                                     application_storage + 0x75448, inner_frame + 300, 36},
+                                    {Service::mutex_lock, activate(Through::launch, 0x2252850, "iS4aWbUonl0#D#E"),
+                                     image.bias + 0x182e5, inner_frame - 184, image.bias + 0x22724f0},
+                                    {Service::direct_allocate, user_trap + 76, image.bias + 0x16565,
+                                     inner_frame - 264, inner_frame - 184, 65536, 65536},
+                                    {Service::direct_label, user_trap + 78, image.bias + 0x165af,
+                                     inner_frame - 264, inner_frame - 176, image.bias + 0x21f27bb, 32},
+                                    {Service::cpu_map, user_trap + 80, image.bias + 0x165d3,
+                                     inner_frame - 264, inner_frame - 192, 65536, 65536, inner_frame - 176},
+                                    {Service::mutex_unlock, activate(Through::launch, 0x2252858, "gTuXQwP9rrs#D#E"),
+                                     image.bias + 0x18315, inner_frame - 184, image.bias + 0x22724f0}};
+                                startup.main_call->remainder = PlatformCall{Service::fmodf,
+                                    activate(Through::launch, 0x2252828, "88Vv-AzHVj8#D#E"),
+                                    image.bias + 0x19bc56, inner_frame - 184, 0};
+                                startup.main_call->sampler_depths = {0, 32, 128};
                                 startup.main_call->sampler_setup = {
                                     {Service::voice_handle, user_trap + 26, image.bias + 0x176b2,
                                      inner_frame - 56, image.bias + 0x2271ce8, 0, services::Ngs2::sampler_handle},

@@ -3,6 +3,7 @@
 #include "runtime/texture_continuation.hpp"
 #include "runtime/shader_upload.hpp"
 #include "services/strings.hpp"
+#include "services/scalar_math.hpp"
 #include "services/compare.hpp"
 #include "services/format.hpp"
 #include "services/mount.hpp"
@@ -310,9 +311,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     // Startup probes a missing save. Later the guest creates an empty
     // session directory and checks for its first file.
     services::SaveMount saves;
+    std::optional<uint64_t> cpu_physical;
     auto lookup = main.launch_calls.begin();
     auto sampler = main.sampler_setup.begin();
     unsigned sampler_index{};
+    uint64_t sampler_depth{};
     uint64_t save_point{}, formatted_address{};
     std::array<uint8_t, 64> formatted{};
     size_t formatted_length{};
@@ -359,15 +362,31 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (const auto& copy = main.continuation->buffer_copy; copy && ret == copy->return_pc) {
                 next = views.copy(*copy, event.exit, heap, engine);
             } else if (sampler != main.sampler_setup.end() && ret == sampler->return_pc) {
-                if (sampler_index >= services::Ngs2::sampler_voices) return event;
+                const auto& r = event.exit.state;
+                if (sampler_index >= services::Ngs2::sampler_voices || r.rsp > sampler->rsp) return event;
+                // Select the stack layout at voice lookup and retain it
+                // through both command records and both control records.
+                if (sampler == main.sampler_setup.begin()) {
+                    sampler_depth = sampler->rsp - r.rsp;
+                    if (std::ranges::find(main.sampler_depths, sampler_depth) == main.sampler_depths.end())
+                        return event;
+                }
+                if (sampler->rsp - r.rsp != sampler_depth) return event;
                 sampler_step = true;
                 next = *sampler;
+                next->rsp = r.rsp;
                 if (next->service == Service::voice_handle) {
                     next->output += sizeof(uint64_t) * sampler_index;
                     next->source = sampler_index;
+                    if (r.rdi != next->length || r.rsi != next->source || r.rdx != next->output) return event;
                 } else {
+                    if (next->output < sampler_depth) return event;
+                    next->output -= sampler_depth;
                     next->source += sampler_index;
                 }
+            } else if (main.remainder && ret == main.remainder->return_pc &&
+                       event.exit.state.rsp == main.remainder->rsp) {
+                next = *main.remainder;
             } else if (lookup != main.launch_calls.end() && ret == lookup->return_pc) {
                 launch_step = true;
                 next = *lookup;
@@ -870,17 +889,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                                  args.rcx, args.r8, args.rax);
             })) return event;
             break;
+        case Service::cpu_map:
         case Service::direct_map:
             if (!run(services::direct_map_binding, [&](const auto& args) {
                 if (args.rdi != call.output || args.rsi != call.length || args.r9 != call.source ||
                     stack_word(engine, args.rsp + 8) != call.options)
                     throw std::runtime_error("invalid_platform_call");
+                const bool cpu_only = call.service == Service::cpu_map;
+                if (cpu_only && (!cpu_physical || *cpu_physical != args.r8))
+                    throw std::runtime_error("invalid_cpu_mapping");
                 return direct_memory.map_named(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx,
                     args.r8, args.r9, call.options, [&](uint64_t address, auto bytes) {
                         engine.map(address, bytes.size(), 6);
                         engine.write(address, bytes);
-                        engine.protect_data(address, bytes.size(), 6);
-                    });
+                        if (!cpu_only) engine.protect_data(address, bytes.size(), 6);
+                    }, cpu_only);
             })) return event;
             break;
         case Service::default_owner:
@@ -895,6 +918,22 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         }
+        case Service::mutex_lock:
+        case Service::mutex_unlock: {
+            const bool unlock = call.service == Service::mutex_unlock;
+            if (!run(unlock ? services::mutex_unlock_binding : services::mutex_lock_binding, [&](const auto& args) {
+                if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                return constructor_services.mutex(engine.memory(), event.thread, args.rdi, unlock);
+            })) return event;
+            break;
+        }
+        case Service::fmodf:
+            if (!run(services::fmodf_binding, [&](const auto& args) {
+                const auto [value, divisor] = engine.scalar_args(event.thread);
+                engine.set_scalar_result(event.thread, services::guest_fmodf(value, divisor));
+                return args.rax;
+            })) return event;
+            break;
         case Service::language:
             if (!run(services::system_param_binding, [&](const auto& args) {
                 if (args.rsi != call.output) throw std::runtime_error("invalid_platform_call");
@@ -977,6 +1016,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             ++platform_calls;
         } else if (launch_step) {
+            if (call.service == Service::direct_allocate) cpu_physical = stack_word(engine, call.output);
+            if (call.service == Service::cpu_map) {
+                const auto address = stack_word(engine, call.output);
+                if (!direct_memory.cpu_contains(address, call.length) || engine.gpu_readable(address, call.length))
+                    throw std::runtime_error("invalid_cpu_mapping");
+                cpu_physical.reset();
+            }
             ++lookup;
             ++platform_calls;
         } else if (next && call.service != Service::fill_run) ++continued_calls;

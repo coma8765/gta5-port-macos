@@ -18,6 +18,8 @@
 #include "services/shader.hpp"
 #include "services/counter.hpp"
 #include "services/system_status.hpp"
+#include "services/constructors.hpp"
+#include "services/scalar_math.hpp"
 #include "services/thread_pad.hpp"
 #include "services/defaults.hpp"
 #include "services/registration.hpp"
@@ -169,6 +171,12 @@ inline constexpr std::array adapters{
             user_trap + 110, services::realloc_binding},
     Adapter{Through::launch, "libSceSystemService", services::system_param_nid,
             user_trap + 112, services::system_param_binding},
+    Adapter{Through::launch, "libc", services::mutex_lock_nid,
+            user_trap + 114, services::mutex_lock_binding},
+    Adapter{Through::launch, "libc", services::mutex_unlock_nid,
+            user_trap + 116, services::mutex_unlock_binding},
+    Adapter{Through::launch, "libc", services::fmodf_nid,
+            user_trap + 118, services::fmodf_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {
@@ -176,7 +184,8 @@ constexpr bool valid_registry(std::span<const Adapter> entries) {
             a.trap < user_trap || a.trap >= callbacks - 1) return false;
         for (const auto& b : entries) {
             if (&a == &b) continue;
-            if (a.since == b.since || (a.module == b.module && a.nid == b.nid) ||
+            if ((a.since == b.since && a.since != Through::launch) ||
+                (a.since == b.since && a.nid == b.nid) || (a.module == b.module && a.nid == b.nid) ||
                 (a.trap <= b.trap + 1 && b.trap <= a.trap + 1)) return false;
         }
     }

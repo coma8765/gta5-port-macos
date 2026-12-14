@@ -41,8 +41,8 @@ enum class Service { pad_init, initial_user, pad_open, pad_info, copy, bulk_copy
                      attr_init, attr_stack, thread_create, attr_destroy, fill, fill_run, strlcpy, save_data, common_dialog, save_dialog,
                      save_mount, save_create, format, save_stat, save_unmount,
                      uds_initialize, uds_context, uds_handle, uds_register, protect_data, agc_init, agc_defaults, agc_internal, agc_trinity, registration_query,
-                     direct_allocate, direct_label, direct_map, default_owner, max_name_length,
-                     video_attribute, video_buffers, compare, shader, counter_frequency, system_status, language };
+                     direct_allocate, direct_label, direct_map, cpu_map, default_owner, max_name_length,
+                     video_attribute, video_buffers, compare, shader, counter_frequency, system_status, language, mutex_lock, mutex_unlock, fmodf };
 struct PlatformCall {
     Service service;
     uint64_t trap_pc, return_pc, rsp, output;
@@ -83,6 +83,8 @@ struct MainCall {
     std::vector<PlatformCall> shader_upload{};
     uint64_t shader_image_slot{};
     std::vector<PlatformCall> launch_calls{}, sampler_setup{};
+    std::vector<uint64_t> sampler_depths{};
+    std::optional<PlatformCall> remainder{};
 };
 MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);
 

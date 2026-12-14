@@ -26,6 +26,8 @@ The qualified CLI at `1cefb15` reached a second save mount after the color and t
 
 At `160143f` the launch profile answers the system language query with US English. The guest copied 36 bytes of defaults into its application allocation and requested a sampler voice. [Sampler #61](https://github.com/coma8765/gta5-port-macos/pull/61) checks the setup, matrix, route and volume commands without rendering audio. The first loop completed 24 mono voices before the next setup differed at dispatch 74,206. Routing and gain changes do not count as playback events.
 
+With stereo support at `9aa7ff4`, the guest completed 32 sampler voices. A second caller used a stack frame 32 bytes deeper. Retaining the selected layout through each voice’s four commands brought the total to **72 voices**. At 74,778 dispatches the guest requested a lock around another allocator. The run recorded 10,549 main service returns in 7.122 seconds and the original image digest matched.
+
 [CPU #56](https://github.com/coma8765/gta5-port-macos/pull/56) batches checked VAESDEC rounds on Apple silicon. The generated `vector_test --bench-rounds` benchmark measured a median 46.89 ms scalar and 4.38 ms batched for 73,728 rounds across five pairs. [CPU #57](https://github.com/coma8765/gta5-port-macos/pull/57) handles the repeated-byte inflate loop. Both use scalar fallback, preserve the instruction budget and leave deadline polling to the instruction hook. Host load varies between private launches.
 
 ## Automatic launch on the integrated platform

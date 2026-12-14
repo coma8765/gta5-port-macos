@@ -67,8 +67,20 @@ int main() {
         if (!launch(true, false, 3, 22, true, 1, reason, true) ||
             !launch(false, false, 0, 0, false, 0, reason, true)) return 1;
     }
+    using ps5::services::guest_fmodf;
+    if (guest_fmodf(-5.5f, 2) != -1.5f || guest_fmodf(5.5f, -2) != 1.5f ||
+        !std::signbit(guest_fmodf(-4, 2))) return 1;
+    for (float bad : {0.0f, -0.0f, INFINITY, NAN}) {
+        try { guest_fmodf(1, bad); return 1; } catch (const std::runtime_error&) {}
+    }
     using namespace live_profile;
+    // Launch shares one mode across imports. The activation key is
+    // (mode, NID), so distinct modules cannot make it ambiguous.
     auto bad = adapters;
+    bad.back().module = "other";
+    bad.back().nid = bad[bad.size() - 2].nid;
+    if (valid_registry(bad)) return 1;
+    bad = adapters;
     bad[1].trap = bad[0].trap + 1;
     if (valid_registry(bad)) return 1;
     bad = adapters;
