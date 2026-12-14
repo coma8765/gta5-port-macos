@@ -570,7 +570,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 next = upload.dispatch(*sites, engine, heap, direct_memory,
                                        last_allocation.value_or(0), allocation_size, event.exit, ret, cancel, deadline);
             } else if (const auto& copy = main.continuation->buffer_copy; copy && ret == copy->return_pc) {
-                next = buffers.copy(*copy, event.exit, heap, direct_memory, engine);
+                if (update_active) {
+                    if (joined_workers != parked.size() || lookup != main.launch_calls.end()) return event;
+                    for (const auto& buffer : main.update_buffers) {
+                        if (buffer.return_pc != ret || buffer.rsp != event.exit.state.rsp) continue;
+                        next = buffers.copy(buffer, event.exit, heap, direct_memory, engine, true);
+                        if (next) break;
+                    }
+                } else {
+                    next = buffers.copy(*copy, event.exit, heap, direct_memory, engine);
+                }
             } else if (sampler != main.sampler_setup.end() && ret == sampler->return_pc) {
                 const auto& r = event.exit.state;
                 if (sampler_index >= services::Ngs2::sampler_voices || r.rsp > sampler->rsp) return event;

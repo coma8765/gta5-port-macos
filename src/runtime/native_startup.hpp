@@ -101,6 +101,7 @@ struct MainCall {
     uint64_t shader_image_slot{};
     std::vector<PlatformCall> launch_calls{}, sampler_setup{}, sample_upload{}, decoded_upload{};
     std::vector<uint64_t> sampler_depths{}, update_sampler_depths{};
+    std::vector<PlatformCall> update_buffers{};
     uint64_t worker_lock_depth{};
     std::optional<std::array<SampleDecoder, 7>> decoder{};
     std::vector<PlatformCall> frame_calls{}, update_gains{}, update_upload{}, update_calls{};
