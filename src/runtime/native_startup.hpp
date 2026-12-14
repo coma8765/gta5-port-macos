@@ -93,6 +93,8 @@ struct MainCall {
     std::optional<PlatformCall> gain{}, join{}, worker_sort{}, stack_sort{};
     bool (*unsigned_comparator)(cpu::Engine&, uint64_t, uint64_t, bool){};
 };
+inline uint64_t first_decoder_entry(const SampleDecoder& decoder) { return decoder.entry; }
+
 MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);
 
 // Single thread, no guest TLS templates. Reserve a fresh page for the TCB.
