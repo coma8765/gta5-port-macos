@@ -1,5 +1,6 @@
 #include "records.hpp"
 #include "runtime/libc_continuation.hpp"
+#include "runtime/texture_continuation.hpp"
 
 #include <stdexcept>
 #include <string_view>
@@ -224,6 +225,80 @@ void continuation() {
           release->return_pc == bias + 0x58dd && release->rsp == frame - 344, "allocation site");
 }
 
+void continued_upload() {
+    auto engine = cpu::unicorn();
+    auto& memory = engine->memory();
+    engine->map(frame - 16384, 16384, 6);
+    engine->map(services::Heap::base, 16384, 6);
+    services::Heap heap;
+    services::DirectMemory direct;
+    TextureUpload upload;
+    const auto sites = texture_sites(0x800000, frame);
+    constexpr uint64_t size = 65536, bytes = 24;
+    const auto source = heap.malloc(bytes);
+    auto select = [&](const PlatformCall& site, cpu::Registers r = {}) {
+        r.rsp = site.rsp;
+        r.rip = site.trap_pc + 1;
+        return upload.select(sites, *engine, heap, direct, source, bytes,
+                             {cpu::Reason::service, r, {}, site.trap_pc}, site.return_pc);
+    };
+    auto returned = [&](const PlatformCall& call) { upload.returned(*engine, call, source, bytes); };
+    cpu::Registers args{.rdi = size, .rsi = size, .rdx = 12, .rcx = frame - 280};
+    auto allocate = select(sites.allocate, args).value();
+    check(allocate.length == size, "guest allocation size");
+    direct.allocate(memory, size, size, 12, allocate.output);
+    returned(allocate);
+    check(!select(sites.allocate, args), "overlapping upload");
+    returned(select(sites.label).value());
+    args = {.rsi = size, .r8 = size};
+    check(!select(sites.map, args), "wrong allocation offset");
+    args.r8 = 0;
+    auto map = select(sites.map, args).value();
+    uint64_t base{};
+    direct.map_named(memory, map.output, map.length, 0x32, 0, 0, size, map.options,
+                     [&](uint64_t address, auto data) {
+                         base = address;
+                         engine->map(base, data.size(), 6);
+                         engine->write(base, data);
+                     });
+    returned(map);
+    returned(select(sites.clear).value());
+    auto locals = [&](uint32_t y, uint32_t pitch) {
+        engine->write(sites.row_pitch, std::bit_cast<std::array<uint8_t, 8>>(std::array{y, pitch}));
+    };
+    for (uint32_t y = 0; y < 2; ++y) {
+        args = {.rdi = base + 16 * y, .rsi = source + 12 * y, .rdx = 12};
+        locals(y, 4);
+        if (!y) {
+            check(!select(sites.copy, args), "CPU-only destination");
+            engine->protect_data(base, size, 6);
+        }
+        check(!select(sites.release, {.rdi = source}), "early source release");
+        locals(y + 1, 4);
+        check(!select(sites.copy, args), "skipped row");
+        locals(y, 2);
+        check(!select(sites.copy, args), "pitch too short");
+        locals(y, 4);
+        ++args.rdi;
+        check(!select(sites.copy, args), "wrong row destination");
+        --args.rdi;
+        auto copy = select(sites.copy, args).value();
+        engine->write(copy.source, std::array<uint8_t, 1>{uint8_t(11 + y)});
+        services::guest_memcpy(memory, copy.output, copy.source, copy.length);
+        returned(copy);
+    }
+    engine->write(base + 31, std::array<uint8_t, 1>{1});
+    check(!select(sites.release, {.rdi = source}), "corrupt padding");
+    engine->write(base + 31, std::array<uint8_t, 1>{0});
+    auto release = select(sites.release, {.rdi = source}).value();
+    heap.free(release.output);
+    returned(release);
+    check(!upload.active() && direct.mapped(base, size) && engine->gpu_readable(base, size),
+          "texture lifetime");
+    check(!select(sites.allocate, {.rdi = size, .rsi = size, .rdx = 12, .rcx = frame - 280}),
+          "released source reused");
+}
+
 void upload() {
     auto engine = cpu::unicorn();
     const auto start = pixel_address & ~(page - 1);
@@ -295,6 +370,7 @@ int main() try {
     mapping();
     libc_calls();
     continuation();
+    continued_upload();
     upload();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
