@@ -2,20 +2,36 @@
 
 The goal is to cover every imported function with an explicit policy, develop service families in parallel, and advance one bounded guest run at a time toward the first live game frame. This plan extends [Step 5D and Step 6 Live](../ps5-macos-platform/PLAN.md). Follow the [isolation and review process](../ps5-macos-platform/PROCESS.md) for each PR.
 
-## Starting point
+## Status after #40
 
-At [#36](https://github.com/coma8765/gta5-port-macos/pull/36), the offline models return from game-intent initialization and open a virtual video port. The pinned guest stores and forwards handle 1 and stops at `sceUserServiceInitialize` with priority 700. See [the recorded run and its limits](../ps5-macos-platform/STEP5D.md). The follow-up [#38](https://github.com/coma8765/gta5-port-macos/pull/38) reports reaching `scePadInit`. Verify that stop on the integrated revision before enabling a Pad handler.
+Snapshot of [master at 63687e6](https://github.com/coma8765/gta5-port-macos/commit/63687e62117ab2168ae830a4dd5bb0c887726d9d49845d17d5ef0b558f026595), 14 December 2026. **The next task is to verify the complete texture upload on the rebased application-services branch.** A texture in memory is still several steps away from a displayed game frame.
 
-The read-only VideoOut profile has **406 lazy slots, 10 bound and 396 deferred**. The deferred set contains 396 distinct module/symbol pairs across 17 modules. These counts describe one image and profile. Static imports reveal neither call order nor which functions will run. Dynamically resolved functions, GPU packets and shader operations need separate evidence.
+| Revision | Evidence | Remaining boundary |
+| --- | --- | --- |
+| Merged [#38](https://github.com/coma8765/gta5-port-macos/pull/38) | [The recorded run](../ps5-macos-platform/STEP5D.md) initialized UserService at priority 700 and returned from six services in main across 15,380 total dispatches | The guest stopped at `scePadInit`. Real-time performance remains unqualified |
+| Merged [#37](https://github.com/coma8765/gta5-port-macos/pull/37) and [#39](https://github.com/coma8765/gta5-port-macos/pull/39) | Generated V exercises buffer registration and ordered flips. The bridge captures a submission attempt and supports offline diagnostics | No verified submission site for the running game |
+| Draft [#41](https://github.com/coma8765/gta5-port-macos/pull/41) at `b8b34cf` | Includes the service inventory, offline models, image decoding, [#43](https://github.com/coma8765/gta5-port-macos/pull/43) CPU cache and [#44](https://github.com/coma8765/gta5-port-macos/pull/44) texture mapping | The map checkpoint stops before the first row copy. The branch now includes master through #40 |
+| [#45](https://github.com/coma8765/gta5-port-macos/pull/45) on `platform/texture-layout` | Reports 540 row copies and a stop before the source pixel allocation is freed | Merged into the texture branch after #44 landed. Upload is absent from the #41 revision above |
+| Draft [#42](https://github.com/coma8765/gta5-port-macos/pull/42) | Focused controller input and a Metal window for checked frame snapshots | Rebase and test against the integrated runtime. Guest presentation remains unverified |
 
-The first milestone is to account for every deferred slot, including unknown NIDs, and preserve every existing stop. The first game frame can arrive before all services are implemented.
+### Compare the same profile
 
-## 1. Run two tracks in parallel
+| Profile | Deferred slots out of 406 | How to interpret the count |
+| --- | ---: | --- |
+| VideoOut, fixed inventory baseline | 396 | The #41 inventory identifies eight callable bindings and two bound diagnostic stops among the other ten slots |
+| UserService, latest merged startup mode | 395 | [Preparation checks](../../../tests/integration/live.py) include the UserService binding |
+| Texture layout, map and upload, branch evidence | 342 | Expected by the branch preparation tests. A bound slot may still stop, and one service may run many times |
 
-1. **UserService.** Use #38 for the existing UserService work based on #36. Reproduce the observed call in a generated guest, check the parameter layout and priority, model session-local initialization and verify the guest return. Keep the old VideoOut stop selectable. Record the next actual boundary or precise failure. Do not assume which service follows.
-2. **Inventory and registry.** Start from [the static profile probe](../../../tests/integration/live_plan.cpp), [live profiles](../../../experiments/live/profile.hpp) and [typed binding checks](../../../src/services/libc_binding.hpp). Add a read-only inventory target that explicitly selects the VideoOut profile, equivalent at this revision to `profile(true, true, true, true)`. The default probe uses a different profile. Keep its regression unchanged.
+Use `profile(Through::video_out)` for the stable comparison in the [live profile](../../../experiments/live/profile.hpp). The default [static probe](../../../tests/integration/live_plan.cpp) selects a different profile. Keep the 396-identity baseline across 17 modules for ownership. Report each later profile separately. Static imports give no execution order.
 
-The inventory PR owns new files and its own generated tests. Agree on shared build edits before starting. Let the existing UserService PR finish its live integration first. Rebase the registry work onto that result and migrate one existing service as a behavior-preserving example.
+## 1. Integrate the current branches
+
+1. **Restore upload on #41.** Check whether `--execute-texture-upload` and the row tests already exist. If absent, apply the #45 changes in order, `ae592e4` then `9eab3b5`, or their equivalent. The incremental diff from `4c58a2fc` to `9eab3b5` applied cleanly in a temporary index on `b8b34cf`. Avoid importing a second copy of the layout work.
+2. **Check the rebase.** Revision `b8b34cf` includes the #39 graphics bridge and the #40 plan. Confirm that service profiles, counters, graphics-site registration, origin and diagnostics still work together. Test `--capture-submission` alongside the new modes. An attempted capture before a verified site must report `not_reached` and create no file.
+3. **Verify the combined commit.** Run both Release configurations using the checks in section 4. With CPU enabled run `runtime.live_texture` and the generated service tests. Check the final pixel, last padding byte and unreadable source and destination. Repeat the inventory using the [#41 procedure](https://github.com/coma8765/gta5-port-macos/blob/b8b34cf72abfb0cf7d759c3b604062b6dca6f73ae248cc2d4d625cbeb6188d12/tools/inventory.md). Exercise PS5S diagnostics and PS5G replay with CPU disabled. Record skipped prerequisites explicitly.
+4. **Reproduce the private stops in order.** After qualification, run the existing UserService checkpoint, then texture layout, map and upload separately with no concurrent builds. Verify GPU visibility and 832-pixel pitch. Compare each row’s 3,200 RGBA8 bytes with its source and check all 128 padding bytes for zero. Preserve the five-second and 65,536-dispatch limits per attempt. Report the last verified boundary on timeout. Keep results tied to the tested revision and cache configuration.
+5. **Continue after upload.** Validate the guest release of the source allocation while retaining the mapped texture. Check ownership and lifetime with a generated fixture. Resume to the next observed call, fault or submission. Assign that evidence to the relevant owner. No draw order is assumed.
+6. **Integrate #42 separately.** Input and display tests can run in parallel. The old #42 head conflicts with rebased #41. Replay only the interaction changes from `484450cd..c1cd15b` on the updated base. The isolated diff applied cleanly after the upload patch in a temporary index. Build and test that combination before merging. Verify focus loss, key release, close and reopen, linear and tiled frame conversion, invalid ranges, and presentation confirmation. Keep offline sample and replay controls usable.
 
 ### Inventory contract
 
@@ -33,7 +49,7 @@ Generate one registry entry per qualified identity and reuse it across matching 
 
 | Policy | When to use it | Required behavior |
 | --- | --- | --- |
-| Diagnostic stop | Default for every unknown identity, signature, configuration or effect | Capture module, symbol, caller PC, slot and reason. Stop before mutation or guest return. Keep the slot deferred. |
+| Diagnostic stop | Default for every unknown identity, signature, configuration or effect | Capture module, symbol, caller PC, slot and reason. Stop before mutation or guest return. Keep unresolved slots deferred and preserve existing bound diagnostic traps. |
 | Error stub | The ABI and a specific unsupported or unavailable result are established | Return the documented status for that input only. Test the guest error branch and output memory. |
 | Successful stub | The supported operation is provably effect-free for the observed inputs | Validate all arguments, return the established value and test the caller's next operation. |
 | Session model | The caller needs state, output data or a resource | Implement the smallest coherent behavior with checked memory, ownership, lifetime, failure and teardown. Label modeled assumptions. |
@@ -51,15 +67,15 @@ Use a separate branch, worktree, test fixtures and build directory per owner. Co
 
 | Owner | Deferred slots | Scope and first independent deliverable |
 | --- | ---: | --- |
-| Integration | — | Own registry composition, trap allocation, session dispatch, live profiles, CLI/UI modes, shared CMake and the bounded run. Publish the inventory and one example adapter. |
-| System | 10 | UserService 2, SystemService 4, GameIntent 2, Sysmodule 1, RTC 1. Start with the observed UserService call and restart isolation. |
-| libc and kernel | 83 | libc 67, kernel 16. Group known memory, time and synchronization operations. Test guest bounds and failure atomicity before activation. |
+| Integration | — | Own registry composition, trap allocation, session dispatch, live profiles, CLI/UI modes, shared CMake and the bounded run. Verify #45 on the rebased #41 branch. Publish per-profile results. |
+| System | 10 | UserService 2, SystemService 4, GameIntent 2, Sysmodule 1, RTC 1. Preserve the priority-700 return and verify restart isolation across the new profiles. |
+| libc and kernel | 83 | libc 67, kernel 16. Verify the post-upload release, mapped texture lifetime and unchanged memory on failed copies. |
 | AGC | 210 | Classify library entry points separately from GPU packets. Build generated command/state fixtures and reject unknown operations at the exact offset. |
-| Driver and display | 45 | AGC driver 43, VideoOut 2. Reuse [#37](https://github.com/coma8765/gta5-port-macos/pull/37) for generated display work once merged. Test registration, slot reuse and ordered flips against the existing port. |
-| Audio and input | 24 | NGS2 14, AudioOut 4, Pad 6. Prioritize a generated Pad initialization fixture for the candidate stop in #38. Then test invalid handles, output bounds and teardown. |
+| Driver and display | 45 | AGC driver 43, VideoOut 2. Reuse the merged display queue. Check slot reuse, ownership and matching fences before adapting a real flip. |
+| Audio and input | 24 | NGS2 14, AudioOut 4, Pad 6. Reconcile #41 Pad state with #42 focus changes. Test invalid handles, silent audio behavior and teardown. |
 | Data and dialogs | 24 | UniversalDataSystem 12, SaveData 8, SaveDataDialog 3, CommonDialog 1. Start with isolated temporary storage and verified offline outcomes. Preserve real saves. |
 
-Each subsystem owns its files under `src/services/` or `src/gpu/` and its own tests. Hand the integrator a descriptor, handler, evidence and generated fixture. Only the integrator edits shared routing in `src/runtime/session.*`, `src/runtime/dt_init.cpp`, `experiments/live/profile.hpp` and `experiments/live/start.cpp`. Coordinate any temporary ownership transfer explicitly. With fewer agents, prioritize integration, System and the observed blocker. Queue the remaining families.
+Each subsystem owns its files under `src/services/` or `src/gpu/` and its own tests. Hand the integrator a descriptor, handler, evidence and generated fixture. Only the integrator edits shared routing in `src/runtime/session.*`, `src/runtime/dt_init.cpp`, `experiments/live/profile.hpp` and `experiments/live/start.cpp`. Coordinate any temporary ownership transfer explicitly. With fewer agents, prioritize integration and the owner of the observed blocker. Queue the remaining families.
 
 ## 4. Activate and verify one boundary at a time
 
@@ -75,8 +91,8 @@ The expected result is consumed by guest code, previously verified milestones st
 
 ## 5. Hand off to graphics
 
-Coordinate with the [submission bridge in #39](https://github.com/coma8765/gta5-port-macos/pull/39). Its proposed PS5S format keeps submission attempts separate from retired PS5G frames. Reuse the bridge after review.
+Use the merged [graphics submission bridge](../../../experiments/gpu/README.md#graphics-submission-bridge). Establish the import, trap, return PC and argument layout before registering a live site. Preserve a complete submission attempt as PS5S even if decoding fails. PS5G records retired generated draws. Keep all private captures local.
 
-At the first real submission, record the queue, caller, resource ranges, versions and synchronization privately. Check whether the [generated capture format](../../../experiments/gpu/README.md#generated-submission-capture-and-offline-replay) can represent it faithfully. Extend and version the format when required. Replay offscreen, reduce the first divergence to a generated regression, then connect a fresh submission to the registered display buffer and confirmed presentation.
+At the first real submission, record the queue, caller, resource ranges and versions. Check whether the current format can represent them faithfully. Extend and version it if required. Replay offscreen and reduce the first failing packet, shader or resource lookup to a generated regression. Then trace a fresh draw through the registered display buffer, matching flip, completion and confirmed presentation. Only that final chain establishes a live frame.
 
 Keep [direct Metal](../../../experiments/gpu/compare/README.md) for the current workload. Repeat the comparison when real workloads, larger targets or asynchronous frames justify it. Report capture, replay, live presentation and sustained performance separately. The live milestone requires a running guest's own draw to reach the window through a verified flip.

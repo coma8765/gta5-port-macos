@@ -2,36 +2,31 @@
 
 Build one macOS runtime for multiple PS5 games. ANIMAL WELL is the first private integration fixture. Select behavior by capability and keep title-specific expectations in tests.
 
-**Current milestone** — Two generated guest contexts can call a checked read service and resume through a guest return. Drawing variants of A and B submit synthetic commands, receive completed fences and flip distinct Metal frames. ANIMAL WELL reached its first verified libc call in the [5C Live experiment](STEP5C.md). The [extended 5D run](STEP5D.md) returned from `_init_env` and both `atexit` registrations. The entry stub then called `DT_INIT` and returned after 144 constructors. Main reached the game-intent initialization import. The opt-in offline models initialized game intent and opened a virtual video port. The user service initialized with priority 700. The guest stopped at the unresolved `scePadInit` call.
+**Current milestone after #40** — The [merged Step 5D run](STEP5D.md) returned through 144 constructors, entered main, opened a virtual video port and initialized UserService at priority 700. It stopped at `scePadInit` after 15,380 dispatches. The running game has yet to submit and present a verified frame.
 
-**Fork progress** — [5A and 5B evidence](STEP5AB.md) covers static provider comparisons and generated serialized startup. The no-provider baseline still blocks. The 5C mode stops at the first import. The two 5D modes stop before callback registration and before the initializer call, respectively.
+**Next action** — Follow the [parallel service integration sequence](../parallel-platform-services/PLAN.md#1-integrate-the-current-branches). Check that the rebased application-services branch includes the upload changes, then verify all rows at the stop before the source image is freed. Keep draft PR observations separate from results on master.
 
 ### Parallel workstreams
 
-Start each branch from the merged [Step 5 baseline](https://github.com/coma8765/gta5-port-macos/pull/13) or a later reviewed revision. See [task ownership and integration checks](PROCESS.md).
-
-| Workstream | First deliverable | Evidence to advance |
+| Workstream | Current work | Evidence to advance |
 | --- | --- | --- |
-| [5A · Startup imports](#5a-resolve-startup-imports) | Explain the five unresolved writes and the rejected dependencies | Every required dependency and startup write has a verified provider. Every deferred call has a defined resolution or stop policy |
-| [5B · CPU qualification](#5b-qualify-one-cpu-configuration) | Test the exact backend and execution mode intended for startup | Generated guests pass isolation, ABI, initialization, fault, service and cancellation checks |
-| [6A · macOS window](#6a-show-a-synthetic-draw-in-a-macos-window) | Present the existing synthetic Metal draw with diagnostics | Changing the input literal visibly changes the frame. Readback and presentation both pass with the CPU disabled |
-
-**First execution** — [5C](#5c-attempt-one-bounded-start) joined 5A and 5B for a bounded stop at the first service boundary. [5D](#5d-implement-services-as-the-guest-reaches-them) adds the observed services one at a time. A window is optional for this work.
-
-**From window to game frame** — [6B](#6b-present-generated-guest-frames) presents generated guest frames independently of private startup. [Step 6 Live](#step-6-live-present-a-frame-from-a-running-game) requires both the renderer and a running game that reaches a graphics submission.
+| [5D · Runtime](#5d-implement-services-as-the-guest-reaches-them) | Integrate #41 with the #45 row checks and retain the earlier [launcher modes](../../../apps/macos/StartupModes.hpp) | Verify the mapped texture, 540 rows and padding at the stop before freeing the source. Validate the release separately and identify the next guest boundary |
+| [6 Live · Graphics](#step-6-live-present-a-frame-from-a-running-game) | Preserve generated display and replay coverage while identifying the first actual submission | Verify the binding, caller and ABI. Retain checked snapshots and reproduce the first unsupported operation offline |
+| [7 · Input](#step-7--add-interaction-audio-and-persistent-state) | Test #42 window and controller handling alongside runtime work | Verify focus changes, guest-visible input and buffer conversion independently. Confirm a fresh guest flip on the integrated runtime |
 
 ### What the merged code proves
 
-| Baseline | Verified result | Remaining limit |
+| Area | Verified result | Remaining limit |
 | --- | --- | --- |
-| [Step 2](STEP2.md) and [Step 3](https://github.com/coma8765/gta5-port-macos/pull/10) | The loader reports 17 direct dependencies and all 3,223 main relocations. Generated tests verify typed bindings | Five startup writes are unresolved. The 406 deferred calls have no executable thunks |
-| [Step 4](https://github.com/coma8765/gta5-port-macos/pull/11) | Serialized Unicorn passes 100 schedules and 100 cancellations. Raw and mapped A → B → A agree | Synthetic timing varies. No CPU configuration qualifies for private input yet |
-| [Step 5](https://github.com/coma8765/gta5-port-macos/pull/13) | Fixture C reads distinct bytes from two handles through both content sources. Release passed 27/27 including four read-only private checks and 12/12 with CPU disabled | Only the harness registers the test ABI. The private startup ABI and services remain unverified |
-| [Step 6 offline](https://github.com/coma8765/gta5-port-macos/pull/12) | A decoded literal controls RGB gain in two offscreen Metal draws | C1 inspection is separate. Guest shader pairs, renderer selection and live presentation remain open |
+| [Loader and providers](STEP5AB.md) | The main module has 3,223 relocations. The opt-in startup profile supplies the five eager writes | The unmodified static check still reports its own blockers. Compare counts within a named profile |
+| [CPU and bounded execution](STEP5C.md) | Generated isolation and scheduling tests gate private startup. The first import and later checkpoints remain selectable | The latest [5D timing](STEP5D.md) exceeded the frame budget. Sustained game performance is unknown |
+| [Application services](STEP5D.md) | Six services returned in main. The UserService profile leaves 395 deferred slots versus 396 for VideoOut | Controller initialization and later texture checkpoints are branch work |
+| [Renderer](../../../experiments/gpu/compare/README.md) | Generated workloads exercise shader translation, blending and resource reuse. Direct Metal was selected for this workload | No live workload comparison |
+| [Display and replay](../../../experiments/gpu/README.md#graphics-submission-bridge) | Generated V presents ordered flips. PS5S records a submission attempt and PS5G records generated frame history | Offline replay and generated presentation do not establish a live game frame |
 
 ## 1. Starting point and scope
 
-The merged baseline includes five CMake libraries, a read-only CLI, generated guest fixtures and CPU and GPU experiments. Initial measurements used arm64 macOS 26.7.3 with Apple Clang 21, CMake 4.5 and a discoverable Metal compiler.
+The merged baseline includes five core libraries, a display library, CLI workers, a macOS app and generated fixtures. Initial measurements used arm64 macOS 26.7.3 with Apple Clang 21, CMake 4.5 and a discoverable Metal compiler.
 
 The [PS5 hardware specifications](https://blog.playstation.com/2020/03/18/unveiling-new-details-of-playstation-5-hardware-technical-specs/) describe an x86-64 CPU and an RDNA 2-based GPU. Plan for three distinct translation problems on this Mac.
 
@@ -39,7 +34,7 @@ The [PS5 hardware specifications](https://blog.playstation.com/2020/03/18/unveil
 | --- | --- | --- |
 | Guest instructions | An arm64-hosted x86-64 engine and an experimental x86-64 Rosetta worker | Correct integer, floating-point, SIMD, TLS, atomic and fault behavior, then measured throughput |
 | Guest operating environment | A process loader and high-level implementations of imported services | Correct calls, returns, memory effects, waits and errors in independent programs |
-| Guest graphics | Decode submissions into validated state, resources and shader operations, then compare Metal and MoltenVK | Correct guest-generated frames and synchronization across distinct workloads |
+| Guest graphics | Decode submissions into validated state, resources and shader operations for direct Metal | Correct guest-generated frames and synchronization across distinct workloads |
 
 Start with offline applications from the user's own authorized, already readable dumps, decrypted where required. No key acquisition, decryption or protection removal is part of this project. Keep keys, firmware, SDK files, game data, extracted modules and private captures out of Git, CI artifacts and releases. Inspect readable ranges individually. A readable header says nothing about the remaining segments or rights to distribute them.
 
@@ -47,9 +42,9 @@ Defer a complete console OS, firmware boot, network services and a general packa
 
 ## 2. Platform boundaries
 
-Use C++20, CMake and CTest in one repository. Keep one CLI and a common session lifecycle for the future app. Keep the five internal static libraries independently testable. The CPU target is optional. The generated drawing harness connects the session to the GPU through synchronous submit and flip callbacks.
+Use C++20, CMake and CTest in one repository. Keep the CLI workers and the macOS app on a common session lifecycle. Test the core libraries and display queue independently. The CPU target is optional. The generated drawing harness connects the session to the GPU through synchronous submit and flip callbacks.
 
-### Five internal libraries
+### Internal libraries
 
 | CMake target | Owns | Direct platform dependencies | Standalone test |
 | --- | --- | --- | --- |
@@ -58,12 +53,14 @@ Use C++20, CMake and CTest in one repository. Keep one CLI and a common session 
 | `ps5_cpu` | Register state, execution backends, faults and service exits | None. Receives a guest memory interface | Execute a tiny program and return a typed exit without linking services |
 | `ps5_gpu` | Packet decoder, state, shader translation and render operations | None. Receives bounded snapshots and a renderer interface | Decode an offline submission without a CPU, OS services or window |
 | `ps5_runtime` | Session, guest memory ownership, linking policy, threads, services, scheduling and reporting | Content and loader, optional CPU and GPU | Run A → B → A against deterministic backends |
+| `ps5_display` | Session-local buffer registrations, pending flips and retirement | Checked guest memory and virtual video port interfaces | Reject busy slots and distinguish completion from presentation |
 
-Keep shared value types and narrow interfaces in `include/ps5/`. Each component owns its public header and keeps implementation details private. The four lower-level libraries are independent. The loader returns a mapping plan for the runtime to apply. When guest code requests a service, the CPU returns control to the runtime for dispatch. GPU completion reaches the scheduler through an event. This prevents a CPU → services → CPU dependency cycle.
+Keep shared value types and narrow interfaces in `include/ps5/`. Each component owns its public header and keeps implementation details private. The display queue has no dependency on AppKit. The loader returns a mapping plan for the runtime to apply. When guest code requests a service, the CPU returns control to the runtime for dispatch. Generated draws complete synchronously. Keep completion, flip and presentation separate when adding asynchronous work. This prevents a CPU → services → CPU dependency cycle.
 
 ```text
 CLI or macOS app
 ├── host adapters for display, input and audio
+│   └── ps5_display
 └── ps5_runtime
     ├── ps5_content
     ├── ps5_loader
@@ -227,13 +224,12 @@ Use the [parallel service plan](../parallel-platform-services/PLAN.md) to invent
 
 **Synthetic renderer coverage** — The [shader pair and queue tests](../../../experiments/gpu/README.md#synthetic-shader-pair-and-queue) cover split register updates, translated vertex data, fragment sampling, texture versions and separate completion, flip and presentation records. A and B still submit once per session. [Generated guest M](../../../experiments/gpu/README.md#multiple-frames-in-one-synthetic-session) submits three frames in one session, changes RGB operations and reuses Metal resources across completed draws. [Synthetic capture and offline replay](../../../experiments/gpu/README.md#generated-submission-capture-and-offline-replay) record queue metadata, resource snapshots and fence events for A, B and M. Replay can run with CPU support disabled. Capture, replay and presentation from a running game remain unverified.
 
-**Renderer work** — Extend coverage in separate changes while preserving the generated frame tests.
+**Remaining renderer work** — Extend coverage from captured evidence while preserving the generated frame tests.
 
 1. **Decode commands.** Extend the verified packet reader in `src/gpu/commands.cpp`. Distinguish AGC library calls, command packets and display flips. Track queue order, register changes, indirect reads, address bounds, resource versions, tiling, formats and fences. Stop on unsupported operations with a packet offset. Use hand-built positive and negative cases for known fields and compare against independent recorded observations.
-2. **Translate a shader.** Use `src/gpu/shader/` to decode one small vertex and fragment pair into typed operations. Check instruction lengths, operand values, lane masks, interpolation and resource bindings independently. Compare the supported subset with the [AMD ISA decoder](https://github.com/GPUOpen-Tools/isa_spec_manager) where architectures agree. Reject unsupported operations. Check a known shader result before testing rasterization.
-3. **Choose the host backend.** In `experiments/gpu/`, run one offscreen clear and textured, blended triangle through the same decoded state. Compare direct [Metal](https://developer.apple.com/documentation/metal/) with validated [SPIR-V](https://github.com/KhronosGroup/SPIRV-Tools) and Vulkan via [MoltenVK](https://github.com/KhronosGroup/MoltenVK). SPIR-V can also feed [SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross) for Metal shaders. Both designs still need a guest decoder and shader translator.
-4. **Make the comparison decisive.** Require exact clear colors, agreed interior samples within one 8-bit level per channel, correct fence order and no missing features for the test. Compare cold compilation, warm p95 over 1,000 draws, memory and implementation effort. Choose one passing route. Prefer the smaller implementation if warm timings are within 10% and both meet the frame budget. If neither passes, isolate the first failing stage before adding features.
-5. **Integrate one renderer.** Reuse the 6A window. Cache pipelines by shader, state, translator version and device capabilities. Test buffer reuse, synchronization and teardown. Keep the original A and B startup regressions alongside the drawing variants.
+2. **Translate a shader.** Use `src/gpu/shader/` to extend the existing typed vertex and fragment subset when a captured shader requires it. Check instruction lengths, operand values, lane masks, interpolation and resource bindings independently. Compare the supported subset with the [AMD ISA decoder](https://github.com/GPUOpen-Tools/isa_spec_manager) where architectures agree. Reject unsupported operations. Check a known shader result before testing rasterization.
+3. **Keep the measured backend.** Use [direct Metal for the synthetic workload](../../../experiments/gpu/compare/README.md). Repeat the MoltenVK comparison for representative larger targets, asynchronous frames or live submissions. Preserve exact clear colors, interior samples within one 8-bit level, correct fence order and the 1,000-draw warm p95 check. Retain cold setup and memory measurements.
+4. **Integrate live presentation.** Reuse the Metal viewport. Cache pipelines by shader, state, translator version and device capabilities. Test buffer reuse, synchronization and teardown. Keep the original A and B startup regressions alongside the drawing variants.
 
 **Pass** — Both generated guests submit different frames, match independent readbacks and reach presentation. A missing resource or unsupported command stops with a precise offset before presenting a new frame.
 
@@ -245,7 +241,7 @@ Use the [parallel service plan](../parallel-platform-services/PLAN.md) to invent
 
 **[Graphics submission bridge](../../../experiments/gpu/README.md#graphics-submission-bridge)** — The bounded runtime can snapshot a registered submission site and pass it to `ps5_gpu`. Generated tests exercise capture before decode, failure diagnostics and offline replay. The current live prefix initializes the user service and stops at `scePadInit`. No submission site has been verified there.
 
-Once 5D reaches a graphics submission, record the queue, guest PC, buffer ranges, resource snapshots and synchronization order privately. Replay the submission offscreen and isolate the first missing or divergent state. With 6B verified, trace a fresh live draw through buffer registration, display flip and presentation.
+Use the [graphics handoff](../parallel-platform-services/PLAN.md#5-hand-off-to-graphics) after a verified submission. A graphics callback, texture upload or successful offline replay alone cannot earn presentation credit.
 
 **Pass** — Correlate a running game's own submission with the frame displayed in the window. Report capture, replay and live presentation separately. A synthetic draw or prerecorded replay earns no live-frame credit.
 
@@ -259,7 +255,7 @@ Once 5D reaches a graphics submission, record the queue, guest PC, buffer ranges
 
 ### Step 8 — Ship a reusable macOS launcher and compatibility report
 
-1. Reuse the Step 6 presenter in a thin app under `apps/macos/` that registers local sources, displays title, version and last result, and lets users launch, pause, resume, stop and reopen a session. Use the CLI’s runtime and report schema. Handle missing files and updates without discarding saves.
+1. Extend the existing launcher under `apps/macos/` with persistent source registration, title, version, last result, pause and resume. Preserve the existing launch, stop, reopen and offline replay controls. Use the CLI’s runtime and report schema. Handle missing files and updates without discarding saves.
 2. In `tests/integration/`, run headless synthetic tests on every change. Add opt-in tests for user-supplied images by path. Separate local evidence from publishable test fixtures. Review signing, entitlements and the selected CPU backend on a clean Mac before packaging.
 3. For each title and version, record the highest **observed** milestone and its evidence. Track identified, mapped, executing, first frame, interactive, and save/relaunch separately. Record unsupported services and graphics features even after a successful boot.
 4. Measure startup time, median and p95 frame duration, peak memory and audio underruns for a repeatable scene. Compare against the title’s observed target cadence. Profile the limiting subsystem before optimizing it.
