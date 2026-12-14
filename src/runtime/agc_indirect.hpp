@@ -45,6 +45,15 @@ inline Packet checked_packet(cpu::Engine& engine, uint64_t command, uint32_t hea
     return words;
 }
 
+// Guest execution resumes between the address patch, table copy and count
+// update. Recheck the complete pointer and count before either mutation.
+inline void verify_list(cpu::Engine& engine, uint64_t packet, uint32_t header,
+                        uint64_t table, uint64_t count) {
+    const auto words = checked_packet(engine, packet, header);
+    if ((uint64_t(words[2]) << 32 | words[1]) != table || words[4] != count)
+        throw std::runtime_error("changed_register_list");
+}
+
 inline uint64_t address(cpu::Engine& engine, const cpu::Registers& args, uint32_t header) {
     checked_packet(engine, args.rdi, header);
     if (!args.rsi || args.rsi % 4) throw std::runtime_error("unsupported_agc_indirect_address");

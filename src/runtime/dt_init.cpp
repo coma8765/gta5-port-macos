@@ -1339,11 +1339,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (!pair_count || args.rdi != table || args.rdx != pair_count * 8 ||
                         args.rsi != stack_word(engine, shader + (cx ? 0x18 : 0x20)))
                         throw std::runtime_error("invalid_register_copy");
+                    indirect::verify_list(engine, packet, cx ? indirect::cx : indirect::sh, table, 0);
                     return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
                 })) return event;
             } else if (!run(cx ? cx_add_binding : sh_add_binding, [&](const auto& args) {
                 if (args.rdi != packet || args.rsi != pair_count)
                     throw std::runtime_error("invalid_register_count");
+                indirect::verify_list(engine, packet, cx ? indirect::cx : indirect::sh, table, 0);
                 return cx ? agc_cx_add(engine, args) : agc_sh_add(engine, args);
             })) return event;
             break;

@@ -58,9 +58,24 @@ inline void test_agc_indirect() {
         p[1] = 0x20000;
         p[2] = 1;
         verify_all();
+        indirect::verify_list(*engine, buffer, opcode, regs, 0);
+        constexpr uint64_t sentinel = 0x123456789abcdef0ull;
+        store(regs, sentinel);
+        for (auto index : {1, 2, 4}) {
+            // A different aligned address or valid but unexpected prior count.
+            p[index] ^= index == 1 ? 8u : 1u;
+            store(buffer, p);
+            reject([&](cpu::Engine& guest, const cpu::Registers&) {
+                indirect::verify_list(guest, buffer, opcode, regs, 0);
+            }, {});
+            verify(regs, sentinel);
+            p[index] ^= index == 1 ? 8u : 1u;
+        }
+        store(buffer, p);
         if (add(*engine, {.rdi = buffer, .rsi = 2}) || add(*engine, {.rdi = buffer, .rsi = 3}))
             throw std::runtime_error("indirect count patch failed");
         p[4] = 5;
+        indirect::verify_list(*engine, buffer, opcode, regs, 5);
         verify_all();
         reject(add, {.rdi = buffer, .rsi = 0x3ffb});
         engine->protect_data(buffer, 16384, 4);
