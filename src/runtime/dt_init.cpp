@@ -313,6 +313,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     services::SaveMount saves;
     std::optional<uint64_t> cpu_physical;
     auto lookup = main.launch_calls.begin();
+    auto sample = main.sample_upload.begin();
+    uint64_t sample_address{}, sample_size{};
+    unsigned sample_index{};
     auto sampler = main.sampler_setup.begin();
     unsigned sampler_index{};
     uint64_t sampler_depth{};
@@ -327,7 +330,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     auto site = main.calls.begin();
     for (;;) {
         std::optional<PlatformCall> next;
-        bool texture = false, shader_step = false, launch_step = false, sampler_step = false;
+        bool texture = false, shader_step = false, launch_step = false, sampler_step = false, sample_step = false;
         if (site == main.calls.end()) {
             if (!main.continuation) break;
             if (stopped(main.return_pc)) {
@@ -387,9 +390,23 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (main.gain && ret == main.gain->return_pc && event.exit.state.rsp == main.gain->rsp &&
                        stack_word(engine, main.gain->rsp + 64) == main.gain->source) {
                 next = *main.gain;
-            } else if (main.remainder && ret == main.remainder->return_pc &&
-                       event.exit.state.rsp == main.remainder->rsp) {
-                next = *main.remainder;
+            } else if (sample != main.sample_upload.end() && ret == sample->return_pc) {
+                const auto& r = event.exit.state;
+                if (r.rsp != sample->rsp) return event;
+                sample_step = true;
+                next = *sample;
+                if (sample->service == Service::direct_allocate) {
+                    if (!sample->source || !r.rdi || r.rdi > services::DirectMemory::capacity ||
+                        r.rdi % sample->source || r.rsi != sample->source) return event;
+                    next->length = r.rdi;
+                } else if (sample->service == Service::cpu_map) {
+                    next->length = sample_size;
+                } else if (sample->service == Service::sampler_block || sample->service == Service::sampler_play) {
+                    next->source += sample_index;
+                    if (r.rdi != next->source || !ngs2.sampler_ready(r.rdi)) return event;
+                    if (sample->service == Service::sampler_block &&
+                        stack_word(engine, sample->output + 8) != sample_address) return event;
+                }
             } else if (lookup != main.launch_calls.end() && ret == lookup->return_pc) {
                 launch_step = true;
                 next = *lookup;
@@ -659,6 +676,23 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return ngs2.voice_control(engine.memory(), args.rdi, args.rsi);
             })) return event;
             ++configured;
+            break;
+        case Service::sampler_block:
+            if (!run(services::ngs2_voice_control_binding, [&](const auto& args) {
+                if (args.rdi != call.source || args.rsi != call.output)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.sampler_block(engine.memory(), args.rdi, args.rsi, call.options, direct_memory);
+            })) return event;
+            ++configured;
+            break;
+        case Service::sampler_play:
+            if (!run(services::ngs2_voice_run_binding, [&](const auto& args) {
+                if (args.rdi != call.source || args.rsi != call.output || args.rdx != call.length)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.sampler_play(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            playing = ngs2.voice_playing(call.source);
+            ++play_count;
             break;
         case Service::sampler_gain:
             if (!run(services::ngs2_voice_run_binding, [&](const auto& args) {
@@ -938,6 +972,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         }
+        case Service::thread_id:
+            if (!run(services::thread_id_binding, [&](const auto& args) {
+                return services::current_thread_id(engine.memory(), args.fs);
+            })) return event;
+            break;
         case Service::fmodf:
             if (!run(services::fmodf_binding, [&](const auto& args) {
                 const auto [value, divisor] = engine.scalar_args(event.thread);
@@ -1028,14 +1067,24 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             ++platform_calls;
         } else if (call.service == Service::sampler_gain) {
             ++platform_calls;
-        } else if (launch_step) {
-            if (call.service == Service::direct_allocate) cpu_physical = stack_word(engine, call.output);
+        } else if (sample_step) {
+            if (call.service == Service::direct_allocate) {
+                cpu_physical = stack_word(engine, call.output);
+                sample_size = call.length;
+            }
             if (call.service == Service::cpu_map) {
                 const auto address = stack_word(engine, call.output);
                 if (!direct_memory.cpu_contains(address, call.length) || engine.gpu_readable(address, call.length))
                     throw std::runtime_error("invalid_cpu_mapping");
+                sample_address = address;
                 cpu_physical.reset();
             }
+            if (++sample == main.sample_upload.end()) {
+                sample = main.sample_upload.begin();
+                ++sample_index;
+            }
+            ++platform_calls;
+        } else if (launch_step) {
             ++lookup;
             ++platform_calls;
         } else if (next && call.service != Service::fill_run) ++continued_calls;

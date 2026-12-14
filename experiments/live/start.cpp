@@ -475,7 +475,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     {Service::language, activate(Through::launch, 0x22529b0, "fZo48un7LK4#J#K"),
                                      image.bias + 0x1e5f4, inner_frame + 24, inner_frame + 52},
                                     {Service::copy, user_trap + 10, image.bias + 0x16121c, inner_frame + 104,
-                                     application_storage + 0x75448, inner_frame + 300, 36},
+                                     application_storage + 0x75448, inner_frame + 300, 36}};
+                                startup.main_call->sample_upload = {
                                     {Service::mutex_lock, activate(Through::launch, 0x2252850, "iS4aWbUonl0#D#E"),
                                      image.bias + 0x182e5, inner_frame - 184, image.bias + 0x22724f0},
                                     {Service::direct_allocate, user_trap + 76, image.bias + 0x16565,
@@ -485,10 +486,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     {Service::cpu_map, user_trap + 80, image.bias + 0x165d3,
                                      inner_frame - 264, inner_frame - 192, 65536, 65536, inner_frame - 176},
                                     {Service::mutex_unlock, activate(Through::launch, 0x2252858, "gTuXQwP9rrs#D#E"),
-                                     image.bias + 0x18315, inner_frame - 184, image.bias + 0x22724f0}};
-                                startup.main_call->remainder = PlatformCall{Service::fmodf,
-                                    activate(Through::launch, 0x2252828, "88Vv-AzHVj8#D#E"),
-                                    image.bias + 0x19bc56, inner_frame - 184, 0};
+                                     image.bias + 0x18315, inner_frame - 184, image.bias + 0x22724f0},
+                                    {Service::sampler_block, user_trap + 28, image.bias + 0x187b1,
+                                     inner_frame - 296, inner_frame - 248, 0x1048, 0, inner_frame - 144},
+                                    {Service::sampler_play, user_trap + 30, image.bias + 0x17410,
+                                     inner_frame - 264, inner_frame - 232, 0x1048, 1}};
+                                activate(Through::launch, 0x2253278, "np6xXcXEnXE#D#E");
+                                activate(Through::launch, 0x2252828, "88Vv-AzHVj8#D#E");
                                 startup.main_call->gain = PlatformCall{Service::sampler_gain,
                                     user_trap + 30, image.bias + 0x184be, inner_frame - 200,
                                     inner_frame - 168, image.bias + 0x1794a, 1};

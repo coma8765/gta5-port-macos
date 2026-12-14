@@ -177,6 +177,8 @@ inline constexpr std::array adapters{
             user_trap + 116, services::mutex_unlock_binding},
     Adapter{Through::launch, "libc", services::fmodf_nid,
             user_trap + 118, services::fmodf_binding},
+    Adapter{Through::launch, "libc", services::thread_id_nid,
+            user_trap + 120, services::thread_id_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

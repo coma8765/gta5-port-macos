@@ -91,6 +91,13 @@ void bindings() {
 
 int main() {
     bindings();
+    Memory tls;
+    tls.put(8, 8);
+    tls.put(16, 16);
+    require(current_thread_id(tls, 8) == 8 && current_thread_id(tls, 16) == 16, "thread identity");
+    tls.put(16, 8);
+    for (auto fs : {0, 16, 121})
+        reject(tls, "invalid_thread_self", [&] { current_thread_id(tls, fs); });
     Memory m;
     ThreadPad p, other;
     auto launch = [&] { return p.begin_launch(m, pad, output, child, entry); };

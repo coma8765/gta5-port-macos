@@ -2,6 +2,8 @@
 #include "runtime/native_startup.hpp"
 #include "services/heap.hpp"
 #include "services/compare.hpp"
+#include "services/scalar_math.hpp"
+#include "services/thread_pad.hpp"
 #include "services/memory.hpp"
 #include <bit>
 
@@ -37,6 +39,12 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
         call.length = r.rdi;
         return call;
     }
+    if (services::thread_id_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
+        return PlatformCall{Service::thread_id, pc, ret, r.rsp, 0};
+    // Pure scalar operation. The dispatcher verifies the direct call,
+    // PLT binding, active frame and guest RET at every caller.
+    if (services::fmodf_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
+        return PlatformCall{Service::fmodf, pc, ret, r.rsp, 0};
     if (services::malloc_binding(binding, pc) && r.rdi && r.rdi <= services::Heap::capacity)
         return PlatformCall{Service::allocate, pc, ret, r.rsp, 0, 0, r.rdi};
     if (services::realloc_binding(binding, pc) && r.rsi && r.rsi <= services::Heap::capacity) {

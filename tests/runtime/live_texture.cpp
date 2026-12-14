@@ -79,6 +79,8 @@ void libc_calls() {
         b.decision = loader::BindingDecision::bound;
         return next_libc_call(ranges, heap, b, exit, 0x800123);
     };
+    check(resolve("88Vv-AzHVj8#D#E").value().service == Service::fmodf, "scalar remainder");
+    check(!resolve("88Vv-AzHVj8#D#E", true), "deferred scalar remainder");
     r.rdi = 32;
     check(resolve("gQX+4GDQjpM#D#E").value().service == Service::allocate, "malloc");
     check(!resolve("gQX+4GDQjpM#D#E", true), "deferred malloc");

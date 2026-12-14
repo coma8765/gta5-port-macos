@@ -28,6 +28,8 @@ At `160143f` the launch profile answers the system language query with US Englis
 
 With stereo support at `9aa7ff4`, the guest completed 32 sampler voices. A second caller used a stack frame 32 bytes deeper. Retaining the selected layout through each voice’s four commands brought the total to **72 voices**. At 74,778 dispatches the guest requested a lock around another allocator. The run recorded 10,549 main service returns in 7.122 seconds and the original image digest matched.
 
+[Mutex #62](https://github.com/coma8765/gta5-port-macos/pull/62) resolves the constructor-initialized handle at its original address. The guest locked it, mapped 64 KiB through [CPU-only direct memory #63](https://github.com/coma8765/gta5-port-macos/pull/63) and released it. The mapping was excluded from GPU registration. After 218 scalar remainder calls, a third stack layout was observed for sampler index 72. The gain update returned at `3121096`, followed by the guest’s request to attach a waveform block. This was a service boundary at 75,240 dispatches with no submission.
+
 [CPU #56](https://github.com/coma8765/gta5-port-macos/pull/56) batches checked VAESDEC rounds on Apple silicon. The generated `vector_test --bench-rounds` benchmark measured a median 46.89 ms scalar and 4.38 ms batched for 73,728 rounds across five pairs. [CPU #57](https://github.com/coma8765/gta5-port-macos/pull/57) handles the repeated-byte inflate loop. Both use scalar fallback, preserve the instruction budget and leave deadline polling to the instruction hook. Host load varies between private launches.
 
 ## Automatic launch on the integrated platform
