@@ -69,14 +69,16 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
         BufferView vertices;
     };
     constexpr auto xyuv_size = VertexFetch::words * sizeof(Word);
-    constexpr auto packed_limit = 6 * std::max(xyuv_size, AttributeProgram::record_bytes);
+    constexpr auto packed_limit = std::max(6 * xyuv_size, streamed_vertices * AttributeProgram::record_bytes);
     const auto record_size = typed ? AttributeProgram::record_bytes : xyuv_size;
     std::vector<Draw> draws;
     for (const auto& event : events) {
         const auto* draw = std::get_if<CommandEvent>(&event);
         if (!draw) continue;
         if (draw->kind != CommandKind::draw) throw Error{"workload_order", draw->offset};
-        if ((vertex.empty() && draw->count != 3) || (typed && draw->count != 6))
+        if ((vertex.empty() && draw->count != 3) ||
+            (typed && draw->count != 6 && draw->count != streamed_vertices) ||
+            (!typed && draw->count == streamed_vertices))
             throw Error{"unsupported_draw", draw->offset};
         if (draws.size() == 64) throw Error{"draw_limit", draw->offset};
 
@@ -110,7 +112,7 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
             auto descriptors = std::span(words).first(typed ? 8 : 4);
             for (Word i = 0; i < descriptors.size(); ++i)
                 descriptors[i] = draw->require(0x2c4c + i);
-            vertices = typed ? resolve_vertex_attributes(descriptors, resources)
+            vertices = typed ? resolve_vertex_attributes(descriptors, resources, draw->count)
                              : resolve_buffer(descriptors, resources, draw->count);
             if (vertices.stride < record_size)
                 throw Error{"unsupported_vertex_stride", draw->offset, vertices.address, vertices.stride};

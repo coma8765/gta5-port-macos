@@ -465,7 +465,7 @@ and translated pair must produce identical bytes, including untouched pixels.
 The test also changes positions and UVs independently so a renderer that always
 uses the built-in triangle cannot pass.
 
-The ordered path supports `DRAW_INDEX_AUTO` with three or six vertices and
+The raw XYUV path supports ordered `DRAW_INDEX_AUTO` with three or six vertices and
 initiator 2. The six-vertex packet `0xc0012d00, 6, 2` matches the
 [Stream 1 adapter](https://github.com/coma8765/gta5-port-macos/pull/149).
 The generated rectangle uses two adjacent triangles and checks all 4,096
@@ -500,6 +500,15 @@ interpretation of the channels remains unverified.
 | 0 | 32_32_32_32_FLOAT | 16 |
 | 16 | 8_8_8_8_UNORM | 4 |
 | 20 | Padding | 0 |
+
+The generated typed replay also accepts `0xc0012d00, 24, 2`, matching the
+[streamed draw](https://github.com/coma8765/gta5-port-macos/pull/166).
+Both descriptors must advertise [76,800 records](https://github.com/coma8765/gta5-port-macos/pull/162)
+from a 300 × 8 KiB allocation. Replay checks the first 24 complete strides
+(768 bytes) and reads 480 bytes of attributes. The generated `streamed.ps5s`
+draws four quadrants and checks that changing UVs on the last six vertices
+affects only the last quadrant. The fixture uses the same two formats as the
+first upload. The guest shader's use of these fields remains unverified.
 
 For offline inspection, supply the address of a standalone 32-byte descriptor
 snapshot in a PS5S file. The diagnostic checks both views and writes six

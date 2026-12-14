@@ -49,9 +49,23 @@ def attributes(w=2):
     return data
 
 
-def descriptors(base, position=0x4dfac, color=0x38fac):
+def quadrants(redirect_last=False):
+    # Four nonoverlapping quads. Sample away from boundaries, so changing
+    # only the last six records redirects the bottom-right quadrant.
+    data = bytearray()
+    for top in (1, 0):
+        for left in (-1, 0):
+            u = 64 if left == -1 or (redirect_last and top == 0) else 192
+            v = 64 if top else 192
+            for x, y in ((0,0), (1,0), (0,1), (1,0), (1,1), (0,1)):
+                data += struct.pack("<4f4B", left+x, top-y, 0, 1, u, v, 255-u, 255-v)
+                data += bytes([0xa5])*12
+    return data
+
+
+def descriptors(base, position=0x4dfac, color=0x38fac, capacity=6):
     def view(address, control):
-        return [address & 0xffffffff, (32 << 16) | (address >> 32), 6, control]
+        return [address & 0xffffffff, (32 << 16) | (address >> 32), capacity, control]
     return view(base, position) + view(base + 16, color)
 
 
@@ -274,6 +288,40 @@ with tempfile.TemporaryDirectory() as directory:
     run(path, b"missing_acquire", **dict(typed, sync=False, second_source=texture,
         vertex_prefix=176, rebind=(0xc0087600, 0x4c, *descriptors(first-176))))
 
+    # The advertised capacity excludes page rounding. Only the active
+    # records are captured, even though the two descriptors cover a stream.
+    capacity = 300 * 8192 // 32
+    stream = dict(typed, counts=(24, 24), payload=quadrants(),
+                  views=descriptors(vertex_buffer, capacity=capacity))
+    streamed = run(path, **stream)
+    if streamed != rectangle:
+        raise RuntimeError("24 vertices did not cover all four quadrants")
+    # The next draw replaces both descriptors and keeps the same shader.
+    switched = dict(typed, counts=(6, 24), payload=attributes()+quadrants(),
+                    rebind=(0xc0087600, 0x4c, *descriptors(vertex_buffer+192, capacity=capacity)))
+    if run(path, **switched) != rectangle:
+        raise RuntimeError("six-to-streamed descriptor transition changed pixels")
+    redirected = run(path, **dict(stream, payload=quadrants(True)))
+    if redirected != row*32 + row[:128]*64:
+        raise RuntimeError("wrong UVs in last streamed quad")
+    run(path, b"unsupported_draw", counts=(24, 24))
+    run(path, b"unsupported_draw", **dict(six, counts=(24, 24), records=24, payload=six["payload"]*4))
+    run(path, b"unsupported_draw", **dict(stream, counts=(24, 25)))
+    run(path, b"unsupported_draw", **dict(stream, counts=(24, capacity)))
+    run(path, b"missing_range", **dict(stream, payload=quadrants()[:-1]))
+    run(path, b"invalid_vertex_shape", **dict(stream, counts=(24, 6)))
+    for wrong in (6, 24, capacity-1, 38*65536//32):
+        run(path, b"invalid_vertex_shape", **dict(stream, views=descriptors(vertex_buffer, capacity=wrong)))
+    run(path, b"invalid_vertex_shape", **dict(stream, rebind=(0xc0017600, 0x52, 24)))
+    run(path, b"unsupported_vertex_control", **dict(stream,
+        views=descriptors(vertex_buffer, color=0x38fad, capacity=capacity)))
+    # The last twelve bytes belong to the stride but no instruction loads them.
+    def adjacent(prefix):
+        return dict(stream, vertex_prefix=prefix, views=descriptors(first-prefix, capacity=capacity))
+    if run(path, **adjacent(756)) != rectangle:
+        raise RuntimeError("stream padding affected the draw")
+    run(path, b"vertex_target_alias", **adjacent(752))
+
     if len(sys.argv) >= 4:
         output = Path(sys.argv[3])
         output.mkdir(exist_ok=True)
@@ -286,3 +334,5 @@ with tempfile.TemporaryDirectory() as directory:
         (output / "attributes.ps5s").write_bytes(capture(**typed))
         (output / "attributes.rgba").write_bytes(rendered)
         (output / "frame.ps5s").write_bytes(capture(frame_prefix=frame_header, **typed))
+        (output / "streamed.ps5s").write_bytes(capture(**stream))
+        (output / "streamed.rgba").write_bytes(streamed)

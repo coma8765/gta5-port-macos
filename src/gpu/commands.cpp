@@ -323,7 +323,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
         case 0x2d:
             // Only ordered replay binds variable-length vertex buffers.
             // The synthetic reducer's consumers rely on exactly one triangle.
-            if ((w[0] != 3 && !(ordered && w[0] == 6)) || w[1] != 2)
+            if ((ordered ? !ordered_draw_count(w[0]) : w[0] != 3) || w[1] != 2)
                 throw Error{"unsupported_draw", p.offset};
             emit({CommandKind::draw, p.offset, w[0], current});
             break;

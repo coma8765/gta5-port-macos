@@ -10,22 +10,29 @@ namespace ps5::gpu {
 class VertexViews {
     using Descriptors = std::array<std::array<Word, 4>, 2>;
     friend VertexViews resolve_vertex_views(Address, std::span<const Snapshot>);
-    friend BufferView resolve_vertex_attributes(std::span<const Word>, std::span<const Snapshot>);
+    friend BufferView resolve_vertex_attributes(std::span<const Word>, std::span<const Snapshot>, Word);
     VertexViews(Address base, Descriptors descriptors, std::span<const uint8_t> data)
         : address(base), words(descriptors), bytes(data) {}
 
     static VertexViews resolve(const Descriptors& words, std::span<const Snapshot> resources,
-                               Address descriptors) {
+                               Address descriptors, Word count) {
+        // The stream advertises the unrounded allocation capacity, while
+        // DRAW_INDEX_AUTO consumes only the first 24 complete records.
+        constexpr Word stream_capacity = 300 * 8192 / 32;
+        if (count != 6 && count != streamed_vertices)
+            throw Error{"invalid_vertex_shape", 0, descriptors, 0, "resource"};
+        const Word capacity = count == streamed_vertices ? stream_capacity : 6;
         auto address = [](const auto& d){ return (Address(d[1] & 0xffff) << 32) | d[0]; };
         const auto base = address(words[0]);
         for (std::size_t i = 0; i < words.size(); ++i) {
             const auto& d = words[i];
-            if (!base || address(d) != base + i * 16 || ((d[1] >> 16) & 0x3fff) != 32 || d[2] != 6)
+            if (!base || address(d) != base + i * 16 || ((d[1] >> 16) & 0x3fff) != 32 || d[2] != capacity)
                 throw Error{"invalid_vertex_shape", i * 4, descriptors ? descriptors + i * 16 : 0, 16, "resource"};
         }
-        // Both views share one allocation. The second fetch ends at byte 192,
-        // so a full stride after the last second-half fetch is not required.
-        return {base, words, resource_range(base, 6 * 32, resources)};
+        // Validate address arithmetic for the advertised allocation without
+        // requiring inactive records to be present in the capture.
+        check_resource_range(base, capacity * 32);
+        return {base, words, resource_range(base, count * 32, resources)};
     }
 
     void check_attributes() const {
@@ -87,19 +94,19 @@ inline VertexViews resolve_vertex_views(Address descriptors, std::span<const Sna
     VertexViews::Descriptors words;
     static_assert(sizeof(words) == size);
     std::memcpy(words.data(), raw.data(), size);
-    return VertexViews::resolve(words, resources, descriptors);
+    return VertexViews::resolve(words, resources, descriptors, 6);
 }
 
-// Direct SH bindings already supply the two V#s. Return the full borrowed
-// allocation range so execution can resolve the current writer version.
+// Direct SH bindings supply the two V#s. Expose only the active prefix
+// so execution can resolve current writer versions for the fetched fields.
 inline BufferView resolve_vertex_attributes(std::span<const Word> eight_words,
-                                            std::span<const Snapshot> resources) {
+                                            std::span<const Snapshot> resources, Word count = 6) {
     if (eight_words.size() != 8)
         throw Error{"invalid_vertex_descriptors", 0, 0, eight_words.size_bytes(), "resource"};
     VertexViews::Descriptors words;
     std::memcpy(words.data(), eight_words.data(), sizeof(words));
-    const auto pair = VertexViews::resolve(words, resources, 0);
+    const auto pair = VertexViews::resolve(words, resources, 0, count);
     pair.check_attributes();
-    return {pair.address, 32, 6, pair.bytes};
+    return {pair.address, 32, count, pair.bytes};
 }
 }

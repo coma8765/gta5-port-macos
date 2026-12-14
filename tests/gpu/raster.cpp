@@ -80,6 +80,8 @@ int main() try {
     const auto six = resolve_raster(rectangle, 32, 16);
     require(six.source_over && six.vertex_count == 6 && a.vertex_count == 3,
             "rectangle lost blend or count");
+    rectangle.count = 24;
+    require(resolve_raster(rectangle, 32, 16).vertex_count == 24, "lost streamed count");
     rectangle.count = 4;
     rejects(rectangle, "unsupported_draw");
     rejects({CommandKind::draw, 77, 3, {}}, "missing_register");
