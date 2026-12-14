@@ -2,6 +2,7 @@
 #include "runtime/native_startup.hpp"
 #include "services/heap.hpp"
 #include "services/memory.hpp"
+#include <bit>
 
 namespace ps5::runtime {
 // Select an existing handler while stopped at a live guest trap. The caller
@@ -27,9 +28,12 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
     if (services::realloc_binding(binding, pc) && r.rsi && r.rsi <= services::Heap::capacity) {
         if (r.rdi) {
             const auto& site = ranges.resize;
+            // The decoder doubles its 8 KiB buffer. The site pins the
+            // minimum growth request and the heap tracks unpadded lengths.
             if (!site || site->service != Service::reallocate || site->trap_pc != pc ||
-                site->return_pc != ret || site->rsp != r.rsp || site->length != r.rsi ||
-                r.rdi < ranges.temporary_begin || !heap.owns(r.rdi)) return std::nullopt;
+                site->return_pc != ret || site->rsp != r.rsp ||
+                r.rsi < site->length || !std::has_single_bit(r.rsi) ||
+                r.rdi < ranges.temporary_begin || !heap.owns(r.rdi, r.rsi / 2)) return std::nullopt;
         }
         return PlatformCall{Service::reallocate, pc, ret, r.rsp, r.rdi, 0, r.rsi};
     }

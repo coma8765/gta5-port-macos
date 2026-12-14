@@ -111,6 +111,8 @@ void check_contains() {
     const auto first = heap.malloc(32);
     const auto adjacent = heap.operator_new(17);
     const auto empty = heap.malloc(0);
+    require(view.owns(first, 32) && !view.owns(first + 7, 25) && view.owns(adjacent, 17) &&
+            !view.owns(adjacent, 32) && view.owns(empty, 0), "wrong requested extent");
     require(view.contains(first, 32) && view.contains(first + 7, 25) &&
             view.contains(adjacent, 17) && view.contains(adjacent + 16, 1), "live span rejected");
     require(!view.contains(first, 0) && !view.contains(first - 1, 2) &&
@@ -120,7 +122,8 @@ void check_contains() {
     require(!view.contains(UINT64_MAX - 1, 4) && !view.contains(first + 1, UINT64_MAX),
             "accepted wrapping span");
     heap.free(adjacent);
-    require(!view.contains(adjacent, 1) && view.contains(first, 32), "freed span retained");
+    require(!view.owns(adjacent, 17) && !view.contains(adjacent, 1) &&
+            view.contains(first, 32), "freed span retained");
     require(heap.malloc(1) == adjacent && view.contains(adjacent, 1) &&
             !view.contains(adjacent, 2), "stale extent after reuse");
     heap.free(first);
@@ -190,6 +193,8 @@ void check_realloc() {
     const auto grown = heap.realloc(memory, first, 33);
     auto expected = original;
     std::copy_n(original.begin(), 17, expected.begin() + 32);
+    require(heap.owns(grown, 33) && !heap.owns(grown, 17) && !heap.owns(first, 17),
+            "resize retained old extent");
     require(grown == first + 32 && memory.bytes == expected && !heap.contains(first, 1) &&
             heap.contains(grown, 33), "realloc growth or padding");
     reject(first, 8, "invalid_heap_realloc");
