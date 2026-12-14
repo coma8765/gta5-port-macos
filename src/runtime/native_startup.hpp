@@ -67,6 +67,8 @@ struct PlatformCall {
     uint64_t parent_return{};
     uint32_t embedded_header_bytes{}, embedded_code_bytes{};
     uint8_t embedded_type{};
+    // Exact image-resident descriptor for a profiled update buffer.
+    uint64_t image_descriptor{};
 };
 struct TextureSites {
     PlatformCall allocate, label, map, clear, copy, release;

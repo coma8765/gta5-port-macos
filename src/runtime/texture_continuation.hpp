@@ -15,6 +15,7 @@ public:
                                      const services::Heap& heap, const services::DirectMemory& direct,
                                      cpu::Engine& engine, bool update = false) const {
         const auto& r = exit.state;
+        if (site.image_descriptor && (!update || !site.options)) return {};
         const auto it = buffers.find(r.rdi);
         if (it == buffers.end() || !direct.mapped(r.rdi, it->second) ||
             site.service != Service::copy || exit.reason != cpu::Reason::service ||
@@ -42,10 +43,21 @@ public:
                 word(r.rsp + 40) != r.rsp + parent || word(r.rsp + 48) != site.parent_return) return {};
             if (site.options) {
                 if (!heap.contains(r.rsi, r.rdx) || !heap.contains(site.options, 8) ||
-                    word(site.options) != descriptor || !heap.contains(*descriptor, 8)) return {};
+                    word(site.options) != descriptor) return {};
+                if (!site.image_descriptor && !heap.contains(*descriptor, 8)) return {};
             } else if (site.length != 16 || r.rsi < r.rsp + 56 || r.rsi > r.rsp + parent - 16) return {};
+            if (site.image_descriptor) {
+                // This caller uploads the entire view. Both saved pointers
+                // and the live slot must identify the profiled image record.
+                if (*descriptor != site.image_descriptor || *descriptor > UINT64_MAX - 15 ||
+                    (*descriptor >= services::Heap::base - 15 &&
+                     *descriptor < services::Heap::base + services::Heap::capacity)) return {};
+                const auto metadata = word(*descriptor + 8);
+                if (!metadata || uint64_t(uint32_t(*metadata)) * 16 != r.rdx) return {};
+            }
             const auto address = word(*descriptor);
             if (!address || (*address & 0xffffffffffffull) != r.rdi) return {};
+            if (site.image_descriptor && ((*address >> 48) & 0x3fff) != 16) return {};
         } else if (!heap.contains(r.rsi, r.rdx)) return {};
         std::array<uint8_t, 4> length{};
         std::array<uint8_t, 8> source{};
