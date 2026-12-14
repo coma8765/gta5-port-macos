@@ -180,6 +180,27 @@ void test_banks() {
     rejects([&]{ queue.reduce({setup, memory}); }, "unsupported_register", 0);
 }
 
+void test_draw_counts() {
+    // Same packet as the observed AGC DrawIndexAuto adapter. The generated
+    // three-vertex workloads still use the strict, unordered entry point.
+    Word words[]{0xc0012d00, 3, 2, 0xc0012d00, 6, 2};
+    CommandReducer queue;
+    auto ordered = [&]{ return queue.reduce_ordered({words, {}}, 0x1000); };
+    const auto events = ordered();
+    check(events.size() == 2);
+    check(std::get<CommandEvent>(events.front()).count == 3);
+    const auto& draw = std::get<CommandEvent>(events.back());
+    check(draw.kind == CommandKind::draw && draw.offset == 3 && draw.count == 6);
+    rejects([&]{ queue.reduce({words, {}}); }, "unsupported_draw", 3);
+    words[5] = 1;
+    rejects(ordered, "unsupported_draw", 3);
+    words[5] = 2;
+    for (Word count : {0u, 1u, 2u, 4u, 5u, 7u, 9u, UINT32_MAX}) {
+        words[4] = count;
+        rejects(ordered, "unsupported_draw", 3);
+    }
+}
+
 void test_reduction_failure() {
     CommandReducer queue([](Word reg) { return reg == 0x2c08; });
     Word bad[]{0xc0017600, 8, 0x11, 0xc0012d00, 3, 2, 0xc001ff00, 3, 2};
@@ -210,6 +231,7 @@ void test_reduction_failure() {
 int main() {
     test_command_events();
     test_banks();
+    test_draw_counts();
     test_reduction_failure();
     test_indirect_tables();
     test_synthetic_registers();

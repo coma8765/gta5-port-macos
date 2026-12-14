@@ -125,12 +125,13 @@ unsigned PixelRenderer::translations() const { return resources->translations; }
 int PixelRenderer::draw(std::span<const Word> code, const ImageView& texture,
                         const ImageView& target, const RasterState& state, std::vector<uint8_t>& out,
                         std::span<const Word> vertex, std::span<const uint8_t> vertices) {
-    constexpr auto bytes = 3 * VertexFetch::words * sizeof(Word);
+    validate_raster(state, target.width, target.height, 0);
+    if (vertex.empty() && state.vertex_count != 3) throw Error{"unsupported_draw", 0};
+    const auto bytes = state.vertex_count * VertexFetch::words * sizeof(Word);
     if (vertices.size() != (vertex.empty() ? 0 : bytes))
         throw Error{"invalid_vertex_buffer", 0, 0, vertices.size(), "resource"};
     validate(texture);
     validate(target);
-    validate_raster(state, target.width, target.height, 0);
     @autoreleasepool {
         auto& r = *resources;
         Resources::Variant* variant = nullptr;
@@ -153,7 +154,7 @@ int PixelRenderer::draw(std::span<const Word> code, const ImageView& texture,
             [encoder setVertexBytes:vertices.data() length:vertices.size() atIndex:VertexFetch::buffer_slot];
         [encoder setFragmentTexture:src atIndex:PixelSample::texture_slot];
         [encoder setFragmentSamplerState:r.sampler atIndex:PixelSample::sampler_slot];
-        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:state.vertex_count];
         [encoder endEncoding];
         [commands commit];
         [commands waitUntilCompleted];

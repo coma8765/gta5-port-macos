@@ -75,6 +75,13 @@ int main() try {
     }
     rejects(reduce(0x1e0, 0x45010504).back(), "unsupported_blend");
     rejects(reduce(0x94, 0x80000000, 5).back(), "unsupported_topology");
+    auto rectangle = draws.front();
+    rectangle.count = 6;
+    const auto six = resolve_raster(rectangle, 32, 16);
+    require(six.source_over && six.vertex_count == 6 && a.vertex_count == 3,
+            "rectangle lost blend or count");
+    rectangle.count = 4;
+    rejects(rectangle, "unsupported_draw");
     rejects({CommandKind::draw, 77, 3, {}}, "missing_register");
     rejects({CommandKind::dispatch, 16, 3, {}}, "unsupported_draw");
 } catch (const Error& e) {

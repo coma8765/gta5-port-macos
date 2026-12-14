@@ -62,6 +62,7 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
         const auto* draw = std::get_if<CommandEvent>(&event);
         if (!draw) continue;
         if (draw->kind != CommandKind::draw) throw Error{"workload_order", draw->offset};
+        if (vertex.empty() && draw->count != 3) throw Error{"unsupported_draw", draw->offset};
         if (draws.size() == 64) throw Error{"draw_limit", draw->offset};
 
         const Address lo = draw->require(0x2c08), hi = draw->require(0x2c09);
@@ -90,12 +91,12 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
                 throw Error{"unsupported_vertex_layout", draw->offset};
             std::array<Word, 4> descriptor;
             for (Word i = 0; i < descriptor.size(); ++i) descriptor[i] = draw->require(0x2c4c + i);
-            vertices = resolve_buffer(descriptor, resources, 3);
+            vertices = resolve_buffer(descriptor, resources, draw->count);
             if (vertices.stride < record_size)
                 throw Error{"unsupported_vertex_stride", draw->offset, vertices.address, vertices.stride};
             // Match the indexed fetches below. Padding and inactive records
             // do not participate in the draw's read dependencies.
-            for (Word i = 0; i < 3; ++i)
+            for (Word i = 0; i < draw->count; ++i)
                 if (overlaps(vertices.address + i * vertices.stride, record_size, target))
                     throw Error{"vertex_target_alias", draw->offset, target.address, target.bytes.size()};
         }
@@ -122,14 +123,14 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
         auto [texture, target, raster, vertices] = draws[index++];
         // Only the four dwords fetched per vertex participate in dependencies.
         // Resolve their current writer after all preceding acquire operations.
-        std::array<uint8_t, 3 * record_size> packed;
+        std::array<uint8_t, 6 * record_size> packed;
         std::span<const uint8_t> records;
         if (!vertex.empty()) {
-            for (Word i = 0; i < 3; ++i) {
+            for (Word i = 0; i < raster.vertex_count; ++i) {
                 const auto record = versions.read(vertices.address + i * vertices.stride, record_size);
                 std::ranges::copy(record.bytes(), packed.begin() + i * record_size);
             }
-            records = packed;
+            records = std::span(packed).first(raster.vertex_count * record_size);
         }
         const auto sampled = versions.read(texture.address, texture.bytes.size());
         const auto loaded = versions.read(target.address, target.bytes.size());
