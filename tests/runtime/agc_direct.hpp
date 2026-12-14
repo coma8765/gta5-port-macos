@@ -28,9 +28,10 @@ inline void test_agc_direct() {
             state != std::bit_cast<decltype(state)>(descriptor))
             throw std::runtime_error("wrong SH direct payload or cursor");
     };
-    auto reject = [&](const cpu::Registers& input, std::string_view reason) {
+    auto reject = [&](const cpu::Registers& input, std::string_view reason,
+                      decltype(&runtime::agc_sh_direct) call = runtime::agc_sh_direct) {
         try {
-            runtime::agc_sh_direct(*engine, input);
+            call(*engine, input);
         } catch (const std::runtime_error& e) {
             if (e.what() != reason) throw;
             verify();
@@ -73,5 +74,33 @@ inline void test_agc_direct() {
         throw std::runtime_error("wrong PS packet address");
     descriptor[2] += 56;
     words[2] = 12;
+    verify();
+
+    constexpr uint64_t stack = 0x40000, source = stack + page - 32;
+    engine->map(stack, page, 6);
+    const cpu::Registers upload{.rsp = source - 136, .rdi = desc, .rsi = 0x240, .rdx = source, .rcx = 8};
+    const std::array<uint32_t, 8> payload{1, 0xffffffff, 0, 0x80000000, 42, 0x7f800001, 7, 0xdecafbad};
+    put(source, payload);
+    descriptor[2] = up;
+    put(desc, descriptor);
+    reject(upload, "unsupported_agc_sh_direct");
+    for (auto field : {&cpu::Registers::rsp, &cpu::Registers::rsi, &cpu::Registers::rdx, &cpu::Registers::rcx}) {
+        auto bad = upload;
+        ++(bad.*field);
+        reject(bad, "unsupported_agc_sh_upload", runtime::agc_sh_upload);
+    }
+    auto split = upload;
+    split.rsp += 16;
+    split.rdx += 16;
+    reject(split, "unreadable_agc_sh_upload", runtime::agc_sh_upload);
+    engine->protect_data(desc, page, 4);
+    reject(upload, "agc_cursor_unwritable", runtime::agc_sh_upload);
+    engine->protect_data(desc, page, 6);
+    if (runtime::agc_sh_upload(*engine, upload) != up)
+        throw std::runtime_error("wrong SH upload packet address");
+    descriptor[2] += 40;
+    words[1] = 0xc0087600;
+    words[2] = 0x240;
+    for (size_t i = 0; i < payload.size(); ++i) words[3 + i] = payload[i];
     verify();
 }
