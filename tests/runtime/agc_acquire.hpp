@@ -4,7 +4,70 @@
 #include <algorithm>
 #include <string_view>
 
+inline void test_acquire_cursor() {
+    using namespace ps5;
+    constexpr uint64_t page = 16384, desc = 0x40000, sp = desc + 0x108, base = 0x52000000;
+    constexpr uint64_t start = base + 64, label = start + 8;
+    auto engine = cpu::unicorn();
+    engine->map(desc, page, 6);
+    engine->map(base, page, 6);
+    engine->protect_data(base, page, 6);
+    auto put = [&](uint64_t address, const auto& value) {
+        engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    std::array<uint64_t, 7> dcb{base, base + page, start, base + page - 256};
+    put(desc, dcb);
+    put(start, runtime::scratch_words);
+    put(sp + 8, 0x190u);
+    runtime::AcquireBuffer guard;
+    guard.pin(*engine, desc);
+    dcb[2] += sizeof(runtime::scratch_words);
+    const cpu::Registers range{.rsp = sp, .rdi = desc, .rsi = 1, .rcx = 0x9000, .r8 = label, .r9 = 32};
+    const cpu::Registers global{.rsp = sp, .rdi = desc, .rdx = 0x7fc0, .rcx = 0xc3a1,
+                                .r8 = 0x100, .r9 = UINT64_MAX};
+    for (const auto& args : {range, global}) {
+        auto append = [&] {
+            guard.verify(*engine, desc);
+            return runtime::agc_acquire(*engine, args, args.rsi ? label : 0);
+        };
+        auto reject = [&](auto changed) {
+            put(desc, changed);
+            std::array<uint8_t, 256> before{}, after{};
+            engine->read(start, before);
+            try {
+                append();
+            } catch (const std::runtime_error& error) {
+                if (std::string_view(error.what()) != "changed_acquire_buffer") throw;
+                std::array<uint8_t, sizeof(dcb)> actual{};
+                engine->read(desc, actual);
+                engine->read(start, after);
+                if (actual != std::bit_cast<decltype(actual)>(changed) || before != after)
+                    throw std::runtime_error("rejected acquire modified command buffer");
+                return;
+            }
+            throw std::runtime_error("changed acquire allocation accepted");
+        };
+        auto rolled = dcb;
+        rolled[2] = start;
+        reject(rolled);
+        if (!args.rsi) {
+            rolled[2] = dcb[2] - 32;
+            reject(rolled);
+        }
+        for (auto field : {0, 1, 3}) {
+            auto changed = dcb;
+            changed[field] ^= 4;
+            reject(changed);
+        }
+        put(desc, dcb);
+        if (append() != dcb[2]) throw std::runtime_error("wrong acquire cursor");
+        guard.appended(args.rsi != 0);
+        dcb[2] += 32;
+    }
+}
+
 inline void test_agc_acquire() {
+    test_acquire_cursor();
     using namespace ps5;
     constexpr uint64_t page = 16384, desc = 0x40000, sp = desc + 0x108, buffer = 0x52000000;
     constexpr uint64_t labels = 0x123456780000ull, label = labels + 0xe8;
