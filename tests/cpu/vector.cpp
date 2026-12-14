@@ -192,6 +192,43 @@ void displacements() {
     check(read(*cpu, to + 19) == pattern(120), "VMOVUPS disp32 load or disp8 store");
 }
 
+void indexed_single_moves() {
+    auto cpu = program({
+        0x48, 0x89, 0xd3,                   // mov %rdx, %rbx
+        0x49, 0x89, 0xcd,                   // mov %rcx, %r13
+        0xc4, 0xa1, 0x7c, 0x10, 0x04, 0x2b, // vmovups (%rbx,%r13), %ymm0
+        0xc5, 0xfc, 0x11, 0x00,             // vmovups %ymm0, (%rax)
+        0xcc,
+    });
+    constexpr auto src = data + 97, dst = data + 201, edge = source + page;
+    const auto guard = pattern(16), bits = pattern(137);
+    cpu->write(src, bits);
+    cpu->write(dst, guard);
+    auto start = [&](uint64_t from, uint64_t to) {
+        return cpu->create({.rip = code, .rax = to, .rdx = from - 64, .rcx = 64});
+    };
+    auto id = start(src, dst);
+    auto result = run(*cpu, id, 3);
+    check(result.reason == Reason::budget && result.state.rip == code + 12 && read(*cpu, dst) == guard,
+          "indexed VMOVUPS stopped after load");
+    cpu->write(src, guard);
+    result = run(*cpu, id, 1);
+    check(result.reason == Reason::budget && result.state.rip == code + 16 && read(*cpu, dst) == bits,
+          "indexed VMOVUPS lost bits across resume");
+    check(run(*cpu, id, 1).trap_pc == code + 16, "indexed VMOVUPS skipped INT3");
+
+    cpu->map(source, page, 6);
+    cpu->write(edge - 32, bits);
+    for (bool store : {false, true}) {
+        constexpr auto operand = edge - 17;
+        result = run(*cpu, start(store ? src : operand, store ? operand : dst));
+        check(result.reason == Reason::fault && result.detail == (store ? "write_unmapped" : "read_unmapped") &&
+              result.state.rip == code + (store ? 12 : 6) && result.fault_address == operand,
+              "indexed VMOVUPS wrong fault or instruction");
+        check(read(*cpu, edge - 32) == bits && read(*cpu, dst) == bits, "partial indexed VMOVUPS transfer");
+    }
+}
+
 void unaligned_double_moves() {
     auto cpu = program({
         0x49, 0x89, 0xd7,             // mov %rdx, %r15
@@ -1200,6 +1237,7 @@ int main(int argc, char** argv) try {
     unpack_low();
     interleaved();
     displacements();
+    indexed_single_moves();
     unaligned_double_moves();
     lanes();
     for (bool store : {true, false}) {
