@@ -592,6 +592,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 auto& updates = startup.main_call->update_calls;
                                 const auto copies = update_copy_sites(image.bias, main_sp);
                                 updates.insert(updates.end(), copies.begin(), copies.end());
+                                startup.main_call->stream_upload = PlatformCall{Service::copy, user_trap + 10,
+                                    image.bias + 0x167f, main_sp - 0x4c8, services::DirectMemory::base + stream_offset,
+                                    image.bias + 0x2d77938, stream_size, image.bias + 0x2d77638};
+                                startup.main_call->stream_upload->parent_return = image.bias + 0x100a38;
                                 const auto buffer_sp = main_sp - 0x3d8;
                                 for (const auto parent : {0x166493, 0x166520, 0x1665a7}) {
                                     PlatformCall buffer{Service::copy, user_trap + 10, image.bias + 0x1cfa5,
