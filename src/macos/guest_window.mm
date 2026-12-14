@@ -124,7 +124,12 @@ double GuestWindow::present(const LinearFrame& frame, Clock::time_point deadline
         auto& state = *impl_;
         auto check = [&](const char* timeout = "presentation_timeout") {
             if (state.delegate.closed) throw std::runtime_error("window_closed");
-            if (cancel.stop_requested()) throw std::runtime_error("cancelled");
+            if (cancel.stop_requested()) {
+                // A worker can retain this keyboard until session teardown,
+                // even when cancellation leaves the focused window open.
+                if (state.input) [state.input keyboard]->reset();
+                throw std::runtime_error("cancelled");
+            }
             if (Clock::now() >= deadline) throw std::runtime_error(timeout);
         };
         check();
