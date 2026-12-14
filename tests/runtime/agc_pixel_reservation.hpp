@@ -3,6 +3,7 @@
 #include "runtime/agc_payload.hpp"
 
 #include <string_view>
+#include <map>
 
 inline void test_pixel_reservation() {
     using namespace ps5;
@@ -59,6 +60,18 @@ inline void test_pixel_reservation() {
     engine->protect_data(dcb, page, 4);
     reject([&] { reserve(args); }, "agc_cursor_unwritable");
     engine->protect_data(dcb, page, 6);
+    constexpr uint64_t sp = 0x800008, selector = sp + 0x40;
+    constexpr runtime::NestedSurface surface{selector - 16, 0x400010, 0x400020, 0x500000, 0x600000};
+    constexpr runtime::NestedContext context{selector, 0x400030, 0x700000};
+    std::map<uint64_t, uint64_t> saved{
+        {surface.storage + 0xdf0, context.state}, {selector + 0xb8, selector + 0xe8},
+        {selector + 0x90, dcb}, {selector + 0xa0, context.state}, {selector + 0xd4, 0x25},
+        {selector + 0xd8, surface.storage}, {selector + 0xe8, selector + 0x118},
+        {selector + 0xf0, context.resume}, {selector + 0x100, surface.target},
+        {selector + 0x108, surface.storage}, {selector + 0x118, selector + 0x188},
+        {selector + 0x120, surface.parent_resume}};
+    auto word = [&](uint64_t address) { return saved.at(address); };
+    if (!context.matches(selector, surface, dcb, word)) throw std::runtime_error("pixel owner fixture");
     if (reserve(args) != packet) throw std::runtime_error("pixel reservation address");
     words[1] = 0xc0147600;
     words[2] = 12;
@@ -79,7 +92,15 @@ inline void test_pixel_reservation() {
     reject([&] { query(lookup); }, "unsupported_agc_payload_packet");
     words[1] = 0xc0147600;
     put(packet - 4, words);
-    if (query(lookup)) throw std::runtime_error("pixel payload query");
+    auto publish = [&] {
+        return runtime::nested_pixel_payload(*engine, lookup, 12, sp, context, surface, dcb, word);
+    };
+    for (auto address : {sp + 0x140, sp + 0x158}) {
+        ++saved[address];
+        reject(publish, "invalid_pixel_owner");
+        --saved[address];
+    }
+    if (publish()) throw std::runtime_error("pixel payload query");
     verify(out, packet + 8);
     verify(packet - 4, words);
     verify(dcb, state);
