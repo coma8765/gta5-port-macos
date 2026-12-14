@@ -731,6 +731,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                                    prim_sp, dcb, 0, image.bias + 0x2676ae, image.bias + 0x23280});
                                 updates.back().callers = PlatformCall::Callers{
                                     prim_sp + 0x38, prim_sp + 0x1a8, image.bias + 0x2676ae, image.bias + 0x1d4b3};
+                                startup.main_call->stream_views = PlatformCall{
+                                    Service::copy, user_trap + 10, image.bias + 0x24f1f, main_sp - 0x538,
+                                    services::DirectMemory::base + 0x3fcc00, dcb - 68, 32,
+                                    services::DirectMemory::base + stream_offset};
                                 const auto vertex_sp = main_sp - 0x518;
                                 startup.main_call->vertex_copy = PlatformCall{Service::copy, user_trap + 10,
                                     image.bias + 0x24f1f, vertex_sp, services::DirectMemory::base + 0x3fce00,
