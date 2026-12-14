@@ -10,6 +10,7 @@
 #include "runtime/agc_interpolant.hpp"
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
+#include "runtime/stream_copy.hpp"
 #include "runtime/shader_upload.hpp"
 #include "services/strings.hpp"
 #include "runtime/sample_decoder.hpp"
@@ -569,6 +570,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     (!last_allocation || *last_allocation < main.continuation->temporary_begin)) return event;
                 next = upload.dispatch(*sites, engine, heap, direct_memory,
                                        last_allocation.value_or(0), allocation_size, event.exit, ret, cancel, deadline);
+            } else if (const auto& stream_site = main.stream_upload; stream_site && ret == stream_site->return_pc) {
+                if (!update_active || joined_workers != parked.size() || lookup != main.launch_calls.end()) return event;
+                next = stream_copy(*stream_site, event.exit, direct_memory, engine);
             } else if (const auto& copy = main.continuation->buffer_copy; copy && ret == copy->return_pc) {
                 if (update_active) {
                     if (joined_workers != parked.size() || lookup != main.launch_calls.end()) return event;
