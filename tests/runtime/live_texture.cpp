@@ -89,6 +89,26 @@ void libc_calls() {
     r.rsi = services::Heap::capacity + 1;
     check(!resolve("Y7aJ1uydPMo#D#E"), "oversized realloc");
     r.rdi = temporary;
+    r.rsi = 16384;
+    auto resize = [&] { return resolve("Y7aJ1uydPMo#D#E"); };
+    check(!resize(), "unqualified resize");
+    ranges.resize = PlatformCall{Service::reallocate, pc, 0x800123, r.rsp, 0, 0, 16384};
+    auto grown = resize();
+    check(grown && grown->output == temporary && grown->length == 16384, "decoder resize");
+    ++r.rdi;
+    check(!resize(), "interior resize");
+    r.rdi = reserved;
+    check(!resize(), "persistent resize");
+    r.rdi = temporary;
+    ++r.rsi;
+    check(!resize(), "changed resize length");
+    --r.rsi;
+    ++ranges.resize->return_pc;
+    check(!resize(), "changed resize return");
+    --ranges.resize->return_pc;
+    r.rsp -= 16;
+    check(!resize(), "changed resize frame");
+    r.rsp += 16;
     r.rsi = 0x810000 - 32;
     r.rdx = 32;
     check(resolve("Q3VBxCXhUHs#D#E").value().service == Service::copy, "copy");
@@ -103,8 +123,8 @@ void libc_calls() {
     check(resolve("tIhsqj0qsFE#D#E").value().service == Service::deallocate, "free");
     heap.free(temporary);
     check(!resolve("tIhsqj0qsFE#D#E"), "stale allocation");
-    r.rsi = 16;
-    check(!resolve("Y7aJ1uydPMo#D#E"), "stale realloc");
+    r.rsi = 16384;
+    check(!resize(), "stale realloc");
     r.rdi = reserved;
     check(!resolve("tIhsqj0qsFE#D#E"), "persistent allocation");
 

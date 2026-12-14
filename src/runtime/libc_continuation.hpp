@@ -24,12 +24,17 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
     }
     if (services::malloc_binding(binding, pc) && r.rdi && r.rdi <= services::Heap::capacity)
         return PlatformCall{Service::allocate, pc, ret, r.rsp, 0, 0, r.rdi};
-    // The decoder requests fresh storage. No non-null resize is qualified here.
-    if (services::realloc_binding(binding, pc) && !r.rdi && r.rsi && r.rsi <= services::Heap::capacity)
-        return PlatformCall{Service::reallocate, pc, ret, r.rsp, 0, 0, r.rsi};
-    // Heap::free checks the exact allocation base before releasing it.
+    if (services::realloc_binding(binding, pc) && r.rsi && r.rsi <= services::Heap::capacity) {
+        if (r.rdi) {
+            const auto& site = ranges.resize;
+            if (!site || site->service != Service::reallocate || site->trap_pc != pc ||
+                site->return_pc != ret || site->rsp != r.rsp || site->length != r.rsi ||
+                r.rdi < ranges.temporary_begin || !heap.owns(r.rdi)) return std::nullopt;
+        }
+        return PlatformCall{Service::reallocate, pc, ret, r.rsp, r.rdi, 0, r.rsi};
+    }
     if (services::free_binding(binding, pc) &&
-        (!r.rdi || (r.rdi >= ranges.temporary_begin && heap.contains(r.rdi, 1))))
+        (!r.rdi || (r.rdi >= ranges.temporary_begin && heap.owns(r.rdi))))
         return PlatformCall{Service::deallocate, pc, ret, r.rsp, r.rdi};
     if (!r.rdx || r.rdx > 1024 * 1024) return std::nullopt;
     auto allowed = [&](uint64_t address) {
