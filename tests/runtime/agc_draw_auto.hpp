@@ -26,9 +26,19 @@ inline void test_draw_auto() {
             packets != std::bit_cast<decltype(packets)>(words))
             throw std::runtime_error("wrong auto draw payload or cursor");
     };
+    uint64_t committed = base + 20;
+    const std::array<uint64_t, 3> starts{base, base + 20, base + 40};
+    if (!runtime::after_register_packets(base, base + 60, starts))
+        throw std::runtime_error("valid draw boundary rejected");
+    for (size_t i = 0; i < starts.size(); ++i) {
+        auto bad = starts;
+        bad[i] = base + 44;
+        if (runtime::after_register_packets(base, base + 60, bad))
+            throw std::runtime_error("draw overlaps register packet");
+    }
     auto reject = [&](const cpu::Registers& args, std::string_view why) {
         try {
-            runtime::agc_draw_auto(*engine, args);
+            runtime::agc_draw_auto(*engine, args, committed);
         } catch (const std::runtime_error& e) {
             if (e.what() != why) throw;
             verify();
@@ -36,6 +46,24 @@ inline void test_draw_auto() {
         }
         throw std::runtime_error("invalid draw accepted");
     };
+    // The guest resumes after UC commit. A cursor rewind must leave the
+    // still valid indirect packet and the guest's cursor untouched.
+    const auto initial = state;
+    const auto sentinel = words;
+    words = {0xc0036400u, uint32_t(base + 4096), uint32_t(base >> 32), 0x80000000u, 11};
+    put(base, words);
+    state[2] = base;
+    state[3] = base + page;
+    put(dcb, state);
+    reject(draw, "changed_draw_cursor");
+    state[2] = base + 24;
+    put(dcb, state);
+    reject(draw, "changed_draw_cursor");
+    state = initial;
+    committed = state[2];
+    words = sentinel;
+    put(base, words);
+    put(dcb, state);
     auto wrong = draw;
     for (uint64_t count : {0ull, 5ull, 7ull, 0x100000006ull}) {
         wrong.rsi = count;
@@ -54,12 +82,13 @@ inline void test_draw_auto() {
     engine->protect_data(dcb, page, 4);
     reject(draw, "agc_cursor_unwritable");
     engine->protect_data(dcb, page, 6);
-    if (runtime::agc_draw_auto(*engine, draw) != base + 4)
+    if (runtime::agc_draw_auto(*engine, draw, committed) != base + 4)
         throw std::runtime_error("wrong draw return pointer");
     words[1] = 0xc0012d00;
     words[2] = 6;
     words[3] = 2;
     state[2] += 12;
+    committed = state[2];
     verify();
     reject(draw, "unsupported_agc_command_capacity");
 }

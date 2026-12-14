@@ -436,7 +436,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t update_voice{}, update_gain_sp{};
     struct RegisterList { uint64_t packet{}, table{}, count{}, pending{}; };
     std::optional<VertexDescriptors> staged_vertices;
-    uint64_t vertex_entry{};
+    uint64_t vertex_entry{}, vertex_cursor{};
     PendingUcPair uc_pair;
     PendingContextPair cx_pair;
     RegisterList context{}, shader_list{}, config{};
@@ -1640,9 +1640,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     indirect::verify_list(engine, config.packet, indirect::uc, config.table, config.count);
                     indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
                     indirect::verify_list(engine, shader_list.packet, indirect::sh, shader_list.table, shader_list.count);
-                    return agc_draw_auto(engine, args);
+                    if (!after_register_packets(command_base, vertex_cursor,
+                                                {config.packet, context.packet, shader_list.packet}))
+                        throw std::runtime_error("invalid_draw_cursor");
+                    return agc_draw_auto(engine, args, vertex_cursor);
                 })) return event;
-            vertex_entry = 0;
+            vertex_entry = vertex_cursor = 0;
             staged_vertices.reset();
             break;
         case Service::event_write:
@@ -2147,8 +2150,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 update_voice = stack_word(engine, call.rsp + 24);
                 update_gain_sp = call.rsp;
             }
-            if (call.service == Service::uc_add && main.vertex_copy && call.rsp + 64 == main.vertex_copy->rsp)
+            if (call.service == Service::uc_add && main.vertex_copy && call.rsp + 64 == main.vertex_copy->rsp) {
                 vertex_entry = config.table + (config.count - 1) * 8;
+                vertex_cursor = stack_word(engine, command_buffer + 16);
+            }
             if (rebind_step) rebind.advance(rebind_site);
             if (prim_step && ++prim_index == prim_group->size()) {
                 prim_group = nullptr;
