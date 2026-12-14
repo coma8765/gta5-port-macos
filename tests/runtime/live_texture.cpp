@@ -1,4 +1,5 @@
 #include "records.hpp"
+#include "runtime/agc_flip.hpp"
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
 #include "runtime/shader_upload.hpp"
@@ -22,6 +23,74 @@ constexpr uint64_t frame = 0x100000;
 
 void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+void reset_queue() {
+    constexpr uint64_t desc = 0x20000, buffer = 0x30000, up = buffer + 4;
+    auto engine = cpu::unicorn();
+    engine->map(desc, 16384, 6);
+    engine->map(buffer, 16384, 6);
+    auto& memory = engine->memory();
+    using Descriptor = std::array<uint64_t, 7>;
+    using Payload = std::array<uint32_t, 6>;
+    const Descriptor initial{buffer, buffer + 24, up, 0, 1, 2, 0xaabbccdd00000001ull};
+    auto store = [&](const Descriptor& d) {
+        engine->write(desc, std::bit_cast<std::array<uint8_t, sizeof(d)>>(d));
+    };
+    auto read = [&]<typename T>(uint64_t address, T) {
+        std::array<uint8_t, sizeof(T)> bytes{};
+        check(memory.read(address, bytes) == cpu::CopyResult::ok, "command readback");
+        return std::bit_cast<T>(bytes);
+    };
+    cpu::Registers args{.rdi = desc, .rsi = 2, .rdx = 9};
+    auto reject = [&] {
+        const auto before = read(desc, Descriptor{});
+        const auto data = read(buffer, Payload{});
+        try {
+            agc_reset_queue(*engine, args);
+        } catch (const std::runtime_error&) {
+            check(before == read(desc, Descriptor{}) && data == read(buffer, Payload{}),
+                  "failed reset changed guest memory");
+            return;
+        }
+        throw std::runtime_error("unexpected queue reset");
+    };
+    store(initial);
+    reject(); // CPU-only destination
+    engine->protect_data(buffer, 16384, 6);
+    args.rdx = 16;
+    reject();
+    args.rdx = 9;
+    args.rsi = 4096;
+    reject();
+    args.rsi = 2;
+    for (auto [field, value] : std::array<std::array<uint64_t, 2>, 6>{{
+             {0, up + 4}, {1, up - 4}, {2, up + 1}, {3, up - 4}, {3, buffer + 28}, {3, up + 8}}}) {
+        auto bad = initial;
+        bad[field] = value;
+        store(bad);
+        reject();
+    }
+    store({desc, desc + 56, desc + 16, 0, 0, 0, 0});
+    engine->protect_data(desc, 16384, 6);
+    reject(); // Cursor aliases the packet.
+    store(initial);
+    check(agc_reset_queue(*engine, args) == up, "wrong first packet address");
+    args.rdx = 15;
+    check(agc_reset_queue(*engine, args) == up + 8, "wrong second packet address");
+    auto expected = initial;
+    expected[2] += 16;
+    check(read(desc, Descriptor{}) == expected &&
+          read(buffer, Payload{}) == Payload{0, 0xc0001200, 9, 0xc0001200, 15, 0}, "wrong reset packets");
+    reject(); // Only the reserved word remains, even with a callback installed.
+    store(initial);
+    store({buffer, buffer + 24, buffer, buffer + 24, 0, 0, 0});
+    cpu::Registers flip{.rdi = desc, .rsi = 1, .rdx = 2, .rcx = 1, .r8 = 0x123456789abcdef0ull};
+    check(agc_set_flip(*engine, flip) == buffer && read(desc, Descriptor{})[2] == buffer + 24 &&
+          read(buffer, Payload{}) == Payload{0xc004105c, 1, 2, 1, 0x9abcdef0, 0x12345678}, "flip packet");
+    store(initial);
+    engine->protect_data(desc, 16384, 4);
+    reject(); // Restore the previous packet if cursor publication fails.
 }
 
 void decoded_upload() {
@@ -1121,6 +1190,7 @@ int main(int argc, char** argv) try {
     }
     if (argc != 1) return 2;
     sample_decoder();
+    reset_queue();
     decoded_upload();
     layout();
     mapping();

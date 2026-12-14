@@ -70,6 +70,8 @@ The AppKit restart reached the next guest copy after nine additional calls at th
 
 The guest cleared that record, copied 200 bytes of its own defaults into it and set the virtual pad light bar. It returned from the system splash release and clock reads. At 100,014 dispatches the guest had read one neutral pad sample. Its controller information query returned before the save-dialog poll at 100,016 dispatches. The pad stays session-local and no keys are synthesized. The next qualified run returned from the dialog poll and stopped at sceAgcDcbResetQueue after 100,026 dispatches. No submission or frame was observed.
 
+The guest then recorded a queue reset and flip request in its own command buffer. With #79 present, a qualified run reached sceAgcDcbSetCxRegistersIndirect at dispatch 100,030. Recording the flip did not submit or present a frame.
+
 [Graphics #79](https://github.com/coma8765/gta5-port-macos/pull/79) verifies the single-DCB import and its callers in the pinned image. A valid capture requires a live call, intact stack and import slot, and a bounded GPU-readable command range. Generated regressions cover capture and rejection. The static import alone gives no evidence of rendering. Do not treat the synthetic 32×32 display harness as a decoder for tiled guest buffers.
 
 ## Automatic launch on the integrated platform
