@@ -1,4 +1,5 @@
 #include "guest.hpp"
+#include "runtime/agc_submit.hpp"
 #include "runtime/bounded.hpp"
 #include "runtime/generated_startup.hpp"
 #include "macos/presenter.hpp"
@@ -217,6 +218,77 @@ static void check_repeat(const std::filesystem::path& directory, bool advance) {
     cancelled(guest);
 }
 
+static void check_submit_dcb() {
+    using namespace std::chrono_literals;
+    constexpr uint64_t trap = 0x10000, ret = trap + 16, stack = 0x20000, packet = stack + 16;
+    constexpr uint64_t buffer = 0x30000, end = buffer + 16384;
+    auto engine = cpu::unicorn();
+    engine->map(trap, 4096, 5);
+    engine->map(stack, 4096, 6);
+    engine->map(buffer, 16384, 6);
+    engine->protect_data(buffer, 16384, 6);
+    engine->write(trap, std::array<uint8_t, 1>{0xcc});
+    engine->write(stack, std::bit_cast<std::array<uint8_t, 8>>(ret));
+    loader::Binding binding{};
+    binding.type = 7;
+    binding.value = trap;
+    binding.decision = loader::BindingDecision::bound;
+    auto bind = [&](const char* name) {
+        binding.symbol = name;
+        binding.required = {"libSceAgcDriver.prx", 0x209, "257/1", loader::SymbolKind::function, name};
+        binding.selected = loader::Provider{binding.required, loader::ProviderSource::runtime, trap};
+    };
+    bind("6UzEidRZwkg#A#B"); // Multi-DCB has a different ABI.
+    try {
+        runtime::agc_submit_dcb(*engine, binding, trap, ret);
+        throw std::runtime_error("accepted unrelated AGC submit");
+    } catch (const std::invalid_argument&) {}
+    bind("UglJIZjGssM#A#B");
+    runtime::PreparedStartup startup{};
+    startup.entry = {.rip = trap, .rsp = stack, .rdi = packet};
+    startup.targets.emplace(trap, &binding);
+    startup.graphics = runtime::agc_submit_dcb(*engine, binding, trap, ret);
+    auto descriptor = [&](uint64_t address, uint32_t count, uint32_t flags = 0) {
+        const std::array<uint64_t, 2> words{address, count | (uint64_t{flags} << 32)};
+        engine->write(packet, std::bit_cast<std::array<uint8_t, 16>>(words));
+    };
+    auto reject = [&](uint64_t pointer, std::string_view reason) {
+        try {
+            startup.graphics->ranges({.rdi = pointer});
+        } catch (const gpu::Error& e) {
+            check(e.reason == reason && e.submit_pc == trap && e.queue_id == 1 && e.draw_index == 0,
+                  "wrong DCB diagnostic");
+            return;
+        }
+        throw std::runtime_error("accepted invalid DCB");
+    };
+    reject(0, "invalid_dcb_descriptor");
+    reject(packet + 1, "invalid_dcb_descriptor");
+    reject(stack + 4088, "invalid_dcb_descriptor");
+    descriptor(buffer, 2, 1);
+    reject(packet, "unsupported_dcb_flags");
+    for (auto address : std::array<uint64_t, 5>{0, buffer + 1, end - 4, UINT64_MAX - 3, stack}) {
+        descriptor(address, 2);
+        reject(packet, "invalid_dcb_range");
+    }
+    for (uint32_t count : {0u, 65537u, UINT32_MAX}) {
+        descriptor(buffer, count);
+        reject(packet, "invalid_dcb_range");
+    }
+    // Exactly two words up to the mapping end. Retain the unknown command
+    // for diagnostics without advancing the guest or submitting a draw.
+    descriptor(end - 8, 2, 0xffffff00); // Tail padding is unspecified.
+    engine->write(end - 8, std::array<uint8_t, 8>{0, 0xff, 0, 0xc0, 1, 0, 0, 0});
+    runtime::Result result;
+    runtime::run_prepared(*engine, startup, result, {}, std::chrono::steady_clock::now() + 5s);
+    check(result.submission && result.submission->commands.address == end - 8 &&
+          result.submission->commands.words == std::vector<gpu::Word>{0xc000ff00, 1} &&
+          result.submission->vertex.words.empty() && result.submission->fragment.words.empty() &&
+          result.submission->resources.empty() && result.submission->queue_id == 1 &&
+          result.reason == "unsupported_operation" && result.exit.state.rip == trap + 1,
+          "wrong command-only DCB capture");
+}
+
 static void check_boundary(const std::filesystem::path& directory) {
     using namespace std::chrono_literals;
     for (int scenario = 0; scenario < 7; ++scenario) {
@@ -329,6 +401,7 @@ int main(int argc, char** argv) try {
     check_capture(directory);
     check_matching_alias(directory);
     check_boundary(directory);
+    check_submit_dcb();
     check_repeat(directory, false);
     check_repeat(directory, true);
     check_failed_frame(directory, 20, 0x050f0100, "unsupported_fragment_opcode", 2);
