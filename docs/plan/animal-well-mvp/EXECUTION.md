@@ -1,0 +1,62 @@
+# Execution experiments and performance diagnosis
+
+Use this guide with [the MVP plan](PLAN.md). Keep the current checked launch path operational while testing faster alternatives. A candidate can earn a performance comparison only for workloads on which it produces equivalent guest results.
+
+## D1. Compare three execution paths
+
+The [existing CPU measurements](../../../experiments/cpu/README.md) identify concrete failures. Concurrent Unicorn engines lost locked increments. The Rosetta TLS probe stopped on an illegal instruction, a fault surfaced as a host signal and the requested JIT text address moved. The earlier short tick cannot establish gameplay speed. Reproduce these cases before attempting a larger workload.
+
+| Candidate | First experiment | Stop condition |
+| --- | --- | --- |
+| Serialized reference | Run the current generated programs and record boundary results, memory changes and service order | A previously checked result changes |
+| Separate x86-64 Mach-O worker under Rosetta | Link a generated program with a small import bridge. Compare linked text and mapped code. Record requested and observed addresses. | Missing TLS isolation, unrepresentable guest faults, mapping conflict or unsupported instruction |
+| Native ARM64 dynamic translation | Translate the hottest measured scalar or vector block. Exit to the reference engine at an unsupported operation with exact guest state. | Any state mismatch, stale translation, incorrect exception or missed cancellation |
+
+1. Generate a small image with executable code, read-only data, writable storage, two thread-local values, one callback and one deferred dependency. Use the same logical image and deterministic input on each path. Compare module-relative addresses when bases legitimately differ. Check absolute guest pointers wherever the ABI exposes them.
+2. Record section alignment, permitted access, relocation targets, stack alignment and startup registers. Confirm that text relocation preserves PC-relative data and call targets. Loading must fail cleanly on incompatible fixed ranges. Keep the original input immutable.
+3. Probe scalar FMA, vector upper lanes, source and destination aliasing, TLS, flags, atomics, faults and resume individually. Distinguish advertised features from verified behavior. Use only tested instruction forms. One unsupported form must stop or transfer to a checked fallback with the guest PC intact.
+4. For an x86-64 worker, measure process startup, shared memory access, service round trips and cancellation separately. Exchange guest addresses, validated lengths and session IDs across the bridge. Keep host pointers private to each process. Compare a batch of 64 service calls against the same calls individually, preserving visible order and callbacks.
+5. For native translation, start with a bounded in-memory block cache. Collect execution frequency and compile time per block. AOT candidates are stable blocks with high repeated cost. Test code replacement at the same address, permission changes, invalidation during execution and re-entry after a service callback.
+
+**Decision.** Apply the correctness and timing thresholds in the parent plan. A failure in the optional worker does not block the existing launch path. Publish a matrix of passed, failed and untested capabilities. Report the portion of guest time spent in fallback alongside speedup.
+
+## A1. Make runtime progress repeatable
+
+- Track each module through mapping, relocation, initialization, active use and teardown. Initialize in verified dependency order. For a module observed to start on demand, preserve its arguments and result, avoid duplicate constructors, and test re-entry and partial failure. Verify a fresh session cannot inherit an old handle or TLS value.
+- Record each service contract by module, import identity and ABI. Include argument widths, result registers, valid memory ranges, state transitions, supported errors and cancellation behavior. Keep platform behavior in services and observed caller checks in the launch profile.
+- For asynchronous work, distinguish acceptance from completion, output visibility and notification. Test an early poll, cancellation, duplicate completion and Stop followed by restart. A silent audio model can advance the guest when its state is verified. It cannot demonstrate audible playback.
+- At the current 36-byte copy, determine whether the stop is an ABI mismatch, unmodeled range, missing instruction or exhausted budget. Compare the actual caller and next return with a generated regression. A bypass specific to the copy length would hide the next unsupported case.
+
+## E2. Record comparable runs
+
+Create a private manifest per run. The fields below are a proposed reporting format. Instrumentation that does not yet exist must report unavailable measurements explicitly.
+
+| Group | Record |
+| --- | --- |
+| Build and host | Commit, build mode, compiler, macOS version, chip, selected GPU, display refresh, power mode and memory limits |
+| Workload | Private image digest, guest mode, backend, fixture or scene ID, input trace digest, start and end events, warm-up policy and cancellation limits |
+| Cache state | Separate CPU translation, shader and pipeline cache states, hit and miss counts, compilation time, evictions and fallback-copy bytes |
+| Outcome | Highest verified milestone, first failure, exit reason, frame and dispatch counts, source integrity, worker shutdown and trace overhead |
+
+Run one guest at a time. Confirm worker shutdown before launching again. Use a fresh application cache directory for a cold run and reuse that exact directory for a warm run. Leave system caches alone and mark their state unknown when it cannot be controlled. Keep frame validation runs separate from heavily instrumented timing runs.
+
+### Trace a missed frame
+
+Use a common session ID and monotonic host timestamps. Correlate guest tick, queue sequence, draw index, resource generation, command buffer, flip ID and presentation event. Calibrate GPU timestamps before comparing them to the host clock. Avoid adding overlapping CPU and GPU intervals.
+
+| Symptom | First comparison | Next probe |
+| --- | --- | --- |
+| No submission | Last verified return versus the next stop | Inspect CPU instruction, service, wait reason and remaining budget |
+| Submission without a draw | Decoded packet history versus required state | Locate the first unknown register, missing producer or unhandled command |
+| First-use pause | Cold versus warm time for the same variant | Separate shader translation, pipeline creation and time waiting for compilation |
+| GPU idle while CPU is busy | Translation misses and time in services | Compare block reuse, service crossings and command encoding |
+| GPU busy or memory growing | Resource lifetime and bytes moved per frame | Count alias invalidations, conversions, readbacks and frames awaiting retirement |
+| GPU completed but no image | Target generation versus requested flip and drawable | Check display registration, cancellation, missing drawable and presentation callback |
+| Controls feel delayed | Input sample to guest poll to presented frame | Compare one, two and three frames in flight with the same input trace |
+
+### Confirm a regression before attributing it
+
+1. Use isolated Release builds of the baseline and candidate. Alternate runs with identical cache policy, input and scene boundaries. Check equivalent output first. A run that renders fewer draws, drops frames or never presents is not a speedup.
+2. Use the parent plan's three-run minimum and 5% investigation threshold. For a timing comparison, compute the spread of per-run p95 values as (maximum − minimum) / median. Treat spread above 3% as a proposed noise warning. Stabilize the workload and collect more runs before attributing the change.
+3. If the regression repeats and appears monotonic, bisect first-parent revisions using the same recipe. Skip unbuildable or incomparable revisions. Retest the adjacent good and bad candidates in alternating order. Otherwise compare specific changes independently.
+4. Publish only aggregate metrics and generated reproductions. Keep guest bytes, addresses, screenshots and raw trace files private. Record the chosen default, the rejected alternative and a rollback condition.
