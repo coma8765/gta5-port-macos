@@ -368,8 +368,11 @@ The table uses SH offsets relative to 0x2c00. Address pairs are low word first.
 | 14–19 | Compute program, four-word input and four-word output addresses |
 
 The dispatch uses four X lanes, Y and Z of one and initiator 0x41. Each lane
-XORs one input word with a literal mask and stores the result. After Metal
-completion, the CPU copies those 16 bytes into the draw's 2×2 texture upload.
+XORs one input word with a literal mask and writes the packed result to a
+private 2×2 RGBA8 texture. The next encoder in the same Metal command buffer
+samples that texture directly. Two in-flight slots retain independent textures
+and targets until FIFO retirement. Run `build/experiments/gpu/gpu_mixed_test
+--benchmark` to compare with the CPU-transfer control on the same input.
 The target is cleared before drawing. Standard output receives its 4,096 bytes
 only after successful rendering. The capture is immutable.
 
