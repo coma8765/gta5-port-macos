@@ -5,7 +5,7 @@
 
 using namespace ps5::gpu;
 
-static const char* shader = R"(
+static const char* reference_shader = R"(
 #include <metal_stdlib>
 using namespace metal;
 struct Vertex { float4 position [[position]]; float2 uv; };
@@ -35,15 +35,25 @@ static int failure(const char* stage, NSError* error = nil) {
 struct MetalRenderer::Resources {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLLibrary> library;
     id<MTLTexture> tex, target;
-    id<MTLRenderPipelineState> pipeline[2]{};
+    // A session fixes the device, translator, layout and RGBA8 format.
+    // Only six UV bits affect MSL. Gain, RGB operation and resources are
+    // dynamic. Each compiled library can supply either blend pipeline.
+    struct Variant {
+        id<MTLLibrary> library;
+        id<MTLRenderPipelineState> pipelines[2]{};
+    };
+    std::array<Variant, 64> variants{};
+    Path path;
+    unsigned translations{}, pipelines{};
     Address address{};
     std::array<uint8_t, 16> pixels{};
     unsigned uploads{};
-    double compile_ms{};
+    double compile_ms{}, draw_ms{};
 
-    int prepare(bool blend) {
+    explicit Resources(Path path) : path(path) {}
+
+    int prepare(const PairProgram& program, bool blend, id<MTLRenderPipelineState> __strong& pipeline) {
         if (!device) device = MTLCreateSystemDefaultDevice();
         if (!device) {
             std::cerr << "no_metal_device\n";
@@ -61,14 +71,28 @@ struct MetalRenderer::Resources {
         if (!queue) queue = [device newCommandQueue];
         if (!tex || !target || !queue) return failure("metal_resources");
 
-        // Device, shader source and attachment format are fixed for the session.
-        if (pipeline[blend]) return 0;
+        unsigned key = 0;
+        if (path == Path::translated)
+            for (auto uv : program.vertex)
+                key = (key << 2) | (uv.u << 1) | uv.v;
+        auto& variant = variants[key];
+        pipeline = variant.pipelines[blend];
+        if (pipeline) return 0;
         auto start = std::chrono::steady_clock::now();
         NSError* error = nil;
-        if (!library)
-            library = [device newLibraryWithSource:[NSString stringWithUTF8String:shader]
-                                           options:nil error:&error];
-        if (!library) return failure("shader_compile ", error);
+        auto& library = variant.library;
+        if (!library) {
+            const std::string source = path == Path::translated ? emit_msl(program) : reference_shader;
+            auto options = [MTLCompileOptions new];
+            if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
+#if __MAC_OS_X_VERSION_MIN_REQUIRED < 150000
+            else options.fastMathEnabled = NO;
+#endif
+            library = [device newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()]
+                                           options:options error:&error];
+            if (!library) return failure("shader_compile ", error);
+            if (path == Path::translated) ++translations;
+        }
         auto desc = [MTLRenderPipelineDescriptor new];
         desc.vertexFunction = [library newFunctionWithName:@"triangle"];
         desc.fragmentFunction = [library newFunctionWithName:@"textured"];
@@ -79,13 +103,18 @@ struct MetalRenderer::Resources {
         color.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
         color.sourceAlphaBlendFactor = MTLBlendFactorOne;
         color.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        pipeline[blend] = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+        pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
         compile_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        return pipeline[blend] ? 0 : failure("pipeline ", error);
+        if (!pipeline) return failure("pipeline ", error);
+        variant.pipelines[blend] = pipeline;
+        ++pipelines;
+        return 0;
     }
 };
 
-MetalRenderer::MetalRenderer() : resources(std::make_unique<Resources>()) {}
+unsigned MetalRenderer::translations() const { return resources->translations; }
+double MetalRenderer::draw_ms() const { return resources->draw_ms; }
+MetalRenderer::MetalRenderer(Path path) : resources(std::make_unique<Resources>(path)) {}
 MetalRenderer::~MetalRenderer() = default;
 double MetalRenderer::compile_ms() const { return resources->compile_ms; }
 std::string MetalRenderer::device_name() const {
@@ -93,7 +122,7 @@ std::string MetalRenderer::device_name() const {
 }
 unsigned MetalRenderer::uploads() const { return resources->uploads; }
 unsigned MetalRenderer::pipelines() const {
-    return (resources->pipeline[0] != nil) + (resources->pipeline[1] != nil);
+    return resources->pipelines;
 }
 
 int MetalRenderer::render(const Triangle& state, const ShaderPair& pair,
@@ -102,7 +131,10 @@ int MetalRenderer::render(const Triangle& state, const ShaderPair& pair,
         if (state.count != pair.vertices.size() || !state.fence) return failure("invalid_draw");
         constexpr unsigned side = readback_side;
         auto& r = *resources;
-        if (int rc = r.prepare(state.source_over)) return rc;
+        id<MTLRenderPipelineState> pipeline;
+        const auto program = lower_pair(pair);
+        if (int rc = r.prepare(program, state.source_over, pipeline)) return rc;
+        auto start = std::chrono::steady_clock::now();
         auto event = [r.device newSharedEvent];
         if (!event) return failure("metal_event");
         if (!r.uploads || state.texture_address != r.address || state.texture != r.pixels) {
@@ -125,11 +157,14 @@ int MetalRenderer::render(const Triangle& state, const ShaderPair& pair,
             auto encoder = [buffer renderCommandEncoderWithDescriptor:pass];
             if (!encoder) return failure("metal_encoder");
             if (draw) {
-                [encoder setRenderPipelineState:r.pipeline[state.source_over]];
-                [encoder setVertexBytes:pair.vertices.data() length:sizeof(pair.vertices) atIndex:0];
-                [encoder setFragmentTexture:r.tex atIndex:0];
-                [encoder setFragmentBytes:&pair.gain length:sizeof(pair.gain) atIndex:0];
-                [encoder setFragmentBytes:&pair.color_op length:sizeof(pair.color_op) atIndex:1];
+                [encoder setRenderPipelineState:pipeline];
+                if (r.path == Path::reference)
+                    [encoder setVertexBytes:pair.vertices.data() length:sizeof(pair.vertices) atIndex:0];
+                [encoder setFragmentTexture:r.tex atIndex:SampleUV::texture_slot];
+                const auto& rgb = program.fragment.rgb;
+                [encoder setFragmentBytes:&rgb.gain length:sizeof(rgb.gain) atIndex:ScaleRGB::gain_buffer];
+                [encoder setFragmentBytes:&rgb.operation length:sizeof(rgb.operation)
+                                  atIndex:ScaleRGB::operation_buffer];
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:state.count];
             }
             [encoder endEncoding];
@@ -142,6 +177,8 @@ int MetalRenderer::render(const Triangle& state, const ShaderPair& pair,
             [r.target getBytes:(draw ? frame : clear).data() bytesPerRow:side*4
                   fromRegion:MTLRegionMake2D(0, 0, side, side) mipmapLevel:0];
         }
+        r.draw_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
         return 0;
     }
 }
