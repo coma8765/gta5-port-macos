@@ -18,6 +18,7 @@
 #include "agc_viewport.hpp"
 #include "agc_pair.hpp"
 #include "agc_uc_pair.hpp"
+#include "agc_topology.hpp"
 #include "agc_rebind.hpp"
 #include "agc_pixel_frame.hpp"
 #include "agc_acquire.hpp"
@@ -1630,6 +1631,7 @@ int main(int argc, char** argv) try {
     test_agc_viewport();
     test_agc_pair();
     test_agc_uc_pair();
+    test_agc_topology();
     test_agc_rebind();
     test_agc_pixel_frame();
     test_agc_acquire();
