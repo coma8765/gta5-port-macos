@@ -465,6 +465,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     auto site = main.calls.begin();
     for (;;) {
         std::optional<PlatformCall> next;
+        size_t rebind_site{};
         bool frame_step = false, gain_step = false, rebind_step = false, prim_step = false;
         bool decoded_step = false, texture = false, shader_step = false, launch_step = false, sampler_step = false, sample_step = false;
         if (site == main.calls.end()) {
@@ -717,9 +718,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                   site.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); });
                        }); bind != main.rebind_calls.end() && update_active && lookup == main.launch_calls.end() &&
                            joined_workers == parked.size()) {
-                if (!rebind.accepts(bind - main.rebind_calls.begin(), bind->service, bind->output)) return event;
-                const auto sp = main.rebind_calls.front().rsp;
-                const auto pixel = main.rebind_calls.front().source;
+                rebind_site = bind - main.rebind_calls.begin();
+                if (!rebind.accepts(rebind_site, bind->service, bind->output)) return event;
+                const auto group = PixelRebind::group_start(rebind_site);
+                const auto sp = main.rebind_calls[group].rsp;
+                const auto pixel = main.rebind_calls[group].source;
+                if (group && (surface_pass || sp > UINT64_MAX - 0x110 ||
+                    !main.nested_context.matches(sp + 0x110, main.nested_surface, command_buffer,
+                        [&](uint64_t a) { return stack_word(engine, a); }))) return event;
                 if (stack_word(engine, sp + 0x178) != sp + 0x1c8 ||
                     stack_word(engine, sp + 0x1a8) != stack_word(engine, pixel) ||
                     stack_word(engine, sp + 0x1d0) != main.context_return ||
@@ -2049,7 +2055,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 update_voice = stack_word(engine, call.rsp + 24);
                 update_gain_sp = call.rsp;
             }
-            if (rebind_step) rebind.advance();
+            if (rebind_step) rebind.advance(rebind_site);
             if (prim_step && ++prim_index == main.prim_update.size()) {
                 prim_index = 0;
                 prim_pair = 0;
