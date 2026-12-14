@@ -43,7 +43,7 @@ inline bool correct_divide(uc_engine* uc, uint64_t pc, const std::array<uint8_t,
 inline VectorStep correct_vex(uc_engine* uc, auto& memory, uint64_t pc, uint32_t size) {
     constexpr VectorStep delegate{0, {}, nullptr};
     std::array<uint8_t, 4> op{};
-    if (uc_mem_read(uc, pc, op.data(), std::min<size_t>(size, op.size())) != UC_ERR_OK) return {};
+    if (memory.fetch(pc, std::span(op).first(std::min<size_t>(size, op.size()))) != CopyResult::ok) return {};
     if (op[0] != 0xc5 && op[0] != 0xc4) return delegate;
     if (size == 4 && op[0] == 0xc5 && (op[1] & 7) == 2 && op[2] == 0x5e && op[3] >= 0xc0) {
         if (!correct_divide(uc, pc, op)) return {0, {}, "unsupported_vdivss"};
