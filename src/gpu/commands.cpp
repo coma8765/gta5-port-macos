@@ -135,6 +135,105 @@ std::vector<Packet> inspect(Submission input, RegisterTables tables) try {
     throw;
 }
 
+// Bank-relative indices in the generated fixtures. Keep the three banks
+// disjoint even if a malformed table tries to write past the last register.
+namespace {
+constexpr Word sh = 0x2c00, cx = 0xa000, uc = 0xc000;
+constexpr Word bank_size = 0x400;
+}
+
+struct RegisterFile {
+    // At most one new page per changed word and one directory per event.
+    // Both are bounded by inspect's word and expansion limits.
+    static constexpr Word page_size = 64;
+    using Page = std::array<std::optional<Word>, page_size>;
+    std::array<std::shared_ptr<Page>, 3 * bank_size / page_size> pages;
+
+    static Word index(Word reg) {
+        if (reg - sh < bank_size) return reg - sh;
+        if (reg - cx < bank_size) return reg - cx + bank_size;
+        if (reg - uc < bank_size) return reg - uc + 2 * bank_size;
+        return 3 * bank_size;
+    }
+
+    std::optional<Word> get(Word reg) const {
+        const auto i = index(reg);
+        if (i >= 3 * bank_size || !pages[i / page_size]) return {};
+        return (*pages[i / page_size])[i % page_size];
+    }
+
+    void set(Word reg, Word value) {
+        const auto i = index(reg);
+        auto& page = pages.at(i / page_size);
+        if (!page) page = std::make_shared<Page>();
+        else if (page.use_count() > 1) page = std::make_shared<Page>(*page);
+        (*page)[i % page_size] = value;
+    }
+};
+
+std::optional<Word> CommandEvent::get(Word absolute) const {
+    return state ? state->get(absolute) : std::nullopt;
+}
+
+Word CommandEvent::require(Word absolute) const {
+    if (auto value = get(absolute)) return *value;
+    throw Error{"missing_register", offset, absolute};
+}
+
+std::vector<CommandEvent> CommandReducer::reduce(Submission input) try {
+    auto current = state;
+    std::shared_ptr<RegisterFile> pending;
+    std::vector<CommandEvent> events;
+    for (const auto& p : inspect(input)) {
+        if (input.words[p.offset] & 0xff) throw Error{"unsupported_operation", p.offset};
+        auto write = [&](Word bank, Word index, Word value) {
+            if (index >= bank_size || (allowed && !allowed(bank + index)))
+                throw Error{"unsupported_register", p.offset};
+            const auto reg = bank + index;
+            if (current && current->get(reg) == value) return;
+            if (!pending) {
+                pending = current ? std::make_shared<RegisterFile>(*current)
+                                  : std::make_shared<RegisterFile>();
+                current = pending;
+            }
+            pending->set(reg, value);
+        };
+        const auto w = p.payload;
+        switch (p.opcode) {
+        case 0x76:
+            for (Word i = 1; i < w.size(); ++i) write(sh, w[0] + i - 1, w[i]);
+            break;
+        case 0x9f:
+        case 0x63:
+        case 0x64: {
+            const auto bank = p.opcode == 0x9f ? cx : p.opcode == 0x63 ? sh : uc;
+            for (std::size_t i = 0; i < p.pairs.size(); i += 2)
+                write(bank, p.pairs[i], p.pairs[i+1]);
+            break;
+        }
+        case 0x2d:
+            if (w[0] != 3 || w[1] != 2) throw Error{"unsupported_draw", p.offset};
+            events.push_back({CommandKind::draw, p.offset, w[0], current});
+            pending.reset();
+            break;
+        case 0x15:
+            // Only the one-dimensional, unmodified agc_compute_dispatch form.
+            if (w.size() != 4 || !w[0] || w[1] != 1 || w[2] != 1 || w[3] != 0x41)
+                throw Error{"unsupported_dispatch", p.offset};
+            events.push_back({CommandKind::dispatch, p.offset, w[0], current});
+            pending.reset();
+            break;
+        default:
+            throw Error{"unsupported_operation", p.offset};
+        }
+    }
+    state = current;
+    return events;
+} catch (Error& e) {
+    if (!e.stage) e.at_word("packet", input.words);
+    throw;
+}
+
 Triangle decode_triangle(Submission input) try {
     if (input.words.size() > 65536) throw Error{"invalid_count", 0, 0, 0, "metadata"};
     const Memory memory(input.snapshots);
