@@ -13,7 +13,7 @@ inline void test_agc_compute_guard() {
     };
     std::array<uint64_t, 4> state{base, top, up, top - 3 * 4096};
     put(dcb, state);
-    auto buffer = [&](uint64_t cursor) { return runtime::valid_compute_buffer(*engine, dcb, base, cursor); };
+    auto buffer = [&](uint64_t cursor) { return runtime::valid_command_buffer(*engine, dcb, base, cursor); };
     engine->protect_data(base, size - page, 6);
     if (buffer(0)) throw std::runtime_error("partially GPU-visible DCB accepted");
     engine->protect_data(top - page, page, 6);
@@ -27,6 +27,12 @@ inline void test_agc_compute_guard() {
         put(dcb, bad);
         if (buffer(0)) throw std::runtime_error("invalid live compute buffer accepted");
     }
+
+    state[2] = state[3];
+    put(dcb, state);
+    if (buffer(state[2]) || !runtime::valid_command_buffer(*engine, dcb, base, state[2], true) ||
+        runtime::valid_command_buffer(*engine, dcb, base, state[2] - 4, true))
+        throw std::runtime_error("wrong full queue payload check");
 
     // Put the modifier exactly at the mapping end to catch over-wide reads.
     constexpr uint64_t header = dcb + page - 304, special = header + 284;
