@@ -37,6 +37,12 @@ public:
         uint8_t type;
     };
 
+    using ProgramPair = std::array<uint32_t, 4>; // LO register/value, HI register/value
+    struct Program {
+        Record record;
+        Sizes sizes;
+    };
+
 private:
     static_assert(std::endian::native == std::endian::little);
     using Image = std::array<uint8_t, max_header>;
@@ -45,10 +51,11 @@ private:
         Sizes sizes;
         Record record;
         Image relocated;
+        ProgramPair program{};
     };
     std::map<uint64_t, Entry> live_;
 
-    static void relocate(Image& image, uint64_t header, uint64_t code, Sizes sizes) {
+    static ProgramPair relocate(Image& image, uint64_t header, uint64_t code, Sizes sizes) {
         auto read = [&]<class T>(size_t offset, T& value) {
             std::memcpy(&value, image.data() + offset, sizeof(T));
         };
@@ -114,6 +121,9 @@ private:
         put(pair + 4, uint32_t(address >> 8));
         put(pair + 12, (hi & 0xffffff00u) | uint32_t(address >> 40));
         put(16, code);
+        ProgramPair program;
+        read(pair, program);
+        return program;
     }
 
 public:
@@ -132,6 +142,20 @@ public:
         if (memory.read(header, std::span(current).first(entry.sizes.header)) != cpu::CopyResult::ok ||
             current != entry.relocated) return nullptr;
         return &entry.record;
+    }
+
+    // Match complete register pairs, including HI flags, from the relocated
+    // image. Multiple headers can share code. An ambiguous match cannot prove
+    // either the original allocation extent or the header identity.
+    std::optional<Program> verified_program(cpu::GuestMemory& memory, const ProgramPair& pair) const {
+        const Entry* match = nullptr;
+        for (const auto& [header, entry] : live_) {
+            if (entry.program != pair) continue;
+            if (match) return std::nullopt;
+            match = &entry;
+        }
+        if (!match || !verified(memory, match->record.header)) return std::nullopt;
+        return Program{match->record, match->sizes};
     }
 
     // Caller gates on AGC initialization and checks both direct mappings.
@@ -202,7 +226,7 @@ public:
         }
 
         Entry entry{sizes, {header, code, original[90]}, original};
-        relocate(entry.relocated, header, code, sizes);
+        entry.program = relocate(entry.relocated, header, code, sizes);
         // Allocate session state before changing guest memory. Guest execution
         // is paused, so the checked header write can be undone if publication fails.
         live_.emplace(header, entry);

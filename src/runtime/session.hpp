@@ -113,6 +113,8 @@ class Session {
     services::VideoOut video_out;
     services::VideoBuffers video_buffers;
     services::Shader shaders;
+    // Only a DCB that returned from the checked queue reset is eligible.
+    uint64_t command_buffer{}, command_base{};
     services::Counter counter;
     services::SystemStatus system_status;
     services::ThreadPad thread_pad;
@@ -193,6 +195,7 @@ public:
     unsigned continued_shader_calls() const { return shader_calls; }
     unsigned continued_platform_calls() const { return platform_calls; }
     unsigned created_pixel_shaders() const { return pixel_shaders; }
+    void capture_register_resources(gpu::SubmissionCapture&) const;
     unsigned continued_texture_calls() const { return texture_calls; }
     unsigned continued_texture_rows() const { return texture_rows; }
     unsigned completed_decodes() const { return decoded_streams; }
