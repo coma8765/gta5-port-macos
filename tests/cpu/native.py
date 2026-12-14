@@ -96,6 +96,8 @@ def native_imports(data, intent, video, user, pad):
                         (b"PadReleaseXXXXX", b"a-z7wxuYO2E#D#E"),
                         (b"PadDestroyXXXXX", b"gjLRZgfb3i0#D#E"),
                         (b"FreeServiceXXXX", b"tIhsqj0qsFE#D#E"),
+                        (b"WorkerJoinXXXXX", b"YvmY5Jf0VYU#D#E"),
+                        (b"WorkerSelfXXXXX", b"np6xXcXEnXE#D#E"),
                         (b"ReallocServiceX", b"Y7aJ1uydPMo#D#E"),
                         (b"HideSplashXXXXX", b"Vo5V8KAwCmk#J#K")):
         data = data.replace(symbol, nid)
@@ -1658,9 +1660,8 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             .org 0x2940, 0x90
             call PadReleaseXXXXX@PLT
             movb $1, 17(%rsi)
-            add $8, %rsp
-            xor %eax, %eax
-            ret
+            jmp joined_worker
+            .org 0x2950, 0x90
         select_thread_output:
             mov $0x62002ec0, %esi
             cmpb $1, 16(%rsi)
@@ -1733,6 +1734,29 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             mov $0x62002f5a, %r13d
             mov $6, %r14d
             jmp fill_run_args
+            .org 0x2b00, 0x90
+        join_first:
+            mov 0x62002ec0, %rdi
+            xor %esi, %esi
+            mov $99, %eax
+            .org 0x2b10, 0x90
+            call WorkerJoinXXXXX@PLT
+            add $24, %rsp
+            ret
+        joined_worker:
+            call WorkerSelfXXXXX@PLT
+            cmp %fs:0, %rax
+            jne fail
+            .org 0x2b40, 0x90
+            mov $0, %edi
+            call FreeServiceXXXX@PLT
+            mov %rsp, %rdi
+            mov $255, %esi
+            mov $8, %edx
+            call FillServiceXXXX@PLT
+            add $8, %rsp
+            xor %eax, %eax
+            ret
         .endif
         .data
         marker: .long 0

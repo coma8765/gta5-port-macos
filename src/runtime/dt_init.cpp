@@ -396,8 +396,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                               next->service != Service::memcmp && next->service != Service::sort_u32 &&
                               next->service != Service::log && next->service != Service::exp &&
                               next->service != Service::pow && next->service != Service::ldexp &&
-                              next->service != Service::allocate &&
-                              !(next->service == Service::deallocate && worker_allocations.contains(next->output))))
+                              next->service != Service::allocate && next->service != Service::thread_id &&
+                              !(next->service == Service::deallocate &&
+                                (!next->output || worker_allocations.contains(next->output)))))
                     return event;
             } else if (shader_step) {
                 if (!shader_upload.active()) {
