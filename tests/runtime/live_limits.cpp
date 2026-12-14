@@ -4,7 +4,52 @@
 
 using namespace ps5::runtime;
 
+void upload_slices() {
+    using namespace std::chrono_literals;
+    using Clock = UploadSlices::Clock;
+    const auto start = Clock::now();
+    auto deadline = start + 5s;
+    unsigned end = 10;
+    UploadSlices slices{10, 5s};
+    std::stop_source stop;
+    stop.request_stop();
+    slices.released(1, 8, stop.get_token(), end, deadline, start + 1s);
+    slices.released(1, 8, {}, end, deadline, start + 5s);
+    slices.released(2, 8, {}, end, deadline, start + 1s);
+    slices.released(1, 11, {}, end, deadline, start + 1s);
+    if (slices.count != 1 || end != 10 || deadline != start + 5s)
+        throw std::logic_error("renewed cancelled, expired or skipped release");
+
+    for (unsigned i = 1; i < UploadSlices::cap; ++i) {
+        const auto now = start + i * 1s;
+        slices.released(i, 8 * i, {}, end, deadline, now);
+        slices.released(i, 8 * i + 1, {}, end, deadline, now + 1ms);
+        slices.released(i + 1, 8 * i, {}, end, deadline, now + 1ms);
+        if (slices.count != i + 1 || end != 8 * i + 10 || deadline != now + 5s)
+            throw std::logic_error("incorrect or duplicate slice");
+    }
+    const auto last = deadline;
+    const auto ticks = end;
+    slices.released(UploadSlices::cap, ticks, {}, end, deadline, last - 1s);
+    if (slices.count != UploadSlices::cap || end != ticks || deadline != last)
+        throw std::logic_error("slice cap exceeded");
+}
+
 int main() {
+    upload_slices();
+    for (unsigned count : {1u, 2u, 3u}) {
+        LiveReport report;
+        try {
+            checkpoints(report, std::array{LiveMode::launch}, 10, [&](auto, auto& next, unsigned) {
+                next.verified = next.texture_source_released = true;
+                next.result.execution_slices = count;
+                next.result.dispatches = 12;
+            });
+            if (count != 2 || !report.verified) return 1;
+        } catch (const std::runtime_error&) {
+            if (count == 2 || report.verified) return 1;
+        }
+    }
     using namespace live_profile;
     auto bad = adapters;
     bad[1].trap = bad[0].trap + 1;

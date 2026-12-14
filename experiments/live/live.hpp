@@ -1,6 +1,7 @@
 #pragma once
 #include "modes.hpp"
 #include "runtime/bounded.hpp"
+#include "runtime/upload_slices.hpp"
 #include <filesystem>
 
 namespace ps5::runtime {
@@ -34,6 +35,15 @@ inline void checkpoints(LiveReport& report, std::span<const LiveMode> stages,
         }
         report = std::move(current);
         if (!report.verified) return;
+        if (mode == LiveMode::launch && stages.size() == 1) {
+            const auto slices = report.result.execution_slices;
+            if (!slices || slices > UploadSlices::cap || report.result.dispatches > uint64_t(budget) * slices ||
+                (slices > 1 && (!report.texture_source_released || slices - 2 > report.result.continued_texture_uploads))) {
+                report.verified = false;
+                throw std::runtime_error("dispatch_limit");
+            }
+            return;
+        }
         if (report.result.dispatches > budget) throw std::runtime_error("dispatch_limit");
         budget -= report.result.dispatches;
     }

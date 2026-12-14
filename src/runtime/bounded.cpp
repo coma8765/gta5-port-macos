@@ -43,6 +43,8 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
     auto dispatch = [&](unsigned thread, uint64_t stop) {
         Session session(engine, std::array{thread}, 4, limits.max_dispatches - result.dispatches,
                         deadline);
+        if (!result.in_initializer && limits.upload_slices)
+            session.enable_upload_slices(limits.max_dispatches, limits.timeout);
         try {
             if (!result.in_initializer && (startup.init_env || startup.atexit)) {
                 if (startup.init_env) session.register_init_env(startup);
@@ -102,6 +104,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         result.atexit_returns = session.atexit_returns();
         result.callbacks_returned = session.callbacks_returned();
         result.dispatches += session.ticks();
+        result.execution_slices = session.execution_slices();
         result.executed = engine.began_execution();
         if (result.executed) result.stage = result.in_initializer ? "initializer" : "execution";
         if (result.dt_init_entered && !result.dt_init_returned) result.stage = "dt_init";
@@ -114,7 +117,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             result.exit.trap_pc != site->trap_pc || result.return_pc != site->return_pc ||
             startup.targets.at(site->trap_pc) != site->binding || !site->ranges) return;
         result.stage = "graphics_submission";
-        if (limits.cancel.stop_requested() || Clock::now() >= deadline) {
+        if (limits.cancel.stop_requested() || Clock::now() >= session.current_deadline()) {
             result.reason = limits.cancel.stop_requested() ? "cancelled" : "deadline";
             return;
         }

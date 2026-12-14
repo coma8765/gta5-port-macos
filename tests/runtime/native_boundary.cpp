@@ -2716,6 +2716,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
         release->before_free = [](cpu::Engine&, uint64_t address, uint64_t size) {
             return address == direct::recycled && size == 16;
         };
+        main.texture.emplace().release = *release;
         main.calls.erase(release + 1, main.calls.end());
         main.continuation = LibcContinuation{0x800000, 0x805000, 0x7ffec000, 0x7fff0000, direct::recycled};
     }
@@ -2723,7 +2724,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
     if (continue_libc) {
-        require(result.verified_releases == 1 && result.continued_libc_calls == 2 &&
+        require(result.execution_slices == (limits.upload_slices ? 2 : 1) &&
+                result.verified_releases == 1 && result.continued_libc_calls == 2 &&
                 result.allocation == direct::replacement && result.reason == "service_boundary" &&
                 result.exit.trap_pc == fill_pc && result.return_pc == 0x804ab5,
                 "expected checked release, resumed malloc, fresh realloc and unsupported fill");
@@ -3194,7 +3196,10 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::wrong_child_entry);
         check(bytes, Mode::wrong_fill_extent);
         check(bytes, Mode::surface_map);
-        check(bytes, Mode::surface_map, {}, true);
+        const auto ticks = check(bytes, Mode::surface_map, {}, true);
+        require(check(bytes, Mode::surface_map, {.max_dispatches = ticks - 1,
+                .timeout = std::chrono::seconds(1), .upload_slices = true}, true) == ticks,
+                "verified release did not preserve total dispatches across slices");
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);

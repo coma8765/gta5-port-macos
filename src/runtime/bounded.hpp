@@ -11,6 +11,7 @@ struct Limits {
     unsigned max_dispatches{10000};
     std::chrono::milliseconds timeout{5000};
     std::stop_token cancel{};
+    bool upload_slices{};
 };
 
 struct Result {
@@ -46,7 +47,7 @@ struct Result {
     unsigned constructors_returned{}, constructor_services{};
     unsigned atexit_returns{}, callbacks_returned{};
     std::string stage{"preflight"}, module, target, reason;
-    unsigned dispatches{};
+    unsigned dispatches{}, execution_slices{};
     cpu::Exit exit{cpu::Reason::stopped, {}, {}};
     uint64_t elapsed_us{};
     // Selected function at a service boundary, required import at an unresolved call.
@@ -57,7 +58,8 @@ struct Result {
 };
 
 struct PreparedStartup;
-// One dispatch budget and absolute deadline cover all constructors and entry.
+// Constructors and entry share one budget. Automatic launch can start a new
+// bounded slice only after a verified texture release returns.
 void run_prepared(cpu::Engine&, const PreparedStartup&, Result&, Limits,
                   std::chrono::steady_clock::time_point deadline);
 

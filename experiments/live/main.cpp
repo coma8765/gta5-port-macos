@@ -111,6 +111,7 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
               << R"(,"relative":)" << report.relative << R"(,"eager":)" << report.eager
               << R"(,"plt":)" << report.lazy << R"(,"deferred":)" << report.deferred
               << R"(,"dispatch_count":)" << r.dispatches
+              << R"(,"execution_slices":)" << r.execution_slices
               << R"(,"elapsed_us":)" << r.elapsed_us
               << R"(,"source_unchanged":)" << (report.unchanged ? (*report.unchanged ? "true" : "false") : "null")
               << R"(,"fault_address":)" << number(r.exit.fault_address)
