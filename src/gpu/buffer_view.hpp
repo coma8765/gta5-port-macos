@@ -12,13 +12,17 @@ struct BufferView {
     std::span<const uint8_t> bytes;
 };
 
+inline void check_resource_range(Address base, Address size) {
+    constexpr Address limit = Address{1} << 48;
+    if (!size || base >= limit || size > limit - base || size > SIZE_MAX)
+        throw Error{"buffer_overflow", 0, base, 0, "resource"};
+}
+
 // A resource must resolve to one unambiguous allocation. Adjacent snapshots
 // do not establish allocation identity or ownership across their boundary.
 inline std::span<const uint8_t> resource_range(Address base, Address size,
                                                 std::span<const Snapshot> resources) {
-    constexpr Address limit = Address{1} << 48;
-    if (!size || base >= limit || size > limit - base || size > SIZE_MAX)
-        throw Error{"buffer_overflow", 0, base, 0, "resource"};
+    check_resource_range(base, size);
     // A complete view plus a partial alias would make the data dependent on
     // snapshot order. Reject ambiguity even if the complete view comes first.
     std::span<const uint8_t> bytes;
@@ -38,12 +42,18 @@ inline std::span<const uint8_t> resource_range(Address base, Address size,
     return bytes;
 }
 
+struct BufferExtent {
+    Address address;
+    Word stride;
+    Word records;
+    std::size_t size;
+};
+
 // AMD RDNA 2 ISA, §§8.1.5/8.1.8 (table 37) and the buffer/image format table.
 // https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/rdna2-shader-instruction-set-architecture.pdf
 // Indexed MUBUF DWORD, zero offset, one access per consecutive lane from 0.
 // Errors use descriptor-relative word offsets.
-inline BufferView resolve_buffer(std::span<const Word> descriptor,
-                                 std::span<const Snapshot> resources, Word lanes) {
+inline BufferExtent describe_buffer(std::span<const Word> descriptor, Word lanes) {
     if (descriptor.size() != 4)
         throw Error{"invalid_buffer_descriptor", std::min<std::size_t>(4, descriptor.size()), 0, 0, "resource"};
     const Address base = descriptor[0] | (Address(descriptor[1] & 0xffff) << 32);
@@ -61,6 +71,13 @@ inline BufferView resolve_buffer(std::span<const Word> descriptor,
     if (descriptor[3] != control) throw Error{"unsupported_buffer_control", 3, base, 0, "resource"};
 
     const Address size = Address(stride) * records;
+    check_resource_range(base, size);
+    return {base, stride, records, std::size_t(size)};
+}
+
+inline BufferView resolve_buffer(std::span<const Word> descriptor,
+                                 std::span<const Snapshot> resources, Word lanes) {
+    const auto [base, stride, records, size] = describe_buffer(descriptor, lanes);
     return {base, stride, records, resource_range(base, size, resources)};
 }
 }

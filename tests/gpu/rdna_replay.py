@@ -38,6 +38,21 @@ def descriptor(base, stride, control=0x01014fac):
     return [base & 0xffffffff, (stride << 16) | (base >> 32), records, control]
 
 
+def sync(offset):
+    nop = 0x10000 + 4 * (offset + 4)
+    label = (nop + 11) & ~7
+    return (
+        0xc0004600, 0x410, 0xc0004600, 46,
+        0xc0081000, *([0] * 9),
+        0xc0033700, 0x100200, label, 0, 0,
+        0xc0064900, 0x52d, 0x20010000, label, 0, 1, 0, 0,
+        0xc0027904, 0x342, 0xc8010000, label,
+        0xc0053c00, 0x13, label, 0, 1, 0xffffffff, 0x19,
+        0xc0017904, 0x342, 0xc8000000,
+        0xc0065800, 0x80000000, ((label & 255) + 287) >> 8, 0, label >> 8, 0, 0x19, 0x9000,
+        0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x320)
+
+
 def capture(*, flags=0x41, count=1, program=code, high=entry >> 40,
             address=dst, size=len(original), control=0x01014fac, layout=16,
             origin=1, tail=(), omit=False, extra=()):
@@ -76,6 +91,11 @@ with tempfile.TemporaryDirectory() as directory:
     run(path)
     run(path, count=lanes, flags=0x61)
     run(path, origin=2)  # File metadata alone confers no live execution credit.
+    before = sync(23)
+    after = sync(28 + len(before))
+    run(path, extra=before, tail=after)
+    run(path, b"incomplete_sync", extra=before, tail=after[:-8])
+    run(path, b"workload_order", tail=sync(28) + (0xc0017600, 0x207, lanes))
     run(path, b"single_workgroup", count=2)
     run(path, b"single_workgroup", flags=0x61)
     run(path, b"unsupported_compute_layout", layout=14)
