@@ -4,9 +4,9 @@ Build one macOS runtime for multiple PS5 games. ANIMAL WELL is the first private
 
 **Current milestone** — Master at `8133462` includes the automatic launcher, the #42 display and input components, the bounded runtime, VAESDEC batching and the pixel shader service. [Launch #58](https://github.com/coma8765/gta5-port-macos/pull/58) integrates the bounded runtime and CPU changes in #55–#57 and the pixel shader service in #59.
 
-**Observed progress** — [Qualified launch results](../parallel-platform-services/PLAN.md#automatic-launch-after-54) include a fresh AppKit session after cancellation before dispatch. The guest completed 21 checked texture uploads, retained the final source in application storage, and created 45 pixel shaders. The CLI then queried surface information, updated a GPU buffer, checked the transient save directory and initialized settings using US English. The first joined worker resumed and passed a decoder assertion after the scalar-add fix. It now allocates CPU-only memory and decodes blocks until the execution deadline. No game frame or guest input sample has been observed.
+**Observed progress** — [Qualified launch results](../parallel-platform-services/PLAN.md#automatic-launch-after-54) include a fresh AppKit session after cancellation before dispatch. The guest completed 21 checked texture uploads, retained the final source in application storage, and created 45 pixel shaders. The CLI then queried surface information, updated a GPU buffer, checked the transient save directory and initialized settings using US English. With the optional startup decoder and a separate CPU-only pool, all 16 workers returned after 422 stream decodes. The main thread resumed sampler initialization. No game frame or guest input sample has been observed.
 
-**Next action** — Follow the joined guest worker through resource decoding to a verified submission or the first unsupported operation. Retain checked memory, the session-local execution cap and source validation. Bind controller input only at a verified guest read.
+**Next action** — Follow the resumed main thread from sampler initialization to a verified submission or the first unsupported operation. Retain checked memory, the session-local execution cap and source validation. Bind controller input only at a verified guest read.
 
 ### Parallel workstreams
 

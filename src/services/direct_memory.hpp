@@ -41,6 +41,7 @@ class DirectMemory {
     };
     std::map<uint64_t, Allocation> allocations;
     uint64_t next_physical{}, next_virtual{base};
+    uint64_t worker_physical{capacity}, worker_virtual{worker_base};
 
     static uint64_t aligned(uint64_t start, uint64_t size, uint64_t alignment, uint64_t limit) {
         constexpr uint64_t page = 16384;
@@ -79,6 +80,12 @@ public:
     static constexpr uint64_t capacity = 128 * 1024 * 1024;
     static_assert(base + capacity <= 0x60000000);
 
+    // CPU-only worker storage uses a disjoint offset range and guest arena.
+    // Each request still has the ordinary per-allocation limit.
+    static constexpr uint64_t worker_base = 0x20000000;
+    static constexpr uint64_t worker_capacity = 384 * 1024 * 1024;
+    static_assert(worker_base + worker_capacity <= 0x50000000);
+
     // GPU registration requires an entire GPU-visible allocation owned by this
     // session. Adjacent mappings do not form one larger surface.
     bool mapped(uint64_t address, uint64_t size) const {
@@ -103,9 +110,11 @@ public:
     }
 
     uint32_t allocate(cpu::GuestMemory& memory, uint64_t size, uint64_t alignment,
-                      uint64_t type, uint64_t output) {
+                      uint64_t type, uint64_t output, bool worker = false) {
         if (type != 12) throw std::runtime_error("unsupported_direct_type");
-        const auto offset = aligned(next_physical, size, alignment, capacity);
+        if (size > capacity) throw std::runtime_error("direct_memory_exhausted");
+        auto& cursor = worker ? worker_physical : next_physical;
+        const auto offset = aligned(cursor, size, alignment, worker ? capacity + worker_capacity : capacity);
         auto [it, added] = allocations.emplace(offset, Allocation{size, std::make_unique<uint8_t[]>(size)});
         if (!added) throw std::runtime_error("direct_allocation_conflict");
         try {
@@ -114,7 +123,7 @@ public:
             allocations.erase(it);
             throw;
         }
-        next_physical = offset + size;
+        cursor = offset + size;
         return 0;
     }
 
@@ -133,7 +142,10 @@ public:
         if (it == allocations.end() || size != it->second.size || !it->second.backing)
             throw std::runtime_error("invalid_direct_allocation");
         auto& allocation = it->second;
-        const auto address = aligned(next_virtual, size, alignment, base + capacity);
+        const bool worker = physical >= capacity;
+        if (worker && !cpu_only) throw std::runtime_error("unsupported_direct_mapping");
+        auto& cursor = worker ? worker_virtual : next_virtual;
+        const auto address = aligned(cursor, size, alignment, worker ? worker_base + worker_capacity : base + capacity);
         const auto label = read_name(memory, name);
         std::array<uint8_t, 8> hint{};
         if (!output || memory.read(output, hint) != cpu::CopyResult::ok ||
@@ -147,7 +159,7 @@ public:
         allocation.cpu_only = cpu_only;
         allocation.name = label;
         allocation.backing.reset();
-        next_virtual = address + size;
+        cursor = address + size;
         return 0;
     }
 };

@@ -50,6 +50,8 @@ The worker requested 1,440,000 stereo frames at 48 kHz from a memory-backed Vorb
 
 At `7ebf259` the first worker completed three streams before decoder setup reached the 122,284 dispatch limit. Returning verified stream metadata from the bounded library let the guest complete **27 streams** in 77,813 dispatches. Only the worker that received the 16-byte callable can delete it. After the guest released that object and returned, the parent resumed and joined the next worker. The next allocation reached the 128 MiB direct-memory limit at 77,832 dispatches. The image remained unchanged. No GPU submission was reached.
 
+The isolated worker pool gives CPU-only samples a separate 384 MiB range with on-demand backing. The 128 MiB original range and per-allocation bound remain. Static stream lengths suggested roughly 381 MiB after 64 KiB alignment. GPU-visible mappings from the worker pool are rejected. The qualified CLI completed **422 stream decodes and all 16 worker joins** in 88,192 dispatches and 9.648 seconds. The main guest thread requested sampler voice 77 at an additional stack depth of 64 bytes. No queue submission was reached.
+
 ## Automatic launch on the integrated platform
 
 Master at `d0a5811` contains the application services, upload checks and #42 window. The branch integration checklist below records the earlier sequence. Do not replay those patches.
