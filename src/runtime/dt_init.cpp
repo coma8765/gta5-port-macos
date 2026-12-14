@@ -1385,10 +1385,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             const bool cx = call.service <= Service::cx_add, uc = call.service >= Service::uc_indirect;
             auto& [packet, table, count, pending] = cx ? context : uc ? config : shader_list;
             auto verify_list = [&] {
-                const auto words = indirect::checked_packet(engine, packet,
-                    cx ? indirect::cx : uc ? indirect::uc : indirect::sh);
-                if ((uint64_t(words[2]) << 32 | words[1]) != table || words[4] != count)
-                    throw std::runtime_error("changed_register_list");
+                indirect::verify_list(engine, packet, cx ? indirect::cx : uc ? indirect::uc : indirect::sh,
+                                      table, count);
             };
             const auto dcb = call.output;
             if (call.service == Service::cx_indirect || call.service == Service::sh_indirect ||
