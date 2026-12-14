@@ -3,6 +3,10 @@
 #include "runtime/agc_submit.hpp"
 #include "runtime/agc_flip.hpp"
 #include "runtime/agc_indirect.hpp"
+#include "runtime/agc_prim.hpp"
+#include "runtime/agc_direct.hpp"
+#include "runtime/agc_payload.hpp"
+#include "runtime/agc_interpolant.hpp"
 #include "ps5/loader.hpp"
 #include "services/game_intent.hpp"
 #include "services/video_out.hpp"
@@ -222,6 +226,13 @@ inline constexpr std::array adapters{
     Adapter{Through::launch, "libSceAgc", sh_indirect_nid, user_trap + 164, sh_indirect_binding},
     Adapter{Through::launch, "libSceAgc", sh_address_nid, user_trap + 166, sh_address_binding},
     Adapter{Through::launch, "libSceAgc", sh_add_nid, user_trap + 168, sh_add_binding},
+    Adapter{Through::launch, "libSceAgc", prim_nid, user_trap + 170, prim_binding},
+    Adapter{Through::launch, "libSceAgc", uc_indirect_nid, user_trap + 172, uc_indirect_binding},
+    Adapter{Through::launch, "libSceAgc", uc_address_nid, user_trap + 174, uc_address_binding},
+    Adapter{Through::launch, "libSceAgc", uc_add_nid, user_trap + 176, uc_add_binding},
+    Adapter{Through::launch, "libSceAgc", interpolant_nid, user_trap + 178, interpolant_binding},
+    Adapter{Through::launch, "libSceAgc", sh_direct_nid, user_trap + 180, sh_direct_binding},
+    Adapter{Through::launch, "libSceAgc", payload_nid, user_trap + 182, payload_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

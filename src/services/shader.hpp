@@ -122,6 +122,18 @@ public:
         return it == live_.end() ? nullptr : &it->second.record;
     }
 
+    // Recheck the relocated metadata before consuming guest register lists.
+    // Only the extent validated at creation determines the checked read.
+    const Record* verified(cpu::GuestMemory& memory, uint64_t header) const {
+        const auto it = live_.find(header);
+        if (it == live_.end()) return nullptr;
+        const auto& entry = it->second;
+        Image current{};
+        if (memory.read(header, std::span(current).first(entry.sizes.header)) != cpu::CopyResult::ok ||
+            current != entry.relocated) return nullptr;
+        return &entry.record;
+    }
+
     // Caller gates on AGC initialization and checks both direct mappings.
     // Alignment, allocation and size checks are this profile's restrictions.
     uint32_t create(cpu::GuestMemory& memory, uint64_t output, uint64_t header, uint64_t code,

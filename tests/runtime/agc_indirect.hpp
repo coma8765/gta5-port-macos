@@ -102,4 +102,5 @@ inline void test_agc_indirect() {
     };
     exercise(0xc0039f00, agc_cx_indirect, agc_cx_address, agc_cx_add, agc_sh_address);
     exercise(0xc0036300, agc_sh_indirect, agc_sh_address, agc_sh_add, agc_cx_address);
+    exercise(0xc0036400, agc_uc_indirect, agc_uc_address, agc_uc_add, agc_cx_address);
 }

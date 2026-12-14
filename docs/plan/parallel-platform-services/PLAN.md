@@ -72,6 +72,8 @@ The guest cleared that record, copied 200 bytes of its own defaults into it and 
 
 The guest then recorded a queue reset and flip request in its own command buffer. With #79 present, a qualified run reached sceAgcDcbSetCxRegistersIndirect at dispatch 100,030. Recording the flip did not submit or present a frame.
 The first shader bind emitted CX and SH indirect register commands, patched both addresses, copied both guest register lists and updated both counts. A qualified run stopped at sceAgcCreatePrimState after 100,046 dispatches in five slices. No submission was reached.
+Primitive-state setup, the initial null-PS interpolant mapping and the direct SH range reservation returned. The guest obtained the packet payload pointer and requested a 72-byte pixel shader register copy at dispatch 100,070. The first submission remains pending.
+
 
 
 [Graphics #79](https://github.com/coma8765/gta5-port-macos/pull/79) verifies the single-DCB import and its callers in the pinned image. A valid capture requires a live call, intact stack and import slot, and a bounded GPU-readable command range. Generated regressions cover capture and rejection. The static import alone gives no evidence of rendering. Do not treat the synthetic 32×32 display harness as a decoder for tiled guest buffers.

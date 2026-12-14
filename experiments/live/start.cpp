@@ -510,10 +510,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                      0, 0, image.bias + 0x236a0}};
                                 // First shader bind. Both register lists are allocated from the DCB tail.
                                 auto registers = [&](Service op, uint64_t pc, uint64_t ret, uint64_t thunk,
-                                                     uint64_t caller) {
+                                                     uint64_t caller, uint64_t pairs = 0) {
+                                    const auto sp = main_sp - 504;
+                                    const bool copy = op == Service::cx_copy || op == Service::uc_copy || op == Service::sh_copy;
                                     startup.main_call->frame_calls.push_back({
-                                        op, pc, image.bias + ret, main_sp - 504, image.bias + 0x2d74368,
-                                        image.bias + 0x2d76fc0, image.bias + caller, thunk ? image.bias + thunk : 0});
+                                        op, pc, image.bias + ret, sp, copy ? pairs : image.bias + 0x2d74368,
+                                        pairs ? sp + (pairs == 2 ? 0x148 : 0x48) : image.bias + 0x2d76fc0,
+                                        image.bias + caller, thunk ? image.bias + thunk : 0});
                                 };
                                 registers(Service::cx_indirect, activate(Through::launch, 0x2253180, "ZvwO9euwYzc#B#C"),
                                           0x3229f, 0x23270, 0x26890c);
@@ -529,6 +532,35 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 registers(Service::sh_copy, user_trap + 10, 0x324c2, 0, 0x26891c);
                                 registers(Service::sh_add, activate(Through::launch, 0x2253040, "z2duB-hHQSM#B#C"),
                                           0x324d2, 0x27cd0, 0x26891c);
+                                auto shader_state = [&](Service op, uint64_t pc, uint64_t ret, uint64_t thunk) {
+                                    startup.main_call->frame_calls.push_back({
+                                        op, pc, image.bias + ret, main_sp - 440, image.bias + 0x2d74368,
+                                        image.bias + 0x2d76fc0, 0, image.bias + thunk});
+                                };
+                                shader_state(Service::prim, activate(Through::launch, 0x2252e60, "D9sr1xGUriE#B#C"),
+                                             0x26893e, 0x22ce0);
+                                auto append_context = [&](uint64_t caller, uint64_t pairs) {
+                                    registers(Service::cx_copy, user_trap + 10, 0x32372, 0, caller, pairs);
+                                    registers(Service::cx_add, user_trap + 162, 0x32382, 0x27d00, caller);
+                                };
+                                append_context(0x26894e, 2);
+                                registers(Service::uc_indirect, activate(Through::launch, 0x2252c38, "hvUfkUIQcOE#B#C"),
+                                          0x3253f, 0x23280, 0x26895e);
+                                registers(Service::uc_address, activate(Through::launch, 0x2252b58, "6lNcCp+fxi4#B#C"),
+                                          0x325ed, 0x27d10, 0x26895e);
+                                registers(Service::uc_copy, user_trap + 10, 0x32612, 0, 0x26895e, 3);
+                                registers(Service::uc_add, activate(Through::launch, 0x2252c30, "vRoArM9zaIk#B#C"),
+                                          0x32622, 0x27d30, 0x26895e);
+                                shader_state(Service::interpolant, activate(Through::launch, 0x2252c68, "dbOlWdppb4o#B#C"),
+                                             0x268980, 0x22c70);
+                                append_context(0x268990, 32);
+                                auto& frame = startup.main_call->frame_calls;
+                                frame.push_back({Service::sh_direct, activate(Through::launch, 0x2252c48, "n2fD4A+pb+g#B#C"),
+                                    image.bias + 0x22db2, main_sp - 216, image.bias + 0x2d74368,
+                                    image.bias + 0x24793, image.bias + 0x1a49e, image.bias + 0x23010});
+                                frame.push_back({Service::payload, activate(Through::launch, 0x2252ed8, "V++UgBtQhn0#B#C"),
+                                    image.bias + 0x247a0, main_sp - 184, main_sp - 168,
+                                    0, 0, image.bias + 0x27e00});
                                 if (services::vorbis_available()) {
                                     // The one-shot caller obtains the complete interleaved stream,
                                     // queries the error and closes the decoder without another read.

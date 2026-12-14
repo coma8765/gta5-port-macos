@@ -1,6 +1,10 @@
 #include "runtime/session.hpp"
 #include "runtime/agc_flip.hpp"
 #include "runtime/agc_indirect.hpp"
+#include "runtime/agc_prim.hpp"
+#include "runtime/agc_direct.hpp"
+#include "runtime/agc_payload.hpp"
+#include "runtime/agc_interpolant.hpp"
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
 #include "runtime/shader_upload.hpp"
@@ -93,8 +97,8 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
             bytes[bytes.size()-4], bytes[bytes.size()-3], bytes[bytes.size()-2], bytes.back()});
     };
     auto plt = ret + displacement(call);
-    if (queue && (queue->service == Service::set_flip ||
-                  (queue->service >= Service::cx_indirect && queue->service <= Service::sh_add)))
+    if (queue && (queue->service == Service::set_flip || queue->service == Service::sh_direct ||
+                  (queue->service >= Service::cx_indirect && queue->service <= Service::uc_add)))
         thunk = queue->options;
     if (queue && queue->service == Service::reset_queue) {
         // CALL -> set operation and jump -> load the session state and jump -> PLT.
@@ -114,6 +118,27 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
             load + 7 + rel != queue->source || state[7] != 0x8b || state[8] != 0x10 ||
             state[9] != 0xe9) return false;
         plt = load + 14 + displacement(state);
+    } else if (queue && (queue->service == Service::prim || queue->service == Service::interpolant)) {
+        // These checked shader wrappers use a conditional tail branch to the PLT.
+        const bool prim = queue->service == Service::prim;
+        const auto branch = plt + (prim ? 30 : 39);
+        if (plt != queue->options || plt < init.text_begin || branch < plt ||
+            branch > init.text_end - (prim ? 7 : 22)) return false;
+        std::array<uint8_t, 6> jump{};
+        engine.read(branch, jump);
+        if (jump[0] != 0x0f || jump[1] != 0x84) return false;
+        plt = branch + 6 + displacement(jump);
+        if (!prim) {
+            engine.read(branch + 15, jump);
+            if (jump[0] != 0x0f || jump[1] != 0x84 || branch + 21 + displacement(jump) != plt) return false;
+        }
+    } else if (queue && queue->service == Service::payload) {
+        if (plt != queue->options || plt < init.text_begin || plt > init.text_end - 10) return false;
+        std::array<uint8_t, 10> type{};
+        engine.read(plt, type);
+        constexpr std::array<uint8_t, 6> set_type{0xba, 1, 0, 0, 0, 0xe9};
+        if (!std::ranges::equal(set_type, std::span(type).first<6>())) return false;
+        plt += 10 + displacement(type);
     } else if (shader_guard) {
         // This thunk rejects null arguments and misaligned code. Verify
         // each failure branch targets its own RET and the final JE leads
@@ -353,7 +378,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::optional<uint64_t> cpu_physical;
     auto lookup = main.launch_calls.begin();
     auto frame_site = main.frame_calls.begin();
-    uint64_t packet{}, table{}, pair_count{};
+    struct RegisterList { uint64_t packet{}, table{}, count{}, pending{}; };
+    RegisterList context{}, shader_list{}, config{};
+    uint64_t direct_packet{};
+    uint32_t direct_offset{};
+    ShaderBind primitive_bind{2};
     auto sample = main.sample_upload.begin();
     uint64_t sample_address{}, sample_size{};
     unsigned sample_index{};
@@ -1303,6 +1332,45 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return system_status.language(engine.memory(), args.rdi, args.rsi);
             })) return event;
             break;
+        case Service::sh_direct:
+            if (!frame_step || !run(sh_direct_binding, [&](const auto& args) {
+                if (!agc.initialized() || args.rdi != call.output || args.rbp != args.rsp + 24 ||
+                    stack_word(engine, args.rsp + 32) != call.source ||
+                    stack_word(engine, args.rsp + 144) != call.length)
+                    throw std::runtime_error("invalid_direct_register_caller");
+                direct_packet = agc_sh_direct(engine, args);
+                direct_offset = uint32_t(args.rsi);
+                return direct_packet;
+            })) return event;
+            break;
+        case Service::payload:
+            if (!frame_step || !run(payload_binding, [&](const auto& args) {
+                if (!direct_packet || args.rsi != direct_packet || args.rdi != call.output ||
+                    args.rbp != args.rsp + 72 || stack_word(engine, args.rsp + 8) != direct_packet)
+                    throw std::runtime_error("invalid_payload_caller");
+                return agc_payload(engine, args, direct_offset);
+            })) return event;
+            direct_packet = 0;
+            direct_offset = 0;
+            break;
+        case Service::prim:
+        case Service::interpolant: {
+            const bool prim = call.service == Service::prim;
+            if (!frame_step || !run(prim ? prim_binding : interpolant_binding, [&](const auto& args) {
+                const auto shader = primitive_bind.select(engine.memory(), shaders, call.source);
+                if (!agc.initialized() || args.rbp != args.rsp + 0x148)
+                    throw std::runtime_error("invalid_primitive_shader");
+                if (prim) {
+                    if (args.rcx != shader || args.rdi != args.rsp + 0x108 || args.rsi != args.rsp + 8)
+                        throw std::runtime_error("invalid_primitive_outputs");
+                    return agc_prim(engine, args);
+                }
+                if (args.rsi != shader || args.rdx != stack_word(engine, call.output + 0xa8))
+                    throw std::runtime_error("invalid_interpolant_shader");
+                return agc_interpolant(engine, args);
+            })) return event;
+            break;
+        }
         case Service::cx_indirect:
         case Service::cx_address:
         case Service::cx_copy:
@@ -1310,43 +1378,65 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::sh_indirect:
         case Service::sh_address:
         case Service::sh_copy:
-        case Service::sh_add: {
+        case Service::sh_add:
+        case Service::uc_indirect:
+        case Service::uc_address:
+        case Service::uc_copy:
+        case Service::uc_add: {
             if (!frame_step || !agc.initialized() || stack_word(engine, call.rsp + 64) != call.length)
                 throw std::runtime_error("invalid_register_caller");
-            const bool cx = call.service <= Service::cx_add;
+            const bool cx = call.service <= Service::cx_add, uc = call.service >= Service::uc_indirect;
+            auto& [packet, table, count, pending] = cx ? context : uc ? config : shader_list;
+            auto verify_list = [&] {
+                indirect::verify_list(engine, packet, cx ? indirect::cx : uc ? indirect::uc : indirect::sh,
+                                      table, count);
+            };
             const auto dcb = call.output;
-            if (call.service == Service::cx_indirect || call.service == Service::sh_indirect) {
-                if (!run(cx ? cx_indirect_binding : sh_indirect_binding, [&](const auto& args) {
+            if (call.service == Service::cx_indirect || call.service == Service::sh_indirect ||
+                call.service == Service::uc_indirect) {
+                if (!run(cx ? cx_indirect_binding : uc ? uc_indirect_binding : sh_indirect_binding, [&](const auto& args) {
                     if (args.rdi != dcb || args.rsi != 8 || args.rdx)
                         throw std::runtime_error("invalid_register_placeholder");
-                    packet = cx ? agc_cx_indirect(engine, args) : agc_sh_indirect(engine, args);
+                    table = count = pending = 0;
+                    packet = (cx ? agc_cx_indirect : uc ? agc_uc_indirect : agc_sh_indirect)(engine, args);
                     return packet;
                 })) return event;
-            } else if (call.service == Service::cx_address || call.service == Service::sh_address) {
-                if (!run(cx ? cx_address_binding : sh_address_binding, [&](const auto& args) {
+            } else if (call.service == Service::cx_address || call.service == Service::sh_address ||
+                       call.service == Service::uc_address) {
+                if (!run(cx ? cx_address_binding : uc ? uc_address_binding : sh_address_binding, [&](const auto& args) {
                     table = stack_word(engine, dcb + 24);
                     const auto end = stack_word(engine, dcb + 8);
                     if (args.rdi != packet || args.rsi != table || table < packet + 20 ||
-                        table > end || end - table != (cx ? 4096 : 8192) || !engine.gpu_readable(table, 4096))
+                        table > end || end - table != (cx ? 4096 : uc ? 12288 : 8192) || !engine.gpu_readable(table, 4096))
                         throw std::runtime_error("invalid_register_table");
-                    return cx ? agc_cx_address(engine, args) : agc_sh_address(engine, args);
+                    return (cx ? agc_cx_address : uc ? agc_uc_address : agc_sh_address)(engine, args);
                 })) return event;
-            } else if (call.service == Service::cx_copy || call.service == Service::sh_copy) {
+            } else if (call.service == Service::cx_copy || call.service == Service::sh_copy ||
+                       call.service == Service::uc_copy) {
                 if (!run(services::memcpy_binding, [&](const auto& args) {
-                    const auto shader = stack_word(engine, call.source);
-                    if (!shader || shader > UINT64_MAX - 0x60) throw std::runtime_error("invalid_register_shader");
-                    pair_count = (stack_word(engine, shader + 0x58) >> (cx ? 24 : 32)) & 255;
-                    if (!pair_count || args.rdi != table || args.rdx != pair_count * 8 ||
-                        args.rsi != stack_word(engine, shader + (cx ? 0x18 : 0x20)))
+                    verify_list();
+                    uint64_t source{};
+                    if (call.output) {
+                        pending = call.output;
+                        source = call.source;
+                    } else {
+                        const auto shader = primitive_bind.select(engine.memory(), shaders, call.source, cx);
+                        pending = (stack_word(engine, shader + 0x58) >> (cx ? 24 : 32)) & 255;
+                        source = stack_word(engine, shader + (cx ? 0x18 : 0x20));
+                    }
+                    if (!pending || !table || count > 512 || pending > 512 - count || args.rdi != table + count * 8 ||
+                        args.rdx != pending * 8 || args.rsi != source)
                         throw std::runtime_error("invalid_register_copy");
-                    indirect::verify_list(engine, packet, cx ? indirect::cx : indirect::sh, table, 0);
                     return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
                 })) return event;
-            } else if (!run(cx ? cx_add_binding : sh_add_binding, [&](const auto& args) {
-                if (args.rdi != packet || args.rsi != pair_count)
+            } else if (!run(cx ? cx_add_binding : uc ? uc_add_binding : sh_add_binding, [&](const auto& args) {
+                verify_list();
+                if (args.rdi != packet || args.rsi != pending)
                     throw std::runtime_error("invalid_register_count");
-                indirect::verify_list(engine, packet, cx ? indirect::cx : indirect::sh, table, 0);
-                return cx ? agc_cx_add(engine, args) : agc_sh_add(engine, args);
+                const auto status = (cx ? agc_cx_add : uc ? agc_uc_add : agc_sh_add)(engine, args);
+                count += pending;
+                pending = 0;
+                return status;
             })) return event;
             break;
         }
