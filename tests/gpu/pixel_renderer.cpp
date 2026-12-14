@@ -13,6 +13,93 @@ static void check(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
 }
 
+static int guest_attributes(std::span<const Word> pixel, const ImageView& texture,
+                            const ImageView& target, const RasterState& six,
+                            std::span<const Word> xyuv, std::span<const uint8_t> rectangle,
+                            const std::vector<uint8_t>& expected) {
+    Word typed[]{
+        0xe00c2000, 0x80000100, // position via s[0:3]
+        0xe00c2000, 0x80010500, // normalized RGBA via s[4:7]
+        0xbf8c3f70, 0xf80008cf, 0x04030201,
+        0xf8000203, 0x00000605, 0xbf810000
+    };
+    struct Record {
+        std::array<float, 4> position;
+        Pixel rgba;
+    };
+    static_assert(sizeof(Record) == 20);
+    // W=2. Dividing clip XY by W restores the corners of the XYUV control.
+    const Record tl{{-2, 2, 0, 2}, {0, 0, 255, 255}};
+    const Record tr{{ 2, 2, 0, 2}, {255, 0, 0, 255}};
+    const Record bl{{-2,-2, 0, 2}, {0, 255, 255, 0}};
+    const Record br{{ 2,-2, 0, 2}, {255, 255, 0, 0}};
+    std::array records{tl, tr, bl, tr, br, bl};
+    auto packed = [&] { return std::bit_cast<std::array<uint8_t, 120>>(records); };
+    PixelRenderer renderer;
+    std::vector<uint8_t> out;
+    auto render = [&](unsigned variants) {
+        if (int rc = renderer.draw(pixel, texture, target, six, out, typed, packed())) return rc;
+        check(renderer.translations() == variants && renderer.pipelines() == variants,
+              "incorrect typed vertex cache key");
+        return 0;
+    };
+    auto uniform = [&](Pixel color) {
+        auto result = std::vector<uint8_t>(target.bytes.begin(), target.bytes.end());
+        for (Word y = 0; y < target.height; ++y)
+            for (Word x = 0; x < target.width; ++x)
+                std::ranges::copy(color, result.begin() + y * target.row_bytes + 4 * x);
+        check(result == out, "typed vertex sampling mismatch");
+    };
+
+    if (int rc = render(1)) return rc;
+    check(out == expected, "typed rectangle differs from XYUV");
+    // UNORM8 values immediately below and above the nearest-sample boundary.
+    for (auto& record : records) record.rgba = {127,128,128,127};
+    if (int rc = render(1)) return rc;
+    uniform({10,20,110,128});
+    typed[8] = 0x00000807; // export BA instead of RG
+    if (int rc = render(2)) return rc;
+    uniform({10,120,30,128});
+    for (auto& record : records) record.rgba = {255,0,255,255};
+    if (int rc = render(2)) return rc;
+    uniform({127,127,127,128});
+
+    // Switch to the untyped four-dword load and return to the typed input.
+    if (int rc = renderer.draw(pixel, texture, target, six, out, xyuv, rectangle)) return rc;
+    check(renderer.translations() == 3 && out == expected, "mixed vertex fetch ABIs");
+    typed[8] = 0x00000605;
+    if (int rc = render(3)) return rc;
+    uniform({10,120,30,128});
+
+    const auto before = out;
+    auto reject = [&](Word count, std::span<const Word> program, std::span<const uint8_t> data,
+                      std::string_view stage) {
+        auto state = six;
+        state.vertex_count = count;
+        try {
+            renderer.draw(pixel, texture, target, state, out, program, data);
+        } catch (const Error& e) {
+            check(e.stage && e.stage == stage && out == before &&
+                  renderer.translations() == 3 && renderer.pipelines() == 3,
+                  "bad typed request changed output or cache");
+            return;
+        }
+        throw std::runtime_error("accepted invalid attribute stream");
+    };
+    const auto data = packed();
+    reject(6, typed, std::span(data).first(119), "resource");
+    reject(6, typed, std::array<uint8_t, 121>{}, "resource");
+    reject(6, typed, rectangle, "resource");
+    reject(6, xyuv, data, "resource");
+    reject(3, typed, std::span(data).first(60), "resource");
+    reject(3, typed, data, "resource");
+    reject(6, std::span(typed).first(9), data, "vertex");
+    // A second load from the position descriptor must not hit the valid pair.
+    typed[3] = typed[1];
+    reject(6, typed, data, "vertex");
+    return 0;
+}
+
 static int guest_triangle(std::span<const Word> pixel, const ImageView& texture,
                           const ImageView& target, const RasterState& state,
                           const std::vector<uint8_t>& control) {
@@ -58,6 +145,7 @@ static int guest_triangle(std::span<const Word> pixel, const ImageView& texture,
         for (Word x = 0; x < 16; ++x)
             at(x, y, y < 8 ? (x < 8 ? Pixel{110,20,30,128} : Pixel{10,120,30,128})
                            : (x < 8 ? Pixel{10,20,110,128} : Pixel{127,127,127,128}));
+    if (int rc = guest_attributes(pixel, texture, target, six, vertex, rectangle, out)) return rc;
     const auto full = out;
     auto invalid = [&](Word count, std::span<const Word> program, std::span<const uint8_t> data) {
         auto bad = state;
