@@ -5,6 +5,7 @@
 #include "services/strings.hpp"
 #include "runtime/sample_decoder.hpp"
 #include "runtime/decoded_upload.hpp"
+#include "runtime/nested_gain.hpp"
 #include "services/scalar_math.hpp"
 #include "services/compare.hpp"
 #include "services/format.hpp"
@@ -327,6 +328,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     services::SaveMount saves;
     std::optional<uint64_t> cpu_physical;
     auto lookup = main.launch_calls.begin();
+    auto frame_site = main.frame_calls.begin();
     auto sample = main.sample_upload.begin();
     uint64_t sample_address{}, sample_size{};
     unsigned sample_index{};
@@ -346,6 +348,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     auto site = main.calls.begin();
     for (;;) {
         std::optional<PlatformCall> next;
+        bool frame_step = false;
         bool decoded_step = false, texture = false, shader_step = false, launch_step = false, sampler_step = false, sample_step = false;
         if (site == main.calls.end()) {
             if (!main.continuation) break;
@@ -548,6 +551,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     r.rdi - next->source >= next->length || stack_word(engine, r.rsp + 24) != r.rdi ||
                     stack_word(engine, r.rsi) != 0x3000000400000010ull) return event;
                 next->source = r.rdi;
+            } else if (main.nested_gain && joined_workers == parked.size() &&
+                       matches_nested_gain(*main.nested_gain, event.exit, ret, engine.memory(),
+                                           [&](uint64_t voice) { return ngs2.sampler_ready(voice); })) {
+                next = *main.nested_gain;
+            } else if (main.nested_mixer && joined_workers == parked.size() &&
+                       matches_nested_gain(*main.nested_mixer, event.exit, ret, engine.memory(),
+                           [](uint64_t voice) {
+                               return voice - services::Ngs2::submixer_id < services::Ngs2::submixer_voices;
+                           })) {
+                next = *main.nested_mixer;
             } else if (main.mixer_gain && joined_workers == parked.size() &&
                        ret == main.mixer_gain->return_pc && event.exit.state.rsp == main.mixer_gain->rsp &&
                        stack_word(engine, main.mixer_gain->rsp + 64) == main.mixer_gain->source) {
@@ -559,7 +572,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (main.gain && ret == main.gain->return_pc && event.exit.state.rsp == main.gain->rsp &&
                        stack_word(engine, main.gain->rsp + 64) == main.gain->source) {
                 next = *main.gain;
+            } else if (frame_site != main.frame_calls.end() &&
+                       matches_frame_call(*frame_site, ret, event.exit.state.rsp, main.launch_calls.begin(), lookup)) {
+                frame_step = true;
+                next = *frame_site;
             } else if (lookup != main.launch_calls.end() && ret == lookup->return_pc) {
+                // The ordered parent state copies follow this clear. No
+                // worker may still be outstanding when that sequence starts.
+                if (lookup->service == Service::bulk_zero && joined_workers != parked.size()) return event;
                 launch_step = true;
                 next = *lookup;
             } else {
@@ -606,6 +626,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return pad.open(args.rdi, args.rsi, args.rdx, args.rcx);
             })) return event;
             returned_pad = static_cast<uint32_t>(event.exit.state.rax);
+            break;
+        case Service::pad_read:
+            if (!run(services::pad_read_binding, [&](const auto& args) {
+                if (!returned_pad || args.rdi != *returned_pad || args.rsi != call.output || args.rdx != call.length)
+                    throw std::runtime_error("invalid_platform_call");
+                // No keyboard sample yet. The session pad starts neutral.
+                return pad.read(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            break;
+        case Service::pad_light_bar:
+            if (!run(services::pad_set_light_bar_binding, [&](const auto& args) {
+                if (!launch_step || !returned_pad || args.rdi != *returned_pad || args.rsi != call.output)
+                    throw std::runtime_error("invalid_platform_call");
+                return pad.set_light_bar(engine.memory(), args.rdi, args.rsi);
+            })) return event;
             break;
         case Service::pad_info:
             if (!run(services::pad_controller_information_binding, [&](const auto& args) {
@@ -995,16 +1030,22 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return dialogs.initialize_save_dialog(modules.save_dialog_loaded());
             })) return event;
             break;
-        case Service::save_create:
+        case Service::save_create: {
+            const bool repeated = saves.active();
             if (!run(services::save_mount_binding, [&](const auto& args) {
-                if (!launch_step || save_point || formatted_address || args.rdi != call.source ||
+                if (!launch_step || (repeated ? save_point != call.output || !formatted_address
+                                              : save_point || formatted_address) ||
+                    args.rdi != call.source ||
                     args.rsi != call.output || stack_word(engine, args.rdi + 8) != call.source - 40)
                     throw std::runtime_error("invalid_platform_call");
                 return saves.create(engine.memory(), args.rdi, args.rsi, save_data_initialized());
             })) return event;
-            if (event.exit.state.rax || !saves.active()) throw std::runtime_error("save_create_failed");
+            if (event.exit.state.rax != (repeated ? services::SaveMount::busy : 0) || !saves.active())
+                throw std::runtime_error("save_create_failed");
             save_point = call.output;
+            formatted_address = 0;
             break;
+        }
         case Service::save_mount:
             if (!run(services::save_mount_binding, [&](const auto& args) {
                 if (args.rdi != call.source || args.rsi != call.output)
@@ -1237,10 +1278,25 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return system_status.language(engine.memory(), args.rdi, args.rsi);
             })) return event;
             break;
+        case Service::dialog_update:
+            if (!frame_step || !run(services::save_dialog_update_binding, [&](const auto&) {
+                return dialogs.update_save_dialog();
+            })) return event;
+            break;
+        case Service::hide_splash:
+            if (!launch_step || !run(services::hide_splash_binding, [&](const auto&) {
+                return system_status.hide_splash();
+            })) return event;
+            break;
         case Service::system_status:
             if (!run(services::system_status_binding, [&](const auto& args) {
                 if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
                 return system_status.get(engine.memory(), args.rdi);
+            })) return event;
+            break;
+        case Service::counter_read:
+            if (!system_status.splash_hidden() || !run(services::counter_binding, [&](const auto&) {
+                return counter.read();
             })) return event;
             break;
         case Service::counter_frequency:
@@ -1335,7 +1391,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 ++sample_index;
             }
             ++platform_calls;
-        } else finish_continuation(next, launch_step, lookup, platform_calls, continued_calls);
+        } else {
+            if (frame_step && ++frame_site == main.frame_calls.end()) frame_site = main.frame_calls.begin();
+            finish_continuation(next, launch_step, lookup, platform_calls, continued_calls);
+            // Only the pinned launch call after the parent's checked RET qualifies.
+            if (launch_step && call.service == Service::bulk_zero && active_fs == caller.fs &&
+                joined_workers == parked.size())
+                slices.state_cleared(elapsed, cancel, max_ticks, deadline);
+        }
         // The pinned first upload checks all rows before free. Subsequent
         // uploads pass TextureUpload's comparison and release state machine.
         // In both cases the guest RET and caller frame have been checked.

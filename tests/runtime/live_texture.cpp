@@ -5,6 +5,8 @@
 #include "runtime/shader_upload.hpp"
 #include "runtime/sample_decoder.hpp"
 #include "runtime/decoded_upload.hpp"
+#include "runtime/nested_gain.hpp"
+#include "services/memory.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -666,6 +668,126 @@ void libc_calls() {
     check(!name(), "section name outside image");
 }
 
+void repeated_lookup() {
+    std::vector<PlatformCall> calls;
+    append_save_lookup(calls, 0x800000, frame + 96);
+    append_save_lookup(calls, 0x800000, frame - 195152);
+    check(calls.size() == 6 && calls[3].rsp == frame - 195736, "nested lookup frame");
+    for (size_t i = 0; i < 3; ++i) {
+        const auto& first = calls[i];
+        const auto& next = calls[i + 3];
+        check(next.return_pc == first.return_pc && next.trap_pc == first.trap_pc &&
+              next.rsp + 195248 == first.rsp, "changed lookup site");
+    }
+    check(calls[0].output == calls[3].output && calls[3].output == calls[4].options &&
+          calls[4].output == calls[5].source && calls[1].output != calls[4].output,
+          "shared mount with separate path buffers");
+}
+
+void state_copy(const PlatformCall& site) {
+    if (site.return_pc == 0x919fe9)
+        check(site.source == site.rsp + 264 && site.source + site.length == frame + 86 &&
+              site.output == application_storage + 0x93668, "state copy layout");
+    else
+        check(site.return_pc == 0x91a83e && site.source == site.rsp + 32 &&
+              site.source + site.length == frame - 35352 && site.output == application_storage + 1048,
+              "second state copy layout");
+    check(site.service == Service::copy, "state copy service");
+    auto engine = cpu::unicorn();
+    engine->map(frame - 0x30000, 0x31000, 6);
+    engine->map(site.output & ~uint64_t{4095}, 0x29000, 6);
+    std::vector<uint8_t> data(site.length);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i + 1);
+    engine->write(site.source, data);
+    auto& memory = engine->memory();
+    check(services::guest_memcpy(memory, site.output, site.source, site.length) == site.output,
+          "state copy return");
+    std::vector<uint8_t> readback(data.size() + 2);
+    check(memory.read(site.output - 1, readback) == cpu::CopyResult::ok &&
+          !readback.front() && !readback.back() && std::equal(data.begin(), data.end(), readback.begin() + 1),
+          "state copy range");
+}
+
+void nested_gain() {
+    constexpr uint64_t bias = 0x800000, rsp = frame - 0x8aa8;
+    const auto site = nested_gain_site(bias, frame);
+    check(site.service == Service::sampler_gain, "wrong nested service");
+    cpu::Exit exit{cpu::Reason::service,
+        {.rip = user_trap + 31, .rsp = rsp, .rdi = 0x1056, .rsi = frame - 0x8a88, .rdx = 1,
+         .rbp = rsp + 56}, {}, user_trap + 30};
+    auto engine = cpu::unicorn();
+    auto ret = bias + 0x184be;
+    bool ready = true;
+    auto matches = [&] {
+        return matches_nested_gain(site, exit, ret, engine->memory(),
+                                   [&](uint64_t voice) { return ready && (voice == 0x1056 || voice == 0x104f); });
+    };
+    check(!matches(), "unmapped nested gain frame");
+    engine->map(frame - 0x9000, 4096, 6);
+    auto put = [&](uint64_t offset, uint64_t value) {
+        engine->write(rsp + offset, std::bit_cast<std::array<uint8_t, 8>>(value));
+    };
+    put(24, 0x1056);
+    put(64, bias + 0x1794a);
+    check(matches(), "valid nested sampler gain");
+    ready = false;
+    check(!matches(), "unconfigured nested voice");
+    ready = true;
+    auto& r = exit.state;
+    for (auto field : {&exit.trap_pc, &ret, &r.rip, &r.rsp, &r.rbp, &r.rsi, &r.rdx}) {
+        ++*field;
+        check(!matches(), "wrong nested gain site or frame");
+        --*field;
+    }
+    put(24, 0x1057);
+    check(!matches(), "wrong saved sampler");
+    r.rdi = 0x1057;
+    check(!matches(), "accepted an unconfigured sampler");
+    r.rdi = 0x104f;
+    put(24, r.rdi);
+    check(matches(), "second configured nested sampler");
+    r.rdi = 0x1056;
+    put(24, r.rdi);
+    put(64, bias + 0x17aef);
+    check(!matches(), "accepted mixer caller at nested sampler site");
+    const auto mixer = nested_mixer_site(bias, frame);
+    check(mixer.service == Service::mixer_gain && mixer.rsp == rsp + 64, "nested mixer layout");
+    r.rsp += 64;
+    r.rbp += 64;
+    r.rsi += 64;
+    r.rdi = 0x2002;
+    put(64 + 24, r.rdi);
+    put(64 + 64, bias + 0x17aef);
+    auto mixed = [&] {
+        return matches_nested_gain(mixer, exit, ret, engine->memory(),
+                                   [](uint64_t voice) { return voice == 0x2002; });
+    };
+    check(mixed() && !matches(), "valid nested mixer");
+    put(64 + 64, bias + 0x1794a);
+    check(!mixed(), "accepted sampler caller at nested mixer site");
+}
+
+void frame_call_order() {
+    constexpr PlatformCall clock{Service::counter_read, 0x1004, 0x5000, frame - 8, 0};
+    constexpr PlatformCall pad{Service::pad_read, 0x1006, 0x6000, frame - 56, 0x20000, 0, 1};
+    constexpr std::array launch{
+        PlatformCall{Service::hide_splash, 0x1002, 0x4000, frame - 8, 0},
+        PlatformCall{Service::counter_read, clock.trap_pc, 0x4005, clock.rsp, 0},
+        PlatformCall{Service::copy, 0x1008, 0x7000, frame - 72, frame}};
+    auto lookup = launch.begin();
+    unsigned platform{}, libc{};
+    auto accepts = [&](const PlatformCall& call) {
+        return matches_frame_call(call, call.return_pc, call.rsp, launch.begin(), lookup);
+    };
+    finish_continuation(*lookup, true, lookup, platform, libc);
+    check(!accepts(clock) && !accepts(pad), "frame calls before first clock returned");
+    finish_continuation(*lookup, true, lookup, platform, libc);
+    check(accepts(clock) && accepts(pad) && lookup != launch.end(), "frame calls blocked after first clock");
+    check(!matches_frame_call(pad, pad.return_pc, pad.rsp + 16, launch.begin(), lookup) &&
+          !matches_frame_call(clock, launch[1].return_pc, clock.rsp, launch.begin(), lookup),
+          "wrong frame call site");
+}
+
 void voice_return_counts() {
     constexpr PlatformCall pitch{Service::sampler_pitch, 0x1000, 0x2000, frame - 136, frame - 104, 0x104d};
     constexpr PlatformCall master{Service::voice_control, 0x1000, 0x3000, frame - 104, frame - 72, 0x4001};
@@ -684,6 +806,12 @@ void voice_return_counts() {
     returned(launch.front()); // Same service, now selected by the libc continuation.
     check(result.continued_platform_calls == 3 && result.continued_libc_calls == 1 && lookup == launch.end(),
           "launch and libc returns not counted separately");
+    returned(PlatformCall{Service::counter_read, 0x1004, 0x5000, frame - 8, 0});
+    returned(PlatformCall{Service::pad_read, 0x1006, 0x6000, frame - 56, 0x20000, 0, 1});
+    returned(PlatformCall{Service::pad_info, 0x1008, 0x6010, frame - 56, 0x20000 - 28});
+    returned(PlatformCall{Service::dialog_update, 0x1010, 0x6020, frame - 8, 0});
+    check(result.continued_platform_calls == 7 && result.continued_libc_calls == 1 && lookup == launch.end(),
+          "clock and pad samples changed the ordered launch sequence");
 }
 
 void continuation() {
@@ -1118,7 +1246,11 @@ int main(int argc, char** argv) try {
     layout();
     mapping();
     libc_calls();
+    frame_call_order();
     voice_return_counts();
+    repeated_lookup();
+    for (const auto& site : state_copy_sites(0x800000, frame)) state_copy(site);
+    nested_gain();
     continuation();
     shader_upload();
     standalone_mapping(0);

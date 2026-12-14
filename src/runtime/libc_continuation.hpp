@@ -5,6 +5,7 @@
 #include "services/scalar_math.hpp"
 #include "services/thread_pad.hpp"
 #include "services/memory.hpp"
+#include <algorithm>
 #include <bit>
 
 namespace ps5::runtime {
@@ -121,6 +122,14 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
     return std::nullopt;
 }
 
+// The launch cursor advances only after a checked guest RET. The first
+// counter read must have returned even if more ordered calls follow it.
+inline bool matches_frame_call(const PlatformCall& site, uint64_t ret, uint64_t rsp,
+                               auto begin, auto lookup) {
+    return ret == site.return_pc && rsp == site.rsp &&
+           std::ranges::find(begin, lookup, Service::counter_read, &PlatformCall::service) != lookup;
+}
+
 // Called after a checked RET outside the upload and sampler sequences.
 // Fixed calls have no continuation. A fill run counts each serviced fill.
 inline void finish_continuation(const std::optional<PlatformCall>& next, bool launch_step, auto& lookup,
@@ -129,7 +138,9 @@ inline void finish_continuation(const std::optional<PlatformCall>& next, bool la
     if (launch_step) {
         ++lookup;
         ++platform_calls;
-    } else if (next->service == Service::sampler_pitch || next->service == Service::voice_control ||
+    } else if (next->service == Service::counter_read || next->service == Service::pad_read ||
+               next->service == Service::pad_info || next->service == Service::dialog_update ||
+               next->service == Service::sampler_pitch || next->service == Service::voice_control ||
                next->service == Service::sampler_gain || next->service == Service::mixer_gain) {
         ++platform_calls;
     } else if (next->service != Service::fill_run) ++libc_calls;
