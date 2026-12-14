@@ -145,7 +145,13 @@ struct RegisterList {
     uint64_t packet{}, table{}, count{}, pending{}, capacity{512};
     bool drawn{};
 
-    uint64_t restart(cpu::Engine& engine, const cpu::Registers& args, uint32_t header) {
+    uint64_t restart(cpu::Engine& engine, const cpu::Registers& args, uint32_t header,
+                     uint64_t committed_end) {
+        std::array<uint8_t, 8> cursor{};
+        if (!committed_end || args.rdi > UINT64_MAX - 23 ||
+            engine.memory().read(args.rdi + 16, cursor) != cpu::CopyResult::ok ||
+            std::bit_cast<uint64_t>(cursor) != committed_end)
+            throw std::runtime_error("changed_restart_cursor");
         // A completed draw references the old prefix. The new packet
         // starts at its exact end and owns only the remaining entries.
         if (!drawn || pending || !count || count >= capacity || capacity > 512 ||
