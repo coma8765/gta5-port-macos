@@ -2,7 +2,7 @@
 #include "runtime/agc_relocate.hpp"
 #include "services/memory.hpp"
 
-inline void test_agc_relocate() {
+inline void test_agc_relocate_variant(bool surface) {
     using namespace ps5;
     constexpr uint64_t stack = 0x100000, dcb = 0x110000, base = 0x400000, size = 4 * 1024 * 1024;
     constexpr uint64_t desc = stack + 0x408, bottom = desc + 56, up = base + 0x100;
@@ -19,16 +19,19 @@ inline void test_agc_relocate() {
     std::array<uint64_t, 7> source{bottom, bottom + 0x400, bottom + bytes, bottom + 0x400, 0x1234};
     std::array<uint64_t, 7> target{base, base + size, up, base + size - 12288, 0, 0, 0xabcd000000000001};
     auto words = runtime::scratch_words;
+    if (surface) words[16] = 0x52d;
     put(r.rsp + 8, saved);
     put(bottom, words);
     put(desc, source);
     put(dcb, target);
-    auto valid = [&] { return runtime::valid_scratch_copy(*engine, r, dcb, base, desc); };
+    auto valid = [&] { return runtime::valid_scratch_copy(*engine, r, dcb, base, desc, surface); };
     auto reject = [&] {
         if (valid()) throw std::runtime_error("invalid scratch relocation accepted");
     };
     reject(); // CPU-only destination.
     engine->protect_data(base, size, 6);
+    if (runtime::valid_scratch_copy(*engine, r, dcb, base, desc, !surface))
+        throw std::runtime_error("wrong scratch relocation variant");
     if (!valid()) throw std::runtime_error("valid scratch relocation rejected");
     for (auto field : {&r.rsp, &r.rsi, &r.rdi, &r.rdx}) {
         ++*field;
@@ -69,4 +72,9 @@ inline void test_agc_relocate() {
         throw std::runtime_error("wrong relocated words or cursor");
     engine->protect_data(stack, 16384, 6);
     reject();
+}
+
+inline void test_agc_relocate() {
+    test_agc_relocate_variant(false);
+    test_agc_relocate_variant(true);
 }

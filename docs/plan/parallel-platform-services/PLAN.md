@@ -88,6 +88,8 @@ The label and global acquire calls returned, followed by ten viewport register p
 
 With the packed move fix from #104, the guest recorded a direct shader data upload, six shader register runs and a compute dispatch in its command buffer. Two qualified launches reached the next one-pair context copy at 105,504 dispatches with the source unchanged. The combined Release suite passed 100/100. This verifies command recording only. No GPU submission, compute execution or frame was observed.
 
+The guest appended two state pairs, switched pixel shaders, obtained the resource payload and completed both triangle setup paths. It wrote 16 color-target pairs and used the shorter synchronization sequence. The combined launch with #104 and #108 stopped at another state callback at 105,620 dispatches. All 16 targeted tests and 14 controls passed. The source was unchanged. There is still no submitted command buffer or displayed frame.
+
 [Graphics #79](https://github.com/coma8765/gta5-port-macos/pull/79) verifies the single-DCB import and its callers in the pinned image. A valid capture requires a live call, intact stack and import slot, and a bounded GPU-readable command range. Generated regressions cover capture and rejection. The static import alone gives no evidence of rendering. Do not treat the synthetic 32×32 display harness as a decoder for tiled guest buffers.
 
 ## Automatic launch on the integrated platform

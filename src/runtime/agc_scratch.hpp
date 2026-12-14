@@ -44,8 +44,15 @@ inline constexpr std::array<uint32_t, 37> scratch_words{
     0xc0053c00, 0x13, 0, 0, 1, UINT32_MAX, 0x19, 0xc0017904, 0x342, 0xc8000000
 };
 
+// Both observed RELEASE_MEM actions use event index 5.
+inline constexpr auto scratch_template(bool surface) {
+    auto words = scratch_words;
+    if (surface) words[16] = 0x52d;
+    return words;
+}
+
 inline uint64_t agc_scratch(cpu::Engine& engine, const cpu::Registers& r, ScratchOp op,
-                            uint64_t descriptor, uint64_t callback) {
+                            uint64_t descriptor, uint64_t callback, bool surface = false) {
     static_assert(std::endian::native == std::endian::little);
     if (descriptor < 0x90 || descriptor > UINT64_MAX - 0x468 || descriptor % 8 ||
         r.rdi != descriptor || !callback || callback > UINT64_MAX - 0x1007d)
@@ -70,7 +77,7 @@ inline uint64_t agc_scratch(cpu::Engine& engine, const cpu::Registers& r, Scratc
         if (b[2] != up || end <= first || end > scratch_words.size() || end * 4 > top - bottom)
             throw std::runtime_error("invalid_agc_scratch_cursor");
         using Bytes = std::array<uint8_t, sizeof(scratch_words)>;
-        static constexpr auto expected = std::bit_cast<Bytes>(scratch_words);
+        const auto expected = std::bit_cast<Bytes>(scratch_template(surface));
         const auto prior = read(bottom, Bytes{});
         if (!std::equal(expected.begin(), expected.begin() + first * 4, prior.begin()))
             throw std::runtime_error("invalid_agc_scratch_prefix");
@@ -101,7 +108,7 @@ inline uint64_t agc_scratch(cpu::Engine& engine, const cpu::Registers& r, Scratc
         return emit(10, 15);
     case ScratchOp::release:
         if (sp != frame - 0x4f8 || r.rbp != sp + 0x48 || read(r.rbp, uint64_t{}) != frame ||
-            read(r.rbp + 8, uint64_t{}) != callback + 0x1007d || r.rsi != 0x14 || r.rdx ||
+            read(r.rbp + 8, uint64_t{}) != callback + 0x1007d || r.rsi != (surface ? 0x2du : 0x14u) || r.rdx ||
             r.rcx != 1 || r.r8 || r.r9 || read(sp + 8, uint8_t{}) != 1 ||
             read(sp + 16, uint64_t{}) != 1 || read(sp + 24, uint16_t{}) ||
             read(sp + 32, uint16_t{}) != 1 || read(sp + 40, uint8_t{}) || read(sp + 48, uint32_t{})) break;

@@ -1,7 +1,7 @@
 #pragma once
 #include "runtime/agc_patch.hpp"
 
-inline void test_agc_patch() {
+inline void test_agc_patch_variant(bool surface) {
     using namespace ps5;
     using runtime::PatchOp;
     constexpr uint64_t out = 0x40000, page = 16384, buffer = 0x123400010000ull;
@@ -15,6 +15,7 @@ inline void test_agc_patch() {
         const uint32_t lo = uint32_t(label), hi = uint32_t(label >> 32);
         uint64_t address = 0xfeedface;
         auto words = runtime::scratch_words;
+        if (surface) words[16] = 0x52d;
         engine->write(base, std::bit_cast<Bytes>(words));
         engine->write(out, std::bit_cast<Pointer>(address));
         const cpu::Registers payload{.rdi = out, .rsi = base};
@@ -29,9 +30,9 @@ inline void test_agc_patch() {
             if (packet != std::bit_cast<Bytes>(words) || std::bit_cast<uint64_t>(result) != address)
                 throw std::runtime_error("AGC patch mismatch");
         };
-        auto reject = [&](PatchOp op, cpu::Registers args) {
+        auto reject = [&](PatchOp op, cpu::Registers args, bool mismatch = false) {
             try {
-                runtime::agc_patch(*engine, args, op, base);
+                runtime::agc_patch(*engine, args, op, base, surface != mismatch);
             } catch (const std::runtime_error&) {
                 verify();
                 return;
@@ -47,7 +48,8 @@ inline void test_agc_patch() {
                 words[i] ^= 1;
             }
             engine->write(base, std::bit_cast<Bytes>(words));
-            if (runtime::agc_patch(*engine, args, op, base))
+            reject(op, args, true);
+            if (runtime::agc_patch(*engine, args, op, base, surface))
                 throw std::runtime_error("AGC patch failed");
         };
         if (base == buffer + 0xe4) {
@@ -84,4 +86,9 @@ inline void test_agc_patch() {
         verify();
         reject(PatchOp::release, release);
     }
+}
+
+inline void test_agc_patch() {
+    test_agc_patch_variant(false);
+    test_agc_patch_variant(true);
 }

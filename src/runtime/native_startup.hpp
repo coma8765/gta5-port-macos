@@ -66,6 +66,7 @@ struct PlatformCall {
     uint64_t parent_return{};
     uint32_t embedded_header_bytes{}, embedded_code_bytes{};
     uint8_t embedded_type{};
+    bool surface_sync{};
 };
 struct TextureSites {
     PlatformCall allocate, label, map, clear, copy, release;
@@ -107,7 +108,7 @@ struct MainCall {
     std::optional<PlatformCall> stream_upload{};
     std::vector<PlatformCall> rebind_calls{}, prim_update{}, topology_update{};
     uint64_t topology_bias{};
-    uint64_t viewport_template{}, uc_template{};
+    uint64_t viewport_template{}, uc_template{}, surface_template{};
     struct ContextPair { uint64_t id, wrapper, caller; bool byte; };
     std::vector<ContextPair> context_pairs{};
     uint64_t context_return{};

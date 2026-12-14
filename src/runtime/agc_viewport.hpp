@@ -7,9 +7,11 @@
 namespace ps5::runtime {
 // The guest computes the values on its stack. Only the register IDs are
 // fixed by the template. After memcpy the full table must match the stack.
+template<size_t Count = 10>
 inline bool valid_viewport(cpu::Engine& engine, uint64_t template_address, uint64_t source,
                            uint64_t table_destination, bool copied) {
-    using Words = std::array<uint32_t, 2 * 10>;
+    static_assert(Count == 10 || Count == 16); // Viewport or color target.
+    using Words = std::array<uint32_t, 2 * Count>;
     std::array<uint8_t, sizeof(Words)> expected{}, data{};
     auto& memory = engine.memory();
     if (!template_address || !source || !table_destination ||
