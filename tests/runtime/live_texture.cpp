@@ -177,10 +177,18 @@ void continuation() {
     for (auto through : {Through::texture_upload, Through::launch}) {
         calls.clear();
         records(calls, through, bias, frame, activate);
-        auto reader = std::ranges::find(calls, bias + 0x181c91, &PlatformCall::return_pc);
-        check(reader != calls.end() && reader->service == Service::deallocate &&
-              reader->batch_after_return == (through == Through::launch ? 16384 : 0),
-              "launch-only reader quantum");
+        const bool launch = through == Through::launch;
+        auto registration = std::ranges::find(calls, bias + 0x16014, &PlatformCall::return_pc);
+        check(registration != calls.end() && registration->service == Service::uds_register &&
+              registration->batch_after_return == (launch ? 4096 : 0),
+              "launch-only graphics setup quantum");
+        auto resource = std::ranges::find(calls, bias + 0x58dd, &PlatformCall::return_pc);
+        check(resource != calls.end() && resource->service == Service::allocate &&
+              resource->length == 1804320 && resource->batch_after_return == (launch ? 16384 : 4096),
+              "resource processing quantum");
+        for (const auto& call : calls)
+            if (call.service == Service::thread_pad_launch || call.service == Service::thread_pad_release)
+                check(!call.batch_after_return, "quantum change during worker handoff");
     }
     auto release = std::ranges::find(calls, &verify_texture_release, &PlatformCall::before_free);
     check(release != calls.end() && release->output == pixel_address &&
