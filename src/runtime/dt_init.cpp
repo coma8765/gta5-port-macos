@@ -17,6 +17,7 @@
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
 #include "runtime/stream_copy.hpp"
+#include "runtime/agc_copy_guard.hpp"
 #include "runtime/shader_upload.hpp"
 #include "services/strings.hpp"
 #include "runtime/sample_decoder.hpp"
@@ -704,6 +705,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (lookup->service == Service::bulk_zero && joined_workers != parked.size()) return event;
                 launch_step = true;
                 next = *lookup;
+            } else if (reserved_register_copy(main, ret)) {
+                return event;
             } else {
                 next = next_libc_call(*main.continuation, heap, binding, event.exit, ret);
             }
