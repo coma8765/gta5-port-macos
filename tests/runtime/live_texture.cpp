@@ -113,6 +113,15 @@ void libc_calls() {
     r.rsp -= 16;
     check(!resize(), "changed resize frame");
     r.rsp += 16;
+    ranges.nested_decoder_depth = 96;
+    r.rsp -= 96;
+    check(resize().value().rsp == r.rsp, "nested resize");
+    ++r.rdi;
+    check(!resize(), "interior nested resize");
+    --r.rdi;
+    r.rsp += 16;
+    check(!resize(), "incorrect nested resize depth");
+    r.rsp += 80;
     ++ranges.resize->trap_pc;
     check(!resize(), "changed resize trap");
     --ranges.resize->trap_pc;
@@ -177,6 +186,12 @@ void libc_calls() {
     r.rsp += 16;
     check(!fill(), "unqualified decoder frame");
 
+    r.rsp -= 112;
+    r.rdi -= 96;
+    const auto nested = fill().value();
+    check(nested.output == r.rdi && nested.rsp == r.rsp, "nested table start");
+    r.rdi += 181;
+    check(!fill(), "nested table overrun");
     ranges.stack_fill_run.reset();
     ranges.allocator = allocator_site(0x800123 - 0x100d60, frame - 88, services::Heap::capacity);
     ranges.allocator->trap_pc = pc;

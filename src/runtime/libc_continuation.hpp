@@ -16,6 +16,12 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
     if (exit.reason != cpu::Reason::service || !pc || r.rip != pc + 1 ||
         r.rsp < ranges.stack_begin || r.rsp >= ranges.stack_end || (r.rsp & 15) != 8)
         return std::nullopt;
+    // The same decoder runs directly and under a nested caller. Only
+    // permit the profiled stack depth and keep its table frame-relative.
+    const auto depth = ranges.nested_decoder_depth;
+    auto nested = [&](const PlatformCall& site) {
+        return depth && site.rsp >= depth && site.rsp - depth == r.rsp;
+    };
     if (const auto& site = ranges.allocator; site && site->return_pc == ret) {
         if (site->service != Service::callback_allocate || site->trap_pc != pc ||
             !services::malloc_binding(binding, pc) || r.rax != pc || r.rsp != site->rsp ||
@@ -35,7 +41,7 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
             // The decoder doubles its 8 KiB buffer. The site pins the
             // minimum growth request and the heap tracks unpadded lengths.
             if (!site || site->service != Service::reallocate || site->trap_pc != pc ||
-                site->return_pc != ret || site->rsp != r.rsp ||
+                site->return_pc != ret || (site->rsp != r.rsp && !nested(*site)) ||
                 r.rsi < site->length || !std::has_single_bit(r.rsi) ||
                 r.rdi < ranges.temporary_begin || !heap.owns(r.rdi, r.rsi / 2)) return std::nullopt;
         }
@@ -57,7 +63,12 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
     if (services::memcpy_binding(binding, pc) && allowed(r.rsi))
         return PlatformCall{Service::copy, pc, ret, r.rsp, r.rdi, r.rsi, r.rdx};
     if (!services::libc_function_binding(binding, pc, "8zTFvBIAIN8")) return std::nullopt;
-    if (const auto& run = ranges.stack_fill_run; run && run->return_pc == ret) {
+    if (auto run = ranges.stack_fill_run; run && run->return_pc == ret) {
+        if (nested(*run)) {
+            if (run->output < depth) return std::nullopt;
+            run->rsp -= depth;
+            run->output -= depth;
+        }
         // Do not fall back to an ordinary memset for a rejected table run.
         if (run->service != Service::fill_run || run->trap_pc != pc || run->rsp != r.rsp ||
             run->output < r.rsp + 8 || run->output >= ranges.stack_end ||

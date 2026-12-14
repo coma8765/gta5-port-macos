@@ -59,6 +59,7 @@ struct TextureSites {
 struct LibcContinuation {
     uint64_t image_begin, image_end, stack_begin, stack_end, temporary_begin;
     std::optional<PlatformCall> allocator{}, resize{}, stack_fill_run{};
+    uint64_t nested_decoder_depth{};
 };
 struct MainCall {
     uint64_t address, return_pc;
