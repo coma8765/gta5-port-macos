@@ -162,7 +162,7 @@ inline void finish_continuation(const std::optional<PlatformCall>& next, bool la
                next->service == Service::sampler_pitch || next->service == Service::voice_control ||
                next->service == Service::sampler_gain || next->service == Service::mixer_gain ||
                next->service == Service::register_owner || next->service == Service::embedded_shader ||
-               next->service == Service::cx_add || next->service == Service::sh_add ||
+               next->service == Service::cx_add || next->service == Service::sh_add || next->service == Service::uc_add ||
                next->service == Service::pixel_direct || next->service == Service::payload ||
                next->service == Service::interpolant || next->service == Service::sh_upload ||
                next->service == Service::compute_list || next->service == Service::compute_dispatch ||
