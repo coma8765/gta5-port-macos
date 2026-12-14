@@ -146,6 +146,9 @@ void libc_calls() {
     r.rsi = 0x810000 - 32;
     r.rdx = 32;
     check(resolve("Q3VBxCXhUHs#D#E").value().service == Service::copy, "copy");
+    ranges.buffer_copy = PlatformCall{Service::copy, pc, 0x800123, r.rsp, 0, 0, 65536};
+    check(!resolve("Q3VBxCXhUHs#D#E"), "buffer update fell back to generic heap copy");
+    ranges.buffer_copy.reset();
     ++r.rsi;
     check(!resolve("Q3VBxCXhUHs#D#E"), "image overrun");
     r.rsi = r.rsp;
@@ -404,12 +407,18 @@ void standalone_mapping(uint64_t variant) {
     };
     cpu::Registers args{.rdi = 65535, .rsi = 65536, .rdx = 12, .rcx = site.output};
     check(!select(site, args), "wrong mapping extent");
+    if (variant == 2) {
+        args.rdi = 131072;
+        check(!select(site, args), "oversized aligned buffer allocation");
+    }
     args.rdi = variant == 2 ? 65536 : variant ? 3932160 : 393216;
     auto allocate = select(site, args).value();
     direct.allocate(engine->memory(), allocate.length, allocate.source, 12, allocate.output);
     upload.returned(*engine, allocate, 0, 0);
     check(!select(main.alternate_textures[variant ? 0 : 1].label, {}), "changed surface frame");
     upload.returned(*engine, select(layout.label, {}).value(), 0, 0);
+    if (variant == 2)
+        check(!select(layout.map, {.rsi = 131072}), "oversized aligned buffer mapping");
     auto map = select(layout.map, {.rsi = args.rdi}).value();
     direct.map_named(engine->memory(), map.output, map.length, 0x32, 0, 0, map.source, map.options,
                      [&](uint64_t address, auto data) {

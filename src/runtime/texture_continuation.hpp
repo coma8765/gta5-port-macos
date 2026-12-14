@@ -82,7 +82,7 @@ class TextureUpload {
             auto call = sites.allocate;
             if (!match(call) || !r.rdi || r.rdi > services::DirectMemory::capacity ||
                 !call.source || r.rdi % call.source || r.rsi != call.source || r.rdx != 12 || r.rcx != call.output ||
-                extent > r.rdi) return {};
+                extent > r.rdi || (sites.buffer_only() && r.rdi != call.length)) return {};
             call.length = r.rdi;
             return call;
         }
@@ -91,7 +91,8 @@ class TextureUpload {
             return sites.label;
         case Step::map: {
             auto call = sites.map;
-            if (!match(call) || r.r8 != physical || r.rsi != size) return {};
+            if (!match(call) || r.r8 != physical || r.rsi != size ||
+                (sites.buffer_only() && size != call.length)) return {};
             call.length = size;
             return call;
         }
@@ -156,7 +157,7 @@ public:
     // update. Exclude shader, texture and render surface allocations.
     uint64_t extent() const { return size; }
     uint64_t buffer_view() const {
-        return step == Step::view_limit && !pinned->registration->owner.trap_pc ? destination : 0;
+        return step == Step::view_limit && pinned->buffer_only() ? destination : 0;
     }
 
     bool awaiting_view() const { return step == Step::view_owner; }
@@ -211,7 +212,7 @@ public:
         case Step::map:
             destination = word(engine, call.output);
             if (!pinned->registration) step = Step::clear;
-            else step = pinned->registration->owner.trap_pc ? Step::owner : Step::view_owner;
+            else step = pinned->buffer_only() ? Step::view_owner : Step::owner;
             break;
         case Step::owner: step = Step::limit; break;
         case Step::limit: step = bytes ? Step::clear : Step::view_owner; break;

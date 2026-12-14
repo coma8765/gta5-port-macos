@@ -62,6 +62,7 @@ struct TextureSites {
         PlatformCall view_owner{}, view_limit{};
     };
     std::optional<Registration> registration{};
+    bool buffer_only() const { return registration && !registration->owner.trap_pc; }
 };
 struct LibcContinuation {
     uint64_t image_begin, image_end, stack_begin, stack_end, temporary_begin;
