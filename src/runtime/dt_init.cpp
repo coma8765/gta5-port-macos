@@ -1449,6 +1449,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_reset_queue");
                 return agc_reset_queue(engine, args);
             })) return event;
+            command_buffer = call.output;
+            command_base = event.exit.state.rax;
             break;
         case Service::set_flip:
             if (!frame_step || !run(set_flip_binding, [&](const auto& args) {

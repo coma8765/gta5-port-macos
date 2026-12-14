@@ -1,6 +1,8 @@
 #include "runtime/bounded.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/session.hpp"
+#include "runtime/agc_tables.hpp"
+#include "runtime/agc_shaders.hpp"
 #include "runtime/startup.hpp"
 
 #include <algorithm>
@@ -9,6 +11,24 @@
 #include <stdexcept>
 
 namespace ps5::runtime {
+// Capture only the active guest DCB. A failed resource lookup leaves the
+// command words available for diagnosis. No command execution is implied.
+void Session::capture_register_resources(gpu::SubmissionCapture& capture) const {
+    if (capture.origin != gpu::Origin::live || !command_buffer || capture.commands.address != command_base)
+        return;
+    std::array<uint64_t, 4> descriptor{};
+    if (engine.memory().read(command_buffer,
+            {reinterpret_cast<uint8_t*>(descriptor.data()), sizeof(descriptor)}) != cpu::CopyResult::ok)
+        return;
+    const auto [bottom, top, up, down] = descriptor;
+    if (bottom != command_base || bottom >= top || top - bottom != 4 * 1024 * 1024 ||
+        up < bottom || up > down || down > top || top - down < 3 * 4096 ||
+        up - bottom != capture.commands.words.size() * sizeof(gpu::Word)) return;
+    std::vector<gpu::BufferRange> sh;
+    if (capture_agc_tables(engine, capture, down, top, &sh))
+        capture_agc_shaders(engine, shaders, capture, sh);
+}
+
 namespace {
 using Clock = std::chrono::steady_clock;
 
@@ -129,6 +149,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         try {
             result.submission = snapshot_submission(engine.memory(), startup.origin,
                 site->trap_pc, 1, site->ranges(result.exit.state));
+            session.capture_register_resources(*result.submission);
             gpu::FrameQueue queue;
             gpu::submit_snapshot(queue, *result.submission);
             result.reason = "submission_decoded";
