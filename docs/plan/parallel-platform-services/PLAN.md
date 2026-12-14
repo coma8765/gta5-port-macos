@@ -41,6 +41,10 @@ The median sampled dispatch in the first image's Paeth helper region fell from 2
 
 The final uninstrumented AppKit restart at `f75dbb9` completed the initial upload and a second upload with 256 verified rows. It stopped in a subsequent inflate phase at the deadline after 42,264 dispatches. The source digest matched. The best earlier AppKit run completed four uploads. Neither result qualifies a frame.
 
+Review fixes for [#54](https://github.com/coma8765/gta5-port-macos/pull/54) were tested together at `1bf1368`. Generated tests confirmed a valid main return after a final dynamic fill, rejection of corrupt texture data on restart and one Paeth deadline poll at each of the three tested quanta. Release passed 97/97 tests with CPU support and 30/30 without it. AppKit presented five generated frames.
+
+On the same build, AppKit acknowledged Stop before guest dispatch and restarted. The qualified guest completed two uploads, including 256 rows on the second, and reached 1,519 main service returns. The restart probe exited unsuccessfully at the deadline. The image digest matched.
+
 These attempts reported `not_reached` for graphics and produced no submission file. Retain the five-second and 65,536-dispatch safeguards. Continue from the latest qualified operation. Capture only checked guest submissions and wait for an observed controller read before connecting the focused keyboard to that call.
 
 ## Historical status after #40
