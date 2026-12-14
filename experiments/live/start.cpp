@@ -4,6 +4,7 @@
 #include "records.hpp"
 #include "dcb.hpp"
 #include "sync.hpp"
+#include "embedded.hpp"
 #include "services/atexit.hpp"
 #include "services/vorbis.hpp"
 #include "backing.hpp"
@@ -591,6 +592,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 activate(Through::launch, 0x22531e8, "Q4rRL34CEeE#D#E");
                                 activate(Through::launch, 0x22531e0, "-P6FNMzk2Kc#D#E");
                                 auto& updates = startup.main_call->update_calls;
+                                startup.main_call->embedded_shaders = embedded_sites(*engine, image.bias, main_sp);
                                 const SyncSites sync_sites(image.bias, dcb, activate);
                                 const auto event_sp = main_sp - 0x558;
                                 sync_sites.append(updates, event_sp, event_sp + 0xf8, 0x1cffe, 0x261efd);

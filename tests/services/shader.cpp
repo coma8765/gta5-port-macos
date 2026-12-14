@@ -57,17 +57,18 @@ struct Memory final : cpu::GuestMemory {
     uint64_t denied{};
     bool readable = true;
     unsigned header_writes{};
+    uint64_t base = header;
     size_t extent = 376;
 
     cpu::CopyResult read(uint64_t address, std::span<uint8_t> bytes) override {
-        if (!readable || address < header || address - header > extent || bytes.size() > extent - (address - header))
+        if (!readable || address < base || address - base > extent || bytes.size() > extent - (address - base))
             return cpu::CopyResult::protected_access;
-        std::copy_n(image.begin() + (address - header), bytes.size(), bytes.begin());
+        std::copy_n(image.begin() + (address - base), bytes.size(), bytes.begin());
         return cpu::CopyResult::ok;
     }
     cpu::CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override {
         if (address == denied) return cpu::CopyResult::protected_access;
-        if (address == header && bytes.size() == extent) {
+        if (address == base && bytes.size() == extent) {
             std::copy(bytes.begin(), bytes.end(), image.begin());
             ++header_writes;
         } else if (address == output && bytes.size() == 8) {
@@ -268,6 +269,86 @@ void copied_pixel() {
     }
 }
 
+void embedded() {
+    // Disjoint image sections can share a page, or either can cross a 64 KiB boundary.
+    struct Layout {
+        uint8_t type;
+        uint32_t length, bytes, reg;
+        uint64_t metadata, program;
+    };
+    for (auto [type, length, bytes, reg, h, c] : {
+             Layout{0, 304, 160, 0x20c, header, header + 0x200},
+             Layout{0, 328, 1232, 0x20c, 0x4000ff80, 0x40010100},
+             Layout{2, 352, 640, 0xc8, header, 0x4000ff00},
+             Layout{1, 344, 320, 8, 0x40000140, 0x40000000}}) {
+        Memory m;
+        m.base = h;
+        m.extent = length;
+        put(m.image, 64, length);
+        put(m.image, 68, bytes);
+        put(m.image, 90, type);
+        put(m.image, 128, uint64_t(length - 128));
+        put(m.image, 168, reg);
+        put(m.image, 172, 0u);
+        put(m.image, 176, reg + 1);
+        m.image[length] = 0x5a;
+        const Shader::Sizes sizes{length, bytes};
+        auto regions = [&](uint64_t address, size_t n) {
+            return (address == h && (n == 96 || n == length)) || (address == c && n == bytes);
+        };
+        Shader session;
+        auto create = [&] { return session.create_embedded(m, output, h, c, sizes, type, regions); };
+        auto corrupt = [&](size_t offset, auto value, std::string_view reason) {
+            const auto original = m.image;
+            put(m.image, offset, value);
+            const auto changed = m.image;
+            reject(reason, create);
+            require(m.image == changed && !m.header_writes && m.slot == 0x5555 && !session.lookup(h),
+                    "rejected embedded shader modified memory");
+            m.image = original;
+        };
+        corrupt(64, length + 8, "unsupported_shader_header");
+        corrupt(68, bytes + 16, "unsupported_shader_header");
+        corrupt(90, uint8_t(type ^ 1), "unsupported_shader_type");
+        corrupt(176, reg + 2, "invalid_shader_program");
+        reject("unsupported_shader_header", [&] {
+            session.create_embedded(m, output, h, c, sizes, uint8_t(type ^ 1), regions);
+        });
+        reject("invalid_shader_mapping", [&] {
+            session.create_embedded(m, output, h, c, sizes, type,
+                                    [&](uint64_t a, size_t n) { return a != c && regions(a, n); });
+        });
+        // The program would start inside the header, even with a permissive mapping.
+        reject("invalid_shader_mapping", [&] {
+            session.create_embedded(m, output, h, (h + 255) & ~uint64_t{255}, sizes, type,
+                                    [](uint64_t, size_t) { return true; });
+        });
+        require(!m.header_writes && m.slot == 0x5555 && !session.lookup(h), "invalid embedded mapping published");
+        const auto original = m.image;
+        m.denied = output;
+        reject("shader_output_unwritable", create);
+        require(m.image == original && !session.lookup(h) && m.header_writes == 2, "embedded rollback");
+        m.denied = 0;
+        require(!create() && m.slot == h && m.image[length] == 0x5a && m.header_writes == 3, "embedded creation");
+        const auto verified = session.verified_program(m, {reg, uint32_t(c >> 8), reg + 1, 0xcafe0000u});
+        require(verified && verified->record.header == h && verified->record.code == c &&
+                verified->record.type == type && verified->sizes.header == length && verified->sizes.code == bytes,
+                "embedded relocation or extent");
+    }
+    for (auto bad : {Shader::Sizes{312, 160}, Shader::Sizes{304, 144}, Shader::Sizes{304, 161},
+                     Shader::Sizes{304, 1248}, Shader::Sizes{304, (1ull << 32) + 160}}) {
+        Memory m;
+        Shader session;
+        m.image[90] = 0;
+        put(m.image, 64, uint32_t(bad.header));
+        put(m.image, 68, uint32_t(bad.code));
+        reject("unsupported_shader_header", [&] {
+            session.create_embedded(m, output, header, code, bad, 0, [](uint64_t, size_t) { return true; });
+        });
+        require(!m.header_writes && m.slot == 0x5555 && !session.lookup(header), "invalid embedded extent published");
+    }
+}
+
 void failures() {
     Shader session;
     auto invalid = [&](Memory m, std::string_view why) {
@@ -312,6 +393,9 @@ void failures() {
     bad(output, header, header + 0x400);
     bad(output, header, code + 1);
     bad(output, header, code + 0xff00);
+    m.base = 0x4000ff80;
+    bad(output, m.base, code);
+    m.base = header;
     reject("invalid_shader_mapping", [&] {
         session.create(m, output, header, code, [](uint64_t a, size_t) { return a == header; });
     });
@@ -325,5 +409,6 @@ int main() {
     verified_geometry();
     compact_pixel();
     copied_pixel();
+    embedded();
     failures();
 }

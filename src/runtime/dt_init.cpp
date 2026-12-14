@@ -422,6 +422,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     TextureUpload upload;
     MappedBuffers buffers;
     ShaderUpload shader_upload;
+    auto embedded = main.embedded_shaders.begin();
+    auto shader_service = [](Service op) { return op == Service::shader || op == Service::embedded_shader; };
     unsigned texture_releases{};
     const TextureSites* sites = main.texture ? &*main.texture : nullptr;
     auto site = main.calls.begin();
@@ -567,6 +569,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                               !(next->service == Service::deallocate &&
                                 (!next->output || worker_allocations.contains(next->output)))))
                     return event;
+            } else if (embedded != main.embedded_shaders.end() && ret == embedded->return_pc) {
+                if (!update_active || joined_workers != parked.size() || lookup != main.launch_calls.end() ||
+                    embedded->rsp != event.exit.state.rsp || embedded->service != Service::embedded_shader)
+                    return event;
+                next = *embedded;
             } else if (shader_step) {
                 if (!shader_upload.active()) {
                     if (!main.shader_image_slot || !shader_upload.begin(engine.memory(), *main.continuation,
@@ -712,9 +719,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!allocator_callback(engine, startup, *next, event.exit.state)) return event;
             } else {
                 const auto thunk = next->service == Service::default_owner ||
-                                   next->service == Service::max_name_length || next->service == Service::shader
+                                   next->service == Service::max_name_length || shader_service(next->service)
                                    ? next->options : 0;
-                if (!service_call(engine, init, ret, binding.target, thunk, next->service == Service::shader, &*next)) return event;
+                if (!service_call(engine, init, ret, binding.target, thunk, shader_service(next->service), &*next)) return event;
             }
             pending_boundary = true;
         }
@@ -724,8 +731,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         auto run = [&](auto matches, auto invoke) {
             return platform_call(call, matches, invoke, "invalid_platform_call", "invalid_platform_return",
                                  (call.service == Service::registration_query || call.service == Service::default_owner ||
-                                  call.service == Service::max_name_length || call.service == Service::shader)
-                                     ? call.options : 0, call.service == Service::shader,
+                                  call.service == Service::max_name_length || shader_service(call.service))
+                                     ? call.options : 0, shader_service(call.service),
                                  call.service == Service::callback_allocate ? &call : nullptr, &call);
         };
         switch (call.service) {
@@ -1692,6 +1699,22 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::counter_frequency_binding, [&](const auto&) {
                 return counter.frequency();
             })) return event;
+            break;
+        case Service::embedded_shader:
+            if (!run(services::shader_binding, [&](const auto& args) {
+                std::array<uint8_t, 1> guard{};
+                if (!agc.initialized() || args.rdi != call.output || args.rsi != call.source ||
+                    args.rdx != call.length || args.rax != 0x8a6c0002 || !call.callers ||
+                    !call.callers->matches(args, [&](uint64_t a) { return stack_word(engine, a); }) ||
+                    stack_word(engine, call.rsp + 0x120) != call.parent_return ||
+                    engine.memory().read(main.embedded_shaders.front().output - 3, guard) != cpu::CopyResult::ok ||
+                    guard[0] != 1)
+                    throw std::runtime_error("invalid_embedded_shader_call");
+                return shaders.create_embedded(engine.memory(), args.rdi, args.rsi, args.rdx,
+                    {call.embedded_header_bytes, call.embedded_code_bytes}, call.embedded_type,
+                    [&](uint64_t base, uint64_t size) { return engine.gpu_readable(base, size); });
+            })) return event;
+            ++embedded;
             break;
         case Service::shader:
             if (!run(services::shader_binding, [&](const auto& args) {

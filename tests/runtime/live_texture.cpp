@@ -1,6 +1,7 @@
 #include "records.hpp"
 #include "dcb.hpp"
 #include "sync.hpp"
+#include "embedded_sites.hpp"
 #include "runtime/agc_flip.hpp"
 #include "agc_indirect.hpp"
 #include "agc_prim.hpp"
@@ -1584,6 +1585,7 @@ int main(int argc, char** argv) try {
     mapping();
     libc_calls();
     sync_callers();
+    test_embedded_sites();
     post_pixel_calls();
     test_static_guard();
     test_guest_rand();
