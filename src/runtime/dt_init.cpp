@@ -2015,7 +2015,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (call.output != 1 || stack_word(engine, sp + 0x1a8) != sp + 0x1f8 ||
                         stack_word(engine, sp + 0x200) != main.context_return ||
                         !state || state > UINT64_MAX - 19 ||
-                        !valid_uc_pair(engine, main.uc_template, state + 16, call.source, dst, add))
+                        !valid_uc_pair(engine, main.uc_template, state + 16, call.source, dst, add,
+                                       surface_pass == &main.stream_pass))
                         throw std::runtime_error("invalid_config_pair");
                 } else if (call.output == 1) {
                     const auto pair = std::ranges::find(main.context_pairs, call.length, &MainCall::ContextPair::wrapper);
