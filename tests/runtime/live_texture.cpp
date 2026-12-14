@@ -2,6 +2,7 @@
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
 #include "runtime/shader_upload.hpp"
+#include "runtime/sample_decoder.hpp"
 
 #include <stdexcept>
 #include <string_view>
@@ -15,6 +16,69 @@ constexpr uint64_t frame = 0x100000;
 
 void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+void sample_decoder() {
+    auto engine = cpu::unicorn();
+    auto& memory = engine->memory();
+    constexpr uint64_t fs = 0x400000, stack = fs + 0x2000, input = 0x800000;
+    static constexpr uint64_t size = 16384;
+    engine->map(stack, size, 6);
+    engine->map(input, 4096, 4); // Zero-filled malformed stream.
+    services::DirectMemory direct;
+    direct.allocate(memory, size, size, 12, stack);
+    constexpr auto output = services::DirectMemory::base;
+    direct.map_named(memory, stack + 8, size, 2, 0, 0, size, stack + 16,
+                     [&](uint64_t address, auto bytes) { engine->map(address, bytes.size(), 6); }, true);
+    constexpr std::array<uint8_t, 8> sentinel{1, 2, 3, 4, 5, 6, 7, 8};
+    engine->write(output, sentinel);
+    SampleDecoder site{0x1000, 0x1010, 0x1020, input, input + 32,
+        [](cpu::Engine&, uint64_t entry, uint64_t caller) { return entry == 0x1000 && caller == 0x1020; }};
+    cpu::Registers r{.rip = site.entry, .rsp = stack + 136, .fs = fs, .rdi = 0x50000000,
+                     .rsi = 2, .rdx = output, .rcx = 4, .rbp = stack + 256};
+    auto put = [&](unsigned offset, auto value) {
+        engine->write(r.rbp - offset, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    put(120, site.caller);
+    put(104, output);
+    put(96, 8u);
+    put(92, 2u);
+    put(88, r.rdi);
+    put(68, 32u);
+    put(64, input);
+    put(36, 48000u);
+    put(32, 2u);
+    auto reject = [&](std::string_view reason, uint64_t extent = size) {
+        try {
+            decode_samples(*engine, site, r, fs, output, extent, direct, {},
+                           std::chrono::steady_clock::time_point::max());
+        } catch (const std::runtime_error& e) {
+            if (reason != e.what()) throw;
+            std::array<uint8_t, 8> after{};
+            check(memory.read(output, after) == cpu::CopyResult::ok && after == sentinel,
+                  "failed sample decode published output");
+            return;
+        }
+        throw std::runtime_error("accepted invalid sample decode");
+    };
+    ++r.fs;
+    reject("invalid_decoder_frame");
+    --r.fs;
+    put(120, site.caller + 1);
+    reject("invalid_decoder_frame");
+    put(120, site.caller);
+    ++r.rdi;
+    reject("invalid_decoder_arguments");
+    --r.rdi;
+    put(68, 33u);
+    reject("invalid_decoder_arguments");
+    put(68, 32u);
+    put(92, 3u);
+    reject("invalid_decoder_arguments");
+    put(92, 2u);
+    reject("invalid_decoder_arguments", sentinel.size() - 1);
+    reject("invalid_decoder_arguments", size + 1);
+    reject(services::vorbis_available() ? "invalid_vorbis_stream" : "vorbis_unavailable");
 }
 
 void layout() {
@@ -663,6 +727,7 @@ void upload() {
 }
 
 int main() try {
+    sample_decoder();
     layout();
     mapping();
     libc_calls();
