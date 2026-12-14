@@ -20,6 +20,10 @@ inline bool capture_agc_shaders(cpu::Engine& engine, const services::Shader& sha
     if (sh_tables.size() != 1 || !capture.vertex.words.empty() || !capture.fragment.words.empty())
         return false;
     gpu::validate_submission(capture);
+    auto program_lo = [](uint32_t reg) {
+        const auto& registers = services::Shader::program_registers;
+        return reg && std::ranges::find(registers, reg) != registers.end();
+    };
     std::set<Pair> programs;
     const auto table = sh_tables.front();
     if (!table.address || table.address % 4 || !table.bytes || table.bytes % 8 || table.bytes > 4096)
@@ -29,8 +33,8 @@ inline bool capture_agc_shaders(cpu::Engine& engine, const services::Shader& sha
     for (size_t i = 0; i < table.bytes; i += 8) {
         uint32_t reg;
         std::memcpy(&reg, it->bytes.data() + i, 4);
-        if (reg == 9 || reg == 0xc9) return false; // Orphaned HI.
-        if (reg != 8 && reg != 0xc8) continue;
+        if (reg && program_lo(reg - 1)) return false; // Orphaned HI.
+        if (!program_lo(reg)) continue;
         if (table.bytes - i < sizeof(Pair)) return false;
         Pair pair;
         std::memcpy(pair.data(), it->bytes.data() + i, sizeof(pair));

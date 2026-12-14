@@ -26,7 +26,7 @@ inline void test_agc_shaders() {
         put(32, uint64_t{120}); // SH starts at 152.
         put(64, reg == 8 ? 368u : 376u);
         put(68, reg == 8 ? 400u : 800u);
-        image[90] = reg == 8 ? 1 : 2;
+        image[90] = reg == 8 ? 1 : reg == 0x108 ? 7 : 2;
         image[92] = 2;
         put(152, Shader::ProgramPair{reg, entry, reg + 1, 0xcafe0000});
         engine->write(header, image);
@@ -70,6 +70,25 @@ inline void test_agc_shaders() {
             throw std::runtime_error("invalid or partial shader capture");
     };
     reject(Shader{}, initial);
+    // A known pixel program cannot hide an unresolved program in another stage.
+    // Replace the final duplicate with each previously skipped register pair.
+    for (auto reg : {0x108u, 0x88u, 0x148u, 0x20cu}) {
+        auto mixed = initial;
+        auto* last = mixed.resources[0].bytes.data() + 3 * sizeof(Shader::ProgramPair);
+        const Shader::ProgramPair unknown{reg, p[1], reg + 1, p[3]};
+        std::memcpy(last, unknown.data(), sizeof(unknown));
+        reject(shaders, mixed);
+        std::memset(last, 0, 8); // Orphaned HI after an ordinary register.
+        reject(shaders, mixed);
+    }
+    const auto extra = create(gs + 512, a + 1024, 0x108, 0);
+    auto mixed = initial;
+    std::memcpy(mixed.resources[0].bytes.data() + 3 * sizeof(extra), extra.data(), sizeof(extra));
+    capture = mixed;
+    if (!runtime::capture_agc_shaders(*engine, shaders, capture, tables) || capture.resources.size() != 8)
+        throw std::runtime_error("omitted a verified mixed-stage program");
+    verify(gs + 512, 376);
+    verify(a + 1024, 800);
     for (auto offset : {4, 8, 15}) { // Unknown LO, nonconsecutive pair, changed HI flags.
         auto invalid = initial;
         invalid.resources[0].bytes[offset] ^= 1;

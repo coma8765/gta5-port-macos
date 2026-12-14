@@ -37,6 +37,8 @@ public:
         uint8_t type;
     };
 
+    // Indexed by binary type. Zero entries have no verified LO/HI pair.
+    static constexpr std::array<uint32_t, 8> program_registers{0x20c, 8, 0xc8, 0x148, 0, 0, 0x88, 0x108};
     using ProgramPair = std::array<uint32_t, 4>; // LO register/value, HI register/value
     struct Program {
         Record record;
@@ -101,15 +103,14 @@ private:
         // Only stages with a measured consecutive program register pair.
         // https://github.com/project-oops/obSCEne/blob/de5efc406319ade18df00654025494804405a7fb/reports/hardware/report-20261013-172400.log#L22875-L23180
         // https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/prx/libSceAgc/Shader/src/ShaderUtils.cpp#L24-L55
-        constexpr std::array<uint32_t, 8> registers{0x20c, 8, 0xc8, 0x148, 0, 0, 0x88, 0x108};
         const auto type = image[90];
-        if (type >= registers.size() || !registers[type])
+        if (type >= program_registers.size() || !program_registers[type])
             throw std::runtime_error("unsupported_shader_type");
         size_t pair = 0;
         for (size_t i = 0; i < image[92]; ++i) {
             const auto pos = sh + 8 * i;
-            if (word(pos) != registers[type]) continue;
-            if (pair || i + 1 >= image[92] || word(pos + 8) != registers[type] + 1)
+            if (word(pos) != program_registers[type]) continue;
+            if (pair || i + 1 >= image[92] || word(pos + 8) != program_registers[type] + 1)
                 throw std::runtime_error("invalid_shader_program");
             pair = pos;
         }
