@@ -83,6 +83,19 @@ void create_slot() {
     memory.bytes = original;
     SaveMount other;
     check(!other.active() && !other.create(memory, input, output, true) && memory.bytes == expected);
+
+    auto unmount = [&] { return slot.unmount(memory, 0, output, true); };
+    std::memcpy(memory.bytes.data() + output, "/savedata00", 12);
+    check(unmount() == SaveMount::not_mounted && slot.active() && create() == SaveMount::busy);
+    std::fill_n(memory.bytes.begin() + output, 16, 'x');
+    rejects("unsupported_save_point", unmount);
+    rejects("save_point_unreadable", [&] { slot.unmount(memory, 0, 185, true); });
+    memory.bytes = expected;
+    check(slot.active() && !unmount() && !slot.active() && other.active() && memory.bytes == expected);
+    check(unmount() == SaveMount::not_mounted);
+    check(!create() && slot.active() && memory.bytes == expected);
+    memory.bytes[output + 15] = 1; // Ignore padding after the NUL.
+    check(!unmount() && !slot.active() && other.active());
 }
 
 void bindings() {
@@ -127,7 +140,8 @@ int main() {
     std::fill_n(memory.bytes.data() + output, 64, 0xa5);
     const auto original = memory.bytes;
     auto mount = [&] { return SaveMount::mount(memory, input, output, session.save_data_initialized()); };
-    auto unmount = [&] { return SaveMount::unmount(memory, 0, output, session.save_data_initialized()); };
+    SaveMount slot;
+    auto unmount = [&] { return slot.unmount(memory, 0, output, session.save_data_initialized()); };
     rejects("save_data_not_initialized", mount);
     rejects("save_data_not_initialized", unmount);
     check(session.initialize_save_data(0) == 0);
@@ -137,8 +151,8 @@ int main() {
     check(unmount() == 0x809f0004);
     std::memcpy(memory.bytes.data() + output, "/savedata0", 11);
     check(unmount() == 0x809f0004);
-    rejects("unsupported_save_unmount", [&] { SaveMount::unmount(memory, 1, output, true); });
-    rejects("save_point_unreadable", [&] { SaveMount::unmount(memory, 0, 185, true); });
+    rejects("unsupported_save_unmount", [&] { slot.unmount(memory, 1, output, true); });
+    rejects("save_point_unreadable", [&] { slot.unmount(memory, 0, 185, true); });
     rejects("invalid_save_mount_result", [&] { SaveMount::mount(memory, input, 0, true); });
     rejects("save_mount_unreadable", [&] { SaveMount::mount(memory, 121, output, true); });
 
