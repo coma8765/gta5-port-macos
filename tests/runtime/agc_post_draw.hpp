@@ -139,6 +139,19 @@ inline void test_post_draw_list() {
     wrong = restored;
     wrong.resume = second.resume;
     if (wrong.restores(second, post)) throw std::runtime_error("line return reused for restore");
+    constexpr ps5::runtime::PostDrawContext follow{sp, caller + 64, owner + 96, 0x24};
+    slots[sp + 0xd4] = follow.selector;
+    slots[sp + 0xf0] = follow.resume;
+    slots[sp + 0xa0] = slots[owner + 0xdd0] = follow.state;
+    auto following = [&] {
+        return follow.matches(sp, caller, owner, dcb, [&](auto address) { return slots.at(address); });
+    };
+    if (!following() || streamed() || matches()) throw std::runtime_error("following state rejected");
+    for (auto key : {sp + 0xd4, sp + 0xf0, sp + 0xa0, owner + 0xdd0}) {
+        ++slots[key];
+        if (following()) throw std::runtime_error("changed following state accepted");
+        --slots[key];
+    }
     using namespace ps5::runtime::indirect;
     for (auto header : {cx, sh, uc}) check_post_draw_list(header);
 }

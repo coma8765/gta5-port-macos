@@ -457,11 +457,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint32_t direct_offset{};
     const MainCall::SurfacePass* surface_pass{};
     const MainCall::SurfacePass* next_pass{};
-    bool line_setup_complete{};
+    bool line_setup_complete{}, restored_sync_complete{};
     auto active_context = [&]() -> const PostDrawContext* {
         if (surface_pass == &main.post_pass) return &main.post_draw;
         if (surface_pass == &main.stream_pass) return &main.after_stream;
         if (surface_pass == &main.restored_pass) return &main.restored_context;
+        if (surface_pass == &main.following_pass) return &main.after_sync;
         return nullptr;
     };
     // A primitive bind spans four verified returns. Select its caller
@@ -911,7 +912,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             pending_boundary = true;
         }
         const auto& call = next ? *next : *site++;
-        if (line_setup_complete && (call.service != Service::cx_copy || call.output != 1 ||
+        if ((line_setup_complete || restored_sync_complete) && (call.service != Service::cx_copy || call.output != 1 ||
             main.context_pairs.empty() || call.length != main.context_pairs.front().wrapper))
             return event;
         if (stream_cursor && (!main.stream_views || call.rsp + 64 != main.stream_views->rsp ||
@@ -1701,8 +1702,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!global_pending) {
                 acquire_builder = 0;
                 if (call.surface_sync) sync_end = stack_word(engine, command_buffer + 16);
-                if (call.surface_sync && surface_pass && call.callers->parent_resume == surface_pass->surface_return)
+                if (call.surface_sync && surface_pass && call.callers->parent_resume == surface_pass->surface_return) {
+                    restored_sync_complete = surface_pass == &main.restored_pass;
                     surface_pass = nullptr;
+                }
             }
             break;
         case Service::draw_auto: {
@@ -2029,7 +2032,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         stack_word(engine, sp + 0xc0) != main.context_return)
                         throw std::runtime_error("invalid_pair_caller");
                     const auto state = stack_word(engine, sp + 0xa0);
-                    if (line_setup_complete) {
+                    if (restored_sync_complete) {
+                        if (surface_pass || !main.after_sync.matches(sp, main.context_return,
+                                main.nested_surface.storage, command_buffer,
+                                [&](uint64_t a) { return stack_word(engine, a); }))
+                            throw std::runtime_error("invalid_after_sync_state");
+                    } else if (line_setup_complete) {
                         if (surface_pass != &main.stream_pass || !main.restored_context.restores(
                                 main.after_stream, main.post_draw) ||
                             !main.restored_context.matches(sp, main.context_return, main.nested_surface.storage,
@@ -2322,6 +2330,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (call.service == Service::uc_add && main.vertex_copy && call.rsp + 64 == main.vertex_copy->rsp) {
                 vertex_entry = config.table + (config.count - 1) * 8;
                 vertex_cursor = stack_word(engine, command_buffer + 16);
+            }
+            if (restored_sync_complete && call.service == Service::cx_copy) {
+                surface_pass = &main.following_pass;
+                restored_sync_complete = false;
             }
             if (line_setup_complete) {
                 surface_pass = &main.restored_pass;

@@ -723,6 +723,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->restored_pass = {
                                     startup.main_call->restored_context.resume, image.bias + 0x2623b6,
                                     image.bias + 0x2d75ce4, 0x698};
+                                startup.main_call->after_sync = {
+                                    post_sp, image.bias + 0x2623c8, image.bias + 0x2d77398, 0x24};
+                                startup.main_call->following_pass.state_return = startup.main_call->after_sync.resume;
                                 const auto& first_pair = startup.main_call->context_pairs.front();
                                 updates.push_back({Service::cx_indirect, context_indirect, image.bias + 0x3229f,
                                                    post_sp, dcb, 0, first_pair.wrapper, image.bias + 0x23270});
