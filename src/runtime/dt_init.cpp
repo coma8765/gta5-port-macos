@@ -644,7 +644,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const MainZeroFill fill{call.return_pc, a.rdi, a.rdx};
                 cursor = a.rdi + a.rdx;
                 if (!serve(regs.rsp, &fill, a.rsi)) return event;
-                if (completed++) ++repeated_fills;
+                if (next) ++continued_calls;
+                else if (completed) ++repeated_fills;
+                ++completed;
                 ++main_services;
             }
             break;
@@ -868,7 +870,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         default: throw std::runtime_error("unsupported_platform_service");
         }
-        if (next) ++continued_calls;
+        if (next && call.service != Service::fill_run) ++continued_calls;
         if (call.batch_after_return) {
             // A single runnable context needs no rotation during long guest
             // loops. All service traps, checkpoints and the absolute deadline
