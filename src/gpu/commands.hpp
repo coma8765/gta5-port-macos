@@ -73,16 +73,33 @@ struct SyncEvent {
 };
 using OrderedEvent = std::variant<CommandEvent, SyncEvent>;
 
+// Recorded requests only. Neither reduction nor a valid buffer index
+// establishes registration, GPU completion, or display presentation.
+struct FlipRequest {
+    std::size_t offset;
+    Word handle, buffer, mode;
+    uint64_t argument;
+};
+struct FrameCommands {
+    Word reset_state;
+    FlipRequest flip;
+    std::vector<OrderedEvent> events;
+};
+
 // One instance per ordered queue. Accept only writes in the consumer's
 // supported layout when a filter is supplied. Failed reductions commit nothing.
 class CommandReducer {
     bool (*allowed)(Word);
     std::shared_ptr<const RegisterFile> state;
-    std::vector<CommandEvent> reduce_impl(Submission, Address, std::vector<OrderedEvent>*);
+    std::vector<CommandEvent> reduce_impl(Submission, Address, std::vector<OrderedEvent>*,
+                                          FrameCommands* frame = nullptr);
 public:
     explicit CommandReducer(bool (*filter)(Word) = nullptr) : allowed(filter) {}
     std::vector<CommandEvent> reduce(Submission input);
     std::vector<OrderedEvent> reduce_ordered(Submission input, Address commands);
+    // Consume the checked reset + flip prefix and reduce the body from
+    // unknown registers. Packet offsets refer to the complete submission.
+    FrameCommands reduce_frame(Submission input, Address commands);
     void reset() { state.reset(); }
 };
 

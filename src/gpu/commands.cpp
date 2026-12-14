@@ -242,8 +242,15 @@ std::vector<OrderedEvent> CommandReducer::reduce_ordered(Submission input, Addre
     return ordered;
 }
 
+FrameCommands CommandReducer::reduce_frame(Submission input, Address commands) {
+    FrameCommands frame{};
+    reduce_impl(input, commands, &frame.events, &frame);
+    return frame;
+}
+
 std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address commands,
-                                                       std::vector<OrderedEvent>* ordered) try {
+                                                       std::vector<OrderedEvent>* ordered,
+                                                       FrameCommands* frame) try {
     auto current = state;
     std::shared_ptr<RegisterFile> pending;
     std::vector<CommandEvent> events;
@@ -256,7 +263,27 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
         else events.push_back(event);
         pending.reset();
     };
-    for (const auto& p : inspect(input)) {
+    const auto packets = inspect(input);
+    std::span<const Packet> body = packets;
+    if (frame) {
+        // runtime/agc_queue.hpp and agc_flip.hpp. Limit the request to the
+        // primary port and two-buffer group used by the live startup profile.
+        if (body.empty() || input.words[0] != 0xc0001200 || body[0].payload[0] > 15)
+            throw Error{"unsupported_frame_reset", 0};
+        if (body.size() < 2 || input.words[2] != 0xc004105c)
+            throw Error{"unsupported_frame_flip", 2};
+        const auto w = body[1].payload;
+        const auto argument = pointer(w.subspan(3));
+        if (w[0] != 1 || w[1] > 1 || w[2] != 1 || argument)
+            throw Error{"unsupported_frame_flip", 2};
+        if (body.size() == 2) throw Error{"missing_frame_body", input.words.size()};
+        frame->reset_state = body[0].payload[0];
+        frame->flip = {body[1].offset, w[0], w[1], w[2], argument};
+        current.reset(); // Commit the reset only if the entire body is valid.
+        // Retain the original command base and extent for label and alias checks.
+        body = body.subspan(2);
+    }
+    for (const auto& p : body) {
         const auto header = input.words[p.offset];
         if ((header & 0xff) && !(ordered && p.opcode == 0x79))
             throw Error{"unsupported_operation", p.offset};
