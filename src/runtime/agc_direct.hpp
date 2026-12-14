@@ -20,6 +20,16 @@ inline uint64_t agc_sh_direct(cpu::Engine& engine, const cpu::Registers& args) {
     return append_agc_packet<2, 12>(engine, args.rdi, std::array{0xc00c7600u, uint32_t(args.rsi)});
 }
 
+inline uint64_t agc_primitive_reserve(cpu::Engine& engine, const cpu::Registers& args, uint64_t sync_end) {
+    std::array<uint8_t, 8> cursor{};
+    if (!sync_end || args.rdi > UINT64_MAX - 23 ||
+        engine.memory().read(args.rdi + 16, cursor) != cpu::CopyResult::ok ||
+        std::bit_cast<uint64_t>(cursor) != sync_end)
+        throw std::runtime_error("changed_primitive_cursor");
+    if (args.rsi != 0x8c) throw std::runtime_error("unsupported_agc_sh_direct");
+    return agc_sh_direct(engine, args);
+}
+
 inline uint64_t agc_pixel_reserve(cpu::Engine& engine, const cpu::Registers& args) {
     // The nested pixel writer fills the twenty reserved words itself.
     if (args.rsi != 12 || args.rdx || args.rcx != 20)

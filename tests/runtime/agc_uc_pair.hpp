@@ -47,6 +47,22 @@ inline void test_agc_uc_pair() {
         engine->read(address, data);
         return std::bit_cast<uint64_t>(data);
     };
+    // The source and copied pair may agree while both disagree with the
+    // active line-list selector. Neither phase may publish that value.
+    const runtime::indirect::Packet empty{runtime::indirect::uc, uint32_t(table), 0, 0x80000000u, 0};
+    engine->write(packet, std::bit_cast<std::array<uint8_t, sizeof(empty)>>(empty));
+    store(layout, 0x123, 0);
+    for (uint32_t mode : {4u, 0x22u, 2u}) {
+        engine->write(value, std::bit_cast<std::array<uint8_t, 4>>(mode));
+        store(source, 0x123, mode);
+        store(table, 0x123, mode);
+        for (bool copied : {false, true}) {
+            if (runtime::valid_uc_pair(*engine, layout, value, source, table, copied, true) != (mode == 2))
+                throw std::runtime_error("wrong line-list configuration accepted");
+            runtime::indirect::verify_list(*engine, packet, runtime::indirect::uc, table, 0);
+        }
+    }
+    store(source, 0x123, 4);
     for (auto first : {source, other}) {
         const auto second = first == source ? other : source;
         const runtime::indirect::Packet initial{runtime::indirect::uc, uint32_t(table), 0, 0x80000000u, 0};
