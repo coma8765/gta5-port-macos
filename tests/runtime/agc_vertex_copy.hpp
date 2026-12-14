@@ -5,11 +5,11 @@
 inline void test_vertex_copy() {
     using namespace ps5;
     using namespace ps5::runtime;
-    constexpr uint64_t sp = 0x100008, dcb = 0x110100, vertices = 0x200000;
+    constexpr uint64_t sp = 0x100108, dcb = 0x110100, vertices = 0x200000;
     constexpr uint64_t base = 0x100000000, size = 4 * 1024 * 1024, top = base + size;
     constexpr uint64_t dst = top - 3 * 4096 - 512, src = dcb - 36;
     auto engine = cpu::unicorn();
-    for (auto address : {sp - 8, dcb - 256, vertices}) engine->map(address, 16384, 6);
+    for (auto address : {sp - 0x108, dcb - 256, vertices}) engine->map(address, 16384, 6);
     engine->map(base, size, 6);
     engine->protect_data(base, size, 6);
     PlatformCall site{Service::copy, 0x4020, 0x804000, sp, dst, src, 32, vertices};
@@ -59,4 +59,45 @@ inline void test_vertex_copy() {
     engine->read(dst - 1, actual);
     engine->read(src, std::span(sentinel).subspan(1, 32));
     if (actual != sentinel) throw std::runtime_error("wrong vertex descriptor extent");
+
+    constexpr uint64_t frame = sp - 64, layout = dcb + 128, entry = top - 3 * 4096 + 16;
+    constexpr uint64_t pair = 0x24a;
+    put(layout, pair);
+    put(frame + 0x50, pair);
+    VertexDescriptors staged{};
+    engine->read(dst, staged);
+    auto matches = [&](bool copied) {
+        return valid_vertex_config(*engine, frame, layout, entry, copied, site, surface, dcb, base, staged);
+    };
+    if (!matches(false) || matches(true))
+        throw std::runtime_error("invalid vertex configuration before copy");
+    services::guest_memcpy(engine->memory(), entry, frame + 0x50, 8);
+    if (!matches(true)) throw std::runtime_error("vertex configuration not published");
+    for (auto address : {frame + 0x50, layout, entry, sp + 56, sp + 64, sp + 72,
+                         sp + 80, sp + 96, sp + 104, sp + 120, sp + 128, dcb + 24,
+                         src, src + 16, dst, dst + 16}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        put(address, uint8_t(byte.front() ^ 1));
+        if (matches(true)) throw std::runtime_error("changed vertex configuration");
+        engine->write(address, byte);
+    }
+    auto wrong = staged;
+    wrong.back() ^= 1;
+    if (valid_vertex_config(*engine, frame, layout, entry, true, site, surface, dcb, base, wrong))
+        throw std::runtime_error("different staged vertex descriptor accepted");
+    put(src + 8, 5ull);
+    put(dst + 8, 5ull);
+    if (matches(true)) throw std::runtime_error("substituted both vertex descriptor sets");
+    put(src + 8, 6ull);
+    put(dst + 8, 6ull);
+    put(entry, pair | (1ull << 32));
+    put(frame + 0x50, pair | (1ull << 32));
+    if (matches(false) || matches(true)) throw std::runtime_error("changed vertex configuration value");
+    put(entry, pair);
+    put(frame + 0x50, pair);
+    if (valid_vertex_config(*engine, frame + 16, layout, entry, true, site, surface, dcb, base, staged) ||
+        valid_vertex_config(*engine, frame, layout, dst, false, site, surface, dcb, base, staged) ||
+        valid_vertex_config(*engine, frame, layout, top - 8192, false, site, surface, dcb, base, staged))
+        throw std::runtime_error("wrong vertex configuration frame or table");
 }

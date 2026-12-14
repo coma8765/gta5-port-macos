@@ -426,6 +426,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     services::Random random;
     uint64_t update_voice{}, update_gain_sp{};
     struct RegisterList { uint64_t packet{}, table{}, count{}, pending{}; };
+    std::optional<VertexDescriptors> staged_vertices;
     PendingUcPair uc_pair;
     PendingContextPair cx_pair;
     RegisterList context{}, shader_list{}, config{};
@@ -655,6 +656,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     lookup != main.launch_calls.end() || !direct_memory.mapped(vertex->options, 65536) ||
                     !valid_vertex_copy(engine, event.exit.state, *vertex, main.nested_surface,
                                        command_buffer, command_base)) return event;
+                if (staged_vertices || engine.memory().read(vertex->source, staged_vertices.emplace()) != cpu::CopyResult::ok)
+                    return event;
                 next = *vertex;
             } else if (const auto& stream_site = main.stream_upload; stream_site && ret == stream_site->return_pc) {
                 if (!update_active || joined_workers != parked.size() || lookup != main.launch_calls.end()) return event;
@@ -1830,6 +1833,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (call.output != 1 || !topology_owner(sp, group) ||
                         !valid_uc_pair(engine, main.uc_template, command_buffer + 0x41c, call.source, dst, add))
                         throw std::runtime_error("invalid_topology_pair");
+                } else if (config_pair && main.vertex_copy && sp + 64 == main.vertex_copy->rsp) {
+                    if (!staged_vertices || surface_pass || call.output != 1 || call.source != sp + 0x50 ||
+                        !valid_vertex_config(engine, sp, main.vertex_config_template, dst, add, *main.vertex_copy,
+                                             main.nested_surface, command_buffer, command_base, *staged_vertices))
+                        throw std::runtime_error("invalid_vertex_configuration");
                 } else if (config_pair) {
                     if (!main.nested_prim.empty() && sp == main.nested_prim.front().rsp &&
                         (surface_pass || sp > UINT64_MAX - 0x140 ||
@@ -2109,6 +2117,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 update_voice = stack_word(engine, call.rsp + 24);
                 update_gain_sp = call.rsp;
             }
+            if (call.service == Service::uc_add && main.vertex_copy && call.rsp + 64 == main.vertex_copy->rsp)
+                staged_vertices.reset();
             if (rebind_step) rebind.advance(rebind_site);
             if (prim_step && ++prim_index == prim_group->size()) {
                 prim_group = nullptr;

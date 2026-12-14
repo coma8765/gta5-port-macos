@@ -703,6 +703,17 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     dcb - 36, 32, static_address};
                                 startup.main_call->vertex_copy->callers = PlatformCall::Callers{
                                     vertex_sp + 40, vertex_sp + 72, image.bias + 0x1c87c, image.bias + 0x261d9f};
+                                startup.main_call->vertex_config_template = image.bias + 0x226ec80;
+                                const auto config_sp = vertex_sp - 64;
+                                for (bool add : {false, true}) {
+                                    PlatformCall site{add ? Service::uc_add : Service::uc_copy,
+                                        user_trap + (add ? 176 : 10), image.bias + (add ? 0x32622 : 0x32612),
+                                        config_sp, 1, config_sp + 0x50, image.bias + 0x267780,
+                                        add ? image.bias + 0x27d30 : 0};
+                                    site.callers = PlatformCall::Callers{config_sp + 0x38, config_sp + 0x68,
+                                                                         site.length, image.bias + 0x1c887};
+                                    updates.push_back(site);
+                                }
                                 const auto copies = update_copy_sites(image.bias, main_sp);
                                 updates.insert(updates.end(), copies.begin(), copies.end());
                                 startup.main_call->stream_layout = {image.bias + 0x2272580, 0x8a0080};

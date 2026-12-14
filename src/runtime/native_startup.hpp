@@ -120,6 +120,7 @@ struct MainCall {
     std::vector<ContextPair> context_pairs{};
     uint64_t context_return{};
     // Matched state callback and the following surface bind.
+    uint64_t vertex_config_template{};
     NestedSurface nested_surface{};
     NestedContext nested_context{};
     struct SurfacePass { uint64_t state_return, surface_return; };
