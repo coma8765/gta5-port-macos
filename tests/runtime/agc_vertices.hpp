@@ -1,5 +1,8 @@
 #pragma once
 #include "runtime/agc_vertices.hpp"
+#include "runtime/agc_buffers.hpp"
+#include "runtime/agc_draw_auto.hpp"
+#include "gpu/vertex_views.hpp"
 
 #include <bit>
 #include <stdexcept>
@@ -105,4 +108,39 @@ inline void test_agc_vertices() {
     reject(original);
     pending = {};
     reject(original);
+
+    // Run the actual draw builder and both paused capture stages. The UC
+    // slot must survive while the two interleaved views share one upload.
+    constexpr Address uc = top - 3 * 4096, cursor = base + 7 * 4;
+    const auto typed = std::bit_cast<std::array<uint8_t, 32>>(std::array<uint64_t, 4>{
+        (32ull << 48) | vertices, (0x4dfacull << 32) | 6,
+        (32ull << 48) | (vertices + 16), (0x38facull << 32) | 6});
+    engine->write(tail, typed);
+    engine->write(uc, std::bit_cast<std::array<uint8_t, 8>>(std::array<Word, 2>{0x242, 4}));
+    engine->write(base, std::bit_cast<std::array<uint8_t, 28>>(std::array<Word, 7>{
+        0xc0001200, 1, 0xc0036400, Word(uc), Word(uc >> 32), 0x80000000, 1}));
+    engine->write(scratch, std::bit_cast<std::array<uint8_t, 56>>(
+        std::array<Address, 7>{base, top, cursor, tail, 0, 0, 0}));
+    cpu::Registers args{};
+    args.rdi = scratch;
+    args.rsi = 6;
+    args.rdx = 0x40000000;
+    const auto packet = runtime::agc_draw_auto(*engine, args, cursor);
+    pending.remember(*engine, direct, base, packet, tail, vertices, typed);
+    SubmissionCapture combined{Origin::live, 1, 1, 0x2000};
+    combined.commands = {base, std::vector<Word>(10)};
+    if (engine->memory().read(base, {reinterpret_cast<uint8_t*>(combined.commands.words.data()), 40})
+        != cpu::CopyResult::ok) throw std::runtime_error("missing generated DCB");
+    services::Shader shaders;
+    runtime::capture_agc_resources(*engine, shaders, combined, tail, top);
+    if (combined.resources.size() != 1 || combined.resources.front().address != uc ||
+        !pending.append(*engine, direct, combined, tail, top))
+        throw std::runtime_error("combined vertex capture failed");
+    const auto saved = decode_submission(encode_submission(combined));
+    std::vector<Snapshot> snapshots;
+    for (const auto& r : saved.resources) snapshots.push_back({r.address, r.bytes});
+    const auto packed = resolve_vertex_views(tail, snapshots).attributes();
+    for (size_t i = 0; i < 120; ++i)
+        if (packed[i] != records[(i / 20) * 32 + i % 20])
+            throw std::runtime_error("unexpected packed vertex attribute");
 }
