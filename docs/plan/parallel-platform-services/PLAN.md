@@ -35,6 +35,12 @@ The instrumented launch continued through the growing buffer to a code-length ta
 
 At `4a7d8e1` the registered callback accepted a variable request after checking its saved size and load chain. The CLI hit the earlier deadline. The integrated AppKit run at `6e056aa` acknowledged cancellation during qualification and restarted. It completed **four verified texture uploads** including 1,792 rows across the three subsequent textures. The guest reached the PNG Paeth filter before the deadline, after 53,252 dispatches and 4,105 main returns. The source digest matched. All 97 CPU-enabled tests passed. The separate CPU-disabled run passed 30 tests.
 
+[CPU #53](https://github.com/coma8765/gta5-port-macos/pull/53) adds checked Paeth filtering. The optional `build/vector_test --bench-paeth` measured 402.83 ms scalar and 42.08 ms batched over five pairs of 524,284-byte generated scanlines. Output matched an independent predictor and the scalar implementation. Tests cover aliasing, changed instructions, partial budgets, helper checkpoints and a fault. The combined build at `f75dbb9` passed all 97 tests.
+
+The median sampled dispatch in the first image's Paeth helper region fell from 208.9 to 40.2 microseconds across two profiles with 165 samples each. The later run also took longer in other regions. It reached the first texture release in 3.730 seconds and entered the next inflate phase at 4.104 seconds. Both uninstrumented and sampled launches can still exhaust the deadline inside inflate. The faster individual loops do not establish sustained execution.
+
+The final uninstrumented AppKit restart at `f75dbb9` completed the initial upload and a second upload with 256 verified rows. It stopped in a subsequent inflate phase at the deadline after 42,264 dispatches. The source digest matched. The best earlier AppKit run completed four uploads. Neither result qualifies a frame.
+
 These attempts reported `not_reached` for graphics and produced no submission file. Retain the five-second and 65,536-dispatch safeguards. Continue from the latest qualified operation. Capture only checked guest submissions and wait for an observed controller read before connecting the focused keyboard to that call.
 
 ## Historical status after #40

@@ -6,7 +6,7 @@ Build one macOS runtime for multiple PS5 games. ANIMAL WELL is the first private
 
 **Integrated branch evidence** — [Automatic launch](../parallel-platform-services/PLAN.md) from AppKit confirmed cancellation during qualification and a fresh launch. [Decoder profiling](../parallel-platform-services/PLAN.md#resource-decode-profile) showed that the guest spends much of the next resource decode copying overlapping byte ranges. The optimized CPU and runtime passed the resize and code-length table fills. The app confirmed four uploads and reached another PNG filter loop. No game frame or guest input sample has been observed.
 
-**Next action** — Measure the remaining cost of guest PNG filtering and verify the next guest operation after the fourth upload. Continue to the first submission, fault or budget stop.
+**Next action** — Profile the remaining inflate work across repeated resources. Keep the existing limits and evaluate how to preserve verified session state across bounded execution slices. The latest restart reached two uploads, while the best earlier run reached four. Continue to the first submission, fault or budget stop.
 
 ### Parallel workstreams
 
