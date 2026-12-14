@@ -44,6 +44,7 @@ struct NestedContext {
                surface.storage <= UINT64_MAX - slot - 7 && word(surface.storage + slot) == state &&
                surface.parent_resume && resume && state && state <= UINT64_MAX - 15 && dcb &&
                word(sp + 0x90) == dcb && word(sp + 0xa0) == state &&
+               word(sp + 0xb8) == sp + 0xe8 &&
                uint32_t(word(sp + 0xd4)) == 0x25 && word(sp + 0xd8) == surface.storage &&
                word(sp + 0xe8) == sp + 0x118 && word(sp + 0xf0) == resume &&
                word(sp + 0x100) == surface.target && word(sp + 0x108) == surface.storage &&

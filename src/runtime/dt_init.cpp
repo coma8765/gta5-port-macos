@@ -1800,7 +1800,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 } else if (call.output == 1) {
                     const auto pair = std::ranges::find(main.context_pairs, call.length, &MainCall::ContextPair::wrapper);
                     if (pair == main.context_pairs.end() || stack_word(engine, sp + 0x68) != sp + 0xb8 ||
-                        stack_word(engine, sp + 0xb8) != sp + 0xe8 || stack_word(engine, sp + 0xc0) != main.context_return)
+                        stack_word(engine, sp + 0xc0) != main.context_return)
                         throw std::runtime_error("invalid_pair_caller");
                     const auto state = stack_word(engine, sp + 0xa0);
                     if (main.nested_context.sp && sp == main.nested_context.sp) {
@@ -1814,7 +1814,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                             (pass != main.surface_passes.begin() && stack_word(engine, sp + 0x168)) ||
                             ((!add && pair == main.context_pairs.begin()) ? surface_pass != nullptr : surface_pass != &*pass))
                             throw std::runtime_error("invalid_surface_pass");
-                        if (stack_word(engine, sp + 0xe8) != sp + 0x158 || stack_word(engine, sp + 0x158) != sp + 0x1d8 ||
+                        if (stack_word(engine, sp + 0xb8) != sp + 0xe8 ||
+                            stack_word(engine, sp + 0xe8) != sp + 0x158 || stack_word(engine, sp + 0x158) != sp + 0x1d8 ||
                             uint32_t(stack_word(engine, sp + 0xd4)) != 0x26)
                             throw std::runtime_error("invalid_pair_caller");
                         const auto owner = stack_word(engine, sp + 0xd8);
