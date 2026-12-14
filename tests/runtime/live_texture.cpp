@@ -520,6 +520,26 @@ void libc_calls() {
     check(!name(), "section name outside image");
 }
 
+void voice_return_counts() {
+    constexpr PlatformCall pitch{Service::sampler_pitch, 0x1000, 0x2000, frame - 136, frame - 104, 0x104d};
+    constexpr PlatformCall master{Service::voice_control, 0x1000, 0x3000, frame - 104, frame - 72, 0x4001};
+    constexpr std::array launch{PlatformCall{Service::copy, 0x1002, 0x4000, frame - 72, frame}};
+    auto lookup = launch.begin();
+    Result result;
+    auto returned = [&](const std::optional<PlatformCall>& next, bool pinned = false) {
+        finish_continuation(next, pinned, lookup, result.continued_platform_calls, result.continued_libc_calls);
+    };
+    returned(std::nullopt); // Fixed voice_control in the startup list.
+    returned(pitch);
+    returned(master);
+    check(result.continued_platform_calls == 2 && !result.continued_libc_calls && lookup == launch.begin(),
+          "pitch or mastering gain miscounted as libc or advanced launch");
+    returned(launch.front(), true);
+    returned(launch.front()); // Same service, now selected by the libc continuation.
+    check(result.continued_platform_calls == 3 && result.continued_libc_calls == 1 && lookup == launch.end(),
+          "launch and libc returns not counted separately");
+}
+
 void continuation() {
     constexpr uint64_t bias = 0x800000;
     std::vector<PlatformCall> calls;
@@ -951,6 +971,7 @@ int main(int argc, char** argv) try {
     layout();
     mapping();
     libc_calls();
+    voice_return_counts();
     continuation();
     shader_upload();
     standalone_mapping(0);

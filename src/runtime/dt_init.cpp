@@ -1304,8 +1304,6 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 ++sampler_index;
             }
             ++platform_calls;
-        } else if (call.service == Service::sampler_gain || call.service == Service::mixer_gain) {
-            ++platform_calls;
         } else if (decoded_step) {
             decoded.returned(call);
             ++platform_calls;
@@ -1328,10 +1326,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 ++sample_index;
             }
             ++platform_calls;
-        } else if (launch_step) {
-            ++lookup;
-            ++platform_calls;
-        } else if (next && call.service != Service::fill_run) ++continued_calls;
+        } else finish_continuation(next, launch_step, lookup, platform_calls, continued_calls);
         // The pinned first upload checks all rows before free. Subsequent
         // uploads pass TextureUpload's comparison and release state machine.
         // In both cases the guest RET and caller frame have been checked.
