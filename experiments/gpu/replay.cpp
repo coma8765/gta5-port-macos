@@ -1,6 +1,7 @@
 #include "gpu/bridge.hpp"
 #include "gpu/capture.hpp"
 #include "readback.hpp"
+#include "mixed.hpp"
 #include "diagnostics.hpp"
 
 #include <algorithm>
@@ -33,13 +34,23 @@ struct Report {
     }
 };
 
-int play(const char* path, bool diagnose, Report& report) {
+int play(const char* path, bool diagnose, bool mixed, Report& report) {
     std::ifstream input(path, std::ios::binary);
     if (!input) throw Error{"capture_open_failed", 0};
     std::vector<uint8_t> bytes(std::max(max_capture_bytes, max_submission_bytes) + 1);
     input.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
     if (input.bad() || !input.eof()) throw Error{"capture_read_failed_or_oversize", 0};
     bytes.resize(input.gcount());
+
+    auto publish = [](const Readback& pixels) {
+        std::cout.write(reinterpret_cast<const char*>(pixels.data()), pixels.size());
+        return std::cout.flush() ? 0 : 1;
+    };
+    if (mixed) {
+        Readback pixels;
+        if (int rc = render_mixed(decode_submission(bytes), pixels)) return rc;
+        return publish(pixels);
+    }
 
     std::optional<MetalRenderer> renderer;
     auto consume = [&](const Frame& frame) {
@@ -48,8 +59,7 @@ int play(const char* path, bool diagnose, Report& report) {
         if (!renderer) renderer.emplace();
         Readback clear, pixels;
         if (int rc = renderer->render(frame.draw, frame.shaders, clear, pixels)) return rc;
-        std::cout.write(reinterpret_cast<const char*>(pixels.data()), pixels.size());
-        return std::cout.flush() ? 0 : 1;
+        return publish(pixels);
     };
 
     if (bytes.size() >= 4 && std::string_view(reinterpret_cast<const char*>(bytes.data()), 4) == "PS5S") {
@@ -68,13 +78,14 @@ int play(const char* path, bool diagnose, Report& report) {
 
 int main(int argc, char** argv) {
     const bool diagnose = argc == 3 && std::string_view(argv[2]) == "--diagnose";
-    if (argc != 2 && !diagnose) {
-        std::cerr << "usage: gpu_replay CAPTURE [--diagnose]\n";
+    const bool mixed = argc == 3 && std::string_view(argv[2]) == "--compute-draw";
+    if (argc != 2 && !diagnose && !mixed) {
+        std::cerr << "usage: gpu_replay CAPTURE [--diagnose | --compute-draw]\n";
         return 2;
     }
     Report report;
     try {
-        const int status = play(argv[1], diagnose, report);
+        const int status = play(argv[1], diagnose, mixed, report);
         if (diagnose) report.write();
         return status;
     } catch (const Error& error) {

@@ -344,3 +344,35 @@ must confirm a drawable before the adapter reports presentation. Failure
 releases the queued slot without crediting either fence. The final
 headless result is `completed=9 presented=0`. The window result is
 `completed=9 presented=9`. Neither run opens a private image.
+
+## Generated compute-to-texture replay
+
+On Apple Silicon, build `gpu_replay` with or without CPU support. The test writes a
+generated PS5S v1 submission, runs two fresh processes, checks their complete
+readbacks for equality and compares samples against an independent pixel oracle.
+Supply an output directory to retain the verified capture, RGBA8 target and preview.
+
+```sh
+python3 tests/gpu/compute_draw.py build/experiments/gpu/gpu_replay build/mixed
+build/experiments/gpu/gpu_replay build/mixed/mixed.ps5s --compute-draw > build/replay.rgba
+cmp build/mixed/mixed.rgba build/replay.rgba
+```
+
+The opt-in mode accepts one self-contained generated dispatch followed by one draw.
+The table uses SH offsets relative to 0x2c00. Address pairs are low word first.
+
+| Offset | Generated binding |
+| --- | --- |
+| 0–4 | Clear color, source-over enable, texture address pair and linear RGBA8 tag 1 |
+| 8–13 | Vertex program, fragment program and 32×32 RGBA8 target addresses |
+| 14–19 | Compute program, four-word input and four-word output addresses |
+
+The dispatch uses four X lanes, Y and Z of one and initiator 0x41. Each lane
+XORs one input word with a literal mask and stores the result. After Metal
+completion, the CPU copies those 16 bytes into the draw's 2×2 texture upload.
+The target is cleared before drawing. Standard output receives its 4,096 bytes
+only after successful rendering. The capture is immutable.
+
+These bindings and the XOR/store instruction are fixture conventions. Live
+captures, arbitrary RDNA programs, tiled images and presentation are outside
+this mode. Existing replay and diagnostic modes keep their original protocols.
