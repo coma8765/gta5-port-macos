@@ -19,9 +19,13 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
     if (const auto& site = ranges.allocator; site && site->return_pc == ret) {
         if (site->service != Service::callback_allocate || site->trap_pc != pc ||
             !services::malloc_binding(binding, pc) || r.rax != pc || r.rsp != site->rsp ||
-            r.rdi != site->length || !r.rdi || r.rdi > services::Heap::capacity)
+            !r.rdi || r.rdi > site->length || r.rdi > services::Heap::capacity)
             return std::nullopt;
-        return site;
+        // Only this wrapper has a variable request. Before allocation the
+        // session checks RDI against the saved size at RBP-8 and the load chain.
+        auto call = *site;
+        call.length = r.rdi;
+        return call;
     }
     if (services::malloc_binding(binding, pc) && r.rdi && r.rdi <= services::Heap::capacity)
         return PlatformCall{Service::allocate, pc, ret, r.rsp, 0, 0, r.rdi};

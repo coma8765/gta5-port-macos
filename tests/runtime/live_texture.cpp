@@ -177,16 +177,24 @@ void libc_calls() {
     r.rsp += 16;
     check(!fill(), "unqualified decoder frame");
 
-    ranges.allocator = allocator_site(0x800123 - 0x100d60, frame - 88, 15110);
+    ranges.stack_fill_run.reset();
+    ranges.allocator = allocator_site(0x800123 - 0x100d60, frame - 88, services::Heap::capacity);
     ranges.allocator->trap_pc = pc;
-    r.rdi = 15110;
     r.rax = pc;
     r.rsp = frame - 88;
     auto callback = [&] { return resolve("gQX+4GDQjpM#D#E"); };
-    check(callback().value().service == Service::callback_allocate, "qualified callback");
-    ++r.rdi;
-    check(!callback(), "changed callback size");
-    --r.rdi;
+    for (auto size : {15110u, 32880u, 37u}) {
+        r.rdi = size;
+        const auto call = callback().value();
+        check(call.service == Service::callback_allocate && call.length == size &&
+              call.options == ranges.allocator->options && call.source == ranges.allocator->source &&
+              call.output == ranges.allocator->output, "qualified callback size or load chain");
+    }
+    r.rdi = 0;
+    check(!callback(), "zero callback allocation");
+    r.rdi = services::Heap::capacity + 1;
+    check(!callback(), "oversized callback allocation");
+    r.rdi = 32880;
     r.rsp += 16;
     check(!callback(), "changed callback frame");
     r.rsp -= 16;

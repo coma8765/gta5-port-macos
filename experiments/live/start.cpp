@@ -457,7 +457,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->continuation = LibcContinuation{
                                     image.bias, image.bias + image.module.segments.back().vaddr,
                                     top - stack_size, startup.entry.rsp - 48, image_data,
-                                    allocator_site(image.bias, inner_frame - 88, 15110),
+                                    allocator_site(image.bias, inner_frame - 88, services::Heap::capacity),
                                     PlatformCall{Service::reallocate, user_trap + 110, image.bias + 0x192e3f,
                                                  inner_frame - 1992, 0, 0, 16384},
                                     decoder_fill_run(image.bias, inner_frame)};
