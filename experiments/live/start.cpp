@@ -1,5 +1,6 @@
 #include "live.hpp"
 #include "post_pixel.hpp"
+#include "rebind.hpp"
 #include "mastering.hpp"
 #include "records.hpp"
 #include "dcb.hpp"
@@ -582,6 +583,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     image.bias + 0x22c70});
                                 pixel_list(true, 0x268802, true);
                                 append_post_pixel(frame, image.bias, main_sp);
+                                append_pixel_rebind(startup.main_call->rebind_calls, image.bias, main_sp);
                                 const auto guard_sp = main_sp - 0x898;
                                 startup.main_call->update_calls = {
                                     {Service::guard_acquire, activate(Through::launch, 0x2253200, "3GPpjQdAMTw#D#E"),

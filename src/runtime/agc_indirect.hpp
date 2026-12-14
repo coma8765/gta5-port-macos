@@ -57,6 +57,14 @@ inline void verify_list(cpu::Engine& engine, uint64_t packet, uint32_t header,
         throw std::runtime_error("changed_register_list");
 }
 
+// A copy writes at the published count. Until its add returns, even a
+// different wrapper targeting this list would overwrite those same bytes.
+inline void verify_copy(cpu::Engine& engine, uint64_t packet, uint32_t header,
+                        uint64_t table, uint64_t count, uint64_t pending) {
+    if (pending) throw std::runtime_error("pending_register_copy");
+    verify_list(engine, packet, header, table, count);
+}
+
 inline uint64_t address(cpu::Engine& engine, const cpu::Registers& args, uint32_t header) {
     checked_packet(engine, args.rdi, header);
     if (!args.rsi || args.rsi % 4) throw std::runtime_error("unsupported_agc_indirect_address");
