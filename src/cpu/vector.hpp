@@ -28,12 +28,23 @@ inline bool fused_scalar(uint32_t& dst, uint32_t lhs, uint32_t rhs, uint32_t& mx
     }
     std::fenv_t saved;
     if (std::fegetenv(&saved) || std::fesetenv(FE_DFL_ENV)) return false;
-    const float result = std::fma(std::bit_cast<float>(dst), std::bit_cast<float>(lhs),
-                                  std::bit_cast<float>(rhs));
-    const auto flags = std::fetestexcept(FE_OVERFLOW | FE_UNDERFLOW | FE_INEXACT);
+    const float a = std::bit_cast<float>(dst), b = std::bit_cast<float>(lhs);
+    const float c = std::bit_cast<float>(rhs);
+    const float result = std::fma(a, b, c);
+    const auto flags = std::fetestexcept(FE_OVERFLOW | FE_INEXACT);
+    // x86 tests tininess after rounding with an unbounded exponent. At
+    // minimum normal, doubling the exact expression moves the rounding
+    // boundary into the normal range. Scale the smaller factor to avoid
+    // overflow. Keep the original result and inexact flag.
+    bool tiny = std::fabs(result) < 0x1p-126f;
+    if ((flags & FE_INEXACT) && std::fabs(result) == 0x1p-126f) {
+        const float scaled = std::fabs(a) < std::fabs(b)
+            ? std::fma(2 * a, b, 2 * c) : std::fma(a, 2 * b, 2 * c);
+        tiny = std::fabs(scaled) < 0x1p-125f;
+    }
     if (std::fesetenv(&saved)) return false;
     if (flags & FE_OVERFLOW) mxcsr |= 8;
-    if (flags & FE_UNDERFLOW) mxcsr |= 16;
+    if (tiny && (flags & FE_INEXACT)) mxcsr |= 16;
     if (flags & FE_INEXACT) mxcsr |= 32;
     dst = std::bit_cast<uint32_t>(result);
     return true;

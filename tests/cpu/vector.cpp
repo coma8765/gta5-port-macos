@@ -398,6 +398,12 @@ void scalar_fma() {
     // (1 + 2^-23) * (1 - 2^-23) - 1 = -2^-46. Separate MUL + ADD would yield zero.
     trial(0x3f800001, 0x3f7ffffe, 0xbf800000, 0xa8800000, 0);
     trial(0x3f800000, 0x3f800000, 0x33800000, 0x3f800000, 0x20); // tie rounds to even
+    // Both products round to minimum normal. Only the second is still
+    // tiny after binary32 precision rounding with an unbounded exponent.
+    trial(0x00800001, 0x3f7ffffe, 0, 0x00800000, 0x20);
+    trial(0x00800000, 0x3f7fffff, 0, 0x00800000, 0x30);
+    trial(0x00800001, 0x3f000000, 0, 0x00400000, 0x30); // tiny and inexact
+    trial(0x00800000, 0x3f000000, 0, 0x00400000, 0);    // exact subnormal
     trial(0x7f7fffff, 0x40000000, 0, 0x7f800000, 0x28); // overflow and inexact
 }
 
