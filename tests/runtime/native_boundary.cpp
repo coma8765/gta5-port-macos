@@ -2252,7 +2252,8 @@ void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
     }
 }
 
-unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}, bool continue_libc = false) {
+unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}, bool continue_libc = false,
+               bool pinned_return = false) {
     const bool provide = mode != Mode::unresolved;
     const auto direct_calls = direct::returns(mode);
     const auto protection_calls = protection::returns(mode);
@@ -2717,6 +2718,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
             return address == direct::recycled && size == 16;
         };
         main.texture.emplace().release = *release;
+        if (pinned_return) main.launch_calls.push_back(*(release + 2));
         main.calls.erase(release + 1, main.calls.end());
         main.continuation = LibcContinuation{0x800000, 0x805000, 0x7ffec000, 0x7fff0000, direct::recycled};
     }
@@ -2725,7 +2727,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
     if (continue_libc) {
         require(result.execution_slices == (limits.upload_slices ? 2 : 1) &&
-                result.verified_releases == 1 && result.continued_libc_calls == 2 &&
+                result.verified_releases == 1 && result.continued_libc_calls == (pinned_return ? 1u : 2u) &&
+                result.continued_platform_calls == unsigned(pinned_return) &&
                 result.allocation == direct::replacement && result.reason == "service_boundary" &&
                 result.exit.trap_pc == fill_pc && result.return_pc == 0x804ab5,
                 "expected checked release, resumed malloc, fresh realloc and unsupported fill");
@@ -3197,6 +3200,8 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::wrong_fill_extent);
         check(bytes, Mode::surface_map);
         const auto ticks = check(bytes, Mode::surface_map, {}, true);
+        require(check(bytes, Mode::surface_map, {}, true, true) == ticks,
+                "pinned platform continuation changed guest execution");
         require(check(bytes, Mode::surface_map, {.max_dispatches = ticks - 1,
                 .timeout = std::chrono::seconds(1), .upload_slices = true}, true) == ticks,
                 "verified release did not preserve total dispatches across slices");

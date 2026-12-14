@@ -307,9 +307,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                            "invalid_user_service_call", "invalid_user_service_return")) return event;
         returned_user_service = true;
     }
-    // The only supported filesystem sequence is a failed read-only mount
-    // followed by a lookup in this session's empty save namespace.
-    uint64_t missing_point{}, formatted_address{};
+    // Startup probes a missing save. Later the guest creates an empty
+    // session directory and checks for its first file.
+    services::SaveMount saves;
+    auto lookup = main.launch_calls.begin();
+    uint64_t save_point{}, formatted_address{};
     std::array<uint8_t, 64> formatted{};
     size_t formatted_length{};
     TextureUpload upload;
@@ -320,7 +322,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     auto site = main.calls.begin();
     for (;;) {
         std::optional<PlatformCall> next;
-        bool texture = false, shader_step = false;
+        bool texture = false, shader_step = false, launch_step = false;
         if (site == main.calls.end()) {
             if (!main.continuation) break;
             if (stopped(main.return_pc)) {
@@ -354,6 +356,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                        last_allocation.value_or(0), allocation_size, event.exit, ret, cancel, deadline);
             } else if (const auto& copy = main.continuation->buffer_copy; copy && ret == copy->return_pc) {
                 next = views.copy(*copy, event.exit, heap, engine);
+            } else if (lookup != main.launch_calls.end() && ret == lookup->return_pc) {
+                launch_step = true;
+                next = *lookup;
             } else {
                 next = next_libc_call(*main.continuation, heap, binding, event.exit, ret);
             }
@@ -421,6 +426,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::memcpy_binding, [&](const auto& args) {
                 if (args.rdi != call.output || args.rsi != call.source || args.rdx != call.length)
                     throw std::runtime_error("invalid_platform_call");
+                if (launch_step && !heap.contains(args.rdi, args.rdx))
+                    throw std::runtime_error("invalid_application_destination");
                 if (call.service == Service::bulk_copy) {
                     if (!last_allocation || !*last_allocation || args.rsi < *last_allocation ||
                         args.rdx > allocation_size || args.rsi - *last_allocation > allocation_size - args.rdx)
@@ -604,6 +611,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::ngs2_voice_handle_binding, [&](const auto& args) {
                 if (args.rsi != call.source || args.rdx != call.output)
                     throw std::runtime_error("invalid_platform_call");
+                if (launch_step && args.rdi != call.length)
+                    throw std::runtime_error("invalid_sampler_rack");
                 return ngs2.voice_handle(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
             ++looked_up;
@@ -718,18 +727,28 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return dialogs.initialize_save_dialog(modules.save_dialog_loaded());
             })) return event;
             break;
+        case Service::save_create:
+            if (!run(services::save_mount_binding, [&](const auto& args) {
+                if (!launch_step || save_point || formatted_address || args.rdi != call.source ||
+                    args.rsi != call.output || stack_word(engine, args.rdi + 8) != call.source - 40)
+                    throw std::runtime_error("invalid_platform_call");
+                return saves.create(engine.memory(), args.rdi, args.rsi, save_data_initialized());
+            })) return event;
+            if (event.exit.state.rax || !saves.active()) throw std::runtime_error("save_create_failed");
+            save_point = call.output;
+            break;
         case Service::save_mount:
             if (!run(services::save_mount_binding, [&](const auto& args) {
                 if (args.rdi != call.source || args.rsi != call.output)
                     throw std::runtime_error("invalid_platform_call");
                 return services::SaveMount::mount(engine.memory(), args.rdi, args.rsi, save_data_initialized());
             })) return event;
-            if (event.exit.state.rax == services::SaveMount::not_found) missing_point = call.output;
+            if (event.exit.state.rax == services::SaveMount::not_found) save_point = call.output;
             break;
         case Service::format:
             if (!run(services::snprintf_binding, [&](const auto& args) {
-                if (!missing_point || args.rdi != call.output || args.rsi != call.length ||
-                    args.rdx != call.source || args.rcx != call.options || args.rcx != missing_point)
+                if (!save_point || args.rdi != call.output || args.rsi != call.length ||
+                    args.rdx != call.source || args.rcx != call.options || args.rcx != save_point)
                     throw std::runtime_error("invalid_platform_call");
                 return services::guest_snprintf(engine.memory(), args.rdi, args.rsi, args.rdx,
                                                 args.rcx, args.r8, args.rax);
@@ -742,7 +761,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         case Service::save_stat:
             if (!run(services::kernel_stat_binding, [&](const auto& args) {
-                if (!missing_point || !formatted_address || args.rdi != formatted_address ||
+                if (!save_point || !formatted_address || args.rdi != formatted_address ||
                     args.rdi != call.source || args.rsi != call.output)
                     throw std::runtime_error("invalid_platform_call");
                 return services::save_stat(engine.memory(), args.rdi, args.rsi,
@@ -751,11 +770,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         case Service::save_unmount:
             if (!run(services::save_unmount_binding, [&](const auto& args) {
-                if (!missing_point || args.rsi != call.output || args.rsi != missing_point)
+                if (!save_point || args.rsi != call.output || args.rsi != save_point)
                     throw std::runtime_error("invalid_platform_call");
                 return services::SaveMount::unmount(engine.memory(), args.rdi, args.rsi, save_data_initialized());
             })) return event;
-            missing_point = formatted_address = 0;
+            save_point = formatted_address = 0;
             break;
         case Service::uds_initialize:
             if (!run(services::uds_initialize_binding, [&](const auto& args) {
@@ -860,6 +879,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         }
+        case Service::language:
+            if (!run(services::system_param_binding, [&](const auto& args) {
+                if (args.rsi != call.output) throw std::runtime_error("invalid_platform_call");
+                return system_status.language(engine.memory(), args.rdi, args.rsi);
+            })) return event;
+            break;
         case Service::system_status:
             if (!run(services::system_status_binding, [&](const auto& args) {
                 if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
@@ -928,6 +953,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (event.exit.reason != cpu::Reason::stopped) return event;
             }
             if (call.service == Service::deallocate) ++texture_uploads;
+        } else if (launch_step) {
+            ++lookup;
+            ++platform_calls;
         } else if (next && call.service != Service::fill_run) ++continued_calls;
         // The pinned first upload checks all rows before free. Subsequent
         // uploads pass TextureUpload's comparison and release state machine.

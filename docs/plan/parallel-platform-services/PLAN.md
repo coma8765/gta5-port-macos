@@ -20,6 +20,10 @@ The baseline on master `d5a9094` reached the deadline at 39,080 dispatches after
 
 After a pre-dispatch cancellation, the AppKit restart with repeated shader support completed **21 texture uploads and 45 guest pixel shader creations** in 7.014 seconds. The next request was a 384 KiB direct allocation. The CLI at `49a6717` confirmed the same counts and returned from mapping to the AGC driver color surface owner query after 73,212 dispatches. The image digest matched. Neither run reached a graphics submission.
 
+The qualified CLI at `1cefb15` reached a second save mount after the color and texture view registrations and a checked update to a registered GPU buffer. It completed 10,111 main service returns in 73,902 dispatches. Review in `700d4f0` pinned the buffer size and excluded its return address from generic copies.
+
+[SaveData #60](https://github.com/coma8765/gta5-port-macos/pull/60) supplies a transient directory for the guest’s CREATE2 request. With the launch caller connected, the guest formatted a path and checked for a missing file before requesting the system language at dispatch 73,910. The mount exists only for this execution. No files are created.
+
 [CPU #56](https://github.com/coma8765/gta5-port-macos/pull/56) batches checked VAESDEC rounds on Apple silicon. The generated `vector_test --bench-rounds` benchmark measured a median 46.89 ms scalar and 4.38 ms batched for 73,728 rounds across five pairs. [CPU #57](https://github.com/coma8765/gta5-port-macos/pull/57) handles the repeated-byte inflate loop. Both use scalar fallback, preserve the instruction budget and leave deadline polling to the instruction hook. Host load varies between private launches.
 
 ## Automatic launch on the integrated platform

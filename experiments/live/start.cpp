@@ -461,6 +461,21 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     standalone_sites(image.bias, inner_frame),
                                     standalone_sites(image.bias, inner_frame - 16),
                                     direct_sites(image.bias, inner_frame)};
+                                const auto save = image.bias + 0x2d77670;
+                                const auto lookup = inner_frame + 96;
+                                startup.main_call->launch_calls = {
+                                    {Service::save_create, user_trap + 48, image.bias + 0x1dedd,
+                                     lookup - 584, save + 120, save + 40},
+                                    {Service::format, user_trap + 50, image.bias + 0x1dc88,
+                                     lookup - 264, lookup - 80, image.bias + 0x21f12d7, 64, save + 120},
+                                    {Service::save_stat, user_trap + 52, image.bias + 0x1e2a0,
+                                     lookup - 232, lookup - 200, lookup - 80},
+                                    {Service::language, activate(Through::launch, 0x22529b0, "fZo48un7LK4#J#K"),
+                                     image.bias + 0x1e5f4, inner_frame + 24, inner_frame + 52},
+                                    {Service::copy, user_trap + 10, image.bias + 0x16121c, inner_frame + 104,
+                                     application_storage + 0x75448, inner_frame + 300, 36},
+                                    {Service::voice_handle, user_trap + 26, image.bias + 0x176b2,
+                                     inner_frame - 56, image.bias + 0x2271ce8, 0, services::Ngs2::sampler_handle}};
                                 startup.main_call->shader_image_slot = inner_frame - 80;
                                 startup.main_call->shader_upload = pixel_shader_sites(image.bias, inner_frame);
                                 startup.main_call->continuation = LibcContinuation{
@@ -530,7 +545,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             result.pad_initialized == pad && result.initial_user.has_value() == initial &&
             result.pad_handle.has_value() == opened &&
             result.game_intent_returned == intent && result.user_service_priority.has_value() == user &&
-            result.main_services + (through == Through::thread_pad_launch) == unsigned(2 + intent + 2 * video + user + startup.main_call->calls.size() + result.extra_fills + result.continued_libc_calls + result.continued_texture_calls + result.continued_shader_calls) &&
+            result.main_services + (through == Through::thread_pad_launch) == unsigned(2 + intent + 2 * video + user + startup.main_call->calls.size() + result.extra_fills + result.continued_libc_calls + result.continued_texture_calls + result.continued_shader_calls + result.continued_platform_calls) &&
             result.reason == ((query && !allocate) || (sampler && !sampler_alloc) || (sampler_create && !mix_create) || (control && through != Through::parameters && through < Through::outputs) ||
                               (through >= Through::attr_destroy && through <= Through::dialog_module &&
                                through != Through::save_zero) || through == Through::save_dialog ||

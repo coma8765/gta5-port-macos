@@ -167,6 +167,8 @@ inline constexpr std::array adapters{
             free_trap, services::free_binding},
     Adapter{Through::image_data, "libc", services::realloc_nid,
             user_trap + 110, services::realloc_binding},
+    Adapter{Through::launch, "libSceSystemService", services::system_param_nid,
+            user_trap + 112, services::system_param_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

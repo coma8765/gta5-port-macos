@@ -121,7 +121,7 @@ class Session {
     bool returned_intent{};
     bool entered_main{};
     unsigned main_services{}, repeated_fills{}, continued_calls{}, guarded_releases{};
-    unsigned texture_calls{}, texture_rows{}, texture_uploads{}, pixel_shaders{}, shader_calls{};
+    unsigned texture_calls{}, texture_rows{}, texture_uploads{}, pixel_shaders{}, shader_calls{}, platform_calls{};
     bool entered_init{}, finished_init{};
     unsigned completed_ctors{}, completed_services{};
     Event run_dt_init(Event, std::span<const Trap>, const PreparedStartup&, std::stop_token);
@@ -190,6 +190,7 @@ public:
     unsigned continued_libc_calls() const { return continued_calls; }
     unsigned verified_releases() const { return guarded_releases; }
     unsigned continued_shader_calls() const { return shader_calls; }
+    unsigned continued_platform_calls() const { return platform_calls; }
     unsigned created_pixel_shaders() const { return pixel_shaders; }
     unsigned continued_texture_calls() const { return texture_calls; }
     unsigned continued_texture_rows() const { return texture_rows; }

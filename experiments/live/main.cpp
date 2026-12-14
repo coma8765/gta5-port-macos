@@ -102,6 +102,7 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
               << R"(,"texture_source_released":)" << report.texture_source_released
               << R"(,"continued_libc_calls":)" << r.continued_libc_calls
               << R"(,"continued_shader_calls":)" << r.continued_shader_calls
+              << R"(,"continued_platform_calls":)" << r.continued_platform_calls
               << R"(,"created_pixel_shaders":)" << r.created_pixel_shaders
               << R"(,"continued_texture_calls":)" << r.continued_texture_calls
               << R"(,"continued_texture_rows":)" << r.continued_texture_rows

@@ -94,6 +94,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         result.continued_libc_calls = session.continued_libc_calls();
         result.verified_releases = session.verified_releases();
         result.continued_shader_calls = session.continued_shader_calls();
+        result.continued_platform_calls = session.continued_platform_calls();
         result.created_pixel_shaders = session.created_pixel_shaders();
         result.continued_texture_calls = session.continued_texture_calls();
         result.continued_texture_rows = session.continued_texture_rows();
