@@ -54,13 +54,14 @@ inline void test_stream_copy() {
     sentinel.fill(0xa5);
     engine->write(base, sentinel);
 
-    auto select = [&] { return stream_copy(site, exit, direct, *engine); };
+    MainCall::StreamLayout layout{storage, pool - storage};
+    auto select = [&] { return stream_copy(site, layout, exit, direct, *engine); };
     auto reject = [&] {
         if (select()) throw std::runtime_error("invalid stream copy accepted");
     };
     reject(); // CPU mapping alone is insufficient.
     engine->protect_data(base, size, 6);
-    if (stream_copy(site, exit, services::DirectMemory{}, *engine))
+    if (stream_copy(site, layout, exit, services::DirectMemory{}, *engine))
         throw std::runtime_error("unowned stream mapping");
     auto mutate = [&](uint64_t address, auto value, auto original) {
         put(address, value);
@@ -74,6 +75,19 @@ inline void test_stream_copy() {
     mutate(sp + 0x1c, 1u, 0u);
     mutate(site.options, base + 32, base);
     mutate(site.source, storage + 32, storage);
+    mutate(sp + 0x38, pool + 32, pool);
+    // Relocate the storage root independently of its pointer slot and pool.
+    constexpr uint64_t alternate = storage + 0x1000;
+    layout = {alternate, pool - alternate};
+    reject(); // The saved pool still matches, but the root does not.
+    put(site.source, alternate);
+    if (!select()) throw std::runtime_error("relocated stream layout rejected");
+    constexpr uint64_t high_root = UINT64_MAX - 0xfff;
+    put(site.source, high_root);
+    layout = {high_root, 0x1000 + pool};
+    reject(); // Wrapped offset would reproduce the original pool.
+    layout = {storage, pool - storage};
+    put(site.source, storage);
     mutate(head, uint64_t{0}, node);
     mutate(pool + 0x261950, 5u, 6u);
     mutate(pool + 0x261950, 301u, 6u);

@@ -102,6 +102,8 @@ struct MainCall {
     std::vector<PlatformCall> launch_calls{}, sampler_setup{}, sample_upload{}, decoded_upload{};
     std::vector<uint64_t> sampler_depths{}, update_sampler_depths{};
     std::vector<PlatformCall> update_buffers{};
+    struct StreamLayout { uint64_t root, pool_offset; };
+    StreamLayout stream_layout{};
     std::optional<PlatformCall> stream_upload{};
     uint64_t viewport_template{};
     uint64_t worker_lock_depth{};

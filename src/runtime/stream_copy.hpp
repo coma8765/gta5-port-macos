@@ -9,7 +9,8 @@
 namespace ps5::runtime {
 // The caller selects the exact memcpy return site. The profile pins the
 // stream mapping, its guest pointer slot and the root of the node pool.
-inline std::optional<PlatformCall> stream_copy(PlatformCall site, const cpu::Exit& exit,
+inline std::optional<PlatformCall> stream_copy(PlatformCall site, MainCall::StreamLayout layout,
+                                               const cpu::Exit& exit,
                                                const services::DirectMemory& direct, cpu::Engine& engine) {
     // The final 32 KiB of the aligned mapping are padding. Only the
     // 300 payloads, excluding link metadata, fit in the guest stream.
@@ -19,7 +20,8 @@ inline std::optional<PlatformCall> stream_copy(PlatformCall site, const cpu::Exi
     if (site.service != Service::copy || exit.reason != cpu::Reason::service ||
         !site.trap_pc || exit.trap_pc != site.trap_pc || r.rip != site.trap_pc + 1 ||
         sp != site.rsp || sp > UINT64_MAX - 0x68 || r.rbp != sp + 0x48 ||
-        !site.parent_return || !site.options || site.source < 0x2d77938 ||
+        !site.parent_return || !site.options || !site.source || !layout.root ||
+        layout.pool_offset > UINT64_MAX - layout.root ||
         !direct.mapped(site.output, site.length) || !engine.gpu_readable(site.output, site.length) ||
         !r.rdx || r.rdx > 0x2000 || r.rdx % 32 || r.rdx > site.length ||
         r.rdi < site.output || r.rdi - site.output > site.length - r.rdx ||
@@ -32,12 +34,13 @@ inline std::optional<PlatformCall> stream_copy(PlatformCall site, const cpu::Exi
     };
     auto word = [&](uint64_t address) { return read(address, uint64_t{}); };
     auto dword = [&](uint64_t address) { return read(address, uint32_t{}); };
-    const auto root = site.source - 0x2d77938 + 0x2272580;
-    const auto pool = root + 0x8a0080;
+    const auto pool = layout.root + layout.pool_offset;
+    // The allocation count is the final field read from the pool.
+    if (pool > UINT64_MAX - 0x261950 - 3) return {};
     const auto index = dword(sp + 0x18);
     const auto cursor = dword(sp + 0x1c);
     if (word(sp + 0x48) != sp + 0x68 || word(sp + 0x50) != site.parent_return ||
-        word(site.source) != root || word(sp + 0x38) != pool || word(site.options) != site.output ||
+        word(site.source) != layout.root || word(sp + 0x38) != pool || word(site.options) != site.output ||
         word(sp + 0x30) != site.output || word(sp + 0x60) != site.output ||
         !index || *index >= 53 || !cursor || dword(sp + 0x2c) != 32u ||
         r.rdi - site.output != uint64_t(*cursor) * 32 || word(sp + 0x20) != r.rdi ||

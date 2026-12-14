@@ -590,7 +590,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                        last_allocation.value_or(0), allocation_size, event.exit, ret, cancel, deadline);
             } else if (const auto& stream_site = main.stream_upload; stream_site && ret == stream_site->return_pc) {
                 if (!update_active || joined_workers != parked.size() || lookup != main.launch_calls.end()) return event;
-                next = stream_copy(*stream_site, event.exit, direct_memory, engine);
+                next = stream_copy(*stream_site, main.stream_layout, event.exit, direct_memory, engine);
             } else if (const auto& copy = main.continuation->buffer_copy; copy && ret == copy->return_pc) {
                 if (update_active) {
                     if (joined_workers != parked.size() || lookup != main.launch_calls.end()) return event;
