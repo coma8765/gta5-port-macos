@@ -81,7 +81,7 @@ enum class Mode {
     repeat_owner, repeat_length, wrong_repeat_output,
     first_surface_fill, second_surface_fill, wrong_surface_length,
     nested_surface_fill, surface_map, wrong_buffer_count, wrong_shader_thunk, wrong_fill_byte, wrong_callback_slot,
-    wrong_child_entry, wrong_fill_extent
+    wrong_child_entry, wrong_fill_extent, join, bad_join_stack
 };
 
 namespace submixer {
@@ -2254,6 +2254,9 @@ void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}, bool continue_libc = false,
                bool pinned_return = false) {
+    const bool bad_join_stack = mode == Mode::bad_join_stack;
+    const bool join = mode == Mode::join || bad_join_stack;
+    if (join) mode = Mode::surface_map; // Same prefix through both parked workers.
     const bool provide = mode != Mode::unresolved;
     const auto direct_calls = direct::returns(mode);
     const auto protection_calls = protection::returns(mode);
@@ -2319,7 +2322,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
         libc.exports.push_back({"fJnpuVVBbKk", loader::SymbolKind::function, direct::new_pc});
         libc.exports.push_back({"a-z7wxuYO2E", loader::SymbolKind::function, direct::release_pc});
         libc.exports.push_back({"gjLRZgfb3i0", loader::SymbolKind::function, direct::destroy_pc});
-        libc.exports.push_back({"tIhsqj0qsFE", loader::SymbolKind::function, direct::free_pc});
+        libc.exports.push_back({join ? "YvmY5Jf0VYU" : "tIhsqj0qsFE", loader::SymbolKind::function, direct::free_pc});
         libc.exports.push_back({"Y7aJ1uydPMo", loader::SymbolKind::function, direct::realloc_pc});
     }
     if (mode == Mode::surface_map || mode == Mode::wrong_child_entry) {
@@ -2710,6 +2713,14 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
         else --rejected.length;
         startup.main_call->calls.push_back(rejected);
     }
+    if (join) {
+        auto& entry = *startup.main_call;
+        const auto slot = std::ranges::find(entry.calls, direct::free_pc, &PlatformCall::trap_pc);
+        require(slot != entry.calls.end(), "missing join slot");
+        entry.join = PlatformCall{Service::thread_join, slot->trap_pc, slot->return_pc, slot->rsp, 0};
+        entry.calls.erase(slot, entry.calls.end());
+        entry.continuation = LibcContinuation{0x800000, 0x805000, 0x7ffec000, 0x7fff0000, direct::recycled};
+    }
     if (continue_libc) {
         auto& main = *startup.main_call;
         auto release = std::ranges::find(main.calls, direct::free_pc, &PlatformCall::trap_pc);
@@ -2725,6 +2736,25 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    if (join) {
+        // After _Launch the parent writes byte 16. Only the joined child may
+        // reach the write to byte 17 immediately following its _Release RET.
+        require((word(direct::parent_marker) & 0xffff) == 0x0101 &&
+                (word(direct::parent_marker + direct::output_stride) & 0xffff) == 0xa501,
+                "join did not resume exactly the selected worker");
+        const auto& r = result.exit.state;
+        if (bad_join_stack) {
+            require(result.exit.reason == cpu::Reason::fault && result.reason == "invalid_join_return" &&
+                    !result.continued_platform_calls && r.fs == direct::child_fs,
+                    "accepted wrong worker return stack");
+        } else {
+            require(result.exit.reason == cpu::Reason::stopped && result.reason == "main_returned" &&
+                    result.continued_platform_calls == 1 && r.rip == 0x80203f &&
+                    r.rsp == 0x7ffeffa0 && r.fs == fs && !r.rax,
+                    "join did not resume parent with success");
+        }
+        return result.dispatches;
+    }
     if (continue_libc) {
         require(result.execution_slices == (limits.upload_slices ? 2 : 1) &&
                 result.verified_releases == 1 && result.continued_libc_calls == (pinned_return ? 1u : 2u) &&
@@ -3199,6 +3229,28 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::wrong_child_entry);
         check(bytes, Mode::wrong_fill_extent);
         check(bytes, Mode::surface_map);
+
+        // Reuse the first free PLT slot after both _Launch handshakes.
+        // Keep the CALL and its relocation intact in this generated ELF.
+        auto joined = bytes;
+        constexpr std::string_view old_name = "tIhsqj0qsFE#D#E", new_name = "YvmY5Jf0VYU#D#E";
+        auto symbol = std::search(joined.begin(), joined.end(), old_name.begin(), old_name.end());
+        require(symbol != joined.end() && joined.at(0x39f0) == 0xe8, "missing generated join call");
+        std::copy(new_name.begin(), new_name.end(), symbol);
+        std::fill(joined.begin() + 0x39c5, joined.begin() + 0x39f0, 0x90);
+        const uint8_t args[]{
+            0x48, 0x8b, 0x3c, 0x25, 0xc0, 0x2e, 0x00, 0x62, // mov thread_output,%rdi
+            0x31, 0xf6,                                    // xor %esi,%esi
+            0xb8, 99, 0, 0, 0};                            // join must replace %eax
+        std::copy_n(args, sizeof(args), joined.begin() + 0x39c5);
+        const uint8_t finish[]{0x48, 0x83, 0xc4, 24, 0xc3}; // add $24,%rsp; ret
+        std::copy_n(finish, sizeof(finish), joined.begin() + 0x39f5);
+        check(joined, Mode::join);
+        // Pop the saved RSP and return to the correct sentinel, but consume
+        // an extra stack word. The parent must remain suspended.
+        const uint8_t wrong_ret[]{0x59, 0x31, 0xc0, 0xc2, 8, 0};
+        std::copy_n(wrong_ret, sizeof(wrong_ret), joined.begin() + 0x3949);
+        check(joined, Mode::bad_join_stack);
         const auto ticks = check(bytes, Mode::surface_map, {}, true);
         require(check(bytes, Mode::surface_map, {}, true, true) == ticks,
                 "pinned platform continuation changed guest execution");
