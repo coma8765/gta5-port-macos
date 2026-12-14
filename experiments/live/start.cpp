@@ -690,6 +690,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 }
                                 const auto copies = update_copy_sites(image.bias, main_sp);
                                 updates.insert(updates.end(), copies.begin(), copies.end());
+                                startup.main_call->stream_layout = {image.bias + 0x2272580, 0x8a0080};
                                 startup.main_call->stream_upload = PlatformCall{Service::copy, user_trap + 10,
                                     image.bias + 0x167f, main_sp - 0x4c8, services::DirectMemory::base + stream_offset,
                                     image.bias + 0x2d77938, stream_size, image.bias + 0x2d77638};
