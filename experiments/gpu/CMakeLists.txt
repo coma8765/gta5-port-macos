@@ -24,6 +24,10 @@ if(BUILD_TESTING)
     add_executable(gpu_test ../../tests/gpu/test.cpp)
     add_test(NAME gpu.miniatures COMMAND gpu_test)
     target_link_libraries(gpu_test PRIVATE ps5_gpu)
+
+    add_executable(gpu_buffer_view_test ../../tests/gpu/buffer_view.cpp)
+    target_link_libraries(gpu_buffer_view_test PRIVATE ps5_gpu)
+    add_test(NAME gpu.buffer_view COMMAND gpu_buffer_view_test)
     add_test(NAME gpu.c1 COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/gpu/c1.py" "$<TARGET_FILE:gpu_decode>")
     if(APPLE)
