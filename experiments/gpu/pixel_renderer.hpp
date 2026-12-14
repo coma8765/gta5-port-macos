@@ -1,0 +1,22 @@
+#pragma once
+#include "gpu/image_view.hpp"
+#include "gpu/raster.hpp"
+
+#include <memory>
+
+// One serial Metal session. The control vertex stage supplies normalized
+// UVs for a top-left triangle. Views borrow memory through draw completion.
+class PixelRenderer {
+    struct Resources;
+    std::unique_ptr<Resources> resources;
+
+public:
+    PixelRenderer();
+    ~PixelRenderer();
+    // On success replace out with the target readback, preserving row padding.
+    int draw(std::span<const ps5::gpu::Word> pixel_code, const ps5::gpu::ImageView& texture,
+             const ps5::gpu::ImageView& target, const ps5::gpu::RasterState& raster,
+             std::vector<uint8_t>& out);
+    unsigned pipelines() const;
+    unsigned translations() const;
+};
