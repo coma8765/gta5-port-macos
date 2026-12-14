@@ -1188,6 +1188,67 @@ void stack_buffer_copy(cpu::Engine& engine, const MappedBuffers& buffers, const 
           std::equal(data.begin(), data.end(), result.begin()), "checked stack buffer copy");
 }
 
+void heap_buffer_copy(cpu::Engine& engine, const MappedBuffers& buffers, const services::DirectMemory& direct) {
+    constexpr uint64_t sp = frame - 0x108, dst = services::DirectMemory::base, bytes = 1456;
+    services::Heap heap;
+    engine.map(services::Heap::base, 4096, 6);
+    const auto slot = heap.malloc(8), descriptor = heap.malloc(16), source = heap.malloc(bytes);
+    PlatformCall site{Service::copy, 0x4040, 0x800020, sp, 0, source, bytes, slot};
+    site.parent_return = 0x800030;
+    cpu::Exit exit{cpu::Reason::service, {.rip = site.trap_pc + 1, .rsp = sp, .rdi = dst,
+        .rsi = source, .rdx = bytes, .rbp = sp + 40}, {}, site.trap_pc};
+    auto store = [&](uint64_t address, uint64_t value) {
+        engine.write(address, std::bit_cast<std::array<uint8_t, 8>>(value));
+    };
+    const std::array<std::array<uint64_t, 2>, 8> fields{{
+        {sp + 8, descriptor}, {sp + 16, bytes << 32}, {sp + 24, source}, {sp + 32, descriptor},
+        {sp + 40, sp + 0x58}, {sp + 48, site.parent_return}, {slot, descriptor},
+        {descriptor, (0x1234ull << 48) | dst}}};
+    for (auto [address, value] : fields) store(address, value);
+    std::array<uint8_t, bytes> data{};
+    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i + 1);
+    engine.write(source, data);
+    std::array<uint8_t, bytes + 1> sentinel{}, result{};
+    sentinel.fill(0xa5);
+    engine.write(dst, sentinel);
+    auto select = [&] { return buffers.copy(site, exit, heap, direct, engine, true); };
+    for (auto [address, value] : fields) {
+        store(address, value ^ (address == sp + 16 ? 1ull << 32 : 1ull));
+        check(!select(), "changed heap update field");
+        store(address, value);
+    }
+    store(descriptor + 8, dst);
+    store(sp + 8, descriptor + 8);
+    store(sp + 32, descriptor + 8);
+    check(!select(), "substituted heap update descriptor");
+    store(sp + 8, descriptor);
+    store(sp + 32, descriptor);
+    exit.state.rdx = bytes - 16;
+    store(sp + 16, exit.state.rdx << 32);
+    check(!select(), "short heap update length");
+    store(sp + 16, bytes << 32);
+    exit.state.rdx = bytes | (1ull << 32);
+    check(!select(), "truncated heap update length");
+    exit.state.rdx = bytes;
+    ++site.source;
+    check(!select(), "wrong heap update profile source");
+    --site.source;
+    exit.state.rsi = site.source = source + 1;
+    store(sp + 24, site.source);
+    check(!select(), "short heap update source");
+    exit.state.rsi = site.source = source;
+    store(sp + 24, source);
+    auto& memory = engine.memory();
+    check(memory.read(dst, result) == cpu::CopyResult::ok && result == sentinel, "rejected heap update wrote bytes");
+    const auto copy = select().value();
+    check(copy.output == dst && copy.source == source && copy.length == bytes &&
+          services::guest_memcpy(memory, copy.output, copy.source, copy.length) == dst &&
+          memory.read(dst, result) == cpu::CopyResult::ok && result.back() == sentinel.back() &&
+          std::equal(data.begin(), data.end(), result.begin()), "checked heap buffer copy");
+    heap.free(slot);
+    check(!select(), "released heap descriptor slot");
+}
+
 void standalone_mapping(uint64_t variant) {
     MainCall main{};
     main.texture = texture_sites(0x800000, frame);
@@ -1264,6 +1325,7 @@ void standalone_mapping(uint64_t variant) {
         heap.free(src);
         check(!accepts(), "stale buffer source");
         stack_buffer_copy(*engine, buffers, direct);
+        heap_buffer_copy(*engine, buffers, direct);
     }
     check(!upload.active() && direct.mapped(services::DirectMemory::base, args.rdi), "mapping lifetime");
 }
