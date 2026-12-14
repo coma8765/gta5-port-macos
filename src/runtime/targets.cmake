@@ -15,6 +15,27 @@ if(APPLE)
 endif()
 
 if(TARGET ps5_cpu)
+    target_sources(ps5_runtime PRIVATE src/services/vorbis.cpp)
+    set(PS5_STB_VORBIS_FILE "" CACHE FILEPATH "Optional local copy of the pinned stb_vorbis.c")
+    if(PS5_STB_VORBIS_FILE)
+        # https://raw.githubusercontent.com/nothings/stb/21866938dc8288aec83f31bb02e655a0d3847cd7/stb_vorbis.c
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PS5_STB_VORBIS_FILE}")
+        file(READ "${PS5_STB_VORBIS_FILE}" vorbis_source)
+        string(SHA256 vorbis_hash "${vorbis_source}")
+        if(NOT vorbis_hash STREQUAL "97a8febc738e6a29fafc8d8bc557c7f17ad3db7ba6544485f59395cc6008b764")
+            message(FATAL_ERROR "PS5_STB_VORBIS_FILE does not match pinned stb revision 21866938")
+        endif()
+        # Keep the API private to the adapter's anonymous namespace. The
+        # decoder rebuilds its CRC table on every open, so isolate threads.
+        string(REPLACE "extern \"C\" {" "extern \"C++\" {" vorbis_source "${vorbis_source}")
+        string(REPLACE "static uint32 crc_table[256]" "static thread_local uint32 crc_table[256]"
+               vorbis_source "${vorbis_source}")
+        set(vorbis_include "${CMAKE_CURRENT_BINARY_DIR}/ps5_stb_vorbis.inc")
+        file(CONFIGURE OUTPUT "${vorbis_include}" CONTENT "@vorbis_source@" @ONLY)
+        unset(vorbis_source)
+        set_property(SOURCE src/services/vorbis.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+                     "PS5_STB_VORBIS_INCLUDE=\"${vorbis_include}\"")
+    endif()
     target_sources(ps5_runtime PRIVATE src/runtime/bounded.cpp src/runtime/session.cpp src/services/read.cpp
         src/services/init_env.cpp src/services/atexit.cpp src/services/constructors.cpp
         src/runtime/dt_init.cpp)
@@ -56,6 +77,22 @@ if(BUILD_TESTING)
     set(callable_test "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/integration/callable.py" "$<TARGET_FILE:ps5run>" "${FIXTURE_LLVM}")
     if(TARGET ps5_cpu)
+        add_executable(vorbis_test tests/services/vorbis.cpp)
+        target_link_libraries(vorbis_test PRIVATE ps5_runtime)
+        if(PS5_STB_VORBIS_FILE)
+            find_program(PS5_FFMPEG ffmpeg)
+        endif()
+        if(PS5_STB_VORBIS_FILE AND PS5_FFMPEG)
+            set(tone "${CMAKE_CURRENT_BINARY_DIR}/ps5-tone.ogg")
+            add_test(NAME services.vorbis.tone COMMAND "${PS5_FFMPEG}" -v error -nostdin -y
+                -f lavfi -i sine=frequency=440:sample_rate=48000:duration=0.256
+                -ac 2 -c:a vorbis -strict experimental "${tone}")
+            set_tests_properties(services.vorbis.tone PROPERTIES FIXTURES_SETUP vorbis_tone TIMEOUT 10)
+            add_test(NAME services.vorbis COMMAND vorbis_test "${tone}")
+            set_tests_properties(services.vorbis PROPERTIES FIXTURES_REQUIRED vorbis_tone)
+        else()
+            add_test(NAME services.vorbis COMMAND vorbis_test)
+        endif()
         add_executable(bounded_test tests/runtime/bounded.cpp)
         target_link_libraries(bounded_test PRIVATE ps5_runtime ps5_loader)
         add_dependencies(bounded_test fixtures)
