@@ -363,6 +363,17 @@ def make_native(root, llvm, libc=False, constructors=False, intent=False, video=
             jne fail
             .org 0x1d0, 0x90
             call PadInitXXXXXXXX@PLT
+        .if {int(not pad)}
+            .org 0x1e0, 0x90
+        terminal_fill:
+            mov %rsp, %rdi
+            mov $7, %esi
+            mov $8, %edx
+            .org 0x1f0, 0x90
+            call FillServiceXXXX@PLT
+            add $8, %rsp
+            ret
+        .endif
         .if {int(pad)}
             test %eax, %eax
             jne fail
