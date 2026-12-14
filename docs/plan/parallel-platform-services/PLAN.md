@@ -17,7 +17,23 @@ Master at `d0a5811` contains the application services, upload checks and #42 win
 | AppKit launch with runtime `2381ca3` and CPU `ab6b0de` | All 97 tests passed again. The app acknowledged cancellation during qualification, restarted and reached 948 main-service returns. The indirect allocation returned. The decoder then requested a resize of an existing buffer to 16,384 bytes. The worker reported an unverified service boundary after 61,739 dispatches in 4.769 seconds. |
 | Runtime `7b01392` and CPU `ab6b0de` | All 97 Release tests passed with the resize checks. One worker failed qualification before dispatch. The qualified CLI retry and AppKit restart hit the deadline after 933 main services at 59,830 and 52,321 dispatches respectively. Both preserved the source digest. The guest resize return remains unverified. |
 
-**Next experiment** — Profile the second resource decode under the same five-second limit. Compare dispatches and guest progress at the checked reader release, pixel release and decoder entry under matched conditions. Reproduce the hot instruction sequence in a generated test before changing CPU behavior. Recheck the observed resize and subsequent guest operation after qualification.
+### Resource decode profile
+
+The integrated baseline at `1a47f36` returned from the 16 KiB resize and requested 32 KiB at the same call site. Temporary local instrumentation sampled every eighth dispatch and each service trap. The main concentration of samples was a forward byte-copy loop during inflation. The table compares two completed profiles, measured from the start of the five-second budget. Other attempts timed out in this phase, including one with the optimization.
+
+| Guest phase | Baseline | [CPU #50](https://github.com/coma8765/gta5-port-macos/pull/50) with [runtime #51](https://github.com/coma8765/gta5-port-macos/pull/51) through `c704b30` |
+| --- | ---: | ---: |
+| Source release after first texture | 2.315 s | 2.214 s |
+| Later inflate phase, between the samples at 933 and 934 main returns | 2.287 s | 1.093 s |
+| Dispatches at the 16 KiB resize request | 61,739 | 38,418 |
+
+The CPU path recognizes immutable instructions, checks data spans and reproduces forward overlap. The launch schedule uses existing single-context batches earlier. Both changes contributed to the integrated comparison. For a controlled CPU comparison, build Release with #50 and run `build/vector_test --bench-copy` alone. Five alternating pairs of 4,227,072-byte generated workloads produced median times of 613.56 ms scalar and 38.40 ms batched. The recorded registers and final memory matched across 3,874 dispatches per run. This measurement applies only to that copy loop.
+
+The instrumented launch continued through the growing buffer to a code-length table fill. With instrumentation removed, runtime `3d0d556` and CPU `21701b8` then completed those fills and reached another 512 KiB direct allocation request in 39,796 dispatches and 3.766 seconds. The source digest matched.
+
+[Repeated texture support in #52](https://github.com/coma8765/gta5-port-macos/pull/52) reuses the direct memory model. The first two attempts at `52be6f7` reached the deadline during decoding. With user-initiated scheduling active at `ef0c860`, a qualified run confirmed the second upload. The guest returned from all 256 row copies and freed the source after verification. The next request used the same allocator callback with a different size. This run took 3.751 seconds and 40,320 dispatches. Host load varies, so this does not establish the scheduling change as the cause.
+
+At `4a7d8e1` the registered callback accepted a variable request after checking its saved size and load chain. The CLI hit the earlier deadline. The integrated AppKit run at `6e056aa` acknowledged cancellation during qualification and restarted. It completed **four verified texture uploads** including 1,792 rows across the three subsequent textures. The guest reached the PNG Paeth filter before the deadline, after 53,252 dispatches and 4,105 main returns. The source digest matched. All 97 CPU-enabled tests passed. The separate CPU-disabled run passed 30 tests.
 
 These attempts reported `not_reached` for graphics and produced no submission file. Retain the five-second and 65,536-dispatch safeguards. Continue from the latest qualified operation. Capture only checked guest submissions and wait for an observed controller read before connecting the focused keyboard to that call.
 

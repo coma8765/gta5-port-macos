@@ -4,9 +4,9 @@ Build one macOS runtime for multiple PS5 games. ANIMAL WELL is the first private
 
 **Current milestone** — Master at `d0a5811` includes #41 and #42. A qualified private run of the upload profile verified 540 rows at an 832-pixel pitch, including all padding, in 56,336 dispatches. The guest had registered two video buffers but had yet to submit a frame.
 
-**Integrated branch evidence** — [Automatic launch](../parallel-platform-services/PLAN.md) from AppKit confirmed cancellation during qualification and a fresh launch. The best run released the texture source, continued through a later indirect allocation and stopped at a decoder buffer resize. The new resize checks pass generated tests. Both latest qualified runs reached the deadline earlier during decoding. No game frame or guest input sample has been observed.
+**Integrated branch evidence** — [Automatic launch](../parallel-platform-services/PLAN.md) from AppKit confirmed cancellation during qualification and a fresh launch. [Decoder profiling](../parallel-platform-services/PLAN.md#resource-decode-profile) showed that the guest spends much of the next resource decode copying overlapping byte ranges. The optimized CPU and runtime passed the resize and code-length table fills. The app confirmed four uploads and reached another PNG filter loop. No game frame or guest input sample has been observed.
 
-**Next action** — Profile the decoder under the existing safeguards and verify the resize return. Defer GPU translation and controller sampling until the guest reaches those operations.
+**Next action** — Measure the remaining cost of guest PNG filtering and verify the next guest operation after the fourth upload. Continue to the first submission, fault or budget stop.
 
 ### Parallel workstreams
 
