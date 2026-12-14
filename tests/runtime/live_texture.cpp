@@ -28,7 +28,7 @@ void dcb_profile() {
     constexpr uint64_t bias = 0x400000;
     engine->map(bias + 0x1d000, 0x1000, 1);
     engine->map(bias + 0x22000, 0x1000, 1);
-    engine->map(bias + 0x26000, 0x1000, 1);
+    engine->map(bias + 0x26f000, 0x1000, 1);
     auto rel32 = [&](uint64_t end, uint64_t target) {
         engine->write(bias + end - 4, std::bit_cast<std::array<uint8_t, 4>>(uint32_t(target - end)));
     };
