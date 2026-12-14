@@ -6,6 +6,7 @@
 #include "agc_indirect.hpp"
 #include "agc_prim.hpp"
 #include "agc_pixel.hpp"
+#include "agc_prim_tail.hpp"
 #include "post_pixel.hpp"
 #include "static_guard.hpp"
 #include "random.hpp"
@@ -1620,6 +1621,7 @@ int main(int argc, char** argv) try {
     test_agc_indirect();
     test_agc_prim();
     test_agc_pixel();
+    test_agc_prim_tail();
     test_agc_direct();
     test_agc_payload();
     test_agc_event();

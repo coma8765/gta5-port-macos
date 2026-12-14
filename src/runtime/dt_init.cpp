@@ -18,6 +18,7 @@
 #include "runtime/agc_indirect.hpp"
 #include "runtime/agc_prim.hpp"
 #include "runtime/agc_pixel.hpp"
+#include "runtime/agc_prim_tail.hpp"
 #include "runtime/agc_direct.hpp"
 #include "runtime/agc_payload.hpp"
 #include "runtime/agc_interpolant.hpp"
@@ -150,6 +151,11 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
     } else if (queue && (queue->service == Service::prim || queue->service == Service::interpolant)) {
         // These checked shader wrappers use a conditional tail branch to the PLT.
         const bool prim = queue->service == Service::prim;
+        if (prim && queue->length) {
+            if (plt != queue->length || plt < init.text_begin || plt > init.text_end - 0x78 ||
+                !valid_prim_tail(engine, plt, queue->options - 0x70, queue->options)) return false;
+            plt = queue->options;
+        }
         const auto branch = plt + (prim ? 30 : 39);
         if (plt != queue->options || plt < init.text_begin || branch < plt ||
             branch > init.text_end - (prim ? 7 : 22)) return false;
@@ -429,6 +435,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t compute_parent{}, compute_cursor{};
     uint64_t direct_packet{}, direct_outer{};
     uint32_t direct_offset{};
+    size_t prim_index{};
+    uint64_t prim_pair{};
     PixelRebind rebind;
     ShaderBind primitive_bind{2}, pixel_bind{1};
     auto sample = main.sample_upload.begin();
@@ -452,7 +460,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     auto site = main.calls.begin();
     for (;;) {
         std::optional<PlatformCall> next;
-        bool frame_step = false, gain_step = false, rebind_step = false;
+        bool frame_step = false, gain_step = false, rebind_step = false, prim_step = false;
         bool decoded_step = false, texture = false, shader_step = false, launch_step = false, sampler_step = false, sample_step = false;
         if (site == main.calls.end()) {
             if (!main.continuation) break;
@@ -680,6 +688,17 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     r.rdi - next->source >= next->length || stack_word(engine, r.rsp + 24) != r.rdi ||
                     stack_word(engine, r.rsi) != 0x3000000400000010ull) return event;
                 next->source = r.rdi;
+            } else if (update_active && main.prim_update.size() == 4 && joined_workers == parked.size() &&
+                       lookup == main.launch_calls.end() && (prim_index || ret == main.prim_update.front().return_pc)) {
+                const auto& op = main.prim_update[prim_index];
+                const auto sp = main.prim_update.front().rsp;
+                if (ret != op.return_pc || event.exit.state.rsp != op.rsp || !op.callers ||
+                    !op.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
+                    stack_word(engine, sp + 0x1a8) != sp + 0x1f8 || stack_word(engine, sp + 0x200) != main.context_return ||
+                    command_buffer != main.prim_update.front().output || stack_word(engine, sp + 0x1d0) != command_buffer)
+                    return event;
+                next = op;
+                prim_step = true;
             } else if (auto bind = std::ranges::find_if(main.rebind_calls, [&](const auto& site) {
                            return site.return_pc == ret && site.rsp == event.exit.state.rsp && site.callers &&
                                   site.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); });
@@ -773,6 +792,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         const auto& call = next ? *next : *site++;
         if (compute_next != Service::sh_upload && compute_next != call.service) return event;
         if (rebind.pending() && !rebind_step) return event;
+        if (prim_index && !prim_step) return event;
+        if (update_active && config.pending && call.service != Service::uc_add) return event;
         if (direct_outer && (frame_step || call.service != Service::payload)) return event;
 
         if (!returned_user_service) throw std::runtime_error("invalid_platform_setup");
@@ -1668,15 +1689,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::prim:
         case Service::interpolant: {
             const bool prim = call.service == Service::prim;
-            if ((!frame_step && !rebind_step) || !run(prim ? prim_binding : interpolant_binding, [&](const auto& args) {
+            if ((!frame_step && !rebind_step && !prim_step) || !run(prim ? prim_binding : interpolant_binding, [&](const auto& args) {
                 const auto shader = primitive_bind.select(engine.memory(), shaders, call.source);
                 const bool pixel = !prim && call.length;
-                if (!agc.initialized() || args.rbp != args.rsp + (pixel ? 0x138 : 0x148))
+                if (prim_step && (call.output != command_buffer ||
+                    (!prim && (args.rcx != shader || args.r8 != args.rdx || args.r9 != 4)) ||
+                    stack_word(engine, command_buffer + 0x418) != (4ull << 32)))
+                    throw std::runtime_error("invalid_update_topology");
+                if (!agc.initialized() || args.rbp != args.rsp + (pixel ? (prim_step ? 0x38 : 0x138) : (prim_step ? 0x168 : 0x148)))
                     throw std::runtime_error("invalid_primitive_shader");
                 if (prim) {
-                    if (args.rcx != shader || args.rdi != args.rsp + 0x108 || args.rsi != args.rsp + 8)
+                    if (args.rcx != shader || args.rdi != args.rsp + (prim_step ? 0x120 : 0x108) || args.rsi != args.rsp + 8)
                         throw std::runtime_error("invalid_primitive_outputs");
-                    return agc_prim(engine, args);
+                    const auto result = agc_prim(engine, args);
+                    if (prim_step) prim_pair = stack_word(engine, args.rdi + 8);
+                    return result;
                 }
                 if (args.rsi != shader || args.rdx != stack_word(engine, call.output + 0xa8))
                     throw std::runtime_error("invalid_interpolant_shader");
@@ -1684,7 +1711,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (args.rdx != pixel_bind.select(engine.memory(), shaders, call.length) ||
                         args.rsi != stack_word(engine, call.output + 0x118))
                         throw std::runtime_error("invalid_pixel_shader");
-                    return agc_pixel(engine, args);
+                    return agc_pixel(engine, args, prim_step ? PixelFrame::update : PixelFrame::bind);
                 }
                 return agc_interpolant(engine, args);
             })) return event;
@@ -1715,7 +1742,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_context_caller");
                 const auto dst = list.table + list.count * 8;
                 const auto sp = call.rsp;
-                if (config_pair) {
+                if (prim_step) {
+                    if (call.output != 1 || !prim_pair || stack_word(engine, call.source) != prim_pair ||
+                        (add && stack_word(engine, dst) != prim_pair))
+                        throw std::runtime_error("invalid_primitive_pair");
+                } else if (config_pair) {
                     const auto state = stack_word(engine, sp + 0x1e0);
                     if (call.output != 1 || stack_word(engine, sp + 0x1a8) != sp + 0x1f8 ||
                         stack_word(engine, sp + 0x200) != main.context_return ||
@@ -1959,6 +1990,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 update_gain_sp = call.rsp;
             }
             if (rebind_step) rebind.advance();
+            if (prim_step && ++prim_index == main.prim_update.size()) {
+                prim_index = 0;
+                prim_pair = 0;
+            }
             if (frame_step) {
                 update_voice = update_gain_sp = 0;
                 ++platform_calls;
