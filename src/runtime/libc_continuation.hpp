@@ -164,7 +164,7 @@ inline void finish_continuation(const std::optional<PlatformCall>& next, bool la
                next->service == Service::register_owner || next->service == Service::embedded_shader ||
                next->service == Service::cx_add || next->service == Service::sh_add || next->service == Service::uc_add ||
                next->service == Service::pixel_direct || next->service == Service::payload ||
-               next->service == Service::interpolant || next->service == Service::sh_upload ||
+               next->service == Service::prim || next->service == Service::interpolant || next->service == Service::sh_upload ||
                next->service == Service::compute_list || next->service == Service::compute_dispatch ||
                next->service == Service::acquire || next->service == Service::scratch_patch ||
                next->service == Service::event_write || next->service == Service::scratch ||

@@ -105,7 +105,7 @@ struct MainCall {
     std::vector<uint64_t> sampler_depths{}, update_sampler_depths{};
     std::vector<PlatformCall> update_buffers{};
     std::optional<PlatformCall> stream_upload{};
-    std::vector<PlatformCall> rebind_calls{};
+    std::vector<PlatformCall> rebind_calls{}, prim_update{};
     uint64_t viewport_template{}, uc_template{};
     struct ContextPair { uint64_t id, wrapper, caller; bool byte; };
     std::vector<ContextPair> context_pairs{};

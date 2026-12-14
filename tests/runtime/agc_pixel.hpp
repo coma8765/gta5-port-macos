@@ -28,18 +28,19 @@ inline void test_agc_pixel() {
     expected.front() = 0xfeed;
     expected.back() = 0xbeef;
     put(dst - 4, expected);
-    auto verify = [&] {
+    auto verify = [&](uint64_t output) {
         std::array<uint8_t, sizeof(expected)> bytes{};
-        engine->read(dst - 4, bytes);
+        engine->read(output - 4, bytes);
         if (std::bit_cast<decltype(expected)>(bytes) != expected)
             throw std::runtime_error("wrong pixel interpolant output");
     };
-    auto reject = [&](const cpu::Registers& input, std::string_view reason) {
+    auto reject = [&](const cpu::Registers& input, std::string_view reason,
+                      runtime::PixelFrame frame = runtime::PixelFrame::bind) {
         try {
-            runtime::agc_pixel(*engine, input);
+            runtime::agc_pixel(*engine, input, frame);
         } catch (const std::runtime_error& e) {
             if (e.what() != reason) throw;
-            verify();
+            verify(dst);
             return;
         }
         throw std::runtime_error("invalid pixel mapping accepted");
@@ -47,6 +48,20 @@ inline void test_agc_pixel() {
     auto wrong = args;
     wrong.rbp += 16;
     reject(wrong, "invalid_interpolant_frame");
+    auto update = args;
+    update.rsp += 512;
+    update.rbp = update.rsp + 0x38;
+    update.rdi = update.rsp + 0x60;
+    put(update.rdi - 4, expected);
+    reject(update, "invalid_interpolant_frame");
+    reject(args, "invalid_interpolant_frame", runtime::PixelFrame::update);
+    wrong = update;
+    wrong.rdi = update.rsp + 8;
+    reject(wrong, "invalid_interpolant_frame", runtime::PixelFrame::update);
+    wrong = update;
+    wrong.rbp = update.rsp + 0x138;
+    reject(wrong, "invalid_interpolant_frame", runtime::PixelFrame::update);
+    verify(update.rdi);
     put(ps + 80, 33u);
     reject(args, "invalid_interpolant_semantics");
     put(ps + 80, 4u);
@@ -65,12 +80,15 @@ inline void test_agc_pixel() {
     }
     put(ps + 80, 0u);
     if (runtime::agc_pixel(*engine, args)) throw std::runtime_error("zero input mapping failed");
-    verify();
+    verify(dst);
     put(ps + 80, 4u);
     expected[2] = 0x200; // matched hardware slot zero and PS default
     expected[4] = 0x505; // flat
     expected[6] = 0x420; // custom
     expected[8] = 0x320; // missing semantic
     if (runtime::agc_pixel(*engine, args)) throw std::runtime_error("pixel mapping failed");
-    verify();
+    verify(dst);
+    if (runtime::agc_pixel(*engine, update, runtime::PixelFrame::update))
+        throw std::runtime_error("pixel update mapping failed");
+    verify(update.rdi);
 }

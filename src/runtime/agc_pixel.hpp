@@ -7,14 +7,18 @@
 #include <stdexcept>
 
 namespace ps5::runtime {
+enum class PixelFrame { bind, update };
+
 // dbOlWdppb4o is sceAgcCreateInterpolantMapping_10000. AnyPS5
 // 7251c7a862859da6026950850db2287ae027ba14, core/libs/SceShaders.hpp:53-89,
 // prx/libSceAgc/Shader/src/InterpolantMapping.cpp:51-55,68-124,183-185 and
 // ShaderUtils.cpp:131-176. The caller verifies both relocated shader images.
-inline uint64_t agc_pixel(cpu::Engine& engine, const cpu::Registers& args) {
+inline uint64_t agc_pixel(cpu::Engine& engine, const cpu::Registers& args, PixelFrame frame = PixelFrame::bind) {
     static_assert(std::endian::native == std::endian::little);
-    if ((args.rsp & 15) != 8 || args.rsp > UINT64_MAX - 0x138 ||
-        args.rbp != args.rsp + 0x138 || args.rdi != args.rsp + 8)
+    // The update wrapper writes the 256-byte array into its parent's frame.
+    const bool update = frame == PixelFrame::update;
+    if ((args.rsp & 15) != 8 || args.rsp > UINT64_MAX - (update ? 0x160 : 0x138) ||
+        args.rbp != args.rsp + (update ? 0x38 : 0x138) || args.rdi != args.rsp + (update ? 0x60 : 8))
         throw std::runtime_error("invalid_interpolant_frame");
     auto& memory = engine.memory();
     struct Semantics {
