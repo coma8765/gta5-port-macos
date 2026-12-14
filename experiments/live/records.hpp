@@ -40,6 +40,38 @@ inline PlatformCall decoder_fill_run(uint64_t bias, uint64_t frame) {
             frame - 8768, 15, 318, 138};
 }
 
+inline void append_save_lookup(std::vector<PlatformCall>& launch, uint64_t bias, uint64_t frame) {
+    const auto save = bias + 0x2d77670;
+    launch.push_back({Service::save_create, user_trap + 48, bias + 0x1dedd,
+                      frame - 584, save + 120, save + 40});
+    launch.push_back({Service::format, user_trap + 50, bias + 0x1dc88,
+                      frame - 264, frame - 80, bias + 0x21f12d7, 64, save + 120});
+    launch.push_back({Service::save_stat, user_trap + 52, bias + 0x1e2a0,
+                      frame - 232, frame - 200, frame - 80});
+}
+
+inline std::array<PlatformCall, 2> state_copy_sites(uint64_t bias, uint64_t frame) {
+    // The guest builds both records in the parent stack frame after the joins.
+    return {{
+        {Service::copy, user_trap + 10, bias + 0x119fe9, frame - 35336,
+         application_storage + 603752, frame - 35072, 35158},
+        {Service::copy, user_trap + 10, bias + 0x11a83e, frame - 195144,
+         application_storage + 1048, frame - 195112, 159760},
+    }};
+}
+
+inline PlatformCall nested_gain_site(uint64_t bias, uint64_t frame) {
+    const auto rsp = frame - 0x8aa8;
+    return {Service::sampler_gain, user_trap + 30, bias + 0x184be, rsp, rsp + 32,
+            bias + 0x1794a, 1};
+}
+
+inline PlatformCall nested_mixer_site(uint64_t bias, uint64_t frame) {
+    const auto rsp = frame - 0x8a68;
+    return {Service::mixer_gain, user_trap + 30, bias + 0x184be, rsp, rsp + 32,
+            bias + 0x17aef, 1};
+}
+
 inline TextureSites texture_sites(uint64_t bias, uint64_t frame) {
     return {
         {Service::direct_allocate, user_trap + 76, bias + 0x1a105, frame - 360, frame - 280, 65536, texture_size},

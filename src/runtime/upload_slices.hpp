@@ -10,7 +10,7 @@ struct UploadSlices {
     static constexpr unsigned cap = 8;
     unsigned dispatches{};
     std::chrono::milliseconds timeout{};
-    unsigned count{1}, start_tick{}, releases{}, joins{}, last_tick{};
+    unsigned count{1}, start_tick{}, releases{}, joins{}, last_tick{}, state_clears{};
 
     // An upload earns at most one renewal. Keep unused renewals for
     // later verified progress instead of burning a slice on every row set.
@@ -26,9 +26,18 @@ struct UploadSlices {
         progress(releases, elapsed, cancel, max_ticks, deadline, now);
     }
 
+    // The parent finishes clearing its state after all workers return.
+    // Spend at most one unused upload renewal before the next guest loop.
+    void state_cleared(unsigned elapsed, std::stop_token cancel, unsigned& max_ticks,
+                       Clock::time_point& deadline, Clock::time_point now = Clock::now()) {
+        if (joins != 16 || state_clears) return;
+        progress(state_clears, elapsed, cancel, max_ticks, deadline, now, true);
+    }
+
 private:
     void progress(unsigned& counter, unsigned elapsed, std::stop_token cancel,
-                  unsigned& max_ticks, Clock::time_point& deadline, Clock::time_point now) {
+                  unsigned& max_ticks, Clock::time_point& deadline, Clock::time_point now,
+                  bool state_clear = false) {
         if (!dispatches || dispatches > 65536 || timeout <= std::chrono::milliseconds::zero() ||
             timeout > std::chrono::seconds(5) || count >= cap ||
             elapsed <= last_tick || elapsed > max_ticks || elapsed > count * dispatches ||
@@ -36,7 +45,7 @@ private:
         last_tick = elapsed;
         ++counter;
         if (releases < count) return;
-        if (count > 1 && 2 * (elapsed - start_tick) < dispatches && deadline - now > timeout / 2) return;
+        if (!state_clear && count > 1 && 2 * (elapsed - start_tick) < dispatches && deadline - now > timeout / 2) return;
         ++count;
         start_tick = elapsed;
         max_ticks = elapsed + dispatches;

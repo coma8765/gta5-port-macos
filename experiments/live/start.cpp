@@ -464,21 +464,38 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     standalone_sites(image.bias, inner_frame),
                                     standalone_sites(image.bias, inner_frame - 16),
                                     direct_sites(image.bias, inner_frame)};
-                                const auto save = image.bias + 0x2d77670;
-                                const auto lookup = inner_frame + 96;
-                                startup.main_call->launch_calls = {
-                                    {Service::save_create, user_trap + 48, image.bias + 0x1dedd,
-                                     lookup - 584, save + 120, save + 40},
-                                    {Service::format, user_trap + 50, image.bias + 0x1dc88,
-                                     lookup - 264, lookup - 80, image.bias + 0x21f12d7, 64, save + 120},
-                                    {Service::save_stat, user_trap + 52, image.bias + 0x1e2a0,
-                                     lookup - 232, lookup - 200, lookup - 80},
-                                    {Service::language, activate(Through::launch, 0x22529b0, "fZo48un7LK4#J#K"),
-                                     image.bias + 0x1e5f4, inner_frame + 24, inner_frame + 52},
-                                    {Service::copy, user_trap + 10, image.bias + 0x16121c, inner_frame + 104,
-                                     application_storage + 0x75448, inner_frame + 300, 36},
-                                    {Service::bulk_zero, service_base + 2, image.bias + 0x1186b3, inner_frame - 440,
-                                     application_storage + 691648, 0, 1700688}};
+                                auto& launch = startup.main_call->launch_calls;
+                                append_save_lookup(launch, image.bias, inner_frame + 96);
+                                launch.push_back({Service::language, activate(Through::launch, 0x22529b0, "fZo48un7LK4#J#K"),
+                                                  image.bias + 0x1e5f4, inner_frame + 24, inner_frame + 52});
+                                launch.push_back({Service::copy, user_trap + 10, image.bias + 0x16121c, inner_frame + 104,
+                                                  application_storage + 0x75448, inner_frame + 300, 36});
+                                launch.push_back({Service::bulk_zero, service_base + 2, image.bias + 0x1186b3,
+                                                  inner_frame - 440, application_storage + 691648, 0, 1700688});
+                                const auto records = state_copy_sites(image.bias, inner_frame);
+                                launch.insert(launch.end(), records.begin(), records.end());
+                                append_save_lookup(launch, image.bias, inner_frame - 195152);
+                                launch.push_back({Service::bulk_zero, service_base + 2, image.bias + 0x11d70c,
+                                                  records.back().rsp - 32, records.back().output, 0, records.back().length});
+                                launch.push_back({Service::copy, user_trap + 10, image.bias + 0x11d7de,
+                                                  records.back().rsp - 32, records.back().output + 159407,
+                                                  image.bias + 0x220b870, 200});
+                                launch.push_back({Service::pad_light_bar,
+                                                  activate(Through::launch, 0x22528f0, "RR4novUEENY#M#N"),
+                                                  image.bias + 0x19d08, inner_frame - 35400, inner_frame - 35388});
+                                launch.push_back({Service::hide_splash,
+                                                  activate(Through::launch, 0x22528a8, "Vo5V8KAwCmk#J#K"),
+                                                  image.bias + 0x18fb8, main_sp - 8, 0});
+                                const auto clock_trap = activate(Through::launch, 0x22528b0, "fgxnMeTNUtY#C#D");
+                                launch.push_back({Service::counter_read, clock_trap, image.bias + 0x18fbd, main_sp - 8, 0});
+                                startup.main_call->frame_calls = {
+                                    {Service::counter_read, clock_trap, image.bias + 0x18fde, main_sp - 8, 0},
+                                    {Service::pad_read, activate(Through::launch, 0x22528f8, "q1cHNfGycLI#M#N"),
+                                     image.bias + 0x19d91, main_sp - 56, image.bias + 0x2d74228, 0, 1},
+                                    {Service::pad_info, user_trap + 8, image.bias + 0x19da4,
+                                     main_sp - 56, image.bias + 0x2d7420c},
+                                    {Service::dialog_update, activate(Through::launch, 0x22528b8, "KK3Bdg1RWK0#P#Q"),
+                                     image.bias + 0x18fef, main_sp - 8, 0}};
                                 if (services::vorbis_available()) {
                                     // The one-shot caller obtains the complete interleaved stream,
                                     // queries the error and closes the decoder without another read.
@@ -565,6 +582,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->post_join_gain = PlatformCall{Service::sampler_gain,
                                     user_trap + 30, image.bias + 0x184be, inner_frame - 136,
                                     inner_frame - 104, image.bias + 0x1794a, 1};
+                                startup.main_call->nested_gain = nested_gain_site(image.bias, inner_frame);
+                                startup.main_call->nested_mixer = nested_mixer_site(image.bias, inner_frame);
                                 startup.main_call->mixer_gain = PlatformCall{Service::mixer_gain,
                                     user_trap + 30, image.bias + 0x184be, inner_frame - 88,
                                     inner_frame - 56, image.bias + 0x17aef, 1};

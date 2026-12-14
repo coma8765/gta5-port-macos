@@ -1,5 +1,6 @@
 #include "live.hpp"
 #include "profile.hpp"
+#include <algorithm>
 #include <iostream>
 
 using namespace ps5::runtime;
@@ -44,6 +45,44 @@ void upload_slices() {
         staged.joined(2, 15, {}, limit, until, start + 8s);
         if (staged.count != 3 || limit != 16 || until != start + 9s)
             throw std::logic_error("join exceeded verified upload allowance");
+    }
+    {
+        UploadSlices state{100, 5s};
+        auto until = start + 5s;
+        unsigned limit = 100;
+        for (unsigned i = 1; i <= 3; ++i)
+            state.released(i, i, {}, limit, until, start + 1s);
+        for (unsigned i = 1; i < 16; ++i)
+            state.joined(i, i + 3, {}, limit, until, start + 2s);
+        state.state_cleared(19, {}, limit, until, start + 2s);
+        state.joined(16, 20, {}, limit, until, start + 2s);
+        state.state_cleared(20, {}, limit, until, start + 2s);
+        state.state_cleared(21, stop.get_token(), limit, until, start + 2s);
+        state.state_cleared(21, {}, limit, until, start + 6s);
+        state.state_cleared(102, {}, limit, until, start + 2s);
+        if (state.count != 2 || limit != 101 || until != start + 6s)
+            throw std::logic_error("early or interrupted state renewal");
+        state.state_cleared(21, {}, limit, until, start + 2s);
+        state.state_cleared(80, {}, limit, until, start + 5s);
+        if (state.count != 3 || limit != 121 || until != start + 7s)
+            throw std::logic_error("missing or repeated state renewal");
+    }
+    for (unsigned credits : {1u, UploadSlices::cap}) {
+        UploadSlices state{100, 5s};
+        auto until = start + 5s;
+        unsigned limit = 100;
+        for (unsigned i = 1; i <= credits; ++i)
+            state.released(i, i, {}, limit, until, start + 1s);
+        for (unsigned i = 1; i <= 16; ++i) {
+            const auto tick = credits > 1 && i > 10 ? 1 + (i - 10) * 50 : i + credits;
+            state.joined(i, tick, {}, limit, until, start + 2s);
+        }
+        const auto previous = state;
+        state.state_cleared(state.last_tick + 1, {}, limit, until, start + 3s);
+        if (previous.joins != 16 || previous.count != (credits == 1 ? 2 : UploadSlices::cap) ||
+            state.count != previous.count || limit != previous.start_tick + 100 ||
+            until != start + (credits == 1 ? 6s : 7s))
+            throw std::logic_error("state clear exceeded upload allowance or slice cap");
     }
     const auto last = deadline;
     const auto ticks = end;
@@ -109,6 +148,10 @@ int main() {
     using namespace live_profile;
     // Launch shares one mode across imports. The activation key is
     // (mode, NID), so distinct modules cannot make it ambiguous.
+    const auto splash = std::ranges::find(adapters, std::string_view{"Vo5V8KAwCmk"}, &Adapter::nid);
+    if (splash == adapters.end() || splash->since != Through::launch ||
+        splash->module != "libSceSystemService" || splash->matches != ps5::services::hide_splash_binding)
+        return 1;
     auto bad = adapters;
     bad.back().module = "other";
     bad.back().nid = bad[bad.size() - 2].nid;
