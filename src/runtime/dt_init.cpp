@@ -1335,7 +1335,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 ++sample_index;
             }
             ++platform_calls;
-        } else finish_continuation(next, launch_step, lookup, platform_calls, continued_calls);
+        } else {
+            finish_continuation(next, launch_step, lookup, platform_calls, continued_calls);
+            // Only the pinned launch call after the parent's checked RET qualifies.
+            if (launch_step && call.service == Service::bulk_zero && active_fs == caller.fs &&
+                joined_workers == parked.size())
+                slices.state_cleared(elapsed, cancel, max_ticks, deadline);
+        }
         // The pinned first upload checks all rows before free. Subsequent
         // uploads pass TextureUpload's comparison and release state machine.
         // In both cases the guest RET and caller frame have been checked.
