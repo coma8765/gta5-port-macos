@@ -74,4 +74,35 @@ inline void test_agc_topology() {
         if (inner()) throw std::runtime_error("changed nested topology accepted");
         engine->write(address, byte);
     }
+
+    // The direct target caller uses one fewer frame. Both saved storage
+    // pointers and the target must agree with the nested surface.
+    constexpr runtime::NestedSurface target{sp + 0xd0, bias + 0x261d85, bias + 0x262322,
+                                            0x200000, state};
+    constexpr uint64_t resume = bias + 0x261d9f;
+    store(sp + 0x1a8, sp + 0x1c8);
+    store(sp + 0x1b0, bias + 0x1c85f);
+    store(sp + 0x1b8, state);
+    store(sp + 0x1c0, dcb);
+    store(sp + 0x1c8, sp + 0x1f8);
+    store(sp + 0x1d0, resume);
+    store(sp + 0x1dc, 0x25u);
+    store(sp + 0x1e0, target.target);
+    store(sp + 0x1e8, state);
+    store(sp + 0x1f8, sp + 0x268);
+    store(sp + 0x200, target.parent_resume);
+    auto direct = [&] { return runtime::valid_target_topology(*engine, sp, dcb, bias, target); };
+    if (!direct() || inner() || valid()) throw std::runtime_error("direct target topology rejected");
+    for (auto address : {sp + 0x1a8, sp + 0x1b0, sp + 0x1b8, sp + 0x1c0, sp + 0x1c8, sp + 0x1d0,
+                         sp + 0x1dc, sp + 0x1e0, sp + 0x1e8, sp + 0x1f8, sp + 0x200, dcb + 0x41c}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        store(address, uint8_t(byte[0] ^ 1));
+        if (direct()) throw std::runtime_error("changed direct target state accepted");
+        engine->write(address, byte);
+    }
+    if (runtime::valid_target_topology(*engine, sp, dcb, bias, surface) ||
+        runtime::valid_target_topology(*engine, sp, dcb + 8, bias, target) ||
+        runtime::valid_target_topology(*engine, UINT64_MAX - 0x267, dcb, bias, target))
+        throw std::runtime_error("invalid direct target profile");
 }

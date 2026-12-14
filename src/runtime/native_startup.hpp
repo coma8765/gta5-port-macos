@@ -113,6 +113,7 @@ struct MainCall {
     StreamLayout stream_layout{};
     std::optional<PlatformCall> stream_upload{};
     std::vector<PlatformCall> rebind_calls{}, prim_update{}, topology_update{}, nested_prim{}, nested_topology{};
+    std::vector<PlatformCall> target_topology{};
     uint64_t topology_bias{};
     uint64_t viewport_template{}, uc_template{}, surface_template{};
     struct ContextPair { uint64_t id, wrapper, caller; bool byte; };
@@ -132,7 +133,7 @@ struct MainCall {
 };
 
 inline const std::vector<PlatformCall>* select_primitive_group(const MainCall& main, uint64_t sp) {
-    for (const auto* group : {&main.prim_update, &main.topology_update, &main.nested_prim, &main.nested_topology})
+    for (const auto* group : {&main.prim_update, &main.topology_update, &main.nested_prim, &main.nested_topology, &main.target_topology})
         if (group->size() == 4 && group->front().rsp == sp) return group;
     return nullptr;
 }

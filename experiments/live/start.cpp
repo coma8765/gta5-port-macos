@@ -663,8 +663,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 }
                                 startup.main_call->uc_template = image.bias + 0x226ee18;
                                 startup.main_call->topology_bias = image.bias;
-                                auto primitive_sites = [&](auto& group, uint64_t uc_sp, bool topology) {
-                                    append_prim_update(group, image.bias, uc_sp, topology);
+                                auto primitive_sites = [&](auto& group, uint64_t uc_sp, PrimitiveCaller caller) {
+                                    append_prim_update(group, image.bias, uc_sp, caller);
                                     for (bool add : {false, true}) {
                                         PlatformCall site{add ? Service::uc_add : Service::uc_copy,
                                             user_trap + (add ? 176 : 10), image.bias + (add ? 0x32622 : 0x32612),
@@ -674,10 +674,11 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                         updates.push_back(site);
                                     }
                                 };
-                                primitive_sites(startup.main_call->prim_update, main_sp - 0x6c8, false);
-                                primitive_sites(startup.main_call->topology_update, main_sp - 0x6a8, true);
-                                primitive_sites(startup.main_call->nested_prim, main_sp - 0x6f8, false);
-                                primitive_sites(startup.main_call->nested_topology, main_sp - 0x6d8, true);
+                                primitive_sites(startup.main_call->prim_update, main_sp - 0x6c8, PrimitiveCaller::state);
+                                primitive_sites(startup.main_call->topology_update, main_sp - 0x6a8, PrimitiveCaller::topology);
+                                primitive_sites(startup.main_call->nested_prim, main_sp - 0x6f8, PrimitiveCaller::state);
+                                primitive_sites(startup.main_call->nested_topology, main_sp - 0x6d8, PrimitiveCaller::topology);
+                                primitive_sites(startup.main_call->target_topology, main_sp - 0x698, PrimitiveCaller::target);
                                 startup.main_call->nested_context = {
                                     main_sp - 0x5b8, image.bias + 0x261d95, image.bias + 0x2d773b0};
                                 startup.main_call->context_return = image.bias + 0x261637;
