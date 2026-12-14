@@ -69,7 +69,7 @@ struct MainCall {
     std::optional<UserServiceCall> user_service{};
     std::vector<PlatformCall> calls{};
     std::optional<LibcContinuation> continuation{};
-    std::optional<TextureSites> texture{};
+    std::optional<TextureSites> texture{}, nested_texture{};
 };
 MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);
 

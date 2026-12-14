@@ -453,14 +453,16 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                             if (through > Through::outputs)
                                 records(calls, through, image.bias, inner_frame, activate);
                             if (through == Through::launch) {
+                                constexpr uint64_t nested_depth = 96;
                                 startup.main_call->texture = texture_sites(image.bias, inner_frame);
+                                startup.main_call->nested_texture = texture_sites(image.bias, inner_frame - nested_depth);
                                 startup.main_call->continuation = LibcContinuation{
                                     image.bias, image.bias + image.module.segments.back().vaddr,
                                     top - stack_size, startup.entry.rsp - 48, image_data,
                                     allocator_site(image.bias, inner_frame - 88, services::Heap::capacity),
                                     PlatformCall{Service::reallocate, user_trap + 110, image.bias + 0x192e3f,
                                                  inner_frame - 1992, 0, 0, 16384},
-                                    decoder_fill_run(image.bias, inner_frame), 96};
+                                    decoder_fill_run(image.bias, inner_frame), nested_depth};
                             }
                         }
                     }

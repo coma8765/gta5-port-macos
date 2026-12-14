@@ -248,7 +248,7 @@ void continuation() {
           release->return_pc == bias + 0x58dd && release->rsp == frame - 344, "allocation site");
 }
 
-void continued_upload() {
+void continued_upload(uint64_t depth) {
     auto engine = cpu::unicorn();
     auto& memory = engine->memory();
     engine->map(frame - 16384, 16384, 6);
@@ -256,7 +256,7 @@ void continued_upload() {
     services::Heap heap;
     services::DirectMemory direct;
     TextureUpload upload;
-    const auto sites = texture_sites(0x800000, frame);
+    const auto sites = texture_sites(0x800000, frame - depth);
     constexpr uint64_t size = 65536, bytes = 24;
     const auto source = heap.malloc(bytes);
     std::stop_source cancel;
@@ -270,12 +270,14 @@ void continued_upload() {
                                site.return_pc, cancel.get_token(), deadline);
     };
     auto returned = [&](const PlatformCall& call) { upload.returned(*engine, call, source, bytes); };
-    cpu::Registers args{.rdi = size, .rsi = size, .rdx = 12, .rcx = frame - 280};
+    cpu::Registers args{.rdi = size, .rsi = size, .rdx = 12, .rcx = frame - depth - 280};
     auto allocate = select(sites.allocate, args).value();
     check(allocate.length == size, "guest allocation size");
     direct.allocate(memory, size, size, 12, allocate.output);
     returned(allocate);
     check(!select(sites.allocate, args), "overlapping upload");
+    auto other = texture_sites(0x800000, depth ? frame : frame - 96);
+    check(!select(other.label), "changed upload frame");
     returned(select(sites.label).value());
     args = {.rsi = size, .r8 = size};
     check(!select(sites.map, args), "wrong allocation offset");
@@ -336,7 +338,7 @@ void continued_upload() {
     returned(release);
     check(!upload.active() && direct.mapped(base, size) && engine->gpu_readable(base, size),
           "texture lifetime");
-    check(!select(sites.allocate, {.rdi = size, .rsi = size, .rdx = 12, .rcx = frame - 280}),
+    check(!select(sites.allocate, {.rdi = size, .rsi = size, .rdx = 12, .rcx = frame - depth - 280}),
           "released source reused");
 }
 
@@ -411,7 +413,8 @@ int main() try {
     mapping();
     libc_calls();
     continuation();
-    continued_upload();
+    continued_upload(0);
+    continued_upload(96);
     upload();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;

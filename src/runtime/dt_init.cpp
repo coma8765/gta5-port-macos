@@ -312,6 +312,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::array<uint8_t, 64> formatted{};
     size_t formatted_length{};
     TextureUpload upload;
+    const TextureSites* sites = main.texture ? &*main.texture : nullptr;
     auto site = main.calls.begin();
     for (;;) {
         std::optional<PlatformCall> next;
@@ -329,7 +330,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             texture = main.texture && (upload.active() || ret == main.texture->allocate.return_pc);
             if (texture) {
                 if (!last_allocation || *last_allocation < main.continuation->temporary_begin) return event;
-                next = upload.dispatch(*main.texture, engine, heap, direct_memory,
+                // Pin one complete caller layout until its verified release.
+                if (!upload.active()) {
+                    sites = &*main.texture;
+                    if (main.nested_texture && event.exit.state.rsp == main.nested_texture->allocate.rsp)
+                        sites = &*main.nested_texture;
+                }
+                next = upload.dispatch(*sites, engine, heap, direct_memory,
                                        *last_allocation, allocation_size, event.exit, ret, cancel, deadline);
             } else {
                 next = next_libc_call(*main.continuation, heap, binding, event.exit, ret);
@@ -893,9 +900,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         // The pinned first upload checks all rows before free. Subsequent
         // uploads pass TextureUpload's comparison and release state machine.
         // In both cases the guest RET and caller frame have been checked.
-        if (call.service == Service::deallocate && main.texture && guarded_releases == 1 &&
-            (texture || call.before_free) && call.trap_pc == main.texture->release.trap_pc &&
-            call.return_pc == main.texture->release.return_pc && call.rsp == main.texture->release.rsp)
+        if (call.service == Service::deallocate && sites && guarded_releases == 1 &&
+            (texture || call.before_free) && call.trap_pc == sites->release.trap_pc &&
+            call.return_pc == sites->release.return_pc && call.rsp == sites->release.rsp)
             slices.released(1 + texture_uploads, elapsed, cancel, max_ticks, deadline);
         if (call.batch_after_return) {
             // A single runnable context needs no rotation during long guest
