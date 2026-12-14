@@ -105,7 +105,7 @@ void continuation() {
     records(calls, Through::launch, bias, frame, [](Through step, uint64_t, std::string_view) {
         return std::ranges::find(adapters, step, &Adapter::since)->trap;
     });
-    auto release = std::ranges::find(calls, verify_texture_release, &PlatformCall::before_free);
+    auto release = std::ranges::find(calls, &verify_texture_release, &PlatformCall::before_free);
     check(release != calls.end() && release->output == pixel_address &&
           release->service == Service::deallocate && release->trap_pc == free_trap &&
           release->return_pc == bias + 0x168995 && release->rsp == frame - 56, "release site");
