@@ -27,6 +27,7 @@
 #include "agc_tables.hpp"
 #include "agc_shaders.hpp"
 #include "stream_copy.hpp"
+#include "agc_copy_guard.hpp"
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
 #include "runtime/shader_upload.hpp"
@@ -1592,6 +1593,7 @@ int main(int argc, char** argv) try {
     test_agc_tables();
     test_agc_shaders();
     test_stream_copy();
+    test_agc_copy_guard();
     decoded_upload();
     layout();
     mapping();
