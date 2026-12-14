@@ -535,6 +535,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 decoded_step = true;
             } else if (main.join && ret == main.join->return_pc) {
                 next = *main.join;
+            } else if (main.pitch && joined_workers == parked.size() && ret == main.pitch->return_pc) {
+                const auto& r = event.exit.state;
+                next = *main.pitch;
+                if (r.rsp != next->rsp || r.rsi != next->output || !ngs2.sampler_ready(r.rdi) ||
+                    stack_word(engine, r.rsp + 24) != r.rdi) return event;
+                next->source = r.rdi;
+            } else if (main.master_gain && joined_workers == parked.size() && ret == main.master_gain->return_pc) {
+                const auto& r = event.exit.state;
+                next = *main.master_gain;
+                if (r.rsp != next->rsp || r.rsi != next->output || r.rdi < next->source ||
+                    r.rdi - next->source >= next->length || stack_word(engine, r.rsp + 24) != r.rdi ||
+                    stack_word(engine, r.rsi) != 0x3000000400000010ull) return event;
+                next->source = r.rdi;
             } else if (main.mixer_gain && joined_workers == parked.size() &&
                        ret == main.mixer_gain->return_pc && event.exit.state.rsp == main.mixer_gain->rsp &&
                        stack_word(engine, main.mixer_gain->rsp + 64) == main.mixer_gain->source) {
@@ -837,10 +850,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             ++looked_up;
             break;
+        case Service::sampler_pitch:
         case Service::voice_control:
             if (!run(services::ngs2_voice_control_binding, [&](const auto& args) {
                 if (args.rdi != call.source || args.rsi != call.output)
                     throw std::runtime_error("invalid_platform_call");
+                if (call.service == Service::sampler_pitch)
+                    return ngs2.sampler_pitch(engine.memory(), args.rdi, args.rsi);
                 if (sampler_step) return ngs2.sampler_control(engine.memory(), args.rdi, args.rsi);
                 return ngs2.voice_control(engine.memory(), args.rdi, args.rsi);
             })) return event;
@@ -1201,6 +1217,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return args.rax;
             })) return event;
             break;
+        case Service::powf:
+            if (!run(services::powf_binding, [&](const auto& args) {
+                const auto [base, exponent] = engine.scalar_args(event.thread);
+                engine.set_scalar_result(event.thread, services::guest_powf(base, exponent));
+                return args.rax;
+            })) return event;
+            break;
         case Service::fmodf:
             if (!run(services::fmodf_binding, [&](const auto& args) {
                 const auto [value, divisor] = engine.scalar_args(event.thread);
@@ -1290,8 +1313,6 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 ++sampler_index;
             }
             ++platform_calls;
-        } else if (call.service == Service::sampler_gain || call.service == Service::mixer_gain) {
-            ++platform_calls;
         } else if (decoded_step) {
             decoded.returned(call);
             ++platform_calls;
@@ -1314,10 +1335,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 ++sample_index;
             }
             ++platform_calls;
-        } else if (launch_step) {
-            ++lookup;
-            ++platform_calls;
-        } else if (next && call.service != Service::fill_run) ++continued_calls;
+        } else finish_continuation(next, launch_step, lookup, platform_calls, continued_calls);
         // The pinned first upload checks all rows before free. Subsequent
         // uploads pass TextureUpload's comparison and release state machine.
         // In both cases the guest RET and caller frame have been checked.

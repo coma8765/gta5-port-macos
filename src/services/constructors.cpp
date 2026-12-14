@@ -1,4 +1,5 @@
 #include "services/constructors.hpp"
+#include "services/scalar_math.hpp"
 
 #include <bit>
 #include <cmath>
@@ -37,13 +38,9 @@ void ConstructorServices::invoke(cpu::Engine& engine, unsigned thread, const loa
         throw std::runtime_error("invalid_constructor_trap");
 
     constexpr size_t capacity = 1024;
-    if (libc_function_binding(b, trap, "1D0H2KNjshE")) { // powf
+    if (powf_binding(b, trap)) {
         auto [base, exponent] = engine.scalar_args(thread);
-        if (!std::isfinite(base) || base <= 0 || !std::isfinite(exponent))
-            throw std::runtime_error("unsupported_powf_arguments");
-        const float result = std::pow(base, exponent);
-        if (!std::isfinite(result)) throw std::runtime_error("unsupported_powf_result");
-        engine.set_scalar_result(thread, result);
+        engine.set_scalar_result(thread, guest_powf(base, exponent));
     } else if (libc_function_binding(b, trap, "8zTFvBIAIN8")) { // memset
         if (regs.rdx > 1024 * 1024) throw std::runtime_error("memset_limit");
         // One checked write validates the entire range before touching any page.

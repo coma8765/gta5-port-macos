@@ -54,6 +54,14 @@ At `7ebf259` the first worker completed three streams before decoder setup reach
 
 The isolated worker pool gives CPU-only samples a separate 384 MiB range with on-demand backing. The 128 MiB original range and per-allocation bound remain. Static stream lengths suggested roughly 381 MiB after 64 KiB alignment. GPU-visible mappings from the worker pool are rejected. The qualified CLI completed **422 stream decodes and all 16 worker joins** in 88,192 dispatches and 9.648 seconds. The main guest thread requested sampler voice 77 at an additional stack depth of 64 bytes. No queue submission was reached.
 
+[Worker setup #71](https://github.com/coma8765/gta5-port-macos/pull/71) and [memory #72](https://github.com/coma8765/gta5-port-macos/pull/72) were tested together with the additional 64-byte sampler depth. The AppKit restart confirmed all 422 decodes and 16 joins, then reached voice 77’s gain command. Release tests passed 100/100 with CPU support and 30/30 without it. The generated five-frame presentation smoke passed. The game has yet to submit any frames.
+
+[Launch #73](https://github.com/coma8765/gta5-port-macos/pull/73) changes renewal timing after a slower run stopped at worker 14. Each checked texture release permits at most one new slice. After the first release the runtime waits for at least half of the time or dispatch budget to be consumed. A checked release or successful worker join may then use one pending renewal. The eight-slice cap, cancellation and deadlines remain. The private run at `4260374` took five slices and reached the mastering output after 88,446 dispatches. The silent NGS2 model accepted eight more PLAY events, including voices selected out of order. It validated a gain above unity for a submixer.
+
+The parallel input test exercised three generated frames across two macOS windows, including cancelling with held keys. The capture regression checks queue identity on rejected reads. These tests establish neither live controller reads nor live graphics.
+
+The next AppKit restart completed the mastering gain and sampler pitch updates, invoked the existing checked power calculation from main and cleared 1,700,688 bytes inside the live application allocation. After 99,962 dispatches in four slices (9.508 seconds), a nested call requested gain for sampler 86. All 16 joins and 422 stream decodes returned. Release passed 100/100 CPU-enabled including eight private checks and 30/30 CPU-disabled, plus the generated presentation smoke. The private image was unchanged. No live submission or controller read was observed.
+
 ## Automatic launch on the integrated platform
 
 Master at `d0a5811` contains the application services, upload checks and #42 window. The branch integration checklist below records the earlier sequence. Do not replay those patches.

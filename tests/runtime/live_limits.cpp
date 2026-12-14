@@ -94,6 +94,12 @@ int main() {
         guest_ldexp(0x1.0000000000001p0, 0x100000002ull) != 0x1.0000000000001p2 ||
         !std::signbit(guest_ldexp(-0.0, 4))) return 1;
     try { guest_ldexp(1.0, 1024); return 1; } catch (const std::runtime_error&) {}
+    using ps5::services::guest_powf;
+    if (guest_powf(2, -3) != 0.125f) return 1;
+    for (float base : {-1.0f, 0.0f, NAN, INFINITY}) {
+        try { guest_powf(base, 1); return 1; } catch (const std::runtime_error&) {}
+    }
+    try { guest_powf(2, 256); return 1; } catch (const std::runtime_error&) {}
     using ps5::services::guest_fmodf;
     if (guest_fmodf(-5.5f, 2) != -1.5f || guest_fmodf(5.5f, -2) != 1.5f ||
         !std::signbit(guest_fmodf(-4, 2))) return 1;
