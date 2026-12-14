@@ -28,8 +28,31 @@ vertex_shader = 0x432100080000
 vertex_buffer = 0x512300070010
 vertex_program = pack(0xe0382000, 0x80000100, 0xbf8c3f70, 0x7e0a0280, 0x7e0c02f2,
                       0xf80008cf, 0x06050201, 0xf8000203, 0x00000403, 0xbf810000)
-if len(sys.argv) == 5 and Path(sys.argv[4]).read_bytes() != vertex_program:
+if len(sys.argv) >= 5 and Path(sys.argv[4]).read_bytes() != vertex_program:
     raise RuntimeError("vertex.s assembly mismatch")
+
+
+attribute_program = pack(0xe00c2000, 0x80000100, 0xe00c2000, 0x80010500, 0xbf8c3f70,
+                         0xf80008cf, 0x04030201, 0xf8000203, 0x00000605, 0xbf810000)
+if len(sys.argv) >= 6 and Path(sys.argv[5]).read_bytes() != attribute_program:
+    raise RuntimeError("attribute.s assembly mismatch")
+
+
+def attributes(w=2):
+    # XYZW and normalized RGBA share a 32-byte stride. RG maps the image
+    # directly and BA mirrors both axes. Poison the unused twelve bytes.
+    corners = [(-2,2), (2,2), (-2,-2), (2,2), (2,-2), (-2,-2)]
+    data = bytearray()
+    for x, y in corners:
+        u, v = (255 if x > 0 else 0), (255 if y < 0 else 0)
+        data += struct.pack("<4f4B", x, y, 0, w, u, v, 255-u, 255-v) + bytes([0xfe])*12
+    return data
+
+
+def descriptors(base, position=0x4dfac, color=0x38fac):
+    def view(address, control):
+        return [address & 0xffffffff, (32 << 16) | (address >> 32), 6, control]
+    return view(base, position) + view(base + 16, color)
 
 
 def vertices(right=1, fixed_uv=False, rectangle=False):
@@ -60,7 +83,8 @@ def barrier(at):
 def capture(sync=True, sampler=0x92, origin=1, source=texture, entry=shader,
             pixel=program, late=(), corrupted=False, vertex=None, vs_entry=vertex_shader,
             vs_layout=8, buffer=vertex_buffer, stride=24, records=3, payload=vertices(),
-            rebind=(), second_source=first, table_in_target=False, vertex_prefix=0, counts=(3, 3)):
+            rebind=(), second_source=first, table_in_target=False, vertex_prefix=0, counts=(3, 3),
+            vs_rsrc1=1, views=None):
     # Decode indirect context and user config tables, followed by direct SH runs.
     cx = pack(0x318, first >> 8, 0x390, 0, 0x31b, 0, 0x31c, 0x8028,
               0x31d, 0, 0x3b0, (63 << 14) | 63, 0x3b8, 0x09000000,
@@ -73,8 +97,10 @@ def capture(sync=True, sampler=0x92, origin=1, source=texture, entry=shader,
              source >> 8, 0xc3800000, 0x800fc00f, 0x90000fac, 0, 0, 0, 0,
              sampler, 0, 0, 0]
     if vertex is not None:
-        words.extend([0xc0087600, 0x48, (vs_entry >> 8) & 0xffffffff, vs_entry >> 40, 1, vs_layout,
-                      buffer & 0xffffffff, (stride << 16) | (buffer >> 32), records, 0x01014fac])
+        bindings = views if views is not None else [
+            buffer & 0xffffffff, (stride << 16) | (buffer >> 32), records, 0x01014fac]
+        words.extend([0xc0007600 | ((4 + len(bindings)) << 16), 0x48,
+                      (vs_entry >> 8) & 0xffffffff, vs_entry >> 40, vs_rsrc1, vs_layout, *bindings])
     words.extend([0xc0012d00, counts[0], 2])
     if sync:
         sequence = barrier(commands+4*len(words))
@@ -95,7 +121,10 @@ def capture(sync=True, sampler=0x92, origin=1, source=texture, entry=shader,
     vs = (0x8000, pack(0x01030000, 0x01030100, 0x01030001))
     if vertex is not None:
         vs = (vertex_shader, vertex)
-        resources.append((vertex_buffer - 16, bytes(16) + payload))
+        if views is None:
+            resources.append((vertex_buffer - 16, bytes(16) + payload))
+        else:
+            resources.append((vertex_buffer, payload))
     data = bytearray(struct.pack("<4s4IQI", b"PS5S", 1, origin, 2, 1, 0x4000, len(resources)))
     for address, body in [(commands, pack(*words)), vs, (shader, pixel)]:
         data += struct.pack("<QI", address, len(body)//4) + body
@@ -194,6 +223,47 @@ with tempfile.TemporaryDirectory() as directory:
     # Only the vertex input depends on draw A. The second texture is read-only.
     run(path, b"missing_acquire", vertex=vertex_program, sync=False, second_source=texture,
         rebind=(0xc0027600, 0x4c, first, 24 << 16))
+    # Compare the same two passes with typed XYZW + RGBA and raw XYUV.
+    typed = dict(vertex=attribute_program, counts=(6, 6), vs_rsrc1=2, vs_layout=16,
+                 views=descriptors(vertex_buffer), payload=attributes())
+    rendered = run(path, **typed)
+    if rendered != rectangle or rendered != run(path, **typed):
+        raise RuntimeError("interleaved attributes differ from rectangle or repeat")
+    # Changing W alone must shrink the rectangle to the center 32x32.
+    smaller = run(path, **dict(typed, payload=attributes(w=4)))
+    for y in range(64):
+        for x in range(64):
+            start = 4*(64*y+x)
+            covered = smaller[start:start+4] != bytes((4, 8, 12, 255))
+            if covered != (16 <= x < 48 and 16 <= y < 48):
+                raise RuntimeError(("ignored clip W", x, y))
+    ba = attribute_program[:32] + pack(0x00000807) + attribute_program[36:]
+    if run(path, **dict(typed, vertex=ba)) != (row[128:] + row[:128])*64:
+        raise RuntimeError("wrong normalized attribute channels")
+
+    run(path, b"generated_only", **dict(typed, origin=2))
+    run(path, b"unsupported_draw", **dict(typed, counts=(6, 3)))
+    run(path, b"unsupported_vertex_layout", **dict(typed, vs_rsrc1=1))
+    run(path, b"unsupported_vertex_layout", **dict(typed, vs_layout=8))
+    run(path, b"missing_range", **dict(typed, payload=attributes()[:-1]))
+    run(path, b"missing_register", **dict(typed, views=typed["views"][:-1]))
+    # A second-pass write to just the color descriptor is still validated.
+    run(path, b"invalid_vertex_shape", **dict(typed, rebind=(0xc0017600, 0x52, 5)))
+    for controls in [(0x01014fac, 0x38fac), (0x4dfac, 0x4dfac)]:
+        run(path, b"unsupported_vertex_control", **dict(typed, views=descriptors(vertex_buffer, *controls)))
+    run(path, b"unsupported_register", **dict(six, late=(0xc0017600, 0x50, 0)))
+    run(path, b"unsupported_register", **dict(typed, late=(0xc0017600, 0x54, 0)))
+    # A target may start in the 12 unused bytes after record six. Moving
+    # it one dword earlier would alias only the last normalized attribute.
+    padding = dict(typed, vertex_prefix=180, views=descriptors(first-180))
+    if run(path, **padding) != rectangle:
+        raise RuntimeError("inactive attribute padding participated in the draw")
+    run(path, b"vertex_target_alias", **dict(typed, vertex_prefix=176, views=descriptors(first-176)))
+    # Isolate the vertex dependency. Only the last RGBA dword of pass two
+    # comes from the first target and the texture is read-only.
+    run(path, b"missing_acquire", **dict(typed, sync=False, second_source=texture,
+        vertex_prefix=176, rebind=(0xc0087600, 0x4c, *descriptors(first-176))))
+
     if len(sys.argv) >= 4:
         output = Path(sys.argv[3])
         output.mkdir(exist_ok=True)
@@ -203,3 +273,5 @@ with tempfile.TemporaryDirectory() as directory:
         (output / "pair.rgba").write_bytes(pair)
         (output / "rectangle.ps5s").write_bytes(capture(**six))
         (output / "rectangle.rgba").write_bytes(rectangle)
+        (output / "attributes.ps5s").write_bytes(capture(**typed))
+        (output / "attributes.rgba").write_bytes(rendered)

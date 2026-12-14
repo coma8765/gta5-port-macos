@@ -4,6 +4,8 @@
 #include "gpu/shader/pair.hpp"
 #include "gpu/shader/pixel.hpp"
 #include "gpu/shader/vertex.hpp"
+#include "gpu/shader/attribute.hpp"
+#include "gpu/vertex_views.hpp"
 
 #include <algorithm>
 
@@ -13,9 +15,11 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
     using namespace ps5::gpu;
     validate_submission(capture);
     if (capture.origin != Origin::generated) throw Error{"generated_only", 8};
+    const bool typed = is_attribute(capture.vertex.words);
     std::span<const Word> vertex;
     if (!std::ranges::equal(capture.vertex.words, triangle_vertex)) {
-        decode_vertex(capture.vertex.words);
+        if (typed) decode_attribute(capture.vertex.words);
+        else decode_vertex(capture.vertex.words);
         vertex = capture.vertex.words;
     }
 
@@ -41,7 +45,12 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
     constexpr auto pair = +[](Word reg) {
         return control(reg) || (reg >= 0x2c48 && reg <= 0x2c4f);
     };
-    CommandReducer reducer(vertex.empty() ? control : pair);
+    // The second V# occupies four additional user SGPRs. Accept those
+    // registers only for the validated pair of typed fetches.
+    constexpr auto attributes = +[](Word reg) {
+        return pair(reg) || (reg >= 0x2c50 && reg <= 0x2c53);
+    };
+    CommandReducer reducer(vertex.empty() ? control : typed ? attributes : pair);
     const auto events = reducer.reduce_ordered(input, capture.commands.address);
     const auto packets = inspect(input);
     auto overlaps = [](Address address, std::size_t size, const ImageView& view) {
@@ -56,13 +65,16 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
         RasterState raster;
         BufferView vertices;
     };
-    constexpr auto record_size = VertexFetch::words * sizeof(Word);
+    constexpr auto xyuv_size = VertexFetch::words * sizeof(Word);
+    constexpr auto packed_limit = 6 * std::max(xyuv_size, AttributeProgram::record_bytes);
+    const auto record_size = typed ? AttributeProgram::record_bytes : xyuv_size;
     std::vector<Draw> draws;
     for (const auto& event : events) {
         const auto* draw = std::get_if<CommandEvent>(&event);
         if (!draw) continue;
         if (draw->kind != CommandKind::draw) throw Error{"workload_order", draw->offset};
-        if (vertex.empty() && draw->count != 3) throw Error{"unsupported_draw", draw->offset};
+        if ((vertex.empty() && draw->count != 3) || (typed && draw->count != 6))
+            throw Error{"unsupported_draw", draw->offset};
         if (draws.size() == 64) throw Error{"draw_limit", draw->offset};
 
         const Address lo = draw->require(0x2c08), hi = draw->require(0x2c09);
@@ -87,11 +99,16 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
             if (vs_hi > 255 || vs_entry != capture.vertex.address ||
                 vertex.size_bytes() > (Address{1} << 48) - vs_entry)
                 throw Error{"invalid_vertex_entry", draw->offset, vs_entry};
-            if (draw->require(0x2c4a) != 1 || draw->require(0x2c4b) != 8)
-                throw Error{"unsupported_vertex_layout", draw->offset};
-            std::array<Word, 4> descriptor;
-            for (Word i = 0; i < descriptor.size(); ++i) descriptor[i] = draw->require(0x2c4c + i);
-            vertices = resolve_buffer(descriptor, resources, draw->count);
+            const Word rsrc1 = draw->require(0x2c4a), rsrc2 = draw->require(0x2c4b);
+            const bool layout = typed ? AttributeProgram::valid_layout(rsrc1, rsrc2)
+                                      : rsrc1 == 1 && rsrc2 == 8;
+            if (!layout) throw Error{"unsupported_vertex_layout", draw->offset};
+            std::array<Word, 8> words;
+            auto descriptors = std::span(words).first(typed ? 8 : 4);
+            for (Word i = 0; i < descriptors.size(); ++i)
+                descriptors[i] = draw->require(0x2c4c + i);
+            vertices = typed ? resolve_vertex_attributes(descriptors, resources)
+                             : resolve_buffer(descriptors, resources, draw->count);
             if (vertices.stride < record_size)
                 throw Error{"unsupported_vertex_stride", draw->offset, vertices.address, vertices.stride};
             // Match the indexed fetches below. Padding and inactive records
@@ -121,9 +138,10 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
             continue;
         }
         auto [texture, target, raster, vertices] = draws[index++];
-        // Only the four dwords fetched per vertex participate in dependencies.
+        // The typed loads read adjacent 16-byte and 4-byte fields. Read
+        // those bytes together, excluding the twelve trailing padding bytes.
         // Resolve their current writer after all preceding acquire operations.
-        std::array<uint8_t, 6 * record_size> packed;
+        std::array<uint8_t, packed_limit> packed;
         std::span<const uint8_t> records;
         if (!vertex.empty()) {
             for (Word i = 0; i < raster.vertex_count; ++i) {
