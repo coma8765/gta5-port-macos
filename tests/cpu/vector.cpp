@@ -407,6 +407,42 @@ void scalar_fma() {
     trial(0x7f7fffff, 0x40000000, 0, 0x7f800000, 0x28); // overflow and inexact
 }
 
+void scalar_fma_double() {
+    using Lanes = std::array<uint64_t, 4>;
+    auto trial = [](double dst, double lhs, double rhs, double expected, uint32_t flags) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,
+            0xc5, 0xfe, 0x6f, 0x4f, 0x20,
+            0xc5, 0xfe, 0x6f, 0x57, 0x40,
+            0x0f, 0xae, 0x57, 0x60,
+            0xc4, 0xe2, 0xf9, 0xa9, 0xca, // vfmadd213sd %xmm2,%xmm0,%xmm1
+            0xc5, 0xfe, 0x7f, 0x07,
+            0xc5, 0xfe, 0x7f, 0x4f, 0x20,
+            0xc5, 0xfe, 0x7f, 0x57, 0x40,
+            0x0f, 0xae, 0x5f, 0x60, 0xcc,
+        });
+        const Lanes a{std::bit_cast<uint64_t>(lhs), 11, 12, 13}, b{std::bit_cast<uint64_t>(rhs), 21, 22, 23};
+        cpu->write(data, std::bit_cast<Ymm>(a));
+        cpu->write(data + 32, std::bit_cast<Ymm>(Lanes{std::bit_cast<uint64_t>(dst), 1, 2, 3}));
+        cpu->write(data + 64, std::bit_cast<Ymm>(b));
+        cpu->write(data + 96, std::bit_cast<Ymm>(Words{0x1f81}));
+        auto thread = cpu->create({.rip = code, .rdi = data});
+        const auto step = run(*cpu, thread, 5);
+        check(step.reason == Reason::budget && step.state.rip == code + 23, "VFMADD213SD budget");
+        check(run(*cpu, thread).reason == Reason::service, "VFMADD213SD resume");
+        check(read(*cpu, data + 32) == std::bit_cast<Ymm>(Lanes{std::bit_cast<uint64_t>(expected), 1}),
+              "VFMADD213SD result and upper lanes");
+        check(read(*cpu, data) == std::bit_cast<Ymm>(a) &&
+              read(*cpu, data + 64) == std::bit_cast<Ymm>(b), "VFMADD213SD sources");
+        check(std::bit_cast<Words>(read(*cpu, data + 96))[0] == (0x1f81 | flags), "VFMADD213SD MXCSR");
+    };
+    trial(2, 3, 5, 11, 0);
+    trial(1 + 0x1p-52, 1 - 0x1p-52, -1, -0x1p-104, 0); // cancellation requires fusion
+    trial(1, 1, 0x1p-53, 1, 0x20);
+    trial(0x1p-1022, 1 - 0x1p-53, 0, 0x1p-1022, 0x30);
+    trial(0x1p-1074, 1, 0, 0x1p-1074, 2);
+}
+
 void integer_lanes() {
     // RIP-relative operands point at data+32. Every destination starts dirty.
     const Words sum{UINT32_MAX, 0x80000020, 64, 44};
@@ -1107,6 +1143,7 @@ int main(int argc, char** argv) try {
     scalar_moves();
     scalar_add();
     scalar_fma();
+    scalar_fma_double();
     integer_lanes();
     packed_xor();
     broadcast_indirect();
