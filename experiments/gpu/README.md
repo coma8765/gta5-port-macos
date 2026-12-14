@@ -485,3 +485,39 @@ binding and reads back completed graphics writes before reuse. The separate
 A successful run verifies the shader subset and constructed bindings.
 It supplies no evidence for a live vertex program, arbitrary tiled resources,
 or a complete game frame.
+
+### Interleaved vertex attributes
+
+The six-vertex upload uses two views into the same 192 bytes. A local check
+at the validated draw identified formats 77 and 56, with no swizzle flags.
+LLVM 19 confirms the GFX10.3 format names. The [test shader](../../tests/gpu/attribute.s)
+uses the float4 as clip position and passes two normalized channels to the
+pixel stage. Those choices belong to the regression. The guest shader's
+interpretation of the channels remains unverified.
+
+| Offset in each 32-byte record | Bound format | Bytes fetched |
+| --- | --- | --- |
+| 0 | 32_32_32_32_FLOAT | 16 |
+| 16 | 8_8_8_8_UNORM | 4 |
+| 20 | Padding | 0 |
+
+For offline inspection, supply the address of a standalone 32-byte descriptor
+snapshot in a PS5S file. The diagnostic checks both views and writes six
+packed records, preserving the float bits and the original channel bytes.
+It accepts decimal or hexadecimal addresses and performs no draw.
+
+```sh
+build/experiments/gpu/gpu_replay "$capture" --vertex-attributes "$address" > build/attributes.bin
+```
+
+The generated replay instead binds both descriptors directly through SH
+0x4c–0x53 with RSRC1 and RSRC2 set to 2 and 16. After assembling the pixel
+and vertex controls above, verify the two typed fetches independently.
+
+```sh
+llvm-mc -triple=amdgcn -mcpu=gfx1030 -filetype=obj tests/gpu/attribute.s -o build/attribute.o
+llvm-objcopy -O binary --only-section=.text build/attribute.o build/attribute.bin
+python3 tests/gpu/pixel_replay.py build/experiments/gpu/gpu_replay build/pixel.bin build/pixel build/vertex.bin build/attribute.bin
+build/experiments/gpu/gpu_replay build/pixel/attributes.ps5s --rdna-pixel > build/typed.rgba
+cmp build/pixel/rectangle.rgba build/typed.rgba
+```
