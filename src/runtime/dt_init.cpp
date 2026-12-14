@@ -7,6 +7,7 @@
 #include "runtime/agc_compute_guard.hpp"
 #include "runtime/agc_viewport.hpp"
 #include "runtime/agc_pair.hpp"
+#include "runtime/agc_rebind.hpp"
 #include "runtime/agc_acquire.hpp"
 #include "runtime/agc_scratch.hpp"
 #include "runtime/agc_patch.hpp"
@@ -422,6 +423,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t compute_parent{}, compute_cursor{};
     uint64_t direct_packet{};
     uint32_t direct_offset{};
+    PixelRebind rebind;
     ShaderBind primitive_bind{2}, pixel_bind{1};
     auto sample = main.sample_upload.begin();
     uint64_t sample_address{}, sample_size{};
@@ -444,7 +446,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     auto site = main.calls.begin();
     for (;;) {
         std::optional<PlatformCall> next;
-        bool frame_step = false, gain_step = false;
+        bool frame_step = false, gain_step = false, rebind_step = false;
         bool decoded_step = false, texture = false, shader_step = false, launch_step = false, sampler_step = false, sample_step = false;
         if (site == main.calls.end()) {
             if (!main.continuation) break;
@@ -672,6 +674,22 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     r.rdi - next->source >= next->length || stack_word(engine, r.rsp + 24) != r.rdi ||
                     stack_word(engine, r.rsi) != 0x3000000400000010ull) return event;
                 next->source = r.rdi;
+            } else if (auto bind = std::ranges::find_if(main.rebind_calls, [&](const auto& site) {
+                           return site.return_pc == ret && site.rsp == event.exit.state.rsp && site.callers &&
+                                  site.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); });
+                       }); bind != main.rebind_calls.end() && update_active && lookup == main.launch_calls.end() &&
+                           joined_workers == parked.size()) {
+                if (!rebind.accepts(bind - main.rebind_calls.begin(), bind->service, bind->output)) return event;
+                const auto sp = main.rebind_calls.front().rsp;
+                const auto pixel = main.rebind_calls.front().source;
+                if (stack_word(engine, sp + 0x178) != sp + 0x1c8 ||
+                    stack_word(engine, sp + 0x1a8) != stack_word(engine, pixel) ||
+                    stack_word(engine, sp + 0x1d0) != main.context_return ||
+                    (bind->service != Service::cx_copy && bind->service != Service::sh_copy &&
+                     bind->output != command_buffer)) return event;
+                if (rebind.pending()) pixel_bind.select(engine.memory(), shaders, pixel);
+                next = *bind;
+                rebind_step = true;
             } else if (auto callback = std::ranges::find_if(main.update_calls, [&](const auto& site) {
                            if (site.return_pc != ret || (site.service != Service::copy && site.rsp != event.exit.state.rsp))
                                return false;
@@ -746,6 +764,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         }
         const auto& call = next ? *next : *site++;
         if (compute_next != Service::sh_upload && compute_next != call.service) return event;
+        if (rebind.pending() && !rebind_step) return event;
 
         if (!returned_user_service) throw std::runtime_error("invalid_platform_setup");
         auto run = [&](auto matches, auto invoke) {
@@ -1623,7 +1642,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::prim:
         case Service::interpolant: {
             const bool prim = call.service == Service::prim;
-            if (!frame_step || !run(prim ? prim_binding : interpolant_binding, [&](const auto& args) {
+            if ((!frame_step && !rebind_step) || !run(prim ? prim_binding : interpolant_binding, [&](const auto& args) {
                 const auto shader = primitive_bind.select(engine.memory(), shaders, call.source);
                 const bool pixel = !prim && call.length;
                 if (!agc.initialized() || args.rbp != args.rsp + (pixel ? 0x138 : 0x148))
@@ -1659,7 +1678,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::uc_add: {
             if (!agc.initialized() || stack_word(engine, call.rsp + 64) != call.length)
                 throw std::runtime_error("invalid_register_caller");
-            if (!frame_step) {
+            if (!frame_step && !rebind_step) {
                 const auto add = call.service == Service::cx_add;
                 if (!update_active || (!add && call.service != Service::cx_copy) ||
                     !call.callers || !call.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
@@ -1906,6 +1925,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 update_voice = stack_word(engine, call.rsp + 24);
                 update_gain_sp = call.rsp;
             }
+            if (rebind_step) rebind.advance();
             if (frame_step) {
                 update_voice = update_gain_sp = 0;
                 ++platform_calls;
