@@ -423,6 +423,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     services::Random random;
     uint64_t update_voice{}, update_gain_sp{};
     struct RegisterList { uint64_t packet{}, table{}, count{}, pending{}; };
+    PendingUcPair uc_pair;
     RegisterList context{}, shader_list{}, config{};
     uint64_t scratch_ready{}, relocated{}, acquire_label{};
     bool global_pending = false;
@@ -1817,13 +1818,17 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (!pending || !table || count > 512 || pending > 512 - count || args.rdi != table + count * 8 ||
                         args.rdx != pending * 8 || args.rsi != source)
                         throw std::runtime_error("invalid_register_copy");
-                    return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+                    const auto result = services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+                    if (uc && !frame_step) uc_pair.copied(args.rsp, source, stack_word(engine, source));
+                    return result;
                 })) return event;
             } else if (!run(cx ? cx_add_binding : uc ? uc_add_binding : sh_add_binding, [&](const auto& args) {
                 verify_list();
                 if (args.rdi != packet || args.rsi != pending)
                     throw std::runtime_error("invalid_register_count");
-                const auto status = (cx ? agc_cx_add : uc ? agc_uc_add : agc_sh_add)(engine, args);
+                const auto status = uc && !frame_step
+                    ? uc_pair.add(engine, args, call.source, stack_word(engine, call.source))
+                    : (cx ? agc_cx_add : uc ? agc_uc_add : agc_sh_add)(engine, args);
                 count += pending;
                 pending = 0;
                 return status;

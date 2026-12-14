@@ -1,5 +1,5 @@
 #pragma once
-#include "ps5/cpu.hpp"
+#include "runtime/agc_indirect.hpp"
 
 #include <array>
 #include <bit>
@@ -22,4 +22,25 @@ inline bool valid_uc_pair(cpu::Engine& engine, uint64_t layout, uint64_t value_a
     if (std::bit_cast<Pair>(data) != expected) return false;
     return !copied || (memory.read(dst, pattern) == cpu::CopyResult::ok && pattern == data);
 }
+
+// The two update callers share a register list and can produce identical
+// bytes. Only the caller that populated the next entry may publish it.
+class PendingUcPair {
+    uint64_t profile{}, source{}, pair{};
+public:
+    void copied(uint64_t sp, uint64_t address, uint64_t word) {
+        if (profile || !sp || !address) throw std::runtime_error("invalid_uc_pair_copy");
+        profile = sp;
+        source = address;
+        pair = word;
+    }
+
+    uint64_t add(cpu::Engine& engine, const cpu::Registers& args, uint64_t address, uint64_t word) {
+        if (!profile || args.rsp != profile || address != source || word != pair || args.rsi != 1)
+            throw std::runtime_error("invalid_uc_pair_add");
+        const auto status = agc_uc_add(engine, args);
+        *this = {};
+        return status;
+    }
+};
 }
