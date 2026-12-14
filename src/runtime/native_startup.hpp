@@ -55,12 +55,18 @@ struct PlatformCall {
 struct TextureSites {
     PlatformCall allocate, label, map, clear, copy, release;
     uint64_t row_pitch;
-    bool mapping_only{};
+    // A registered texture can borrow pixels from persistent guest storage.
+    struct Registration {
+        PlatformCall owner, limit;
+        uint64_t pixels, width, rows;
+    };
+    std::optional<Registration> registration{};
 };
 struct LibcContinuation {
     uint64_t image_begin, image_end, stack_begin, stack_end, temporary_begin;
     std::optional<PlatformCall> allocator{}, resize{}, stack_fill_run{};
     uint64_t nested_decoder_depth{};
+    std::optional<PlatformCall> section_name{};
 };
 struct MainCall {
     uint64_t address, return_pc;

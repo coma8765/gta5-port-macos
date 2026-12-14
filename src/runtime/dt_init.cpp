@@ -330,7 +330,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             texture = main.texture && (upload.active() || ret == main.texture->allocate.return_pc);
             if (texture) {
                 sites = &upload.layout(main, event.exit.state.rsp);
-                if (sites->mapping_only ? last_allocation.has_value() :
+                if (sites->registration ? last_allocation.has_value() :
                     (!last_allocation || *last_allocation < main.continuation->temporary_begin)) return event;
                 next = upload.dispatch(*sites, engine, heap, direct_memory,
                                        last_allocation.value_or(0), allocation_size, event.exit, ret, cancel, deadline);
@@ -340,7 +340,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!next) return event;
             if (next->service == Service::callback_allocate) {
                 if (!allocator_callback(engine, startup, *next, event.exit.state)) return event;
-            } else if (!service_call(engine, init, ret, binding.target)) return event;
+            } else {
+                const auto thunk = next->service == Service::default_owner ||
+                                   next->service == Service::max_name_length ? next->options : 0;
+                if (!service_call(engine, init, ret, binding.target, thunk)) return event;
+            }
             pending_boundary = true;
         }
         const auto& call = next ? *next : *site++;
@@ -890,7 +894,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (texture) {
             upload.returned(engine, call, last_allocation.value_or(0), allocation_size);
             ++texture_calls;
-            if (call.service == Service::copy) ++texture_rows;
+            if (call.service == Service::copy) {
+                ++texture_rows;
+                if (upload.finish_borrowed(engine, event.exit, cancel, deadline)) ++texture_uploads;
+                if (event.exit.reason != cpu::Reason::stopped) return event;
+            }
             if (call.service == Service::deallocate) ++texture_uploads;
         } else if (next && call.service != Service::fill_run) ++continued_calls;
         // The pinned first upload checks all rows before free. Subsequent

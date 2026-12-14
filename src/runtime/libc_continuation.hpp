@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime/native_startup.hpp"
 #include "services/heap.hpp"
+#include "services/compare.hpp"
 #include "services/memory.hpp"
 #include <bit>
 
@@ -50,6 +51,14 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
     if (services::free_binding(binding, pc) &&
         (!r.rdi || (r.rdi >= ranges.temporary_begin && heap.owns(r.rdi))))
         return PlatformCall{Service::deallocate, pc, ret, r.rsp, r.rdi};
+    if (services::strcmp_binding(binding, pc)) {
+        const auto& site = ranges.section_name;
+        if (!site || site->service != Service::compare || pc != site->trap_pc ||
+            ret != site->return_pc || r.rsp != site->rsp ||
+            r.rdi < ranges.image_begin || r.rdi >= ranges.image_end ||
+            (r.rsi != site->output && r.rsi != site->source)) return {};
+        return PlatformCall{Service::compare, pc, ret, r.rsp, r.rdi, r.rsi};
+    }
     if (!r.rdx || r.rdx > 1024 * 1024) return std::nullopt;
     auto allowed = [&](uint64_t address) {
         auto within = [&](uint64_t begin, uint64_t end) {

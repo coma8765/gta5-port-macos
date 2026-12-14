@@ -464,7 +464,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     allocator_site(image.bias, inner_frame - 88, services::Heap::capacity),
                                     PlatformCall{Service::reallocate, user_trap + 110, image.bias + 0x192e3f,
                                                  inner_frame - 1992, 0, 0, 16384},
-                                    decoder_fill_run(image.bias, inner_frame), nested_depth};
+                                    decoder_fill_run(image.bias, inner_frame), nested_depth,
+                                    PlatformCall{Service::compare, user_trap + 90, image.bias + 0x1c580,
+                                                 inner_frame - 328, image.bias + 0x21f13f2, image.bias + 0x21f3efe}};
                             }
                         }
                     }

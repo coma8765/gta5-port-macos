@@ -54,7 +54,13 @@ inline TextureSites texture_sites(uint64_t bias, uint64_t frame) {
 
 inline TextureSites mapping_sites(uint64_t bias, uint64_t frame) {
     const auto sites = texture_sites(bias, frame + 128);
-    return {sites.allocate, sites.label, sites.map, {}, {}, {}, 0, true};
+    const auto local = ((frame - 408) & ~uint64_t{31}) - 64;
+    return {sites.allocate, sites.label, sites.map, sites.clear, sites.copy, {}, sites.row_pitch, TextureSites::Registration{
+        {Service::default_owner, user_trap + 82, bias + 0x30d34,
+         frame - 360, frame - 164, 0, 0, bias + 0x22ae0},
+        {Service::max_name_length, user_trap + 84, bias + 0x2f780,
+         local - 8, local + 28, 0, 0, bias + 0x22a60},
+        application_storage + 2396328, 3200, 528}};
 }
 
 inline PlatformCall allocator_site(uint64_t bias, uint64_t rsp, uint64_t size) {

@@ -9,7 +9,7 @@ namespace ps5::runtime {
 // One synchronous upload at a time. Only a checked guest RET can advance
 // the sequence. The direct mapping survives release of the source buffer.
 class TextureUpload {
-    enum class Step { allocate, label, map, clear, copy, release };
+    enum class Step { allocate, label, map, owner, limit, clear, copy, release };
     Step step{Step::allocate};
     const TextureSites* pinned{};
     uint64_t source{}, bytes{}, physical{}, destination{}, size{};
@@ -42,8 +42,12 @@ class TextureUpload {
             return exit.reason == cpu::Reason::service && exit.trap_pc == call.trap_pc &&
                    r.rip == call.trap_pc + 1 && ret == call.return_pc && r.rsp == call.rsp;
         };
-        if (sites.mapping_only) {
-            if (pixels || extent) return {};
+        if (sites.registration) {
+            const auto& reg = *sites.registration;
+            if (pixels || extent || !reg.width || !reg.rows || reg.rows > services::Heap::capacity / reg.width ||
+                !heap.contains(reg.pixels, reg.width * reg.rows)) return {};
+            pixels = reg.pixels;
+            extent = reg.width * reg.rows;
         } else if (!extent || !heap.owns(pixels, extent)) return {};
         if (active() && (pixels != source || extent != bytes)) return {};
         switch (step) {
@@ -64,6 +68,14 @@ class TextureUpload {
             call.length = size;
             return call;
         }
+        case Step::owner:
+        case Step::limit: {
+            if (!sites.registration || !direct.mapped(destination, size) ||
+                !engine.gpu_readable(destination, size)) return {};
+            const auto& call = step == Step::owner ? sites.registration->owner : sites.registration->limit;
+            if (!match(call) || r.rdi != call.output) return {};
+            return call;
+        }
         case Step::clear:
             if (!match(sites.clear)) return {};
             return sites.clear;
@@ -73,6 +85,8 @@ class TextureUpload {
             // Guest locals hold uint32_t row and RGBA8 pitch in pixels.
             const auto locals = word(engine, sites.row_pitch);
             const auto stride = (locals >> 32) * 4;
+            if (sites.registration && (r.rdx != sites.registration->width ||
+                word(engine, sites.row_pitch + 56) != ((r.rdx / 4) << 32 | sites.registration->rows))) return {};
             if (uint32_t(locals) != row || !r.rdx || r.rdx % 4 || r.rdx > stride ||
                 stride > 1024 * 1024 || bytes % r.rdx || bytes / r.rdx > size / stride ||
                 (row && (width != r.rdx || pitch != stride)) ||
@@ -115,6 +129,12 @@ public:
                                          std::stop_token cancel, Clock::time_point deadline) const {
         auto call = select(sites, engine, heap, direct, pixels, extent, exit, ret);
         const bool verify = call && step == Step::release;
+        if (!check(engine, exit, verify, cancel, deadline)) return {};
+        return call;
+    }
+
+    bool check(cpu::Engine& engine, cpu::Exit& exit, bool verify,
+               std::stop_token cancel, Clock::time_point deadline) const {
         const bool mismatch = verify && !uploaded(engine, cancel, deadline);
         // Verification polls both limits. An interrupted comparison is not a mismatch.
         if (cancel.stop_requested() || Clock::now() >= deadline) {
@@ -124,17 +144,26 @@ public:
             exit.reason = cpu::Reason::fault;
             exit.detail = "texture_upload_mismatch";
         } else {
-            return call;
+            return true;
         }
         engine.cancel();
-        return {};
+        return false;
+    }
+
+    // Borrowed pixels have no free call. Compare them at the last checked
+    // row return, before any other guest instruction can modify the source.
+    bool finish_borrowed(cpu::Engine& engine, cpu::Exit& exit, std::stop_token cancel, Clock::time_point deadline) {
+        if (step != Step::release || !pinned->registration) return false;
+        if (!check(engine, exit, true, cancel, deadline)) return false;
+        *this = {};
+        return true;
     }
 
     void returned(cpu::Engine& engine, const PlatformCall& call, uint64_t pixels, uint64_t extent) {
         switch (step) {
         case Step::allocate:
-            source = pixels;
-            bytes = extent;
+            source = pinned->registration ? pinned->registration->pixels : pixels;
+            bytes = pinned->registration ? pinned->registration->width * pinned->registration->rows : extent;
             size = call.length;
             physical = word(engine, call.output);
             step = Step::label;
@@ -142,9 +171,10 @@ public:
         case Step::label: step = Step::map; break;
         case Step::map:
             destination = word(engine, call.output);
-            if (!bytes) *this = {};
-            else step = Step::clear;
+            step = pinned->registration ? Step::owner : Step::clear;
             break;
+        case Step::owner: step = Step::limit; break;
+        case Step::limit: step = Step::clear; break;
         case Step::clear: step = Step::copy; break;
         case Step::copy:
             width = call.length;

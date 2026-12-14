@@ -215,6 +215,25 @@ void libc_calls() {
     r.rsp -= 16;
     ++r.rax;
     check(!callback(), "changed callback register");
+
+    ranges.allocator.reset();
+    ranges.section_name = PlatformCall{Service::compare, pc, 0x800123, r.rsp, 0x800200, 0x800300};
+    auto name = [&] { return resolve("Ovb2dSJOAuE#D#E"); };
+    r.rdi = 0x800400;
+    for (auto key : {0x800200, 0x800300}) {
+        r.rsi = key;
+        auto call = name().value();
+        check(call.service == Service::compare && call.output == r.rdi && call.source == r.rsi,
+              "shader section comparison");
+    }
+    ++r.rsi;
+    check(!name(), "unexpected section key");
+    --r.rsi;
+    r.rsp -= 16;
+    check(!name(), "wrong section frame");
+    r.rsp += 16;
+    r.rdi = ranges.image_end;
+    check(!name(), "section name outside image");
 }
 
 void continuation() {
@@ -260,9 +279,14 @@ void continued_upload(uint64_t depth, bool mapping = false) {
     main.texture = texture_sites(0x800000, frame);
     main.nested_texture = texture_sites(0x800000, frame - 96);
     main.direct_mapping = mapping_sites(0x800000, frame);
-    const auto sites = mapping ? *main.direct_mapping : texture_sites(0x800000, frame - depth);
     constexpr uint64_t size = 65536, bytes = 24;
-    const auto source = mapping ? 0 : heap.malloc(bytes);
+    const auto storage = heap.malloc(mapping ? 128 : bytes);
+    const auto source = mapping ? storage + 32 : storage;
+    auto& reg = *main.direct_mapping->registration;
+    reg.pixels = source;
+    reg.width = 12;
+    reg.rows = 2;
+    const auto sites = mapping ? *main.direct_mapping : texture_sites(0x800000, frame - depth);
     std::stop_source cancel;
     auto deadline = std::chrono::steady_clock::time_point::max();
     cpu::Exit exit{};
@@ -271,7 +295,7 @@ void continued_upload(uint64_t depth, bool mapping = false) {
         r.rip = site.trap_pc + 1;
         exit = {cpu::Reason::service, r, {}, site.trap_pc};
         const auto& selected = upload.layout(main, site.rsp);
-        return upload.dispatch(selected, *engine, heap, direct, source, mapping ? 0 : bytes, exit,
+        return upload.dispatch(selected, *engine, heap, direct, mapping ? 0 : source, mapping ? 0 : bytes, exit,
                                site.return_pc, cancel.get_token(), deadline);
     };
     auto returned = [&](const PlatformCall& call) { upload.returned(*engine, call, source, mapping ? 0 : bytes); };
@@ -301,9 +325,16 @@ void continued_upload(uint64_t depth, bool mapping = false) {
                      });
     returned(map);
     if (mapping) {
-        check(!upload.active() && direct.mapped(base, size), "standalone mapping lifetime");
-        check(!select(main.texture->release), "mapping has no source release");
-        return;
+        const auto& owner = reg.owner;
+        const auto& limit = reg.limit;
+        check(!select(owner, {.rdi = owner.output}), "unprotected mapping");
+        engine->protect_data(base, size, 6);
+        check(!select(limit, {.rdi = limit.output}), "skipped mapping owner");
+        check(!select(owner, {.rdi = owner.output + 4}), "wrong owner output");
+        returned(select(owner, {.rdi = owner.output}).value());
+        check(!select(limit, {.rdi = limit.output + 4}), "wrong name limit output");
+        returned(select(limit, {.rdi = limit.output}).value());
+        engine->write(sites.row_pitch + 56, std::bit_cast<std::array<uint8_t, 8>>(std::array{2u, 3u}));
     }
     returned(select(sites.clear).value());
     auto locals = [&](uint32_t y, uint32_t pitch) {
@@ -312,7 +343,7 @@ void continued_upload(uint64_t depth, bool mapping = false) {
     for (uint32_t y = 0; y < 2; ++y) {
         args = {.rdi = base + 16 * y, .rsi = source + 12 * y, .rdx = 12};
         locals(y, 4);
-        if (!y) {
+        if (!y && !mapping) {
             check(!select(sites.copy, args), "CPU-only destination");
             engine->protect_data(base, size, 6);
         }
@@ -329,6 +360,16 @@ void continued_upload(uint64_t depth, bool mapping = false) {
         engine->write(copy.source, std::array<uint8_t, 1>{uint8_t(11 + y)});
         services::guest_memcpy(memory, copy.output, copy.source, copy.length);
         returned(copy);
+    }
+    if (mapping) {
+        engine->write(base + 31, std::array<uint8_t, 1>{1});
+        check(!upload.finish_borrowed(*engine, exit, cancel.get_token(), deadline) &&
+              exit.detail == "texture_upload_mismatch", "borrowed row padding");
+        engine->write(base + 31, std::array<uint8_t, 1>{0});
+        exit = {cpu::Reason::stopped};
+        check(upload.finish_borrowed(*engine, exit, cancel.get_token(), deadline) &&
+              !upload.active() && heap.owns(storage, 128) && direct.mapped(base, size), "borrowed lifetime");
+        return;
     }
     auto rejected = [&](cpu::Reason reason, std::string_view detail) {
         return !select(sites.release, {.rdi = source}) && exit.reason == reason && exit.detail == detail &&
