@@ -1,5 +1,6 @@
 #include "records.hpp"
 #include "runtime/libc_continuation.hpp"
+#include "runtime/texture_continuation.hpp"
 
 #include <stdexcept>
 #include <string_view>
@@ -61,7 +62,7 @@ void mapping() {
 void libc_calls() {
     constexpr uint64_t pc = 0x4000;
     services::Heap heap;
-    const auto reserved = heap.malloc(32);
+    const auto reserved = heap.malloc(8192);
     const auto temporary = heap.malloc(32);
     LibcContinuation ranges{0x800000, 0x810000, frame - 4096, frame, temporary};
     cpu::Exit exit{cpu::Reason::service, {.rip = pc + 1, .rsp = frame - 56}, {}, pc};
@@ -88,27 +89,50 @@ void libc_calls() {
     check(!resolve("Y7aJ1uydPMo#D#E"), "zero realloc");
     r.rsi = services::Heap::capacity + 1;
     check(!resolve("Y7aJ1uydPMo#D#E"), "oversized realloc");
-    r.rdi = temporary;
+    const auto decoder = heap.malloc(8192);
+    r.rdi = decoder;
     r.rsi = 16384;
     auto resize = [&] { return resolve("Y7aJ1uydPMo#D#E"); };
     check(!resize(), "unqualified resize");
     ranges.resize = PlatformCall{Service::reallocate, pc, 0x800123, r.rsp, 0, 0, 16384};
     auto grown = resize();
-    check(grown && grown->output == temporary && grown->length == 16384, "decoder resize");
+    check(grown && grown->output == decoder && grown->length == 16384, "decoder resize");
     ++r.rdi;
     check(!resize(), "interior resize");
     r.rdi = reserved;
     check(!resize(), "persistent resize");
-    r.rdi = temporary;
-    ++r.rsi;
-    check(!resize(), "changed resize length");
-    --r.rsi;
+    r.rdi = decoder;
+    for (auto size : {8192u, 16383u, 16385u, 32768u}) {
+        r.rsi = size;
+        check(!resize(), "changed resize length");
+    }
+    r.rsi = 16384;
     ++ranges.resize->return_pc;
     check(!resize(), "changed resize return");
     --ranges.resize->return_pc;
     r.rsp -= 16;
     check(!resize(), "changed resize frame");
     r.rsp += 16;
+    ++ranges.resize->trap_pc;
+    check(!resize(), "changed resize trap");
+    --ranges.resize->trap_pc;
+    heap.free(decoder);
+    check(!resize(), "stale decoder resize");
+    r.rdi = heap.malloc(16384);
+    r.rsi = 32768;
+    check(resize().value().length == 32768, "second decoder growth");
+    r.rdi = heap.malloc(8191);
+    r.rsi = 16384;
+    check(!resize(), "aligned padding included");
+    r.rdi = heap.malloc(12288);
+    r.rsi = 24576;
+    check(!resize(), "non-power-of-two growth");
+    r.rdi = heap.malloc(4096);
+    r.rsi = 8192;
+    check(!resize(), "below decoder minimum");
+    r.rdi = temporary;
+    r.rsi = services::Heap::capacity * 2;
+    check(!resize(), "above heap limit");
     r.rsi = 0x810000 - 32;
     r.rdx = 32;
     check(resolve("Q3VBxCXhUHs#D#E").value().service == Service::copy, "copy");
@@ -128,16 +152,49 @@ void libc_calls() {
     r.rdi = reserved;
     check(!resolve("tIhsqj0qsFE#D#E"), "persistent allocation");
 
-    ranges.allocator = allocator_site(0x800123 - 0x100d60, frame - 88, 15110);
+    ranges.stack_begin = frame - 16384;
+    ranges.stack_fill_run = decoder_fill_run(0x800123 - 0x19a075, frame);
+    ranges.stack_fill_run->trap_pc = pc;
+    r.rsp = frame - 8872;
+    r.rdi = frame - 8768 + 180;
+    r.rsi = 15;
+    r.rdx = 138;
+    auto fill = [&] { return resolve("8zTFvBIAIN8#D#E"); };
+    check(fill().value().service == Service::fill_run, "decoder run");
+    ++r.rdi;
+    check(!fill(), "table overrun");
+    r.rdi = frame - 8768;
+    ++r.rdx;
+    check(!fill(), "long run");
+    --r.rdx;
+    ++r.rsi;
+    check(!fill(), "invalid code length");
+    r.rsi = 0;
+    check(fill().value().service == Service::fill_run, "zero length code run");
+    --r.rdi;
+    check(!fill(), "zero fill outside decoder table");
+    ++r.rdi;
+    r.rsp += 16;
+    check(!fill(), "unqualified decoder frame");
+
+    ranges.stack_fill_run.reset();
+    ranges.allocator = allocator_site(0x800123 - 0x100d60, frame - 88, services::Heap::capacity);
     ranges.allocator->trap_pc = pc;
-    r.rdi = 15110;
     r.rax = pc;
     r.rsp = frame - 88;
     auto callback = [&] { return resolve("gQX+4GDQjpM#D#E"); };
-    check(callback().value().service == Service::callback_allocate, "qualified callback");
-    ++r.rdi;
-    check(!callback(), "changed callback size");
-    --r.rdi;
+    for (auto size : {15110u, 32880u, 37u}) {
+        r.rdi = size;
+        const auto call = callback().value();
+        check(call.service == Service::callback_allocate && call.length == size &&
+              call.options == ranges.allocator->options && call.source == ranges.allocator->source &&
+              call.output == ranges.allocator->output, "qualified callback size or load chain");
+    }
+    r.rdi = 0;
+    check(!callback(), "zero callback allocation");
+    r.rdi = services::Heap::capacity + 1;
+    check(!callback(), "oversized callback allocation");
+    r.rdi = 32880;
     r.rsp += 16;
     check(!callback(), "changed callback frame");
     r.rsp -= 16;
@@ -154,10 +211,18 @@ void continuation() {
     for (auto through : {Through::texture_upload, Through::launch}) {
         calls.clear();
         records(calls, through, bias, frame, activate);
-        auto reader = std::ranges::find(calls, bias + 0x181c91, &PlatformCall::return_pc);
-        check(reader != calls.end() && reader->service == Service::deallocate &&
-              reader->batch_after_return == (through == Through::launch ? 16384 : 0),
-              "launch-only reader quantum");
+        const bool launch = through == Through::launch;
+        auto registration = std::ranges::find(calls, bias + 0x16014, &PlatformCall::return_pc);
+        check(registration != calls.end() && registration->service == Service::uds_register &&
+              registration->batch_after_return == (launch ? 4096 : 0),
+              "launch-only graphics setup quantum");
+        auto resource = std::ranges::find(calls, bias + 0x58dd, &PlatformCall::return_pc);
+        check(resource != calls.end() && resource->service == Service::allocate &&
+              resource->length == 1804320 && resource->batch_after_return == (launch ? 16384 : 4096),
+              "resource processing quantum");
+        for (const auto& call : calls)
+            if (call.service == Service::thread_pad_launch || call.service == Service::thread_pad_release)
+                check(!call.batch_after_return, "quantum change during worker handoff");
     }
     auto release = std::ranges::find(calls, &verify_texture_release, &PlatformCall::before_free);
     check(release != calls.end() && release->output == pixel_address &&
@@ -166,6 +231,98 @@ void continuation() {
     check(++release != calls.end() && release->service == Service::allocate &&
           release->trap_pc == allocation_trap && release->length == 565184 &&
           release->return_pc == bias + 0x58dd && release->rsp == frame - 344, "allocation site");
+}
+
+void continued_upload() {
+    auto engine = cpu::unicorn();
+    auto& memory = engine->memory();
+    engine->map(frame - 16384, 16384, 6);
+    engine->map(services::Heap::base, 16384, 6);
+    services::Heap heap;
+    services::DirectMemory direct;
+    TextureUpload upload;
+    const auto sites = texture_sites(0x800000, frame);
+    constexpr uint64_t size = 65536, bytes = 24;
+    const auto source = heap.malloc(bytes);
+    std::stop_source cancel;
+    auto deadline = std::chrono::steady_clock::time_point::max();
+    cpu::Exit exit{};
+    auto select = [&](const PlatformCall& site, cpu::Registers r = {}) {
+        r.rsp = site.rsp;
+        r.rip = site.trap_pc + 1;
+        exit = {cpu::Reason::service, r, {}, site.trap_pc};
+        return upload.dispatch(sites, *engine, heap, direct, source, bytes, exit,
+                               site.return_pc, cancel.get_token(), deadline);
+    };
+    auto returned = [&](const PlatformCall& call) { upload.returned(*engine, call, source, bytes); };
+    cpu::Registers args{.rdi = size, .rsi = size, .rdx = 12, .rcx = frame - 280};
+    auto allocate = select(sites.allocate, args).value();
+    check(allocate.length == size, "guest allocation size");
+    direct.allocate(memory, size, size, 12, allocate.output);
+    returned(allocate);
+    check(!select(sites.allocate, args), "overlapping upload");
+    returned(select(sites.label).value());
+    args = {.rsi = size, .r8 = size};
+    check(!select(sites.map, args), "wrong allocation offset");
+    args.r8 = 0;
+    auto map = select(sites.map, args).value();
+    uint64_t base{};
+    direct.map_named(memory, map.output, map.length, 0x32, 0, 0, size, map.options,
+                     [&](uint64_t address, auto data) {
+                         base = address;
+                         engine->map(base, data.size(), 6);
+                         engine->write(base, data);
+                     });
+    returned(map);
+    returned(select(sites.clear).value());
+    auto locals = [&](uint32_t y, uint32_t pitch) {
+        engine->write(sites.row_pitch, std::bit_cast<std::array<uint8_t, 8>>(std::array{y, pitch}));
+    };
+    for (uint32_t y = 0; y < 2; ++y) {
+        args = {.rdi = base + 16 * y, .rsi = source + 12 * y, .rdx = 12};
+        locals(y, 4);
+        if (!y) {
+            check(!select(sites.copy, args), "CPU-only destination");
+            engine->protect_data(base, size, 6);
+        }
+        check(!select(sites.release, {.rdi = source}), "early source release");
+        locals(y + 1, 4);
+        check(!select(sites.copy, args), "skipped row");
+        locals(y, 2);
+        check(!select(sites.copy, args), "pitch too short");
+        locals(y, 4);
+        ++args.rdi;
+        check(!select(sites.copy, args), "wrong row destination");
+        --args.rdi;
+        auto copy = select(sites.copy, args).value();
+        engine->write(copy.source, std::array<uint8_t, 1>{uint8_t(11 + y)});
+        services::guest_memcpy(memory, copy.output, copy.source, copy.length);
+        returned(copy);
+    }
+    auto rejected = [&](cpu::Reason reason, std::string_view detail) {
+        return !select(sites.release, {.rdi = source}) && exit.reason == reason && exit.detail == detail &&
+               exit.trap_pc == sites.release.trap_pc && upload.active() && heap.owns(source, bytes);
+    };
+    engine->write(base + 31, std::array<uint8_t, 1>{1});
+    check(!select(sites.label) && exit.reason == cpu::Reason::service, "unsupported site");
+    check(rejected(cpu::Reason::fault, "texture_upload_mismatch"), "corrupt padding");
+    cancel.request_stop();
+    check(rejected(cpu::Reason::cancelled, "cancelled"), "release during cancellation");
+    cancel = std::stop_source{};
+    deadline = std::chrono::steady_clock::now();
+    check(rejected(cpu::Reason::cancelled, "deadline"), "release after deadline");
+    deadline = std::chrono::steady_clock::time_point::max();
+    engine->write(base + 31, std::array<uint8_t, 1>{0});
+    engine->write(base + 27, std::array<uint8_t, 1>{1});
+    check(rejected(cpu::Reason::fault, "texture_upload_mismatch"), "corrupt row");
+    engine->write(base + 27, std::array<uint8_t, 1>{0});
+    auto release = select(sites.release, {.rdi = source}).value();
+    heap.free(release.output);
+    returned(release);
+    check(!upload.active() && direct.mapped(base, size) && engine->gpu_readable(base, size),
+          "texture lifetime");
+    check(!select(sites.allocate, {.rdi = size, .rsi = size, .rdx = 12, .rcx = frame - 280}),
+          "released source reused");
 }
 
 void upload() {
@@ -239,6 +396,7 @@ int main() try {
     mapping();
     libc_calls();
     continuation();
+    continued_upload();
     upload();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;

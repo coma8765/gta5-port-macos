@@ -2,7 +2,52 @@
 
 The goal is to cover every imported function with an explicit policy, develop service families in parallel, and advance one bounded guest run at a time toward the first live game frame. This plan extends [Step 5D and Step 6 Live](../ps5-macos-platform/PLAN.md). Follow the [isolation and review process](../ps5-macos-platform/PROCESS.md) for each PR.
 
-## Status after #40
+## Automatic launch on the integrated platform
+
+Master at `d0a5811` contains the application services, upload checks and #42 window. The branch integration checklist below records the earlier sequence. Do not replay those patches.
+
+| Qualified run | Observed behavior |
+| --- | --- |
+| Release master, texture upload | All 97 tests passed. The guest returned from 919 main services and stopped before freeing the pixels. The source digest matched. |
+| Runtime `902e274` with the AppKit change from `05d02eb`, automatic launch via CLI | The guest freed the pixels and reached a new 565,184-byte allocation request. The run took 56,338 dispatches and 3.300 seconds. The source digest matched. The new call was initially unverified. |
+| AppKit with the same changes | Stop cancelled the worker before guest dispatch and the restarted worker reached the same allocation request. This covers startup cancellation only. |
+| [Runtime #47](https://github.com/coma8765/gta5-port-macos/pull/47) through `443c30b` with [AppKit #48](https://github.com/coma8765/gta5-port-macos/pull/48) | The CLI and restarted app both confirmed texture source release and 12 subsequent automatic libc returns, with 933 services in main. Both reached the deadline in a later resource decode. |
+| With [CPU #49](https://github.com/coma8765/gta5-port-macos/pull/49) at `ab6b0de` | The same service count reached the 65,536-dispatch limit in 4.454 seconds. Timing varies across runs. |
+| With launch-only batching at `12ef60e` and the CPU change | All 97 CPU-enabled tests passed, including 8 private checks. All 30 tests in the separate CPU-disabled build had also passed. The guest returned through 940 main services, including 19 automatic libc calls. It reached an indirect allocator request for 15,110 bytes in 61,719 dispatches and 4.814 seconds. |
+| AppKit launch with runtime `2381ca3` and CPU `ab6b0de` | All 97 tests passed again. The app acknowledged cancellation before guest dispatch, restarted and reached 948 main-service returns. The indirect allocation returned. The decoder then requested a resize of an existing buffer to 16,384 bytes. The worker reported an unverified service boundary after 61,739 dispatches in 4.769 seconds. |
+| Runtime `7b01392` and CPU `ab6b0de` | All 97 Release tests passed with the resize checks. One worker failed qualification before dispatch. The qualified CLI retry and AppKit restart hit the deadline after 933 main services at 59,830 and 52,321 dispatches respectively. Both preserved the source digest. The guest resize return remains unverified. |
+
+### Resource decode profile
+
+The integrated baseline at `1a47f36` returned from the 16 KiB resize and requested 32 KiB at the same call site. Temporary local instrumentation sampled every eighth dispatch and each service trap. The main concentration of samples was a forward byte-copy loop during inflation. The table compares two completed profiles, measured from the start of the five-second budget. Other attempts timed out in this phase, including one with the optimization.
+
+| Guest phase | Baseline | [CPU #50](https://github.com/coma8765/gta5-port-macos/pull/50) with [runtime #51](https://github.com/coma8765/gta5-port-macos/pull/51) through `c704b30` |
+| --- | ---: | ---: |
+| Source release after first texture | 2.315 s | 2.214 s |
+| Later inflate phase, between the samples at 933 and 934 main returns | 2.287 s | 1.093 s |
+| Dispatches at the 16 KiB resize request | 61,739 | 38,418 |
+
+The CPU path recognizes immutable instructions, checks data spans and reproduces forward overlap. The launch schedule uses existing single-context batches earlier. Both changes contributed to the integrated comparison. For a controlled CPU comparison, build Release with #50 and run `build/vector_test --bench-copy` alone. Five alternating pairs of 4,227,072-byte generated workloads produced median times of 613.56 ms scalar and 38.40 ms batched. The recorded registers and final memory matched across 3,874 dispatches per run. This measurement applies only to that copy loop.
+
+The instrumented launch continued through the growing buffer to a code-length table fill. With instrumentation removed, runtime `3d0d556` and CPU `21701b8` then completed those fills and reached another 512 KiB direct allocation request in 39,796 dispatches and 3.766 seconds. The source digest matched.
+
+[Repeated texture support in #52](https://github.com/coma8765/gta5-port-macos/pull/52) reuses the direct memory model. The first two attempts at `52be6f7` reached the deadline during decoding. With user-initiated scheduling active at `ef0c860`, a qualified run confirmed the second upload. The guest returned from all 256 row copies and freed the source after verification. The next request used the same allocator callback with a different size. This run took 3.751 seconds and 40,320 dispatches. Host load varies, so this does not establish the scheduling change as the cause.
+
+At `4a7d8e1` the registered callback accepted a variable request after checking its saved size and load chain. The CLI hit the earlier deadline. The integrated AppKit run at `6e056aa` acknowledged cancellation before guest dispatch and restarted. It completed **four verified texture uploads** including 1,792 rows across the three subsequent textures. The guest reached the PNG Paeth filter before the deadline, after 53,252 dispatches and 4,105 main returns. The source digest matched. All 97 CPU-enabled tests passed. The separate CPU-disabled run passed 30 tests.
+
+[CPU #53](https://github.com/coma8765/gta5-port-macos/pull/53) adds checked Paeth filtering. The optional `build/vector_test --bench-paeth` measured 402.83 ms scalar and 42.08 ms batched over five pairs of 524,284-byte generated scanlines. Output matched an independent predictor and the scalar implementation. Tests cover aliasing, changed instructions, partial budgets, helper checkpoints and a fault. The combined build at `f75dbb9` passed all 97 tests.
+
+The median sampled dispatch in the first image's Paeth helper region fell from 208.9 to 40.2 microseconds across two profiles with 165 samples each. The later run also took longer in other regions. It reached the first texture release in 3.730 seconds and entered the next inflate phase at 4.104 seconds. Both uninstrumented and sampled launches can still exhaust the deadline inside inflate. The faster individual loops do not establish sustained execution.
+
+The final uninstrumented AppKit restart at `f75dbb9` completed the initial upload and a second upload with 256 verified rows. It stopped in a subsequent inflate phase at the deadline after 42,264 dispatches. The source digest matched. The best earlier AppKit run completed four uploads. Neither result qualifies a frame.
+
+Review fixes for [#54](https://github.com/coma8765/gta5-port-macos/pull/54) were tested together at `1bf1368`. Generated tests confirmed a valid main return after a final dynamic fill, rejection of corrupt texture data on restart and one Paeth deadline poll at each of the three tested quanta. Release passed 97/97 tests with CPU support and 30/30 without it. AppKit presented five generated frames.
+
+On the same build, AppKit acknowledged Stop before guest dispatch and restarted. The qualified guest completed two uploads, including 256 rows on the second, and reached 1,519 main service returns. The restart probe exited unsuccessfully at the deadline. The image digest matched.
+
+These attempts reported `not_reached` for graphics and produced no submission file. Retain the five-second and 65,536-dispatch safeguards. Continue from the latest qualified operation. Capture only checked guest submissions and wait for an observed controller read before connecting the focused keyboard to that call.
+
+## Historical status after #40
 
 Snapshot of [master at 63687e6](https://github.com/coma8765/gta5-port-macos/commit/63687e62117ab2168ae830a4dd5bb0c887726d9d49845d17d5ef0b558f026595), 14 December 2026. **The next task is to verify the complete texture upload on the rebased application-services branch.** A texture in memory is still several steps away from a displayed game frame.
 

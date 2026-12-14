@@ -7,6 +7,8 @@
 #include <csignal>
 #include <iomanip>
 #include <iostream>
+#include <optional>
+#include <pthread/qos.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <thread>
@@ -41,7 +43,8 @@ bool qualify() {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-void print(const ps5::runtime::LiveReport& report, const char* file_status = "none") {
+void print(const ps5::runtime::LiveReport& report, const char* file_status = "none",
+           std::optional<bool> user_initiated = {}) {
     const auto& r = report.result;
     auto number = [](std::optional<uint64_t> n) { return n ? std::to_string(*n) : "null"; };
     auto reason = r.reason;
@@ -98,6 +101,9 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
               << R"(,"main_services":)" << r.main_services
               << R"(,"texture_source_released":)" << report.texture_source_released
               << R"(,"continued_libc_calls":)" << r.continued_libc_calls
+              << R"(,"continued_texture_calls":)" << r.continued_texture_calls
+              << R"(,"continued_texture_rows":)" << r.continued_texture_rows
+              << R"(,"continued_texture_uploads":)" << r.continued_texture_uploads
               << R"(,"verified":)" << report.verified
               << R"(,"last_stage":)" << std::quoted(r.stage)
               << R"(,"reason":)" << std::quoted(reason)
@@ -115,6 +121,8 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
               << R"(,"target":)";
     if (r.target.empty()) std::cout << "null";
     else std::cout << std::quoted(r.target);
+    if (user_initiated.has_value())
+        std::cout << R"(,"user_initiated_qos":)" << *user_initiated;
     if (r.target_identity) {
         const auto& regs = r.exit.state;
         std::cout << R"(,"rsp":)" << regs.rsp
@@ -173,6 +181,12 @@ int main(int argc, char** argv) {
     const unsigned budget = (mode == LiveMode::dt_init || mode == LiveMode::guest_main ||
                              mode == LiveMode::game_intent || mode == LiveMode::video_out ||
                              mode >= LiveMode::user_service) ? 65536 : 16;
+    std::optional<bool> user_initiated;
+    if (mode == LiveMode::launch) {
+        // Advisory scheduling for the qualified execution thread only.
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+        user_initiated = qos_class_self() == QOS_CLASS_USER_INITIATED;
+    }
     auto report = ps5::runtime::live(argv[1], mode, {budget, 5s, cancel.get_token()});
     const char* file_status = "none";
     if (capture && report.result.submission) {
@@ -180,11 +194,11 @@ int main(int argc, char** argv) {
             ps5::gpu::save_capture(argv[4], ps5::gpu::encode_submission(*report.result.submission));
             file_status = "saved";
         } catch (const std::runtime_error& error) {
-            print(report, error.what());
+            print(report, error.what(), user_initiated);
             return 1;
         }
     }
-    print(report, file_status);
+    print(report, file_status, user_initiated);
     return std::cout && report.unchanged == true &&
            (execute ? report.verified : report.result.reason == "prepared") ? 0 : 1;
 }

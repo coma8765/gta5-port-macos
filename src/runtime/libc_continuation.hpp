@@ -2,6 +2,7 @@
 #include "runtime/native_startup.hpp"
 #include "services/heap.hpp"
 #include "services/memory.hpp"
+#include <bit>
 
 namespace ps5::runtime {
 // Select an existing handler while stopped at a live guest trap. The caller
@@ -18,18 +19,25 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
     if (const auto& site = ranges.allocator; site && site->return_pc == ret) {
         if (site->service != Service::callback_allocate || site->trap_pc != pc ||
             !services::malloc_binding(binding, pc) || r.rax != pc || r.rsp != site->rsp ||
-            r.rdi != site->length || !r.rdi || r.rdi > services::Heap::capacity)
+            !r.rdi || r.rdi > site->length || r.rdi > services::Heap::capacity)
             return std::nullopt;
-        return site;
+        // Only this wrapper has a variable request. Before allocation the
+        // session checks RDI against the saved size at RBP-8 and the load chain.
+        auto call = *site;
+        call.length = r.rdi;
+        return call;
     }
     if (services::malloc_binding(binding, pc) && r.rdi && r.rdi <= services::Heap::capacity)
         return PlatformCall{Service::allocate, pc, ret, r.rsp, 0, 0, r.rdi};
     if (services::realloc_binding(binding, pc) && r.rsi && r.rsi <= services::Heap::capacity) {
         if (r.rdi) {
             const auto& site = ranges.resize;
+            // The decoder doubles its 8 KiB buffer. The site pins the
+            // minimum growth request and the heap tracks unpadded lengths.
             if (!site || site->service != Service::reallocate || site->trap_pc != pc ||
-                site->return_pc != ret || site->rsp != r.rsp || site->length != r.rsi ||
-                r.rdi < ranges.temporary_begin || !heap.owns(r.rdi)) return std::nullopt;
+                site->return_pc != ret || site->rsp != r.rsp ||
+                r.rsi < site->length || !std::has_single_bit(r.rsi) ||
+                r.rdi < ranges.temporary_begin || !heap.owns(r.rdi, r.rsi / 2)) return std::nullopt;
         }
         return PlatformCall{Service::reallocate, pc, ret, r.rsp, r.rdi, 0, r.rsi};
     }
@@ -48,7 +56,18 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
     if (!allowed(r.rdi)) return std::nullopt;
     if (services::memcpy_binding(binding, pc) && allowed(r.rsi))
         return PlatformCall{Service::copy, pc, ret, r.rsp, r.rdi, r.rsi, r.rdx};
-    if (services::libc_function_binding(binding, pc, "8zTFvBIAIN8") && (!r.rsi || r.rsi == 255))
+    if (!services::libc_function_binding(binding, pc, "8zTFvBIAIN8")) return std::nullopt;
+    if (const auto& run = ranges.stack_fill_run; run && run->return_pc == ret) {
+        // Do not fall back to an ordinary memset for a rejected table run.
+        if (run->service != Service::fill_run || run->trap_pc != pc || run->rsp != r.rsp ||
+            run->output < r.rsp + 8 || run->output >= ranges.stack_end ||
+            run->length > ranges.stack_end - run->output || r.rsi > run->source ||
+            !r.rdx || r.rdx > run->options || r.rdx > run->length ||
+            r.rdi < run->output || r.rdi - run->output > run->length - r.rdx)
+            return std::nullopt;
+        return run;
+    }
+    if (!r.rsi || r.rsi == 255)
         return PlatformCall{Service::fill, pc, ret, r.rsp, r.rdi, r.rsi, r.rdx};
     return std::nullopt;
 }

@@ -63,7 +63,12 @@ diagnostics without a display.
 **Open** selects a local directory or image and runs read-only inspection.
 Try `build/fixtures/A` and press **Check** to see the static launch blockers.
 With the CPU and tests enabled, **Prepare** checks a selected image without
-dispatch. The default 5C mode stops at the first import. Choose the first 5D
+dispatch. Leave **Automatic** selected and press **Launch** to follow the
+supported guest path until an unsupported operation, fault or budget stop.
+The worker runs CPU qualification on each attempt. A verified diagnostic
+boundary does not mean a frame has been displayed.
+
+For an earlier diagnostic stop, select **5C · First import**. Choose the first 5D
 mode to return from `_init_env`, or **Register atexit** for the extended
 preparation checks and the stop before `DT_INIT`. Choose **Execute DT_INIT** to run through
 the constructor table or **Enter main** to reach game-intent initialization.
@@ -122,6 +127,8 @@ The separate Release experiment requires a complete build with tests, Unicorn
 and the exact image in the plan. Keep its reports local.
 
 ```sh
+build/ps5_live "$SOURCE" --prepare-launch
+build/ps5_live "$SOURCE" --execute-launch
 build/ps5_live "$SOURCE" --prepare
 build/ps5_live "$SOURCE" --execute
 build/ps5_live "$SOURCE" --execute-init-env
@@ -276,6 +283,19 @@ pixel allocation. The five-second and 65,536-dispatch limits still apply.
 Select `--execute-texture-upload` to follow the guest into the graphics
 callback. It maps the texture, checks the 832-pixel pitch and compares
 each uploaded row and its padding before the source pixels are freed.
+Automatic launch checks the same rows while the allocation is live, then
+allows the guest to free it and continue. Reports can contain guest register
+values. Keep them outside the repository. Automatic launch uses the existing
+4,096-instruction quantum after UDS registration and 16,384 after the first
+resource allocation when only one context is runnable. Diagnostic profiles keep their original schedules.
+
+To exercise the AppKit controls with the same private image, run
+`build/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui --smoke-launch "$SOURCE"`
+in an active desktop session. This requests Stop before guest dispatch, waits for
+cancellation, restarts and prints the second worker report. The probe can
+succeed at a diagnostic service stop after a confirmed pixel release. Inspect
+the worker JSON for the actual reason and verification status. A budget stop
+still exits unsuccessfully.
 
 These modes stop at a service boundary. They open no host audio device and
 present no frames. See the [static inventory](tools/inventory.md) for a

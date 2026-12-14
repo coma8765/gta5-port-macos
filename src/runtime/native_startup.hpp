@@ -52,9 +52,13 @@ struct PlatformCall {
     // Optional live profile invariant checked while the allocation is still owned.
     bool (*before_free)(cpu::Engine&, uint64_t pointer, uint64_t size){};
 };
+struct TextureSites {
+    PlatformCall allocate, label, map, clear, copy, release;
+    uint64_t row_pitch;
+};
 struct LibcContinuation {
     uint64_t image_begin, image_end, stack_begin, stack_end, temporary_begin;
-    std::optional<PlatformCall> allocator{}, resize{};
+    std::optional<PlatformCall> allocator{}, resize{}, stack_fill_run{};
 };
 struct MainCall {
     uint64_t address, return_pc;
@@ -64,6 +68,7 @@ struct MainCall {
     std::optional<UserServiceCall> user_service{};
     std::vector<PlatformCall> calls{};
     std::optional<LibcContinuation> continuation{};
+    std::optional<TextureSites> texture{};
 };
 MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);
 

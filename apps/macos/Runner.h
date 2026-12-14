@@ -9,3 +9,4 @@
 
 NSString *startupDescription(NSString *launchFlag);
 NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested);
+BOOL expectedLaunchStop(NSDictionary *report, NSString *error, BOOL stopRequested);
