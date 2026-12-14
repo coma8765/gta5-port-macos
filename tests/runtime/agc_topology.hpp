@@ -49,6 +49,40 @@ inline void test_agc_topology() {
         if (valid()) throw std::runtime_error("invalid selector address accepted");
     }
 
+    // The post-draw selector shares the outer frame size with the first
+    // two passes, but has its own owner, state slot and return.
+    constexpr runtime::PostDrawContext post{sp + 0x120, bias + 0x262334, state + 4096};
+    store(sp + 0x1c0, post.state);
+    store(sp + 0x1f4, 0x20u);
+    store(sp + 0x1f8, state);
+    store(sp + 0x210, post.resume);
+    store(sp + 0x258, state);
+    store(sp + 0x278, sp + 0x2f8);
+    store(state + 0xd48, 0u);
+    store(state + 0xd50, post.state);
+    auto after = [&] { return runtime::valid_topology(*engine, sp, dcb, bias, nullptr, nullptr, &post, state); };
+    if (!after() || valid()) throw std::runtime_error("post-draw topology rejected");
+    for (auto address : {sp + 0x1a8, sp + 0x1b0, sp + 0x1c0, sp + 0x1c8, sp + 0x1d4,
+                         sp + 0x1d8, sp + 0x1e0, sp + 0x1f4, sp + 0x1f8, sp + 0x208,
+                         sp + 0x210, sp + 0x258, sp + 0x278, state + 0xd48, state + 0xd50, dcb + 0x41c}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        store(address, uint8_t(byte[0] ^ 1));
+        if (after()) throw std::runtime_error("changed post-draw topology accepted");
+        engine->write(address, byte);
+    }
+
+    for (auto field : {&runtime::PostDrawContext::sp, &runtime::PostDrawContext::resume,
+                       &runtime::PostDrawContext::state}) {
+        auto bad = post;
+        ++(bad.*field);
+        if (runtime::valid_topology(*engine, sp, dcb, bias, nullptr, nullptr, &bad, state))
+            throw std::runtime_error("changed post-draw profile accepted");
+    }
+    if (runtime::valid_topology(*engine, sp, dcb, bias, nullptr, nullptr, &post, 0) ||
+        runtime::valid_topology(*engine, sp, dcb, bias, nullptr, nullptr, &post, UINT64_MAX - 0xd50))
+        throw std::runtime_error("missing or wrapped post-draw owner accepted");
+
     // The nested selector returns to the shorter target-setting frame.
     constexpr runtime::NestedSurface surface{sp + 0x110, bias + 0x261d85, bias + 0x262322,
                                               0x200000, state};
