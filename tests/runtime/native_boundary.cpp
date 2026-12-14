@@ -2748,6 +2748,9 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
                     !result.continued_platform_calls && r.fs == direct::child_fs,
                     "accepted wrong worker return stack");
         } else {
+            require(result.continued_libc_calls == 1 && word(direct::child_rsp - 8) == UINT64_MAX &&
+                    word(direct::child_rsp + direct::worker_stride - 8) == direct::child_rsp + direct::worker_stride,
+                    "joined worker did not fill its own stack");
             require(result.exit.reason == cpu::Reason::stopped && result.reason == "main_returned" &&
                     result.continued_platform_calls == 1 && r.rip == 0x80203f &&
                     r.rsp == 0x7ffeffa0 && r.fs == fs && !r.rax,
@@ -3245,6 +3248,18 @@ int main(int argc, char** argv) try {
         std::copy_n(args, sizeof(args), joined.begin() + 0x39c5);
         const uint8_t finish[]{0x48, 0x83, 0xc4, 24, 0xc3}; // add $24,%rsp; ret
         std::copy_n(finish, sizeof(finish), joined.begin() + 0x39f5);
+        // After writing the child marker, branch to the existing memset
+        // PLT call. Fill the saved RSP slot, leaving the return sentinel intact.
+        require(joined.at(0x3ab0) == 0xe8, "missing generated worker memset");
+        const uint8_t jump[]{0xe9, 0x55, 0x01, 0, 0}; // 0x394e + 0x155 = 0x3aa3
+        std::copy_n(jump, sizeof(jump), joined.begin() + 0x3949);
+        const uint8_t fill_args[]{
+            0x48, 0x89, 0xe7,       // mov %rsp,%rdi
+            0xbe, 255, 0, 0, 0,     // mov $255,%esi
+            0xba, 8, 0, 0, 0};      // mov $8,%edx
+        std::copy_n(fill_args, sizeof(fill_args), joined.begin() + 0x3aa3);
+        const uint8_t child_ret[]{0x48, 0x83, 0xc4, 8, 0x31, 0xc0, 0xc3};
+        std::copy_n(child_ret, sizeof(child_ret), joined.begin() + 0x3ab5);
         check(joined, Mode::join);
         // Pop the saved RSP and return to the correct sentinel, but consume
         // an extra stack word. The parent must remain suspended.
