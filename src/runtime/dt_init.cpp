@@ -446,8 +446,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     const std::vector<PlatformCall>* prim_group{};
     size_t prim_index{};
     uint64_t prim_pair{};
-    auto topology_owner = [&](uint64_t sp, bool nested) {
-        if (nested)
+    auto topology_group = [&](uint64_t sp) -> const std::vector<PlatformCall>* {
+        for (const auto* group : {&main.topology_update, &main.nested_topology, &main.target_topology})
+            if (!group->empty() && group->front().rsp == sp) return group;
+        return nullptr;
+    };
+    auto topology_owner = [&](uint64_t sp, const auto* group) {
+        if (group == &main.target_topology)
+            return !surface_pass && valid_target_topology(engine, sp, command_buffer, main.topology_bias,
+                                                           main.nested_surface);
+        if (group == &main.nested_topology)
             return !surface_pass && valid_topology(engine, sp, command_buffer, main.topology_bias,
                                                     &main.nested_context, &main.nested_surface);
         return surface_pass && stack_word(engine, sp + 0x210) == surface_pass->state_return &&
@@ -714,8 +722,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (ret != op.return_pc || event.exit.state.rsp != op.rsp || !op.callers ||
                     !op.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
                     command_buffer != prim_group->front().output) return event;
-                if (prim_group == &main.topology_update || prim_group == &main.nested_topology) {
-                    if (!topology_owner(sp, prim_group == &main.nested_topology)) return event;
+                if (prim_group == topology_group(sp)) {
+                    if (!topology_owner(sp, prim_group)) return event;
                 } else if (stack_word(engine, sp + 0x1a8) != sp + 0x1f8 ||
                            stack_word(engine, sp + 0x200) != main.context_return ||
                            stack_word(engine, sp + 0x1d0) != command_buffer)
@@ -1811,10 +1819,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (call.output != 1 || !prim_pair || stack_word(engine, call.source) != prim_pair ||
                         (add && stack_word(engine, dst) != prim_pair))
                         throw std::runtime_error("invalid_primitive_pair");
-                } else if (config_pair && ((!main.topology_update.empty() && sp == main.topology_update.front().rsp) ||
-                                           (!main.nested_topology.empty() && sp == main.nested_topology.front().rsp))) {
-                    const bool nested = !main.nested_topology.empty() && sp == main.nested_topology.front().rsp;
-                    if (call.output != 1 || !topology_owner(sp, nested) ||
+                } else if (const auto* group = topology_group(sp); config_pair && group) {
+                    if (call.output != 1 || !topology_owner(sp, group) ||
                         !valid_uc_pair(engine, main.uc_template, command_buffer + 0x41c, call.source, dst, add))
                         throw std::runtime_error("invalid_topology_pair");
                 } else if (config_pair) {

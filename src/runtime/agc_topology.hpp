@@ -51,4 +51,26 @@ inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint6
            read(sp + 0x1d4, saved_selector) && saved_selector == selector &&
            read(dcb + 0x41c, topology) && topology == 4;
 }
+
+inline bool valid_target_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t bias,
+                                  const NestedSurface& surface) {
+    // This caller supplies topology four directly, without the selector
+    // helper frame. Read the saved outer frames as one bounded range.
+    if (!sp || sp > UINT64_MAX - 0x268 || bias > UINT64_MAX - 0x2d74787 ||
+        dcb != bias + 0x2d74368 || surface.sp != sp + 0xd0 || !surface.storage ||
+        !surface.target || !surface.parent_resume) return false;
+    std::array<uint64_t, 12> saved{};
+    std::array<uint8_t, sizeof(saved)> data{};
+    std::array<uint8_t, 4> topology{};
+    if (engine.memory().read(sp + 0x1a8, data) != cpu::CopyResult::ok ||
+        engine.memory().read(dcb + 0x41c, topology) != cpu::CopyResult::ok ||
+        std::bit_cast<uint32_t>(topology) != 4) return false;
+    saved = std::bit_cast<decltype(saved)>(data);
+    return saved[0] == sp + 0x1c8 && saved[1] == bias + 0x1c85f &&
+           saved[2] == surface.storage && saved[3] == dcb &&
+           saved[4] == sp + 0x1f8 && saved[5] == bias + 0x261d9f &&
+           (saved[6] >> 32) == 0x25 && saved[7] == surface.target &&
+           saved[8] == surface.storage && saved[10] == sp + 0x268 &&
+           saved[11] == surface.parent_resume;
+}
 }

@@ -6,12 +6,13 @@ inline void test_primitive_groups() {
     using namespace ps5::runtime;
     constexpr uint64_t bias = 0x800000, frame = 0x100000;
     MainCall main{};
-    live_profile::append_prim_update(main.prim_update, bias, frame - 0x6c8, false);
-    live_profile::append_prim_update(main.topology_update, bias, frame - 0x6a8, true);
-    live_profile::append_prim_update(main.nested_prim, bias, frame - 0x6f8, false);
+    live_profile::append_prim_update(main.prim_update, bias, frame - 0x6c8, live_profile::PrimitiveCaller::state);
+    live_profile::append_prim_update(main.topology_update, bias, frame - 0x6a8, live_profile::PrimitiveCaller::topology);
+    live_profile::append_prim_update(main.nested_prim, bias, frame - 0x6f8, live_profile::PrimitiveCaller::state);
 
-    live_profile::append_prim_update(main.nested_topology, bias, frame - 0x6d8, true);
-    for (const auto* group : {&main.prim_update, &main.topology_update, &main.nested_prim, &main.nested_topology}) {
+    live_profile::append_prim_update(main.nested_topology, bias, frame - 0x6d8, live_profile::PrimitiveCaller::topology);
+    live_profile::append_prim_update(main.target_topology, bias, frame - 0x698, live_profile::PrimitiveCaller::target);
+    for (const auto* group : {&main.prim_update, &main.topology_update, &main.nested_prim, &main.nested_topology, &main.target_topology}) {
         const auto sp = group->front().rsp;
         if (select_primitive_group(main, sp) != group)
             throw std::runtime_error("unrecognized primitive group");
