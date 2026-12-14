@@ -388,6 +388,9 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
         if (through >= Through::reader_free)
             calls.push_back({Service::deallocate, activate(Through::reader_free, 0x2252698, "tIhsqj0qsFE#D#E"),
                              bias + 0x181c91, frame - 632, first_worker_data + 16 * 16});
+        // Launch has only the parent runnable here. Use the existing pixel
+        // quantum for inflation too, after the checked reader release RET.
+        if (through == Through::launch) calls.back().batch_after_return = 16384;
         if (through >= Through::image_header)
             calls.push_back({Service::fill, service_base + 2, bias + 0x1923ad, frame - 1992,
                              frame - 1843, 0, 3});
