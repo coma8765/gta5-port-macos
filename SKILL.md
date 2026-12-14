@@ -8,3 +8,6 @@
 - Parallel work of codex, with pseudo mounts and parallel running it
 - Maximum emphasis on simplicity, architectural purity, and maintainability
 - Any changes must suggested for me via Pull Request
+- Review comments must be published in pr
+- Before and after work do rebase
+- No merge PR-s without my accept
