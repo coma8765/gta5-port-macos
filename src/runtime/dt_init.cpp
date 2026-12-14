@@ -6,6 +6,7 @@
 #include "runtime/agc_compute.hpp"
 #include "runtime/agc_compute_guard.hpp"
 #include "runtime/agc_viewport.hpp"
+#include "runtime/agc_vertex_copy.hpp"
 #include "runtime/agc_pair.hpp"
 #include "runtime/agc_uc_pair.hpp"
 #include "runtime/agc_topology.hpp"
@@ -649,6 +650,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     (!last_allocation || *last_allocation < main.continuation->temporary_begin)) return event;
                 next = upload.dispatch(*sites, engine, heap, direct_memory,
                                        last_allocation.value_or(0), allocation_size, event.exit, ret, cancel, deadline);
+            } else if (const auto& vertex = main.vertex_copy; vertex && ret == vertex->return_pc) {
+                if (!update_active || surface_pass || joined_workers != parked.size() ||
+                    lookup != main.launch_calls.end() || !direct_memory.mapped(vertex->options, 65536) ||
+                    !valid_vertex_copy(engine, event.exit.state, *vertex, main.nested_surface,
+                                       command_buffer, command_base)) return event;
+                next = *vertex;
             } else if (const auto& stream_site = main.stream_upload; stream_site && ret == stream_site->return_pc) {
                 if (!update_active || joined_workers != parked.size() || lookup != main.launch_calls.end()) return event;
                 next = stream_copy(*stream_site, main.stream_layout, event.exit, direct_memory, engine);

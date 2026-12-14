@@ -18,6 +18,7 @@
 #include "agc_compute.hpp"
 #include "agc_compute_guard.hpp"
 #include "agc_viewport.hpp"
+#include "agc_vertex_copy.hpp"
 #include "agc_pair.hpp"
 #include "agc_uc_pair.hpp"
 #include "agc_topology.hpp"
@@ -1819,6 +1820,7 @@ int main(int argc, char** argv) try {
     test_agc_compute();
     test_agc_compute_guard();
     test_agc_viewport();
+    test_vertex_copy();
     test_agc_pair();
     test_agc_uc_pair();
     test_agc_topology();
