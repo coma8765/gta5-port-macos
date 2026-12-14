@@ -14,6 +14,7 @@
 #include "runtime/agc_acquire.hpp"
 #include "runtime/agc_scratch.hpp"
 #include "runtime/agc_patch.hpp"
+#include "runtime/agc_builder.hpp"
 #include "runtime/agc_relocate.hpp"
 #include "runtime/agc_indirect.hpp"
 #include "runtime/agc_prim.hpp"
@@ -424,6 +425,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t update_voice{}, update_gain_sp{};
     struct RegisterList { uint64_t packet{}, table{}, count{}, pending{}; };
     RegisterList context{}, shader_list{}, config{};
+    SyncBuilder sync_builder;
     uint64_t scratch_ready{}, relocated{}, acquire_label{};
     uint64_t acquire_builder{};
     bool global_pending = false;
@@ -810,6 +812,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                      ? call.options : 0, shader_service(call.service),
                                  call.service == Service::callback_allocate ? &call : nullptr, &call);
         };
+        if (!sync_builder.accepts(call)) return event;
         switch (call.service) {
         case Service::pad_init:
             if (!run(services::pad_init_binding, [&](const auto&) { return pad.initialize(); }))
@@ -1959,6 +1962,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         default: throw std::runtime_error("unsupported_platform_service");
         }
+        sync_builder.returned(call);
         if (shader_step) {
             const auto word = call.service == Service::direct_allocate || call.service == Service::direct_map
                 ? stack_word(engine, call.output) : 0;
