@@ -697,6 +697,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                         }
                                     }
                                 }
+                                const auto vertex_sp = main_sp - 0x518;
+                                startup.main_call->vertex_copy = PlatformCall{Service::copy, user_trap + 10,
+                                    image.bias + 0x24f1f, vertex_sp, services::DirectMemory::base + 0x3fce00,
+                                    dcb - 36, 32, static_address};
+                                startup.main_call->vertex_copy->callers = PlatformCall::Callers{
+                                    vertex_sp + 40, vertex_sp + 72, image.bias + 0x1c87c, image.bias + 0x261d9f};
                                 const auto copies = update_copy_sites(image.bias, main_sp);
                                 updates.insert(updates.end(), copies.begin(), copies.end());
                                 startup.main_call->stream_layout = {image.bias + 0x2272580, 0x8a0080};
