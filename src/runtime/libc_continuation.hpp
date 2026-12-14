@@ -145,7 +145,8 @@ inline void finish_continuation(const std::optional<PlatformCall>& next, bool la
     } else if (next->service == Service::counter_read || next->service == Service::pad_read ||
                next->service == Service::pad_info || next->service == Service::dialog_update ||
                next->service == Service::sampler_pitch || next->service == Service::voice_control ||
-               next->service == Service::sampler_gain || next->service == Service::mixer_gain) {
+               next->service == Service::sampler_gain || next->service == Service::mixer_gain ||
+               next->service == Service::port_info || next->service == Service::pad_vibration) {
         ++platform_calls;
     } else if (next->service != Service::fill_run) ++libc_calls;
 }

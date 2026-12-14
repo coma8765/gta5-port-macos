@@ -76,6 +76,12 @@ inline bool ngs2_voice_run_binding(const loader::Binding& binding, uint64_t trap
            runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_voice_run_nid);
 }
 
+inline constexpr auto ngs2_voice_get_port_info_nid = "WCayTgob7-o";
+inline bool ngs2_voice_get_port_info_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_voice_get_port_info_nid);
+}
+
 class Ngs2 {
 public:
     // Silent workspace model. Reserve system metadata and 32 float channels
@@ -406,6 +412,23 @@ public:
         if (!configured && !sampler_ready(handle)) throw std::runtime_error("invalid_ngs2_sampler_sequence");
         auto it = gains_.find(handle);
         return it == gains_.end() ? 1.0f : it->second;
+    }
+
+    // AnyPS5 7251c7a862859da6026950850db2287ae027ba14, core/libs/prx/libSceNgs2.native/
+    // include/Ngs2Types.hpp:857-864 and src/Voice.cpp:1543-1580. Ready samplers
+    // have selected matrix 0 and patched port 0 to input 0 with no delay.
+    uint32_t voice_get_port_info(cpu::GuestMemory& memory, uint64_t handle, uint64_t port,
+                                 uint64_t output, uint64_t size) {
+        std::array<uint8_t, 24> info{};
+        if (port || size < info.size()) throw std::runtime_error("unsupported_ngs2_port_info");
+        checked_sample(memory, handle);
+        const auto destination = voice_destination(handle);
+        checked_submixer(memory, destination);
+        const auto volume = gain(handle);
+        std::memcpy(info.data() + 4, &volume, sizeof(volume));
+        std::memcpy(info.data() + 16, &destination, sizeof(destination));
+        write_result(memory, output, info);
+        return 0;
     }
 
     bool sampler_ready(uint64_t handle) const {
