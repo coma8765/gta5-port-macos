@@ -51,7 +51,10 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
         return pair(reg) || (reg >= 0x2c50 && reg <= 0x2c53);
     };
     CommandReducer reducer(vertex.empty() ? control : typed ? attributes : pair);
-    const auto events = reducer.reduce_ordered(input, capture.commands.address);
+    // Offline replay validates a recorded flip without presenting the target.
+    const auto events = !input.words.empty() && input.words.front() == 0xc0001200
+        ? reducer.reduce_frame(input, capture.commands.address).events
+        : reducer.reduce_ordered(input, capture.commands.address);
     const auto packets = inspect(input);
     auto overlaps = [](Address address, std::size_t size, const ImageView& view) {
         return address < view.address ? view.address - address < size
