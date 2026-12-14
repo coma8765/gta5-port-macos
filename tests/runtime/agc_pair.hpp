@@ -56,6 +56,7 @@ inline void test_nested_context() {
     constexpr NestedContext site{sp, 0x400030, 0x700000};
     std::map<uint64_t, uint64_t> saved{
         {surface.storage + 0xdf0, site.state},
+        {sp + 0xb8, sp + 0xe8},
         {sp + 0x90, dcb}, {sp + 0xa0, site.state}, {sp + 0xd4, 0x25},
         {sp + 0xd8, surface.storage}, {sp + 0xe8, sp + 0x118}, {sp + 0xf0, site.resume},
         {sp + 0x100, surface.target}, {sp + 0x108, surface.storage},
@@ -63,6 +64,11 @@ inline void test_nested_context() {
     auto word = [&](uint64_t address) { return saved.at(address); };
     auto valid = [&] { return site.matches(sp, surface, dcb, word); };
     if (!valid()) throw std::runtime_error("nested context owner rejected");
+    // Rebind enters through the selector without the pair wrapper.
+    // Leave its return and every other saved field intact.
+    saved[sp + 0xb8] += 8;
+    if (valid()) throw std::runtime_error("detached rebind selector frame");
+    saved[sp + 0xb8] -= 8;
     for (auto& [address, value] : saved) {
         ++value;
         if (valid()) throw std::runtime_error("changed context owner accepted");
