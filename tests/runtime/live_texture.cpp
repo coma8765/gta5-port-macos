@@ -940,6 +940,97 @@ void nested_gain() {
     check(!mixed(), "accepted sampler caller at nested mixer site");
 }
 
+void sampler_sync_callers() {
+    constexpr uint64_t bias = 0x800000, dcb = 0x900000, base = 0x100030000ull;
+    unsigned activations = 0;
+    SyncSites sites(bias, dcb, [&](auto, uint64_t, const char*) {
+        return user_trap + 2 * ++activations;
+    });
+    std::vector<PlatformCall> calls;
+    sites.append_sampler(calls, frame);
+    constexpr size_t group = 13;
+    check(activations == 9 && calls.size() == 2 * group, "missing nested sampler synchronization");
+
+    auto engine = cpu::unicorn();
+    engine->map(dcb, 4096, 6);
+    engine->map(base, 16384, 6);
+    engine->protect_data(base, 16384, 6);
+    auto store = [&](uint64_t address, const auto& value) {
+        engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    auto verify = [&](uint64_t address, const auto& value) {
+        std::array<uint8_t, sizeof(value)> actual{};
+        engine->read(address, actual);
+        check(actual == std::bit_cast<decltype(actual)>(value), "sampler event packet or cursor");
+    };
+    for (size_t index : {0u, 1u}) {
+        const auto sp = frame - (index ? 0x5b8 : 0x588);
+        const auto parent = sp + 0xb8;
+        const auto resume = bias + (index ? 0x1a371 : 0x35fa);
+        const auto first = index * group;
+        const auto builder = sp - 8;
+        const auto& copy = calls[first + 6];
+        check(copy.service == Service::scratch_copy && copy.source == builder - 0x468 &&
+              copy.output == dcb && copy.callers && copy.callers->parent == builder,
+              "sampler scratch relocation");
+        constexpr std::array patches{PatchOp::payload, PatchOp::write, PatchOp::wait, PatchOp::release};
+        for (size_t i = 0; i < patches.size(); ++i) {
+            const auto& patch = calls[first + 7 + i];
+            check(patch.service == Service::scratch_patch && patch.length == uint64_t(patches[i]) &&
+                  patch.output == builder - 0x478 && patch.source == dcb && patch.callers &&
+                  patch.callers->rbp == builder && patch.callers->parent == sp + 0x78,
+                  "sampler patch order or frame");
+        }
+        const auto& range = calls[first + 11];
+        check(range.service == Service::acquire && range.source == 1 && range.callers &&
+              range.callers->rbp == builder && range.callers->parent_resume == bias + 0x1a2f0,
+              "sampler range acquire");
+        for (size_t i = 0; i < group; ++i) {
+            const auto& site = calls[first + i];
+            const auto& other = calls[(1 - index) * group + i];
+            check(site.surface_sync && site.service == other.service && site.trap_pc == other.trap_pc &&
+                  site.return_pc == other.return_pc && site.rsp + (index ? 0x30 : 0) == calls[i].rsp,
+                  "sampler sync layout");
+        }
+
+        // Preserve a previous command and one reserved word around the two events.
+        std::array<uint32_t, 6> words{};
+        words.fill(0xa5a5a5a5);
+        std::array<uint64_t, 7> state{base, base + sizeof(words), base + 4, 0, 0, 0, 1};
+        store(dcb, state);
+        store(base, words);
+        std::map<uint64_t, uint64_t> saved{
+            {sp + 0x78, parent}, {sp + 0x80, bias + 0x1a2f0}, {parent + 8, resume}};
+        for (size_t i : {0u, 1u, 12u}) {
+            const auto& call = calls[first + i];
+            check(call.output == dcb && call.callers.has_value(), "sampler DCB owner");
+            cpu::Registers args{.rsp = call.rsp, .rdi = dcb, .rsi = call.source, .rbp = sp + 0x78};
+            auto matches = [&](const PlatformCall& site) {
+                return site.callers->matches(args, [&](uint64_t p) { return saved.at(p); });
+            };
+            check(matches(call) && !matches(calls[(1 - index) * group + i]), "crossed sampler caller");
+            for (auto& entry : saved) {
+                ++entry.second;
+                check(!matches(call), "changed sampler caller");
+                --entry.second;
+            }
+            if (i == 12) {
+                check(call.service == Service::acquire && !call.source && call.rsp == sp - 16,
+                      "sampler global acquire");
+                continue;
+            }
+            check(call.service == Service::event_write && call.rsp == sp &&
+                  call.source == (i ? 46u : 16u), "sampler event type");
+            check(agc_event_write(*engine, args) == state[2], "sampler event return");
+            words[1 + 2 * i] = 0xc0004600;
+            words[2 + 2 * i] = i ? 0x2e : 0x410;
+            state[2] += 8;
+            verify(dcb, state);
+            verify(base, words);
+        }
+    }
+}
+
 void sync_callers() {
     constexpr uint64_t bias = 0x800000;
     unsigned activations = 0;
@@ -1729,6 +1820,7 @@ int main(int argc, char** argv) try {
     mapping();
     libc_calls();
     sync_callers();
+    sampler_sync_callers();
     test_embedded_sites();
     post_pixel_calls();
     test_static_guard();
