@@ -308,7 +308,98 @@ public:
         return 0;
     }
 
+    // Silent, per-voice startup sequence. AnyPS5 at the pinned revision
+    // above, Ngs2Types.hpp:79,109,514-519,550-577 and Voice.cpp:1141.
+    uint32_t sampler_control(cpu::GuestMemory& memory, uint64_t handle, uint64_t command) {
+        auto& stage = checked_sampler(memory, handle);
+        if (stage == SamplerStage::empty) {
+            // One terminal setup for mono PCM I16LE at 48 kHz. The last
+            // reserved word is outside the waveform and channel mask.
+            struct Setup {
+                uint32_t size_next, id, waveform, channels, rate;
+                uint32_t config, offset, margin, mask, reserved;
+            };
+            static_assert(sizeof(Setup) == 40);
+            const auto p = sampler_command<Setup>(memory, command);
+            if (p.size_next != 40 || p.id != 0x10000000 || p.waveform != 0x12 ||
+                p.channels != 1 || p.rate != 48000 || p.config || p.offset || p.margin || p.mask)
+                throw std::runtime_error("unsupported_ngs2_voice_command");
+            stage = SamplerStage::configured;
+        } else if (stage == SamplerStage::matrix) {
+            struct Patch {
+                uint32_t size_next, id, port, input;
+                uint64_t destination;
+            };
+            static_assert(sizeof(Patch) == 24);
+            const auto p = sampler_command<Patch>(memory, command);
+            if (p.size_next != 24 || p.id != 5 || p.port || p.input)
+                throw std::runtime_error("unsupported_ngs2_patch");
+            checked_submixer(memory, p.destination);
+            routes_.insert_or_assign(handle, p.destination);
+            stage = SamplerStage::patched;
+        } else {
+            throw std::runtime_error("invalid_ngs2_sampler_sequence");
+        }
+        return 0;
+    }
+
+    // Ngs2Types.hpp:828-840 and Voice.cpp:20-30,1396-1409. Port zero
+    // selects matrix zero, then unity volume after the patch. Both
+    // command variants consume only the low word of the value union.
+    uint32_t sampler_run(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, uint64_t count) {
+        if (count != 1) throw std::runtime_error("unsupported_ngs2_voice_count");
+        auto& stage = checked_sampler(memory, handle);
+        const auto record = sampler_command<std::array<uint32_t, 4>>(memory, command);
+        if (stage == SamplerStage::configured) {
+            if (record[0] != 7 || record[1] != 0x300 || record[2])
+                throw std::runtime_error("unsupported_ngs2_voice_command");
+            stage = SamplerStage::matrix;
+        } else if (stage == SamplerStage::patched) {
+            if (record[0] != 6 || record[1] != 0x100 || record[2] != std::bit_cast<uint32_t>(1.0f))
+                throw std::runtime_error("unsupported_ngs2_voice_command");
+            checked_submixer(memory, voice_destination(handle));
+            stage = SamplerStage::ready;
+        } else {
+            throw std::runtime_error("invalid_ngs2_sampler_sequence");
+        }
+        return 0;
+    }
+
+    bool sampler_ready(uint64_t handle) const {
+        const auto* rack = lookup_rack(sampler_handle);
+        return rack && handle >= rack->first_voice && handle - rack->first_voice < rack->voices &&
+               samplers_[handle - rack->first_voice] == SamplerStage::ready;
+    }
+
 private:
+    enum class SamplerStage : uint8_t { empty, configured, matrix, patched, ready };
+    std::array<SamplerStage, sampler_voices> samplers_{};
+
+    template<class T> static T sampler_command(cpu::GuestMemory& memory, uint64_t command) {
+        std::array<uint8_t, sizeof(T)> bytes{};
+        if (!command || memory.read(command, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_command_unreadable");
+        return std::bit_cast<T>(bytes);
+    }
+
+    SamplerStage& checked_sampler(cpu::GuestMemory& memory, uint64_t handle) {
+        const auto& rack = checked_rack(memory, sampler_handle);
+        if (handle < rack.first_voice || handle - rack.first_voice >= rack.voices)
+            throw std::runtime_error("invalid_ngs2_voice");
+        const auto index = handle - rack.first_voice;
+        checked_voice(memory, rack, index);
+        return samplers_[index];
+    }
+
+    void checked_submixer(cpu::GuestMemory& memory, uint64_t handle) const {
+        const auto& rack = checked_rack(memory, submixer_handle);
+        if (!rack.inputs || handle < rack.first_voice || handle - rack.first_voice >= rack.voices)
+            throw std::runtime_error("unsupported_ngs2_patch");
+        const auto index = handle - rack.first_voice;
+        checked_voice(memory, rack, index);
+        if (!channels_[index]) throw std::runtime_error("ngs2_voice_not_configured");
+    }
+
     struct Master {
         uint32_t channels{};
         std::optional<uint32_t> output;

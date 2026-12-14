@@ -279,12 +279,80 @@ void create_checks() {
     mem.bytes[mix_info + 168] ^= 1;
     fails("invalid_ngs2_voice_backing", control);
     mem.bytes[mix_info + 168] ^= 1;
+    // Separate generated sampler records with nonzero reserved and union tails.
+    constexpr auto pcm = result + 48, matrix = result + 96, route = result + 120, unity = result + 160;
+    put(pcm, uint64_t{0x10000000} << 32 | 40);
+    put(pcm + 8, uint64_t{1} << 32 | 0x12);
+    put(pcm + 16, 48000);
+    put(pcm + 24, 0);
+    put(pcm + 32, uint64_t{0xaaaa} << 32);
+    put(matrix, uint64_t{0x300} << 32 | 7);
+    put(matrix + 8, uint64_t{0xbbbb} << 32);
+    put(route, uint64_t{5} << 32 | 24);
+    put(route + 8, 0);
+    put(route + 16, 0x2000);
+    put(unity, uint64_t{0x100} << 32 | 6);
+    put(unity + 8, uint64_t{0xcccc} << 32 | 0x3f800000);
+    const auto sampler_writes = mem.writes;
+    auto setup_sampler = [&] { return system.sampler_control(mem, 0x1000, pcm); };
+    auto set_matrix = [&] { return system.sampler_run(mem, 0x1000, matrix, 1); };
+    auto patch_sampler = [&] { return system.sampler_control(mem, 0x1000, route); };
+    auto set_volume = [&] { return system.sampler_run(mem, 0x1000, unity, 1); };
+    auto corrupt = [&](size_t address, size_t count, auto invoke) {
+        for (size_t i = 0; i < count; ++i) {
+            mem.bytes[address + i] ^= 1;
+            fails("unsupported_ngs2_voice_command", invoke);
+            mem.bytes[address + i] ^= 1;
+        }
+    };
+    fails("invalid_ngs2_voice", [&] { system.sampler_control(mem, 0x1100, pcm); });
+    fails("invalid_ngs2_voice", [&] { system.sampler_run(mem, 0x2000, matrix, 1); });
+    fails("ngs2_command_unreadable", [&] { system.sampler_control(mem, 0x1000, mem.bytes.size() - 39); });
+    fails("invalid_ngs2_sampler_sequence", set_matrix);
+    mem.bytes[rack_info + 168] ^= 1;
+    fails("invalid_ngs2_voice_backing", setup_sampler);
+    mem.bytes[rack_info + 168] ^= 1;
+    corrupt(pcm, 36, setup_sampler);
+    check(!setup_sampler());
+    fails("invalid_ngs2_sampler_sequence", patch_sampler);
+    fails("unsupported_ngs2_voice_count", [&] { system.sampler_run(mem, 0x1000, matrix, 2); });
+    fails("ngs2_command_unreadable", [&] { system.sampler_run(mem, 0x1000, UINT64_MAX, 1); });
+    corrupt(matrix, 12, set_matrix);
+    check(!set_matrix());
+    fails("invalid_ngs2_sampler_sequence", set_volume);
+    fails("ngs2_voice_not_configured", patch_sampler);
+    check(!system.voice_destination(0x1000));
+
     const auto before_control = mem.bytes;
     for (size_t i = 0; i < 5; ++i) {
         check(system.submixer_channels(i) == 0);
         check(system.voice_control(mem, 0x2000 + i, command) == 0);
         check(system.submixer_channels(i) == 2 && mem.bytes == before_control);
     }
+    for (unsigned i = 0; i < 16; ++i) {
+        mem.bytes[route + i] ^= 1;
+        fails("unsupported_ngs2_patch", patch_sampler);
+        mem.bytes[route + i] ^= 1;
+    }
+    put(route + 16, 0x2005);
+    fails("unsupported_ngs2_patch", patch_sampler);
+    put(route + 16, 0x2000);
+    mem.bytes[mix_info + 168] ^= 1;
+    fails("invalid_ngs2_voice_backing", patch_sampler);
+    mem.bytes[mix_info + 168] ^= 1;
+    check(!system.voice_destination(0x1000) && !patch_sampler());
+    check(system.voice_destination(0x1000) == 0x2000);
+    corrupt(unity, 12, set_volume);
+    check(!system.sampler_ready(0x1000) && !set_volume() && system.sampler_ready(0x1000));
+    fails("invalid_ngs2_sampler_sequence", set_volume);
+    check(!system.voice_playing(0x1000) && !system.sampler_ready(0x1001));
+    check(!system.sampler_control(mem, 0x10ff, pcm));
+    check(!system.sampler_run(mem, 0x10ff, matrix, 1));
+    check(!system.sampler_control(mem, 0x10ff, route));
+    check(!system.sampler_run(mem, 0x10ff, unity, 1));
+    check(system.sampler_ready(0x10ff) && !Ngs2{}.sampler_ready(0x10ff));
+    check(mem.writes == sampler_writes && mem.bytes == before_control);
+
     constexpr uint64_t reverb_work = 71300, reverb_info = 71304, reverb_output = result + 80;
     mem.bytes.resize(reverb_work + 199, 0xa5);
     fails("unsupported_ngs2_rack", [&] { Ngs2::rack_query(mem, 8193, options, context); });
