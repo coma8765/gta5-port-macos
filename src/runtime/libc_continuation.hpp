@@ -80,6 +80,8 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
                (address >= ranges.temporary_begin && heap.contains(address, r.rdx));
     };
     if (!allowed(r.rdi)) return std::nullopt;
+    if (services::memcmp_binding(binding, pc) && r.rdx == 6 && allowed(r.rsi))
+        return PlatformCall{Service::memcmp, pc, ret, r.rsp, r.rdi, r.rsi, r.rdx};
     if (services::memcpy_binding(binding, pc) && allowed(r.rsi))
         return PlatformCall{Service::copy, pc, ret, r.rsp, r.rdi, r.rsi, r.rdx};
     if (!services::libc_function_binding(binding, pc, "8zTFvBIAIN8")) return std::nullopt;

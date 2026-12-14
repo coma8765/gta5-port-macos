@@ -16,6 +16,10 @@ inline constexpr auto thread_pad_destroy_nid = "gjLRZgfb3i0";
 // _Thrd_id returns the current guest pthread identity. The runtime
 // installs a distinct self-pointer at FS for the main and worker contexts.
 // https://github.com/boykopovar/AnyPS5/blob/main/docs/dev/debt/libc.md
+inline constexpr auto thread_join_nid = "YvmY5Jf0VYU";
+inline bool thread_join_binding(const loader::Binding& b, uint64_t trap) {
+    return trap && trap != UINT64_MAX && libc_function_binding(b, trap, thread_join_nid);
+}
 inline constexpr auto thread_id_nid = "np6xXcXEnXE";
 inline bool thread_id_binding(const loader::Binding& b, uint64_t trap) {
     return trap && trap != UINT64_MAX && libc_function_binding(b, trap, thread_id_nid);

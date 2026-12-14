@@ -56,6 +56,31 @@ void binding() {
 
 int main() {
     binding();
+    struct Records final : cpu::GuestMemory {
+        uint8_t last{};
+        cpu::CopyResult read(uint64_t address, std::span<uint8_t> out) override {
+            require(out.size() == 6, "comparison width");
+            if (address != 1 && address != 7) return cpu::CopyResult::unmapped;
+            out.back() = address == 1 ? last : 0;
+            return cpu::CopyResult::ok;
+        }
+        cpu::CopyResult write(uint64_t, std::span<const uint8_t>) override {
+            throw std::runtime_error("unexpected comparison write");
+        }
+    } records;
+    require(!guest_memcmp(records, 1, 7, 6), "equal records");
+    records.last = 255;
+    require(guest_memcmp(records, 1, 7, 6) == 255 && guest_memcmp(records, 7, 1, 6) == uint32_t(-255),
+            "unsigned comparison beyond a zero");
+    for (auto length : {5, 6, 7}) {
+        try { guest_memcmp(records, 1, 9, length); }
+        catch (const std::runtime_error& e) {
+            require(std::string_view(e.what()) == (length == 6 ? "memcmp_read_denied" : "unsupported_memcmp_length"),
+                    "comparison error");
+            continue;
+        }
+        throw std::runtime_error("unchecked comparison");
+    }
     Memory m;
     auto reject = [&](uint64_t a, uint64_t b, std::string_view reason = "strcmp_read_denied") {
         try {

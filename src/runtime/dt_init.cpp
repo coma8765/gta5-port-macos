@@ -133,12 +133,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     if (!init.address || init.return_pc != caller.rip + 5 || caller.rsp < 48 ||
         caller.rsp % 16 || !startup.constructors.empty() || !returned)
         throw std::runtime_error("invalid_dt_init_entry");
+    uint64_t active_fs = caller.fs;
     bool pending_boundary{};
     auto stopped = [&](uint64_t pc) {
         if (!pending_boundary) event = dispatch(traps, pc);
         pending_boundary = false;
         if (event.exit.reason != cpu::Reason::stopped) return false;
-        if (event.exit.state.rip != pc || event.exit.state.fs != caller.fs)
+        if (event.exit.state.rip != pc || event.exit.state.fs != active_fs)
             throw std::runtime_error("invalid_init_checkpoint");
         return true;
     };
@@ -156,7 +157,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (fill && !binding.symbol.starts_with("8zTFvBIAIN8#")) return false;
         const auto regs = event.exit.state;
         auto ret = stack_word(engine, regs.rsp);
-        if ((regs.rsp & 15) != 8 || regs.rsp >= ceiling ||
+        if (regs.fs != active_fs || (regs.rsp & 15) != 8 || regs.rsp >= ceiling ||
             !service_call(engine, init, ret, binding.target) ||
             (binding.symbol.starts_with("tsvEmnenz48#") &&
              (regs.rdi < init.text_begin || regs.rdi >= init.text_end)))
@@ -173,7 +174,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         event = dispatch({}, ret);
         if (event.exit.reason != cpu::Reason::stopped) return false;
         if (event.exit.state.rip != ret || event.exit.state.rsp != regs.rsp + 8 ||
-            event.exit.state.fs != caller.fs) throw std::runtime_error("invalid_service_return");
+            event.exit.state.fs != active_fs) throw std::runtime_error("invalid_service_return");
         return true;
     };
     for (auto target : init.targets) {
@@ -219,7 +220,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     };
     std::array<Worker, 16> parked{};
     size_t parked_count{};
-    uint64_t active_fs = caller.fs;
+    std::optional<WaitingParent> joining;
+    Worker* joined_worker{};
     // Platform calls return through a verified guest RET. Check the
     // frame, immutable CALL/PLT and current slot before changing session state.
     auto platform_call = [&](const auto& site, auto binding_matches, auto invoke,
@@ -252,6 +254,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         // Launch suspends the caller at its trap. Only _Release can
         // enable that caller's RET after the worker owns its arguments.
         if (waiting_parent && waiting_parent->thread == event.thread) return true;
+        if (joining && joining->thread == event.thread) return true;
         engine.set_rax(event.thread, status);
         last_state.rax = status;
         event = dispatch({}, site.return_pc);
@@ -334,6 +337,32 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (site == main.calls.end()) {
             if (!main.continuation) break;
             if (stopped(main.return_pc)) {
+                if (joining) {
+                    // The child must actually return through its entry sentinel.
+                    // No parent RET on service boundaries, faults or cancellation.
+                    if (event.thread != joined_worker->thread || event.exit.state.rsp != active_fs + 0x42000)
+                        throw std::runtime_error("invalid_join_return");
+                    const auto parent = *joining;
+                    if (stack_word(engine, parent.state.rsp) != parent.return_pc)
+                        throw std::runtime_error("invalid_join_parent");
+                    joined_worker->state.fs = 0;
+                    joining.reset();
+                    joined_worker = nullptr;
+                    runnable.front() = parent.thread;
+                    active_fs = caller.fs;
+                    last_state = parent.state;
+                    engine.set_rax(parent.thread, 0);
+                    last_state.rax = 0;
+                    event = dispatch({}, parent.return_pc);
+                    if (event.exit.reason != cpu::Reason::stopped) return event;
+                    const auto& after = event.exit.state;
+                    if (event.thread != parent.thread || after.rip != parent.return_pc ||
+                        after.rsp != parent.state.rsp + 8 || after.fs != active_fs || after.rax)
+                        throw std::runtime_error("invalid_join_parent_return");
+                    ++main_services;
+                    ++platform_calls;
+                    continue;
+                }
                 pending_boundary = true;
                 break;
             }
@@ -341,9 +370,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 event.exit.state.rsp >= regs.rsp) return event;
             const auto& binding = *startup.targets.at(event.exit.trap_pc);
             const auto ret = stack_word(engine, event.exit.state.rsp);
-            shader_step = !upload.active() && shader_upload.accepts(main.shader_upload, event.exit, ret);
-            texture = !shader_step && main.texture && (upload.active() || ret == main.texture->allocate.return_pc);
-            if (shader_step) {
+            shader_step = !joining && !upload.active() && shader_upload.accepts(main.shader_upload, event.exit, ret);
+            texture = !joining && !shader_step && main.texture && (upload.active() || ret == main.texture->allocate.return_pc);
+            if (joining) {
+                if (event.thread != joined_worker->thread || active_fs != joined_worker->state.fs)
+                    throw std::runtime_error("invalid_join_worker");
+                const auto& ranges = *main.continuation;
+                LibcContinuation worker{ranges.image_begin, ranges.image_end,
+                                        active_fs + 0x2000, active_fs + 0x42000 - 8, ranges.temporary_begin};
+                next = next_libc_call(worker, heap, binding, event.exit, ret);
+                if (!next || (next->service != Service::copy && next->service != Service::fill &&
+                              next->service != Service::memcmp)) return event;
+            } else if (shader_step) {
                 if (!shader_upload.active()) {
                     if (!main.shader_image_slot || !shader_upload.begin(engine.memory(), *main.continuation,
                                                                         stack_word(engine, main.shader_image_slot)))
@@ -387,6 +425,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     next->output -= sampler_depth;
                     next->source += sampler_index;
                 }
+            } else if (main.join && ret == main.join->return_pc) {
+                next = *main.join;
             } else if (main.gain && ret == main.gain->return_pc && event.exit.state.rsp == main.gain->rsp &&
                        stack_word(engine, main.gain->rsp + 64) == main.gain->source) {
                 next = *main.gain;
@@ -972,6 +1012,29 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         }
+        case Service::thread_join:
+            if (!run(services::thread_join_binding, [&](const auto& args) {
+                if (runnable.size() != 1 || waiting_parent || joining || active_fs != caller.fs ||
+                    !args.rdi || args.rsi || args.rdi == active_fs)
+                    throw std::runtime_error("invalid_join");
+                for (size_t i = 0; i < parked_count; ++i) {
+                    if (parked[i].state.fs != args.rdi) continue;
+                    services::current_thread_id(engine.memory(), args.rdi);
+                    joined_worker = &parked[i];
+                    joining = WaitingParent{event.thread, args, call.return_pc};
+                    runnable.front() = joined_worker->thread;
+                    active_fs = args.rdi;
+                    last_state = joined_worker->state;
+                    return args.rax;
+                }
+                throw std::runtime_error("unknown_join_worker");
+            })) return event;
+            continue;
+        case Service::memcmp:
+            if (!run(services::memcmp_binding, [&](const auto& args) {
+                return services::guest_memcmp(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            break;
         case Service::thread_id:
             if (!run(services::thread_id_binding, [&](const auto& args) {
                 return services::current_thread_id(engine.memory(), args.fs);

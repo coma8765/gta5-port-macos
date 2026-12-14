@@ -491,6 +491,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                      inner_frame - 296, inner_frame - 248, 0x1048, 0, inner_frame - 144},
                                     {Service::sampler_play, user_trap + 30, image.bias + 0x17410,
                                      inner_frame - 264, inner_frame - 232, 0x1048, 1}};
+                                startup.main_call->join = PlatformCall{Service::thread_join,
+                                    activate(Through::launch, 0x2253260, "YvmY5Jf0VYU#D#E"),
+                                    image.bias + 0x16195d, inner_frame + 56, 0};
+                                activate(Through::launch, 0x22526a8, "DfivPArhucg#D#E");
                                 activate(Through::launch, 0x2253278, "np6xXcXEnXE#D#E");
                                 activate(Through::launch, 0x2252828, "88Vv-AzHVj8#D#E");
                                 startup.main_call->gain = PlatformCall{Service::sampler_gain,
