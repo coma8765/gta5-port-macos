@@ -88,9 +88,28 @@ int main(int argc, char **argv) {
                                   @"slot  10", @"fault_address  0x400", @"graphics_submission  not_reached"])
             if (![blocked containsString:field]) return 1;
         if ([blocked containsString:@"submission decoded"]) return 1;
-        NSString *submitted = diagnostics(@{@"executed": @YES, @"graphics_submission": @"decoded",
-                                             @"graphics_source": @"live", @"video_buffers_registered": @YES}, nil, NO);
-        if (![submitted containsString:@"Guest graphics submission decoded"]) return 1;
+        NSMutableDictionary *restart = boundary.mutableCopy;
+        restart[@"source_unchanged"] = @YES;
+        restart[@"texture_source_released"] = @YES;
+        restart[@"continued_libc_calls"] = @23;
+        NSString *released = diagnostics(restart, @"worker_exit_1", NO);
+        if (![released hasPrefix:@"Texture uploaded and source pixels released"] ||
+            ![released containsString:@"continued_libc_calls  23"] ||
+            ![released containsString:@"verified  no"]) return 1;
+        if (!expectedLaunchStop(restart, @"worker_exit_1", NO) ||
+            expectedLaunchStop(restart, @"worker_exit_1", YES) ||
+            expectedLaunchStop(restart, @"worker_signal", NO) || expectedLaunchStop(restart, nil, NO)) return 1;
+        restart[@"reason"] = @"service_boundary";
+        if (!expectedLaunchStop(restart, @"worker_exit_1", NO)) return 1;
+        for (NSString *field in @[@"executed", @"source_unchanged", @"texture_source_released", @"verified", @"reason"]) {
+            NSMutableDictionary *failed = restart.mutableCopy;
+            failed[field] = [field isEqual:@"reason"] ? (id)@"deadline" : @(![restart[field] boolValue]);
+            if (expectedLaunchStop(failed, @"worker_exit_1", NO)) return 1;
+        }
+        restart[@"graphics_submission"] = @"decoded";
+        restart[@"graphics_source"] = @"live";
+        NSString *submitted = diagnostics(restart, @"worker_exit_1", NO);
+        if (![submitted hasPrefix:@"Guest graphics submission decoded"]) return 1;
         NSString *init = diagnostics(@{@"dt_init_returned": @YES, @"constructors_returned": @144}, nil, NO);
         if (![init containsString:@"dt_init_returned  yes"] ||
             ![init containsString:@"constructors_returned  144"]) return 1;

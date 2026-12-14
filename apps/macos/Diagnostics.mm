@@ -53,11 +53,21 @@ NSString *startupDescription(NSString *launchFlag) {
     return @"Run to the selected startup boundary.";
 }
 
+// A successful restart probe may end at an unsupported guest call. Keep
+// the worker's failure and verification fields intact in its JSON report.
+BOOL expectedLaunchStop(NSDictionary *report, NSString *error, BOOL stopRequested) {
+    return !stopRequested && [error isEqual:@"worker_exit_1"] &&
+        [report[@"executed"] isEqual:@YES] && [report[@"source_unchanged"] isEqual:@YES] &&
+        [report[@"texture_source_released"] isEqual:@YES] && [report[@"verified"] isEqual:@NO] &&
+        ([report[@"reason"] isEqual:@"service_boundary"] || [report[@"reason"] isEqual:@"unresolved_call"]);
+}
+
 // Report only observed progress, even if the selected mode aimed further.
 static NSString *progress(NSDictionary *report) {
     if (![report[@"executed"] isEqual:@YES]) return nil;
     if ([report[@"graphics_submission"] isEqual:@"decoded"] &&
         [report[@"graphics_source"] isEqual:@"live"]) return @"Guest graphics submission decoded";
+    if ([report[@"texture_source_released"] isEqual:@YES]) return @"Texture uploaded and source pixels released";
     if ([report[@"video_buffers_registered"] isEqual:@YES]) return @"Two video buffers registered";
     if ([report[@"agc_initialized"] isEqual:@YES]) return @"AGC version 13 initialized";
     if ([report[@"uds_registered"] isEqual:@YES]) return @"Local UDS context registered";
@@ -112,7 +122,8 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
     }
     for (NSString *key in @[@"track", @"status", @"last_stage", @"reason", @"executed",
                             @"verified", @"module", @"provider", @"target", @"slot", @"guest_pc", @"fault_address", @"resume_pc",
-                            @"return_pc", @"init_env_returned", @"atexit_returns",
+                            @"return_pc", @"texture_source_released", @"continued_libc_calls",
+                            @"init_env_returned", @"atexit_returns",
                             @"graphics_submission", @"graphics_source", @"queue_id",
                             @"sequence", @"submit_pc", @"command_words", @"resource_count",
                             @"graphics_error", @"capture_file",

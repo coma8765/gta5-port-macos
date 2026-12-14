@@ -275,6 +275,10 @@ struct ReplaySession {
         NSData *json = [NSJSONSerialization dataWithJSONObject:report options:0 error:nil];
         if (!json || fwrite(json.bytes, 1, json.length, stdout) != json.length) exit(1);
         putchar('\n');
+        if (expectedLaunchStop(report, error, stopped)) {
+            fprintf(stderr, "restart_reached_diagnostic_stop\n");
+            exit(0);
+        }
         exit(!stopped && !error && [report[@"executed"] isEqual:@YES] &&
              [report[@"source_unchanged"] isEqual:@YES] && [report[@"verified"] isEqual:@YES] ? 0 : 1);
     }
