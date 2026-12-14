@@ -13,5 +13,8 @@ public:
     ~ComputeRenderer();
     int run(std::span<const ps5::gpu::Word> code, std::span<const ps5::gpu::Word> input,
             std::span<ps5::gpu::Word> output);
+    // RDNA uses a single exact-sized workgroup, one uint per local x.
+    int run_rdna(std::span<const ps5::gpu::Word> code, std::span<const ps5::gpu::Word> input,
+                 std::span<ps5::gpu::Word> output);
     unsigned compilations() const;
 };
