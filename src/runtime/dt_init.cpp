@@ -448,6 +448,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     Service compute_next = Service::sh_upload;
     uint32_t compute_records{};
     uint64_t compute_parent{}, compute_cursor{};
+    uint64_t first_primitive{}, primitive_destination{};
     uint64_t direct_packet{}, direct_outer{}, direct_sp{};
     bool wide_pixel{};
     uint32_t direct_offset{};
@@ -663,6 +664,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     (!last_allocation || *last_allocation < main.continuation->temporary_begin)) return event;
                 next = upload.dispatch(*sites, engine, heap, direct_memory,
                                        last_allocation.value_or(0), allocation_size, event.exit, ret, cancel, deadline);
+            } else if (const auto& copy = main.primitive_copy; copy && ret == copy->return_pc) {
+                if (!update_active || surface_pass || joined_workers != parked.size() ||
+                    lookup != main.launch_calls.end() || copy->rsp != event.exit.state.rsp ||
+                    !valid_command_buffer(engine, command_buffer, command_base, primitive_destination + 56, true) ||
+                    !valid_primitive_copy(engine, event.exit.state, main.topology_bias, main.nested_surface.storage,
+                                          command_buffer, first_primitive, primitive_destination)) return event;
+                next = *copy;
+                next->source = first_primitive + 8;
+                next->output = primitive_destination + 8;
             } else if (const auto& vertex = main.vertex_copy; vertex && ret == vertex->return_pc) {
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
                     lookup != main.launch_calls.end() || !direct_memory.mapped(vertex->options, 65536) ||
@@ -865,6 +875,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             pending_boundary = true;
         }
         const auto& call = next ? *next : *site++;
+        if (primitive_destination && (!main.primitive_copy || call.service != Service::copy ||
+            call.return_pc != main.primitive_copy->return_pc)) return event;
         if (vertex_entry && call.service != Service::draw_auto) return event;
         if (compute_next != Service::sh_upload && compute_next != call.service) return event;
         const bool restart_shader = !frame_step && call.service == Service::sh_indirect;
@@ -954,6 +966,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
+            primitive_destination = 0;
             returned_copy = true;
             break;
         case Service::sysmodule:
@@ -1768,16 +1781,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                              args.rsp + 0x40 == main.nested_context.sp;
                 direct_sp = args.rsp;
                 if (!frame_step) {
-                    if (!update_active || !ps || direct_packet || args.rdi != command_buffer ||
+                    if (!update_active || direct_packet || args.rdi != command_buffer ||
                         args.r8 || args.r9 != (wide_pixel ? 20 : 12) ||
                         (wide_pixel && (stack_word(engine, args.rsp + 16) != 20 || surface_pass ||
                             !main.nested_context.matches(args.rsp + 0x40, main.nested_surface, command_buffer,
                                 [&](uint64_t a) { return stack_word(engine, a); }))) ||
                         args.rbp != args.rsp + 24 || stack_word(engine, args.rbp) != args.rsp + 0x68 ||
-                        !valid_pixel_frame(engine, args.rsp, call.length) ||
+                        (ps ? !valid_pixel_frame(engine, args.rsp, call.length) :
+                              (wide_pixel || surface_pass || context.capacity == 512 ||
+                               !valid_primitive_frame(engine, args.rsp, call.length))) ||
                         !valid_command_buffer(engine, command_buffer, command_base, 0))
                         throw std::runtime_error("invalid_pixel_reservation");
-                    direct_outer = stack_word(engine, args.rsp + 176);
+                    direct_outer = stack_word(engine, args.rsp + (ps ? 176 : 160));
                 }
                 if (!agc.initialized() || args.rdi != call.output || args.rbp != args.rsp + 24 ||
                     args.rsi != (ps ? 12 : 0x8c) ||
@@ -1793,7 +1808,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(payload_binding, [&](const auto& args) {
                 if (!frame_step && (!update_active || !direct_outer || call.source != command_buffer ||
                     args.rsp < 32 || args.rsp - 32 != direct_sp ||
-                    !valid_pixel_frame(engine, direct_sp, call.length, direct_outer) ||
+                    (direct_offset == 0x8c ?
+                        (surface_pass || !valid_primitive_frame(engine, direct_sp, call.length) ||
+                         stack_word(engine, direct_sp + 160) != direct_outer) :
+                        !valid_pixel_frame(engine, direct_sp, call.length, direct_outer)) ||
                     !valid_command_buffer(engine, command_buffer, command_base, direct_packet + (wide_pixel ? 88 : 56), true)))
                     throw std::runtime_error("invalid_pixel_payload");
                 if (!direct_packet || args.rsi != direct_packet || args.rdi != call.output ||
@@ -1805,6 +1823,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                                 [&](uint64_t a) { return stack_word(engine, a); });
                 return agc_payload(engine, args, direct_offset);
             })) return event;
+            if (direct_offset == 0x8c) {
+                if (frame_step) first_primitive = direct_packet;
+                else primitive_destination = direct_packet;
+            }
             direct_packet = 0;
             direct_offset = 0;
             direct_outer = 0;

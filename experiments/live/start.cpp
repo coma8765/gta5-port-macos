@@ -658,6 +658,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     updates.push_back(site);
                                 }
                                 startup.main_call->viewport_template = image.bias + 0x226f210;
+                                const auto primitive_sp = main_sp - 0x5a8;
+                                updates.push_back({Service::sh_direct, user_trap + 180, image.bias + 0x22db2,
+                                                   primitive_sp, dcb, image.bias + 0x24793, image.bias, image.bias + 0x23010});
+                                updates.push_back({Service::payload, user_trap + 182, image.bias + 0x247a0,
+                                                   primitive_sp + 32, primitive_sp + 48, dcb, image.bias, image.bias + 0x27e00});
+                                startup.main_call->primitive_copy = PlatformCall{
+                                    Service::copy, user_trap + 10, image.bias + 0x247f4, primitive_sp + 32, 0, 0, 48};
                                 for (const auto reserve_sp : {main_sp - 0x5c8, main_sp - 0x5f8}) {
                                     updates.push_back({Service::pixel_direct, user_trap + 180, image.bias + 0x22db2,
                                                        reserve_sp, dcb, image.bias + 0x24793, image.bias, image.bias + 0x23010});
