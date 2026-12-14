@@ -1,4 +1,5 @@
 #pragma once
+#include "gpu/commands.hpp"
 #include "gpu/submission.hpp"
 #include "services/shader.hpp"
 
@@ -8,7 +9,7 @@
 #include <utility>
 
 namespace ps5::runtime {
-// Consume only SH lists identified by the verified indirect-table capture.
+// Combine the verified indirect SH table with direct compute bindings.
 // Each shader points to an entry within its code section. Snapshot the
 // original section, including bytes before the entry, without assigning a
 // single vertex or fragment stage to a potentially multi-draw submission.
@@ -43,7 +44,36 @@ inline bool capture_agc_shaders(cpu::Engine& engine, const services::Shader& sha
         if (programs.size() > gpu::max_submission_resources) return false;
         i += 8;
     }
-    if (programs.empty()) return false;
+    // The compute list writes its LO/HI registers in one SET_SH_REG run.
+    // Inspect packet boundaries so user data and opaque payloads cannot
+    // masquerade as bindings. Each observed dispatch follows its own list.
+    std::vector<gpu::Snapshot> snapshots;
+    for (const auto& resource : capture.resources)
+        snapshots.push_back({resource.address, resource.bytes});
+    const auto& words = capture.commands.words;
+    constexpr auto lo = services::Shader::program_registers[0];
+    bool compute_bound = false;
+    for (const auto& packet : gpu::inspect({words, snapshots})) {
+        if (packet.opcode == 0x15) {
+            if (!compute_bound || words[packet.offset] != 0xc0031500u) return false;
+            compute_bound = false;
+            continue;
+        }
+        if (packet.opcode != 0x76) continue;
+        const auto first = packet.payload[0];
+        const auto values = packet.payload.subspan(1);
+        const auto end = first + values.size();
+        // A direct graphics program replacement would invalidate the
+        // indirect snapshot. Only direct compute programs are verified.
+        for (auto reg : services::Shader::program_registers)
+            if (reg && reg != lo && first <= reg + 1 && end > reg) return false;
+        if (end <= lo || first > lo + 1) continue;
+        if (first > lo || end <= lo + 1 || compute_bound || (words[packet.offset] & 0xff)) return false;
+        programs.insert(Pair{lo, values[lo - first], lo + 1, values[lo + 1 - first]});
+        if (programs.size() > gpu::max_submission_resources) return false;
+        compute_bound = true;
+    }
+    if (compute_bound || programs.empty()) return false;
     std::vector<gpu::BufferRange> ranges;
     for (const auto& resource : capture.resources)
         ranges.push_back({resource.address, resource.bytes.size()});
