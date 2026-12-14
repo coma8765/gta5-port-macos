@@ -112,6 +112,9 @@ struct MainCall {
     struct ContextPair { uint64_t id, wrapper, caller; bool byte; };
     std::vector<ContextPair> context_pairs{};
     uint64_t context_return{};
+    // Matched state callback and the following surface bind.
+    struct SurfacePass { uint64_t state_return, surface_return; };
+    std::vector<SurfacePass> surface_passes{};
     std::vector<PlatformCall> embedded_shaders{};
     uint64_t worker_lock_depth{};
     std::optional<std::array<SampleDecoder, 7>> decoder{};

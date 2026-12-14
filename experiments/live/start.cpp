@@ -623,6 +623,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 sync_sites.append(updates, event_sp, event_sp + 0xf8, 0x1cffe, 0x261efd);
                                 const auto target_sp = main_sp - 0x5f8;
                                 sync_sites.append(updates, target_sp, target_sp + 0x138, 0x1d527, 0x1c8c4);
+                                startup.main_call->surface_passes = {
+                                    {image.bias + 0x2621e1, image.bias + 0x2621f6},
+                                    {image.bias + 0x2622b2, image.bias + 0x2622c7}};
                                 const auto surface_sp = main_sp - 0x598;
                                 startup.main_call->surface_template = image.bias + 0x226f0e0;
                                 for (const bool add : {false, true}) {
@@ -632,11 +635,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                         add ? image.bias + 0x27d00 : 0};
                                     site.callers = PlatformCall::Callers{surface_sp + 0x38, surface_sp + 0xd8,
                                                                          site.length, image.bias + 0x1c928};
-                                    site.parent_return = image.bias + 0x2621f6;
                                     updates.push_back(site);
                                 }
                                 const auto surface_event_sp = main_sp - 0x538;
                                 sync_sites.append(updates, surface_event_sp, surface_event_sp + 0x98, 0x1c945, 0x2621f6, true);
+                                const auto sampler_event_sp = main_sp - 0x588;
+                                sync_sites.append(updates, sampler_event_sp, sampler_event_sp + 0xb8, 0x1a2f0, 0x35fa, true);
                                 const auto viewport_sp = main_sp - 0x598;
                                 for (const bool add : {false, true}) {
                                     PlatformCall site{add ? Service::cx_add : Service::cx_copy,
@@ -681,7 +685,6 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                             pair_sp, 1, pair_sp + 0x50, pair.wrapper, add ? image.bias + 0x27d00 : 0};
                                         site.callers = PlatformCall::Callers{pair_sp + 0x38, pair_sp + 0x68,
                                                                              pair.wrapper, pair.caller};
-                                        site.parent_return = image.bias + 0x2621e1;
                                         updates.push_back(site);
                                     }
                                 }

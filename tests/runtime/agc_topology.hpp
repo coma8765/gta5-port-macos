@@ -25,7 +25,15 @@ inline void test_agc_topology() {
     store(sp + 0x258, state);
     store(state + 0xe08, 0u);
     store(dcb + 0x41c, 4u);
+    store(sp + 0x288, state);
     if (!valid()) throw std::runtime_error("valid topology rejected");
+    store(sp + 0x210, bias + 0x2622b2);
+    if (valid()) throw std::runtime_error("second topology accepted with optional draw input");
+    store(sp + 0x288, uint64_t{0});
+    if (!valid()) throw std::runtime_error("second topology rejected");
+    store(sp + 0x210, bias + 0x262224);
+    if (valid()) throw std::runtime_error("unexpected topology caller accepted");
+    store(sp + 0x210, bias + 0x2622b2);
     for (auto address : {sp + 0x1a8, sp + 0x1b0, sp + 0x1c8, sp + 0x1d4, sp + 0x1d8,
                          sp + 0x1e0, sp + 0x1f4, sp + 0x1f8, sp + 0x208, sp + 0x210,
                          sp + 0x258, state + 0xe08, dcb + 0x41c}) {
