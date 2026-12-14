@@ -2,6 +2,7 @@
 #include "../gpu/diagnostics.hpp"
 #include "../gpu/save.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <iomanip>
@@ -60,6 +61,40 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
               << R"(,"game_intent_returned":)" << r.game_intent_returned
               << R"(,"video_out_handle":)" << number(r.video_out_handle)
               << R"(,"user_service_priority":)" << number(r.user_service_priority)
+              << R"(,"pad_initialized":)" << r.pad_initialized
+              << R"(,"initial_user":)" << number(r.initial_user)
+              << R"(,"pad_handle":)" << number(r.pad_handle)
+              << R"(,"slot":)" << number(r.slot)
+              << R"(,"provider":)" << std::quoted(r.target_identity ? r.target_identity->module.value_or("") : "")
+              << R"(,"pad_info_returned":)" << r.pad_info_returned
+              << R"(,"copied":)" << r.copied
+              << R"(,"ngs2_loaded":)" << r.ngs2_loaded
+              << R"(,"ngs2_queried":)" << r.ngs2_queried
+              << R"(,"allocation":)" << number(r.allocation)
+              << R"(,"ngs2_handle":)" << number(r.ngs2_handle)
+              << R"(,"sampler_queried":)" << r.sampler_queried
+              << R"(,"sampler_handle":)" << number(r.sampler_handle)
+              << R"(,"verified_prefixes":)" << report.verified_prefixes
+              << R"(,"prefix_dispatches":)" << report.prefix_dispatches
+              << R"(,"submixer_queried":)" << r.submixer_queried
+              << R"(,"submixer_handle":)" << number(r.submixer_handle)
+              << R"(,"rack_info_returned":)" << r.rack_info_returned
+              << R"(,"voice_returns":)" << r.voice_returns
+              << R"(,"voice_controls":)" << r.voice_controls
+              << R"(,"reverb_queried":)" << r.reverb_queried
+              << R"(,"reverb_handle":)" << number(r.reverb_handle)
+              << R"(,"voice_playing":)" << r.voice_playing
+              << R"(,"mastering_queried":)" << r.mastering_queried
+              << R"(,"mastering_handle":)" << number(r.mastering_handle)
+              << R"(,"thread_status":)" << number(r.thread_status)
+              << R"(,"save_data_initialized":)" << r.save_data_initialized
+              << R"(,"common_initialized":)" << r.common_initialized
+              << R"(,"save_dialog_initialized":)" << r.save_dialog_initialized
+              << R"(,"save_dialog_loaded":)" << r.save_dialog_loaded
+              << R"(,"uds_registered":)" << r.uds_registered
+              << R"(,"agc_initialized":)" << r.agc_initialized
+              << R"(,"video_buffers_registered":)" << r.video_buffers_registered
+              << R"(,"play_events":)" << r.play_events
               << R"(,"main_services":)" << r.main_services
               << R"(,"verified":)" << report.verified
               << R"(,"last_stage":)" << std::quoted(r.stage)
@@ -70,6 +105,7 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
               << R"(,"dispatch_count":)" << r.dispatches
               << R"(,"elapsed_us":)" << r.elapsed_us
               << R"(,"source_unchanged":)" << (report.unchanged ? (*report.unchanged ? "true" : "false") : "null")
+              << R"(,"fault_address":)" << number(r.exit.fault_address)
               << R"(,"guest_pc":)" << (r.executed ? std::to_string(r.exit.trap_pc ?
                   r.exit.trap_pc : r.exit.state.rip) : "null")
               << R"(,"resume_pc":)" << (r.target.empty() ? "null" : std::to_string(r.exit.state.rip))
@@ -102,28 +138,16 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
 int main(int argc, char** argv) {
     using namespace std::literals;
     using ps5::runtime::LiveMode;
-    LiveMode mode;
     const bool capture = argc == 5 && std::string_view(argv[3]) == "--capture-submission";
     const std::string_view flag = (argc == 3 || capture) ? argv[2] : "";
-    if (flag == "--prepare") mode = LiveMode::prepare;
-    else if (flag == "--prepare-atexit") mode = LiveMode::prepare_atexit;
-    else if (flag == "--prepare-dt-init") mode = LiveMode::prepare_init;
-    else if (flag == "--execute-dt-init") mode = LiveMode::dt_init;
-    else if (flag == "--prepare-main") mode = LiveMode::prepare_main;
-    else if (flag == "--execute-main") mode = LiveMode::guest_main;
-    else if (flag == "--prepare-game-intent") mode = LiveMode::prepare_intent;
-    else if (flag == "--execute-game-intent") mode = LiveMode::game_intent;
-    else if (flag == "--prepare-video-out") mode = LiveMode::prepare_video;
-    else if (flag == "--execute-video-out") mode = LiveMode::video_out;
-    else if (flag == "--prepare-user-service") mode = LiveMode::prepare_user;
-    else if (flag == "--execute-user-service") mode = LiveMode::user_service;
-    else if (flag == "--execute") mode = LiveMode::first_call;
-    else if (flag == "--execute-init-env") mode = LiveMode::init_env;
-    else if (flag == "--execute-atexit") mode = LiveMode::register_callbacks;
-    else {
-        std::cerr << "usage: ps5_live IMAGE (--prepare|--prepare-atexit|--execute|--execute-init-env|--execute-atexit|--prepare-dt-init|--execute-dt-init|--prepare-main|--execute-main|--prepare-game-intent|--execute-game-intent|--prepare-video-out|--execute-video-out|--prepare-user-service|--execute-user-service) [--capture-submission NEW_FILE]\n";
+    using ps5::runtime::live_profile::options;
+    const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
+    if (option == std::end(options)) {
+        std::cerr << "usage: ps5_live IMAGE MODE [--capture-submission NEW_FILE]\nAvailable modes\n";
+        for (const auto& item : options) std::cerr << "  " << item.flag << '\n';
         return 2;
     }
+    const auto mode = option->mode;
     bool execute = !preparation_only(mode);
     if (capture && !execute) return 2;
     std::signal(SIGINT, interrupt);
@@ -140,7 +164,7 @@ int main(int argc, char** argv) {
     });
     const unsigned budget = (mode == LiveMode::dt_init || mode == LiveMode::guest_main ||
                              mode == LiveMode::game_intent || mode == LiveMode::video_out ||
-                             mode == LiveMode::user_service) ? 65536 : 16;
+                             mode >= LiveMode::user_service) ? 65536 : 16;
     auto report = ps5::runtime::live(argv[1], mode, {budget, 5s, cancel.get_token()});
     const char* file_status = "none";
     if (capture && report.result.submission) {

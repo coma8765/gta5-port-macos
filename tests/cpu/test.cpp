@@ -50,6 +50,22 @@ static void smoke() {
     expect(result.reason == Reason::service && result.trap_pc == code + 35 &&
            result.state.rcx == 0x100000001ull, "fourth_argument_rcx");
 
+    // Preserve the full fifth and sixth SysV arguments across a service
+    // return, including a context switch to a clean guest thread.
+    cpu->write(code + 40, std::array<uint8_t, 8>{
+        0x49, 0xff, 0xc0, 0x49, 0xff, 0xc9, 0xcc, 0xcc}); // inc r8, dec r9, int3, int3
+    auto args = cpu->create({.rip = code + 40, .r8 = 0x100000000ull, .r9 = 0x300000000ull});
+    result = cpu->run(args, 4, limit);
+    expect(result.reason == Reason::service && result.trap_pc == code + 46 &&
+           result.state.r8 == 0x100000001ull && result.state.r9 == 0x2ffffffffull, "argument_capture");
+    auto clean = cpu->create({code});
+    result = cpu->run(clean, 4, limit);
+    expect(result.reason == Reason::service && !result.state.r8 && !result.state.r9, "argument_isolation");
+    cpu->set_rax(args, 42);
+    result = cpu->run(args, 4, limit);
+    expect(result.reason == Reason::service && result.trap_pc == code + 47 && result.state.rax == 42 &&
+           result.state.r8 == 0x100000001ull && result.state.r9 == 0x2ffffffffull, "argument_resume");
+
     // Reuse a cached block with a different stop in its interior.
     auto warm = cpu->create({code});
     expect(cpu->run(warm, 4, limit).reason == Reason::service, "warm_service");

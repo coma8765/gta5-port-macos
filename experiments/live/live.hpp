@@ -1,4 +1,5 @@
 #pragma once
+#include "modes.hpp"
 #include "runtime/bounded.hpp"
 #include <filesystem>
 
@@ -9,13 +10,33 @@ struct LiveReport {
     std::optional<bool> unchanged;
     unsigned eager{}, relative{}, lazy{}, deferred{};
     bool verified{};
+    unsigned verified_prefixes{}, prefix_dispatches{};
 };
-enum class LiveMode { prepare, prepare_atexit, first_call, init_env, register_callbacks, prepare_init, dt_init,
-                      prepare_main, guest_main, prepare_intent, game_intent, prepare_video, video_out,
-                      prepare_user, user_service };
-inline bool preparation_only(LiveMode mode) {
-    return mode == LiveMode::prepare_user || mode == LiveMode::prepare_video || mode == LiveMode::prepare_intent || mode == LiveMode::prepare_main ||
-           mode == LiveMode::prepare_init || mode == LiveMode::prepare || mode == LiveMode::prepare_atexit;
+// Advance only from a verified boundary. Preserve the last attempt on
+// interruption, including all dispatches charged to preceding sessions.
+inline void checkpoints(LiveReport& report, std::span<const LiveMode> stages,
+                        unsigned budget, auto attempt) {
+    for (auto mode : stages) {
+        if (!budget) {
+            report.verified = false;
+            report.result.reason = "dispatch_limit";
+            return;
+        }
+        LiveReport current;
+        current.prefix_dispatches = report.prefix_dispatches + report.result.dispatches;
+        current.verified_prefixes = report.verified_prefixes + report.verified;
+        try {
+            attempt(mode, current, budget);
+        } catch (...) {
+            if (current.result.executed || !report.result.executed) report = std::move(current);
+            report.verified = false;
+            throw;
+        }
+        report = std::move(current);
+        if (!report.verified) return;
+        if (report.result.dispatches > budget) throw std::runtime_error("dispatch_limit");
+        budget -= report.result.dispatches;
+    }
 }
 LiveReport live(const std::filesystem::path&, LiveMode, Limits);
 }

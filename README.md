@@ -192,6 +192,95 @@ On return, expect `user_service_priority` equal to 700, six `main_services`
 returns and a verified unresolved call to `scePadInit`. The offline service
 does not sign in a user or change the host scheduling priority.
 
+The next offline modes share one startup deadline and dispatch budget per run.
+Use `build/ps5_live "$SOURCE" --execute-pad-open` to reach the virtual controller.
+Replace `--execute-` with `--prepare-` for a read-only check of any row.
+
+| Mode | Last modeled operation | Expected next call |
+| --- | --- | --- |
+| `--execute-pad-init` | Initialize the session controller service | `sceUserServiceGetInitialUser` |
+| `--execute-initial-user` | Write offline user ID 1 | `scePadOpen` |
+| `--execute-pad-open` | Open the standard virtual port for user 1 | `scePadGetControllerInformation` |
+| `--execute-pad-info` | Write 28 bytes of controller capabilities | `memcpy` |
+| `--execute-copy` | Copy 152 bytes of guest callbacks | `sceSysmoduleLoadModule` |
+| `--execute-sysmodule` | Load the built-in silent NGS2 model | `sceNgs2SystemQueryBufferSize` |
+| `--execute-ngs2-query` | Report the default modeled workspace size | `malloc` |
+| `--execute-allocate` | Allocate guest memory for the workspace | `sceNgs2SystemCreate` |
+| `--execute-ngs2-create` | Back the silent system with guest memory | `sceNgs2RackQueryBufferSize` |
+
+The sampler mode `--execute-sampler` verifies the query and allocation in
+fresh sessions before creating the sampler. The three sessions share one
+qualification, deadline and total dispatch budget. The JSON fields
+`verified_prefixes` and `prefix_dispatches` describe the earlier sessions.
+Use `--prepare-sampler` to check the final profile without running it.
+The subsequent `--execute-submixer` and `--execute-voices` groups each
+verify three earlier checkpoints before the final run. They validate the
+200-byte submixer configuration and five stereo voice setups. They do
+not render samples or open audio hardware.
+
+Further silent checkpoints cover reverb, voice commands, mastering and
+routing. Use `--execute-outputs` to reach the thread attribute call.
+`--execute-threads` checks a 256 KiB stack request and the guest cleanup
+after the single runnable slot is exhausted. No worker is started.
+`--execute-records` checks the callback table and bounded save name copy.
+`--execute-save-user` loads the offline dialog module and reads the initial
+user again. `--execute-dialogs` initializes the three session-local services
+and stops before a read-only mount. Each group has a matching `--prepare-`
+option. These checkpoints never access a host save directory.
+
+Use `--execute-missing` to exercise the missing save path. The empty
+namespace returns errors for read-only mount, stat and unmount. The
+`--execute-universal` and `--execute-registration` groups set up one
+local Universal Data System context and handle without network access.
+`--execute-graphics` checks graphics data permissions in guest memory.
+`--execute-agc` checks the version 13 initialization call and stops at
+the register defaults request. Use `--execute-defaults` to follow the guest
+through its public and internal tables. The version 13 model combines 700
+measured register pairs with [one inferred reset](src/services/defaults.hpp).
+The remaining 32 missing pairs still hit an unmapped guard page.
+`--execute-driver` follows the unavailable registration path up to the
+first request for direct graphics memory. `--execute-direct` verifies a
+4 MiB allocation, its formatted label and the resulting non-executable
+mapping. Graphics memory and allocation offsets belong to the session.
+`--execute-buffers` checks both command records. `--execute-owner` and
+`--execute-name-limit` follow the registration error path.
+`--execute-sync-buffer` verifies a separate 64 KiB mapping and its first
+guest write. `--execute-sync-registration` repeats the owner and name
+checks and reaches the start of the first tiled surface calculation.
+
+Use `--execute-surface-layout`, `--execute-surface-allocate` and
+`--execute-surface-map` to inspect sizing, allocation and mapping of
+the first 3840 × 2160 surface. It occupies 30 × 17 complete 64 KiB tiles.
+`--execute-display-buffers` repeats the sequence for the second surface.
+`--execute-display-attributes` follows the guest through the 80-byte
+attribute setter and checks both 32-byte descriptors. The launcher also
+offers `--execute-register-buffers`. It checks both backing allocations
+against the open port and reports `video_buffers_registered` only after
+publishing the pair in the current session.
+
+Select `--execute-create-shader` to check the first shader's header and
+code allocations and its relocated input table. `--execute-callback-table`
+checks the subsequent callback registration and returns to the main
+function. `--execute-frequency` verifies that the guest stores the
+modeled 1,596,300,209 Hz counter rate before requesting system status.
+
+Use `--execute-worker-group` to check all sixteen startup handoffs. Workers
+pause after signaling their parent. `--execute-image-header` checks the
+first in-memory image header. `--execute-image-inflate` compares the
+guest's scanlines with zlib. `--execute-image-pixels` reapplies the PNG
+filters to the decoded RGBA8 pixels and checks every row. The resource
+profiles raise the single-context instruction quantum to 4,096 after
+resource allocation and the pixel profile raises it to 16,384 after
+pixel allocation. The five-second and 65,536-dispatch limits still apply.
+
+Select `--execute-texture-upload` to follow the guest into the graphics
+callback. It maps the texture, checks the 832-pixel pitch and compares
+each uploaded row and its padding before the source pixels are freed.
+
+These modes stop at a service boundary. They open no host audio device and
+present no frames. See the [static inventory](tools/inventory.md) for a
+reproducible list of the VideoOut profile's callable and deferred imports.
+
 Generated tests exercise shared relocation and dispatch through dependency
 constructors, TLS and entry. Run `ctest --test-dir build -R 'runtime[.](bounded|gate|startup|native|traps|live)' -V`.
 The [5C notes](docs/plan/ps5-macos-platform/STEP5C.md) explain the narrower

@@ -7,6 +7,93 @@ import sys
 import tempfile
 
 
+DEFERRED = {
+    "--prepare": 403,
+    "--prepare-atexit": 402,
+    "--prepare-dt-init": 398,
+    "--prepare-main": 398,
+    "--prepare-game-intent": 397,
+    "--prepare-video-out": 396,
+    "--prepare-user-service": 395,
+    "--prepare-pad-init": 394,
+    "--prepare-initial-user": 393,
+    "--prepare-pad-open": 392,
+    "--prepare-pad-info": 391,
+    "--prepare-copy": 390,
+    "--prepare-sysmodule": 389,
+    "--prepare-ngs2-query": 388,
+    "--prepare-allocate": 388,
+    "--prepare-ngs2-create": 387,
+    "--prepare-sampler": 385,
+    "--prepare-submixer": 385,
+    "--prepare-voices": 382,
+    "--prepare-reverb": 382,
+    "--prepare-voice-run": 381,
+    "--prepare-mastering": 381,
+    "--prepare-routing": 381,
+    "--prepare-outputs": 381,
+    "--prepare-threads": 377,
+    "--prepare-records": 376,
+    "--prepare-save-user": 376,
+    "--prepare-dialogs": 373,
+    "--prepare-missing": 369,
+    "--prepare-universal": 368,
+    "--prepare-registration": 365,
+    "--prepare-graphics": 364,
+    "--prepare-agc": 363,
+    "--prepare-defaults": 360,
+    "--prepare-driver": 359,
+    "--prepare-direct": 356,
+    "--prepare-buffers": 356,
+    "--prepare-owner": 355,
+    "--prepare-name-limit": 354,
+    "--prepare-sync-buffer": 354,
+    "--prepare-sync-registration": 354,
+    "--prepare-surface-layout": 354,
+    "--prepare-surface-allocate": 354,
+    "--prepare-surface-map": 354,
+    "--prepare-display-buffers": 354,
+    "--prepare-display-attributes": 353,
+    "--prepare-register-buffers": 352,
+    "--prepare-stream-label": 352,
+    "--prepare-stream-map": 352,
+    "--prepare-stream-views": 352,
+    "--prepare-static-data": 352,
+    "--prepare-resource-entry": 352,
+    "--prepare-sections": 351,
+    "--prepare-shader-input": 351,
+    "--prepare-create-shader": 350,
+    "--prepare-shader-inputs": 350,
+    "--prepare-graphics-callbacks": 350,
+    "--prepare-callback-table": 350,
+    "--prepare-frequency": 349,
+    "--prepare-resource-fill": 348,
+    "--prepare-resource-lookups": 348,
+    "--prepare-resource-allocation": 348,
+    "--prepare-bulk-copy": 348,
+    "--prepare-resource-tables": 348,
+    "--prepare-callback-allocation": 348,
+    "--prepare-application-storage": 348,
+    "--prepare-operator-new": 347,
+    "--prepare-thread-pad": 346,
+    "--prepare-worker-start": 345,
+    "--prepare-worker-release": 344,
+    "--prepare-worker-parent": 343,
+    "--prepare-worker-group": 343,
+    "--prepare-resource-reader": 343,
+    "--prepare-reader-free": 343,
+    "--prepare-image-header": 343,
+    "--prepare-image-data": 342,
+    "--prepare-image-workspace": 342,
+    "--prepare-image-inflate": 342,
+    "--prepare-image-pixels": 342,
+    "--prepare-image-release": 342,
+    "--prepare-texture-layout": 342,
+    "--prepare-texture-map": 342,
+    "--prepare-texture-upload": 342,
+}
+
+
 def prepare(path, valid, mode="--prepare"):
     before = hashlib.sha256(path.read_bytes()).digest()
     proc = subprocess.run([sys.argv[1], path, mode], stdout=subprocess.PIPE, timeout=15)
@@ -15,28 +102,25 @@ def prepare(path, valid, mode="--prepare"):
             report["graphics_submission"] != "not_reached" or "graphics_source" in report or
             report["capture_file"] != "none" or report["dispatch_count"] or report["atexit_returns"] or report["callbacks_returned"] or
             report["verified"] is not False or report["game_intent_returned"] or
+            report["video_buffers_registered"] or report["agc_initialized"] or report["uds_registered"] or report["thread_status"] is not None or report["save_data_initialized"] or
+            report["save_dialog_initialized"] or report["common_initialized"] or report["save_dialog_loaded"] or
+            report["pad_initialized"] or report["provider"] or
             report["source_unchanged"] is not True or hashlib.sha256(path.read_bytes()).digest() != before or
-            any(report[k] is not None for k in ("guest_pc", "resume_pc", "return_pc", "target", "video_out_handle", "user_service_priority"))):
+            any(report[k] is not None for k in ("guest_pc", "resume_pc", "return_pc", "target", "video_out_handle", "user_service_priority",
+                                                "initial_user", "pad_handle", "slot"))):
         raise ValueError("invalid preparation report")
     if valid:
         expected = dict(last_stage="ready", reason="prepared", relative=2812, eager=5,
-                        plt=406, deferred={"--prepare": 403, "--prepare-atexit": 402, "--prepare-dt-init": 398, "--prepare-main": 398,
-                                           "--prepare-game-intent": 397, "--prepare-video-out": 396,
-                                           "--prepare-user-service": 395}[mode], module="eboot.bin")
+                        plt=406, deferred=DEFERRED[mode], module="eboot.bin")
         if any(report[k] != v for k, v in expected.items()):
-            raise ValueError("unexpected startup plan")
+            raise ValueError(f"unexpected startup plan for {mode}")
     elif report["reason"] != "unsupported_source":
         raise ValueError("source gate failed")
 
 
 if len(sys.argv) == 3:
-    prepare(Path(sys.argv[2]), True)
-    prepare(Path(sys.argv[2]), True, "--prepare-atexit")
-    prepare(Path(sys.argv[2]), True, "--prepare-dt-init")
-    prepare(Path(sys.argv[2]), True, "--prepare-main")
-    prepare(Path(sys.argv[2]), True, "--prepare-game-intent")
-    prepare(Path(sys.argv[2]), True, "--prepare-video-out")
-    prepare(Path(sys.argv[2]), True, "--prepare-user-service")
+    for mode in DEFERRED:
+        prepare(Path(sys.argv[2]), True, mode)
 else:
     with tempfile.TemporaryDirectory() as scratch:
         path = Path(scratch) / "other.ffpfsc"

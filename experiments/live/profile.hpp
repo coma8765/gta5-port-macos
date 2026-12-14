@@ -1,8 +1,35 @@
 #pragma once
+#include "modes.hpp"
 #include "ps5/loader.hpp"
 #include "services/game_intent.hpp"
 #include "services/video_out.hpp"
+#include "services/video_attribute.hpp"
+#include "services/video_buffers.hpp"
 #include "services/user_service.hpp"
+#include "services/pad.hpp"
+#include "services/memory.hpp"
+#include "services/sysmodule.hpp"
+#include "services/ngs2.hpp"
+#include "services/heap.hpp"
+#include "services/threads.hpp"
+#include "services/dialogs.hpp"
+#include "services/uds.hpp"
+#include "services/agc.hpp"
+#include "services/shader.hpp"
+#include "services/counter.hpp"
+#include "services/system_status.hpp"
+#include "services/thread_pad.hpp"
+#include "services/defaults.hpp"
+#include "services/registration.hpp"
+#include "services/driver_state.hpp"
+#include "services/direct_memory.hpp"
+#include "services/label.hpp"
+#include "services/protection.hpp"
+#include "services/mount.hpp"
+#include "services/save_stat.hpp"
+#include "services/format.hpp"
+#include "services/strings.hpp"
+#include "services/compare.hpp"
 
 namespace ps5::runtime::live_profile {
 inline constexpr uint64_t page = 4096, object = 0x61000000, guard = object + page;
@@ -17,13 +44,151 @@ inline constexpr uint64_t intent_trap = service_base + 2 * constructor_nids.size
 inline constexpr uint64_t video_trap = intent_trap + 2;
 inline constexpr uint64_t user_trap = video_trap + 2;
 
-// Each extension includes all earlier startup imports.
-enum class Through { first_call, callbacks, constructors, game_intent, video_out, user_service };
+// Only for the existing 0x209, module 257/library 1 dependencies below.
+// Unlisted functions stay on the deferred diagnostic path.
+struct Adapter {
+    Through since;
+    std::string_view module, nid;
+    uint64_t trap;
+    bool (*matches)(const loader::Binding&, uint64_t);
+};
+// The original malloc trap directly precedes the free trap. A callable
+// profile needs a dedicated INT3/RET pair shared by both malloc references.
+inline constexpr uint64_t free_trap = user_trap + 108;
+inline constexpr uint64_t allocation_trap = user_trap + 16;
+inline constexpr std::array adapters{
+    Adapter{Through::user_service, "libSceUserService", services::user_service_initialize_nid,
+            user_trap, services::user_service_binding},
+    Adapter{Through::pad_init, "libScePad", services::pad_init_nid,
+            user_trap + 2, services::pad_init_binding},
+    Adapter{Through::initial_user, "libSceUserService", services::initial_user_nid,
+            user_trap + 4, services::initial_user_binding},
+    Adapter{Through::pad_open, "libScePad", services::pad_open_nid,
+            user_trap + 6, services::pad_open_binding},
+    Adapter{Through::pad_info, "libScePad", services::pad_controller_information_nid,
+            user_trap + 8, services::pad_controller_information_binding},
+    Adapter{Through::copy, "libc", services::memcpy_nid, user_trap + 10, services::memcpy_binding},
+    Adapter{Through::sysmodule, "libSceSysmodule", services::sysmodule_load_nid,
+            user_trap + 12, services::sysmodule_load_binding},
+    Adapter{Through::ngs2_query, "libSceNgs2", services::ngs2_query_nid,
+            user_trap + 14, services::ngs2_query_binding},
+    Adapter{Through::allocate, "libc", services::malloc_nid, allocation_trap, services::malloc_binding},
+    Adapter{Through::ngs2_create, "libSceNgs2", services::ngs2_create_nid,
+            user_trap + 18, services::ngs2_create_binding},
+    Adapter{Through::sampler_query, "libSceNgs2", services::ngs2_rack_query_nid,
+            user_trap + 20, services::ngs2_rack_query_binding},
+    Adapter{Through::sampler_create, "libSceNgs2", services::ngs2_rack_create_nid,
+            user_trap + 22, services::ngs2_rack_create_binding},
+    Adapter{Through::rack_info, "libSceNgs2", services::ngs2_rack_info_nid,
+            user_trap + 24, services::ngs2_rack_info_binding},
+    Adapter{Through::voice, "libSceNgs2", services::ngs2_voice_handle_nid,
+            user_trap + 26, services::ngs2_voice_handle_binding},
+    Adapter{Through::control, "libSceNgs2", services::ngs2_voice_control_nid,
+            user_trap + 28, services::ngs2_voice_control_binding},
+    Adapter{Through::voice_run, "libSceNgs2", services::ngs2_voice_run_nid,
+            user_trap + 30, services::ngs2_voice_run_binding},
+    Adapter{Through::attr_init, "libkernel", services::thread_attr_init_nid,
+            user_trap + 32, services::thread_attr_init_binding},
+    Adapter{Through::attr_stack, "libkernel", services::thread_attr_stack_nid,
+            user_trap + 34, services::thread_attr_stack_binding},
+    Adapter{Through::thread_create, "libkernel", services::thread_create_nid,
+            user_trap + 36, services::thread_create_binding},
+    Adapter{Through::attr_destroy, "libkernel", services::thread_attr_destroy_nid,
+            user_trap + 38, services::thread_attr_destroy_binding},
+    Adapter{Through::save_name, "libc", services::strlcpy_nid,
+            user_trap + 40, services::strlcpy_binding},
+    Adapter{Through::save_data, "libSceSaveData.native", services::save_data_initialize_nid,
+            user_trap + 42, services::save_data_initialize_binding},
+    Adapter{Through::common_dialog, "libSceCommonDialog", services::common_dialog_initialize_nid,
+            user_trap + 44, services::common_dialog_initialize_binding},
+    Adapter{Through::save_dialog, "libSceSaveDataDialog.native", services::save_dialog_initialize_nid,
+            user_trap + 46, services::save_dialog_initialize_binding},
+    Adapter{Through::save_mount, "libSceSaveData.native", services::save_mount_nid,
+            user_trap + 48, services::save_mount_binding},
+    Adapter{Through::format, "libc", services::snprintf_nid,
+            user_trap + 50, services::snprintf_binding},
+    Adapter{Through::save_stat, "libkernel", services::kernel_stat_nid,
+            user_trap + 52, services::kernel_stat_binding},
+    Adapter{Through::save_unmount, "libSceSaveData.native", services::save_unmount_nid,
+            user_trap + 54, services::save_unmount_binding},
+    Adapter{Through::uds_initialize, "libSceNpUniversalDataSystem", services::uds_initialize_nid,
+            user_trap + 56, services::uds_initialize_binding},
+    Adapter{Through::uds_context, "libSceNpUniversalDataSystem", services::uds_create_context_nid,
+            user_trap + 58, services::uds_create_context_binding},
+    Adapter{Through::uds_handle, "libSceNpUniversalDataSystem", services::uds_create_handle_nid,
+            user_trap + 60, services::uds_create_handle_binding},
+    Adapter{Through::uds_register, "libSceNpUniversalDataSystem", services::uds_register_context_nid,
+            user_trap + 62, services::uds_register_context_binding},
+    Adapter{Through::protect_write, "libkernel", services::mprotect_nid,
+            user_trap + 64, services::mprotect_binding},
+    Adapter{Through::agc_init, "libSceAgc", services::agc_init_nid,
+            user_trap + 66, services::agc_init_binding},
+    Adapter{Through::agc_defaults, "libSceAgc", services::agc_defaults_nid,
+            user_trap + 68, services::agc_defaults_binding},
+    Adapter{Through::agc_internal, "libSceAgc", services::agc_internal_nid,
+            user_trap + 70, services::agc_internal_binding},
+    Adapter{Through::agc_trinity, "libSceAgc", services::agc_trinity_nid,
+            user_trap + 72, services::agc_trinity_binding},
+    Adapter{Through::registration_query, "libSceAgcDriver", services::registration_query_nid,
+            user_trap + 74, services::registration_query_binding},
+    Adapter{Through::direct_allocate, "libkernel", services::direct_allocate_nid,
+            user_trap + 76, services::direct_allocate_binding},
+    Adapter{Through::direct_label, "libc", services::sprintf_s_nid,
+            user_trap + 78, services::sprintf_s_binding},
+    Adapter{Through::direct_map, "libkernel", services::direct_map_nid,
+            user_trap + 80, services::direct_map_binding},
+    Adapter{Through::default_owner, "libSceAgcDriver", services::default_owner_nid,
+            user_trap + 82, services::default_owner_binding},
+    Adapter{Through::max_name_length, "libSceAgcDriver", services::max_name_length_nid,
+            user_trap + 84, services::max_name_length_binding},
+    Adapter{Through::video_attribute, "libSceVideoOut", services::video_attribute_nid,
+            user_trap + 86, services::video_attribute_binding},
+    Adapter{Through::video_buffers, "libSceVideoOut", services::video_buffers_nid,
+            user_trap + 88, services::video_buffers_binding},
+    Adapter{Through::first_name, "libc", services::strcmp_nid,
+            user_trap + 90, services::strcmp_binding},
+    Adapter{Through::shader, "libSceAgc", services::shader_nid,
+            user_trap + 92, services::shader_binding},
+    Adapter{Through::counter_frequency, "libkernel", services::counter_frequency_nid,
+            user_trap + 94, services::counter_frequency_binding},
+    Adapter{Through::system_status, "libSceSystemService", services::system_status_nid,
+            user_trap + 96, services::system_status_binding},
+    Adapter{Through::operator_new, "libc", services::operator_new_nid,
+            user_trap + 98, services::operator_new_binding},
+    Adapter{Through::thread_pad_construct, "libc", services::thread_pad_construct_nid,
+            user_trap + 100, services::thread_pad_construct_binding},
+    Adapter{Through::thread_pad_launch, "libc", services::thread_pad_launch_nid,
+            user_trap + 102, services::thread_pad_launch_binding},
+    Adapter{Through::thread_pad_release, "libc", services::thread_pad_release_nid,
+            user_trap + 104, services::thread_pad_release_binding},
+    Adapter{Through::thread_pad_destroy, "libc", services::thread_pad_destroy_nid,
+            user_trap + 106, services::thread_pad_destroy_binding},
+    Adapter{Through::reader_free, "libc", services::free_nid,
+            free_trap, services::free_binding},
+    Adapter{Through::image_data, "libc", services::realloc_nid,
+            user_trap + 110, services::realloc_binding},
+};
+constexpr bool valid_registry(std::span<const Adapter> entries) {
+    for (const auto& a : entries) {
+        if (!a.matches || a.nid.size() != 11 || a.module.empty() ||
+            a.trap < user_trap || a.trap >= callbacks - 1) return false;
+        for (const auto& b : entries) {
+            if (&a == &b) continue;
+            if (a.since == b.since || (a.module == b.module && a.nid == b.nid) ||
+                (a.trap <= b.trap + 1 && b.trap <= a.trap + 1)) return false;
+        }
+    }
+    return true;
+}
+static_assert(valid_registry(adapters));
 inline loader::LinkOptions profile(Through through = Through::first_call) {
     using namespace loader;
     LinkOptions options;
     auto add = [&](std::string name, std::string module, std::string library,
                    std::vector<NativeExport> exports = {}) {
+        for (const auto& entry : adapters)
+            if (through >= entry.since && entry.module == name)
+                exports.push_back({std::string(entry.nid), SymbolKind::function, entry.trap});
         options.native_dependencies.push_back({name + ".prx", module, library,
             0x101, 1, 0x209, NativeStartup::stateless, std::move(exports)});
     };
@@ -32,9 +197,6 @@ inline loader::LinkOptions profile(Through through = Through::first_call) {
                       "libSceSysmodule", "libSceSystemService", "libSceVideoOut",
                       "libSceNpGameIntent", "libScePad", "libSceCommonDialog", "libSceRtc"}) {
         add(name, name, name);
-        if (through >= Through::user_service && std::string_view(name) == "libSceUserService")
-            options.native_dependencies.back().exports.push_back(
-                {services::user_service_initialize_nid, SymbolKind::function, user_trap});
         if (through >= Through::video_out && std::string_view(name) == "libSceVideoOut")
             options.native_dependencies.back().exports.push_back(
                 {services::video_out_open_nid, SymbolKind::function, video_trap});
@@ -46,9 +208,13 @@ inline loader::LinkOptions profile(Through through = Through::first_call) {
     add("libSceSaveDataDialog.native", "libSceSaveDataDialog", "libSceSaveDataDialog.native");
     add("libkernel", "libkernel", "libkernel", {{"f7uOxY9mM1U", SymbolKind::data, guard}});
     add("libc", "libc", "libc", {{"P330P3dFF68", SymbolKind::data, object},
-                                {"gQX+4GDQjpM", SymbolKind::function, traps + 1},
-                                {"tIhsqj0qsFE", SymbolKind::function, traps + 2},
                                 {"bzQExy189ZI", SymbolKind::function, first}});
+    if (through < Through::reader_free)
+        options.native_dependencies.back().exports.push_back(
+            {services::free_nid, SymbolKind::function, traps + 2});
+    if (through < Through::allocate)
+        options.native_dependencies.back().exports.push_back(
+            {services::malloc_nid, SymbolKind::function, traps + 1});
     if (through >= Through::callbacks)
         options.native_dependencies.back().exports.push_back(
             {"8G2LB+A3rzg", SymbolKind::function, exit_trap});

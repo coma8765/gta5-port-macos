@@ -6,7 +6,21 @@
 #include "services/constructors.hpp"
 #include "services/game_intent.hpp"
 #include "services/video_out.hpp"
+#include "services/video_buffers.hpp"
+#include "services/shader.hpp"
+#include "services/counter.hpp"
+#include "services/system_status.hpp"
+#include "services/thread_pad.hpp"
 #include "services/user_service.hpp"
+#include "services/pad.hpp"
+#include "services/sysmodule.hpp"
+#include "services/threads.hpp"
+#include "services/dialogs.hpp"
+#include "services/uds.hpp"
+#include "services/agc.hpp"
+#include "services/direct_memory.hpp"
+#include "services/heap.hpp"
+#include "services/ngs2.hpp"
 #include "services/atexit.hpp"
 
 #include <functional>
@@ -57,14 +71,54 @@ class Session {
     bool returned{};
     services::ExitHandlers handlers;
     services::ConstructorServices constructor_services;
+    services::Heap heap;
+    services::Ngs2 ngs2;
+    std::optional<uint64_t> last_allocation, returned_system;
+    bool returned_info{};
+    services::Threads guest_threads;
+    services::Dialogs dialogs;
+    services::Uds uds;
+    services::Agc agc;
+    services::DirectMemory direct_memory;
+    std::optional<uint32_t> thread_result;
+    bool playing{};
+    unsigned play_count{};
+    unsigned looked_up{}, configured{};
+    struct RackStatus {
+        uint64_t id, size, handle;
+        bool queried{};
+        std::optional<uint64_t> returned{};
+    };
+    using Audio = services::Ngs2;
+    std::array<RackStatus, 4> racks{{
+        {Audio::sampler_id, Audio::sampler_buffer_size, Audio::sampler_handle},
+        {Audio::submixer_id, Audio::submixer_buffer_size, Audio::submixer_handle},
+        {Audio::reverb_id, Audio::reverb_buffer_size, Audio::reverb_handle},
+        {Audio::mastering_id, Audio::mastering_buffer_size, Audio::mastering_handle},
+    }};
+    RackStatus& rack(uint64_t id) {
+        for (auto& item : racks) if (item.id == id) return item;
+        throw std::runtime_error("unsupported_ngs2_rack");
+    }
+    uint64_t allocation_size{};
+    services::Sysmodule modules;
+    bool returned_load{}, returned_query{};
+    services::Pad pad;
+    bool returned_pad_init{}, returned_pad_info{}, returned_copy{};
+    std::optional<uint32_t> returned_user, returned_pad;
     services::UserService user_service;
     bool returned_user_service{};
     services::VideoOut video_out;
+    services::VideoBuffers video_buffers;
+    services::Shader shaders;
+    services::Counter counter;
+    services::SystemStatus system_status;
+    services::ThreadPad thread_pad;
     std::optional<uint32_t> returned_video_handle;
     services::GameIntent game_intent;
     bool returned_intent{};
     bool entered_main{};
-    unsigned main_services{};
+    unsigned main_services{}, repeated_fills{};
     bool entered_init{}, finished_init{};
     unsigned completed_ctors{}, completed_services{};
     Event run_dt_init(Event, std::span<const Trap>, const PreparedStartup&, std::stop_token);
@@ -90,12 +144,45 @@ public:
     void register_read(Trap);
     void register_init_env(const PreparedStartup&);
     Event run_entry(std::span<const Trap>, const PreparedStartup&, std::stop_token);
+    std::optional<uint64_t> allocation() const { return last_allocation; }
+    std::optional<uint64_t> ngs2_handle() const { return returned_system; }
+    std::optional<uint64_t> sampler_handle() const { return racks[0].returned; }
+    std::optional<uint64_t> submixer_handle() const { return racks[1].returned; }
+    bool submixer_queried() const { return racks[1].queried; }
+    bool mastering_queried() const { return racks[3].queried; }
+    std::optional<uint64_t> mastering_handle() const { return racks[3].returned; }
+    bool reverb_queried() const { return racks[2].queried; }
+    std::optional<uint64_t> reverb_handle() const { return racks[2].returned; }
+    bool rack_info_returned() const { return returned_info; }
+    unsigned play_events() const { return play_count; }
+    std::optional<uint32_t> thread_status() const { return thread_result; }
+    bool voice_playing() const { return playing; }
+    unsigned voice_returns() const { return looked_up; }
+    unsigned voice_controls() const { return configured; }
+    bool sampler_queried() const { return racks[0].queried; }
+    bool video_buffers_registered() const {
+        return returned_video_handle && video_buffers.lookup(*returned_video_handle);
+    }
+    bool agc_initialized() const { return agc.initialized(); }
+    bool uds_registered() const { return uds.registered(); }
+    bool save_data_initialized() const { return dialogs.save_data_initialized(); }
+    bool common_initialized() const { return dialogs.common_initialized(); }
+    bool save_dialog_initialized() const { return dialogs.save_dialog_initialized(); }
+    bool save_dialog_loaded() const { return modules.save_dialog_loaded(); }
+    bool ngs2_loaded() const { return returned_load && modules.ngs2_loaded(); }
+    bool ngs2_queried() const { return returned_query; }
+    bool pad_info_returned() const { return returned_pad_info; }
+    bool copied() const { return returned_copy; }
+    bool pad_initialized() const { return returned_pad_init; }
+    std::optional<uint32_t> initial_user() const { return returned_user; }
+    std::optional<uint32_t> pad_handle() const { return returned_pad; }
     std::optional<uint32_t> user_service_priority() const {
         return returned_user_service ? user_service.priority() : std::nullopt;
     }
     std::optional<uint32_t> video_out_handle() const { return returned_video_handle; }
     bool game_intent_returned() const { return returned_intent; }
     bool main_entered() const { return entered_main; }
+    unsigned extra_fills() const { return repeated_fills; }
     unsigned main_returns() const { return main_services; }
     bool dt_init_entered() const { return entered_init; }
     bool dt_init_returned() const { return finished_init; }

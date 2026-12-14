@@ -1,0 +1,99 @@
+#include "services/compare.hpp"
+
+#include <string_view>
+
+using namespace ps5;
+using namespace ps5::services;
+
+namespace {
+void require(bool ok, const char* reason) {
+    if (!ok) throw std::runtime_error(reason);
+}
+
+struct Memory final : cpu::GuestMemory {
+    std::array<uint8_t, 8193> bytes{};
+    unsigned reads{};
+    uint64_t denied{};
+
+    cpu::CopyResult read(uint64_t address, std::span<uint8_t> out) override {
+        require(address && out.size() == 1, "wrapped or speculative read");
+        ++reads;
+        if (address == denied) return cpu::CopyResult::protected_access;
+        if (address == UINT64_MAX) out[0] = 0x80;
+        else if (address >= bytes.size()) return cpu::CopyResult::unmapped;
+        else out[0] = bytes[address];
+        return cpu::CopyResult::ok;
+    }
+
+    cpu::CopyResult write(uint64_t, std::span<const uint8_t>) override {
+        throw std::runtime_error("strcmp wrote guest memory");
+    }
+};
+
+void binding() {
+    constexpr uint64_t trap = 0x4000;
+    loader::Binding b;
+    b.symbol = "Ovb2dSJOAuE#D#E";
+    b.type = 7;
+    b.value = trap;
+    b.required = {"libc.prx", 0x209, "257/1", loader::SymbolKind::function, b.symbol};
+    b.selected = loader::Provider{b.required, loader::ProviderSource::runtime, trap};
+    b.decision = loader::BindingDecision::bound;
+    require(strcmp_binding(b, trap) && !strcmp_binding(b, trap + 1), "strcmp trap");
+    b.deferred = true;
+    require(!strcmp_binding(b, trap), "deferred strcmp");
+    b.deferred = false;
+    b.required.module = "libkernel.prx";
+    require(!strcmp_binding(b, trap), "wrong import module");
+    b.required = b.selected->identity;
+    b.selected->identity.version = "257/2";
+    require(!strcmp_binding(b, trap), "wrong provider version");
+    b.selected->identity = b.required;
+    b.symbol = b.required.identifier = b.selected->identity.identifier = "SfQIZcqvvms#D#E";
+    require(!strcmp_binding(b, trap), "wrong libc function");
+}
+}
+
+int main() {
+    binding();
+    Memory m;
+    auto reject = [&](uint64_t a, uint64_t b, std::string_view reason = "strcmp_read_denied") {
+        try {
+            guest_strcmp(m, a, b);
+        } catch (const std::runtime_error& e) {
+            if (reason == e.what()) return;
+            throw;
+        }
+        throw std::runtime_error("invalid comparison accepted");
+    };
+
+    reject(0, 1);
+    reject(1, 0);
+    require(!m.reads, "read through null input");
+    require(guest_strcmp(m, 1, 8192) == 0, "empty string at boundary");
+    m.bytes[8192] = 0xff;
+    require(guest_strcmp(m, 1, 8192) == 0xffffff01u, "shorter left string");
+    require(guest_strcmp(m, 8192, 1) == 255, "shorter right string");
+    m.bytes[1] = 0x7f;
+    require(guest_strcmp(m, 1, 8192) == 0xffffff80u, "unsigned ordering");
+    require(guest_strcmp(m, UINT64_MAX, 1) == 1, "premature range check");
+    m.bytes[1] = 0x80;
+    reject(UINT64_MAX, 1);
+    reject(1, UINT64_MAX);
+    reject(8193, 8193);
+    m.denied = 2;
+    reject(1, 1);
+    m.denied = 0;
+
+    constexpr uint64_t second = 4097;
+    m.bytes.fill(0x80);
+    m.bytes[4096] = m.bytes[8192] = 0;
+    require(guest_strcmp(m, 1, second) == 0, "last legal terminator");
+    m.bytes[8192] = 0x80;
+    m.bytes[4096] = 0x81;
+    require(guest_strcmp(m, 1, second) == 1, "last legal difference");
+    m.bytes[4096] = 0x80;
+    m.reads = 0;
+    reject(1, second, "strcmp_limit");
+    require(m.reads == 8192, "wrong scan bound");
+}

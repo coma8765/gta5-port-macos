@@ -1,0 +1,78 @@
+#pragma once
+
+#include "ps5/cpu.hpp"
+#include "services/libc_binding.hpp"
+
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <stdexcept>
+#include <string_view>
+
+namespace ps5::services {
+// Typed names and NIDs verified against boykopovar/AnyPS5 at
+// 18251e626141b2f8d3b6e8459270738d8a61b1d1 under core/libs/,
+// prx/libSceSaveData.native/include/Api.hpp:26,32 and nid/src/NidCompute.cpp.
+inline constexpr auto save_mount_nid = "ZP4e7rlzOUk";
+inline constexpr auto save_unmount_nid = "uW4vfTwMQVo";
+
+inline bool save_mount_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceSaveData.native.prx", save_mount_nid);
+}
+
+inline bool save_unmount_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceSaveData.native.prx", save_unmount_nid);
+}
+
+// Empty offline namespace for the session's initialized SaveData service.
+// No storage, mounted slots, path aliases, host access or guest writes.
+// Reference layouts in SceTypes.hpp:1662,1681-1688,1697,1712-1722.
+// Status codes in prx/libSceSaveData.native/SaveData.hpp:10-29.
+struct SaveMount {
+    static constexpr uint32_t not_found = 0x809f0008;
+    static constexpr uint32_t not_mounted = 0x809f0004;
+
+    // sceSaveDataMount3(const SaveDataMount3*, SaveDataMountResult*).
+    // Export.cpp:1018-1029,1702-1737 checks a non-null result and returns
+    // NOT_FOUND before writing it when opening a missing save read-only.
+    static uint32_t mount(cpu::GuestMemory& memory, uint64_t input, uint64_t output, bool initialized) {
+        if (!initialized) throw std::runtime_error("save_data_not_initialized");
+        if (!output) throw std::runtime_error("invalid_save_mount_result");
+        std::array<uint8_t, 80> bytes{};
+        if (!input || memory.read(input, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("save_mount_unreadable");
+        static_assert(std::endian::native == std::endian::little);
+        const auto fields = std::bit_cast<std::array<uint64_t, 10>>(bytes);
+        // User 1, 48 requested blocks, read-only mode, resource -1.
+        const auto name = fields[1];
+        if (!name || fields != std::array<uint64_t, 10>{1, name, 48, 0, 1, UINT32_MAX, 0, 0, 0, 0})
+            throw std::runtime_error("unsupported_save_mount");
+        std::array<uint8_t, 32> directory{};
+        if (memory.read(name, directory) != cpu::CopyResult::ok)
+            throw std::runtime_error("save_name_unreadable");
+        const std::string_view text(reinterpret_cast<const char*>(directory.data()), directory.size());
+        const auto end = text.find('\0');
+        const auto entry = text.substr(0, end);
+        if (end == text.npos || entry.empty() || entry == "." || entry == ".." ||
+            entry.find_first_of("/\\:") != text.npos)
+            throw std::runtime_error("unsupported_save_name");
+        return not_found;
+    }
+
+    // sceSaveDataUmount2(uint32_t, const SaveDataMountPoint*).
+    // Export.cpp:622-630,2279-2295,2335-2348. Even a zero-filled mount
+    // point is a terminated string with no matching slot.
+    static uint32_t unmount(cpu::GuestMemory& memory, uint64_t mode, uint64_t point, bool initialized) {
+        if (!initialized) throw std::runtime_error("save_data_not_initialized");
+        if (mode) throw std::runtime_error("unsupported_save_unmount");
+        std::array<uint8_t, 16> bytes{};
+        if (!point || memory.read(point, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("save_point_unreadable");
+        for (auto byte : bytes)
+            if (!byte) return not_mounted;
+        throw std::runtime_error("unsupported_save_point");
+    }
+};
+}

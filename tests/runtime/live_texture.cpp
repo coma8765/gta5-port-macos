@@ -1,0 +1,112 @@
+#include "records.hpp"
+
+#include <stdexcept>
+#include <string_view>
+
+using namespace ps5;
+using namespace ps5::runtime;
+using namespace ps5::runtime::live_profile;
+
+namespace {
+constexpr uint64_t frame = 0x100000;
+
+void check(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+void layout() {
+    Result result;
+    result.allocation = pixel_address;
+    auto& r = result.exit.state;
+    r = {.rdi = 1835008, .rsi = 65536, .rdx = 12, .rcx = frame - 280};
+    check(verify_texture_layout(result, frame), "valid layout");
+    for (auto* field : {&r.rdi, &r.rsi, &r.rdx, &r.rcx}) {
+        *field ^= 1;
+        check(!verify_texture_layout(result, frame), "invalid layout argument");
+        *field ^= 1;
+    }
+    result.allocation.reset();
+    check(!verify_texture_layout(result, frame), "missing pixel allocation");
+}
+
+void mapping() {
+    auto engine = cpu::unicorn();
+    engine->map(frame - 16384, 16384, 6);
+    engine->map(texture_address, texture_size, 6);
+    auto locals = [&](uint32_t row, uint32_t pitch) {
+        engine->write(frame - 192, std::bit_cast<std::array<uint8_t, 8>>(std::array{row, pitch}));
+    };
+    cpu::Registers r{.rdi = texture_address, .rsi = pixel_address, .rdx = 3200};
+    auto valid = [&] { return verify_texture_map(*engine, r, frame); };
+    locals(0, 832);
+    check(!valid(), "CPU-only texture");
+    engine->protect_data(texture_address, texture_size - 16384, 6);
+    check(!valid(), "last page lacks GPU visibility");
+    engine->protect_data(texture_address + texture_size - 16384, 16384, 6);
+    check(valid(), "valid mapping");
+    locals(0, 800);
+    check(!valid(), "unpadded pitch");
+    locals(1, 832);
+    check(!valid(), "wrong first row");
+    locals(0, 832);
+    for (auto* field : {&r.rdi, &r.rsi, &r.rdx}) {
+        *field ^= 1;
+        check(!valid(), "invalid first-row copy argument");
+        *field ^= 1;
+    }
+    check(!verify_texture_map(*engine, r, frame + 16384), "unreadable locals");
+}
+
+void upload() {
+    auto engine = cpu::unicorn();
+    const auto start = pixel_address & ~(page - 1);
+    const auto end = (pixel_address + 540 * 3200 + page - 1) & ~(page - 1);
+    engine->map(start, end - start, 6);
+    engine->map(texture_address, texture_size, 6);
+    auto& memory = engine->memory();
+    std::array<uint8_t, 3200> pixels{};
+    for (uint64_t y = 0; y < 540; ++y) {
+        for (size_t x = 0; x < pixels.size(); ++x)
+            pixels[x] = static_cast<uint8_t>(x + (x % 2 ? y : y >> 8));
+        engine->write(pixel_address + y * 3200, pixels);
+        engine->write(texture_address + y * 3328, pixels);
+    }
+    check(verify_texture_rows(memory), "valid upload");
+    const auto last = texture_address + 539 * 3328;
+    engine->write(last + 3199, std::array<uint8_t, 1>{uint8_t(pixels.back() ^ 1)});
+    check(!verify_texture_rows(memory), "last pixel byte mismatch");
+    engine->write(last + 3199, std::array<uint8_t, 1>{pixels.back()});
+    engine->write(last + 3327, std::array<uint8_t, 1>{1});
+    check(!verify_texture_rows(memory), "last padding byte mismatch");
+    engine->write(last + 3327, std::array<uint8_t, 1>{0});
+    check(verify_texture_rows(memory), "restored upload");
+
+    // Return an error even though the output bytes match. This isolates the
+    // read-status check from any incidental mismatch in a stale row.
+    struct FailedRead final : cpu::GuestMemory {
+        cpu::GuestMemory& source;
+        uint64_t fail_at;
+        FailedRead(cpu::GuestMemory& source, uint64_t address) : source(source), fail_at(address) {}
+        cpu::CopyResult read(uint64_t address, std::span<uint8_t> bytes) override {
+            auto status = source.read(address, bytes);
+            return address == fail_at ? cpu::CopyResult::protected_access : status;
+        }
+        cpu::CopyResult write(uint64_t, std::span<const uint8_t>) override {
+            throw std::logic_error("verification must be read-only");
+        }
+    };
+    FailedRead unreadable_source(memory, pixel_address + 539 * 3200);
+    FailedRead unreadable_texture(memory, last);
+    check(!verify_texture_rows(unreadable_source), "ignored source read failure");
+    check(!verify_texture_rows(unreadable_texture), "ignored destination read failure");
+}
+}
+
+int main() try {
+    layout();
+    mapping();
+    upload();
+} catch (const std::runtime_error& error) {
+    if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
+    throw;
+}

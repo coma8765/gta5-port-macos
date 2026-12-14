@@ -37,12 +37,26 @@ struct VideoOutCall {
 struct UserServiceCall {
     uint64_t trap_pc, return_pc, rsp;
 };
+enum class Service { pad_init, initial_user, pad_open, pad_info, copy, bulk_copy, bulk_zero, sysmodule, ngs2_query, allocate, deallocate, reallocate, callback_allocate, operator_new, thread_pad_construct, thread_pad_launch, thread_pad_release, thread_pad_destroy, ngs2_create, rack_query, rack_create, rack_info, voice_handle, voice_control, voice_run,
+                     attr_init, attr_stack, thread_create, attr_destroy, fill, fill_run, strlcpy, save_data, common_dialog, save_dialog,
+                     save_mount, format, save_stat, save_unmount,
+                     uds_initialize, uds_context, uds_handle, uds_register, protect_data, agc_init, agc_defaults, agc_internal, agc_trinity, registration_query,
+                     direct_allocate, direct_label, direct_map, default_owner, max_name_length,
+                     video_attribute, video_buffers, compare, shader, counter_frequency, system_status };
+struct PlatformCall {
+    Service service;
+    uint64_t trap_pc, return_pc, rsp, output;
+    uint64_t source{}, length{}, options{};
+    // Opt-in only after the service and its guest RET have been verified.
+    unsigned batch_after_return{};
+};
 struct MainCall {
     uint64_t address, return_pc;
     std::vector<MainZeroFill> zero_fills{};
     std::optional<GameIntentCall> intent{};
     std::optional<VideoOutCall> video{};
     std::optional<UserServiceCall> user_service{};
+    std::vector<PlatformCall> calls{};
 };
 MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);
 

@@ -56,6 +56,9 @@ struct PreparedStartup {
     std::optional<MainCall> main_call;
     gpu::Origin origin{gpu::Origin::generated};
     std::optional<GraphicsSite> graphics;
+    // Eager function slots may feed a registered callback. Keep these
+    // distinct from the canonical JUMP_SLOT used for trap reporting.
+    std::map<uint64_t, uint64_t> function_slots{};
     std::vector<uint64_t> argument_record; // Prepared argc, argv pointers and null terminator.
 };
 

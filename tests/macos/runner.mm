@@ -29,8 +29,52 @@ int main(int argc, char **argv) {
     if (argc == 2) return qualify(std::string_view(argv[1]) == "report");
     if (argc != 4) return 1;
     @autoreleasepool {
-        NSArray *prepare = @[@"--prepare", @"--prepare", @"--prepare-atexit", @"--prepare-dt-init", @"--prepare-main", @"--prepare-game-intent", @"--prepare-video-out", @"--prepare-user-service"];
-        NSArray *launch = @[@"--execute", @"--execute-init-env", @"--execute-atexit", @"--execute-dt-init", @"--execute-main", @"--execute-game-intent", @"--execute-video-out", @"--execute-user-service"];
+        NSArray *prepare = @[@"--prepare", @"--prepare", @"--prepare-atexit", @"--prepare-dt-init", @"--prepare-main", @"--prepare-game-intent", @"--prepare-video-out", @"--prepare-user-service", @"--prepare-pad-init", @"--prepare-initial-user", @"--prepare-pad-open", @"--prepare-pad-info", @"--prepare-copy", @"--prepare-sysmodule", @"--prepare-ngs2-query", @"--prepare-allocate", @"--prepare-ngs2-create", @"--prepare-sampler", @"--prepare-submixer", @"--prepare-voices",
+                            @"--prepare-outputs", @"--prepare-threads", @"--prepare-records", @"--prepare-dialogs",
+                            @"--prepare-missing", @"--prepare-registration", @"--prepare-graphics", @"--prepare-agc",
+                            @"--prepare-defaults",
+                            @"--prepare-driver",
+                            @"--prepare-direct",
+                            @"--prepare-buffers",
+                            @"--prepare-sync-buffer",
+                            @"--prepare-display-buffers",
+                            @"--prepare-display-attributes",
+                            @"--prepare-register-buffers",
+                            @"--prepare-create-shader",
+                            @"--prepare-callback-table",
+                            @"--prepare-frequency",
+                            @"--prepare-resource-fill",
+                            @"--prepare-resource-lookups",
+                            @"--prepare-bulk-copy",
+                            @"--prepare-application-storage",
+                            @"--prepare-worker-group",
+                            @"--prepare-image-header",
+                            @"--prepare-image-inflate",
+                            @"--prepare-image-pixels",
+                            @"--prepare-texture-upload"];
+        NSArray *launch = @[@"--execute", @"--execute-init-env", @"--execute-atexit", @"--execute-dt-init", @"--execute-main", @"--execute-game-intent", @"--execute-video-out", @"--execute-user-service", @"--execute-pad-init", @"--execute-initial-user", @"--execute-pad-open", @"--execute-pad-info", @"--execute-copy", @"--execute-sysmodule", @"--execute-ngs2-query", @"--execute-allocate", @"--execute-ngs2-create", @"--execute-sampler", @"--execute-submixer", @"--execute-voices",
+                            @"--execute-outputs", @"--execute-threads", @"--execute-records", @"--execute-dialogs",
+                            @"--execute-missing", @"--execute-registration", @"--execute-graphics", @"--execute-agc",
+                            @"--execute-defaults",
+                            @"--execute-driver",
+                            @"--execute-direct",
+                            @"--execute-buffers",
+                            @"--execute-sync-buffer",
+                            @"--execute-display-buffers",
+                            @"--execute-display-attributes",
+                            @"--execute-register-buffers",
+                            @"--execute-create-shader",
+                            @"--execute-callback-table",
+                            @"--execute-frequency",
+                            @"--execute-resource-fill",
+                            @"--execute-resource-lookups",
+                            @"--execute-bulk-copy",
+                            @"--execute-application-storage",
+                            @"--execute-worker-group",
+                            @"--execute-image-header",
+                            @"--execute-image-inflate",
+                            @"--execute-image-pixels",
+                            @"--execute-texture-upload"];
         if (startupModes.size() != launch.count) return 1;
         for (size_t i = 0; i < startupModes.size(); ++i) {
             if (![prepare[i] isEqual:@(startupModes[i].prepare)] ||

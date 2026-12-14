@@ -1,9 +1,12 @@
 #include "ps5/cpu.hpp"
 #include "vex.hpp"
+#include "vector.hpp"
 #include <unicorn/unicorn.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <iterator>
 #include <map>
 #include <sys/sysctl.h>
 #include <stdexcept>
@@ -20,9 +23,14 @@ void check(uc_err status) {
 
 class CheckedMemory final : public GuestMemory {
     Engine& engine;
-    struct Mapping { uint64_t start; unsigned flags; };
+    struct Mapping { uint64_t start; unsigned flags; bool gpu{}; };
     // Keyed by exclusive end. Unicorn rejects overlapping mappings.
     std::map<uint64_t, Mapping> mappings;
+    // Engine-local, direct-mapped VEX prefix flags. Keep tags contiguous
+    // so invalidating every slot never touches the 64 KiB of flag bytes.
+    static constexpr size_t page_size = 4096, slots = 16;
+    std::array<uint64_t, slots> prefix_bases;
+    std::array<std::array<uint8_t, page_size>, slots> prefix_flags;
 
     CopyResult validate(uint64_t address, size_t size, unsigned permission) const {
         if (size > UINT64_MAX - address) return CopyResult::overflow;
@@ -36,10 +44,101 @@ class CheckedMemory final : public GuestMemory {
     }
 
 public:
-    explicit CheckedMemory(Engine& owner) : engine(owner) {}
+    explicit CheckedMemory(Engine& owner) : engine(owner) { invalidate_prefixes(); }
+
+    // No aligned page can have this tag. Flags are used only after a full read.
+    void invalidate_prefixes() { prefix_bases.fill(UINT64_MAX); }
+
+    // Only a whole executable page without guest write permission can
+    // provide a negative result. Otherwise use the ordinary decoder, also
+    // on a read failure. A positive match still checks the instruction.
+    bool possible_vex(uc_engine* uc, uint64_t pc) {
+        const auto base = pc & ~uint64_t{page_size - 1};
+        const auto slot = (pc / page_size) % slots;
+        auto& prefixes = prefix_flags[slot];
+        auto& tag = prefix_bases[slot];
+        if (base != tag) {
+            const auto it = mappings.upper_bound(base);
+            if (it == mappings.end() || it->second.start > base || it->first - base < prefixes.size() ||
+                (it->second.flags & 3) != 1)
+                return true;
+            // Invalidate the victim first in case the backend reads only a prefix.
+            tag = UINT64_MAX;
+            if (uc_mem_read(uc, base, prefixes.data(), prefixes.size()) != UC_ERR_OK) return true;
+            for (auto& byte : prefixes) byte = (byte & 0xfe) == 0xc4;
+            tag = base;
+        }
+        return prefixes[pc - base];
+    }
 
     void record(uint64_t address, uint64_t size, unsigned flags) {
+        invalidate_prefixes();
         mappings.emplace(address + size, Mapping{address, flags});
+    }
+
+    bool gpu_readable(uint64_t address, uint64_t size) const {
+        if (!size || size > UINT64_MAX - address) return false;
+        const auto end = address + size;
+        for (auto it = mappings.upper_bound(address); address < end; ++it) {
+            if (it == mappings.end() || it->second.start > address || !it->second.gpu) return false;
+            address = it->first;
+        }
+        return true;
+    }
+
+    void protect_data(uc_engine* uc, uint64_t address, uint64_t size, unsigned flags) {
+        invalidate_prefixes();
+        constexpr uint64_t page = 16 * 1024;
+        auto data = [](unsigned f) { return f == 4 || f == 6; };
+        if (!data(flags) || !size || size > UINT64_MAX - address || (address | size) % page)
+            throw std::invalid_argument("invalid_data_protection");
+        const auto end = address + size;
+        const auto first = mappings.upper_bound(address);
+        auto last = first;
+        for (auto cursor = address; cursor < end; ++last) {
+            // A partial tail cannot participate even if Unicorn backs it
+            // with an entire physical page. Exclude guard and code pages.
+            if (last == mappings.end() || last->second.start > cursor ||
+                last->first % 4096 || !data(last->second.flags))
+                throw std::invalid_argument("invalid_data_range");
+            cursor = last->first;
+        }
+
+        // Allocate all replacement nodes before changing backend permissions.
+        // Preserve the original CPU and GPU state of the two outer fragments.
+        decltype(mappings) replacement;
+        if (first->second.start < address) replacement.emplace(address, first->second);
+        replacement.emplace(end, Mapping{address, flags, true});
+        const auto tail = std::prev(last);
+        if (tail->first > end)
+            replacement.emplace(tail->first, Mapping{end, tail->second.flags, tail->second.gpu});
+
+        auto protect = [&](auto it, unsigned f) {
+            const auto begin = std::max(address, it->second.start);
+            const auto length = std::min(end, it->first) - begin;
+            return uc_mem_protect(uc, begin, length, f == 4 ? UC_PROT_READ : UC_PROT_READ | UC_PROT_WRITE);
+        };
+        for (auto it = first; it != last; ++it) {
+            if (it->second.flags == flags) continue;
+            const auto status = protect(it, flags);
+            if (status != UC_ERR_OK) {
+                // A previous operation may have joined several Unicorn
+                // regions in one checked record. Restore that record too.
+                for (auto undo = first; undo != std::next(it); ++undo)
+                    if (undo->second.flags != flags) check(protect(undo, undo->second.flags));
+                check(status);
+            }
+        }
+        mappings.erase(first, last);
+        mappings.merge(replacement);
+    }
+
+    // Fetch instruction bytes from executable mappings, including execute-only
+    // guest text. Data operands still go through read() and write().
+    CopyResult fetch(uint64_t address, std::span<uint8_t> bytes) {
+        auto result = validate(address, bytes.size(), 1);
+        if (result == CopyResult::ok) engine.read(address, bytes);
+        return result;
     }
 
     CopyResult read(uint64_t address, std::span<uint8_t> bytes) override {
@@ -98,8 +197,15 @@ class Unicorn final : public Engine {
             self.halt(Reason::cancelled, "deadline");
         else {
             self.started = true;
-            if (size == 4 && !scalar_divide(uc, pc))
-                self.halt(Reason::fault, "unsupported_vdivss");
+            if (size < 3 || size > 9 || size == 7 || !self.checked.possible_vex(uc, pc)) return;
+            const auto step = correct_vex(uc, self.checked, pc, size);
+            if (step.next) {
+                if (uc_reg_write(uc, UC_X86_REG_RIP, &step.next) != UC_ERR_OK)
+                    self.halt(Reason::fault, "invalid_instruction");
+            } else if (step.detail) {
+                self.fault_address = step.fault;
+                self.halt(Reason::fault, step.detail);
+            }
         }
     }
 
@@ -130,7 +236,8 @@ class Unicorn final : public Engine {
         };
         return {read(UC_X86_REG_RIP), read(UC_X86_REG_RSP), read(UC_X86_REG_FS_BASE),
                 read(UC_X86_REG_RAX), read(UC_X86_REG_RDI), read(UC_X86_REG_R11), read(UC_X86_REG_RSI),
-                read(UC_X86_REG_RDX), read(UC_X86_REG_RCX)};
+                read(UC_X86_REG_RDX), read(UC_X86_REG_RCX), read(UC_X86_REG_R8), read(UC_X86_REG_R9),
+                read(UC_X86_REG_RBP)};
     }
 
 public:
@@ -206,8 +313,18 @@ public:
         checked.record(address, size, flags);
     }
 
+    void protect_data(uint64_t address, uint64_t size, unsigned flags) override {
+        checked.protect_data(engine.get(), address, size, flags);
+    }
+
+    bool gpu_readable(uint64_t address, uint64_t size) const override {
+        return checked.gpu_readable(address, size);
+    }
+
     void write(uint64_t address, std::span<const uint8_t> bytes) override {
-        if (!bytes.empty()) check(uc_mem_write(engine.get(), address, bytes.data(), bytes.size()));
+        if (bytes.empty()) return;
+        checked.invalidate_prefixes();
+        check(uc_mem_write(engine.get(), address, bytes.data(), bytes.size()));
     }
 
     void read(uint64_t address, std::span<uint8_t> bytes) override {
@@ -227,6 +344,9 @@ public:
         set(UC_X86_REG_RSI, regs.rsi);
         set(UC_X86_REG_RDX, regs.rdx);
         set(UC_X86_REG_RCX, regs.rcx);
+        set(UC_X86_REG_R8, regs.r8);
+        set(UC_X86_REG_R9, regs.r9);
+        set(UC_X86_REG_RBP, regs.rbp);
         threads.push_back(snapshot());
         return threads.size() - 1;
     }
@@ -270,12 +390,47 @@ public:
         saved_start.reset();
         rejected_tail_write = false;
         detail = "";
-        auto result = uc_emu_start(engine.get(), regs.rip, UINT64_MAX, 0, 0);
+        uc_err result;
+        auto resume = regs.rip;
+        for (;;) {
+            instruction_pc = UINT64_MAX;
+            result = uc_emu_start(engine.get(), resume, UINT64_MAX, 0, 0);
+            if (result != UC_ERR_INSN_INVALID || reason != Reason::stopped) break;
+            auto pc = state().rip;
+            // Some invalid translations never reach UC_HOOK_CODE. Charge
+            // exactly one instruction and honor the same stop precedence.
+            if (pc == checkpoint && checkpoint) { result = UC_ERR_OK; break; }
+            if (instruction_pc != pc) {
+                if (!remaining) { reason = Reason::budget; result = UC_ERR_OK; break; }
+                --remaining;
+                instruction_pc = pc;
+                started = true;
+            }
+            if (cancelled.load() || Clock::now() >= deadline) {
+                reason = Reason::cancelled;
+                detail = cancelled.load() ? "cancelled" : "deadline";
+                result = UC_ERR_OK;
+                break;
+            }
+            auto step = vector_step(engine.get(), checked, pc);
+            if (!step.next && !step.detail) step = bmi_step(engine.get(), checked, pc);
+            if (!step.next) {
+                if (step.fault) {
+                    fault_address = step.fault;
+                    reason = Reason::fault;
+                    detail = step.detail;
+                    result = UC_ERR_OK;
+                }
+                break;
+            }
+            resume = step.next;
+            check(uc_reg_write(engine.get(), UC_X86_REG_RIP, &resume));
+        }
         // A fetch fault can precede the next instruction hook. In that case
         // the saved bytes belong to a store that already completed.
         if (saved_start && (rejected_tail_write || result == UC_ERR_WRITE_UNMAPPED ||
                             result == UC_ERR_WRITE_PROT))
-            check(uc_mem_write(engine.get(), *saved_start, saved.data(), tail_end - *saved_start));
+            write(*saved_start, std::span(saved).first(tail_end - *saved_start));
         check(uc_context_save(engine.get(), context));
         regs = state();
         switch (result) {

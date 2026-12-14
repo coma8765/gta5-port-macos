@@ -1,0 +1,594 @@
+#pragma once
+
+#include "ps5/cpu.hpp"
+#include "services/libc_binding.hpp"
+
+#include <array>
+#include <bit>
+#include <cstring>
+#include <map>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <vector>
+
+namespace ps5::services {
+// sceNgs2SystemQueryBufferSize(const SystemOption*, ContextBufferInfo*) -> int32_t.
+// https://github.com/shadps4-emu/shadPS4/blob/547a7f5494832680ed740ac4f77ca16f0c7d0ba7/src/core/libraries/ngs2/ngs2.cpp#L443
+inline constexpr auto ngs2_query_nid = "pgFAiLR5qT4";
+
+inline bool ngs2_query_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_query_nid);
+}
+
+// sceNgs2SystemCreate(const SystemOption*, const ContextBufferInfo*, uintptr_t*).
+// Same revision, ngs2.cpp:435 and ngs2_impl.cpp:449-479,866-879.
+inline constexpr auto ngs2_create_nid = "koBbCMvOKWw";
+
+inline bool ngs2_create_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_create_nid);
+}
+
+// sceNgs2RackQueryBufferSize and sceNgs2RackCreate, ngs2.cpp:50-54,421-428.
+inline constexpr auto ngs2_rack_query_nid = "0eFLVCfWVds";
+inline constexpr auto ngs2_rack_create_nid = "cLV4aiT9JpA";
+
+inline bool ngs2_rack_query_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_rack_query_nid);
+}
+
+inline bool ngs2_rack_create_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_rack_create_nid);
+}
+
+// sceNgs2RackGetInfo(uintptr_t, RackInfo*, size_t), ngs2.cpp:69-72,424.
+inline constexpr auto ngs2_rack_info_nid = "M4LYATRhRUE";
+inline bool ngs2_rack_info_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_rack_info_nid);
+}
+
+// sceNgs2RackGetVoiceHandle(uintptr_t, uint32_t, uintptr_t*).
+// shadPS4 ngs2.cpp:78-81,426 and ngs2_impl.cpp:1042-1059.
+inline constexpr auto ngs2_voice_handle_nid = "MwmHz8pAdAo";
+inline bool ngs2_voice_handle_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_voice_handle_nid);
+}
+
+// sceNgs2VoiceControl(uintptr_t, const VoiceParamHeader*), ngs2.cpp:192-194,460.
+inline constexpr auto ngs2_voice_control_nid = "uu94irFOGpA";
+inline bool ngs2_voice_control_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_voice_control_nid);
+}
+
+// sceNgs2VoiceRunCommands(uintptr_t, const VoiceCommand*, size_t), ngs2.cpp:468.
+inline constexpr auto ngs2_voice_run_nid = "AbYvTOZ8Pts";
+inline bool ngs2_voice_run_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_voice_run_nid);
+}
+
+class Ngs2 {
+public:
+    // Silent workspace model. Reserve system metadata and 32 float channels
+    // at the default maximum grain, each with worst-case alignment padding.
+    // This is an emulator sizing policy. Querying it opens no audio device.
+    // shadPS4 revision above, ngs2.h:42-59 and ngs2_impl.cpp:138-140,180-203,392-394.
+    static constexpr uint64_t system_bytes = 136 + 32 * 512 * 4;
+    static constexpr uint64_t system_buffer_size = system_bytes + 7 + 3;
+
+    struct System {
+        uint64_t workspace, size, user_data;
+    };
+    static constexpr uint64_t system_handle = 1;
+
+    const System* lookup(uint64_t handle) const {
+        return handle == system_handle && system_ ? &*system_ : nullptr;
+    }
+
+    static uint32_t query(cpu::GuestMemory& memory, uint64_t options, uint64_t output) {
+        if (options) throw std::runtime_error("unsupported_ngs2_options");
+
+        return query_size(memory, output, system_buffer_size);
+    }
+
+    // Silent sampler defaults and sizing model from shadPS4 ngs2.h:61-86,
+    // ngs2_impl.cpp:53-56,212-216,265-274,396-398,484-538. No DSP runs.
+    static constexpr uint32_t sampler_id = 0x1000, sampler_voices = 256;
+    static constexpr uint64_t sampler_handle = 2;
+    static constexpr uint64_t sampler_bytes = 168 + 16 * sampler_voices;
+    static constexpr uint64_t sampler_buffer_size = sampler_bytes + 7 + 7;
+
+    static constexpr uint32_t submixer_id = 0x2000, submixer_voices = 5;
+    static constexpr uint64_t submixer_handle = 3;
+    static constexpr uint64_t submixer_buffer_size = 168 + 16 * submixer_voices + 7 + 7;
+
+    // AnyPS5 Ngs2Types.hpp:72,290-294. Null-option defaults and channel
+    // work sizing follow shadPS4 ngs2_impl.cpp:222-226,345-354.
+    static constexpr uint32_t reverb_id = 0x2001, reverb_voices = 1;
+    static constexpr uint64_t reverb_handle = 4;
+    static constexpr uint64_t reverb_buffer_size = 168 + 16 * reverb_voices + 7 + 7;
+
+    // AnyPS5 Ngs2Types.hpp:73,284-288 and src/Rack.cpp:198-202,216-223.
+    static constexpr uint32_t mastering_id = 0x3000, mastering_voices = 3;
+    static constexpr uint64_t mastering_handle = 5;
+    static constexpr uint64_t mastering_buffer_size = 168 + 16 * mastering_voices + 7 + 7;
+
+    struct Rack {
+        System buffer;
+        uint64_t owner, first_voice;
+        uint32_t id, voices, type, channel_works, inputs;
+    };
+
+    const Rack* lookup_rack(uint64_t handle) const {
+        if (handle < sampler_handle || handle >= sampler_handle + racks_.size()) return nullptr;
+        const auto& rack = racks_[handle - sampler_handle];
+        return rack ? &*rack : nullptr;
+    }
+
+    static uint32_t rack_query(cpu::GuestMemory& memory, uint64_t id, uint64_t options, uint64_t output) {
+        const auto config = rack_config(memory, id, options);
+        if (options && overlap(options, config.option_size, output, 56))
+            throw std::runtime_error("ngs2_buffer_overlap");
+        return query_size(memory, output, config.buffer_size);
+    }
+
+    // One silent system per session. Guest storage stays caller-owned. No
+    // worker, audio backend, renderer or host pointer is exposed to the guest.
+    uint32_t create(cpu::GuestMemory& memory, uint64_t options, uint64_t context, uint64_t output) {
+        if (options) throw std::runtime_error("unsupported_ngs2_options");
+        if (system_) throw std::runtime_error("ngs2_already_created");
+        system_ = allocate(memory, context, output, system_buffer_size, system_handle, 0, 0, 0,
+                           [](auto put) {
+            put(88, uint32_t{1});  // session UID
+            put(92, uint32_t{64});
+            put(96, uint32_t{512});
+            put(100, uint32_t{1}); // in use
+            put(128, uint32_t{48000});
+            put(132, uint32_t{256});
+        });
+        return 0;
+    }
+
+    uint32_t rack_create(cpu::GuestMemory& memory, uint64_t owner, uint64_t id, uint64_t options,
+                         uint64_t context, uint64_t output) {
+        const auto config = rack_config(memory, id, options);
+        if (!lookup(owner)) throw std::runtime_error("invalid_ngs2_system");
+        auto& slot = racks_.at(config.handle - sampler_handle);
+        if (slot) throw std::runtime_error("ngs2_rack_already_created");
+        const auto buffer = allocate(memory, context, output, config.buffer_size, config.handle,
+                                     rack_count_ + 1, options, config.option_size, [&](auto put) {
+            // Private silent workspace metadata, independent of any public GetInfo layout.
+            put(88, owner);
+            put(96, config.type);
+            put(100, static_cast<uint32_t>(id));
+            put(104, static_cast<uint32_t>(config.handle));
+            put(108, uint32_t{64});
+            put(112, uint32_t{512});
+            put(116, config.voices);
+            put(120, config.channel_works);
+            put(124, config.inputs);
+            if (id != mastering_id) {
+                put(128, uint32_t{1}); // matrix count
+                put(132, uint32_t{8}); // port count
+            }
+            put(136, uint32_t{1}); // in use
+            for (uint32_t i = 0; i < config.voices; ++i)
+                put(168 + i * 16, config.first_voice + i);
+        });
+        slot = Rack{buffer, owner, config.first_voice, static_cast<uint32_t>(id), config.voices,
+                    config.type, config.channel_works, config.inputs};
+        ++rack_count_;
+        return 0;
+    }
+
+    // PS5 RackInfo uses a 64-byte name and additional channel counts.
+    // https://github.com/boykopovar/AnyPS5/blob/18251e626141b2f8d3b6e8459270738d8a61b1d1/core/libs/prx/libSceNgs2.native/include/Ngs2Types.hpp#L442-L468
+    // shadPS4 ngs2_impl.cpp:1119-1163 copies the fixed prefix for a base query.
+    static constexpr size_t rack_info_size = 232;
+    uint32_t rack_info(cpu::GuestMemory& memory, uint64_t handle, uint64_t output, uint64_t size) const {
+        if (size != rack_info_size) throw std::runtime_error("unsupported_ngs2_rack_info_size");
+        const auto& rack = checked_rack(memory, handle);
+        if (rack.id != submixer_id) throw std::runtime_error("unsupported_ngs2_rack_info");
+        std::array<uint8_t, rack_info_size> info{};
+        auto put = [&](size_t offset, auto value) {
+            std::memcpy(info.data() + offset, &value, sizeof(value));
+        };
+        put(64, handle);
+        put(72, rack.buffer.workspace);
+        put(80, rack.buffer.size);
+        put(128, rack.buffer.user_data);
+        put(136, rack.owner);
+        put(144, rack.type);
+        put(148, rack.id);
+        put(152, static_cast<uint32_t>(handle)); // UID
+        put(156, uint32_t{64});
+        put(160, uint32_t{512});
+        put(164, rack.voices);
+        put(168, rack.channel_works);
+        put(172, rack.inputs);
+        put(176, uint32_t{1});
+        put(180, uint32_t{8});
+        put(184, uint32_t{10}); // supported submixer voice/output channels
+        put(188, uint32_t{2});
+        // No processing modules, rendered buffers, active voices or timings.
+        put(200, uint32_t{1}); // in use
+        write_result(memory, output, info);
+        return 0;
+    }
+
+    // An existing voice is indexed within its owning rack. Reject invalid
+    // indices before touching output until a caller error path is verified.
+    uint32_t voice_handle(cpu::GuestMemory& memory, uint64_t handle, uint64_t index,
+                          uint64_t output) const {
+        const auto& rack = checked_rack(memory, handle);
+        if (index >= rack.voices) throw std::runtime_error("invalid_ngs2_voice_index");
+        const auto voice = checked_voice(memory, rack, index);
+        write_result(memory, output, voice);
+        return 0;
+    }
+
+    uint32_t submixer_channels(size_t index) const {
+        return channels_.at(index);
+    }
+
+    using ReverbParameters = std::array<uint8_t, 88>;
+    uint32_t reverb_input_channels() const { return reverb_inputs_; }
+    uint32_t reverb_output_channels() const { return reverb_outputs_; }
+    const std::optional<ReverbParameters>& reverb_parameters() const { return reverb_parameters_; }
+
+    uint64_t voice_destination(uint64_t producer) const {
+        const auto it = routes_.find(producer);
+        return it == routes_.end() ? 0 : it->second;
+    }
+
+    uint32_t mastering_channels(size_t index) const { return masters_.at(index).channels; }
+    std::optional<uint32_t> mastering_output(size_t index) const { return masters_.at(index).output; }
+
+    uint32_t voice_control(cpu::GuestMemory& memory, uint64_t handle, uint64_t command) {
+        const auto& rack = checked_mixer(memory, handle);
+        const auto index = handle - rack.first_voice;
+
+        std::array<uint8_t, 8> header{};
+        if (!command || command > UINT64_MAX - 8 ||
+            memory.read(command, header) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_command_unreadable");
+        // The first word packs uint16_t size and int16_t next (zero).
+        const auto words = std::bit_cast<std::array<uint32_t, 2>>(header);
+        if (rack.id == mastering_id)
+            return configure_master(memory, command + 8, words, index);
+        if (words == std::array<uint32_t, 2>{24, 5})
+            return patch_voice(memory, handle, rack, command + 8);
+        if (rack.id == reverb_id) return configure_reverb(memory, command, words);
+
+        // AnyPS5 Ngs2Types.hpp at the revision above, lines 115,470-474,636-641.
+        // One terminal setup command. Record the I/O configuration without
+        // starting a voice, rendering samples or submitting audio.
+        if (words != std::array<uint32_t, 2>{16, 0x20000000})
+            throw std::runtime_error("unsupported_ngs2_voice_command");
+        std::array<uint8_t, 8> bytes{};
+        if (memory.read(command + 8, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_command_unreadable");
+        const auto setup = std::bit_cast<std::array<uint32_t, 2>>(bytes);
+        if (setup != std::array<uint32_t, 2>{2, 0})
+            throw std::runtime_error("unsupported_ngs2_voice_command");
+        channels_[index] = setup[0];
+        return 0;
+    }
+
+    bool voice_playing(uint64_t handle) const {
+        return playing_.contains(handle);
+    }
+
+    // AnyPS5 src/Voice.cpp:20,48-51,839-845,1353-1376 and
+    // include/Ngs2Types.hpp:89,828-840. Only one observed PLAY record.
+    // Retain logical state without claiming any rendered samples or output.
+    uint32_t voice_run(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, uint64_t count) {
+        if (count != 1) throw std::runtime_error("unsupported_ngs2_voice_count");
+        const auto& rack = checked_mixer(memory, handle);
+        const auto index = handle - rack.first_voice;
+        if ((rack.id == mastering_id && !masters_[index].output) ||
+            (rack.id == reverb_id && !reverb_outputs_) ||
+            (rack.id == submixer_id && !channels_[index]))
+            throw std::runtime_error("ngs2_voice_not_configured");
+        std::array<uint8_t, 16> bytes{};
+        if (!command || memory.read(command, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_command_unreadable");
+        const auto words = std::bit_cast<std::array<uint32_t, 4>>(bytes);
+        // flags 0, type 4, count 0. The event union consumes its low u32 only.
+        if (words[0] != 2 || words[1] != 0x400 || words[2] != 1)
+            throw std::runtime_error("unsupported_ngs2_voice_event");
+        playing_.insert(handle);
+        return 0;
+    }
+
+private:
+    struct Master {
+        uint32_t channels{};
+        std::optional<uint32_t> output;
+    };
+    std::array<Master, mastering_voices> masters_{};
+    std::map<uint64_t, uint64_t> routes_;
+    std::set<uint64_t> playing_;
+    std::array<uint32_t, submixer_voices> channels_{};
+    uint32_t reverb_inputs_{}, reverb_outputs_{};
+    std::optional<ReverbParameters> reverb_parameters_;
+
+    const Rack& checked_mixer(cpu::GuestMemory& memory, uint64_t handle) const {
+        for (auto owner : {submixer_handle, reverb_handle, mastering_handle}) {
+            const auto* rack = lookup_rack(owner);
+            if (!rack || handle < rack->first_voice || handle - rack->first_voice >= rack->voices)
+                continue;
+            checked_voice(memory, checked_rack(memory, owner), handle - rack->first_voice);
+            return *rack;
+        }
+        throw std::runtime_error(system_ ? "invalid_ngs2_voice" : "invalid_ngs2_rack");
+    }
+
+    // AnyPS5 Ngs2Types.hpp:122-126,802-806,822-826 and src/Voice.cpp:1248-1266.
+    // Output IDs are logical mixer destinations only. This narrow profile
+    // checks the supported channel layout and order before changing state.
+    uint32_t configure_master(cpu::GuestMemory& memory, uint64_t payload,
+                              const std::array<uint32_t, 2>& header, size_t index) {
+        if (header[0] != 16 || (header[1] != 0x30000000 && header[1] != 0x30000005))
+            throw std::runtime_error("unsupported_ngs2_voice_command");
+        std::array<uint8_t, 8> bytes{};
+        if (memory.read(payload, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_command_unreadable");
+        const auto [value, flags] = std::bit_cast<std::array<uint32_t, 2>>(bytes);
+        if (flags) throw std::runtime_error("unsupported_ngs2_voice_command");
+        auto& master = masters_[index];
+        if (header[1] == 0x30000000) {
+            constexpr std::array<uint32_t, mastering_voices> supported{2, 1, 2};
+            if (value != supported[index] || master.output)
+                throw std::runtime_error("unsupported_ngs2_master_setup");
+            master.channels = value;
+        } else {
+            if (!master.channels || value != index)
+                throw std::runtime_error("unsupported_ngs2_master_output");
+            master.output = value;
+        }
+        return 0;
+    }
+
+    // AnyPS5 Ngs2Types.hpp:106,514-519 and src/Voice.cpp:949-974.
+    // Only port 0 to input 0. The allowed directions form an acyclic graph
+    // even when the caller replaces a route. Each port owns one destination.
+    uint32_t patch_voice(cpu::GuestMemory& memory, uint64_t handle, const Rack& source, uint64_t payload) {
+        std::array<uint8_t, 16> bytes{};
+        if (memory.read(payload, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_command_unreadable");
+        const auto [ports, target] = std::bit_cast<std::array<uint64_t, 2>>(bytes);
+        if (ports || !target) throw std::runtime_error("unsupported_ngs2_patch");
+        const auto* effect = lookup_rack(reverb_handle);
+        const bool to_reverb = effect && target == effect->first_voice;
+        const auto& dest = checked_rack(memory, to_reverb ? reverb_handle : mastering_handle);
+        if ((to_reverb && source.id != submixer_id) || dest.owner != source.owner || !dest.inputs ||
+            target < dest.first_voice || target - dest.first_voice >= dest.voices)
+            throw std::runtime_error("unsupported_ngs2_patch");
+        checked_voice(memory, dest, target - dest.first_voice);
+        routes_.insert_or_assign(handle, target);
+        return 0;
+    }
+
+    // AnyPS5 Ngs2Types.hpp:643-675, src/Voice.cpp:1229-1245. Store the
+    // terminal I3DL2 parameter block verbatim. No processing or rendering.
+    uint32_t configure_reverb(cpu::GuestMemory& memory, uint64_t command,
+                              const std::array<uint32_t, 2>& words) {
+        if (words == std::array<uint32_t, 2>{24, 0x20010000}) {
+            std::array<uint8_t, 16> payload{};
+            if (memory.read(command + 8, payload) != cpu::CopyResult::ok)
+                throw std::runtime_error("ngs2_command_unreadable");
+            const auto setup = std::bit_cast<std::array<uint32_t, 4>>(payload);
+            if (setup != std::array<uint32_t, 4>{2, 2, 0, 0})
+                throw std::runtime_error("unsupported_ngs2_voice_command");
+            reverb_inputs_ = setup[0];
+            reverb_outputs_ = setup[1];
+            reverb_parameters_.reset();
+        } else if (words == std::array<uint32_t, 2>{96, 0x20010001}) {
+            if (!reverb_inputs_) throw std::runtime_error("ngs2_reverb_not_configured");
+            ReverbParameters params{};
+            if (memory.read(command + 8, params) != cpu::CopyResult::ok)
+                throw std::runtime_error("ngs2_command_unreadable");
+            reverb_parameters_ = params;
+        } else {
+            throw std::runtime_error("unsupported_ngs2_voice_command");
+        }
+        return 0;
+    }
+
+    static std::array<uint8_t, 8> checked_voice(cpu::GuestMemory& memory, const Rack& rack, uint64_t index) {
+        const auto base = (rack.buffer.workspace + 7) & ~uint64_t{7};
+        std::array<uint8_t, 8> voice{};
+        if (memory.read(base + 168 + 16 * index, voice) != cpu::CopyResult::ok ||
+            std::bit_cast<uint64_t>(voice) != rack.first_voice + index)
+            throw std::runtime_error("invalid_ngs2_voice_backing");
+        return voice;
+    }
+
+    const Rack& checked_rack(cpu::GuestMemory& memory, uint64_t handle) const {
+        const auto* rack = lookup_rack(handle);
+        if (!rack || !lookup(rack->owner)) throw std::runtime_error("invalid_ngs2_rack");
+        const auto base = (rack->buffer.workspace + 7) & ~uint64_t{7};
+        std::array<uint8_t, 80> header{};
+        const std::array<uint64_t, 10> expected{handle, rack->buffer.workspace, rack->buffer.size,
+                                              0, 0, 0, 0, 0, rack->buffer.user_data, rack->owner};
+        if (memory.read(base + 16, header) != cpu::CopyResult::ok ||
+            header != std::bit_cast<decltype(header)>(expected))
+            throw std::runtime_error("invalid_ngs2_rack_backing");
+        return *rack;
+    }
+
+    void write_result(cpu::GuestMemory& memory, uint64_t output, std::span<const uint8_t> data) const {
+        if (overlap(system_->workspace, system_->size, output, data.size()))
+            throw std::runtime_error("ngs2_buffer_overlap");
+        for (const auto& rack : racks_)
+            if (rack && overlap(rack->buffer.workspace, rack->buffer.size, output, data.size()))
+                throw std::runtime_error("ngs2_buffer_overlap");
+        if (!output || memory.write(output, data) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_output_unwritable");
+    }
+
+    std::optional<System> system_;
+    std::array<std::optional<Rack>, 4> racks_{};
+    uint32_t rack_count_{};
+
+    struct RackConfig {
+        uint64_t handle, first_voice, buffer_size, option_size;
+        uint32_t type, voices, channel_works, inputs;
+    };
+
+    static RackConfig rack_config(cpu::GuestMemory& memory, uint64_t id, uint64_t options) {
+        if (id == sampler_id && !options)
+            return {sampler_handle, 0x1000, sampler_buffer_size, 0, 0, sampler_voices, sampler_voices, 0};
+        if (id == reverb_id && !options)
+            return {reverb_handle, 0x3000, reverb_buffer_size, 0, 1, reverb_voices, 8, 1};
+        if (id == mastering_id && options) {
+            std::array<uint8_t, 184> bytes{};
+            if (memory.read(options, bytes) != cpu::CopyResult::ok)
+                throw std::runtime_error("ngs2_options_unreadable");
+            std::array<uint32_t, 46> expected{};
+            expected[0] = bytes.size();
+            expected[76 / 4] = 512; // grain
+            expected[80 / 4] = mastering_voices;
+            expected[84 / 4] = 1; // input delay blocks
+            expected[176 / 4] = 8; // channels
+            expected[180 / 4] = 8; // peak meter blocks
+            if (std::bit_cast<decltype(expected)>(bytes) != expected)
+                throw std::runtime_error("unsupported_ngs2_rack");
+            return {mastering_handle, 0x4000, mastering_buffer_size, bytes.size(), 2,
+                    mastering_voices, 8 * mastering_voices, 1};
+        }
+        if (id != submixer_id || !options) throw std::runtime_error("unsupported_ngs2_rack");
+
+        // PS5: size_t, 64-byte name, flags, limits, reserved, five extension
+        // words and trailing padding. Only this complete silent profile is supported.
+        // https://github.com/boykopovar/AnyPS5/blob/18251e626141b2f8d3b6e8459270738d8a61b1d1/core/libs/prx/libSceNgs2.native/include/Ngs2Types.hpp#L247-L282
+        std::array<uint8_t, 200> bytes{};
+        if (memory.read(options, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_options_unreadable");
+        std::array<uint32_t, 50> expected{};
+        expected[0] = bytes.size();
+        expected[76 / 4] = 512; // grain
+        expected[80 / 4] = submixer_voices;
+        expected[84 / 4] = 1;  // input delay blocks
+        expected[88 / 4] = 1;  // matrices
+        expected[92 / 4] = 8;  // ports
+        expected[96 / 4] = 10; // voice channels
+        expected[100 / 4] = 2; // output channels
+        expected[176 / 4] = 8; // channels
+        expected[180 / 4] = 4; // envelope points
+        expected[184 / 4] = 8; // filters
+        expected[188 / 4] = 1; // inputs
+        expected[192 / 4] = 8; // peak meter blocks
+        if (std::bit_cast<decltype(expected)>(bytes) != expected)
+            throw std::runtime_error("unsupported_ngs2_rack");
+        return {submixer_handle, 0x2000, submixer_buffer_size, bytes.size(), 1,
+                submixer_voices, 8 * submixer_voices, 1};
+    }
+
+    static uint32_t query_size(cpu::GuestMemory& memory, uint64_t output, uint64_t size) {
+        // ContextBufferInfo is 64 bytes. Clear the buffer pointer and five
+        // reserved words, leaving the final caller-owned userData untouched.
+        // shadPS4 ngs2_impl.cpp:408-412,851-864. Layout corroborated by
+        // https://github.com/boykopovar/AnyPS5/blob/18251e626141b2f8d3b6e8459270738d8a61b1d1/core/libs/prx/libSceNgs2.native/include/Ngs2Types.hpp#L182-L188
+        static_assert(std::endian::native == std::endian::little);
+        const std::array<uint64_t, 7> fields{0, size};
+        const auto bytes = std::bit_cast<std::array<uint8_t, 56>>(fields);
+        if (!output || memory.write(output, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_output_unwritable");
+        return 0;
+    }
+
+    // The same caller-owned layout and validation apply to both system and rack.
+    System allocate(cpu::GuestMemory& memory, uint64_t context, uint64_t output, size_t required,
+                    uint64_t handle, uint32_t rack_count, uint64_t options, uint64_t option_size,
+                    auto initialize) const {
+        std::array<uint8_t, 64> bytes{};
+        if (!context || memory.read(context, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_context_unreadable");
+        const auto fields = std::bit_cast<std::array<uint64_t, 8>>(bytes);
+        const System next{fields[0], fields[1], fields[7]};
+        for (size_t i = 2; i < 7; ++i)
+            if (fields[i]) throw std::runtime_error("unsupported_ngs2_context");
+        if (!next.workspace || next.size < required ||
+            next.workspace > UINT64_MAX - next.size)
+            throw std::runtime_error("invalid_ngs2_workspace");
+        if (!output || output > UINT64_MAX - 8)
+            throw std::runtime_error("ngs2_output_unwritable");
+        if (overlap(context, 64, output, 8) ||
+            overlap(next.workspace, next.size, context, 64) ||
+            overlap(next.workspace, next.size, output, 8))
+            throw std::runtime_error("ngs2_buffer_overlap");
+
+        auto conflicts = [&](uint64_t address, uint64_t size) {
+            return overlap(address, size, next.workspace, next.size) ||
+                   overlap(address, size, context, 64) || overlap(address, size, output, 8);
+        };
+        if ((system_ && conflicts(system_->workspace, system_->size)) ||
+            (options && conflicts(options, option_size)))
+            throw std::runtime_error("ngs2_buffer_overlap");
+        for (const auto& rack : racks_)
+            if (rack && conflicts(rack->buffer.workspace, rack->buffer.size))
+                throw std::runtime_error("ngs2_buffer_overlap");
+
+        // Only the aligned metadata and work area change. Preserve slack.
+        std::vector<uint8_t> original(required);
+        if (memory.read(next.workspace, original) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_workspace_unreadable");
+        auto initialized = original;
+        auto info = initialized.data() + ((-next.workspace) & 7);
+        std::memset(info, 0, rack_count ? required - 14 : system_bytes);
+        auto put = [info](size_t offset, auto value) {
+            std::memcpy(info + offset, &value, sizeof(value));
+        };
+        put(16, handle);
+        put(24, bytes);
+        initialize(put);
+
+        // Mappings are stable while the guest is paused. Restore both guest
+        // workspaces on rejection, then publish state only after the handle.
+        uint64_t count_address{};
+        std::array<uint8_t, 4> old_count{};
+        if (rack_count) {
+            const auto base = (system_->workspace + 7) & ~uint64_t{7};
+            count_address = base + 104;
+            std::array<uint8_t, 8> owner{};
+            if (memory.read(base + 16, owner) != cpu::CopyResult::ok ||
+                std::bit_cast<uint64_t>(owner) != system_handle ||
+                memory.read(count_address, old_count) != cpu::CopyResult::ok ||
+                std::bit_cast<uint32_t>(old_count) != rack_count - 1)
+                throw std::runtime_error("invalid_ngs2_system");
+        }
+        if (memory.write(next.workspace, initialized) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_workspace_unwritable");
+        auto restore = [&] {
+            if (memory.write(next.workspace, original) != cpu::CopyResult::ok)
+                throw std::runtime_error("ngs2_rollback_failed");
+        };
+        const auto count = std::bit_cast<std::array<uint8_t, 4>>(rack_count);
+        if (rack_count && memory.write(count_address, count) != cpu::CopyResult::ok) {
+            restore();
+            throw std::runtime_error("ngs2_workspace_unwritable");
+        }
+        const auto result = std::bit_cast<std::array<uint8_t, 8>>(handle);
+        if (memory.write(output, result) != cpu::CopyResult::ok) {
+            restore();
+            if (rack_count && memory.write(count_address, old_count) != cpu::CopyResult::ok)
+                throw std::runtime_error("ngs2_rollback_failed");
+            throw std::runtime_error("ngs2_output_unwritable");
+        }
+        return next;
+    }
+
+    static bool overlap(uint64_t a, uint64_t a_size, uint64_t b, uint64_t b_size) {
+        return a <= b ? b - a < a_size : a - b < b_size;
+    }
+};
+}

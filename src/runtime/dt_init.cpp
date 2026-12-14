@@ -1,8 +1,22 @@
 #include "runtime/session.hpp"
+#include "services/strings.hpp"
+#include "services/compare.hpp"
+#include "services/format.hpp"
+#include "services/mount.hpp"
+#include "services/save_stat.hpp"
+#include "services/protection.hpp"
+#include "services/defaults.hpp"
+#include "services/registration.hpp"
+#include "services/driver_state.hpp"
+#include "services/label.hpp"
+#include "services/video_attribute.hpp"
+#include "services/memory.hpp"
+#include "services/ngs2.hpp"
 #include "runtime/generated_startup.hpp"
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <stdexcept>
 
 namespace ps5::runtime {
@@ -26,9 +40,40 @@ bool valid_arguments(cpu::Engine& engine, const PreparedStartup& startup, const 
            std::ranges::equal(std::as_bytes(record), std::as_bytes(std::span(expected)));
 }
 
+// The allocator wrapper calls through a registered function pointer.
+// Check the immutable load chain and its live values, including the
+// independently relocated GLOB_DAT slot. No other register call qualifies.
+bool allocator_callback(cpu::Engine& engine, const PreparedStartup& startup,
+                        const PlatformCall& site, const cpu::Registers& regs) {
+    const auto& init = *startup.dt_init;
+    const auto ret = site.return_pc;
+    const auto eager = startup.function_slots.find(site.options);
+    if (ret < init.text_begin || ret - init.text_begin < 20 || ret >= init.text_end ||
+        eager == startup.function_slots.end() || eager->second != site.trap_pc ||
+        regs.rax != site.trap_pc || regs.rsp > UINT64_MAX - 24 || regs.rbp != regs.rsp + 24 ||
+        !site.source || !site.output || site.source > UINT64_MAX - 648) return false;
+    std::array<uint8_t, 20> code{};
+    engine.read(ret - code.size(), code);
+    constexpr std::array<uint8_t, 3> load{0x48, 0x8b, 0x05};
+    constexpr std::array<uint8_t, 13> tail{
+        0x48, 0x8b, 0x80, 0x88, 0x02, 0, 0, // mov 648(%rax),%rax
+        0x48, 0x8b, 0x7d, 0xf8,               // mov -8(%rbp),%rdi
+        0xff, 0xd0};                         // call *%rax
+    int32_t displacement{};
+    std::memcpy(&displacement, code.data() + load.size(), sizeof(displacement));
+    return std::ranges::equal(load, std::span(code).first(load.size())) &&
+           std::ranges::equal(tail, std::span(code).last(tail.size())) &&
+           ret - tail.size() + displacement == site.output &&
+           stack_word(engine, site.output) == site.source &&
+           stack_word(engine, site.source + 648) == site.trap_pc &&
+           stack_word(engine, site.options) == site.trap_pc &&
+           stack_word(engine, regs.rbp - 8) == regs.rdi;
+}
+
 // Qualify the direct CALL and RIP-relative PLT jump before dispatching
 // a constructor service. Only immutable executable bytes may supply them.
-bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_t slot) {
+bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_t slot, uint64_t thunk = 0,
+                  bool shader_guard = false) {
     if (ret < init.text_begin + 5 || ret >= init.text_end) return false;
     std::array<uint8_t, 5> call{};
     engine.read(ret - 5, call);
@@ -37,7 +82,39 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
         return std::bit_cast<int32_t>(std::array<uint8_t, 4>{
             bytes[bytes.size()-4], bytes[bytes.size()-3], bytes[bytes.size()-2], bytes.back()});
     };
-    const auto plt = ret + displacement(call);
+    auto plt = ret + displacement(call);
+    if (shader_guard) {
+        // This thunk rejects null arguments and misaligned code. Verify
+        // each failure branch targets its own RET and the final JE leads
+        // to the PLT for the requested provider.
+        if (!thunk || plt != thunk || thunk < init.text_begin || thunk >= init.text_end ||
+            init.text_end - thunk < 34) return false;
+        std::array<uint8_t, 34> guard{};
+        engine.read(thunk, guard);
+        auto status = [&](size_t pos, uint32_t expected) {
+            uint32_t immediate{};
+            std::memcpy(&immediate, guard.data() + pos + 1, 4);
+            return guard[pos] == 0xb8 && immediate == expected;
+        };
+        if (!status(0, 0x8a6c000a) || !status(20, 0x8a6c0002) || guard.back() != 0xc3) return false;
+        size_t pos = 5;
+        for (auto reg : {7, 6, 2}) {
+            if (guard[pos] != 0x48 || guard[pos + 1] != 0x85 || guard[pos + 2] != 0xc0 + 9 * reg ||
+                guard[pos + 3] != 0x74 || pos + 5 + guard[pos + 4] != 33) return false;
+            pos += 5;
+        }
+        if (guard[25] != 0x84 || guard[26] != 0xd2 || guard[27] != 0x0f || guard[28] != 0x84)
+            return false;
+        int32_t rel{};
+        std::memcpy(&rel, guard.data() + 29, 4);
+        plt = thunk + 33 + rel;
+    } else if (thunk) {
+        // Only driver queries may pass through the pinned tail jump.
+        if (plt != thunk || thunk < init.text_begin || thunk > init.text_end - 5) return false;
+        engine.read(thunk, call);
+        if (call[0] != 0xe9) return false;
+        plt = thunk + 5 + displacement(call);
+    }
     if (plt < init.text_begin || plt > init.text_end - 6) return false;
     std::array<uint8_t, 6> jump{};
     engine.read(plt, jump);
@@ -52,8 +129,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     if (!init.address || init.return_pc != caller.rip + 5 || caller.rsp < 48 ||
         caller.rsp % 16 || !startup.constructors.empty() || !returned)
         throw std::runtime_error("invalid_dt_init_entry");
+    bool pending_boundary{};
     auto stopped = [&](uint64_t pc) {
-        event = dispatch(traps, pc);
+        if (!pending_boundary) event = dispatch(traps, pc);
+        pending_boundary = false;
         if (event.exit.reason != cpu::Reason::stopped) return false;
         if (event.exit.state.rip != pc || event.exit.state.fs != caller.fs)
             throw std::runtime_error("invalid_init_checkpoint");
@@ -65,7 +144,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         throw std::runtime_error("invalid_init_frame");
     entered_init = true;
 
-    auto serve = [&](uint64_t ceiling, const MainZeroFill* fill = nullptr) {
+    auto serve = [&](uint64_t ceiling, const MainZeroFill* fill = nullptr, uint64_t value = 0) {
         const auto pc = event.exit.trap_pc;
         if (event.exit.reason != cpu::Reason::service ||
             std::ranges::find(init.services, pc) == init.services.end()) return false;
@@ -78,7 +157,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             (binding.symbol.starts_with("tsvEmnenz48#") &&
              (regs.rdi < init.text_begin || regs.rdi >= init.text_end)))
             throw std::runtime_error("invalid_constructor_call");
-        if (fill && (ret != fill->return_pc || regs.rdi != fill->destination || regs.rsi ||
+        if (fill && (ret != fill->return_pc || regs.rdi != fill->destination ||
+                     regs.rsi != value ||
                      regs.rdx != fill->length)) throw std::runtime_error("unexpected_main_memset");
         if (cancel.stop_requested() || elapsed == max_ticks ||
             std::chrono::steady_clock::now() >= deadline) {
@@ -123,10 +203,24 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         !valid_arguments(engine, startup, regs))
         throw std::runtime_error("invalid_main_frame");
     entered_main = true;
+    struct WaitingParent {
+        unsigned thread;
+        cpu::Registers state;
+        uint64_t return_pc;
+    };
+    std::optional<WaitingParent> waiting_parent;
+    struct Worker {
+        unsigned thread;
+        cpu::Registers state;
+    };
+    std::array<Worker, 16> parked{};
+    size_t parked_count{};
+    uint64_t active_fs = caller.fs;
     // Platform calls return through a verified guest RET. Check the
     // frame, immutable CALL/PLT and current slot before changing session state.
     auto platform_call = [&](const auto& site, auto binding_matches, auto invoke,
-                             const char* bad_call, const char* bad_return) {
+                             const char* bad_call, const char* bad_return, uint64_t thunk = 0,
+                             bool shader_guard = false, const PlatformCall* callback = nullptr) {
         if (stopped(main.return_pc)) throw std::runtime_error(bad_call);
         if (event.exit.reason != cpu::Reason::service || event.exit.trap_pc != site.trap_pc)
             return false;
@@ -135,9 +229,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         std::array<uint8_t, 8> slot{};
         std::array<uint8_t, 2> stub{};
         if (!binding_matches(binding, site.trap_pc) ||
-            before.fs != caller.fs || before.rsp != site.rsp || (before.rsp & 15) != 8 ||
+            before.fs != active_fs || before.rsp != site.rsp || (before.rsp & 15) != 8 ||
             before.rsp >= regs.rsp || stack_word(engine, before.rsp) != site.return_pc ||
-            !service_call(engine, init, site.return_pc, binding.target) ||
+            !(callback ? allocator_callback(engine, startup, *callback, before)
+                       : service_call(engine, init, site.return_pc, binding.target, thunk, shader_guard)) ||
             engine.memory().read(binding.target, slot) != cpu::CopyResult::ok ||
             std::bit_cast<uint64_t>(slot) != site.trap_pc ||
             engine.memory().read(site.trap_pc, stub) != cpu::CopyResult::ok ||
@@ -150,25 +245,32 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         }
 
         const auto status = invoke(before);
+        // Launch suspends the caller at its trap. Only _Release can
+        // enable that caller's RET after the worker owns its arguments.
+        if (waiting_parent && waiting_parent->thread == event.thread) return true;
         engine.set_rax(event.thread, status);
         last_state.rax = status;
         event = dispatch({}, site.return_pc);
         if (event.exit.reason != cpu::Reason::stopped) return false;
         const auto& after = event.exit.state;
         if (after.rip != site.return_pc || after.rsp != before.rsp + 8 ||
-            after.fs != caller.fs || after.rax != status)
+            after.fs != active_fs || after.rax != status)
             throw std::runtime_error(bad_return);
         ++main_services;
         return true;
     };
-    auto zero_fill = [&](const MainZeroFill& fill) {
+    auto main_fill = [&](const MainZeroFill& fill, const PlatformCall* site = nullptr) {
         if (stopped(main.return_pc)) throw std::runtime_error("missing_main_memset");
-        if (!serve(regs.rsp, &fill)) return false;
+        if (site && (event.exit.trap_pc != site->trap_pc || event.exit.state.rsp != site->rsp))
+            throw std::runtime_error("invalid_platform_call");
+        if (site && site->source != 0 && site->source != 255)
+            throw std::runtime_error("unexpected_main_memset");
+        if (!serve(regs.rsp, &fill, site ? site->source : 0)) return false;
         ++main_services;
         return true;
     };
     for (const auto& fill : main.zero_fills)
-        if (!zero_fill(fill)) return event;
+        if (!main_fill(fill)) return event;
 
     if (main.intent) {
         auto initialize = [&](const cpu::Registers& before) {
@@ -188,7 +290,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (!platform_call(*main.video, services::video_out_binding, open,
                            "invalid_video_out_call", "invalid_video_out_return")) return event;
         returned_video_handle = static_cast<uint32_t>(event.exit.state.rax);
-        if (!zero_fill(main.video->priority_fill)) return event;
+        if (!main_fill(main.video->priority_fill)) return event;
     }
     if (main.user_service) {
         if (!returned_video_handle || !main.video || main.video->priority_fill.length != 4)
@@ -201,6 +303,547 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (!platform_call(*main.user_service, services::user_service_binding, initialize,
                            "invalid_user_service_call", "invalid_user_service_return")) return event;
         returned_user_service = true;
+    }
+    // The only supported filesystem sequence is a failed read-only mount
+    // followed by a lookup in this session's empty save namespace.
+    uint64_t missing_point{}, formatted_address{};
+    std::array<uint8_t, 64> formatted{};
+    size_t formatted_length{};
+    for (const auto& call : main.calls) {
+        if (!returned_user_service) throw std::runtime_error("invalid_platform_setup");
+        auto run = [&](auto matches, auto invoke) {
+            return platform_call(call, matches, invoke, "invalid_platform_call", "invalid_platform_return",
+                                 (call.service == Service::registration_query || call.service == Service::default_owner ||
+                                  call.service == Service::max_name_length || call.service == Service::shader)
+                                     ? call.options : 0, call.service == Service::shader,
+                                 call.service == Service::callback_allocate ? &call : nullptr);
+        };
+        switch (call.service) {
+        case Service::pad_init:
+            if (!run(services::pad_init_binding, [&](const auto&) { return pad.initialize(); }))
+                return event;
+            returned_pad_init = true;
+            break;
+        case Service::initial_user:
+            if (!run(services::initial_user_binding, [&](const auto& args) {
+                if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                return user_service.get_initial_user(engine.memory(), args.rdi);
+            })) return event;
+            returned_user = user_service.initial_user();
+            break;
+        case Service::pad_open:
+            if (!returned_user) throw std::runtime_error("invalid_platform_setup");
+            if (!run(services::pad_open_binding, [&](const auto& args) {
+                if (args.rdi != *returned_user) throw std::runtime_error("unsupported_pad_configuration");
+                return pad.open(args.rdi, args.rsi, args.rdx, args.rcx);
+            })) return event;
+            returned_pad = static_cast<uint32_t>(event.exit.state.rax);
+            break;
+        case Service::pad_info:
+            if (!run(services::pad_controller_information_binding, [&](const auto& args) {
+                if (args.rsi != call.output) throw std::runtime_error("invalid_platform_call");
+                return pad.controller_information(engine.memory(), args.rdi, args.rsi);
+            })) return event;
+            returned_pad_info = true;
+            break;
+        case Service::bulk_zero:
+            if (!run([](const auto& b, uint64_t pc) {
+                return services::libc_function_binding(b, pc, "8zTFvBIAIN8");
+            }, [&](const auto& args) {
+                if (args.rdi != call.output || args.rsi || args.rdx != call.length ||
+                    !heap.contains(args.rdi, args.rdx))
+                    throw std::runtime_error("invalid_bulk_zero");
+                return services::guest_bulk_zero(engine.memory(), args.rdi, args.rdx);
+            })) return event;
+            break;
+        case Service::bulk_copy:
+        case Service::copy:
+            if (!run(services::memcpy_binding, [&](const auto& args) {
+                if (args.rdi != call.output || args.rsi != call.source || args.rdx != call.length)
+                    throw std::runtime_error("invalid_platform_call");
+                if (call.service == Service::bulk_copy) {
+                    if (!last_allocation || !*last_allocation || args.rsi < *last_allocation ||
+                        args.rdx > allocation_size || args.rsi - *last_allocation > allocation_size - args.rdx)
+                        throw std::runtime_error("invalid_bulk_source");
+                    return services::guest_bulk_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+                }
+                return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            returned_copy = true;
+            break;
+        case Service::sysmodule:
+            if (!run(services::sysmodule_load_binding, [&](const auto& args) {
+                if (args.rdi != (call.output ? call.output : services::ngs2_module_id))
+                    throw std::runtime_error("unsupported_sysmodule_id");
+                return modules.load(args.rdi);
+            })) return event;
+            returned_load = true;
+            break;
+        case Service::ngs2_query:
+            if (!ngs2_loaded()) throw std::runtime_error("ngs2_not_loaded");
+            if (!run(services::ngs2_query_binding, [&](const auto& args) {
+                if (args.rsi != call.output) throw std::runtime_error("invalid_platform_call");
+                return services::Ngs2::query(engine.memory(), args.rdi, args.rsi);
+            })) return event;
+            returned_query = true;
+            break;
+        case Service::thread_pad_destroy:
+            if (!run(services::thread_pad_destroy_binding, [&](const auto& args) {
+                if (args.rdi != call.output || active_fs != caller.fs || waiting_parent)
+                    throw std::runtime_error("invalid_worker_destroy");
+                thread_pad.destroy(engine.memory(), args.rdi);
+                return args.rax;
+            })) return event;
+            break;
+        case Service::thread_pad_release: {
+            if (!run(services::thread_pad_release_binding, [&](const auto& args) {
+                if (args.rdi != call.output || !waiting_parent || active_fs == caller.fs)
+                    throw std::runtime_error("invalid_worker_release");
+                thread_pad.child_release(engine.memory(), args.rdi, active_fs);
+                return args.rax;
+            })) return event;
+            // The worker owns its callable and has returned from _Release.
+            // Resume only the waiting parent for the remainder of _Launch.
+            parked[parked_count++] = Worker{event.thread, event.exit.state};
+            const auto parent = *waiting_parent;
+            thread_pad.finish_launch(engine.memory(), call.output);
+            waiting_parent.reset();
+            runnable.front() = parent.thread;
+            active_fs = caller.fs;
+            last_state = parent.state;
+            if (stack_word(engine, parent.state.rsp) != parent.return_pc)
+                throw std::runtime_error("invalid_worker_parent");
+            event = dispatch({}, parent.return_pc);
+            if (event.exit.reason != cpu::Reason::stopped) return event;
+            const auto& after = event.exit.state;
+            if (event.thread != parent.thread || after.rip != parent.return_pc ||
+                after.rsp != parent.state.rsp + 8 || after.fs != active_fs ||
+                after.rax != parent.state.rax)
+                throw std::runtime_error("invalid_worker_return");
+            ++main_services;
+            break;
+        }
+        case Service::thread_pad_launch:
+            if (!run(services::thread_pad_launch_binding, [&](const auto& args) {
+                if (runnable.size() != 1 || waiting_parent || args.rdi != call.output ||
+                    args.rsi != call.source || call.length < init.text_begin ||
+                    call.length >= init.text_end || active_fs != caller.fs)
+                    throw std::runtime_error("invalid_worker_launch");
+                if (parked_count == parked.size()) throw std::runtime_error("worker_capacity");
+                const uint64_t tls = 0x68000000 + parked_count * 0x50000, top = tls + 0x42000;
+                // A distinct TCB, an unmapped guard and a 256 KiB stack.
+                // All mappings and context snapshots die with the engine.
+                engine.map(tls, 4096, 6);
+                engine.map(top - 0x40000, 0x40000, 6);
+                auto put = [&](uint64_t address, uint64_t value) {
+                    if (engine.memory().write(address, std::bit_cast<std::array<uint8_t, 8>>(value))
+                        != cpu::CopyResult::ok) throw std::runtime_error("worker_stack_unwritable");
+                };
+                put(tls, tls);
+                put(top - 8, main.return_pc);
+                const auto child = engine.create({call.length, top - 8, tls, 0, args.rdi});
+                thread_pad.begin_launch(engine.memory(), args.rdi, args.rsi, tls, call.length);
+                waiting_parent = WaitingParent{event.thread, args, call.return_pc};
+                runnable.front() = child;
+                active_fs = tls;
+                return args.rax;
+            })) return event;
+            break;
+        case Service::thread_pad_construct:
+            if (!run(services::thread_pad_construct_binding, [&](const auto& args) {
+                if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                thread_pad.construct(engine.memory(), args.rdi);
+                return args.rax;
+            })) return event;
+            break;
+        case Service::reallocate:
+            if (!run(services::realloc_binding, [&](const auto& args) {
+                if (args.rdi != call.output || args.rsi != call.length)
+                    throw std::runtime_error("invalid_platform_call");
+                return heap.realloc(engine.memory(), args.rdi, args.rsi);
+            })) return event;
+            last_allocation = event.exit.state.rax;
+            allocation_size = call.length;
+            break;
+        case Service::deallocate:
+            if (!run(services::free_binding, [&](const auto& args) {
+                if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                heap.free(args.rdi);
+                return args.rax;
+            })) return event;
+            if (last_allocation == call.output) {
+                last_allocation.reset();
+                allocation_size = 0;
+            }
+            break;
+        case Service::operator_new:
+        case Service::callback_allocate:
+        case Service::allocate:
+            if (!run(call.service == Service::operator_new ? services::operator_new_binding : services::malloc_binding, [&](const auto& args) {
+                if (args.rdi != call.length) throw std::runtime_error("invalid_platform_call");
+                return call.service == Service::operator_new ? heap.operator_new(args.rdi) : heap.malloc(args.rdi);
+            })) return event;
+            last_allocation = event.exit.state.rax;
+            allocation_size = call.length;
+            break;
+        case Service::ngs2_create:
+            if (!returned_query || !last_allocation || !*last_allocation || allocation_size != Audio::system_buffer_size)
+                throw std::runtime_error("ngs2_missing_workspace");
+            if (!run(services::ngs2_create_binding, [&](const auto& args) {
+                if (args.rsi != call.source || args.rdx != call.output ||
+                    stack_word(engine, args.rsi) != *last_allocation ||
+                    stack_word(engine, args.rsi + 8) != services::Ngs2::system_buffer_size)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.create(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            returned_system = services::Ngs2::system_handle;
+            break;
+        case Service::rack_query:
+            if (!returned_system) throw std::runtime_error("ngs2_missing_system");
+            if (!run(services::ngs2_rack_query_binding, [&](const auto& args) {
+                if (args.rdi != call.source || args.rsi != call.options || args.rdx != call.output)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.rack_query(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            rack(call.source).queried = true;
+            break;
+        case Service::rack_create: {
+            auto& expected = rack(call.length);
+            if (!expected.queried || !last_allocation || !*last_allocation || allocation_size != expected.size)
+                throw std::runtime_error("ngs2_missing_workspace");
+            if (!run(services::ngs2_rack_create_binding, [&](const auto& args) {
+                if (args.rdx != call.options || args.rsi != call.length || args.rcx != call.source || args.r8 != call.output ||
+                    stack_word(engine, args.rcx) != *last_allocation ||
+                    stack_word(engine, args.rcx + 8) != expected.size)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.rack_create(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx, args.r8);
+            })) return event;
+            expected.returned = expected.handle;
+            break;
+        }
+        case Service::rack_info:
+            if (!run(services::ngs2_rack_info_binding, [&](const auto& args) {
+                if (args.rsi != call.output || args.rdx != call.length)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.rack_info(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            returned_info = true;
+            break;
+        case Service::voice_handle:
+            if (!run(services::ngs2_voice_handle_binding, [&](const auto& args) {
+                if (args.rsi != call.source || args.rdx != call.output)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.voice_handle(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            ++looked_up;
+            break;
+        case Service::voice_control:
+            if (!run(services::ngs2_voice_control_binding, [&](const auto& args) {
+                if (args.rdi != call.source || args.rsi != call.output)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.voice_control(engine.memory(), args.rdi, args.rsi);
+            })) return event;
+            ++configured;
+            break;
+        case Service::voice_run:
+            if (!run(services::ngs2_voice_run_binding, [&](const auto& args) {
+                if (args.rdi != call.source || args.rsi != call.output || args.rdx != call.length)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.voice_run(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            playing = ngs2.voice_playing(call.source);
+            ++play_count;
+            break;
+        case Service::attr_init:
+            if (!run(services::thread_attr_init_binding, [&](const auto& args) {
+                if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                return guest_threads.attr_init(engine.memory(), args.rdi);
+            })) return event;
+            break;
+        case Service::attr_stack:
+            if (!run(services::thread_attr_stack_binding, [&](const auto& args) {
+                if (args.rdi != call.output || args.rsi != call.length)
+                    throw std::runtime_error("invalid_platform_call");
+                return guest_threads.attr_stack(engine.memory(), args.rdi, args.rsi);
+            })) return event;
+            break;
+        case Service::thread_create:
+            if (!run(services::thread_create_binding, [&](const auto& args) {
+                if (runnable.size() != 1 || args.rdi != call.output || args.rsi != call.source ||
+                    args.rdx != call.length || args.rdx < init.text_begin || args.rdx >= init.text_end ||
+                    args.r8 != call.options)
+                    throw std::runtime_error("invalid_platform_call");
+                return guest_threads.create(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx, args.r8);
+            })) return event;
+            thread_result = static_cast<uint32_t>(event.exit.state.rax);
+            break;
+        case Service::attr_destroy:
+            if (!run(services::thread_attr_destroy_binding, [&](const auto& args) {
+                if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                return guest_threads.attr_destroy(engine.memory(), args.rdi);
+            })) return event;
+            break;
+        case Service::fill_run: {
+            // A variable count of adjacent memset calls from the same site.
+            // Every invocation must advance within a single bounded region.
+            if (!call.output || !call.length || call.length > 4096 ||
+                call.output > UINT64_MAX - call.length || call.source > UINT8_MAX ||
+                !call.options || call.options > call.length)
+                throw std::runtime_error("invalid_fill_run");
+            uint64_t cursor = call.output;
+            unsigned completed{};
+            for (;;) {
+                if (stopped(main.return_pc)) throw std::runtime_error("missing_main_memset");
+                const auto& a = event.exit.state;
+                if (event.exit.reason != cpu::Reason::service) return event;
+                if (event.exit.trap_pc != call.trap_pc || a.rsp != call.rsp ||
+                    stack_word(engine, a.rsp) != call.return_pc) {
+                    if (!completed) throw std::runtime_error("invalid_fill_run");
+                    // Leave the already dispatched next call to its own
+                    // handler, or report it as the final service boundary.
+                    pending_boundary = true;
+                    break;
+                }
+                if (a.rdi < cursor || a.rdi >= call.output + call.length ||
+                    a.rsi > call.source || !a.rdx || a.rdx > call.options ||
+                    a.rdx > call.output + call.length - a.rdi)
+                    throw std::runtime_error("invalid_fill_run");
+                const MainZeroFill fill{call.return_pc, a.rdi, a.rdx};
+                cursor = a.rdi + a.rdx;
+                if (!serve(regs.rsp, &fill, a.rsi)) return event;
+                if (completed++) ++repeated_fills;
+                ++main_services;
+            }
+            break;
+        }
+        case Service::fill:
+            if (!main_fill({call.return_pc, call.output, call.length}, &call)) return event;
+            break;
+        case Service::strlcpy:
+            if (!run(services::strlcpy_binding, [&](const auto& args) {
+                if (args.rdi != call.output || args.rsi != call.source || args.rdx != call.length)
+                    throw std::runtime_error("invalid_platform_call");
+                return services::guest_strlcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            break;
+        case Service::save_data:
+            if (!run(services::save_data_initialize_binding, [&](const auto& args) {
+                return dialogs.initialize_save_data(args.rdi);
+            })) return event;
+            break;
+        case Service::common_dialog:
+            if (!run(services::common_dialog_initialize_binding, [&](const auto&) {
+                return dialogs.initialize_common();
+            })) return event;
+            break;
+        case Service::save_dialog:
+            if (!run(services::save_dialog_initialize_binding, [&](const auto&) {
+                return dialogs.initialize_save_dialog(modules.save_dialog_loaded());
+            })) return event;
+            break;
+        case Service::save_mount:
+            if (!run(services::save_mount_binding, [&](const auto& args) {
+                if (args.rdi != call.source || args.rsi != call.output)
+                    throw std::runtime_error("invalid_platform_call");
+                return services::SaveMount::mount(engine.memory(), args.rdi, args.rsi, save_data_initialized());
+            })) return event;
+            if (event.exit.state.rax == services::SaveMount::not_found) missing_point = call.output;
+            break;
+        case Service::format:
+            if (!run(services::snprintf_binding, [&](const auto& args) {
+                if (!missing_point || args.rdi != call.output || args.rsi != call.length ||
+                    args.rdx != call.source || args.rcx != call.options || args.rcx != missing_point)
+                    throw std::runtime_error("invalid_platform_call");
+                return services::guest_snprintf(engine.memory(), args.rdi, args.rsi, args.rdx,
+                                                args.rcx, args.r8, args.rax);
+            })) return event;
+            formatted_length = event.exit.state.rax;
+            if (formatted_length >= call.length || formatted_length >= formatted.size() ||
+                engine.memory().read(call.output, std::span(formatted).first(formatted_length + 1)) != cpu::CopyResult::ok ||
+                formatted[formatted_length]) throw std::runtime_error("invalid_save_path");
+            formatted_address = call.output;
+            break;
+        case Service::save_stat:
+            if (!run(services::kernel_stat_binding, [&](const auto& args) {
+                if (!missing_point || !formatted_address || args.rdi != formatted_address ||
+                    args.rdi != call.source || args.rsi != call.output)
+                    throw std::runtime_error("invalid_platform_call");
+                return services::save_stat(engine.memory(), args.rdi, args.rsi,
+                    {reinterpret_cast<const char*>(formatted.data()), formatted_length});
+            })) return event;
+            break;
+        case Service::save_unmount:
+            if (!run(services::save_unmount_binding, [&](const auto& args) {
+                if (!missing_point || args.rsi != call.output || args.rsi != missing_point)
+                    throw std::runtime_error("invalid_platform_call");
+                return services::SaveMount::unmount(engine.memory(), args.rdi, args.rsi, save_data_initialized());
+            })) return event;
+            missing_point = formatted_address = 0;
+            break;
+        case Service::uds_initialize:
+            if (!run(services::uds_initialize_binding, [&](const auto& args) {
+                if (!modules.uds_loaded() || args.rdi != call.output)
+                    throw std::runtime_error("invalid_uds_setup");
+                return uds.initialize(engine.memory(), args.rdi);
+            })) return event;
+            break;
+        case Service::uds_context:
+            if (!run(services::uds_create_context_binding, [&](const auto& args) {
+                if (args.rdi != call.output || !returned_user || args.rsi != *returned_user)
+                    throw std::runtime_error("invalid_platform_call");
+                return uds.create_context(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx);
+            })) return event;
+            break;
+        case Service::uds_handle:
+            if (!run(services::uds_create_handle_binding, [&](const auto& args) {
+                if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                return uds.create_handle(engine.memory(), args.rdi);
+            })) return event;
+            break;
+        case Service::uds_register:
+            if (!run(services::uds_register_context_binding, [&](const auto& args) {
+                return uds.register_context(args.rdi, args.rsi, args.rdx);
+            })) return event;
+            break;
+        case Service::protect_data:
+            if (!run(services::mprotect_binding, [&](const auto& args) {
+                if (args.rdi != call.output || args.rsi != call.length || args.rdx != call.source)
+                    throw std::runtime_error("invalid_platform_call");
+                return services::protect_data(engine, args.rdi, args.rsi, args.rdx);
+            })) return event;
+            break;
+        case Service::agc_init:
+            if (!run(services::agc_init_binding, [&](const auto& args) {
+                if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                return agc.initialize(engine.memory(), args.rdi, args.rsi);
+            })) return event;
+            break;
+        case Service::agc_defaults:
+        case Service::agc_internal: {
+            const bool internal = call.service == Service::agc_internal;
+            if (!run(internal ? services::agc_internal_binding : services::agc_defaults_binding,
+                     [&](const auto& args) {
+                if (!agc.initialized() || call.output != (internal ? services::Defaults::internal_base :
+                                                                     services::Defaults::public_base))
+                    throw std::runtime_error("invalid_agc_setup");
+                return services::Defaults::get(engine, args.rdi, internal);
+            })) return event;
+            break;
+        }
+        case Service::agc_trinity:
+            if (!run(services::agc_trinity_binding, [&](const auto& args) {
+                if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                return agc.trinity(engine.memory(), args.rdi);
+            })) return event;
+            break;
+        case Service::registration_query:
+            if (!run(services::registration_query_binding, [&](const auto& args) {
+                if (!agc.initialized() || args.rdi != call.output || !call.options)
+                    throw std::runtime_error("invalid_driver_query");
+                return services::registration_query(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            break;
+        case Service::direct_allocate:
+            if (!run(services::direct_allocate_binding, [&](const auto& args) {
+                if (args.rdi != call.length || args.rsi != call.source || args.rcx != call.output)
+                    throw std::runtime_error("invalid_platform_call");
+                return direct_memory.allocate(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx);
+            })) return event;
+            break;
+        case Service::direct_label:
+            if (!run(services::sprintf_s_binding, [&](const auto& args) {
+                if (args.rdi != call.output || args.rsi != call.length || args.rdx != call.source)
+                    throw std::runtime_error("invalid_platform_call");
+                return services::guest_sprintf_s(engine.memory(), args.rdi, args.rsi, args.rdx,
+                                                 args.rcx, args.r8, args.rax);
+            })) return event;
+            break;
+        case Service::direct_map:
+            if (!run(services::direct_map_binding, [&](const auto& args) {
+                if (args.rdi != call.output || args.rsi != call.length || args.r9 != call.source ||
+                    stack_word(engine, args.rsp + 8) != call.options)
+                    throw std::runtime_error("invalid_platform_call");
+                return direct_memory.map_named(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx,
+                    args.r8, args.r9, call.options, [&](uint64_t address, auto bytes) {
+                        engine.map(address, bytes.size(), 6);
+                        engine.write(address, bytes);
+                        engine.protect_data(address, bytes.size(), 6);
+                    });
+            })) return event;
+            break;
+        case Service::default_owner:
+        case Service::max_name_length: {
+            const bool owner = call.service == Service::default_owner;
+            if (!run(owner ? services::default_owner_binding : services::max_name_length_binding,
+                     [&](const auto& args) {
+                if (!agc.initialized() || args.rdi != call.output || !call.options)
+                    throw std::runtime_error("invalid_driver_query");
+                return owner ? services::default_owner(engine.memory(), args.rdi)
+                             : services::max_name_length(engine.memory(), args.rdi);
+            })) return event;
+            break;
+        }
+        case Service::system_status:
+            if (!run(services::system_status_binding, [&](const auto& args) {
+                if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                return system_status.get(engine.memory(), args.rdi);
+            })) return event;
+            break;
+        case Service::counter_frequency:
+            if (!run(services::counter_frequency_binding, [&](const auto&) {
+                return counter.frequency();
+            })) return event;
+            break;
+        case Service::shader:
+            if (!run(services::shader_binding, [&](const auto& args) {
+                if (!agc.initialized() || args.rdi != call.output || args.rsi != call.source ||
+                    args.rdx != call.length || args.rax != 0x8a6c0002)
+                    throw std::runtime_error("invalid_shader_call");
+                return shaders.create(engine.memory(), args.rdi, args.rsi, args.rdx,
+                    [&](uint64_t base, uint64_t size) {
+                        return direct_memory.mapped(base, 65536) && engine.gpu_readable(base, size);
+                    });
+            })) return event;
+            break;
+        case Service::compare:
+            if (!run(services::strcmp_binding, [&](const auto& args) {
+                if (args.rdi != call.output || args.rsi != call.source)
+                    throw std::runtime_error("invalid_platform_call");
+                return services::guest_strcmp(engine.memory(), args.rdi, args.rsi);
+            })) return event;
+            break;
+        case Service::video_attribute:
+            if (!run(services::video_attribute_binding, [&](const auto& args) {
+                if (!returned_video_handle || args.rdi != call.output)
+                    throw std::runtime_error("invalid_video_attribute");
+                services::video_attribute(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx, args.r8,
+                                          args.r9, stack_word(engine, args.rsp + 8),
+                                          stack_word(engine, args.rsp + 16));
+                return args.rax; // The setter has a void return convention.
+            })) return event;
+            break;
+        case Service::video_buffers:
+            if (!run(services::video_buffers_binding, [&](const auto& args) {
+                if (args.rcx != call.output || args.r9 != call.source)
+                    throw std::runtime_error("invalid_video_buffers");
+                return video_buffers.register_buffers(engine.memory(), video_out, args.rdi, args.rsi,
+                    args.rdx, args.rcx, args.r8, args.r9, uint32_t(stack_word(engine, args.rsp + 8)),
+                    stack_word(engine, args.rsp + 16), [&](uint64_t address, uint64_t size) {
+                        return direct_memory.mapped(address, size) && engine.gpu_readable(address, size);
+                    });
+            })) return event;
+            break;
+        default: throw std::runtime_error("unsupported_platform_service");
+        }
+        if (call.batch_after_return) {
+            // A single runnable context needs no rotation during long guest
+            // loops. All service traps, checkpoints and the absolute deadline
+            // still apply. Never reset the session dispatch count.
+            if (runnable.size() != 1 ||
+                (call.batch_after_return != 4096 && call.batch_after_return != 16384))
+                throw std::runtime_error("invalid_batch_schedule");
+            quantum = call.batch_after_return;
+        }
     }
     if (!stopped(main.return_pc)) return event;
     if (event.exit.state.rsp != caller.rsp) throw std::runtime_error("invalid_main_return");

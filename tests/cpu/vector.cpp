@@ -1,0 +1,508 @@
+#include "ps5/cpu.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <initializer_list>
+#include <stdexcept>
+#include <string_view>
+
+using namespace ps5::cpu;
+using namespace std::chrono_literals;
+
+namespace {
+constexpr uint64_t code = 0x100000, page = 4096, data = code + page, source = 0x200000;
+using Ymm = std::array<uint8_t, 32>;
+
+void check(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+Ymm pattern(uint8_t seed) {
+    Ymm bytes{};
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = seed + 3 * i;
+    return bytes;
+}
+
+Ymm read(Engine& cpu, uint64_t address) {
+    Ymm bytes{};
+    cpu.read(address, bytes);
+    return bytes;
+}
+
+auto program(std::initializer_list<uint8_t> bytes) {
+    auto cpu = unicorn();
+    cpu->map(code, page, 1); // Execute-only like the live entry module.
+    cpu->write(code, {bytes.begin(), bytes.size()});
+    cpu->map(data, page, 6);
+    return cpu;
+}
+
+Exit run(Engine& cpu, unsigned thread, uint64_t budget = 32, uint64_t stop = 0) {
+    return cpu.run(thread, budget, std::chrono::steady_clock::now() + 1s, stop);
+}
+
+void expand_bytes() {
+    auto cpu = program({
+        0xc4, 0xe2, 0x79, 0x31, 0x46, 0xd4, // vpmovzxbd -44(%rsi), %xmm0
+        0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+    });
+    constexpr auto operand = data + page - 4;
+    cpu->write(operand, std::array<uint8_t, 4>{0x80, 0, 0xff, 7});
+    const auto id = cpu->create({.rip = code, .rdi = data, .rsi = operand + 44});
+    check(run(*cpu, id).reason == Reason::service &&
+          read(*cpu, data) == std::bit_cast<Ymm>(std::array<uint32_t, 8>{128, 0, 255, 7}),
+          "VPMOVZXBD source width or zero extension");
+    auto fault = run(*cpu, cpu->create({.rip = code, .rdi = data, .rsi = operand + 45}));
+    check(fault.reason == Reason::fault && fault.state.rip == code &&
+          fault.fault_address == operand + 1, "VPMOVZXBD cross-page fault");
+}
+
+void unpack_low() {
+    // Intel SDM vol. 2, VMOVQ, VPUNPCKLDQ and VMOVLPS.
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x07,             // vmovdqu (%rdi), %ymm0
+        0xc4, 0xe1, 0xf9, 0x6e, 0xc6,       // vmovq %rsi, %xmm0
+        0xc4, 0xe1, 0xf9, 0x6e, 0xca,       // vmovq %rdx, %xmm1
+        0xc5, 0xfe, 0x7f, 0x47, 0x20,       // vmovdqu %ymm0, 32(%rdi)
+        0xc5, 0xf9, 0x62, 0xc1,             // vpunpckldq %xmm1, %xmm0, %xmm0
+        0xc5, 0xf8, 0x13, 0x47, 0x01,       // vmovlps %xmm0, 1(%rdi)
+        0xc5, 0xfe, 0x7f, 0x47, 0x40, 0xcc, // vmovdqu %ymm0, 64(%rdi)
+    });
+    auto guard = pattern(47);
+    cpu->write(data, guard);
+    auto thread = cpu->create({.rip = code, .rdi = data, .rsi = 0xffffffff12345678,
+                               .rdx = 0x13579bdf80000000});
+    check(run(*cpu, thread).reason == Reason::service, "low dword unpack");
+    using Words = std::array<uint32_t, 8>;
+    const auto packed = std::bit_cast<Ymm>(Words{0x12345678, 0x80000000, 0xffffffff, 0x13579bdf});
+    std::copy_n(packed.begin(), 8, guard.begin() + 1);
+    check(read(*cpu, data) == guard && read(*cpu, data + 64) == packed &&
+          read(*cpu, data + 32) == std::bit_cast<Ymm>(Words{0x12345678, 0xffffffff}),
+          "low lanes, upper clearing or store width");
+}
+
+void interleaved() {
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x02,                         // vmovdqu (%rdx), %ymm0
+        0xc5, 0xfe, 0x7f, 0x05, 0x01, 0x10, 0x00, 0x00, // vmovdqu %ymm0, 4097(%rip)
+        0xcc,
+    });
+    constexpr auto dest = data + 13;
+    const auto first = pattern(1), second = pattern(111), guard = pattern(155);
+    cpu->write(dest, guard);
+    cpu->write(data + 67, first);
+    cpu->write(data + 107, second);
+    auto a = cpu->create({.rip = code, .rdx = data + 67});
+    auto b = cpu->create({.rip = code, .rdx = data + 107});
+    auto stopped = run(*cpu, a, 10, code);
+    check(stopped.reason == Reason::stopped && stopped.state.rip == code && !cpu->began_execution(),
+          "stop before vector dispatch");
+    auto exhausted = run(*cpu, a, 1);
+    check(exhausted.reason == Reason::budget && exhausted.state.rip == code + 4 &&
+          cpu->began_execution(), "vector instruction budget");
+    stopped = run(*cpu, b, 10, code + 4);
+    check(stopped.reason == Reason::stopped && stopped.state.rip == code + 4 &&
+          read(*cpu, dest) == guard, "stop before RIP-relative store");
+    // Both saved threads must use their original samples after resumption.
+    cpu->write(data + 67, guard);
+    cpu->write(data + 107, guard);
+    exhausted = run(*cpu, a, 1);
+    check(exhausted.reason == Reason::budget && exhausted.state.rip == code + 12 &&
+          read(*cpu, dest) == first, "thread A vector restore");
+    check(run(*cpu, b, 2).reason == Reason::service && read(*cpu, dest) == second,
+          "thread B vector restore");
+    check(run(*cpu, a, 1).trap_pc == code + 12, "resume at INT3");
+}
+
+void displacements() {
+    auto cpu = program({
+        0xc5, 0xfc, 0x10, 0x4a, 0xef,                   // vmovups -17(%rdx), %ymm1
+        0xc5, 0xfc, 0x11, 0x8f, 0x01, 0x01, 0x00, 0x00, // vmovups %ymm1, 257(%rdi)
+        0xc5, 0xfc, 0x10, 0x82, 0xff, 0xfe, 0xff, 0xff, // vmovups -257(%rdx), %ymm0
+        0xc5, 0xfc, 0x11, 0x47, 0x13,                   // vmovups %ymm0, 19(%rdi)
+        0xcc,
+    });
+    constexpr uint64_t from = data + 300, to = data + 600;
+    cpu->write(from - 17, pattern(14));
+    cpu->write(from - 257, pattern(120));
+    auto thread = cpu->create({.rip = code, .rdi = to, .rdx = from});
+    check(run(*cpu, thread, 5).reason == Reason::service, "VMOVUPS dispatch");
+    check(read(*cpu, to + 257) == pattern(14), "VMOVUPS disp8 load or disp32 store");
+    check(read(*cpu, to + 19) == pattern(120), "VMOVUPS disp32 load or disp8 store");
+}
+
+void lanes() {
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x02,       // vmovdqu (%rdx), %ymm0
+        0xc5, 0xf5, 0x76, 0xc9,       // vpcmpeqd %ymm1, %ymm1, %ymm1
+        0xc5, 0xfc, 0x11, 0x4f, 0x00, // vmovups %ymm1, 0(%rdi)
+        0xc5, 0xf8, 0x57, 0xc0,       // vxorps %xmm0, %xmm0, %xmm0
+        0xc5, 0xfc, 0x11, 0x47, 0x20, // vmovups %ymm0, 32(%rdi)
+        0xc5, 0xfe, 0x6f, 0x02,       // vmovdqu (%rdx), %ymm0
+        0xc5, 0xf8, 0x77,             // vzeroupper
+        0xc5, 0xfc, 0x11, 0x47, 0x40, // vmovups %ymm0, 64(%rdi)
+        0xc5, 0xfc, 0x11, 0x4f, 0x60, // vmovups %ymm1, 96(%rdi)
+        0xcc,
+    });
+    auto input = pattern(4);
+    Ymm ones;
+    ones.fill(0xff);
+    cpu->write(data + 256, input);
+    cpu->write(data + 32, ones);
+    auto id = cpu->create({.rip = code, .rdi = data, .rdx = data + 256});
+    check(run(*cpu, id, 10).reason == Reason::service, "vector arithmetic dispatch");
+    check(read(*cpu, data) == ones, "self-compare lanes");
+    check(read(*cpu, data + 32) == Ymm{}, "XMM XOR must clear the entire YMM destination");
+    std::fill(input.begin() + 16, input.end(), 0);
+    std::fill(ones.begin() + 16, ones.end(), 0);
+    check(read(*cpu, data + 64) == input && read(*cpu, data + 96) == ones,
+          "VZEROUPPER low-lane preservation");
+}
+
+void boundary(bool store, unsigned suffix) {
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x02,       // vmovdqu (%rdx), %ymm0
+        0xc5, 0xfc, 0x11, 0x47, 0x01, // vmovups %ymm0, 1(%rdi)
+        0xcc,
+    });
+    constexpr auto edge = source + page, operand = edge - 19;
+    cpu->map(source, page, 6);
+    if (suffix) cpu->map(edge, page, suffix);
+    const auto original = pattern(123), sample = pattern(31);
+    cpu->write(data, sample);
+    cpu->write(operand, std::span(original).first(19));
+    if (suffix) cpu->write(edge, std::span(original).last(13));
+    auto id = cpu->create({.rip = code, .rdi = (store ? operand : data) - 1,
+                           .rdx = store ? data : operand});
+    const auto result = run(*cpu, id);
+    if (suffix == 6) {
+        check(result.reason == Reason::service, "valid page crossing");
+        check(read(*cpu, store ? operand : data) == (store ? sample : original), "split operand");
+        return;
+    }
+    const auto expected = store ? (suffix ? "write_protected" : "write_unmapped")
+                                : (suffix ? "read_protected" : "read_unmapped");
+    check(result.reason == Reason::fault && result.detail == expected &&
+          result.state.rip == code + (store ? 4 : 0), "wrong vector memory fault");
+    check(result.fault_address == operand, "missing fault address");
+    if (!suffix) cpu->map(edge, page, 6);
+    auto unchanged = original;
+    if (!suffix) std::fill(unchanged.begin() + 19, unchanged.end(), 0);
+    check(read(*cpu, operand) == unchanged && read(*cpu, data) == sample, "partial vector access");
+    if (!store)
+        check(std::bit_cast<uint32_t>(cpu->scalar_args(id)[0]) == 0, "partial load changed XMM0");
+}
+
+void scalar_moves() {
+    auto cpu = program({
+        0x49, 0x89, 0xd7,                   // mov %rdx, %r15
+        0x48, 0x89, 0xfd,                   // mov %rdi, %rbp
+        0xc5, 0xfd, 0x76, 0xc0,             // vpcmpeqd %ymm0, %ymm0, %ymm0
+        0xc4, 0xc1, 0x7a, 0x7e, 0x47, 0x14, // vmovq 20(%r15), %xmm0
+        0xc5, 0xfc, 0x11, 0x47, 0x00,       // vmovups %ymm0, 0(%rdi)
+        0xc5, 0xf9, 0x7e, 0xc1,             // vmovd %xmm0, %ecx
+        0xc4, 0xc1, 0xf9, 0x6e, 0x4f, 0x14, // vmovq 20(%r15), %xmm1 (W=1)
+        0xc5, 0xf9, 0xd6, 0x4d, 0xbc,       // vmovq %xmm1, -68(%rbp)
+        0xcc,
+    });
+    constexpr auto in = data + page - 8, out = data + 256;
+    const std::array<uint8_t, 8> bytes{0x10, 0x20, 0x30, 0xff, 0x55, 0x66, 0x77, 0x88};
+    cpu->write(in, bytes);
+    auto marker = pattern(27);
+    cpu->write(out - 76, marker);
+    auto id = cpu->create({.rip = code, .rdi = out, .rdx = in - 20, .rcx = UINT64_MAX});
+    auto step = run(*cpu, id, 4);
+    check(step.reason == Reason::budget && step.state.rip == code + 16, "VEX3 length or budget");
+    auto result = run(*cpu, id, 5);
+    check(result.reason == Reason::service && result.state.rcx == 0xff302010, "VMOVD zero extension");
+    Ymm expected{};
+    std::copy(bytes.begin(), bytes.end(), expected.begin());
+    std::copy(bytes.begin(), bytes.end(), marker.begin() + 8);
+    check(read(*cpu, out) == expected, "VMOVQ load must clear remaining lanes");
+    check(read(*cpu, out - 76) == marker, "VMOVQ store width or signed displacement");
+}
+
+using Words = std::array<uint32_t, 8>;
+void arithmetic(std::initializer_list<uint8_t> instruction, Words expected, const char* message) {
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x02,       // vmovdqu (%rdx), %ymm0
+        0xc5, 0xfe, 0x6f, 0x4a, 0x20, // vmovdqu 32(%rdx), %ymm1
+        0xc5, 0xfe, 0x6f, 0x52, 0x40, // vmovdqu 64(%rdx), %ymm2
+    });
+    cpu->write(code + 14, {instruction.begin(), instruction.size()});
+    cpu->write(code + 14 + instruction.size(),
+               std::array<uint8_t, 6>{0xc5, 0xfc, 0x11, 0x57, 0x00, 0xcc});
+    cpu->write(data, std::bit_cast<Ymm>(Words{UINT32_MAX, 0x80000001, 32, 11, 1, 2, 3, 4}));
+    cpu->write(data + 32, std::bit_cast<Ymm>(Words{0, 31, 32, 33, 5, 6, 7, 8}));
+    cpu->write(data + 64, pattern(121));
+    const auto id = cpu->create({.rip = code, .rdi = data + 128, .rdx = data});
+    const auto result = run(*cpu, id, 6);
+    check(result.reason == Reason::service && read(*cpu, data + 128) == std::bit_cast<Ymm>(expected),
+          message);
+}
+
+void integer_lanes() {
+    // RIP-relative operands point at data+32. Every destination starts dirty.
+    const Words sum{UINT32_MAX, 0x80000020, 64, 44};
+    arithmetic({0xc5, 0xf9, 0xfe, 0xd1}, sum, "VPADDD register");
+    arithmetic({0xc5, 0xf9, 0xfe, 0x15, 0x0a, 0x10, 0, 0}, sum, "VPADDD relative");
+    arithmetic({0xc4, 0xe2, 0x79, 0x3f, 0x15, 0x09, 0x10, 0, 0},
+               {UINT32_MAX, 0x80000001, 32, 33}, "VPMAXUD unsigned");
+    arithmetic({0xc5, 0xf9, 0x76, 0xd1}, {0, 0, UINT32_MAX, 0}, "VPCMPEQD XMM");
+    arithmetic({0xc4, 0xe2, 0x79, 0x45, 0x15, 0x09, 0x10, 0, 0},
+               {UINT32_MAX, 1, 0, 0}, "VPSRLVD unsigned shift bounds");
+    arithmetic({0xc4, 0xe2, 0x79, 0x47, 0x15, 0x09, 0x10, 0, 0},
+               {UINT32_MAX, 0x80000000, 0, 0}, "VPSLLVD shift bounds");
+    arithmetic({0xc5, 0xf9, 0xdf, 0xd1}, {0, 30, 0, 32}, "VPANDN operand order");
+    arithmetic({0xc5, 0xf1, 0xfe, 0xd1}, {0, 62, 64, 66}, "VPADDD vvvv");
+    arithmetic({0xc5, 0xf9, 0xfe, 0xd0}, {0xfffffffe, 2, 64, 22}, "VPADDD wrap");
+    arithmetic({0xc5, 0xf9, 0xdb, 0xd1}, {0, 1, 32, 1}, "VPAND register");
+    arithmetic({0xc5, 0xf9, 0xdb, 0x15, 0x0a, 0x10, 0, 0}, {0, 1, 32, 1}, "VPAND relative");
+    arithmetic({0xc5, 0xf9, 0xfa, 0xd1}, {UINT32_MAX, 0x7fffffe2, 0, 0xffffffea}, "VPSUBD wrap");
+    arithmetic({0xc5, 0xf9, 0x70, 0xd0, 0x1b}, {11, 32, 0x80000001, UINT32_MAX}, "VPSHUFD reverse");
+    arithmetic({0xc5, 0xf9, 0x70, 0xd1, 0xb1}, {31, 0, 33, 32}, "VPSHUFD pair swap");
+}
+
+void packed_xor() {
+    const Words narrow{UINT32_MAX, 0x8000001e, 0, 42};
+    const Words wide{UINT32_MAX, 0x8000001e, 0, 42, 4, 4, 4, 12};
+    arithmetic({0xc5, 0xf9, 0xef, 0xd1}, narrow, "VPXOR XMM upper clearing");
+    arithmetic({0xc5, 0xf5, 0xef, 0xd0}, wide, "VPXOR YMM register");
+    arithmetic({0xc5, 0xed, 0xef, 0xd2}, {}, "VPXOR YMM self");
+    arithmetic({0xc5, 0xf9, 0xef, 0x15, 0x0a, 0x10, 0, 0}, narrow, "VPXOR relative");
+    arithmetic({0xc4, 0xe1, 0x7d, 0xef, 0x52, 0x20}, wide, "VPXOR base and displacement");
+
+    // The same address admits one 16-byte load but no 32-byte load.
+    auto cpu = program({
+        0xc5, 0xf9, 0xef, 0x02, // vpxor (%rdx), %xmm0, %xmm0
+        0xc5, 0xfd, 0xef, 0x02, // vpxor (%rdx), %ymm0, %ymm0
+        0xcc,
+    });
+    constexpr auto end = data + page - 16;
+    cpu->write(end, std::array<uint8_t, 16>{1, 2, 3, 4});
+    const auto id = cpu->create({.rip = code, .rdx = end});
+    const auto result = run(*cpu, id);
+    check(result.reason == Reason::fault && result.detail == "read_unmapped" &&
+          result.state.rip == code + 4 && result.fault_address == end, "VPXOR operand width");
+    check(std::bit_cast<uint32_t>(cpu->scalar_args(id)[0]) == 0x04030201, "VPXOR partial load");
+}
+
+void broadcast_indirect() {
+    auto cpu = program({
+        0xc4, 0xe2, 0x79, 0x58, 0x07, // vpbroadcastd (%rdi), %xmm0
+        0xc5, 0xfc, 0x11, 0x02,       // vmovups %ymm0, (%rdx)
+        0xcc,
+    });
+    constexpr uint32_t sample = 0x87654321;
+    const auto source = data + page - 4;
+    cpu->write(source, std::bit_cast<std::array<uint8_t, 4>>(sample));
+    auto id = cpu->create({.rip = code, .rdi = source, .rdx = data});
+    check(run(*cpu, id, 3).reason == Reason::service &&
+          read(*cpu, data) == std::bit_cast<Ymm>(Words{sample, sample, sample, sample}),
+          "indirect broadcast width");
+    id = cpu->create({.rip = code, .rdi = source + 1, .rdx = data});
+    const auto fault = run(*cpu, id);
+    check(fault.reason == Reason::fault && fault.fault_address == source + 1 &&
+          fault.detail == "read_unmapped", "indirect broadcast overrun");
+}
+
+void dword_loads() {
+    auto cpu = program({
+        0xc5, 0xfd, 0x76, 0xc0,                        // vpcmpeqd %ymm0, %ymm0, %ymm0
+        0xc4, 0xe2, 0x79, 0x58, 0x05, 0xef, 0x1f, 0, 0, // vpbroadcastd 8175(%rip), %xmm0
+        0xc5, 0xfc, 0x11, 0x47, 0x00,                  // vmovups %ymm0, 0(%rdi)
+        0xc5, 0xfd, 0x76, 0xc0,                        // vpcmpeqd %ymm0, %ymm0, %ymm0
+        0xc5, 0xf9, 0x6e, 0x02,                        // vmovd (%rdx), %xmm0
+        0xc5, 0xfc, 0x11, 0x47, 0x20,                  // vmovups %ymm0, 32(%rdi)
+        0xc5, 0xfd, 0x76, 0xc0,                        // vpcmpeqd %ymm0, %ymm0, %ymm0
+        0xc5, 0xf9, 0x6e, 0xc0,                        // vmovd %eax, %xmm0
+        0xc5, 0xfc, 0x11, 0x47, 0x40,                  // vmovups %ymm0, 64(%rdi)
+        0xcc,
+    });
+    constexpr uint32_t word = 0x99887766;
+    constexpr auto end = data + page - 4;
+    cpu->write(end, std::bit_cast<std::array<uint8_t, 4>>(word));
+    const auto id = cpu->create({.rip = code, .rax = 0xabcdef1289abcdef, .rdi = data, .rdx = end});
+    auto result = run(*cpu, id, 2);
+    check(result.reason == Reason::budget && result.state.rip == code + 13, "VPBROADCASTD width");
+    result = run(*cpu, id, 8);
+    check(result.reason == Reason::service && result.state.rax == 0xabcdef1289abcdef, "VMOVD source");
+    check(read(*cpu, data) == std::bit_cast<Ymm>(Words{word, word, word, word}), "VPBROADCASTD lanes");
+    check(read(*cpu, data + 32) == std::bit_cast<Ymm>(Words{word}), "VMOVD memory width");
+    check(read(*cpu, data + 64) == std::bit_cast<Ymm>(Words{0x89abcdef}), "VMOVD GPR upper bits");
+}
+
+void insert_extract() {
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x0a,             // vmovdqu (%rdx), %ymm1
+        0xc5, 0xed, 0x76, 0xd2,             // vpcmpeqd %ymm2, %ymm2, %ymm2
+        0xc4, 0xe3, 0x71, 0x22, 0xd0, 0xfe, // vpinsrd $254, %eax, %xmm1, %xmm2
+        0xc4, 0xe3, 0x79, 0x16, 0xd1, 0x86, // vpextrd $134, %xmm2, %ecx
+        0xc5, 0xfc, 0x11, 0x57, 0x00,       // vmovups %ymm2, 0(%rdi)
+        0xc5, 0xfc, 0x11, 0x4f, 0x20,       // vmovups %ymm1, 32(%rdi)
+        0xcc,
+    });
+    const Words source_words{1, 2, 3, 4, 5, 6, 7, 8};
+    cpu->write(data, std::bit_cast<Ymm>(source_words));
+    const auto id = cpu->create({.rip = code, .rax = 0x1122334487654321,
+                                 .rdi = data + 64, .rdx = data, .rcx = UINT64_MAX});
+    const auto result = run(*cpu, id, 7);
+    check(result.reason == Reason::service && result.state.rcx == 0x87654321, "VPEXTRD mask or extension");
+    check(read(*cpu, data + 64) == std::bit_cast<Ymm>(Words{1, 2, 0x87654321, 4}),
+          "VPINSRD mask or upper lanes");
+    check(read(*cpu, data + 96) == std::bit_cast<Ymm>(source_words), "VPINSRD changed source");
+}
+
+void vector_faults() {
+    // A RIP-relative VEX3 source has only its first eight bytes mapped.
+    auto cpu = program({0xc4, 0xe2, 0x79, 0x3f, 0x15, 0xef, 0x1f, 0, 0, 0xcc});
+    auto id = cpu->create({.rip = code});
+    auto result = run(*cpu, id);
+    check(result.reason == Reason::fault && result.detail == "read_unmapped" &&
+          result.state.rip == code && result.fault_address == data + page - 8, "VEX3 checked source");
+
+    auto store = program({0xc5, 0xf9, 0xd6, 0x07, 0xcc}); // vmovq %xmm0, (%rdi)
+    auto original = pattern(15);
+    store->write(data + page - 32, original);
+    id = store->create({.rip = code, .rdi = data + page - 4});
+    result = run(*store, id);
+    check(result.reason == Reason::fault && result.detail == "write_unmapped" &&
+          result.fault_address == data + page - 4 && read(*store, data + page - 32) == original,
+          "partial VMOVQ store");
+}
+
+void rewritten_prefix(bool guest_write) {
+    auto cpu = unicorn();
+    // The privileged rewrite covers execute-only text. Guest stores are
+    // possible only on a deliberately writable synthetic code page.
+    cpu->map(code, page, guest_write ? 7 : 1);
+    cpu->map(data, page, 6);
+    constexpr auto body = code + 128, patch = body + 4;
+    constexpr std::array<uint8_t, 4> divide{0xc5, 0xfa, 0x5e, 0xc9}; // vdivss %xmm1,%xmm0,%xmm1
+    cpu->write(code, std::array<uint8_t, 11>{
+        0x48, 0x89, 0xf8,                   // mov %rdi, %rax
+        0xcc,
+        0xc7, 0x07, 0xc5, 0xfa, 0x5e, 0xc9, // movl $0xc95efac5, (%rdi)
+        0xcc,
+    });
+    cpu->write(body, std::array<uint8_t, 9>{
+        0xf3, 0x0f, 0x10, 0x0a, // movss (%rdx), %xmm1
+        0x0f, 0x1f, 0x40, 0x00, // nop, replaced before first dispatch here
+        0xcc,
+    });
+    cpu->write(data, std::bit_cast<std::array<uint8_t, 4>>(2.0f));
+    const auto writer = cpu->create({.rip = code, .rdi = patch});
+    const auto reader = cpu->create({.rip = body, .rdx = data});
+    cpu->set_scalar_result(reader, 14.0f);
+    // The first non-VEX instruction primes the immutable page, including
+    // the as-yet untranslated NOP. The next thread must see its replacement.
+    check(run(*cpu, writer, 2).reason == Reason::service, "prefix priming");
+    if (guest_write) {
+        check(run(*cpu, writer, 8).reason == Reason::service, "guest code rewrite");
+    } else {
+        cpu->write(patch, divide);
+        std::array<uint8_t, 4> bytes{};
+        check(cpu->memory().read(patch, bytes) == CopyResult::protected_access &&
+              cpu->memory().write(patch, divide) == CopyResult::protected_access,
+              "execute-only guest permissions changed");
+    }
+    const auto result = run(*cpu, reader, 2);
+    check(result.reason == Reason::budget && result.state.rip == patch + 4,
+          "rewritten VEX instruction budget");
+    check(cpu->scalar_args(reader) == std::array{14.0f, 7.0f},
+          "stale prefix skipped the three-operand VDIVSS correction");
+    check(run(*cpu, reader, 1).reason == Reason::service, "resume rewritten VEX");
+}
+
+void prefix_collisions() {
+    auto cpu = unicorn();
+    // The final slot and the first slot are adjacent in guest memory. The
+    // third page conflicts with the final slot but has a different prefix.
+    constexpr auto last = code + 15 * page;
+    constexpr auto first = last + page;
+    constexpr auto conflict = last + 16 * page;
+    constexpr std::array<uint8_t, 4> divide{0xc5, 0xfa, 0x5e, 0xc9}; // vdivss %xmm1,%xmm0,%xmm1
+    constexpr std::array<uint8_t, 9> body{
+        0xf3, 0x0f, 0x10, 0x0a, // movss (%rdx), %xmm1
+        0x0f, 0x1f, 0x40, 0x00, // nop
+        0xcc,
+    };
+    cpu->map(data, page, 6);
+    cpu->write(data, std::bit_cast<std::array<uint8_t, 4>>(2.0f));
+    for (auto address : {last, first, conflict}) {
+        cpu->map(address, page, 1);
+        cpu->write(address, body);
+        // Independent patch site. Prime the prefix cache before execution
+        // reaches this site so it has no pre-existing translated block.
+        cpu->write(address + 64, body);
+    }
+    cpu->write(conflict + 4, divide);
+    auto execute = [&](uint64_t address, float expected) {
+        const auto id = cpu->create({.rip = address, .rdx = data});
+        cpu->set_scalar_result(id, 14.0f);
+        const auto result = run(*cpu, id, 3);
+        check(result.reason == Reason::service && result.trap_pc == address + 8 &&
+              cpu->scalar_args(id) == std::array{14.0f, expected}, "prefix tag collision or stale rewrite");
+    };
+    for (int i = 0; i < 2; ++i) {
+        execute(last, 2);
+        execute(first, 2);
+        execute(conflict, 7);
+    }
+    // One write straddles two cached pages. Both new VEX prefixes must be
+    // recognized, including the one on the less recently used page.
+    execute(last, 2);
+    execute(first, 2);
+    std::array<uint8_t, page + 4> patch{};
+    cpu->read(last + 68, patch);
+    std::copy(divide.begin(), divide.end(), patch.begin());
+    std::copy(divide.begin(), divide.end(), patch.begin() + page);
+    cpu->write(last + 68, patch);
+    execute(last + 64, 7);
+    execute(first + 64, 7);
+}
+
+void unsupported() {
+    auto invalid = [](std::initializer_list<uint8_t> bytes) {
+        auto cpu = program(bytes);
+        auto id = cpu->create({.rip = code, .rdx = data});
+        const auto result = run(*cpu, id);
+        check(result.reason == Reason::fault && result.detail == "invalid_instruction" &&
+              result.state.rip == code, "reserved VEX encoding accepted");
+    };
+    invalid({0xc4, 0xe2, 0x71, 0x31, 0x02, 0xcc}); // VPMOVZXBD reserved vvvv
+    invalid({0xc5, 0xf6, 0x6f, 0x02, 0xcc});       // VMOVDQU reserved vvvv
+    invalid({0xc4, 0xe1, 0x72, 0x7e, 0x02, 0xcc}); // VMOVQ reserved vvvv
+    invalid({0xc4, 0xe1, 0x7e, 0x7e, 0x02, 0xcc}); // VMOVQ reserved L
+    invalid({0xc5, 0xfd, 0x7e, 0xc1, 0xcc});       // VMOVD reserved L
+}
+}
+
+int main() try {
+    expand_bytes();
+    unpack_low();
+    interleaved();
+    displacements();
+    lanes();
+    for (bool store : {true, false}) {
+        boundary(store, 6);
+        boundary(store, 0);
+        boundary(store, store ? 4 : 2);
+    }
+    scalar_moves();
+    integer_lanes();
+    packed_xor();
+    broadcast_indirect();
+    dword_loads();
+    insert_extract();
+    vector_faults();
+    rewritten_prefix(false);
+    rewritten_prefix(true);
+    prefix_collisions();
+    unsupported();
+} catch (const std::runtime_error& error) {
+    if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
+    throw;
+}
