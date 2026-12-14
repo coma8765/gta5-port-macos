@@ -1,4 +1,4 @@
-"""Run a gfx1030 pixel shader twice with a generated PS5S and vertex control."""
+"""Compare a gfx1030 shader pair with the generated vertex control on identical draws."""
 from pathlib import Path
 import struct
 import subprocess
@@ -24,6 +24,22 @@ if len(sys.argv) >= 3 and Path(sys.argv[2]).read_bytes() != program:
     raise RuntimeError("pixel.s assembly mismatch")
 
 
+vertex_shader = 0x432100080000
+vertex_buffer = 0x512300070010
+vertex_program = pack(0xe0382000, 0x80000100, 0xbf8c3f70, 0x7e0a0280, 0x7e0c02f2,
+                      0xf80008cf, 0x06050201, 0xf8000203, 0x00000403, 0xbf810000)
+if len(sys.argv) == 5 and Path(sys.argv[4]).read_bytes() != vertex_program:
+    raise RuntimeError("vertex.s assembly mismatch")
+
+
+def vertices(right=1, fixed_uv=False):
+    # Three XYUV records. Poison the padding so a packed read would fail.
+    records = [(-1, 1, 0, 0), (right, 1, 1, 0), (-1, -1, 0, 1)]
+    if fixed_uv:
+        records = [(x, y, 0.75, 0.125) for x, y, _, _ in records]
+    return b"".join(struct.pack("<4f", *r) + bytes([0xff])*8 for r in records)
+
+
 def barrier(at):
     # Surface event pair followed by the aligned scratch label and two acquires.
     label = (at + 16 + 11) & ~7
@@ -40,7 +56,9 @@ def barrier(at):
 
 
 def capture(sync=True, sampler=0x92, origin=1, source=texture, entry=shader,
-            pixel=program, late=(), corrupted=False):
+            pixel=program, late=(), corrupted=False, vertex=None, vs_entry=vertex_shader,
+            vs_layout=8, buffer=vertex_buffer, stride=24, records=3, payload=vertices(),
+            rebind=(), second_source=first):
     # Decode indirect context and user config tables, followed by direct SH runs.
     cx = pack(0x318, first >> 8, 0x390, 0, 0x31b, 0, 0x31c, 0x8028,
               0x31d, 0, 0x3b0, (63 << 14) | 63, 0x3b8, 0x09000000,
@@ -51,22 +69,29 @@ def capture(sync=True, sampler=0x92, origin=1, source=texture, entry=shader,
              0xc0036400, 0x2000, 0, 0x80000000, 1,
              0xc0107600, 8, (entry >> 8) & 0xffffffff, entry >> 40, 1, 24,
              source >> 8, 0xc3800000, 0x800fc00f, 0x90000fac, 0, 0, 0, 0,
-             sampler, 0, 0, 0, 0xc0012d00, 3, 2]
+             sampler, 0, 0, 0]
+    if vertex is not None:
+        words.extend([0xc0087600, 0x48, (vs_entry >> 8) & 0xffffffff, vs_entry >> 40, 1, vs_layout,
+                      buffer & 0xffffffff, (stride << 16) | (buffer >> 32), records, 0x01014fac])
+    words.extend([0xc0012d00, 3, 2])
     if sync:
         sequence = barrier(commands+4*len(words))
         if corrupted:
             sequence[-1] ^= 1
         words.extend(sequence)
     words.extend([0xc0039f00, 0x3000, 0, 0x80000000, 2,
-                  0xc0017600, 12, first >> 8, 0xc0012d00, 3, 2, *late])
+                  0xc0017600, 12, second_source >> 8, *rebind, 0xc0012d00, 3, 2, *late])
     resources = [(0x1000, cx), (0x2000, pack(0x242, 4)),
                  (0x3000, pack(0x318, second >> 8, 0x95, 0x00400040)),
                  (texture, bytes([240, 128, 64, 255])*4096),
                  (first, bytes([16, 64, 160, 255])*4096),
                  (second, bytes([4, 8, 12, 255])*4096)]
+    vs = (0x8000, pack(0x01030000, 0x01030100, 0x01030001))
+    if vertex is not None:
+        vs = (vertex_shader, vertex)
+        resources.append((vertex_buffer - 16, bytes(16) + payload))
     data = bytearray(struct.pack("<4s4IQI", b"PS5S", 1, origin, 2, 1, 0x4000, len(resources)))
-    for address, body in [(commands, pack(*words)), (0x8000, pack(0x01030000, 0x01030100, 0x01030001)),
-                          (shader, pixel)]:
+    for address, body in [(commands, pack(*words)), vs, (shader, pixel)]:
         data += struct.pack("<QI", address, len(body)//4) + body
     for address, body in resources:
         data += struct.pack("<QI", address, len(body)) + body
@@ -108,8 +133,31 @@ with tempfile.TemporaryDirectory() as directory:
     run(path, b"invalid_pixel_entry", entry=shader+256)
     run(path, b"missing_pixel_end", pixel=program[:-4]+pack(0))
     run(path, b"unsupported_operation", late=(0xc000ff00, 0))
-    if len(sys.argv) == 4:
+    pair = run(path, vertex=vertex_program)
+    if pair != data or pair != run(path, vertex=vertex_program):
+        raise RuntimeError("vertex program output differs from control or repeat")
+    narrow = run(path, vertex=vertex_program, payload=vertices(right=0))
+    if narrow[4*20:4*21] != bytes([8, 32, 80, 255]) or narrow[4*40:4*41] != bytes([4, 8, 12, 255]):
+        raise RuntimeError("vertex positions did not resize the triangle")
+    fixed = run(path, vertex=vertex_program, payload=vertices(fixed_uv=True))
+    if fixed[:4] != bytes([8, 32, 80, 255]):
+        raise RuntimeError("constant UV did not sample the right half")
+    run(path, b"unsupported_register", late=(0xc0017600, 0x48, 1))
+    run(path, b"generated_only", vertex=vertex_program, origin=2)
+    run(path, b"invalid_vertex_entry", vertex=vertex_program, vs_entry=vertex_shader+256)
+    run(path, b"unsupported_vertex_layout", vertex=vertex_program, vs_layout=6)
+    run(path, b"unsupported_vertex_stride", vertex=vertex_program, stride=12)
+    run(path, b"buffer_bounds", vertex=vertex_program, records=2)
+    run(path, b"missing_range", vertex=vertex_program, payload=vertices()[:-1])
+    run(path, b"vertex_target_alias", vertex=vertex_program, buffer=first)
+    run(path, b"unsupported_vertex_load", vertex=pack(0)+vertex_program[4:])
+    # Only the vertex input depends on draw A. The second texture is read-only.
+    run(path, b"missing_acquire", vertex=vertex_program, sync=False, second_source=texture,
+        rebind=(0xc0027600, 0x4c, first, 24 << 16))
+    if len(sys.argv) >= 4:
         output = Path(sys.argv[3])
         output.mkdir(exist_ok=True)
         (output / "pixel.ps5s").write_bytes(capture())
         (output / "pixel.rgba").write_bytes(data)
+        (output / "pair.ps5s").write_bytes(capture(vertex=vertex_program))
+        (output / "pair.rgba").write_bytes(pair)

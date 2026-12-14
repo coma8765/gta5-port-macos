@@ -3,15 +3,21 @@
 #include "gpu/resource_versions.hpp"
 #include "gpu/shader/pair.hpp"
 #include "gpu/shader/pixel.hpp"
+#include "gpu/shader/vertex.hpp"
 
-// One self-contained generated PS5S. The vertex words select the control
-// triangle only. The fragment stage uses the captured RDNA program.
+#include <algorithm>
+
+// One self-contained generated PS5S. Only the exact control words select
+// the built-in triangle. Other vertex streams require a validated RDNA pair.
 inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<uint8_t>& output) {
     using namespace ps5::gpu;
     validate_submission(capture);
     if (capture.origin != Origin::generated) throw Error{"generated_only", 8};
-    if (!std::ranges::equal(capture.vertex.words, triangle_vertex))
-        throw Error{"unsupported_vertex_control", 0, capture.vertex.address, 0, "vertex"};
+    std::span<const Word> vertex;
+    if (!std::ranges::equal(capture.vertex.words, triangle_vertex)) {
+        decode_vertex(capture.vertex.words);
+        vertex = capture.vertex.words;
+    }
 
     const auto& code = capture.fragment.words;
     const auto program = decode_pixel(code);
@@ -25,13 +31,17 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
     std::vector<Snapshot> resources;
     for (const auto& r : capture.resources) resources.push_back({r.address, r.bytes});
     const Submission input{capture.commands.words, resources};
-    CommandReducer reducer([](Word reg) {
+    constexpr auto control = +[](Word reg) {
         return (reg >= 0x2c08 && reg <= 0x2c17) || // PS program, resources, user data
                (reg >= 0xa10f && reg <= 0xa114) || // viewport
                reg == 0xa094 || reg == 0xa095 || reg == 0xa1e0 || reg == 0xc242 ||
                reg == 0xa318 || reg == 0xa390 || reg == 0xa3b0 || reg == 0xa3b8 ||
                (reg >= 0xa31b && reg <= 0xa31d);
-    });
+    };
+    constexpr auto pair = +[](Word reg) {
+        return control(reg) || (reg >= 0x2c48 && reg <= 0x2c4f);
+    };
+    CommandReducer reducer(vertex.empty() ? control : pair);
     const auto events = reducer.reduce_ordered(input, capture.commands.address);
     const auto packets = inspect(input);
     auto overlaps = [](Address address, std::size_t size, const ImageView& view) {
@@ -44,7 +54,9 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
     struct Draw {
         ImageView texture, target;
         RasterState raster;
+        BufferView vertices;
     };
+    constexpr auto record_size = VertexFetch::words * sizeof(Word);
     std::vector<Draw> draws;
     for (const auto& event : events) {
         const auto* draw = std::get_if<CommandEvent>(&event);
@@ -67,6 +79,23 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
         const auto target = resolve_target(*draw, resources);
         if (overlaps(texture.address, texture.bytes.size(), target))
             throw Error{"texture_target_alias", draw->offset, target.address, target.bytes.size()};
+        BufferView vertices{};
+        if (!vertex.empty()) {
+            const Address vs_lo = draw->require(0x2c48), vs_hi = draw->require(0x2c49);
+            const Address vs_entry = (vs_lo << 8) | (vs_hi << 40);
+            if (vs_hi > 255 || vs_entry != capture.vertex.address ||
+                vertex.size_bytes() > (Address{1} << 48) - vs_entry)
+                throw Error{"invalid_vertex_entry", draw->offset, vs_entry};
+            if (draw->require(0x2c4a) != 1 || draw->require(0x2c4b) != 8)
+                throw Error{"unsupported_vertex_layout", draw->offset};
+            std::array<Word, 4> descriptor;
+            for (Word i = 0; i < descriptor.size(); ++i) descriptor[i] = draw->require(0x2c4c + i);
+            vertices = resolve_buffer(descriptor, resources, 3);
+            if (vertices.stride < record_size)
+                throw Error{"unsupported_vertex_stride", draw->offset, vertices.address, vertices.stride};
+            if (overlaps(vertices.address, vertices.bytes.size(), target))
+                throw Error{"vertex_target_alias", draw->offset, target.address, target.bytes.size()};
+        }
         // Indirect register pairs were expanded from the pre-execution bytes.
         // Even an acquire cannot make those pre-decoded pairs authoritative.
         for (const auto& p : packets) {
@@ -75,7 +104,7 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
             if (overlaps(p.address, size, target))
                 throw Error{"table_dependency", p.offset, p.address, size};
         }
-        draws.push_back({texture, target, resolve_raster(*draw, target.width, target.height)});
+        draws.push_back({texture, target, resolve_raster(*draw, target.width, target.height), vertices});
     }
     if (draws.empty()) throw Error{"workload_order", input.words.size()};
 
@@ -87,14 +116,25 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
             versions.apply(*sync);
             continue;
         }
-        auto [texture, target, raster] = draws[index++];
+        auto [texture, target, raster, vertices] = draws[index++];
+        // Only the four dwords fetched per vertex participate in dependencies.
+        // Resolve their current writer after all preceding acquire operations.
+        std::array<uint8_t, 3 * record_size> packed;
+        std::span<const uint8_t> records;
+        if (!vertex.empty()) {
+            for (Word i = 0; i < 3; ++i) {
+                const auto record = versions.read(vertices.address + i * vertices.stride, record_size);
+                std::ranges::copy(record.bytes(), packed.begin() + i * record_size);
+            }
+            records = packed;
+        }
         const auto sampled = versions.read(texture.address, texture.bytes.size());
         const auto loaded = versions.read(target.address, target.bytes.size());
         texture.bytes = sampled.bytes();
         target.bytes = loaded.bytes();
         auto token = versions.begin_write(target.address, target.bytes.size());
         std::vector<uint8_t> pixels;
-        if (int rc = renderer.draw(code, texture, target, raster, pixels)) return rc;
+        if (int rc = renderer.draw(code, texture, target, raster, pixels, vertex, records)) return rc;
         versions.complete(token, pixels);
     }
     versions.finish();
