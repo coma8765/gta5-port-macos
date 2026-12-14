@@ -255,6 +255,7 @@ inline constexpr std::array adapters{
     Adapter{Through::launch, "libSceAgc", patch_wait_nid, user_trap + 210, patch_wait_binding},
     Adapter{Through::launch, "libSceAgc", patch_release_nid, user_trap + 212, patch_release_binding},
     Adapter{Through::launch, "libSceAgc", acquire_nid, user_trap + 214, acquire_binding},
+    Adapter{Through::launch, "libSceAgcDriver", services::register_owner_nid, user_trap + 216, services::register_owner_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

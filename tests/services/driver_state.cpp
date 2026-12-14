@@ -77,6 +77,8 @@ void outputs(auto call, std::string_view reason) {
 int main() {
     binding("F0ZXt5q0ZTA#A#B", default_owner_binding, max_name_length_binding);
     binding("uJziRsODk1c#A#B", max_name_length_binding, default_owner_binding);
+    binding("X-Nm5KLREeg#A#B", register_owner_binding, default_owner_binding);
+    outputs(register_owner, "invalid_register_owner_output");
     outputs(default_owner, "invalid_default_owner_output");
     outputs(max_name_length, "invalid_max_name_length_output");
 }

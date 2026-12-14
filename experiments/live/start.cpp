@@ -593,6 +593,14 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 activate(Through::launch, 0x22531e0, "-P6FNMzk2Kc#D#E");
                                 auto& updates = startup.main_call->update_calls;
                                 startup.main_call->embedded_shaders = embedded_sites(*engine, image.bias, main_sp);
+                                const auto owner_sp = main_sp - 0x618;
+                                PlatformCall owner_site{Service::register_owner,
+                                    activate(Through::launch, 0x22529d0, "X-Nm5KLREeg#A#B"),
+                                    image.bias + 0x3a00c, owner_sp, owner_sp + 20, image.bias + 0x21f33a0,
+                                    0, image.bias + 0x22a70};
+                                owner_site.callers = PlatformCall::Callers{owner_sp + 56, owner_sp + 72,
+                                                                           image.bias + 0x39fb7, image.bias + 0x3d918};
+                                updates.push_back(owner_site);
                                 const SyncSites sync_sites(image.bias, dcb, activate);
                                 const auto event_sp = main_sp - 0x558;
                                 sync_sites.append(updates, event_sp, event_sp + 0xf8, 0x1cffe, 0x261efd);

@@ -84,6 +84,8 @@ The checked stack-backed graphics transfers advanced execution to a 768-byte upl
 
 Four application-backed transfers and three AGC event packets returned. The guest built a 37-word synchronization sequence on its stack, copied 148 bytes into the live command buffer, advanced the cursor and patched the write, wait and release addresses. The qualified run stopped at the label acquire call after 104,974 dispatches. The image remained unchanged. All 100 Release tests passed through scratch construction. The relocation build passed 15 targeted tests and 14 launch controls. No submission or displayed frame was observed.
 
+The label and global acquire calls returned, followed by ten viewport register pairs and a second synchronization sequence. The guest registered all 62 embedded programs and continued when optional driver resource registration was unavailable. The next private stop was a 256-bit VMOVUPD load at 105,138 dispatches. All 16 targeted tests and 14 controls passed. GPU submission remains unobserved.
+
 [Graphics #79](https://github.com/coma8765/gta5-port-macos/pull/79) verifies the single-DCB import and its callers in the pinned image. A valid capture requires a live call, intact stack and import slot, and a bounded GPU-readable command range. Generated regressions cover capture and rejection. The static import alone gives no evidence of rendering. Do not treat the synthetic 32×32 display harness as a decoder for tiled guest buffers.
 
 ## Automatic launch on the integrated platform
