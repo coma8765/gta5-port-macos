@@ -3,6 +3,7 @@
 #include "readback.hpp"
 #include "mixed.hpp"
 #include "rdna_replay.hpp"
+#include "pixel_replay.hpp"
 #include "diagnostics.hpp"
 
 #include <algorithm>
@@ -35,7 +36,7 @@ struct Report {
     }
 };
 
-enum class Mode { frames, diagnose, mixed, rdna };
+enum class Mode { frames, diagnose, mixed, rdna, pixel };
 
 int play(const char* path, Mode mode, Report& report) {
     std::ifstream input(path, std::ios::binary);
@@ -49,9 +50,10 @@ int play(const char* path, Mode mode, Report& report) {
         std::cout.write(reinterpret_cast<const char*>(data.data()), data.size());
         return std::cout.flush() ? 0 : 1;
     };
-    if (mode == Mode::rdna) {
+    if (mode == Mode::rdna || mode == Mode::pixel) {
         std::vector<uint8_t> output;
-        if (int rc = replay_rdna(decode_submission(bytes), output)) return rc;
+        const auto replay_stage = mode == Mode::rdna ? replay_rdna : replay_pixel;
+        if (int rc = replay_stage(decode_submission(bytes), output)) return rc;
         return publish(output);
     }
     if (mode == Mode::mixed) {
@@ -90,8 +92,9 @@ int main(int argc, char** argv) {
     if (option == "--diagnose") mode = Mode::diagnose;
     else if (option == "--compute-draw") mode = Mode::mixed;
     else if (option == "--rdna-compute") mode = Mode::rdna;
+    else if (option == "--rdna-pixel") mode = Mode::pixel;
     else if (argc != 2) {
-        std::cerr << "usage: gpu_replay CAPTURE [--diagnose | --compute-draw | --rdna-compute]\n";
+        std::cerr << "usage: gpu_replay CAPTURE [--diagnose | --compute-draw | --rdna-compute | --rdna-pixel]\n";
         return 2;
     }
     const bool diagnose = mode == Mode::diagnose;

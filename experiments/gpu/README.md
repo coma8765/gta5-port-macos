@@ -427,3 +427,34 @@ A live submission needs snapshots for both complete views in addition to
 the shader code and register data. Capturing program ranges alone does not
 establish buffer contents. Graphics shaders, image descriptors and tiled
 textures remain outside this compute path.
+
+## Ordered pixel replay on Metal
+
+The pixel regression uses an assembled GFX10.3 fragment shader and the generated
+triangle vertex control. Its first draw writes a scissored region of a 64×64
+RGBA8 target. The surface synchronization sequence releases those writes,
+waits on a label in the command buffer and acquires the label range followed
+by the global range. The second draw samples that target through an image
+descriptor and writes another attachment. Omitting the barrier fails with
+`missing_acquire`. Replaying a file cannot signal a guest fence or present a frame.
+
+```sh
+llvm-mc -triple=amdgcn -mcpu=gfx1030 -filetype=obj tests/gpu/pixel.s -o build/pixel.o
+llvm-objcopy -O binary --only-section=.text build/pixel.o build/pixel.bin
+python3 tests/gpu/pixel_replay.py build/experiments/gpu/gpu_replay build/pixel.bin build/pixel
+build/experiments/gpu/gpu_replay build/pixel/pixel.ps5s --rdna-pixel > build/result.rgba
+cmp build/pixel/pixel.rgba build/result.rgba
+```
+
+The CLI accepts one generated PS5S with up to 64 triangle draws. The fragment
+address matches SH 8–9, and SH 10–11 select eight VGPRs and twelve user SGPRs.
+The latter hold one linear image descriptor and one normalized nearest
+clamp-to-edge sampler. The CX and UC tables bind viewport, scissor,
+blend, color attachment and topology. Prior attachment bytes survive outside
+the drawn region. The serial reference path takes an owned version at each
+binding and reads back completed graphics writes before reuse. The separate
+`--compute-draw` path keeps its intermediate texture on the GPU.
+
+A successful run verifies the shader subset and constructed bindings.
+It supplies no evidence for a live vertex program, arbitrary tiled resources,
+or a complete game frame.
