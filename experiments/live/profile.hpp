@@ -199,6 +199,8 @@ inline constexpr std::array adapters{
             user_trap + 138, services::sin_binding},
     Adapter{Through::launch, "libc", services::operator_delete_nid,
             user_trap + 140, services::operator_delete_binding},
+    Adapter{Through::launch, "libScePad", services::pad_set_light_bar_nid,
+            user_trap + 142, services::pad_set_light_bar_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

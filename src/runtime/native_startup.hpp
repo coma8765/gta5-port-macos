@@ -43,7 +43,7 @@ enum class Service { pad_init, initial_user, pad_open, pad_info, copy, bulk_copy
                      save_mount, save_create, format, save_stat, save_unmount,
                      uds_initialize, uds_context, uds_handle, uds_register, protect_data, agc_init, agc_defaults, agc_internal, agc_trinity, registration_query,
                      direct_allocate, direct_label, direct_map, cpu_map, default_owner, max_name_length,
-                     video_attribute, video_buffers, compare, shader, counter_frequency, system_status, language, mutex_lock, mutex_unlock, thread_id, thread_join, sort_u32, scalar_math, ldexp, memcmp, powf, fmodf, sampler_gain, mixer_gain, sampler_pitch, sampler_block, sampler_play };
+                     video_attribute, video_buffers, compare, shader, counter_frequency, system_status, language, mutex_lock, mutex_unlock, thread_id, thread_join, sort_u32, scalar_math, ldexp, memcmp, powf, fmodf, sampler_gain, mixer_gain, sampler_pitch, sampler_block, sampler_play, pad_light_bar };
 struct PlatformCall {
     Service service;
     uint64_t trap_pc, return_pc, rsp, output;

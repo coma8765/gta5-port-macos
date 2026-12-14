@@ -40,8 +40,18 @@ inline PlatformCall decoder_fill_run(uint64_t bias, uint64_t frame) {
             frame - 8768, 15, 318, 138};
 }
 
+inline void append_save_lookup(std::vector<PlatformCall>& launch, uint64_t bias, uint64_t frame) {
+    const auto save = bias + 0x2d77670;
+    launch.push_back({Service::save_create, user_trap + 48, bias + 0x1dedd,
+                      frame - 584, save + 120, save + 40});
+    launch.push_back({Service::format, user_trap + 50, bias + 0x1dc88,
+                      frame - 264, frame - 80, bias + 0x21f12d7, 64, save + 120});
+    launch.push_back({Service::save_stat, user_trap + 52, bias + 0x1e2a0,
+                      frame - 232, frame - 200, frame - 80});
+}
+
 inline std::array<PlatformCall, 2> state_copy_sites(uint64_t bias, uint64_t frame) {
-    // The guest builds the record in the parent stack frame after the joins.
+    // The guest builds both records in the parent stack frame after the joins.
     return {{
         {Service::copy, user_trap + 10, bias + 0x119fe9, frame - 35336,
          application_storage + 603752, frame - 35072, 35158},

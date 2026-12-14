@@ -621,6 +621,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             returned_pad = static_cast<uint32_t>(event.exit.state.rax);
             break;
+        case Service::pad_light_bar:
+            if (!run(services::pad_set_light_bar_binding, [&](const auto& args) {
+                if (!launch_step || !returned_pad || args.rdi != *returned_pad || args.rsi != call.output)
+                    throw std::runtime_error("invalid_platform_call");
+                return pad.set_light_bar(engine.memory(), args.rdi, args.rsi);
+            })) return event;
+            break;
         case Service::pad_info:
             if (!run(services::pad_controller_information_binding, [&](const auto& args) {
                 if (args.rsi != call.output) throw std::runtime_error("invalid_platform_call");
@@ -1009,16 +1016,22 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return dialogs.initialize_save_dialog(modules.save_dialog_loaded());
             })) return event;
             break;
-        case Service::save_create:
+        case Service::save_create: {
+            const bool repeated = saves.active();
             if (!run(services::save_mount_binding, [&](const auto& args) {
-                if (!launch_step || save_point || formatted_address || args.rdi != call.source ||
+                if (!launch_step || (repeated ? save_point != call.output || !formatted_address
+                                              : save_point || formatted_address) ||
+                    args.rdi != call.source ||
                     args.rsi != call.output || stack_word(engine, args.rdi + 8) != call.source - 40)
                     throw std::runtime_error("invalid_platform_call");
                 return saves.create(engine.memory(), args.rdi, args.rsi, save_data_initialized());
             })) return event;
-            if (event.exit.state.rax || !saves.active()) throw std::runtime_error("save_create_failed");
+            if (event.exit.state.rax != (repeated ? services::SaveMount::busy : 0) || !saves.active())
+                throw std::runtime_error("save_create_failed");
             save_point = call.output;
+            formatted_address = 0;
             break;
+        }
         case Service::save_mount:
             if (!run(services::save_mount_binding, [&](const auto& args) {
                 if (args.rdi != call.source || args.rsi != call.output)

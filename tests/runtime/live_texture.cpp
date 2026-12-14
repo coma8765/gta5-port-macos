@@ -548,6 +548,22 @@ void libc_calls() {
     check(!name(), "section name outside image");
 }
 
+void repeated_lookup() {
+    std::vector<PlatformCall> calls;
+    append_save_lookup(calls, 0x800000, frame + 96);
+    append_save_lookup(calls, 0x800000, frame - 195152);
+    check(calls.size() == 6 && calls[3].rsp == frame - 195736, "nested lookup frame");
+    for (size_t i = 0; i < 3; ++i) {
+        const auto& first = calls[i];
+        const auto& next = calls[i + 3];
+        check(next.return_pc == first.return_pc && next.trap_pc == first.trap_pc &&
+              next.rsp + 195248 == first.rsp, "changed lookup site");
+    }
+    check(calls[0].output == calls[3].output && calls[3].output == calls[4].options &&
+          calls[4].output == calls[5].source && calls[1].output != calls[4].output,
+          "shared mount with separate path buffers");
+}
+
 void state_copy(const PlatformCall& site) {
     if (site.return_pc == 0x919fe9)
         check(site.source == site.rsp + 264 && site.source + site.length == frame + 86 &&
@@ -1083,6 +1099,7 @@ int main(int argc, char** argv) try {
     mapping();
     libc_calls();
     voice_return_counts();
+    repeated_lookup();
     for (const auto& site : state_copy_sites(0x800000, frame)) state_copy(site);
     nested_gain();
     continuation();
