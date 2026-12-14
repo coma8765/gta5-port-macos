@@ -58,6 +58,8 @@ if(BUILD_TESTING)
     add_test(NAME gpu.c1 COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/gpu/c1.py" "$<TARGET_FILE:gpu_decode>")
     if(APPLE)
+        add_test(NAME gpu.vertex_attributes COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/gpu/vertex_attributes.py" "$<TARGET_FILE:gpu_replay>")
         add_test(NAME gpu.synthetic.diagnose COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/gpu/roundtrip.py" "$<TARGET_FILE:gpu_replay>")
         add_executable(gpu_offscreen offscreen.cpp)

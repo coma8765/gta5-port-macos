@@ -57,6 +57,52 @@ void test_records(Address base) {
         reject([&]{ opaque.xyuv(half); }, "unsupported_vertex_control");
 }
 
+void test_attributes() {
+    constexpr Address base = 0xabba00000010;
+    auto words = descriptors(base);
+    words[3] = 0x0004dfac;
+    words[7] = 0x00038fac;
+    std::array<uint8_t, 32> raw{};
+    std::array<uint8_t, 192> vertices{};
+    std::array<uint8_t, 120> expected{};
+    for (unsigned i = 0; i < 6; ++i) {
+        // Preserve signed zero, NaN payloads, denormals and distinct RGBA bytes.
+        const std::array<Word, 5> record{0x80000000, 0x7fc00000u + i, 1 + i, 0x3f800000, 0xff7f0000u + i};
+        const auto data = std::bit_cast<std::array<uint8_t, 20>>(record);
+        std::ranges::copy(data, expected.begin() + i * 20);
+        std::ranges::copy(data, vertices.begin() + i * 32);
+        std::fill_n(vertices.begin() + i * 32 + 20, 12, 0xbd);
+    }
+    Snapshot resources[]{{base, vertices}, {table, raw}};
+    auto read = [&](const auto& d) {
+        raw = std::bit_cast<decltype(raw)>(d);
+        return resolve_vertex_views(table, resources).attributes();
+    };
+    if (read(words) != expected) throw std::runtime_error("wrong packed vertex attributes");
+    const auto direct = resolve_vertex_attributes(words, std::span(resources).first(1));
+    if (direct.address != base || direct.stride != 32 || direct.records != 6 ||
+        direct.bytes.size() != 192 || direct.bytes.data() != vertices.data())
+        throw std::runtime_error("wrong direct SH range");
+    reject([&]{ resolve_vertex_attributes(std::span(words).first(7), resources); },
+           "invalid_vertex_descriptors");
+    auto malformed = words;
+    malformed[6] = 5;
+    reject([&]{ resolve_vertex_attributes(malformed, resources); }, "invalid_vertex_shape");
+    reject([&]{ read(descriptors(base)); }, "unsupported_vertex_control");
+    for (unsigned i : {1, 5, 3, 7}) {
+        for (Word bit = i % 4 == 1 ? 0x40000000u : 1; bit; bit <<= 1) {
+            auto changed = words;
+            changed[i] ^= bit;
+            reject([&]{ read(changed); }, "unsupported_vertex_control");
+            reject([&]{ resolve_vertex_attributes(changed, resources); }, "unsupported_vertex_control");
+        }
+    }
+    words[0] += 2;
+    words[4] += 2;
+    resources[0].address += 2;
+    reject([&]{ read(words); }, "unaligned_buffer");
+}
+
 void test_bounds() {
     constexpr Address base = 0x123456781010;
     std::array<uint8_t, 34> raw{};
@@ -110,4 +156,5 @@ int main() {
     test_records(0x1234fffffff0); // The second address carries into the high word.
     test_records((Address{1} << 48) - 192);
     test_bounds();
+    test_attributes();
 }
