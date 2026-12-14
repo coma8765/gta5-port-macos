@@ -3,6 +3,7 @@
 #include "services/random.hpp"
 #include "runtime/agc_flip.hpp"
 #include "runtime/agc_event.hpp"
+#include "runtime/agc_draw_auto.hpp"
 #include "runtime/agc_compute.hpp"
 #include "runtime/agc_compute_guard.hpp"
 #include "runtime/agc_viewport.hpp"
@@ -124,7 +125,15 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
                   queue->service == Service::acquire || queue->service == Service::scratch || queue->service == Service::scratch_patch ||
                   (queue->service >= Service::cx_indirect && queue->service <= Service::uc_add)))
         thunk = queue->options;
-    if (queue && queue->service == Service::compute_dispatch) {
+    if (queue && queue->service == Service::draw_auto) {
+        // The wrapper tail-calls the PLT only for enabled draw modifiers.
+        if (plt != queue->options || plt < init.text_begin || plt > init.text_end - 12) return false;
+        std::array<uint8_t, 12> branch{};
+        engine.read(plt, branch);
+        constexpr std::array<uint8_t, 8> enabled{0xf7, 0xc2, 0, 0, 0, 0xe0, 0x0f, 0x85};
+        if (!std::ranges::equal(enabled, std::span(branch).first<8>())) return false;
+        plt += 12 + displacement(branch);
+    } else if (queue && queue->service == Service::compute_dispatch) {
         // The guest wrapper dispatches only when the shader modifier enables it.
         if (plt != queue->options || plt < init.text_begin || plt > init.text_end - 10) return false;
         std::array<uint8_t, 10> branch{};
@@ -427,6 +436,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t update_voice{}, update_gain_sp{};
     struct RegisterList { uint64_t packet{}, table{}, count{}, pending{}; };
     std::optional<VertexDescriptors> staged_vertices;
+    uint64_t vertex_entry{};
     PendingUcPair uc_pair;
     PendingContextPair cx_pair;
     RegisterList context{}, shader_list{}, config{};
@@ -847,6 +857,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             pending_boundary = true;
         }
         const auto& call = next ? *next : *site++;
+        if (vertex_entry && call.service != Service::draw_auto) return event;
         if (compute_next != Service::sh_upload && compute_next != call.service) return event;
         if (rebind.pending() && !rebind_step) return event;
         if (prim_index && !prim_step) return event;
@@ -1615,6 +1626,25 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     surface_pass = nullptr;
             }
             break;
+        case Service::draw_auto:
+            if (!update_active || !vertex_entry || !main.vertex_copy || !staged_vertices || surface_pass ||
+                !run(draw_auto_binding, [&](const auto& args) {
+                    if (!agc.initialized() || call.output != command_buffer || args.rdi != command_buffer ||
+                        !call.callers || !call.callers->matches(args, [&](uint64_t a) { return stack_word(engine, a); }) ||
+                        !config.count || config.pending || context.pending || shader_list.pending ||
+                        vertex_entry != config.table + (config.count - 1) * 8 || args.rsp < 0x50 ||
+                        !valid_vertex_config(engine, args.rsp - 0x50, main.vertex_config_template, vertex_entry,
+                                             true, *main.vertex_copy, main.nested_surface, command_buffer,
+                                             command_base, *staged_vertices, true))
+                        throw std::runtime_error("invalid_auto_draw_owner");
+                    indirect::verify_list(engine, config.packet, indirect::uc, config.table, config.count);
+                    indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
+                    indirect::verify_list(engine, shader_list.packet, indirect::sh, shader_list.table, shader_list.count);
+                    return agc_draw_auto(engine, args);
+                })) return event;
+            vertex_entry = 0;
+            staged_vertices.reset();
+            break;
         case Service::event_write:
             if (!update_active || !run(event_write_binding, [&](const auto& args) {
                 if (!agc.initialized() || args.rdi != command_buffer || args.rdi != call.output ||
@@ -2118,7 +2148,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 update_gain_sp = call.rsp;
             }
             if (call.service == Service::uc_add && main.vertex_copy && call.rsp + 64 == main.vertex_copy->rsp)
-                staged_vertices.reset();
+                vertex_entry = config.table + (config.count - 1) * 8;
             if (rebind_step) rebind.advance(rebind_site);
             if (prim_step && ++prim_index == prim_group->size()) {
                 prim_group = nullptr;

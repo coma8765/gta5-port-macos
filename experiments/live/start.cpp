@@ -714,6 +714,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                                                          site.length, image.bias + 0x1c887};
                                     updates.push_back(site);
                                 }
+                                const auto draw_sp = config_sp + 0x50;
+                                updates.push_back({Service::draw_auto,
+                                    activate(Through::launch, 0x2252f30, "Yw0jKSqop+E#B#C"),
+                                    image.bias + 0x2677be, draw_sp, dcb, 0, 0, image.bias + 0x232d0});
+                                updates.back().callers = PlatformCall::Callers{
+                                    draw_sp + 24, draw_sp + 56, image.bias + 0x1c895, image.bias + 0x261d9f};
                                 const auto copies = update_copy_sites(image.bias, main_sp);
                                 updates.insert(updates.end(), copies.begin(), copies.end());
                                 startup.main_call->stream_layout = {image.bias + 0x2272580, 0x8a0080};

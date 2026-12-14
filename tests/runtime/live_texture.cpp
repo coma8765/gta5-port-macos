@@ -12,6 +12,7 @@
 #include "static_guard.hpp"
 #include "random.hpp"
 #include "agc_direct.hpp"
+#include "agc_draw_auto.hpp"
 #include "agc_pixel_reservation.hpp"
 #include "agc_payload.hpp"
 #include "agc_event.hpp"
@@ -1813,6 +1814,7 @@ int main(int argc, char** argv) try {
     test_agc_pixel();
     test_agc_prim_tail();
     test_agc_direct();
+    test_draw_auto();
     test_pixel_reservation();
     test_agc_payload();
     test_agc_event();
