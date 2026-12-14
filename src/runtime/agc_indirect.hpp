@@ -140,4 +140,26 @@ inline uint64_t agc_uc_address(cpu::Engine& engine, const cpu::Registers& args) 
 inline uint64_t agc_uc_add(cpu::Engine& engine, const cpu::Registers& args) {
     return indirect::add(engine, args, indirect::uc);
 }
+
+struct RegisterList {
+    uint64_t packet{}, table{}, count{}, pending{}, capacity{512};
+    bool drawn{};
+
+    uint64_t restart(cpu::Engine& engine, const cpu::Registers& args, uint32_t header) {
+        // A completed draw references the old prefix. The new packet
+        // starts at its exact end and owns only the remaining entries.
+        if (!drawn || pending || !count || count >= capacity || capacity > 512 ||
+            !table || table > UINT64_MAX - 8 * capacity || args.rsi != table + 8 * count ||
+            args.rdx || !engine.gpu_readable(table, capacity * 8))
+            throw std::runtime_error("invalid_register_restart");
+        indirect::verify_list(engine, packet, header, table, count);
+        const auto start = indirect::emit(engine, args, header);
+        capacity -= count;
+        table = args.rsi;
+        packet = start;
+        count = 0;
+        drawn = false;
+        return packet;
+    }
+};
 }

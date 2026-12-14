@@ -4,6 +4,7 @@
 #include "embedded_sites.hpp"
 #include "runtime/agc_flip.hpp"
 #include "agc_indirect.hpp"
+#include "agc_post_draw.hpp"
 #include "agc_prim.hpp"
 #include "agc_primitive_groups.hpp"
 #include "agc_pixel.hpp"
@@ -1809,6 +1810,7 @@ int main(int argc, char** argv) try {
     dcb_profile();
     reset_queue();
     test_agc_indirect();
+    test_post_draw_list();
     test_agc_prim();
     test_primitive_groups();
     test_agc_pixel();

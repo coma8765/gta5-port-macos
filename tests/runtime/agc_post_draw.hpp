@@ -1,0 +1,89 @@
+#pragma once
+#include "runtime/agc_pair.hpp"
+
+#include <map>
+
+inline void check_post_draw_list(uint32_t header) {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    constexpr uint64_t dcb = 0x100000, base = 0x120000, page = 16384;
+    constexpr uint64_t table = base + page - 4096;
+    auto engine = cpu::unicorn();
+    engine->map(dcb, page, 6);
+    engine->map(base, page, 6);
+    engine->protect_data(base, page, 6);
+    auto put = [&](uint64_t address, const auto& value) {
+        engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    std::array<uint64_t, 7> state{base, base + page, base + 32, table, 0, 0, 0};
+    put(dcb, state);
+    indirect::Packet original{header, uint32_t(table), 0, 0x80000000, 241};
+    put(base, original);
+    constexpr uint64_t next = table + 241 * 8;
+    const cpu::Registers args{.rdi = dcb, .rsi = next};
+    RegisterList list{base, table, 241, 0};
+    auto reject = [&](RegisterList candidate, cpu::Registers r) {
+        try {
+            candidate.restart(*engine, r, header);
+        } catch (const std::runtime_error&) {
+            std::array<uint8_t, sizeof(state)> bytes{};
+            engine->read(dcb, bytes);
+            if (bytes != std::bit_cast<decltype(bytes)>(state))
+                throw std::runtime_error("rejected register restart moved cursor");
+            return;
+        }
+        throw std::runtime_error("invalid register restart accepted");
+    };
+    reject(list, args);
+    list.drawn = true;
+    auto wrong = args;
+    wrong.rdx = 1;
+    reject(list, wrong);
+    for (auto address : {next - 8, next + 8, table, table + 4096}) {
+        wrong = args;
+        wrong.rsi = address;
+        reject(list, wrong);
+    }
+    auto busy = list;
+    busy.pending = 1;
+    reject(busy, args);
+    ++original[4];
+    put(base, original);
+    reject(list, args);
+    --original[4];
+    put(base, original);
+    if (list.restart(*engine, args, header) != base + 32 || list.count || list.pending ||
+        list.packet != base + 32 || list.table != next || list.capacity != 271 || list.drawn)
+        throw std::runtime_error("wrong restarted register range");
+    indirect::verify_list(*engine, base, header, table, 241);
+    indirect::verify_list(*engine, list.packet, header, next, 0);
+    state[2] += 20;
+    reject(list, args);
+    list.count = list.capacity;
+    list.drawn = true;
+    put(list.packet + 16, uint32_t(list.count));
+    wrong = args;
+    wrong.rsi = table + 4096;
+    reject(list, wrong);
+}
+
+inline void test_post_draw_list() {
+    constexpr uint64_t sp = 0x100008, owner = 0x200000, caller = 0x300000, dcb = 0x400000;
+    constexpr ps5::runtime::PostDrawContext post{sp, caller + 16, owner + 32};
+    std::map<uint64_t, uint64_t> slots{
+        {sp + 0x68, sp + 0xb8}, {sp + 0x90, dcb}, {sp + 0xa0, post.state},
+        {sp + 0xb8, sp + 0xe8}, {sp + 0xc0, caller}, {sp + 0xd4, 0x20},
+        {sp + 0xd8, owner}, {sp + 0xe8, sp + 0x158}, {sp + 0xf0, post.resume},
+        {sp + 0x138, owner}, {sp + 0x158, sp + 0x1d8}, {owner + 0xd50, post.state}};
+    auto matches = [&] {
+        return post.matches(sp, caller, owner, dcb, [&](auto address) { return slots.at(address); });
+    };
+    if (!matches()) throw std::runtime_error("post-draw owner rejected");
+    for (auto& [_, value] : slots) {
+        ++value;
+        if (matches()) throw std::runtime_error("changed post-draw owner accepted");
+        --value;
+    }
+    using namespace ps5::runtime::indirect;
+    for (auto header : {cx, sh, uc}) check_post_draw_list(header);
+}

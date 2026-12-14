@@ -523,14 +523,16 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                         pairs ? sp + (pairs == 2 ? 0x148 : 0x48) : image.bias + 0x2d76fc0,
                                         image.bias + caller, thunk ? image.bias + thunk : 0});
                                 };
-                                registers(Service::cx_indirect, activate(Through::launch, 0x2253180, "ZvwO9euwYzc#B#C"),
+                                const auto context_indirect = activate(Through::launch, 0x2253180, "ZvwO9euwYzc#B#C");
+                                registers(Service::cx_indirect, context_indirect,
                                           0x3229f, 0x23270, 0x26890c);
                                 registers(Service::cx_address, activate(Through::launch, 0x2252bf0, "vcmNN+AAXnY#B#C"),
                                           0x3234d, 0x27ce0, 0x26890c);
                                 registers(Service::cx_copy, user_trap + 10, 0x32372, 0, 0x26890c);
                                 registers(Service::cx_add, activate(Through::launch, 0x2252dd8, "d-6uF9sZDIU#B#C"),
                                           0x32382, 0x27d00, 0x26890c);
-                                registers(Service::sh_indirect, activate(Through::launch, 0x2252ca0, "-HOOCn0JY48#B#C"),
+                                const auto shader_indirect = activate(Through::launch, 0x2252ca0, "-HOOCn0JY48#B#C");
+                                registers(Service::sh_indirect, shader_indirect,
                                           0x323ef, 0x23260, 0x26891c);
                                 registers(Service::sh_address, activate(Through::launch, 0x2253068, "Qrj4c+61z4A#B#C"),
                                           0x3249d, 0x27cb0, 0x26891c);
@@ -549,7 +551,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     registers(Service::cx_add, user_trap + 162, 0x32382, 0x27d00, caller);
                                 };
                                 append_context(0x26894e, 2);
-                                registers(Service::uc_indirect, activate(Through::launch, 0x2252c38, "hvUfkUIQcOE#B#C"),
+                                const auto config_indirect = activate(Through::launch, 0x2252c38, "hvUfkUIQcOE#B#C");
+                                registers(Service::uc_indirect, config_indirect,
                                           0x3253f, 0x23280, 0x26895e);
                                 registers(Service::uc_address, activate(Through::launch, 0x2252b58, "6lNcCp+fxi4#B#C"),
                                           0x325ed, 0x27d10, 0x26895e);
@@ -697,6 +700,25 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                         }
                                     }
                                 }
+                                const auto post_sp = main_sp - 0x588;
+                                startup.main_call->post_draw = {post_sp, image.bias + 0x262334, image.bias + 0x2d77338};
+                                const auto& first_pair = startup.main_call->context_pairs.front();
+                                updates.push_back({Service::cx_indirect, context_indirect, image.bias + 0x3229f,
+                                                   post_sp, dcb, 0, first_pair.wrapper, image.bias + 0x23270});
+                                updates.back().callers = PlatformCall::Callers{
+                                    post_sp + 0x38, post_sp + 0x68, first_pair.wrapper, first_pair.caller};
+                                // The first rebind and primitive setup after the draw
+                                // restart their own lists at the first unused pair.
+                                const auto rebind_sp = main_sp - 0x698;
+                                updates.push_back({Service::sh_indirect, shader_indirect, image.bias + 0x323ef,
+                                                   rebind_sp, dcb, 0, image.bias + 0x268721, image.bias + 0x23260});
+                                updates.back().callers = PlatformCall::Callers{
+                                    rebind_sp + 0x38, rebind_sp + 0x178, image.bias + 0x268721, image.bias + 0x1d3ea};
+                                const auto prim_sp = main_sp - 0x6c8;
+                                updates.push_back({Service::uc_indirect, config_indirect, image.bias + 0x3253f,
+                                                   prim_sp, dcb, 0, image.bias + 0x2676ae, image.bias + 0x23280});
+                                updates.back().callers = PlatformCall::Callers{
+                                    prim_sp + 0x38, prim_sp + 0x1a8, image.bias + 0x2676ae, image.bias + 0x1d4b3};
                                 const auto vertex_sp = main_sp - 0x518;
                                 startup.main_call->vertex_copy = PlatformCall{Service::copy, user_trap + 10,
                                     image.bias + 0x24f1f, vertex_sp, services::DirectMemory::base + 0x3fce00,
