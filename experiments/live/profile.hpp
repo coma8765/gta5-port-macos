@@ -27,6 +27,8 @@
 #include "services/system_status.hpp"
 #include "services/constructors.hpp"
 #include "services/scalar_math.hpp"
+#include "services/static_guard.hpp"
+#include "services/random.hpp"
 #include "services/thread_pad.hpp"
 #include "services/defaults.hpp"
 #include "services/registration.hpp"
@@ -233,6 +235,11 @@ inline constexpr std::array adapters{
     Adapter{Through::launch, "libSceAgc", interpolant_nid, user_trap + 178, interpolant_binding},
     Adapter{Through::launch, "libSceAgc", sh_direct_nid, user_trap + 180, sh_direct_binding},
     Adapter{Through::launch, "libSceAgc", payload_nid, user_trap + 182, payload_binding},
+    Adapter{Through::launch, "libc", services::guard_acquire_nid, user_trap + 184, services::guard_acquire_binding},
+    Adapter{Through::launch, "libc", services::guard_release_nid, user_trap + 186, services::guard_release_binding},
+    Adapter{Through::launch, "libc", services::rand_nid, user_trap + 188, services::rand_binding},
+    Adapter{Through::launch, "libc", services::sinf_nid, user_trap + 190, services::sinf_binding},
+    Adapter{Through::launch, "libc", services::cosf_nid, user_trap + 192, services::cosf_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

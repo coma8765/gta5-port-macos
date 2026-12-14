@@ -139,6 +139,12 @@ int main() {
         try { guest_powf(base, 1); return 1; } catch (const std::runtime_error&) {}
     }
     try { guest_powf(2, 256); return 1; } catch (const std::runtime_error&) {}
+    using ps5::services::guest_sinf;
+    if (!std::signbit(guest_sinf(-0.f)) || std::abs(guest_sinf(0.5f) - 0.47942555f) > 1e-7f) return 1;
+    try { guest_sinf(std::numeric_limits<float>::infinity()); return 1; } catch (const std::runtime_error&) {}
+    using ps5::services::guest_cosf;
+    if (guest_cosf(-0.f) != 1.f || std::abs(guest_cosf(0.5f) - 0.87758256f) > 1e-7f) return 1;
+    try { guest_cosf(std::numeric_limits<float>::infinity()); return 1; } catch (const std::runtime_error&) {}
     using ps5::services::guest_fmodf;
     if (guest_fmodf(-5.5f, 2) != -1.5f || guest_fmodf(5.5f, -2) != 1.5f ||
         !std::signbit(guest_fmodf(-4, 2))) return 1;

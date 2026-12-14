@@ -580,6 +580,21 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     image.bias + 0x22c70});
                                 pixel_list(true, 0x268802, true);
                                 append_post_pixel(frame, image.bias, main_sp);
+                                const auto guard_sp = main_sp - 0x898;
+                                startup.main_call->update_calls = {
+                                    {Service::guard_acquire, activate(Through::launch, 0x2253200, "3GPpjQdAMTw#D#E"),
+                                     image.bias + 0x11f3f8, guard_sp, image.bias + 0x2d832c0},
+                                    {Service::guard_release, activate(Through::launch, 0x2253208, "9rAeANT2tyE#D#E"),
+                                     image.bias + 0x11f44d, guard_sp, image.bias + 0x2d832c0}};
+                                const auto random = activate(Through::launch, 0x22531f0, "cpCOXWMgha0#D#E");
+                                activate(Through::launch, 0x22531e8, "Q4rRL34CEeE#D#E");
+                                activate(Through::launch, 0x22531e0, "-P6FNMzk2Kc#D#E");
+                                auto& updates = startup.main_call->update_calls;
+                                updates.push_back({Service::random, random, image.bias + 0xfe577,
+                                                   guard_sp - 48, guard_sp - 8});
+                                updates.push_back({Service::random, random, image.bias + 0xfe2c2,
+                                                   guard_sp - 32, guard_sp - 8});
+
                                 for (const auto depth : {0x448, 0x848}) {
                                     const auto sp = main_sp - depth;
                                     startup.main_call->update_gains.push_back({Service::sampler_gain, user_trap + 30,
