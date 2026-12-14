@@ -459,19 +459,23 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 // Stop at the first verified single-buffer submission.
                                 // Decoding never acknowledges or resumes the guest.
                                 require(verify_dcb_chain(*engine, image.bias), "invalid_dcb_call_chain");
-                                const auto submit = activate(Through::launch, 0x2252a10, "UglJIZjGssM#A#B");
+                                const auto submit = activate(Through::launch, dcb_slot_offset, "UglJIZjGssM#A#B");
                                 auto site = agc_submit_dcb(*engine, *startup.targets.at(submit), submit,
                                                            image.bias + 0x226bf);
                                 site.ranges = [read = std::move(site.ranges), &memory = engine->memory(),
                                                bias = image.bias, low = top - stack_size, high = startup.entry.rsp,
                                                submit](const cpu::Registers& args) {
-                                    if (!verify_dcb_frame(memory, args, bias, low, high)) {
-                                        gpu::Error e{"invalid_dcb_frame", 0, args.rsp, 104, "metadata"};
+                                    auto reject = [&](const char* reason, uint64_t address, size_t size) {
+                                        gpu::Error e{reason, 0, address, size, "metadata"};
                                         e.submit_pc = submit;
                                         e.queue_id = 1;
                                         e.draw_index = 0;
                                         throw e;
-                                    }
+                                    };
+                                    if (!verify_dcb_slot(memory, bias, submit))
+                                        reject("invalid_dcb_slot", bias + dcb_slot_offset, 8);
+                                    if (!verify_dcb_frame(memory, args, bias, low, high))
+                                        reject("invalid_dcb_frame", args.rsp, 104);
                                     return read(args);
                                 };
                                 startup.graphics = std::move(site);

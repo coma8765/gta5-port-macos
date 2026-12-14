@@ -42,6 +42,14 @@ void dcb_profile() {
     engine->write(bias + 0x26fa50, std::array<uint8_t, 2>{0xff, 0x25});
     rel32(0x26fa56, 0x2252a10);
     check(verify_dcb_chain(*engine, bias), "generated DCB call chain");
+    constexpr uint64_t submit = 0x700000, slot = bias + 0x2252a10;
+    auto bound = [&] { return verify_dcb_slot(engine->memory(), bias, submit); };
+    check(!bound(), "accepted unmapped DCB slot");
+    engine->map(slot & ~uint64_t{4095}, 4096, 6);
+    engine->write(slot, std::bit_cast<std::array<uint8_t, 8>>(submit));
+    check(bound(), "generated DCB slot");
+    check(engine->memory().write(slot, std::bit_cast<std::array<uint8_t, 8>>(submit + 2)) ==
+              cpu::CopyResult::ok && !bound(), "accepted changed DCB slot");
     check(!verify_dcb_chain(*engine, bias * 2) && !verify_dcb_chain(*engine, UINT64_MAX),
           "unmapped or wrapped DCB chain");
     for (auto pc : {0x1d27b, 0x1db9e, 0x226ba}) {
@@ -69,6 +77,18 @@ void dcb_profile() {
     put(0x30, bias + 0x1dba3);
     put(0x60, bias + 0x1d280);
     check(valid(), "generated DCB frame with nonzero padding");
+    // Move the complete frame, keeping the descriptor 8-byte aligned but
+    // violating the stack alignment at the guest call.
+    auto shifted = r;
+    shifted.rsp = frame + 0x100;
+    shifted.rdi = shifted.rsp + 8;
+    shifted.rbp = shifted.rsp + 0x28;
+    std::array<uint8_t, 0x68> copy{};
+    engine->read(sp, copy);
+    engine->write(shifted.rsp, copy);
+    engine->write(shifted.rbp, std::bit_cast<std::array<uint8_t, 8>>(shifted.rsp + 0x58));
+    check(!verify_dcb_frame(engine->memory(), shifted, bias, frame, frame + 4096),
+          "accepted misaligned DCB call");
     check(!verify_dcb_frame(engine->memory(), r, bias, sp + 1, end) &&
           !verify_dcb_frame(engine->memory(), r, bias, frame, end - 1), "unbounded DCB frame");
     for (unsigned offset : {0, 8, 16, 0x28, 0x30, 0x60}) {

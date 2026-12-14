@@ -7,11 +7,13 @@
 #include <cstring>
 
 namespace ps5::runtime::live_profile {
+inline constexpr uint32_t dcb_slot_offset = 0x2252a10;
+
 // Only inspect the known instruction sites in the pinned execute-only image.
 // Compare the relative offsets without following a guest-supplied target.
 inline bool verify_dcb_chain(cpu::Engine& engine, uint64_t bias) try {
     static_assert(std::endian::native == std::endian::little);
-    if (bias > UINT64_MAX - 0x2252a17) return false;
+    if (bias > UINT64_MAX - dcb_slot_offset - 7) return false;
     auto call = [&](uint32_t pc, uint32_t target) {
         std::array<uint8_t, 5> instruction{};
         engine.read(bias + pc, instruction);
@@ -25,9 +27,17 @@ inline bool verify_dcb_chain(cpu::Engine& engine, uint64_t bias) try {
     engine.read(bias + 0x26fa50, plt);
     int32_t displacement{};
     std::memcpy(&displacement, plt.data() + 2, sizeof(displacement));
-    return plt[0] == 0xff && plt[1] == 0x25 && 0x26fa56LL + displacement == 0x2252a10;
+    return plt[0] == 0xff && plt[1] == 0x25 && 0x26fa56LL + displacement == dcb_slot_offset;
 } catch (const std::runtime_error&) {
     return false;
+}
+
+// The PLT is immutable, but the guest can change its destination after relocation.
+inline bool verify_dcb_slot(cpu::GuestMemory& memory, uint64_t bias, uint64_t submit) {
+    std::array<uint8_t, 8> slot{};
+    return submit && bias <= UINT64_MAX - dcb_slot_offset - 7 &&
+           memory.read(bias + dcb_slot_offset, slot) == cpu::CopyResult::ok &&
+           std::bit_cast<uint64_t>(slot) == submit;
 }
 
 inline bool verify_dcb_frame(cpu::GuestMemory& memory, const cpu::Registers& r, uint64_t bias,
@@ -36,7 +46,7 @@ inline bool verify_dcb_frame(cpu::GuestMemory& memory, const cpu::Registers& r, 
     // using the descriptor; its last three padding bytes have no defined value.
     std::array<uint64_t, 13> words{};
     if (bias > UINT64_MAX - 0x226bf || r.rsp < stack_begin || r.rsp >= stack_end ||
-        stack_end - r.rsp < sizeof(words) || r.rbp != r.rsp + 0x28 || r.rdi != r.rsp + 8 ||
+        (r.rsp & 15) != 8 || stack_end - r.rsp < sizeof(words) || r.rbp != r.rsp + 0x28 || r.rdi != r.rsp + 8 ||
         memory.read(r.rsp, {reinterpret_cast<uint8_t*>(words.data()), sizeof(words)}) != cpu::CopyResult::ok)
         return false;
     const auto count = uint32_t(r.rdx);
