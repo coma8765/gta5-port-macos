@@ -437,7 +437,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     Service compute_next = Service::sh_upload;
     uint32_t compute_records{};
     uint64_t compute_parent{}, compute_cursor{};
-    uint64_t direct_packet{}, direct_outer{};
+    uint64_t direct_packet{}, direct_outer{}, direct_sp{};
+    bool wide_pixel{};
     uint32_t direct_offset{};
     const MainCall::SurfacePass* surface_pass{};
     bool topology_step = false;
@@ -1690,9 +1691,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::pixel_direct:
             if (!run(sh_direct_binding, [&](const auto& args) {
                 const bool ps = call.service == Service::pixel_direct;
+                wide_pixel = !frame_step && main.nested_context.sp && args.rsp <= UINT64_MAX - 0x40 &&
+                             args.rsp + 0x40 == main.nested_context.sp;
+                direct_sp = args.rsp;
                 if (!frame_step) {
                     if (!update_active || !ps || direct_packet || args.rdi != command_buffer ||
-                        args.r8 || args.r9 != 12 || args.rbp != args.rsp + 24 || stack_word(engine, args.rbp) != args.rsp + 0x68 ||
+                        args.r8 || args.r9 != (wide_pixel ? 20 : 12) ||
+                        (wide_pixel && (stack_word(engine, args.rsp + 16) != 20 || surface_pass ||
+                            !main.nested_context.matches(args.rsp + 0x40, main.nested_surface, command_buffer,
+                                [&](uint64_t a) { return stack_word(engine, a); }))) ||
+                        args.rbp != args.rsp + 24 || stack_word(engine, args.rbp) != args.rsp + 0x68 ||
                         !valid_pixel_frame(engine, args.rsp, call.length) ||
                         !valid_command_buffer(engine, command_buffer, command_base, 0))
                         throw std::runtime_error("invalid_pixel_reservation");
@@ -1703,7 +1711,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     stack_word(engine, args.rsp + 32) != call.source ||
                     (frame_step && stack_word(engine, args.rsp + (ps ? 176 : 144)) != call.length))
                     throw std::runtime_error("invalid_direct_register_caller");
-                direct_packet = agc_sh_direct(engine, args);
+                direct_packet = wide_pixel ? agc_pixel_reserve(engine, args) : agc_sh_direct(engine, args);
                 direct_offset = uint32_t(args.rsi);
                 return direct_packet;
             })) return event;
@@ -1711,17 +1719,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::payload:
             if (!run(payload_binding, [&](const auto& args) {
                 if (!frame_step && (!update_active || !direct_outer || call.source != command_buffer ||
-                    !valid_pixel_frame(engine, args.rsp - 32, call.length, direct_outer) ||
-                    !valid_command_buffer(engine, command_buffer, command_base, direct_packet + 56, true)))
+                    args.rsp < 32 || args.rsp - 32 != direct_sp ||
+                    !valid_pixel_frame(engine, direct_sp, call.length, direct_outer) ||
+                    !valid_command_buffer(engine, command_buffer, command_base, direct_packet + (wide_pixel ? 88 : 56), true)))
                     throw std::runtime_error("invalid_pixel_payload");
                 if (!direct_packet || args.rsi != direct_packet || args.rdi != call.output ||
                     args.rbp != args.rsp + 72 || stack_word(engine, args.rsp + 8) != direct_packet)
                     throw std::runtime_error("invalid_payload_caller");
-                return agc_payload(engine, args, direct_offset);
+                return wide_pixel ? agc_payload<20>(engine, args, direct_offset)
+                                  : agc_payload(engine, args, direct_offset);
             })) return event;
             direct_packet = 0;
             direct_offset = 0;
             direct_outer = 0;
+            direct_sp = 0;
+            wide_pixel = false;
             break;
         case Service::prim:
         case Service::interpolant: {
