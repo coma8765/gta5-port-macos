@@ -39,6 +39,27 @@ auto barrier() {
     return CommandReducer{}.reduce_ordered({words, {}}, 0x1000);
 }
 
+void test_label_alias() {
+    const auto events = barrier();
+    std::array<uint8_t, 4> bytes{};
+    for (Address start : {0x1015, 0x1018, 0x101b, 0x1014, 0x101c}) {
+        Snapshot ranges[]{{start, bytes}};
+        ResourceVersions versions(ranges);
+        for (const auto& item : events) {
+            const auto& event = std::get<SyncEvent>(item);
+            if (event.kind == SyncOp::write_data && start > 0x1014 && start < 0x101c) {
+                reject([&]{ versions.apply(event); }, "sync_label_alias");
+                reject([&]{ versions.apply(event); }, "sync_label_alias");
+                reject([&]{ versions.finish(); }, "incomplete_sync");
+                break;
+            }
+            versions.apply(event);
+        }
+        if (start == 0x1014 || start == 0x101c) versions.finish();
+        check(std::ranges::equal(versions.readback(start, 4).bytes(), bytes));
+    }
+}
+
 void test_subranges() {
     std::array<uint8_t, 8> bytes{1,2,3,4,5,6,7,8};
     Snapshot resources[]{{base, bytes}};
@@ -156,6 +177,7 @@ void test_acquire_coverage() {
 }
 
 int main() try {
+    test_label_alias();
     test_subranges();
     test_generation();
     test_bounds();

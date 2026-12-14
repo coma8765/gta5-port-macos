@@ -205,6 +205,16 @@ public:
     }
 
     void apply(const SyncEvent& event) {
+        // Scratch label writes live in SyncState. A second backing store
+        // for any of those four bytes would retain a stale value. Mapping
+        // changes are forbidden until the matching acquire completes.
+        if (event.kind == SyncOp::write_data) {
+            for (const auto& [base, a] : allocations) {
+                if (base <= event.address ? event.address - base < a.bytes.size()
+                                          : base - event.address < sizeof(Word))
+                    throw Error{"sync_label_alias", event.offset, event.address, sizeof(Word)};
+            }
+        }
         // The range acquire only covers the scratch label. Only the subsequent
         // global acquire publishes released resource bytes within its range.
         if (event.kind == SyncOp::acquire_global) {
