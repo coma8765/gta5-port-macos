@@ -451,13 +451,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     Service compute_next = Service::sh_upload;
     uint32_t compute_records{};
     uint64_t compute_parent{}, compute_cursor{};
-    uint64_t first_primitive{}, primitive_destination{}, sync_end{};
+    uint64_t previous_primitive{}, primitive_destination{}, sync_end{};
     uint64_t direct_packet{}, direct_outer{}, direct_sp{};
     bool wide_pixel{};
     uint32_t direct_offset{};
     const MainCall::SurfacePass* surface_pass{};
     const MainCall::SurfacePass* next_pass{};
-    bool line_setup_complete{}, restored_sync_complete{};
+    bool line_setup_complete{}, restored_sync_complete{}, following_primitive{};
     auto active_context = [&]() -> const PostDrawContext* {
         if (surface_pass == &main.post_pass) return &main.post_draw;
         if (surface_pass == &main.stream_pass) return &main.after_stream;
@@ -687,9 +687,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     lookup != main.launch_calls.end() || copy->rsp != event.exit.state.rsp ||
                     !valid_command_buffer(engine, command_buffer, command_base, primitive_destination + 56, true) ||
                     !valid_primitive_copy(engine, event.exit.state, main.topology_bias, main.nested_surface.storage,
-                                          command_buffer, first_primitive, primitive_destination)) return event;
+                                          command_buffer, previous_primitive, primitive_destination, following_primitive)) return event;
                 next = *copy;
-                next->source = first_primitive + 8;
+                next->source = previous_primitive + 8;
                 next->output = primitive_destination + 8;
             } else if (const auto& views = main.stream_views; views && views_cursor && ret == views->return_pc) {
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
@@ -1021,7 +1021,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 views_cursor = tail_cursor;
                 tail_cursor = 0;
             }
-            if (primitive_destination) tail_cursor = primitive_destination + 56;
+            if (primitive_destination) {
+                // Later updates clone the last completed SH payload. A
+                // reservation alone does not make it a reusable source.
+                previous_primitive = primitive_destination;
+                tail_cursor = primitive_destination + 56;
+            }
             primitive_destination = 0;
             returned_copy = true;
             break;
@@ -1862,7 +1867,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         args.rbp != args.rsp + 24 || stack_word(engine, args.rbp) != args.rsp + 0x68 ||
                         (ps ? !valid_pixel_frame(engine, args.rsp, call.length) :
                               (wide_pixel || surface_pass || context.capacity == 512 ||
-                               !valid_primitive_frame(engine, args.rsp, call.length))) ||
+                               !valid_primitive_frame(engine, args.rsp, call.length, following_primitive))) ||
                         !valid_command_buffer(engine, command_buffer, command_base, 0))
                         throw std::runtime_error("invalid_pixel_reservation");
                     direct_outer = stack_word(engine, args.rsp + (ps ? 176 : 160));
@@ -1891,7 +1896,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!frame_step && (!update_active || !direct_outer || call.source != command_buffer ||
                     args.rsp < 32 || args.rsp - 32 != direct_sp ||
                     (direct_offset == 0x8c ?
-                        (surface_pass || !valid_primitive_frame(engine, direct_sp, call.length) ||
+                        (surface_pass || !valid_primitive_frame(engine, direct_sp, call.length, following_primitive) ||
                          stack_word(engine, direct_sp + 160) != direct_outer) :
                         !valid_pixel_frame(engine, direct_sp, call.length, direct_outer)) ||
                     !valid_command_buffer(engine, command_buffer, command_base, direct_packet + (wide_pixel ? 88 : 56), true)))
@@ -1906,7 +1911,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return agc_payload(engine, args, direct_offset);
             })) return event;
             if (direct_offset == 0x8c) {
-                if (frame_step) first_primitive = direct_packet;
+                if (frame_step) previous_primitive = direct_packet;
                 else primitive_destination = direct_packet;
             }
             direct_packet = 0;
@@ -2343,6 +2348,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (prim_step && ++prim_index == prim_group->size()) {
                 if (surface_pass == &main.stream_pass && prim_group == &main.topology_update)
                     line_setup_complete = true;
+                if (surface_pass == &main.following_pass && prim_group == &main.topology_update) {
+                    following_primitive = true;
+                    surface_pass = nullptr;
+                }
                 prim_group = nullptr;
                 prim_index = 0;
                 prim_pair = 0;

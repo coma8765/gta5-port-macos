@@ -140,6 +140,29 @@ inline void test_agc_topology() {
         engine->write(key, byte);
     }
 
+    // The next synchronized state uses the same triangle mode but its
+    // own state and selector slot. A matching mode is insufficient.
+    constexpr runtime::PostDrawContext following{sp + 0x120, bias + 0x2623c8, state + 12288, 0x24};
+    store(sp + 0x1c0, following.state);
+    store(sp + 0x1f4, following.selector);
+    store(sp + 0x210, following.resume);
+    store(state + 0xdc8, 0u);
+    store(state + 0xdd0, following.state);
+    if (!selected(following) || selected(restore) || selected(second) || after())
+        throw std::runtime_error("following topology rejected");
+    for (auto address : {sp + 0x1b0, sp + 0x1c0, sp + 0x1f4, sp + 0x210, state + 0xdc8,
+                         state + 0xdd0, sp + 0x258, dcb + 0x41c}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        store(address, uint8_t(byte[0] ^ 1));
+        if (selected(following)) throw std::runtime_error("changed following topology accepted");
+        engine->write(address, byte);
+    }
+    auto crossed = following;
+    crossed.resume = restore.resume;
+    store(sp + 0x210, crossed.resume);
+    if (selected(crossed)) throw std::runtime_error("wrong following topology profile accepted");
+
     // The nested selector returns to the shorter target-setting frame.
     constexpr runtime::NestedSurface surface{sp + 0x110, bias + 0x261d85, bias + 0x262322,
                                               0x200000, state};
