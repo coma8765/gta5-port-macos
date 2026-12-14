@@ -2,6 +2,7 @@
 
 #include "ps5/cpu.hpp"
 #include "ps5/loader.hpp"
+#include "runtime/agc_pair.hpp"
 #include "runtime/agc_viewport.hpp"
 #include <functional>
 
@@ -119,6 +120,7 @@ struct MainCall {
     uint64_t context_return{};
     // Matched state callback and the following surface bind.
     NestedSurface nested_surface{};
+    NestedContext nested_context{};
     struct SurfacePass { uint64_t state_return, surface_return; };
     std::vector<SurfacePass> surface_passes{};
     std::vector<PlatformCall> embedded_shaders{};
