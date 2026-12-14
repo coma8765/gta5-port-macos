@@ -14,7 +14,7 @@ struct RasterState {
 
 // Reject invalid encoder arguments even when called with a hand-built state.
 inline void validate_raster(const RasterState& r, Word width, Word height, std::size_t offset) {
-    if (r.vertex_count != 3 && r.vertex_count != 6)
+    if (!ordered_draw_count(r.vertex_count))
         throw Error{"unsupported_draw", offset};
     if (!width || !height || width > 16384 || height > 16384 ||
         !std::isfinite(r.x) || !std::isfinite(r.y) ||
@@ -31,7 +31,7 @@ inline void validate_raster(const RasterState& r, Word width, Word height, std::
 // and VGT_PRIMITIVE_TYPE. Register offsets are absolute dword indices.
 // One viewport, one scissor, fixed depth range [0,1], triangle list, MRT0.
 inline RasterState resolve_raster(const CommandEvent& draw, Word width, Word height) {
-    if (draw.kind != CommandKind::draw || (draw.count != 3 && draw.count != 6))
+    if (draw.kind != CommandKind::draw || !ordered_draw_count(draw.count))
         throw Error{"unsupported_draw", draw.offset};
     if (draw.require(0xc242) != 4) throw Error{"unsupported_topology", draw.offset};
 

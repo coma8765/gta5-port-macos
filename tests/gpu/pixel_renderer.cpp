@@ -53,6 +53,18 @@ static int guest_attributes(std::span<const Word> pixel, const ImageView& textur
 
     if (int rc = render(1)) return rc;
     check(out == expected, "typed rectangle differs from XYUV");
+    // Draw the same rectangle once after eighteen degenerate vertices.
+    // Only the upload size changes, so the existing pipeline must be reused.
+    auto stream = six;
+    stream.vertex_count = 24;
+    std::array<Record, 24> batch;
+    batch.fill(tl);
+    std::ranges::copy(records, batch.end() - 6);
+    auto upload = std::bit_cast<std::array<uint8_t, 480>>(batch);
+    if (int rc = renderer.draw(pixel, texture, target, stream, out, typed, upload)) return rc;
+    check(out == expected && renderer.translations() == 1 && renderer.pipelines() == 1,
+          "streamed draw lost last records or rebuilt pipeline");
+
     // UNORM8 values immediately below and above the nearest-sample boundary.
     for (auto& record : records) record.rgba = {127,128,128,127};
     if (int rc = render(1)) return rc;
@@ -87,6 +99,10 @@ static int guest_attributes(std::span<const Word> pixel, const ImageView& textur
         throw std::runtime_error("accepted invalid attribute stream");
     };
     const auto data = packed();
+    reject(24, typed, std::span(upload).first(479), "resource");
+    reject(24, typed, std::array<uint8_t, 481>{}, "resource");
+    reject(24, xyuv, std::array<uint8_t, 384>{}, "resource");
+    reject(6, typed, upload, "resource");
     reject(6, typed, std::span(data).first(119), "resource");
     reject(6, typed, std::array<uint8_t, 121>{}, "resource");
     reject(6, typed, rectangle, "resource");
@@ -159,6 +175,7 @@ static int guest_triangle(std::span<const Word> pixel, const ImageView& texture,
         throw std::runtime_error("accepted invalid vertex count or extent");
     };
     invalid(6, {}, {});
+    invalid(24, {}, {});
     invalid(6, vertex, bytes);
     invalid(6, vertex, std::span(rectangle).first(95));
     invalid(3, vertex, rectangle);

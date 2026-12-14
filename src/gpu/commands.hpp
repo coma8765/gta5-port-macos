@@ -44,6 +44,11 @@ std::vector<Packet> inspect(Submission input, RegisterTables tables = RegisterTa
 // Generated draw and 1D dispatch boundaries. The consumer decides which
 // register values are required by its shader and resource layout.
 enum class CommandKind { draw, dispatch };
+
+inline constexpr Word streamed_vertices = 24;
+inline constexpr bool ordered_draw_count(Word count) {
+    return count == 3 || count == 6 || count == streamed_vertices;
+}
 struct RegisterFile;
 struct CommandEvent {
     CommandKind kind;

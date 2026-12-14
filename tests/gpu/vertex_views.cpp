@@ -57,6 +57,31 @@ void test_records(Address base) {
         reject([&]{ opaque.xyuv(half); }, "unsupported_vertex_control");
 }
 
+void test_stream() {
+    constexpr Address base = 0x1234fffffff0;
+    auto words = descriptors(base);
+    words[2] = words[6] = 76800;
+    words[3] = 0x0004dfac;
+    words[7] = 0x00038fac;
+    auto raw = std::bit_cast<std::array<uint8_t, 32>>(words);
+    std::array<uint8_t, 800> vertices{};
+    Snapshot resources[]{{base, vertices}, {table, raw}};
+    auto read = [&]{ return resolve_vertex_attributes(words, resources, 24); };
+    const auto view = read();
+    if (view.address != base || view.stride != 32 || view.records != 24 ||
+        view.bytes.size() != 768 || view.bytes.data() != vertices.data())
+        throw std::runtime_error("stream capacity escaped active range");
+    reject([&]{ resolve_vertex_views(table, resources); }, "invalid_vertex_shape");
+    reject([&]{ resolve_vertex_attributes(words, resources, 76800); }, "invalid_vertex_shape");
+    resources[0].data = std::span(vertices).first(767);
+    reject(read, "missing_range");
+    resources[0].data = std::span(vertices).first(768);
+    words[0] = 0xfffffd00;
+    words[4] = 0xfffffd10;
+    words[1] = words[5] = 0x0020ffff;
+    reject(read, "buffer_overflow");
+}
+
 void test_attributes() {
     constexpr Address base = 0xabba00000010;
     auto words = descriptors(base);
@@ -157,4 +182,5 @@ int main() {
     test_records((Address{1} << 48) - 192);
     test_bounds();
     test_attributes();
+    test_stream();
 }

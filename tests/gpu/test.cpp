@@ -195,7 +195,13 @@ void test_draw_counts() {
     words[5] = 1;
     rejects(ordered, "unsupported_draw", 3);
     words[5] = 2;
-    for (Word count : {0u, 1u, 2u, 4u, 5u, 7u, 9u, UINT32_MAX}) {
+    words[4] = 24;
+    check(std::get<CommandEvent>(ordered().back()).count == 24);
+    rejects([&]{ queue.reduce({words, {}}); }, "unsupported_draw", 3);
+    words[5] = 1;
+    rejects(ordered, "unsupported_draw", 3);
+    words[5] = 2;
+    for (Word count : {0u, 1u, 2u, 4u, 5u, 7u, 9u, 23u, 25u, 76800u, UINT32_MAX}) {
         words[4] = count;
         rejects(ordered, "unsupported_draw", 3);
     }

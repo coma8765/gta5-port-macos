@@ -134,7 +134,9 @@ int PixelRenderer::draw(std::span<const Word> code, const ImageView& texture,
     const bool typed = is_attribute(vertex);
     const auto record_size = typed ? AttributeProgram::record_bytes : VertexFetch::words * sizeof(Word);
     const auto bytes = vertex.empty() ? 0 : state.vertex_count * record_size;
-    if ((typed && state.vertex_count != 6) || vertices.size() != bytes)
+    const bool valid_count = typed ? state.vertex_count == 6 || state.vertex_count == streamed_vertices
+                                   : state.vertex_count == 3 || state.vertex_count == 6;
+    if (!valid_count || vertices.size() != bytes)
         throw Error{"invalid_vertex_buffer", 0, 0, vertices.size(), "resource"};
     validate(texture);
     validate(target);
