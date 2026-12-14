@@ -634,6 +634,11 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     updates.push_back(site);
                                 }
                                 startup.main_call->viewport_template = image.bias + 0x226f210;
+                                const auto reserve_sp = main_sp - 0x5c8;
+                                updates.push_back({Service::pixel_direct, user_trap + 180, image.bias + 0x22db2,
+                                                   reserve_sp, dcb, image.bias + 0x24793, image.bias, image.bias + 0x23010});
+                                updates.push_back({Service::payload, user_trap + 182, image.bias + 0x247a0,
+                                                   reserve_sp + 32, reserve_sp + 48, dcb, image.bias, image.bias + 0x27e00});
                                 const auto pair_sp = main_sp - 0x588;
                                 startup.main_call->context_return = image.bias + 0x261637;
                                 startup.main_call->context_pairs = {

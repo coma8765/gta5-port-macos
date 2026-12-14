@@ -8,6 +8,7 @@
 #include "runtime/agc_viewport.hpp"
 #include "runtime/agc_pair.hpp"
 #include "runtime/agc_rebind.hpp"
+#include "runtime/agc_pixel_frame.hpp"
 #include "runtime/agc_acquire.hpp"
 #include "runtime/agc_scratch.hpp"
 #include "runtime/agc_patch.hpp"
@@ -425,7 +426,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     Service compute_next = Service::sh_upload;
     uint32_t compute_records{};
     uint64_t compute_parent{}, compute_cursor{};
-    uint64_t direct_packet{};
+    uint64_t direct_packet{}, direct_outer{};
     uint32_t direct_offset{};
     PixelRebind rebind;
     ShaderBind primitive_bind{2}, pixel_bind{1};
@@ -771,6 +772,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         const auto& call = next ? *next : *site++;
         if (compute_next != Service::sh_upload && compute_next != call.service) return event;
         if (rebind.pending() && !rebind_step) return event;
+        if (direct_outer && (frame_step || call.service != Service::payload)) return event;
 
         if (!returned_user_service) throw std::runtime_error("invalid_platform_setup");
         auto run = [&](auto matches, auto invoke) {
@@ -1585,7 +1587,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     stack_word(engine, frame - 0xa8) != args.rdi || stack_word(engine, frame) != frame + 0x70 ||
                     (parent != call.source && parent != call.length) || stack_word(engine, frame + 0x78) != call.parent_return)
                     throw std::runtime_error("invalid_compute_caller");
-                if (!valid_compute_buffer(engine, command_buffer, command_base, compute_cursor) ||
+                if (!valid_command_buffer(engine, command_buffer, command_base, compute_cursor) ||
                     (!upload_data && parent != compute_parent))
                     throw std::runtime_error("invalid_compute_buffer");
                 const auto& program = main.embedded_shaders[1];
@@ -1627,12 +1629,20 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         }
         case Service::sh_direct:
         case Service::pixel_direct:
-            if (!frame_step || !run(sh_direct_binding, [&](const auto& args) {
+            if (!run(sh_direct_binding, [&](const auto& args) {
                 const bool ps = call.service == Service::pixel_direct;
+                if (!frame_step) {
+                    if (!update_active || !ps || direct_packet || args.rdi != command_buffer ||
+                        args.r8 || args.r9 != 12 || args.rbp != args.rsp + 24 || stack_word(engine, args.rbp) != args.rsp + 0x68 ||
+                        !valid_pixel_frame(engine, args.rsp, call.length) ||
+                        !valid_command_buffer(engine, command_buffer, command_base, 0))
+                        throw std::runtime_error("invalid_pixel_reservation");
+                    direct_outer = stack_word(engine, args.rsp + 176);
+                }
                 if (!agc.initialized() || args.rdi != call.output || args.rbp != args.rsp + 24 ||
                     args.rsi != (ps ? 12 : 0x8c) ||
                     stack_word(engine, args.rsp + 32) != call.source ||
-                    stack_word(engine, args.rsp + (ps ? 176 : 144)) != call.length)
+                    (frame_step && stack_word(engine, args.rsp + (ps ? 176 : 144)) != call.length))
                     throw std::runtime_error("invalid_direct_register_caller");
                 direct_packet = agc_sh_direct(engine, args);
                 direct_offset = uint32_t(args.rsi);
@@ -1640,7 +1650,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         case Service::payload:
-            if (!frame_step || !run(payload_binding, [&](const auto& args) {
+            if (!run(payload_binding, [&](const auto& args) {
+                if (!frame_step && (!update_active || !direct_outer || call.source != command_buffer ||
+                    !valid_pixel_frame(engine, args.rsp - 32, call.length, direct_outer) ||
+                    !valid_command_buffer(engine, command_buffer, command_base, direct_packet + 56, true)))
+                    throw std::runtime_error("invalid_pixel_payload");
                 if (!direct_packet || args.rsi != direct_packet || args.rdi != call.output ||
                     args.rbp != args.rsp + 72 || stack_word(engine, args.rsp + 8) != direct_packet)
                     throw std::runtime_error("invalid_payload_caller");
@@ -1648,6 +1662,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             direct_packet = 0;
             direct_offset = 0;
+            direct_outer = 0;
             break;
         case Service::prim:
         case Service::interpolant: {
