@@ -63,10 +63,10 @@ struct PlatformCall {
         }
     };
     std::optional<Callers> callers{};
+    bool surface_sync{};
     uint64_t parent_return{};
     uint32_t embedded_header_bytes{}, embedded_code_bytes{};
     uint8_t embedded_type{};
-    bool surface_sync{};
 };
 struct TextureSites {
     PlatformCall allocate, label, map, clear, copy, release;
