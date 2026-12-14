@@ -2717,10 +2717,10 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
     if (continue_libc) {
-        require(result.verified_releases == 1 && result.continued_libc_calls == 1 &&
-                result.allocation == direct::recycled && result.reason == "service_boundary" &&
-                result.exit.trap_pc == direct::realloc_pc && result.return_pc == 0x804a55,
-                "expected checked release, resumed malloc and unsupported realloc");
+        require(result.verified_releases == 1 && result.continued_libc_calls == 2 &&
+                result.allocation == direct::replacement && result.reason == "service_boundary" &&
+                result.exit.trap_pc == fill_pc && result.return_pc == 0x804ab5,
+                "expected checked release, resumed malloc, fresh realloc and unsupported fill");
         return result.dispatches;
     }
     require(!result.verified_releases && !result.continued_libc_calls, "unexpected continuation");

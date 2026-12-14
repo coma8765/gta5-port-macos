@@ -80,6 +80,14 @@ void libc_calls() {
     r.rdi = 32;
     check(resolve("gQX+4GDQjpM#D#E").value().service == Service::allocate, "malloc");
     check(!resolve("gQX+4GDQjpM#D#E", true), "deferred malloc");
+    r.rdi = 0;
+    r.rsi = 565107;
+    auto fresh = resolve("Y7aJ1uydPMo#D#E");
+    check(fresh && fresh->service == Service::reallocate && fresh->length == 565107, "fresh realloc");
+    r.rsi = 0;
+    check(!resolve("Y7aJ1uydPMo#D#E"), "zero realloc");
+    r.rsi = services::Heap::capacity + 1;
+    check(!resolve("Y7aJ1uydPMo#D#E"), "oversized realloc");
     r.rdi = temporary;
     r.rsi = 0x810000 - 32;
     r.rdx = 32;
@@ -95,6 +103,8 @@ void libc_calls() {
     check(resolve("tIhsqj0qsFE#D#E").value().service == Service::deallocate, "free");
     heap.free(temporary);
     check(!resolve("tIhsqj0qsFE#D#E"), "stale allocation");
+    r.rsi = 16;
+    check(!resolve("Y7aJ1uydPMo#D#E"), "stale realloc");
     r.rdi = reserved;
     check(!resolve("tIhsqj0qsFE#D#E"), "persistent allocation");
 }

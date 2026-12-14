@@ -17,6 +17,9 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
         return std::nullopt;
     if (services::malloc_binding(binding, pc) && r.rdi && r.rdi <= services::Heap::capacity)
         return PlatformCall{Service::allocate, pc, ret, r.rsp, 0, 0, r.rdi};
+    // The decoder requests fresh storage. No non-null resize is qualified here.
+    if (services::realloc_binding(binding, pc) && !r.rdi && r.rsi && r.rsi <= services::Heap::capacity)
+        return PlatformCall{Service::reallocate, pc, ret, r.rsp, 0, 0, r.rsi};
     // Heap::free checks the exact allocation base before releasing it.
     if (services::free_binding(binding, pc) &&
         (!r.rdi || (r.rdi >= ranges.temporary_begin && heap.contains(r.rdi, 1))))
