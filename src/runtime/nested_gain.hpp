@@ -6,7 +6,7 @@
 
 namespace ps5::runtime {
 // Other gain callers share this import. Only the profiled nested caller
-// may select a configured sampler through this stack layout.
+// may select a voice through its corresponding stack layout.
 inline bool matches_nested_gain(const PlatformCall& site, const cpu::Exit& exit, uint64_t ret,
                                 cpu::GuestMemory& memory, auto ready) {
     const auto& r = exit.state;

@@ -479,6 +479,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                      application_storage + 0x75448, inner_frame + 300, 36},
                                     {Service::bulk_zero, service_base + 2, image.bias + 0x1186b3, inner_frame - 440,
                                      application_storage + 691648, 0, 1700688}};
+                                for (const auto& copy : state_copy_sites(image.bias, inner_frame))
+                                    startup.main_call->launch_calls.push_back(copy);
                                 if (services::vorbis_available()) {
                                     // The one-shot caller obtains the complete interleaved stream,
                                     // queries the error and closes the decoder without another read.
@@ -566,6 +568,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     user_trap + 30, image.bias + 0x184be, inner_frame - 136,
                                     inner_frame - 104, image.bias + 0x1794a, 1};
                                 startup.main_call->nested_gain = nested_gain_site(image.bias, inner_frame);
+                                startup.main_call->nested_mixer = nested_mixer_site(image.bias, inner_frame);
                                 startup.main_call->mixer_gain = PlatformCall{Service::mixer_gain,
                                     user_trap + 30, image.bias + 0x184be, inner_frame - 88,
                                     inner_frame - 56, image.bias + 0x17aef, 1};

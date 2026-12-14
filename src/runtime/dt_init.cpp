@@ -553,6 +553,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                        matches_nested_gain(*main.nested_gain, event.exit, ret, engine.memory(),
                                            [&](uint64_t voice) { return ngs2.sampler_ready(voice); })) {
                 next = *main.nested_gain;
+            } else if (main.nested_mixer && joined_workers == parked.size() &&
+                       matches_nested_gain(*main.nested_mixer, event.exit, ret, engine.memory(),
+                           [](uint64_t voice) {
+                               return voice - services::Ngs2::submixer_id < services::Ngs2::submixer_voices;
+                           })) {
+                next = *main.nested_mixer;
             } else if (main.mixer_gain && joined_workers == parked.size() &&
                        ret == main.mixer_gain->return_pc && event.exit.state.rsp == main.mixer_gain->rsp &&
                        stack_word(engine, main.mixer_gain->rsp + 64) == main.mixer_gain->source) {
@@ -565,6 +571,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                        stack_word(engine, main.gain->rsp + 64) == main.gain->source) {
                 next = *main.gain;
             } else if (lookup != main.launch_calls.end() && ret == lookup->return_pc) {
+                // The ordered parent state copies follow this clear. No
+                // worker may still be outstanding when that sequence starts.
+                if (lookup->service == Service::bulk_zero && joined_workers != parked.size()) return event;
                 launch_step = true;
                 next = *lookup;
             } else {

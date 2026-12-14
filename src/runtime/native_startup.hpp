@@ -91,7 +91,7 @@ struct MainCall {
     std::vector<uint64_t> sampler_depths{};
     uint64_t worker_lock_depth{};
     std::optional<std::array<SampleDecoder, 7>> decoder{};
-    std::optional<PlatformCall> gain{}, post_join_gain{}, nested_gain{}, mixer_gain{}, master_gain{}, pitch{}, join{}, worker_sort{}, stack_sort{}, worker_delete{};
+    std::optional<PlatformCall> gain{}, post_join_gain{}, nested_gain{}, nested_mixer{}, mixer_gain{}, master_gain{}, pitch{}, join{}, worker_sort{}, stack_sort{}, worker_delete{};
     bool (*unsigned_comparator)(cpu::Engine&, uint64_t, uint64_t, bool){};
 };
 inline uint64_t first_decoder_entry(const SampleDecoder& decoder) { return decoder.entry; }

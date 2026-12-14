@@ -40,10 +40,26 @@ inline PlatformCall decoder_fill_run(uint64_t bias, uint64_t frame) {
             frame - 8768, 15, 318, 138};
 }
 
+inline std::array<PlatformCall, 2> state_copy_sites(uint64_t bias, uint64_t frame) {
+    // The guest builds the record in the parent stack frame after the joins.
+    return {{
+        {Service::copy, user_trap + 10, bias + 0x119fe9, frame - 35336,
+         application_storage + 603752, frame - 35072, 35158},
+        {Service::copy, user_trap + 10, bias + 0x11a83e, frame - 195144,
+         application_storage + 1048, frame - 195112, 159760},
+    }};
+}
+
 inline PlatformCall nested_gain_site(uint64_t bias, uint64_t frame) {
     const auto rsp = frame - 0x8aa8;
     return {Service::sampler_gain, user_trap + 30, bias + 0x184be, rsp, rsp + 32,
             bias + 0x1794a, 1};
+}
+
+inline PlatformCall nested_mixer_site(uint64_t bias, uint64_t frame) {
+    const auto rsp = frame - 0x8a68;
+    return {Service::mixer_gain, user_trap + 30, bias + 0x184be, rsp, rsp + 32,
+            bias + 0x17aef, 1};
 }
 
 inline TextureSites texture_sites(uint64_t bias, uint64_t frame) {

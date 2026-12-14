@@ -5,6 +5,7 @@
 #include "runtime/sample_decoder.hpp"
 #include "runtime/decoded_upload.hpp"
 #include "runtime/nested_gain.hpp"
+#include "services/memory.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -547,6 +548,30 @@ void libc_calls() {
     check(!name(), "section name outside image");
 }
 
+void state_copy(const PlatformCall& site) {
+    if (site.return_pc == 0x919fe9)
+        check(site.source == site.rsp + 264 && site.source + site.length == frame + 86 &&
+              site.output == application_storage + 0x93668, "state copy layout");
+    else
+        check(site.return_pc == 0x91a83e && site.source == site.rsp + 32 &&
+              site.source + site.length == frame - 35352 && site.output == application_storage + 1048,
+              "second state copy layout");
+    check(site.service == Service::copy, "state copy service");
+    auto engine = cpu::unicorn();
+    engine->map(frame - 0x30000, 0x31000, 6);
+    engine->map(site.output & ~uint64_t{4095}, 0x29000, 6);
+    std::vector<uint8_t> data(site.length);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i + 1);
+    engine->write(site.source, data);
+    auto& memory = engine->memory();
+    check(services::guest_memcpy(memory, site.output, site.source, site.length) == site.output,
+          "state copy return");
+    std::vector<uint8_t> readback(data.size() + 2);
+    check(memory.read(site.output - 1, readback) == cpu::CopyResult::ok &&
+          !readback.front() && !readback.back() && std::equal(data.begin(), data.end(), readback.begin() + 1),
+          "state copy range");
+}
+
 void nested_gain() {
     constexpr uint64_t bias = 0x800000, rsp = frame - 0x8aa8;
     const auto site = nested_gain_site(bias, frame);
@@ -589,6 +614,21 @@ void nested_gain() {
     put(24, r.rdi);
     put(64, bias + 0x17aef);
     check(!matches(), "accepted mixer caller at nested sampler site");
+    const auto mixer = nested_mixer_site(bias, frame);
+    check(mixer.service == Service::mixer_gain && mixer.rsp == rsp + 64, "nested mixer layout");
+    r.rsp += 64;
+    r.rbp += 64;
+    r.rsi += 64;
+    r.rdi = 0x2002;
+    put(64 + 24, r.rdi);
+    put(64 + 64, bias + 0x17aef);
+    auto mixed = [&] {
+        return matches_nested_gain(mixer, exit, ret, engine->memory(),
+                                   [](uint64_t voice) { return voice == 0x2002; });
+    };
+    check(mixed() && !matches(), "valid nested mixer");
+    put(64 + 64, bias + 0x1794a);
+    check(!mixed(), "accepted sampler caller at nested mixer site");
 }
 
 void voice_return_counts() {
@@ -1043,6 +1083,7 @@ int main(int argc, char** argv) try {
     mapping();
     libc_calls();
     voice_return_counts();
+    for (const auto& site : state_copy_sites(0x800000, frame)) state_copy(site);
     nested_gain();
     continuation();
     shader_upload();
