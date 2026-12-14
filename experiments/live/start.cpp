@@ -602,6 +602,22 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 record_event(0x327e2, 16);
                                 record_event(0x329b1, 46);
                                 record_event(0x329ed, 44);
+                                const auto builder = main_sp - 0x560;
+                                auto scratch = [&](ScratchOp op, uint64_t trap, uint64_t ret, uint64_t depth, uint64_t thunk) {
+                                    PlatformCall site{Service::scratch, trap, image.bias + ret, builder - depth,
+                                                      builder - 0x468, image.bias + 0x22bb0, uint64_t(op),
+                                                      thunk ? image.bias + thunk : 0};
+                                    site.parent_return = image.bias + 0x32a03;
+                                    updates.push_back(site);
+                                };
+                                scratch(ScratchOp::nop, activate(Through::launch, 0x2253088, "LtTouSCZjHM#B#C"),
+                                        0x32bd5, 0x488, 0x23000);
+                                scratch(ScratchOp::write, activate(Through::launch, 0x2252f70, "i1jyy49AjXU#B#C"),
+                                        0x32c04, 0x498, 0x23210);
+                                scratch(ScratchOp::release, activate(Through::launch, 0x2253130, "wr23dPKyWc0#B#C"),
+                                        0x22fec, 0x4f8, 0);
+                                scratch(ScratchOp::wait, activate(Through::launch, 0x2252f68, "VmW0Tdpy420#B#C"),
+                                        0x32c5c, 0x4a8, 0x234b0);
                                 const auto copies = update_copy_sites(image.bias, main_sp);
                                 updates.insert(updates.end(), copies.begin(), copies.end());
                                 startup.main_call->stream_upload = PlatformCall{Service::copy, user_trap + 10,
