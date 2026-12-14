@@ -1245,8 +1245,15 @@ void heap_buffer_copy(cpu::Engine& engine, const MappedBuffers& buffers, const s
           services::guest_memcpy(memory, copy.output, copy.source, copy.length) == dst &&
           memory.read(dst, result) == cpu::CopyResult::ok && result.back() == sentinel.back() &&
           std::equal(data.begin(), data.end(), result.begin()), "checked heap buffer copy");
-    heap.free(slot);
-    check(!select(), "released heap descriptor slot");
+    engine.write(dst, sentinel);
+    for (auto released : {slot, descriptor}) {
+        auto stale = heap;
+        stale.free(released);
+        check(!buffers.copy(site, exit, stale, direct, engine, true),
+              released == slot ? "released heap descriptor slot" : "released heap descriptor");
+        check(memory.read(dst, result) == cpu::CopyResult::ok && result == sentinel,
+              "stale heap update wrote bytes");
+    }
 }
 
 void standalone_mapping(uint64_t variant) {

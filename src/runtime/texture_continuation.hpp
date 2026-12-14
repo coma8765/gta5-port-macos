@@ -37,7 +37,7 @@ public:
                 word(r.rsp + 40) != r.rsp + parent || word(r.rsp + 48) != site.parent_return) return {};
             if (site.options) {
                 if (!heap.contains(r.rsi, r.rdx) || !heap.contains(site.options, 8) ||
-                    word(site.options) != descriptor) return {};
+                    word(site.options) != descriptor || !heap.contains(*descriptor, 8)) return {};
             } else if (site.length != 16 || r.rsi < r.rsp + 56 || r.rsi > r.rsp + parent - 16) return {};
             const auto address = word(*descriptor);
             if (!address || (*address & 0xffffffffffffull) != r.rdi) return {};
