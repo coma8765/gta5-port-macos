@@ -435,7 +435,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     services::Random random;
     uint64_t update_voice{}, update_gain_sp{};
     std::optional<VertexDescriptors> staged_vertices;
-    uint64_t vertex_entry{}, vertex_cursor{};
+    uint64_t vertex_entry{}, vertex_cursor{}, restart_end{};
     PendingUcPair uc_pair;
     PendingContextPair cx_pair;
     RegisterList context{}, shader_list{}, config{};
@@ -1647,6 +1647,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     return agc_draw_auto(engine, args, vertex_cursor);
                 })) return event;
             context.drawn = config.drawn = shader_list.drawn = true;
+            restart_end = vertex_cursor + 12;
             vertex_entry = vertex_cursor = 0;
             staged_vertices.reset();
             break;
@@ -1775,7 +1776,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     stack_word(engine, args.rsp + 32) != call.source ||
                     (frame_step && stack_word(engine, args.rsp + (ps ? 176 : 144)) != call.length))
                     throw std::runtime_error("invalid_direct_register_caller");
+                if (restart_end && config.drawn &&
+                    !valid_command_buffer(engine, command_buffer, command_base, restart_end))
+                    throw std::runtime_error("changed_restart_cursor");
                 direct_packet = wide_pixel ? agc_pixel_reserve(engine, args) : agc_sh_direct(engine, args);
+                if (restart_end && config.drawn) restart_end = direct_packet + (wide_pixel ? 88 : 56);
                 direct_offset = uint32_t(args.rsi);
                 return direct_packet;
             })) return event;
@@ -1951,8 +1956,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (call.service == Service::cx_indirect || call.service == Service::sh_indirect ||
                 call.service == Service::uc_indirect) {
                 if (!run(cx ? cx_indirect_binding : uc ? uc_indirect_binding : sh_indirect_binding, [&](const auto& args) {
-                    if (restart && args.rdi == dcb)
-                        return (cx ? context : uc ? config : shader_list).restart(engine, args, header);
+                    if (restart && args.rdi == dcb) {
+                        const auto start = (cx ? context : uc ? config : shader_list).restart(
+                            engine, args, header, restart_end);
+                        restart_end = start + sizeof(indirect::Packet);
+                        return start;
+                    }
                     if (restart || args.rdi != dcb || args.rsi != 8 || args.rdx)
                         throw std::runtime_error("invalid_register_placeholder");
                     table = count = pending = 0;
