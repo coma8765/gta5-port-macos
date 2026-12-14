@@ -1,5 +1,6 @@
 #pragma once
 #include "ps5/cpu.hpp"
+#include "runtime/agc_pair.hpp"
 #include "services/libc_binding.hpp"
 
 #include <array>
@@ -39,5 +40,15 @@ inline uint64_t agc_payload(cpu::Engine& engine, const cpu::Registers& args, uin
         memory.write(out, address) != cpu::CopyResult::ok)
         throw std::runtime_error("invalid_agc_payload_output");
     return 0;
+}
+
+inline uint64_t nested_pixel_payload(cpu::Engine& engine, const cpu::Registers& args, uint32_t offset,
+                                     uint64_t sp, const NestedContext& context, const NestedSurface& surface,
+                                     uint64_t dcb, auto word) {
+    // The guest ran between reservation and lookup. Recheck the
+    // selector before publishing the pointer into the guest stack.
+    if (sp > UINT64_MAX - 0x40 || !context.matches(sp + 0x40, surface, dcb, word))
+        throw std::runtime_error("invalid_pixel_owner");
+    return agc_payload<20>(engine, args, offset);
 }
 }
