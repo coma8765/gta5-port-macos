@@ -33,6 +33,11 @@ inline constexpr uint64_t texture_size = 28 * 65536;
 
 inline bool verify_texture_release(cpu::Engine&, uint64_t pointer, uint64_t size);
 
+inline PlatformCall allocator_site(uint64_t bias, uint64_t rsp, uint64_t size) {
+    return {Service::callback_allocate, allocation_trap, bias + 0x100d60, rsp,
+            bias + 0x2d77938, bias + 0x2272580, size, bias + 0x2252620};
+}
+
 inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t bias,
                     uint64_t frame, auto activate) {
     const auto save = bias + 0x2d77670;
@@ -347,8 +352,7 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
             reset_index(second_table);
         }
         if (through >= Through::callback_allocation)
-            calls.push_back({Service::callback_allocate, allocation_trap, bias + 0x100d60, frame + 72,
-                             bias + 0x2d77938, bias + 0x2272580, 4634048, bias + 0x2252620});
+            calls.push_back(allocator_site(bias, frame + 72, 4634048));
         if (through >= Through::application_storage)
             calls.push_back({Service::bulk_zero, service_base + 2, bias + 0x15f573, frame + 104,
                              application_storage, 0, 4634048});

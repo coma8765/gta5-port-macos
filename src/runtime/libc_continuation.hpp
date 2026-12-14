@@ -5,7 +5,7 @@
 
 namespace ps5::runtime {
 // Select an existing handler while stopped at a live guest trap. The caller
-// still verifies the immutable CALL/PLT, slot, stub, stack and actual RET.
+// still verifies the direct PLT or pinned allocator load chain, slot, stub and RET.
 inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges,
                                                 const services::Heap& heap,
                                                 const loader::Binding& binding,
@@ -15,6 +15,13 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
     if (exit.reason != cpu::Reason::service || !pc || r.rip != pc + 1 ||
         r.rsp < ranges.stack_begin || r.rsp >= ranges.stack_end || (r.rsp & 15) != 8)
         return std::nullopt;
+    if (const auto& site = ranges.allocator; site && site->return_pc == ret) {
+        if (site->service != Service::callback_allocate || site->trap_pc != pc ||
+            !services::malloc_binding(binding, pc) || r.rax != pc || r.rsp != site->rsp ||
+            r.rdi != site->length || !r.rdi || r.rdi > services::Heap::capacity)
+            return std::nullopt;
+        return site;
+    }
     if (services::malloc_binding(binding, pc) && r.rdi && r.rdi <= services::Heap::capacity)
         return PlatformCall{Service::allocate, pc, ret, r.rsp, 0, 0, r.rdi};
     // The decoder requests fresh storage. No non-null resize is qualified here.
