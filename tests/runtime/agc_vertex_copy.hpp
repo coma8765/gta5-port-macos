@@ -82,6 +82,17 @@ inline void test_vertex_copy() {
         if (matches(true)) throw std::runtime_error("changed vertex configuration");
         engine->write(address, byte);
     }
+    // The draw CALL overwrites the old source with its return PC.
+    // Only the already published entry can authorize the draw.
+    auto drawing = [&] {
+        return valid_vertex_config(*engine, frame, layout, entry, true, site, surface, dcb, base, staged, true);
+    };
+    put(frame + 0x50, 0x804040ull);
+    if (matches(true) || !drawing()) throw std::runtime_error("wrong draw source lifetime");
+    put(entry, pair + 1);
+    if (drawing()) throw std::runtime_error("draw accepted changed register");
+    put(entry, pair);
+    put(frame + 0x50, pair);
     auto wrong = staged;
     wrong.back() ^= 1;
     if (valid_vertex_config(*engine, frame, layout, entry, true, site, surface, dcb, base, wrong))

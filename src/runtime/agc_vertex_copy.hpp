@@ -42,7 +42,7 @@ using VertexDescriptors = std::array<uint8_t, 32>;
 // and both views must match the descriptor bytes staged for this draw.
 inline bool valid_vertex_config(cpu::Engine& engine, uint64_t sp, uint64_t id, uint64_t dst,
                                 bool copied, const PlatformCall& upload, const NestedSurface& surface,
-                                uint64_t dcb, uint64_t base, const VertexDescriptors& staged) {
+                                uint64_t dcb, uint64_t base, const VertexDescriptors& staged, bool drawing = false) {
     constexpr uint64_t tail = 4 * 1024 * 1024 - 3 * 4096;
     if (!sp || sp > UINT64_MAX - 0x128 || sp + 64 != upload.rsp || !id ||
         !upload.callers || !upload.callers->parent_resume || !surface.storage || !surface.target ||
@@ -68,6 +68,8 @@ inline bool valid_vertex_config(cpu::Engine& engine, uint64_t sp, uint64_t id, u
     std::array<uint8_t, 4> reg{};
     if (memory.read(id, reg) != cpu::CopyResult::ok) return false;
     const uint64_t pair = std::bit_cast<uint32_t>(reg);
-    return pair && word(sp + 0x50) == pair && (!copied || word(dst) == pair);
+    // The draw CALL reuses the old source slot for its return PC. The
+    // committed table entry remains live and must still match the template.
+    return pair && (drawing || word(sp + 0x50) == pair) && (!(copied || drawing) || word(dst) == pair);
 }
 }
