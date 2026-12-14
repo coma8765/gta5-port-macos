@@ -192,6 +192,43 @@ void displacements() {
     check(read(*cpu, to + 19) == pattern(120), "VMOVUPS disp32 load or disp8 store");
 }
 
+void unaligned_double_moves() {
+    auto cpu = program({
+        0x49, 0x89, 0xd7,             // mov %rdx, %r15
+        0x48, 0x89, 0xfb,             // mov %rdi, %rbx
+        0xc4, 0xc1, 0x7d, 0x10, 0x07, // vmovupd (%r15), %ymm0
+        0xc5, 0xfd, 0x11, 0x43, 0x10, // vmovupd %ymm0, 16(%rbx)
+        0xcc,
+    });
+    constexpr auto src = data + 3, dst = data + 101, edge = source + page;
+    const auto bits = std::bit_cast<Ymm>(std::array<uint64_t, 4>{
+        0x7ff0000000000001ull, 0x8000000000000000ull, 0x0123456789abcdefull, 0xfedcba9876543210ull});
+    const auto guard = pattern(73);
+    cpu->write(src, bits);
+    cpu->write(dst, guard);
+    auto thread = cpu->create({.rip = code, .rdi = dst - 16, .rdx = src});
+    auto result = run(*cpu, thread, 3);
+    check(result.reason == Reason::budget && result.state.rip == code + 11 && read(*cpu, dst) == guard,
+          "VMOVUPD stopped after load");
+    cpu->write(src, guard);
+    result = run(*cpu, thread, 1);
+    check(result.reason == Reason::budget && result.state.rip == code + 16 && read(*cpu, dst) == bits,
+          "VMOVUPD lost bits across resume");
+    check(run(*cpu, thread, 1).trap_pc == code + 16, "VMOVUPD skipped INT3");
+
+    cpu->map(source, page, 6);
+    cpu->write(edge - 32, guard);
+    for (bool store : {false, true}) {
+        constexpr auto operand = edge - 17;
+        auto id = cpu->create({.rip = code, .rdi = (store ? operand : dst) - 16, .rdx = store ? src : operand});
+        result = run(*cpu, id);
+        check(result.reason == Reason::fault && result.detail == (store ? "write_unmapped" : "read_unmapped") &&
+              result.state.rip == code + (store ? 11 : 6) && result.fault_address == operand,
+              "VMOVUPD wrong fault or instruction");
+        check(read(*cpu, edge - 32) == guard && read(*cpu, dst) == bits, "partial VMOVUPD transfer");
+    }
+}
+
 void lanes() {
     auto cpu = program({
         0xc5, 0xfe, 0x6f, 0x02,       // vmovdqu (%rdx), %ymm0
@@ -1163,6 +1200,7 @@ int main(int argc, char** argv) try {
     unpack_low();
     interleaved();
     displacements();
+    unaligned_double_moves();
     lanes();
     for (bool store : {true, false}) {
         boundary(store, 6);
