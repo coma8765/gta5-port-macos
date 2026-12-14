@@ -76,9 +76,7 @@ Primitive-state setup, the initial null-PS interpolant mapping and the direct SH
 The guest bound the pixel shader, consumed its semantic mapping and appended three context pairs. It reserved a second SH range, cleared three update records and entered the game callback. A qualified launch returned from the callback sampler block and PLAY commands, reaching __cxa_guard_acquire after 100,156 dispatches. This confirms the callback is running. Audio output and graphics submission remain unverified.
 The guest constructed twelve records under the local static guard and released it. The observed rand helpers use one session-owned sequence. The guest continued through single-precision sine and cosine calls before stopping on a register-form VFMADD213SD at 101,792 dispatches. The source remained unchanged. No submitted command stream or frame was observed.
 
-
-
-
+With the scalar double FMA and register multiply fixes, the qualified private run returned the configured sampler gain and accepted the guest’s two motor bytes on the session pad. All 16 workers joined. The update reached a 36-byte copy from application storage at 101,866 dispatches. The source remained unchanged. All 15 targeted tests and 14 qualification controls passed. GPU submission remains unobserved.
 
 [Graphics #79](https://github.com/coma8765/gta5-port-macos/pull/79) verifies the single-DCB import and its callers in the pinned image. A valid capture requires a live call, intact stack and import slot, and a bounded GPU-readable command range. Generated regressions cover capture and rejection. The static import alone gives no evidence of rendering. Do not treat the synthetic 32×32 display harness as a decoder for tiled guest buffers.
 

@@ -69,7 +69,13 @@ void binding_checks() {
     b.symbol = b.required.identifier = b.selected->identity.identifier = "AbYvTOZ8Pts#B#A";
     check(services::ngs2_voice_run_binding(b, trap));
     check(!services::ngs2_voice_control_binding(b, trap));
+    check(!services::ngs2_voice_get_port_info_binding(b, trap));
+    b.symbol = b.required.identifier = b.selected->identity.identifier = "WCayTgob7-o#G#H";
+    check(services::ngs2_voice_get_port_info_binding(b, trap));
+    check(!services::ngs2_voice_get_port_info_binding(b, trap + 1));
     b.required.module = "libSceAudioOut.prx";
+    check(!services::ngs2_voice_get_port_info_binding(b, trap));
+    b.symbol = b.required.identifier = b.selected->identity.identifier = "AbYvTOZ8Pts#B#A";
     check(!services::ngs2_voice_run_binding(b, trap));
     check(!services::ngs2_voice_control_binding(b, trap));
     check(!services::ngs2_voice_handle_binding(b, trap));
@@ -398,6 +404,25 @@ void create_checks() {
     check(system.sampler_ready(0x10ff) && !Ngs2{}.sampler_ready(0x10ff));
     check(system.pitch(0x10ff) == 1 && system.pitch(0x1000) == 1.5f);
     check(mem.writes == sampler_writes && mem.bytes == before_control);
+
+    auto port_info = [&] { return system.voice_get_port_info(mem, 0x1000, 0, result, 24); };
+    fails("unsupported_ngs2_port_info", [&] { system.voice_get_port_info(mem, 0x1000, 1, result, 24); });
+    fails("unsupported_ngs2_port_info", [&] { system.voice_get_port_info(mem, 0x1000, 0, result, 23); });
+    fails("invalid_ngs2_sampler_sequence", [&] { system.voice_get_port_info(mem, 0x1001, 0, result, 24); });
+    fails("invalid_ngs2_voice", [&] { system.voice_get_port_info(mem, 0x2000, 0, result, 24); });
+    fails("ngs2_buffer_overlap", [&] { system.voice_get_port_info(mem, 0x1000, 0, rack_info, 24); });
+    fails("ngs2_output_unwritable", [&] { system.voice_get_port_info(mem, 0x1000, 0, mem.bytes.size() - 23, 24); });
+    for (auto backing : {rack_info, mix_info}) {
+        mem.bytes[backing + 168] ^= 1;
+        fails("invalid_ngs2_voice_backing", port_info);
+        mem.bytes[backing + 168] ^= 1;
+    }
+    std::fill_n(mem.bytes.data() + result, 25, 0xa5);
+    check(!port_info() && word(result) == 0x3f00000000000000ull &&
+          !word(result + 8) && word(result + 16) == 0x2000);
+    check(!system.voice_get_port_info(mem, 0x10ff, 0, result, 32) &&
+          word(result) == 0x3f80000000000000ull && word(result + 16) == 0x2000);
+    check(mem.bytes[result - 1] == 0xa5 && mem.bytes[result + 24] == 0xa5);
 
     constexpr uint64_t reverb_work = 71300, reverb_info = 71304, reverb_output = result + 80;
     mem.bytes.resize(reverb_work + 199, 0xa5);

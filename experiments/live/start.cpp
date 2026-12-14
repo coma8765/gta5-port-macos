@@ -584,6 +584,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 activate(Through::launch, 0x22531e8, "Q4rRL34CEeE#D#E");
                                 activate(Through::launch, 0x22531e0, "-P6FNMzk2Kc#D#E");
                                 auto& updates = startup.main_call->update_calls;
+                                const auto vibration_sp = main_sp - 0x3f8;
+                                updates.push_back({Service::pad_vibration, activate(Through::launch, 0x22528c8, "yFVnOdGxvZY#M#N"),
+                                                   image.bias + 0x197eb, vibration_sp, vibration_sp + 30});
+                                const auto port_sp = main_sp - 0x428;
+                                updates.push_back({Service::port_info, activate(Through::launch, 0x2252810, "WCayTgob7-o#G#H"),
+                                                   image.bias + 0x179b7, port_sp, port_sp + 40, image.bias + 0x2271ce8});
                                 updates.push_back({Service::random, random, image.bias + 0xfe577,
                                                    guard_sp - 48, guard_sp - 8});
                                 updates.push_back({Service::random, random, image.bias + 0xfe2c2,

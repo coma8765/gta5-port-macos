@@ -1374,6 +1374,24 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return system_status.language(engine.memory(), args.rdi, args.rsi);
             })) return event;
             break;
+        case Service::pad_vibration:
+            if (!update_active || !run(services::pad_set_vibration_binding, [&](const auto& args) {
+                if (!returned_pad || args.rdi != *returned_pad || args.rsi != call.output)
+                    throw std::runtime_error("invalid_platform_call");
+                return pad.set_vibration(engine.memory(), args.rdi, args.rsi);
+            })) return event;
+            break;
+        case Service::port_info:
+            if (!update_active || !run(services::ngs2_voice_get_port_info_binding, [&](const auto& args) {
+                const auto index = stack_word(engine, args.rsp + 32);
+                if (args.rbp != args.rsp + 72 || args.rdx != call.output || args.rcx != 24 ||
+                    index >= services::Ngs2::sampler_voices ||
+                    stack_word(engine, args.rsp + 24) != call.source + 8 * index ||
+                    stack_word(engine, call.source + 8 * index) != args.rdi)
+                    throw std::runtime_error("invalid_sampler_port_caller");
+                return ngs2.voice_get_port_info(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx);
+            })) return event;
+            break;
         case Service::random:
             if (!update_active || !run(services::rand_binding, [&](const auto& args) {
                 if (args.rbp != call.output || !call.output ||

@@ -815,7 +815,9 @@ void voice_return_counts() {
     returned(PlatformCall{Service::pad_read, 0x1006, 0x6000, frame - 56, 0x20000, 0, 1});
     returned(PlatformCall{Service::pad_info, 0x1008, 0x6010, frame - 56, 0x20000 - 28});
     returned(PlatformCall{Service::dialog_update, 0x1010, 0x6020, frame - 8, 0});
-    check(result.continued_platform_calls == 7 && result.continued_libc_calls == 1 && lookup == launch.end(),
+    returned(PlatformCall{Service::port_info, 0x1012, 0x6030, frame - 72, frame - 32});
+    returned(PlatformCall{Service::pad_vibration, 0x1014, 0x6040, frame - 56, frame - 26});
+    check(result.continued_platform_calls == 9 && result.continued_libc_calls == 1 && lookup == launch.end(),
           "clock and pad samples changed the ordered launch sequence");
 }
 
