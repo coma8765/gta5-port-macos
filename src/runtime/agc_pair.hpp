@@ -1,10 +1,56 @@
 #pragma once
 #include "ps5/cpu.hpp"
+#include "runtime/agc_indirect.hpp"
+#include "runtime/agc_viewport.hpp"
 
 #include <array>
 #include <span>
 
 namespace ps5::runtime {
+// Both context wrappers can reuse the same stack record. Match the
+// producer and the exact copied bytes before publishing a new list count.
+class PendingContextPair {
+    uint64_t frame{}, wrapper{}, source{}, pair{};
+public:
+    bool pending() const { return frame != 0; }
+
+    void copied(uint64_t sp, uint64_t caller, uint64_t address, uint64_t word) {
+        if (pending() || !sp || !caller || !address) throw std::runtime_error("invalid_context_copy");
+        frame = sp;
+        wrapper = caller;
+        source = address;
+        pair = word;
+    }
+
+    uint64_t add(cpu::Engine& engine, const cpu::Registers& args, uint64_t caller,
+                 uint64_t address, uint64_t word) {
+        if (!pending() || args.rsp != frame || caller != wrapper || address != source ||
+            word != pair || args.rsi != 1) throw std::runtime_error("invalid_context_add");
+        const auto result = agc_cx_add(engine, args);
+        *this = {};
+        return result;
+    }
+};
+
+struct NestedContext {
+    uint64_t sp{}, resume{}, state{};
+
+    bool matches(uint64_t frame, const NestedSurface& surface, uint64_t dcb, auto word) const {
+        // The nested selector uses a fixed state record, after the
+        // surface upload. Both callers retain the same storage and target.
+        constexpr uint64_t slot = 0x948 + 0x25 * 32 + 8;
+        return sp >= 16 && frame == sp && sp <= UINT64_MAX - 0x188 &&
+               surface.sp && surface.sp == sp - 16 && surface.storage && surface.target &&
+               surface.storage <= UINT64_MAX - slot - 7 && word(surface.storage + slot) == state &&
+               surface.parent_resume && resume && state && state <= UINT64_MAX - 15 && dcb &&
+               word(sp + 0x90) == dcb && word(sp + 0xa0) == state &&
+               uint32_t(word(sp + 0xd4)) == 0x25 && word(sp + 0xd8) == surface.storage &&
+               word(sp + 0xe8) == sp + 0x118 && word(sp + 0xf0) == resume &&
+               word(sp + 0x100) == surface.target && word(sp + 0x108) == surface.storage &&
+               word(sp + 0x118) == sp + 0x188 && word(sp + 0x120) == surface.parent_resume;
+    }
+};
+
 // The guest combines a template register ID with either a full dword
 // or a zero-extended byte. Recheck both inputs when committing the copy.
 inline bool valid_context_pair(cpu::Engine& engine, uint64_t template_address, uint64_t value_address,

@@ -426,6 +426,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t update_voice{}, update_gain_sp{};
     struct RegisterList { uint64_t packet{}, table{}, count{}, pending{}; };
     PendingUcPair uc_pair;
+    PendingContextPair cx_pair;
     RegisterList context{}, shader_list{}, config{};
     SyncBuilder sync_builder;
     uint64_t scratch_ready{}, relocated{}, acquire_label{};
@@ -815,6 +816,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (prim_index && !prim_step) return event;
         if (update_active && config.pending && call.service != Service::uc_add) return event;
         if (acquire_builder && call.service != Service::acquire) return event;
+        if (cx_pair.pending() && (frame_step || rebind_step || prim_step ||
+            call.service != Service::cx_add || call.output != 1)) return event;
         if (direct_outer && (frame_step || call.service != Service::payload)) return event;
 
         if (!returned_user_service) throw std::runtime_error("invalid_platform_setup");
@@ -1759,6 +1762,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::uc_add: {
             if (!agc.initialized() || stack_word(engine, call.rsp + 64) != call.length)
                 throw std::runtime_error("invalid_register_caller");
+            const bool context_pair = !frame_step && !rebind_step && !prim_step && call.output == 1 &&
+                                      (call.service == Service::cx_copy || call.service == Service::cx_add);
             if (!frame_step && !rebind_step) {
                 const bool config_pair = call.service == Service::uc_copy || call.service == Service::uc_add;
                 const auto& list = config_pair ? config : context;
@@ -1787,25 +1792,31 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         !valid_uc_pair(engine, main.uc_template, state + 16, call.source, dst, add))
                         throw std::runtime_error("invalid_config_pair");
                 } else if (call.output == 1) {
-                    const auto parent = stack_word(engine, sp + 0xf0);
-                    const auto pass = std::ranges::find(main.surface_passes, parent, &MainCall::SurfacePass::state_return);
-                    if (pass == main.surface_passes.end() || main.context_pairs.empty() ||
-                        (pass != main.surface_passes.begin() && stack_word(engine, sp + 0x168)) ||
-                        ((!add && call.length == main.context_pairs.front().wrapper) ? surface_pass != nullptr
-                                                                                   : surface_pass != &*pass))
-                        throw std::runtime_error("invalid_surface_pass");
                     const auto pair = std::ranges::find(main.context_pairs, call.length, &MainCall::ContextPair::wrapper);
                     if (pair == main.context_pairs.end() || stack_word(engine, sp + 0x68) != sp + 0xb8 ||
-                        stack_word(engine, sp + 0xb8) != sp + 0xe8 || stack_word(engine, sp + 0xc0) != main.context_return ||
-                        stack_word(engine, sp + 0xe8) != sp + 0x158 || stack_word(engine, sp + 0x158) != sp + 0x1d8 ||
-                        uint32_t(stack_word(engine, sp + 0xd4)) != 0x26)
+                        stack_word(engine, sp + 0xb8) != sp + 0xe8 || stack_word(engine, sp + 0xc0) != main.context_return)
                         throw std::runtime_error("invalid_pair_caller");
                     const auto state = stack_word(engine, sp + 0xa0);
-                    const auto owner = stack_word(engine, sp + 0xd8);
-                    if (!state || state > UINT64_MAX - 15 || !owner || owner > UINT64_MAX - 0xe17 ||
-                        owner != stack_word(engine, sp + 0x138) || state != stack_word(engine, owner + 0xe10))
-                        throw std::runtime_error("invalid_pair_state");
-                    surface_pass = &*pass;
+                    if (main.nested_context.sp && sp == main.nested_context.sp) {
+                        if (surface_pass || !main.nested_context.matches(sp, main.nested_surface, command_buffer,
+                                [&](uint64_t a) { return stack_word(engine, a); }))
+                            throw std::runtime_error("invalid_nested_context");
+                    } else {
+                        const auto parent = stack_word(engine, sp + 0xf0);
+                        const auto pass = std::ranges::find(main.surface_passes, parent, &MainCall::SurfacePass::state_return);
+                        if (pass == main.surface_passes.end() ||
+                            (pass != main.surface_passes.begin() && stack_word(engine, sp + 0x168)) ||
+                            ((!add && pair == main.context_pairs.begin()) ? surface_pass != nullptr : surface_pass != &*pass))
+                            throw std::runtime_error("invalid_surface_pass");
+                        if (stack_word(engine, sp + 0xe8) != sp + 0x158 || stack_word(engine, sp + 0x158) != sp + 0x1d8 ||
+                            uint32_t(stack_word(engine, sp + 0xd4)) != 0x26)
+                            throw std::runtime_error("invalid_pair_caller");
+                        const auto owner = stack_word(engine, sp + 0xd8);
+                        if (!state || state > UINT64_MAX - 15 || !owner || owner > UINT64_MAX - 0xe17 ||
+                            owner != stack_word(engine, sp + 0x138) || state != stack_word(engine, owner + 0xe10))
+                            throw std::runtime_error("invalid_pair_state");
+                        surface_pass = &*pass;
+                    }
                     const auto data = stack_word(engine, state + 8);
                     if (!data || data > UINT64_MAX - 8 ||
                         !valid_context_pair(engine, pair->id, data + (pair->byte ? 8 : 4), pair->byte, call.source, dst, add))
@@ -1862,6 +1873,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         args.rdx != pending * 8 || args.rsi != source)
                         throw std::runtime_error("invalid_register_copy");
                     const auto result = services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+                    if (context_pair) cx_pair.copied(args.rsp, call.length, source, stack_word(engine, source));
                     if (uc && !frame_step) uc_pair.copied(args.rsp, source, stack_word(engine, source));
                     return result;
                 })) return event;
@@ -1869,7 +1881,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 indirect::verify_list(engine, packet, header, table, count);
                 if (args.rdi != packet || args.rsi != pending)
                     throw std::runtime_error("invalid_register_count");
-                const auto status = uc && !frame_step
+                const auto status = context_pair
+                    ? cx_pair.add(engine, args, call.length, call.source, stack_word(engine, call.source))
+                    : uc && !frame_step
                     ? uc_pair.add(engine, args, call.source, stack_word(engine, call.source))
                     : (cx ? agc_cx_add : uc ? agc_uc_add : agc_sh_add)(engine, args);
                 count += pending;

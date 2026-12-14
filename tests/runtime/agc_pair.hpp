@@ -1,8 +1,103 @@
 #pragma once
 #include "runtime/agc_pair.hpp"
 #include "services/memory.hpp"
+#include <map>
+
+inline void test_pending_context() {
+    using namespace ps5;
+    constexpr uint64_t table = 0x100000, packet = table + 0x100, source = 0x200000;
+    constexpr uint64_t frame = source - 0x50, wrapper = 0x400010;
+    auto engine = cpu::unicorn();
+    engine->map(table, 16384, 6);
+    engine->protect_data(table, 16384, 6);
+    engine->map(source, 16384, 6);
+    const runtime::indirect::Packet initial{runtime::indirect::cx, uint32_t(table), 0, 0x80000000u, 0};
+    engine->write(packet, std::bit_cast<std::array<uint8_t, sizeof(initial)>>(initial));
+    auto copy = [&](uint64_t pair) {
+        engine->write(source, std::bit_cast<std::array<uint8_t, 8>>(pair));
+        services::guest_memcpy(engine->memory(), table, source, 8);
+    };
+    constexpr uint64_t original = 0x12345678000001e0, changed = 0x12000001e1;
+    copy(original);
+    runtime::PendingContextPair pending;
+    pending.copied(frame, wrapper, source, original);
+    auto add = [&](uint64_t sp, uint64_t caller, uint64_t address) {
+        std::array<uint8_t, 8> bytes{};
+        engine->read(address, bytes);
+        return pending.add(*engine, {.rsp = sp, .rdi = packet, .rsi = 1},
+                           caller, address, std::bit_cast<uint64_t>(bytes));
+    };
+    auto reject = [&](uint64_t sp, uint64_t caller, uint64_t address, uint64_t count = 0) {
+        try {
+            add(sp, caller, address);
+        } catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) != "invalid_context_add") throw;
+            runtime::indirect::verify_list(*engine, packet, runtime::indirect::cx, table, count);
+            return;
+        }
+        throw std::runtime_error("crossed context add published a register");
+    };
+    reject(frame, wrapper + 8, source);
+    reject(frame + 8, wrapper, source);
+    reject(frame, wrapper, source + 8);
+    copy(changed);
+    reject(frame, wrapper + 8, source);
+    reject(frame, wrapper, source);
+    copy(original);
+    if (add(frame, wrapper, source)) throw std::runtime_error("matched context add failed");
+    runtime::indirect::verify_list(*engine, packet, runtime::indirect::cx, table, 1);
+    reject(frame, wrapper, source, 1);
+}
+
+inline void test_nested_context() {
+    using namespace ps5::runtime;
+    constexpr uint64_t sp = 0x100008, dcb = 0x200000;
+    constexpr NestedSurface surface{sp - 16, 0x400010, 0x400020, 0x500000, 0x600000};
+    constexpr NestedContext site{sp, 0x400030, 0x700000};
+    std::map<uint64_t, uint64_t> saved{
+        {surface.storage + 0xdf0, site.state},
+        {sp + 0x90, dcb}, {sp + 0xa0, site.state}, {sp + 0xd4, 0x25},
+        {sp + 0xd8, surface.storage}, {sp + 0xe8, sp + 0x118}, {sp + 0xf0, site.resume},
+        {sp + 0x100, surface.target}, {sp + 0x108, surface.storage},
+        {sp + 0x118, sp + 0x188}, {sp + 0x120, surface.parent_resume}};
+    auto word = [&](uint64_t address) { return saved.at(address); };
+    auto valid = [&] { return site.matches(sp, surface, dcb, word); };
+    if (!valid()) throw std::runtime_error("nested context owner rejected");
+    for (auto& [address, value] : saved) {
+        ++value;
+        if (valid()) throw std::runtime_error("changed context owner accepted");
+        --value;
+    }
+    if (site.matches(sp + 0x30, surface, dcb, word) ||
+        site.matches(sp, surface, dcb + 8, word) || site.matches(sp, {}, dcb, word))
+        throw std::runtime_error("crossed context caller");
+    for (auto member : {&NestedContext::sp, &NestedContext::resume, &NestedContext::state}) {
+        auto changed = site;
+        ++(changed.*member);
+        if (changed.matches(sp, surface, dcb, word))
+            throw std::runtime_error("changed nested context profile");
+    }
+    // The matching stack copies alone do not establish ownership.
+    // Repoint both copies while leaving the selector table unchanged.
+    auto shifted = surface;
+    shifted.storage += 32;
+    saved[sp + 0xd8] = saved[sp + 0x108] = shifted.storage;
+    saved[shifted.storage + 0xdf0] = site.state + 16;
+    if (site.matches(sp, shifted, dcb, word))
+        throw std::runtime_error("nested state does not belong to selector");
+    shifted.storage = UINT64_MAX - 0xdef;
+    saved[sp + 0xd8] = saved[sp + 0x108] = shifted.storage;
+    if (site.matches(sp, shifted, dcb, word))
+        throw std::runtime_error("wrapped context storage");
+    auto wrapped = site;
+    wrapped.sp = UINT64_MAX - 0x100;
+    if (wrapped.matches(wrapped.sp, surface, dcb, word))
+        throw std::runtime_error("wrapped context frame");
+}
 
 inline void test_agc_pair() {
+    test_pending_context();
+    test_nested_context();
     using namespace ps5;
     constexpr uint64_t layout = 0x100000, source = 0x110000, table = 0x120000;
     constexpr uint64_t value = layout + 16380;

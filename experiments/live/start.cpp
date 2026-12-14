@@ -675,19 +675,22 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                         updates.push_back(site);
                                     }
                                 }
-                                const auto pair_sp = main_sp - 0x588;
+                                startup.main_call->nested_context = {
+                                    main_sp - 0x5b8, image.bias + 0x261d95, image.bias + 0x2d773b0};
                                 startup.main_call->context_return = image.bias + 0x261637;
                                 startup.main_call->context_pairs = {
                                     {image.bias + 0x226eea0, image.bias + 0x266c99, image.bias + 0x1d3ac, false},
                                     {image.bias + 0x226ebb8, image.bias + 0x266be0, image.bias + 0x1d3c1, true}};
-                                for (const auto& pair : startup.main_call->context_pairs) {
-                                    for (const bool add : {false, true}) {
-                                        PlatformCall site{add ? Service::cx_add : Service::cx_copy,
-                                            user_trap + (add ? 162 : 10), image.bias + (add ? 0x32382 : 0x32372),
-                                            pair_sp, 1, pair_sp + 0x50, pair.wrapper, add ? image.bias + 0x27d00 : 0};
-                                        site.callers = PlatformCall::Callers{pair_sp + 0x38, pair_sp + 0x68,
-                                                                             pair.wrapper, pair.caller};
-                                        updates.push_back(site);
+                                for (auto pair_sp : {main_sp - 0x588, startup.main_call->nested_context.sp}) {
+                                    for (const auto& pair : startup.main_call->context_pairs) {
+                                        for (const bool add : {false, true}) {
+                                            PlatformCall site{add ? Service::cx_add : Service::cx_copy,
+                                                user_trap + (add ? 162 : 10), image.bias + (add ? 0x32382 : 0x32372),
+                                                pair_sp, 1, pair_sp + 0x50, pair.wrapper, add ? image.bias + 0x27d00 : 0};
+                                            site.callers = PlatformCall::Callers{pair_sp + 0x38, pair_sp + 0x68,
+                                                                                 pair.wrapper, pair.caller};
+                                            updates.push_back(site);
+                                        }
                                     }
                                 }
                                 const auto copies = update_copy_sites(image.bias, main_sp);
