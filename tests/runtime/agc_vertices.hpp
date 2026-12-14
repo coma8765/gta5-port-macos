@@ -207,6 +207,16 @@ inline void test_agc_vertices() {
     engine->write(second_tail + 31, std::array<uint8_t, 1>{0xff});
     reject(two, second_tail);
     engine->write(second_tail, views);
+    // A stale first descriptor invalidates both stages. The two register
+    // snapshots collected before append must remain byte-for-byte intact.
+    auto stale = typed;
+    stale[0] ^= 1;
+    engine->write(tail, stale);
+    reject(two, second_tail);
+    engine->write(tail, typed);
+    auto restored = two;
+    if (!pending.append(*engine, direct, restored, second_tail, top) || restored != complete)
+        throw std::runtime_error("restored initial descriptor rejected");
     engine->write(vertices + 1, std::array<uint8_t, 1>{0});
     reject(two, second_tail);
     engine->write(vertices, records);
