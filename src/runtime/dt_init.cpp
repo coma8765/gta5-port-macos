@@ -531,7 +531,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto& ranges = *main.continuation;
                 LibcContinuation worker{ranges.image_begin, ranges.image_end,
                                         active_fs + 0x2000, active_fs + 0x42000 - 8, ranges.temporary_begin};
-                next = next_libc_call(worker, heap, binding, event.exit, ret);
+                next = next_libc_call(worker, heap, binding, event.exit, ret, main.update_calls);
                 const auto& r = event.exit.state;
                 if (main.worker_delete && ret == main.worker_delete->return_pc) {
                     next = *main.worker_delete;
@@ -575,7 +575,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 // The guest prepares its view descriptor between registrations.
                 // Keep the mapping pinned while normal libc validation runs.
                 texture = false;
-                next = next_libc_call(*main.continuation, heap, binding, event.exit, ret);
+                next = next_libc_call(*main.continuation, heap, binding, event.exit, ret, main.update_calls);
                 if (!next || (next->service != Service::fill && next->service != Service::copy)) return event;
             } else if (texture) {
                 sites = &upload.layout(main, event.exit.state.rsp);
@@ -702,7 +702,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 launch_step = true;
                 next = *lookup;
             } else {
-                next = next_libc_call(*main.continuation, heap, binding, event.exit, ret);
+                next = next_libc_call(*main.continuation, heap, binding, event.exit, ret, main.update_calls);
             }
             if (!next) return event;
             if (next->service == Service::callback_allocate) {

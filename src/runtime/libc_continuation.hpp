@@ -36,7 +36,8 @@ inline bool matches_update_copy(const PlatformCall& site, const cpu::Registers& 
 inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges,
                                                 const services::Heap& heap,
                                                 const loader::Binding& binding,
-                                                const cpu::Exit& exit, uint64_t ret) {
+                                                const cpu::Exit& exit, uint64_t ret,
+                                                std::span<const PlatformCall> updates) {
     const auto& r = exit.state;
     const auto pc = exit.trap_pc;
     if (exit.reason != cpu::Reason::service || !pc || r.rip != pc + 1 ||
@@ -118,8 +119,14 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
     if (!allowed(r.rdi)) return std::nullopt;
     if (services::memcmp_binding(binding, pc) && r.rdx == 6 && allowed(r.rsi))
         return PlatformCall{Service::memcmp, pc, ret, r.rsp, r.rdi, r.rsi, r.rdx};
-    if (services::memcpy_binding(binding, pc) && allowed(r.rsi))
+    if (services::memcpy_binding(binding, pc) && allowed(r.rsi)) {
+        // The update dispatcher tries all scratch frames sharing this return PC.
+        // A missed frame must never be retried as an ordinary stack copy.
+        if (std::ranges::any_of(updates, [&](const auto& site) {
+                return site.service == Service::scratch_copy && site.return_pc == ret;
+            })) return std::nullopt;
         return PlatformCall{Service::copy, pc, ret, r.rsp, r.rdi, r.rsi, r.rdx};
+    }
     if (!services::libc_function_binding(binding, pc, "8zTFvBIAIN8")) return std::nullopt;
     if (auto run = ranges.stack_fill_run; run && run->return_pc == ret) {
         if (nested(*run)) {
