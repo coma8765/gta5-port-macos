@@ -1,6 +1,5 @@
 #import <Metal/Metal.h>
-#include "compute.hpp"
-#include "gpu/shader/compute.hpp"
+#include "compute_metal.hpp"
 #include "gpu/shader/rdna.hpp"
 
 #include <algorithm>
@@ -21,7 +20,7 @@ struct ComputeRenderer::Resources {
     // One device and translator revision per session. Each ABI fixes its
     // entry point and layout. Keep an owned copy of all validated words,
     // never pointers into a capture or its runtime resource contents.
-    enum class Abi { generated, rdna };
+    enum class Abi { generated, rdna, texture };
     struct Entry {
         Abi abi{};
         std::vector<Word> code;
@@ -31,10 +30,16 @@ struct ComputeRenderer::Resources {
     std::array<Entry, 4> cache{};
     unsigned compilations{};
 
-    id<MTLComputePipelineState> prepare(Abi abi, std::span<const Word> code, auto emit) {
+    id<MTLComputePipelineState> prepare(Abi abi, std::span<const Word> code,
+                                       std::size_t lanes, auto emit) {
+        auto validate = [&](id<MTLComputePipelineState> pipeline) {
+            if (abi != Abi::generated && lanes > pipeline.maxTotalThreadsPerThreadgroup)
+                throw Error{"unsupported_workgroup_size", 0, 0, 0, "resource"};
+            return pipeline;
+        };
         for (auto& entry : cache)
             if (entry.pipeline && entry.abi == abi && std::ranges::equal(entry.code, code))
-                return entry.pipeline;
+                return validate(entry.pipeline);
 
         const auto source = emit();
         NSError* error = nil;
@@ -55,7 +60,9 @@ struct ComputeRenderer::Resources {
             failure("compute_pipeline ", error);
             return nil;
         }
-        // All prior submissions have completed. Replace only on success.
+        // Rejected groups must not evict valid entries. In-flight command
+        // buffers retain their pipelines independently of this cache.
+        validate(pipeline);
         cache[compilations % cache.size()] = {
             abi, std::vector<Word>(code.begin(), code.end()), library, pipeline};
         ++compilations;
@@ -76,10 +83,8 @@ struct ComputeRenderer::Resources {
             }
             if (!queue) queue = [device newCommandQueue];
             if (!queue) return failure("compute_queue");
-            auto pipeline = prepare(abi, code, emit);
+            auto pipeline = prepare(abi, code, input.size(), emit);
             if (!pipeline) return 1;
-            if (abi == Abi::rdna && input.size() > pipeline.maxTotalThreadsPerThreadgroup)
-                throw Error{"unsupported_workgroup_size", 0, 0, 0, "resource"};
 
             auto src = [device newBufferWithBytes:input.data() length:input.size_bytes()
                                             options:MTLResourceStorageModeShared];
@@ -126,4 +131,34 @@ int ComputeRenderer::run_rdna(std::span<const Word> code, std::span<const Word> 
     const auto program = decode_rdna(code);
     return resources->execute(Resources::Abi::rdna, code, input, output,
                               [&] { return emit_rdna(program); });
+}
+
+int MixedEncoder::compute(ComputeRenderer& renderer, id<MTLCommandBuffer> commands,
+                          const MixedDraw& work, ComputeProgram program, id<MTLTexture> output) {
+    auto& r = *renderer.resources;
+    r.device = commands.device;
+    // The generated store is a packed little-endian RGBA8 dword. This
+    // specialization writes the four texels directly into the sampled view.
+    auto pipeline = r.prepare(ComputeRenderer::Resources::Abi::texture, work.code,
+                              work.source.size(), [&] {
+        return R"(#include <metal_stdlib>
+using namespace metal;
+kernel void xor_store(constant uint* src [[buffer(0)]],
+                      texture2d<float, access::write> dst [[texture(0)]],
+                      uint x [[thread_position_in_grid]]) {
+    uint rgba = src[x] ^ )" + std::to_string(program.mask) + R"(u;
+    dst.write(float4(as_type<uchar4>(rgba)) / 255.0f, uint2(x & 1u, x >> 1));
+}
+)";
+    });
+    if (!pipeline) return 1;
+    auto encoder = [commands computeCommandEncoder];
+    if (!encoder) return failure("mixed_compute_encoder");
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBytes:work.source.data() length:sizeof(work.source) atIndex:0];
+    [encoder setTexture:output atIndex:0];
+    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(work.source.size(), 1, 1)];
+    [encoder endEncoding];
+    return 0;
 }
