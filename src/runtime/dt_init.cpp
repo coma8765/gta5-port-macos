@@ -1,5 +1,6 @@
 #include "runtime/session.hpp"
 #include "runtime/libc_continuation.hpp"
+#include "runtime/texture_continuation.hpp"
 #include "services/strings.hpp"
 #include "services/compare.hpp"
 #include "services/format.hpp"
@@ -310,9 +311,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t missing_point{}, formatted_address{};
     std::array<uint8_t, 64> formatted{};
     size_t formatted_length{};
+    TextureUpload upload;
     auto site = main.calls.begin();
     for (;;) {
         std::optional<PlatformCall> next;
+        bool texture = false;
         if (site == main.calls.end()) {
             if (!main.continuation) break;
             if (stopped(main.return_pc)) {
@@ -323,7 +326,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 event.exit.state.rsp >= regs.rsp) return event;
             const auto& binding = *startup.targets.at(event.exit.trap_pc);
             const auto ret = stack_word(engine, event.exit.state.rsp);
-            next = next_libc_call(*main.continuation, heap, binding, event.exit, ret);
+            texture = main.texture && (upload.active() || ret == main.texture->allocate.return_pc);
+            if (texture) {
+                if (!last_allocation || *last_allocation < main.continuation->temporary_begin) return event;
+                next = upload.select(*main.texture, engine, heap, direct_memory,
+                                     *last_allocation, allocation_size, event.exit, ret);
+            } else {
+                next = next_libc_call(*main.continuation, heap, binding, event.exit, ret);
+            }
             if (!next) return event;
             if (next->service == Service::callback_allocate) {
                 if (!allocator_callback(engine, startup, *next, event.exit.state)) return event;
@@ -870,7 +880,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         default: throw std::runtime_error("unsupported_platform_service");
         }
-        if (next && call.service != Service::fill_run) ++continued_calls;
+        if (texture) {
+            upload.returned(engine, call, last_allocation.value_or(0), allocation_size);
+            ++texture_calls;
+            if (call.service == Service::copy) ++texture_rows;
+            if (call.service == Service::deallocate) ++texture_uploads;
+        } else if (next && call.service != Service::fill_run) ++continued_calls;
         if (call.batch_after_return) {
             // A single runnable context needs no rotation during long guest
             // loops. All service traps, checkpoints and the absolute deadline

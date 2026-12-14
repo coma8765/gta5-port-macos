@@ -98,6 +98,9 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
               << R"(,"main_services":)" << r.main_services
               << R"(,"texture_source_released":)" << report.texture_source_released
               << R"(,"continued_libc_calls":)" << r.continued_libc_calls
+              << R"(,"continued_texture_calls":)" << r.continued_texture_calls
+              << R"(,"continued_texture_rows":)" << r.continued_texture_rows
+              << R"(,"continued_texture_uploads":)" << r.continued_texture_uploads
               << R"(,"verified":)" << report.verified
               << R"(,"last_stage":)" << std::quoted(r.stage)
               << R"(,"reason":)" << std::quoted(reason)
