@@ -129,6 +129,9 @@ if(APPLE)
         add_test(NAME gpu.synthetic.compute_draw COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/gpu/compute_draw.py" "$<TARGET_FILE:gpu_replay>")
         set_tests_properties(gpu.synthetic.compute_draw PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+        add_test(NAME gpu.rdna.replay COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/gpu/rdna_replay.py" "$<TARGET_FILE:gpu_replay>")
+        set_tests_properties(gpu.rdna.replay PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
         add_executable(gpu_compute_test ../../tests/gpu/compute.cpp)
         target_link_libraries(gpu_compute_test PRIVATE gpu_compute)
         add_test(NAME gpu.synthetic.compute COMMAND gpu_compute_test)

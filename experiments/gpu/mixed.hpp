@@ -26,6 +26,7 @@ inline int render_mixed(const ps5::gpu::SubmissionCapture& capture, Readback& fr
         events[1].kind != CommandKind::draw || events[1].offset + 3 != input.words.size())
         throw Error{"workload_order", events.size() > 2 ? events[2].offset : input.words.size()};
     const auto& dispatch = events[0];
+    if (dispatch.thread_dimensions) throw Error{"unsupported_dispatch", dispatch.offset};
     const auto& draw = events[1];
     if (dispatch.count != 4) throw Error{"dispatch_size", dispatch.offset};
 

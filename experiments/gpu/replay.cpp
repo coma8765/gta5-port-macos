@@ -2,6 +2,7 @@
 #include "gpu/capture.hpp"
 #include "readback.hpp"
 #include "mixed.hpp"
+#include "rdna_replay.hpp"
 #include "diagnostics.hpp"
 
 #include <algorithm>
@@ -34,7 +35,9 @@ struct Report {
     }
 };
 
-int play(const char* path, bool diagnose, bool mixed, Report& report) {
+enum class Mode { frames, diagnose, mixed, rdna };
+
+int play(const char* path, Mode mode, Report& report) {
     std::ifstream input(path, std::ios::binary);
     if (!input) throw Error{"capture_open_failed", 0};
     std::vector<uint8_t> bytes(std::max(max_capture_bytes, max_submission_bytes) + 1);
@@ -42,11 +45,16 @@ int play(const char* path, bool diagnose, bool mixed, Report& report) {
     if (input.bad() || !input.eof()) throw Error{"capture_read_failed_or_oversize", 0};
     bytes.resize(input.gcount());
 
-    auto publish = [](const Readback& pixels) {
-        std::cout.write(reinterpret_cast<const char*>(pixels.data()), pixels.size());
+    auto publish = [](std::span<const uint8_t> data) {
+        std::cout.write(reinterpret_cast<const char*>(data.data()), data.size());
         return std::cout.flush() ? 0 : 1;
     };
-    if (mixed) {
+    if (mode == Mode::rdna) {
+        std::vector<uint8_t> output;
+        if (int rc = replay_rdna(decode_submission(bytes), output)) return rc;
+        return publish(output);
+    }
+    if (mode == Mode::mixed) {
         Readback pixels;
         if (int rc = render_mixed(decode_submission(bytes), pixels)) return rc;
         return publish(pixels);
@@ -55,7 +63,7 @@ int play(const char* path, bool diagnose, bool mixed, Report& report) {
     std::optional<MetalRenderer> renderer;
     auto consume = [&](const Frame& frame) {
         report.fence = frame.draw.fence;
-        if (diagnose) return 0;
+        if (mode == Mode::diagnose) return 0;
         if (!renderer) renderer.emplace();
         Readback clear, pixels;
         if (int rc = renderer->render(frame.draw, frame.shaders, clear, pixels)) return rc;
@@ -77,15 +85,19 @@ int play(const char* path, bool diagnose, bool mixed, Report& report) {
 }
 
 int main(int argc, char** argv) {
-    const bool diagnose = argc == 3 && std::string_view(argv[2]) == "--diagnose";
-    const bool mixed = argc == 3 && std::string_view(argv[2]) == "--compute-draw";
-    if (argc != 2 && !diagnose && !mixed) {
-        std::cerr << "usage: gpu_replay CAPTURE [--diagnose | --compute-draw]\n";
+    Mode mode = Mode::frames;
+    const std::string_view option = argc == 3 ? argv[2] : "";
+    if (option == "--diagnose") mode = Mode::diagnose;
+    else if (option == "--compute-draw") mode = Mode::mixed;
+    else if (option == "--rdna-compute") mode = Mode::rdna;
+    else if (argc != 2) {
+        std::cerr << "usage: gpu_replay CAPTURE [--diagnose | --compute-draw | --rdna-compute]\n";
         return 2;
     }
+    const bool diagnose = mode == Mode::diagnose;
     Report report;
     try {
-        const int status = play(argv[1], diagnose, mixed, report);
+        const int status = play(argv[1], mode, report);
         if (diagnose) report.write();
         return status;
     } catch (const Error& error) {
