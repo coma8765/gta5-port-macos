@@ -84,12 +84,21 @@ def capture(sync=True, frame_prefix=(), sampler=0x92, origin=1, source=texture, 
             pixel=program, late=(), corrupted=False, vertex=None, vs_entry=vertex_shader,
             vs_layout=8, buffer=vertex_buffer, stride=24, records=3, payload=vertices(),
             rebind=(), second_source=first, table_in_target=False, vertex_prefix=0, counts=(3, 3),
-            vs_rsrc1=1, views=None):
+            vs_rsrc1=1, views=None, image=None, attachment=None, write_pixel=None):
+    # For the vertex rebind test, restrict the producer to a single texel
+    # and restore the full scissor before issuing the consuming draw.
+    tl, br = 0x80000000, 0x00400020
+    table = pack(0x318, second >> 8, 0x95, 0x00400040)
+    if write_pixel is not None:
+        x, y = write_pixel
+        tl = 0x80000000 | (y << 16) | x
+        br = ((y + 1) << 16) | (x + 1)
+        table += pack(0x94, 0x80000000)
     # Decode indirect context and user config tables, followed by direct SH runs.
     cx = pack(0x318, first >> 8, 0x390, 0, 0x31b, 0, 0x31c, 0x8028,
               0x31d, 0, 0x3b0, (63 << 14) | 63, 0x3b8, 0x09000000,
               0x10f, fp(32), 0x110, fp(32), 0x111, fp(-32), 0x112, fp(32),
-              0x113, fp(1), 0x114, 0, 0x94, 0x80000000, 0x95, 0x00400020,
+              0x113, fp(1), 0x114, 0, 0x94, tl, 0x95, br,
               0x1e0, 0)
     words = [0xc0039f00, 0x1000, 0, 0x80000000, len(cx)//8,
              0xc0036400, 0x2000, 0, 0x80000000, 1,
@@ -108,15 +117,17 @@ def capture(sync=True, frame_prefix=(), sampler=0x92, origin=1, source=texture, 
         if corrupted:
             sequence[-1] ^= 1
         words.extend(sequence)
-    words.extend([0xc0039f00, first if table_in_target else 0x3000, 0, 0x80000000, 2,
+    words.extend([0xc0039f00, first if table_in_target else 0x3000, 0, 0x80000000, len(table)//8,
                   0xc0017600, 12, second_source >> 8, *rebind, 0xc0012d00, counts[1], 2, *late])
-    table = pack(0x318, second >> 8, 0x95, 0x00400040)
-    attachment = bytes([16, 64, 160, 255])*4096
+    if image is None:
+        image = bytes([240, 128, 64, 255])*4096
+    if attachment is None:
+        attachment = bytes([16, 64, 160, 255])*4096
     if table_in_target:
         attachment = table + attachment[len(table):]
     resources = [(0x1000, cx), (0x2000, pack(0x242, 4)),
                  (0x3000, table),
-                 (texture, bytes([240, 128, 64, 255])*4096),
+                 (texture, image),
                  (first - vertex_prefix, payload[:vertex_prefix] + attachment),
                  (second, bytes([4, 8, 12, 255])*4096)]
     vs = (0x8000, pack(0x01030000, 0x01030100, 0x01030001))
@@ -139,12 +150,96 @@ def run(path, error=None, **args):
     result = subprocess.run([sys.argv[1], path, "--rdna-pixel"], capture_output=True, timeout=15)
     if error:
         if result.returncode != 1 or result.stdout or error not in result.stderr:
-            raise RuntimeError((args, error, result.stderr))
+            # Keep failed captures with large byte arrays out of diagnostics.
+            options = {k: v for k, v in args.items() if not isinstance(v, (bytes, bytearray))}
+            raise RuntimeError((options, error, result.returncode, len(result.stdout), result.stderr))
     elif result.returncode == 77:
         sys.exit(77)
     elif result.returncode or len(result.stdout) != 16384:
         raise RuntimeError(("missing RGBA8 target", result.stderr))
     return result.stdout
+
+
+def gradient(x, y):
+    # R and G identify both sampled coordinates independently. Even RGB
+    # values keep the fragment shader's half-gain conversion exact.
+    return (4*x, 4*y, 2*(x+y), 255)
+
+
+def shade(x, y):
+    r, g, b, a = gradient(x, y)
+    return bytes((r//2, g//2, b//2, a))
+
+
+def verify_rebound_pixels(data, old_uv, record, written_uv):
+    # All six records start with the same UV. Only the second triangle
+    # contains the selected record. Clip W is constant, so UV interpolation
+    # uses ordinary screen-space barycentric weights at pixel centers.
+    checked = [0, 0]
+    changed = 0
+    stale = shade(*(64*c//255 for c in old_uv))
+    for y in range(3, 61):
+        for x in range(3, 61):
+            if abs(x + y + 1 - 64) < 3:
+                continue  # stay away from the common edge and outer borders
+            lower = x + y + 1 > 64
+            weight = 0
+            if lower:
+                # The lower-right triangle is ordered TR, BR, BL.
+                # Weights have denominator 128 (twice the image width).
+                if record == 3:
+                    weight = 127 - 2*y
+                elif record == 5:
+                    weight = 127 - 2*x
+            # UNORM8 divides by 255. Multiplying by 64 texels cancels
+            # half the weight denominator. Ignore nearest-filter ties.
+            coords = [divmod((128-weight)*a + weight*b, 510)
+                      for a, b in zip(old_uv, written_uv)]
+            if any(min(rem, 510-rem) < 16 for _, rem in coords):
+                continue
+            expected = shade(coords[0][0], coords[1][0])
+            offset = (64*y+x)*4
+            actual = data[offset:offset+4]
+            if actual != expected:
+                raise RuntimeError(("rebound vertex UV", record, x, y, actual, expected))
+            checked[int(lower)] += 1
+            changed += expected != stale
+    if min(checked) < 1000:
+        raise RuntimeError(("insufficient interior samples", checked))
+    if (record is None and changed) or (record is not None and changed < 1000):
+        raise RuntimeError(("vertex dependency was not observable", record, changed))
+
+
+def test_attribute_rebind(path, typed):
+    image = b"".join(bytes(gradient(x, y)) for y in range(64) for x in range(64))
+    old_uv = (200, 180)
+    records = attributes()
+    for i in range(6):
+        records[32*i+16:32*i+18] = bytes(old_uv)
+
+    # Place the consumer's two typed views inside the first attachment.
+    # Pass one samples the gradient with the original full-screen UVs.
+    # Its one-pixel scissor writes precisely one normalized RGBA field,
+    # leaving the float4 positions and all other vertex fields intact.
+    row = 12
+    offset = row * 64 * 4
+    target = bytearray(64*64*4)
+    target[offset:offset+len(records)] = records
+    options = dict(typed, image=image, attachment=target, second_source=texture,
+                   rebind=(0xc0087600, 0x4c, *descriptors(first + offset)))
+
+    # Moving the write into the last record's padding is a stale-data
+    # control. Pass two must sample the original UV across both triangles.
+    padding = run(path, **options, write_pixel=(45, row))
+    verify_rebound_pixels(padding, old_uv, None, old_uv)
+
+    for record in (3, 5):
+        x = (32*record + 16)//4
+        updated = run(path, **options, write_pixel=(x, row))
+        verify_rebound_pixels(updated, old_uv, record, shade(x, row)[:2])
+        # Both draws sample the same read-only gradient. Only the new
+        # vertex binding can cause this missing-acquire failure.
+        run(path, b"missing_acquire", **options, write_pixel=(x, row), sync=False)
 
 
 with tempfile.TemporaryDirectory() as directory:
@@ -234,6 +329,7 @@ with tempfile.TemporaryDirectory() as directory:
     # Compare the same two passes with typed XYZW + RGBA and raw XYUV.
     typed = dict(vertex=attribute_program, counts=(6, 6), vs_rsrc1=2, vs_layout=16,
                  views=descriptors(vertex_buffer), payload=attributes())
+    test_attribute_rebind(path, typed)
     rendered = run(path, **typed)
     if run(path, frame_prefix=frame_header, **typed) != rendered:
         raise RuntimeError("frame prefix changed typed vertex replay")
