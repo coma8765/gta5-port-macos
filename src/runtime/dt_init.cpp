@@ -1811,12 +1811,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         !valid_context_pair(engine, pair->id, data + (pair->byte ? 8 : 4), pair->byte, call.source, dst, add))
                         throw std::runtime_error("invalid_context_pair");
                 } else if (call.output == 16) {
-                    const auto state = stack_word(engine, sp + 0x148);
-                    if (stack_word(engine, sp + 0xd8) != sp + 0xf8 || stack_word(engine, sp + 0xe8) != command_buffer ||
-                        stack_word(engine, sp + 0xf8) != sp + 0x168 || !surface_pass ||
-                        stack_word(engine, sp + 0x100) != surface_pass->surface_return ||
-                        !state || state > UINT64_MAX - 0x687 ||
-                        stack_word(engine, state + 0x680) != stack_word(engine, sp + 0xf0) ||
+                    if (!valid_surface_frame(sp, command_buffer, surface_pass ? surface_pass->surface_return : 0,
+                                             main.nested_surface, [&](uint64_t a) { return stack_word(engine, a); }) ||
                         !valid_viewport<16>(engine, main.surface_template, call.source, dst, add))
                         throw std::runtime_error("invalid_surface_registers");
                 } else if (call.output != 10 || stack_word(engine, sp + 184) != sp + 312 ||

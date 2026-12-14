@@ -1052,6 +1052,20 @@ void sync_callers() {
     check(calls[14].callers->parent == second + 0x138 &&
           calls[22].callers->parent_resume == bias + 0x1d527 &&
           calls.back().callers->parent_resume == bias + 0x1c8c4, "sync caller identity");
+
+    calls.clear();
+    const NestedSurface nested{frame - 0x5c8, bias + 0x1234, bias + 0x2345, 0x400000, 0x500000};
+    sites.append_surfaces(calls, frame, nested);
+    check(activations == 9 && calls.size() == 26, "missing nested surface synchronization");
+    for (size_t i : {0u, 1u, 12u}) {
+        const auto& regular = calls[i];
+        const auto& inner = calls[13 + i];
+        check(regular.callers && inner.callers && inner.surface_sync &&
+              regular.rsp == inner.rsp + 0x30 && regular.callers->parent_resume == bias + 0x2621f6 &&
+              inner.callers->parent_resume == nested.resume && inner.callers->resume == bias + 0x1c945 &&
+              inner.callers->rbp == nested.sp + 0xd8 && inner.callers->parent == nested.sp + 0xf8,
+              "wrong surface synchronization owner");
+    }
 }
 
 void post_pixel_calls() {

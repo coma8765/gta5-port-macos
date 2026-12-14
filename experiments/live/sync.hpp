@@ -22,6 +22,15 @@ public:
         acquire = activate(Through::launch, 0x2252ea8, "57labkp+rSQ#B#C");
     }
 
+    void append_surfaces(std::vector<PlatformCall>& calls, uint64_t main_sp,
+                         const NestedSurface& nested) const {
+        const auto event_sp = main_sp - 0x538;
+        append(calls, event_sp, event_sp + 0x98, 0x1c945, 0x2621f6, true);
+        // The same surface wrapper synchronizes after publishing the
+        // register count. Its parent is the frame checked at the copy.
+        append(calls, nested.sp + 0x60, nested.sp + 0xf8, 0x1c945, nested.resume - bias, true);
+    }
+
     void append_sampler(std::vector<PlatformCall>& calls, uint64_t main_sp) const {
         // The nested path enters the same sampler wrapper one frame
         // deeper. Its outer continuation differs through global acquire.
