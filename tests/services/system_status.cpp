@@ -57,6 +57,23 @@ int main() {
     binding("Vo5V8KAwCmk#A#B", hide_splash_binding, system_status_binding);
 
     SystemStatus session, other;
+    binding("fZo48un7LK4#A#B", system_param_binding, system_status_binding);
+    Memory locale;
+    locale.bytes.fill(0x55);
+    auto expected_locale = locale.bytes;
+    std::fill_n(expected_locale.begin() + 140, 4, 0);
+    expected_locale[140] = 1;
+    require(!session.language(locale, 1, 140) && locale.bytes == expected_locale, "language extent");
+    locale.writable = 143;
+    for (auto [id, output] : {std::pair{2, 4}, {1, 0}, {1, 5}, {1, 140}}) {
+        try {
+            session.language(locale, id, output);
+        } catch (const std::runtime_error&) {
+            require(locale.bytes == expected_locale, "language write on error");
+            continue;
+        }
+        throw std::runtime_error("accepted invalid language query");
+    }
     Memory m;
     auto check = [&](uint8_t sentinel) {
         m.bytes.fill(sentinel);
