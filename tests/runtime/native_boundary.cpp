@@ -2750,6 +2750,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
         require((word(direct::parent_marker) & 0xffff) == 0x0101 &&
                 (word(direct::parent_marker + direct::output_stride) & 0xffff) == 0xa501,
                 "join did not resume exactly the selected worker");
+        require(result.joined_workers == unsigned(!bad_join_stack && !bad_join_free) && !result.decoded_streams,
+                "worker progress counted before the parent returned");
         const auto& r = result.exit.state;
         if (bad_join_stack) {
             require(result.exit.reason == cpu::Reason::fault && result.reason == "invalid_join_return" &&

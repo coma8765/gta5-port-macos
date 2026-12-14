@@ -28,7 +28,7 @@ inline uint64_t decode_samples(cpu::Engine& engine, const SampleDecoder& site, c
     auto field = [&](unsigned offset) { return uint32_t(word(r.rbp - offset)); };
     const auto input = word(r.rbp - 64);
     const auto length = field(68), rate = field(36), channels = field(32), frames = field(92);
-    if (channels != 2 || rate != 48000 || !frames || frames > 8 * 1024 * 1024 ||
+    if ((channels != 1 && channels != 2) || rate != 48000 || !frames || frames > 8 * 1024 * 1024 ||
         !length || length > 4 * 1024 * 1024 || input < site.source_begin ||
         input >= site.source_end || length > site.source_end - input ||
         r.rdi != word(r.rbp - 88) || r.rsi != channels ||

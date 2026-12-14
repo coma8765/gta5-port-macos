@@ -15,6 +15,14 @@ ctest --test-dir build --output-on-failure
 
 With the prerequisites installed, the default suite needs no network, game files or public captures. For an existing wheel installation set `-DUNICORN_ROOT=/path/to/site-packages/unicorn`. Use `-DPS5_CPU=OFF` for static inspection and GPU tests alone. A missing Unicorn package omits its tests. Check the configure output and CTest test list before interpreting a run.
 
+For the accelerated startup decoder, supply a local copy of
+[stb_vorbis.c at 21866938](https://raw.githubusercontent.com/nothings/stb/21866938dc8288aec83f31bb02e655a0d3847cd7/stb_vorbis.c)
+with `-DPS5_STB_VORBIS_FILE=/absolute/path/to/stb_vorbis.c` at configure time.
+CMake checks its SHA-256. Without it, the worker runs the original guest decoder.
+The adapter decodes the checked stream into guest memory for startup only.
+It does not enable playback. If FFmpeg is installed, CTest generates a stereo
+tone to exercise the optional decoder.
+
 See [5A and 5B evidence](docs/plan/ps5-macos-platform/STEP5AB.md) for the import correlations, remaining private blockers and generated CPU qualification. Run the serialized experiment without concurrent builds or tests.
 
 ## Step 6 Live UI

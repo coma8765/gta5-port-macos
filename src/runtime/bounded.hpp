@@ -20,6 +20,7 @@ struct Result {
     bool init_env_returned{};
     bool main_entered{}, game_intent_returned{};
     unsigned main_services{}, extra_fills{}, continued_libc_calls{}, verified_releases{};
+    unsigned decoded_streams{}, joined_workers{};
     unsigned continued_texture_calls{}, continued_texture_rows{}, continued_texture_uploads{}, created_pixel_shaders{}, continued_shader_calls{}, continued_platform_calls{};
     std::optional<uint64_t> allocation, ngs2_handle;
     std::optional<uint64_t> sampler_handle;

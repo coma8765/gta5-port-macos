@@ -121,6 +121,7 @@ class Session {
     bool returned_intent{};
     bool entered_main{};
     unsigned main_services{}, repeated_fills{}, continued_calls{}, guarded_releases{};
+    unsigned decoded_streams{}, joined_workers{};
     unsigned texture_calls{}, texture_rows{}, texture_uploads{}, pixel_shaders{}, shader_calls{}, platform_calls{};
     bool entered_init{}, finished_init{};
     unsigned completed_ctors{}, completed_services{};
@@ -194,6 +195,8 @@ public:
     unsigned created_pixel_shaders() const { return pixel_shaders; }
     unsigned continued_texture_calls() const { return texture_calls; }
     unsigned continued_texture_rows() const { return texture_rows; }
+    unsigned completed_decodes() const { return decoded_streams; }
+    unsigned completed_joins() const { return joined_workers; }
     unsigned continued_texture_uploads() const { return texture_uploads; }
     bool dt_init_entered() const { return entered_init; }
     bool dt_init_returned() const { return finished_init; }

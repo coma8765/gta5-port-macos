@@ -3,6 +3,7 @@
 #include "runtime/texture_continuation.hpp"
 #include "runtime/shader_upload.hpp"
 #include "services/strings.hpp"
+#include "runtime/sample_decoder.hpp"
 #include "services/scalar_math.hpp"
 #include "services/compare.hpp"
 #include "services/format.hpp"
@@ -136,10 +137,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         throw std::runtime_error("invalid_dt_init_entry");
     uint64_t active_fs = caller.fs;
     bool pending_boundary{};
-    auto stopped = [&](uint64_t pc) {
+    auto stopped = [&](uint64_t pc, uint64_t alternate = 0) {
         if (!pending_boundary) event = dispatch(traps, pc);
         pending_boundary = false;
         if (event.exit.reason != cpu::Reason::stopped) return false;
+        if (alternate && event.exit.state.rip == alternate) return false;
         if (event.exit.state.rip != pc || event.exit.state.fs != active_fs)
             throw std::runtime_error("invalid_init_checkpoint");
         return true;
@@ -338,7 +340,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         bool texture = false, shader_step = false, launch_step = false, sampler_step = false, sample_step = false;
         if (site == main.calls.end()) {
             if (!main.continuation) break;
-            if (stopped(main.return_pc)) {
+            if (stopped(main.return_pc, joining && main.decoder ? main.decoder->entry : 0)) {
                 if (joining) {
                     // The child must actually return through its entry sentinel.
                     // No parent RET on service boundaries, faults or cancellation.
@@ -363,12 +365,33 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (event.thread != parent.thread || after.rip != parent.return_pc ||
                         after.rsp != parent.state.rsp + 8 || after.fs != active_fs || after.rax)
                         throw std::runtime_error("invalid_join_parent_return");
+                    ++joined_workers;
                     ++main_services;
                     ++platform_calls;
                     continue;
                 }
                 pending_boundary = true;
                 break;
+            }
+            if (joining && main.decoder && event.exit.reason == cpu::Reason::stopped &&
+                event.exit.state.rip == main.decoder->entry) {
+                const auto& decoder = *main.decoder;
+                const auto r = event.exit.state;
+                if (event.thread != joined_worker->thread || !worker_allocations.contains(r.rdi) ||
+                    !heap.owns(r.rdi) || sample != main.sample_upload.begin() || elapsed >= max_ticks)
+                    throw std::runtime_error("invalid_worker_decoder");
+                const auto frames = decode_samples(engine, decoder, r, active_fs, sample_address,
+                                                   sample_size, direct_memory, cancel, deadline);
+                engine.service_ret(event.thread, decoder.entry, r.rsp, decoder.ret, frames);
+                engine.set_service_stop(event.thread, 0);
+                event = dispatch({}, decoder.caller);
+                if (event.exit.reason != cpu::Reason::stopped) return event;
+                const auto& after = event.exit.state;
+                if (event.thread != joined_worker->thread || after.rip != decoder.caller ||
+                    after.rsp != r.rsp + 8 || after.fs != active_fs || after.rax != frames)
+                    throw std::runtime_error("invalid_decoder_return");
+                ++decoded_streams;
+                continue;
             }
             if (event.exit.reason != cpu::Reason::service || event.exit.state.fs != active_fs ||
                 event.exit.state.rsp >= regs.rsp) return event;
@@ -1219,6 +1242,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 cpu_physical.reset();
             }
             if (joining && call.service == Service::mutex_unlock) {
+                if (main.decoder) engine.set_service_stop(event.thread, main.decoder->entry);
                 sample = main.sample_upload.begin();
             } else if (++sample == main.sample_upload.end()) {
                 sample = main.sample_upload.begin();

@@ -70,6 +70,10 @@ struct LibcContinuation {
     uint64_t nested_decoder_depth{};
     std::optional<PlatformCall> section_name{}, buffer_copy{};
 };
+struct SampleDecoder {
+    uint64_t entry, ret, caller, source_begin, source_end;
+    bool (*verified)(cpu::Engine&, uint64_t, uint64_t);
+};
 struct MainCall {
     uint64_t address, return_pc;
     std::vector<MainZeroFill> zero_fills{};
@@ -85,6 +89,7 @@ struct MainCall {
     std::vector<PlatformCall> launch_calls{}, sampler_setup{}, sample_upload{};
     std::vector<uint64_t> sampler_depths{};
     uint64_t worker_lock_depth{};
+    std::optional<SampleDecoder> decoder{};
     std::optional<PlatformCall> gain{}, join{}, worker_sort{}, stack_sort{};
     bool (*unsigned_comparator)(cpu::Engine&, uint64_t, uint64_t, bool){};
 };

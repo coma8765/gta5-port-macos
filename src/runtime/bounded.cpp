@@ -98,6 +98,8 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         result.created_pixel_shaders = session.created_pixel_shaders();
         result.continued_texture_calls = session.continued_texture_calls();
         result.continued_texture_rows = session.continued_texture_rows();
+        result.decoded_streams = session.completed_decodes();
+        result.joined_workers = session.completed_joins();
         result.continued_texture_uploads = session.continued_texture_uploads();
         result.extra_fills = session.extra_fills();
         result.dt_init_entered = session.dt_init_entered();

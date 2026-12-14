@@ -44,6 +44,10 @@ A separate qualified run sampled every eighth dispatch late in worker setup and 
 
 Master at `921fc79` includes #57. Review on #58 now ties buffer updates to the exact live mapping, independent of the two driver queries. The guest can release its transient mount, query its worker identity and free a null pointer. Nonzero worker frees still require ownership. The scalar add also clears upper lanes for an aliased first operand.
 
+The AppKit restart at `1f4bbfc` reached the worker deadline at 94,790 dispatches after the same 21 textures and 45 shaders. Release passed 97/97 CPU-enabled tests, including eight private read-only checks, 30/30 CPU-disabled tests and five generated AppKit frames. All six #58 review threads were resolved.
+
+The worker requested 1,440,000 stereo frames at 48 kHz from a memory-backed Vorbis stream. The optional [decoder #70](https://github.com/coma8765/gta5-port-macos/pull/70) returned the requested count. A temporary in-memory comparison of the first 8,192 signed samples with the guest found 309 differences of one unit each. This is approximate. No audio playback is enabled. The [per-context stop #69](https://github.com/coma8765/gta5-port-macos/pull/69) checks the library entry and the saved context before executing the actual guest RET under the original budget. After two stereo streams the same worker reached a 2,667-frame mono stream at dispatch 114,803. The first two streams requested 5,760,000 and 10,944,000 bytes of output. No media or private trace is stored in Git.
+
 ## Automatic launch on the integrated platform
 
 Master at `d0a5811` contains the application services, upload checks and #42 window. The branch integration checklist below records the earlier sequence. Do not replay those patches.

@@ -2,6 +2,7 @@
 #include "mastering.hpp"
 #include "records.hpp"
 #include "services/atexit.hpp"
+#include "services/vorbis.hpp"
 #include "backing.hpp"
 #include "init.hpp"
 #include "runtime/generated_startup.hpp"
@@ -476,6 +477,21 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                      image.bias + 0x1e5f4, inner_frame + 24, inner_frame + 52},
                                     {Service::copy, user_trap + 10, image.bias + 0x16121c, inner_frame + 104,
                                      application_storage + 0x75448, inner_frame + 300, 36}};
+                                if (services::vorbis_available()) {
+                                    // The one-shot caller obtains the complete interleaved stream,
+                                    // queries the error and closes the decoder without another read.
+                                    startup.main_call->decoder = SampleDecoder{
+                                        image.bias + 0xcba0, image.bias + 0xccf6, image.bias + 0x2f33,
+                                        image.bias + 0x274000, image.bias + 0x22145f8,
+                                        [](cpu::Engine& cpu, uint64_t entry, uint64_t caller) {
+                                            std::array<uint8_t, 343> routine{};
+                                            std::array<uint8_t, 246> consumer{};
+                                            cpu.read(entry, routine);
+                                            cpu.read(caller - 113, consumer);
+                                            return hash(routine) == "f1384cf99298d9e60dd72fed10f7eab1a6b9be28b5ed9f827228b7f237533a32" &&
+                                                   hash(consumer) == "31aaaad83572be0c9ec6d4702db5da672286531d506b73b2e902cedc98f576fb";
+                                        }};
+                                }
                                 startup.main_call->worker_lock_depth = 632;
                                 startup.main_call->sample_upload = {
                                     {Service::mutex_lock, activate(Through::launch, 0x2252850, "iS4aWbUonl0#D#E"),
