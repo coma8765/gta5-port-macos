@@ -96,6 +96,8 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
               << R"(,"video_buffers_registered":)" << r.video_buffers_registered
               << R"(,"play_events":)" << r.play_events
               << R"(,"main_services":)" << r.main_services
+              << R"(,"texture_source_released":)" << report.texture_source_released
+              << R"(,"continued_libc_calls":)" << r.continued_libc_calls
               << R"(,"verified":)" << report.verified
               << R"(,"last_stage":)" << std::quoted(r.stage)
               << R"(,"reason":)" << std::quoted(reason)

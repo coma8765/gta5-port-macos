@@ -494,6 +494,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 heap.free(args.rdi);
                 return args.rax;
             })) return event;
+            if (call.before_free) {
+                if (heap.contains(call.output, 1)) throw std::runtime_error("release_still_owned");
+                ++guarded_releases;
+            }
             if (last_allocation == call.output) {
                 last_allocation.reset();
                 allocation_size = 0;
@@ -858,6 +862,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         default: throw std::runtime_error("unsupported_platform_service");
         }
+        if (next) ++continued_calls;
         if (call.batch_after_return) {
             // A single runnable context needs no rotation during long guest
             // loops. All service traps, checkpoints and the absolute deadline

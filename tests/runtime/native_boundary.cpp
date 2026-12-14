@@ -2252,7 +2252,7 @@ void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
     }
 }
 
-unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}) {
+unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}, bool continue_libc = false) {
     const bool provide = mode != Mode::unresolved;
     const auto direct_calls = direct::returns(mode);
     const auto protection_calls = protection::returns(mode);
@@ -2703,9 +2703,27 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {})
         else --rejected.length;
         startup.main_call->calls.push_back(rejected);
     }
+    if (continue_libc) {
+        auto& main = *startup.main_call;
+        auto release = std::ranges::find(main.calls, direct::free_pc, &PlatformCall::trap_pc);
+        require(release != main.calls.end(), "missing generated free");
+        release->before_free = [](cpu::Engine&, uint64_t address, uint64_t size) {
+            return address == direct::recycled && size == 16;
+        };
+        main.calls.erase(release + 1, main.calls.end());
+        main.continuation = LibcContinuation{0x800000, 0x805000, 0x7ffec000, 0x7fff0000, direct::recycled};
+    }
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    if (continue_libc) {
+        require(result.verified_releases == 1 && result.continued_libc_calls == 1 &&
+                result.allocation == direct::recycled && result.reason == "service_boundary" &&
+                result.exit.trap_pc == direct::realloc_pc && result.return_pc == 0x804a55,
+                "expected checked release, resumed malloc and unsupported realloc");
+        return result.dispatches;
+    }
+    require(!result.verified_releases && !result.continued_libc_calls, "unexpected continuation");
     if (callback) direct::verify_callback(*callback, result, engine->memory(), mode == Mode::wrong_callback_slot);
     if (constructors) {
         const bool both = fills || mode == Mode::constructors;
@@ -3162,6 +3180,7 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::wrong_child_entry);
         check(bytes, Mode::wrong_fill_extent);
         check(bytes, Mode::surface_map);
+        check(bytes, Mode::surface_map, {}, true);
         check(bytes, Mode::reverb_run);
         check(bytes, Mode::all_voices);
         check(bytes, Mode::voice_handle);
