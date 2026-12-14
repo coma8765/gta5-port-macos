@@ -112,9 +112,17 @@ void libc_calls() {
 void continuation() {
     constexpr uint64_t bias = 0x800000;
     std::vector<PlatformCall> calls;
-    records(calls, Through::launch, bias, frame, [](Through step, uint64_t, std::string_view) {
+    auto activate = [](Through step, uint64_t, std::string_view) {
         return std::ranges::find(adapters, step, &Adapter::since)->trap;
-    });
+    };
+    for (auto through : {Through::texture_upload, Through::launch}) {
+        calls.clear();
+        records(calls, through, bias, frame, activate);
+        auto reader = std::ranges::find(calls, bias + 0x181c91, &PlatformCall::return_pc);
+        check(reader != calls.end() && reader->service == Service::deallocate &&
+              reader->batch_after_return == (through == Through::launch ? 16384 : 0),
+              "launch-only reader quantum");
+    }
     auto release = std::ranges::find(calls, &verify_texture_release, &PlatformCall::before_free);
     check(release != calls.end() && release->output == pixel_address &&
           release->service == Service::deallocate && release->trap_pc == free_trap &&
