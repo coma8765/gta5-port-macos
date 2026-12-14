@@ -1159,6 +1159,19 @@ void stack_buffer_copy(cpu::Engine& engine, const MappedBuffers& buffers, const 
     sentinel.fill(0xa5);
     engine.write(dst, sentinel);
     auto select = [&] { return buffers.copy(site, exit, heap, direct, engine, true); };
+    // Keep both saved pointers and the mapped bytes intact across free.
+    heap.malloc(4096);
+    const auto dynamic = heap.malloc(8);
+    engine.map(dynamic, 4096, 6);
+    store(dynamic, dst);
+    store(sp + 8, dynamic);
+    store(sp + 32, dynamic);
+    check(select().has_value(), "live heap descriptor for stack update rejected");
+    heap.free(dynamic);
+    check(!select(), "released descriptor for stack update accepted");
+    check(heap.malloc(7) == dynamic && !select(), "partial descriptor for stack update accepted");
+    store(sp + 8, descriptor);
+    store(sp + 32, descriptor);
     check(!buffers.copy(site, exit, heap, direct, engine), "stack source outside update");
     check(!buffers.copy(site, exit, heap, services::DirectMemory{}, engine, true), "missing update mapping");
     for (auto [address, value] : fields) {

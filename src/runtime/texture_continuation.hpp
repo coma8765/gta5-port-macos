@@ -30,6 +30,11 @@ public:
                 return std::bit_cast<uint64_t>(data);
             };
             const auto descriptor = word(r.rsp + 8);
+            // A descriptor may be stack-backed. If its word touches the session
+            // heap, the entire word must belong to a single live allocation.
+            if (descriptor && *descriptor >= services::Heap::base - 7 &&
+                *descriptor < services::Heap::base + services::Heap::capacity &&
+                !heap.contains(*descriptor, 8)) return {};
             if (!descriptor || !*descriptor || descriptor != word(r.rsp + 32) ||
                 word(r.rsp + 40) != r.rsp + 0x3a8 || word(r.rsp + 48) != site.parent_return) return {};
             const auto address = word(*descriptor);
