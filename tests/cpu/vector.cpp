@@ -606,14 +606,21 @@ void benchmark_copy() {
               << " batched_median_ms=" << batched[2] << '\n';
 }
 
+enum class Scanline { normal, fault, input_alias, prior_alias, changed_loop, changed_helper, empty };
+
 // Generate the same algorithm with a different MOV direction encoding as
 // the scalar control. Compare every dispatch, including in the helper.
 auto paeth_run(bool scalar, unsigned length, unsigned quantum, double& elapsed,
-               uint64_t checkpoint = 0, unsigned stride = 4, bool fault = false) {
+               uint64_t checkpoint = 0, unsigned stride = 4, Scanline mode = Scanline::normal) {
     using Clock = std::chrono::steady_clock;
     constexpr auto helper = code + 2 * page, rbp = data + 512, index = rbp - 72;
     const uint64_t size = (length + page - 1) & ~(page - 1);
-    const auto input = source, prior = input + size, output = prior + size + (fault ? size - 17 : 0);
+    const auto input = source, prior = input + size;
+    const bool fault = mode == Scanline::fault;
+    // Write one byte ahead of a source so a later read must observe the write.
+    const auto output = mode == Scanline::input_alias ? input + 1 :
+                        mode == Scanline::prior_alias ? prior + 1 :
+                        prior + size + (fault ? size - 17 : 0);
     auto cpu = unicorn();
     cpu->map(code, page, 1);
     cpu->map(helper, page, 1);
@@ -624,13 +631,18 @@ auto paeth_run(bool scalar, unsigned length, unsigned quantum, double& elapsed,
         loop[paeth::after_call] = 0x8b;
         loop[paeth::after_call + 1] = 0xc8;
     }
+    // Change one arithmetic operation without changing control-flow offsets.
+    // The kernels still run but must never take the predictor shortcut.
+    auto predictor = paeth::predictor().code;
+    if (mode == Scanline::changed_loop) loop[paeth::after_call + 8] = 0x29; // sub ecx,eax
+    if (mode == Scanline::changed_helper) predictor[16] = 0x2b; // sub b,eax
     cpu->write(code, loop);
     cpu->write(code + loop.size(), std::array<uint8_t, 1>{0xcc});
-    cpu->write(helper, paeth::predictor().code);
+    cpu->write(helper, predictor);
     auto put = [&](uint64_t address, auto value) {
         cpu->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
     };
-    put(index - 40, length);
+    put(index - 40, mode == Scanline::empty ? stride : length);
     put(index - 32, prior);
     put(index - 24, output);
     put(index - 12, stride);
@@ -664,29 +676,37 @@ auto paeth_run(bool scalar, unsigned length, unsigned quantum, double& elapsed,
         check(trace.size() <= 80 * length / quantum + 2, "scanline dispatch limit");
     } while (result.reason == Reason::budget);
     elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-    std::vector<uint8_t> pixels(fault ? 17 : length);
+    std::vector<uint8_t> rows(3 * size);
     std::array<uint8_t, page> stack;
-    cpu->read(output, pixels);
+    cpu->read(source, rows);
     cpu->read(data, stack);
     if (fault) check(result.reason == Reason::fault && result.fault_address == output + 17, "scanline fault");
     else if (checkpoint) check(result.reason == Reason::stopped && result.state.rip == checkpoint, "scanline stop");
-    else check(result.reason == Reason::service && result.trap_pc == code + loop.size() &&
-               pixels == expected, "scanline output");
-    return std::tuple{std::move(trace), std::move(pixels), stack};
+    else {
+        check(result.reason == Reason::service && result.trap_pc == code + loop.size(), "scanline exit");
+        if (mode == Scanline::normal)
+            check(std::equal(expected.begin(), expected.end(), rows.begin() + (output - source)), "scanline output");
+    }
+    return std::tuple{std::move(trace), std::move(rows), stack};
 }
 
 void paeth_tests() {
     double ignored;
-    auto compare = [&](unsigned budget, uint64_t stop = 0, unsigned stride = 4, bool fault = false) {
-        auto reference = paeth_run(true, 137, budget, ignored, stop, stride, fault);
-        check(reference == paeth_run(false, 137, budget, ignored, stop, stride, fault),
+    auto compare = [&](unsigned budget, uint64_t stop = 0, unsigned stride = 4, Scanline mode = Scanline::normal) {
+        auto reference = paeth_run(true, 137, budget, ignored, stop, stride, mode);
+        check(reference == paeth_run(false, 137, budget, ignored, stop, stride, mode),
               "Paeth dispatch state differs from scalar");
     };
     for (unsigned budget : {69, 142, 213, 719, 1024, 16384}) compare(budget);
     compare(539, 0, 1);
     compare(1024, code + paeth::after_call);
     compare(1024, code + 2 * page + 28);
-    compare(1024, 0, 3, true);
+    compare(1024, 0, 3, Scanline::fault);
+    compare(1024, 0, 0);
+    compare(1024, 0, 5);
+    for (auto mode : {Scanline::input_alias, Scanline::prior_alias, Scanline::changed_loop,
+                      Scanline::changed_helper, Scanline::empty})
+        compare(1024, 0, 4, mode);
 }
 
 void benchmark_paeth() {
