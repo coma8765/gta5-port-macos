@@ -52,6 +52,9 @@ struct PlatformCall {
     // Optional live profile invariant checked while the allocation is still owned.
     bool (*before_free)(cpu::Engine&, uint64_t pointer, uint64_t size){};
 };
+struct LibcContinuation {
+    uint64_t image_begin, image_end, stack_begin, stack_end, temporary_begin;
+};
 struct MainCall {
     uint64_t address, return_pc;
     std::vector<MainZeroFill> zero_fills{};
@@ -59,6 +62,7 @@ struct MainCall {
     std::optional<VideoOutCall> video{};
     std::optional<UserServiceCall> user_service{};
     std::vector<PlatformCall> calls{};
+    std::optional<LibcContinuation> continuation{};
 };
 MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);
 

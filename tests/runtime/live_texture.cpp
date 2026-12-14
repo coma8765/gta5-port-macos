@@ -1,4 +1,5 @@
 #include "records.hpp"
+#include "runtime/libc_continuation.hpp"
 
 #include <stdexcept>
 #include <string_view>
@@ -55,6 +56,47 @@ void mapping() {
         *field ^= 1;
     }
     check(!verify_texture_map(*engine, r, frame + 16384), "unreadable locals");
+}
+
+void libc_calls() {
+    constexpr uint64_t pc = 0x4000;
+    services::Heap heap;
+    const auto reserved = heap.malloc(32);
+    const auto temporary = heap.malloc(32);
+    const LibcContinuation ranges{0x800000, 0x810000, frame - 4096, frame, temporary};
+    cpu::Exit exit{cpu::Reason::service, {.rip = pc + 1, .rsp = frame - 56}, {}, pc};
+    auto& r = exit.state;
+    auto resolve = [&](std::string symbol, bool deferred = false) {
+        loader::Binding b;
+        b.symbol = symbol;
+        b.type = 7;
+        b.value = pc;
+        b.deferred = deferred;
+        b.required = {"libc.prx", 0x209, "257/1", loader::SymbolKind::function, symbol};
+        b.selected = loader::Provider{b.required, loader::ProviderSource::runtime, pc};
+        b.decision = loader::BindingDecision::bound;
+        return next_libc_call(ranges, heap, b, exit, 0x800123);
+    };
+    r.rdi = 32;
+    check(resolve("gQX+4GDQjpM#D#E").value().service == Service::allocate, "malloc");
+    check(!resolve("gQX+4GDQjpM#D#E", true), "deferred malloc");
+    r.rdi = temporary;
+    r.rsi = 0x810000 - 32;
+    r.rdx = 32;
+    check(resolve("Q3VBxCXhUHs#D#E").value().service == Service::copy, "copy");
+    ++r.rsi;
+    check(!resolve("Q3VBxCXhUHs#D#E"), "image overrun");
+    r.rsi = r.rsp;
+    check(!resolve("Q3VBxCXhUHs#D#E"), "return slot");
+    r.rsi = 0;
+    check(resolve("8zTFvBIAIN8#D#E").value().service == Service::fill, "fill");
+    ++r.rdx;
+    check(!resolve("8zTFvBIAIN8#D#E"), "heap overrun");
+    check(resolve("tIhsqj0qsFE#D#E").value().service == Service::deallocate, "free");
+    heap.free(temporary);
+    check(!resolve("tIhsqj0qsFE#D#E"), "stale allocation");
+    r.rdi = reserved;
+    check(!resolve("tIhsqj0qsFE#D#E"), "persistent allocation");
 }
 
 void continuation() {
@@ -141,6 +183,7 @@ void upload() {
 int main() try {
     layout();
     mapping();
+    libc_calls();
     continuation();
     upload();
 } catch (const std::runtime_error& error) {

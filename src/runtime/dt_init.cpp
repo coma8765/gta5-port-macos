@@ -1,4 +1,5 @@
 #include "runtime/session.hpp"
+#include "runtime/libc_continuation.hpp"
 #include "services/strings.hpp"
 #include "services/compare.hpp"
 #include "services/format.hpp"
@@ -309,7 +310,25 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t missing_point{}, formatted_address{};
     std::array<uint8_t, 64> formatted{};
     size_t formatted_length{};
-    for (const auto& call : main.calls) {
+    auto site = main.calls.begin();
+    for (;;) {
+        std::optional<PlatformCall> next;
+        if (site == main.calls.end()) {
+            if (!main.continuation) break;
+            if (stopped(main.return_pc)) {
+                pending_boundary = true;
+                break;
+            }
+            if (event.exit.reason != cpu::Reason::service || event.exit.state.fs != active_fs ||
+                event.exit.state.rsp >= regs.rsp) return event;
+            const auto& binding = *startup.targets.at(event.exit.trap_pc);
+            const auto ret = stack_word(engine, event.exit.state.rsp);
+            next = next_libc_call(*main.continuation, heap, binding, event.exit, ret);
+            if (!next || !service_call(engine, init, ret, binding.target)) return event;
+            pending_boundary = true;
+        }
+        const auto& call = next ? *next : *site++;
+
         if (!returned_user_service) throw std::runtime_error("invalid_platform_setup");
         auto run = [&](auto matches, auto invoke) {
             return platform_call(call, matches, invoke, "invalid_platform_call", "invalid_platform_return",
