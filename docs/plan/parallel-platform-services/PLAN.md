@@ -2,7 +2,18 @@
 
 The goal is to cover every imported function with an explicit policy, develop service families in parallel, and advance one bounded guest run at a time toward the first live game frame. This plan extends [Step 5D and Step 6 Live](../ps5-macos-platform/PLAN.md). Follow the [isolation and review process](../ps5-macos-platform/PROCESS.md) for each PR.
 
-## Status after #40
+## Automatic launch on the integrated platform
+
+Master at `d0a5811` contains the application services, upload checks and #42 window. The branch integration checklist below records the earlier sequence. Do not replay those patches.
+
+| Qualified run | Observed behavior |
+| --- | --- |
+| Release master, texture upload | All 97 tests passed. The guest returned from 919 main services and stopped before freeing the pixels. The source digest matched. |
+| Runtime `902e274` with the AppKit change from `05d02eb`, automatic launch via CLI | The guest freed the pixels and reached a new 565,184-byte allocation request. The run took 56,338 dispatches and 3.300 seconds. The source digest matched. The new call was initially unverified. |
+
+Both attempts reported `not_reached` for graphics and produced no submission file. Retain the five-second and 65,536-dispatch safeguards. Continue from the latest qualified operation. Capture only checked guest submissions and wait for an observed controller read before connecting the focused keyboard to that call.
+
+## Historical status after #40
 
 Snapshot of [master at 63687e6](https://github.com/coma8765/gta5-port-macos/commit/63687e62117ab2168ae830a4dd5bb0c887726d9d49845d17d5ef0b558f026595), 14 December 2026. **The next task is to verify the complete texture upload on the rebased application-services branch.** A texture in memory is still several steps away from a displayed game frame.
 
