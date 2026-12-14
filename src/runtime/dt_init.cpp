@@ -1752,8 +1752,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!direct_packet || args.rsi != direct_packet || args.rdi != call.output ||
                     args.rbp != args.rsp + 72 || stack_word(engine, args.rsp + 8) != direct_packet)
                     throw std::runtime_error("invalid_payload_caller");
-                return wide_pixel ? agc_payload<20>(engine, args, direct_offset)
-                                  : agc_payload(engine, args, direct_offset);
+                if (wide_pixel)
+                    return nested_pixel_payload(engine, args, direct_offset, direct_sp, main.nested_context,
+                                                main.nested_surface, command_buffer,
+                                                [&](uint64_t a) { return stack_word(engine, a); });
+                return agc_payload(engine, args, direct_offset);
             })) return event;
             direct_packet = 0;
             direct_offset = 0;
