@@ -313,6 +313,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::array<uint8_t, 64> formatted{};
     size_t formatted_length{};
     TextureUpload upload;
+    BufferViews views;
     ShaderUpload shader_upload;
     unsigned texture_releases{};
     const TextureSites* sites = main.texture ? &*main.texture : nullptr;
@@ -339,12 +340,20 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         return event;
                 }
                 next = shader_upload.select(main.shader_upload, event.exit, ret);
+            } else if (upload.awaiting_view() && ret != sites->registration->view_owner.return_pc) {
+                // The guest prepares its view descriptor between registrations.
+                // Keep the mapping pinned while normal libc validation runs.
+                texture = false;
+                next = next_libc_call(*main.continuation, heap, binding, event.exit, ret);
+                if (!next || (next->service != Service::fill && next->service != Service::copy)) return event;
             } else if (texture) {
                 sites = &upload.layout(main, event.exit.state.rsp);
                 if (sites->registration ? last_allocation.has_value() :
                     (!last_allocation || *last_allocation < main.continuation->temporary_begin)) return event;
                 next = upload.dispatch(*sites, engine, heap, direct_memory,
                                        last_allocation.value_or(0), allocation_size, event.exit, ret, cancel, deadline);
+            } else if (const auto& copy = main.continuation->buffer_copy; copy && ret == copy->return_pc) {
+                next = views.copy(*copy, event.exit, heap, engine);
             } else {
                 next = next_libc_call(*main.continuation, heap, binding, event.exit, ret);
             }
@@ -910,6 +919,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             ++shader_calls;
             if (call.service == Service::shader) ++pixel_shaders;
         } else if (texture) {
+            if (const auto address = upload.buffer_view()) views.record(address, upload.extent());
             upload.returned(engine, call, last_allocation.value_or(0), allocation_size);
             ++texture_calls;
             if (call.service == Service::copy) {

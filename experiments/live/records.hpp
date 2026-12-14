@@ -52,6 +52,18 @@ inline TextureSites texture_sites(uint64_t bias, uint64_t frame) {
     };
 }
 
+inline TextureSites direct_sites(uint64_t bias, uint64_t frame) {
+    auto sites = texture_sites(bias, frame + 240);
+    sites.allocate.length = sites.map.length = 65536;
+    const auto local = ((frame - 296) & ~uint64_t{31}) - 64;
+    sites.registration = TextureSites::Registration{{}, {}, 0, 0, 0,
+        {Service::default_owner, user_trap + 82, bias + 0x30c54,
+         frame - 248, frame - 52, 0, 0, bias + 0x22ae0},
+        {Service::max_name_length, user_trap + 84, bias + 0x2f5bf,
+         local - 8, local + 28, 0, 0, bias + 0x22a60}};
+    return sites;
+}
+
 inline TextureSites standalone_sites(uint64_t bias, uint64_t frame) {
     auto sites = texture_sites(bias, frame + 112);
     const auto local = ((frame - 424) & ~uint64_t{31}) - 64;
@@ -59,7 +71,11 @@ inline TextureSites standalone_sites(uint64_t bias, uint64_t frame) {
         {Service::default_owner, user_trap + 82, bias + 0x30e14,
          frame - 376, frame - 180, 0, 0, bias + 0x22ae0},
         {Service::max_name_length, user_trap + 84, bias + 0x2f9b0,
-         local - 8, local + 28, 0, 0, bias + 0x22a60}, 0, 0, 0};
+         local - 8, local + 28, 0, 0, bias + 0x22a60}, 0, 0, 0,
+        {Service::default_owner, user_trap + 82, bias + 0x30d34,
+         frame - 376, frame - 180, 0, 0, bias + 0x22ae0},
+        {Service::max_name_length, user_trap + 84, bias + 0x2f780,
+         local - 8, local + 28, 0, 0, bias + 0x22a60}};
     return sites;
 }
 

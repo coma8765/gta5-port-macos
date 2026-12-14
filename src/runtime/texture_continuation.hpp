@@ -6,10 +6,34 @@
 #include <stop_token>
 
 namespace ps5::runtime {
-// One synchronous upload at a time. Only a checked guest RET can advance
-// the sequence. The direct mapping survives release of the source buffer.
+class BufferViews {
+    std::map<uint64_t, uint64_t> buffers;
+public:
+    void record(uint64_t base, uint64_t size) { buffers.emplace(base, size); }
+
+    std::optional<PlatformCall> copy(PlatformCall site, const cpu::Exit& exit,
+                                     const services::Heap& heap, cpu::Engine& engine) const {
+        const auto& r = exit.state;
+        const auto it = buffers.find(r.rdi);
+        if (it == buffers.end() || site.service != Service::copy || exit.reason != cpu::Reason::service ||
+            exit.trap_pc != site.trap_pc || r.rip != site.trap_pc + 1 || r.rsp != site.rsp ||
+            r.rbp != r.rsp + 40 || !r.rdx || r.rdx > site.length || r.rdx > it->second ||
+            !heap.contains(r.rsi, r.rdx) || !engine.gpu_readable(r.rdi, r.rdx)) return {};
+        std::array<uint8_t, 4> length{};
+        std::array<uint8_t, 8> source{};
+        if (engine.memory().read(r.rbp - 20, length) != cpu::CopyResult::ok ||
+            engine.memory().read(r.rbp - 16, source) != cpu::CopyResult::ok ||
+            std::bit_cast<uint32_t>(length) != r.rdx || std::bit_cast<uint64_t>(source) != r.rsi) return {};
+        site.output = r.rdi;
+        site.source = r.rsi;
+        site.length = r.rdx;
+        return site;
+    }
+};
+
+// One synchronous upload at a time. Only a checked guest RET advances it.
 class TextureUpload {
-    enum class Step { allocate, label, map, owner, limit, clear, copy, release };
+    enum class Step { allocate, label, map, owner, limit, view_owner, view_limit, clear, copy, release };
     Step step{Step::allocate};
     const TextureSites* pinned{};
     uint64_t source{}, bytes{}, physical{}, destination{}, size{};
@@ -72,10 +96,14 @@ class TextureUpload {
             return call;
         }
         case Step::owner:
-        case Step::limit: {
+        case Step::limit:
+        case Step::view_owner:
+        case Step::view_limit: {
             if (!sites.registration || !direct.mapped(destination, size) ||
                 !engine.gpu_readable(destination, size)) return {};
-            const auto& call = step == Step::owner ? sites.registration->owner : sites.registration->limit;
+            const auto& reg = *sites.registration;
+            const auto& call = step == Step::owner ? reg.owner : step == Step::limit ? reg.limit :
+                               step == Step::view_owner ? reg.view_owner : reg.view_limit;
             if (!match(call) || r.rdi != call.output) return {};
             return call;
         }
@@ -118,12 +146,20 @@ public:
     const TextureSites& layout(const MainCall& main, uint64_t rsp) {
         if (!active()) {
             pinned = &main.texture.value();
-            for (const auto* alt : {&main.nested_texture, &main.direct_mapping, &main.standalone})
-                if (*alt && (*alt)->allocate.rsp == rsp) pinned = &alt->value();
+            for (const auto& alt : main.alternate_textures)
+                if (alt.allocate.rsp == rsp) pinned = &alt;
         }
         return *pinned;
     }
 
+    // Only a registered buffer view can be the target of a later buffer
+    // update. Exclude shader, texture and render surface allocations.
+    uint64_t extent() const { return size; }
+    uint64_t buffer_view() const {
+        return step == Step::view_limit && !pinned->registration->owner.trap_pc ? destination : 0;
+    }
+
+    bool awaiting_view() const { return step == Step::view_owner; }
     bool active() const { return step != Step::allocate; }
 
     std::optional<PlatformCall> dispatch(const TextureSites& sites, cpu::Engine& engine,
@@ -174,13 +210,13 @@ public:
         case Step::label: step = Step::map; break;
         case Step::map:
             destination = word(engine, call.output);
-            step = pinned->registration ? Step::owner : Step::clear;
+            if (!pinned->registration) step = Step::clear;
+            else step = pinned->registration->owner.trap_pc ? Step::owner : Step::view_owner;
             break;
         case Step::owner: step = Step::limit; break;
-        case Step::limit:
-            if (bytes) step = Step::clear;
-            else *this = {};
-            break;
+        case Step::limit: step = bytes ? Step::clear : Step::view_owner; break;
+        case Step::view_owner: step = Step::view_limit; break;
+        case Step::view_limit: *this = {}; break;
         case Step::clear: step = Step::copy; break;
         case Step::copy:
             width = call.length;

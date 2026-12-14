@@ -383,11 +383,13 @@ void shader_upload() {
     check(upload.begin(memory, ranges, base), "fresh shader sequence");
 }
 
-void standalone_mapping() {
+void standalone_mapping(uint64_t variant) {
     MainCall main{};
     main.texture = texture_sites(0x800000, frame);
-    main.standalone = standalone_sites(0x800000, frame);
-    const auto& site = main.standalone->allocate;
+    main.alternate_textures = {standalone_sites(0x800000, frame), standalone_sites(0x800000, frame - 16),
+                               direct_sites(0x800000, frame)};
+    const auto& layout = main.alternate_textures.at(variant);
+    const auto& site = layout.allocate;
     auto engine = cpu::unicorn();
     engine->map(frame - 16384, 16384, 6);
     services::Heap heap;
@@ -400,24 +402,52 @@ void standalone_mapping() {
         return upload.dispatch(upload.layout(main, regs.rsp), *engine, heap, direct, 0, 0, exit,
                                call.return_pc, {}, std::chrono::steady_clock::time_point::max());
     };
-    cpu::Registers args{.rdi = 65535, .rsi = 65536, .rdx = 12, .rcx = frame - 168};
+    cpu::Registers args{.rdi = 65535, .rsi = 65536, .rdx = 12, .rcx = site.output};
     check(!select(site, args), "wrong mapping extent");
-    args.rdi = 393216;
+    args.rdi = variant == 2 ? 65536 : variant ? 3932160 : 393216;
     auto allocate = select(site, args).value();
     direct.allocate(engine->memory(), allocate.length, allocate.source, 12, allocate.output);
     upload.returned(*engine, allocate, 0, 0);
-    upload.returned(*engine, select(main.standalone->label, {}).value(), 0, 0);
-    auto map = select(main.standalone->map, {.rsi = args.rdi}).value();
+    check(!select(main.alternate_textures[variant ? 0 : 1].label, {}), "changed surface frame");
+    upload.returned(*engine, select(layout.label, {}).value(), 0, 0);
+    auto map = select(layout.map, {.rsi = args.rdi}).value();
     direct.map_named(engine->memory(), map.output, map.length, 0x32, 0, 0, map.source, map.options,
                      [&](uint64_t address, auto data) {
                          engine->map(address, data.size(), 6);
                          engine->protect_data(address, data.size(), 6);
                      });
     upload.returned(*engine, map, 0, 0);
-    const auto& reg = *main.standalone->registration;
-    check(!select(reg.limit, {.rdi = reg.limit.output}), "standalone skipped owner");
-    upload.returned(*engine, select(reg.owner, {.rdi = reg.owner.output}).value(), 0, 0);
-    upload.returned(*engine, select(reg.limit, {.rdi = reg.limit.output}).value(), 0, 0);
+    const auto& reg = *layout.registration;
+    if (variant != 2) {
+        check(!select(reg.limit, {.rdi = reg.limit.output}), "standalone skipped owner");
+        upload.returned(*engine, select(reg.owner, {.rdi = reg.owner.output}).value(), 0, 0);
+        upload.returned(*engine, select(reg.limit, {.rdi = reg.limit.output}).value(), 0, 0);
+        check(!select(reg.owner, {.rdi = reg.owner.output}), "repeated surface registration");
+    }
+    check(upload.awaiting_view(), "missing view registration");
+    check(!select(reg.view_limit, {.rdi = reg.view_limit.output}), "skipped view owner");
+    upload.returned(*engine, select(reg.view_owner, {.rdi = reg.view_owner.output}).value(), 0, 0);
+    auto limit = select(reg.view_limit, {.rdi = reg.view_limit.output}).value();
+    BufferViews views;
+    if (variant == 2) views.record(upload.buffer_view(), upload.extent());
+    else check(!upload.buffer_view(), "surface accepted as buffer");
+    upload.returned(*engine, limit, 0, 0);
+    if (variant == 2) {
+        const PlatformCall site{Service::copy, 0x4040, 0x800020, frame - 120, 0, 0, 65536};
+        const auto src = heap.malloc(32);
+        cpu::Exit copy{cpu::Reason::service, {.rip = site.trap_pc + 1, .rsp = site.rsp,
+            .rdi = services::DirectMemory::base, .rsi = src, .rdx = 16, .rbp = site.rsp + 40}, {}, site.trap_pc};
+        auto accepts = [&] { return views.copy(site, copy, heap, *engine); };
+        check(!accepts(), "missing saved buffer arguments");
+        engine->write(copy.state.rbp - 20, std::bit_cast<std::array<uint8_t, 4>>(16u));
+        engine->write(copy.state.rbp - 16, std::bit_cast<std::array<uint8_t, 8>>(src));
+        check(accepts().value().length == 16, "registered buffer copy");
+        ++copy.state.rdi;
+        check(!accepts(), "interior buffer destination");
+        --copy.state.rdi;
+        heap.free(src);
+        check(!accepts(), "stale buffer source");
+    }
     check(!upload.active() && direct.mapped(services::DirectMemory::base, args.rdi), "mapping lifetime");
 }
 
@@ -431,16 +461,15 @@ void continued_upload(uint64_t depth, bool mapping = false) {
     TextureUpload upload;
     MainCall main{};
     main.texture = texture_sites(0x800000, frame);
-    main.nested_texture = texture_sites(0x800000, frame - 96);
-    main.direct_mapping = mapping_sites(0x800000, frame);
+    main.alternate_textures = {texture_sites(0x800000, frame - 96), mapping_sites(0x800000, frame)};
     constexpr uint64_t size = 65536, bytes = 24;
     const auto storage = heap.malloc(mapping ? 128 : bytes);
     const auto source = mapping ? storage + 32 : storage;
-    auto& reg = *main.direct_mapping->registration;
+    auto& reg = *main.alternate_textures.back().registration;
     reg.pixels = source;
     reg.width = 12;
     reg.rows = 2;
-    const auto sites = mapping ? *main.direct_mapping : texture_sites(0x800000, frame - depth);
+    const auto sites = mapping ? main.alternate_textures.back() : texture_sites(0x800000, frame - depth);
     std::stop_source cancel;
     auto deadline = std::chrono::steady_clock::time_point::max();
     cpu::Exit exit{};
@@ -623,7 +652,9 @@ int main() try {
     libc_calls();
     continuation();
     shader_upload();
-    standalone_mapping();
+    standalone_mapping(0);
+    standalone_mapping(1);
+    standalone_mapping(2);
     continued_upload(0);
     continued_upload(96);
     continued_upload(0, true);

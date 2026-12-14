@@ -455,10 +455,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                             if (through == Through::launch) {
                                 constexpr uint64_t nested_depth = 96;
                                 startup.main_call->texture = texture_sites(image.bias, inner_frame);
-                                startup.main_call->nested_texture = texture_sites(image.bias, inner_frame - nested_depth);
-                                // These callers have no temporary heap allocation.
-                                startup.main_call->standalone = standalone_sites(image.bias, inner_frame);
-                                startup.main_call->direct_mapping = mapping_sites(image.bias, inner_frame);
+                                startup.main_call->alternate_textures = {
+                                    texture_sites(image.bias, inner_frame - nested_depth),
+                                    mapping_sites(image.bias, inner_frame),
+                                    standalone_sites(image.bias, inner_frame),
+                                    standalone_sites(image.bias, inner_frame - 16),
+                                    direct_sites(image.bias, inner_frame)};
                                 startup.main_call->shader_image_slot = inner_frame - 80;
                                 startup.main_call->shader_upload = pixel_shader_sites(image.bias, inner_frame);
                                 startup.main_call->continuation = LibcContinuation{
@@ -469,7 +471,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                                  inner_frame - 1992, 0, 0, 16384},
                                     decoder_fill_run(image.bias, inner_frame), nested_depth,
                                     PlatformCall{Service::compare, user_trap + 90, image.bias + 0x1c580,
-                                                 inner_frame - 328, image.bias + 0x21f13f2, image.bias + 0x21f3efe}};
+                                                 inner_frame - 328, image.bias + 0x21f13f2, image.bias + 0x21f3efe},
+                                    PlatformCall{Service::copy, user_trap + 10, image.bias + 0x1cfa5,
+                                                 inner_frame + 56, 0, 0, 65536}};
                             }
                         }
                     }

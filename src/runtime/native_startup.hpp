@@ -59,6 +59,7 @@ struct TextureSites {
     struct Registration {
         PlatformCall owner, limit;
         uint64_t pixels, width, rows;
+        PlatformCall view_owner{}, view_limit{};
     };
     std::optional<Registration> registration{};
 };
@@ -66,7 +67,7 @@ struct LibcContinuation {
     uint64_t image_begin, image_end, stack_begin, stack_end, temporary_begin;
     std::optional<PlatformCall> allocator{}, resize{}, stack_fill_run{};
     uint64_t nested_decoder_depth{};
-    std::optional<PlatformCall> section_name{};
+    std::optional<PlatformCall> section_name{}, buffer_copy{};
 };
 struct MainCall {
     uint64_t address, return_pc;
@@ -76,7 +77,8 @@ struct MainCall {
     std::optional<UserServiceCall> user_service{};
     std::vector<PlatformCall> calls{};
     std::optional<LibcContinuation> continuation{};
-    std::optional<TextureSites> texture{}, nested_texture{}, direct_mapping{}, standalone{};
+    std::optional<TextureSites> texture{};
+    std::vector<TextureSites> alternate_textures{};
     std::vector<PlatformCall> shader_upload{};
     uint64_t shader_image_slot{};
 };
