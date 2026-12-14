@@ -54,7 +54,7 @@ struct PlatformCall {
 };
 struct LibcContinuation {
     uint64_t image_begin, image_end, stack_begin, stack_end, temporary_begin;
-    std::optional<PlatformCall> allocator{};
+    std::optional<PlatformCall> allocator{}, resize{};
 };
 struct MainCall {
     uint64_t address, return_pc;

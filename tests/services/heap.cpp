@@ -180,11 +180,12 @@ void check_realloc() {
 
     memory.readable = 16;
     reject(first, 33, "realloc_read_denied");
-    require(!memory.writes, "write after denied read");
+    require(!memory.writes && heap.owns(first) && !heap.owns(first + 32), "read failure lost ownership");
     memory.readable = 17;
     memory.writable = 32 + 16;
     reject(first, 33, "realloc_write_denied");
-    require(heap.contains(first, 17) && !heap.contains(first + 32, 1), "replacement leaked");
+    require(heap.owns(first) && !heap.owns(first + 1) && heap.contains(first, 17) &&
+            !heap.owns(first + 32), "replacement leaked");
     memory.writable = 32 + 17;
     const auto grown = heap.realloc(memory, first, 33);
     auto expected = original;

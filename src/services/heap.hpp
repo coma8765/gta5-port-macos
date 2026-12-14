@@ -55,6 +55,9 @@ private:
     }
 
 public:
+    // Unlike a span check, ownership requires the original allocation base.
+    [[nodiscard]] bool owns(uint64_t address) const { return live_.contains(address); }
+
     [[nodiscard]] bool contains(uint64_t address, uint64_t size) const {
         const auto next = live_.upper_bound(address);
         if (!size || next == live_.begin()) return false;

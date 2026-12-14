@@ -484,8 +484,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_platform_call");
                 return heap.realloc(engine.memory(), args.rdi, args.rsi);
             })) return event;
-            last_allocation = event.exit.state.rax;
-            allocation_size = call.length;
+            // A failed resize leaves the original allocation and its extent live.
+            if (!call.output || event.exit.state.rax) {
+                last_allocation = event.exit.state.rax;
+                allocation_size = call.length;
+            }
             break;
         case Service::deallocate:
             if (!run(services::free_binding, [&](const auto& args) {
