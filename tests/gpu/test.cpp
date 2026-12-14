@@ -125,7 +125,92 @@ void test_indirect_tables() {
     rejects([&] { inspect({words, shared}); }, "table_limit", 10);
 }
 
+void test_command_events() {
+    constexpr Address base = 0x100000080;
+    std::array<uint8_t, 8> table{8, 0, 0, 0, 0x44};
+    Snapshot memory[]{{base, table}};
+    Word words[]{
+        0xc0027600, 8, 0x11, 0x22,
+        0xc0012d00, 3, 2,
+        0xc0036300, 0x80, 1, 0x80000000, 1,
+        0xc0012d00, 3, 2
+    };
+    CommandReducer queue;
+    rejects([&]{ queue.reduce({words, {}}); }, "missing_range", 7, base, 8);
+    const auto events = queue.reduce({words, memory});
+    check(events.size() == 2);
+    check(events[0].kind == CommandKind::draw && events[0].offset == 4 && events[0].count == 3);
+    check(events[1].kind == CommandKind::draw && events[1].offset == 12 && events[1].count == 3);
+    // Reverse the order, then clobber both borrowed inputs.
+    Word reverse[]{0xc0036300, 0x80, 1, 0x80000000, 1,
+                   0xc0017600, 8, 0x11, 0xc0012d00, 3, 2};
+    const auto reversed = queue.reduce({reverse, memory});
+    table.fill(0);
+    for (auto& word : words) word = 0;
+    check(events[0].get(0x2c08) == 0x11 && events[0].require(0x2c09) == 0x22);
+    check(events[1].get(0x2c08) == 0x44 && events[1].get(0x2c09) == 0x22);
+    check(reversed.size() == 1 && reversed[0].get(0x2c08) == 0x11 &&
+          reversed[0].get(0x2c09) == 0x22);
+
+    Word repeat[]{0xc0017600, 8, 0x11, 0xc0012d00, 3, 2,
+                  0xc0017600, 8, 0x11, 0xc0031500, 42, 1, 1, 0x41};
+    const auto same = queue.reduce({repeat, {}});
+    check(same.size() == 2 && same[0].state == reversed[0].state && same[1].state == same[0].state);
+    check(same[1].kind == CommandKind::dispatch && same[1].offset == 9 && same[1].count == 42);
+    queue.reset();
+    const auto after = queue.reduce({repeat, {}});
+    check(after.size() == 2 && !after[0].get(0x2c09) && same[0].get(0x2c09) == 0x22);
+    rejects([&]{ after[0].require(0x2c09); }, "missing_register", 3, 0x2c09);
+}
+
+void test_banks() {
+    std::array<uint8_t, 16> table{8, 0, 0, 0, 0x44, 0, 0, 0, 8, 0, 0, 0, 0x55};
+    Snapshot memory[]{{0x80, table}};
+    Word setup[]{0xc0039f00, 0x80, 0, 0x80000000, 2,
+                 0xc0036400, 0x80, 0, 0x80000000, 1,
+                 0xc0017600, 8, 0};
+    CommandReducer queue;
+    check(queue.reduce({setup, memory}).empty());
+    Word draw[]{0xc0012d00, 3, 2};
+    const auto events = queue.reduce({draw, {}});
+    check(events.size() == 1 && events[0].get(0x2c08) == 0 && !events[0].get(0x2c09));
+    check(events[0].get(0xa008) == 0x55 && events[0].get(0xc008) == 0x44);
+    check(!events[0].get(8) && !events[0].get(UINT32_MAX));
+    table[1] = 4;
+    rejects([&]{ queue.reduce({setup, memory}); }, "unsupported_register", 0);
+}
+
+void test_reduction_failure() {
+    CommandReducer queue([](Word reg) { return reg == 0x2c08; });
+    Word bad[]{0xc0017600, 8, 0x11, 0xc0012d00, 3, 2, 0xc001ff00, 3, 2};
+    check(inspect({bad, {}}).size() == 3);
+    auto reduce = [&]{ return queue.reduce({bad, {}}); };
+    rejects(reduce, "unsupported_operation", 6);
+    bad[6] = 0xc0017600;
+    rejects(reduce, "unsupported_register", 6);
+    bad[6] = 0xc0012d01;
+    rejects(reduce, "unsupported_operation", 6);
+    bad[6] = 0xc0012d00;
+    bad[8] = 1;
+    rejects(reduce, "unsupported_draw", 6);
+    Word dispatch[]{0xc0031500, 1, 1, 1, 0x41};
+    auto submit = [&]{ return queue.reduce({dispatch, {}}); };
+    for (auto& field : std::span(dispatch).subspan(1)) {
+        const auto valid = field;
+        field = 0;
+        rejects(submit, "unsupported_dispatch", 0);
+        field = valid;
+    }
+    const auto events = submit();
+    check(events.size() == 1 && !events[0].get(0x2c08));
+    dispatch[0] = 0xc0021500;
+    rejects([&]{ queue.reduce({std::span(dispatch).first(4), {}}); }, "unsupported_dispatch", 0);
+}
+
 int main() {
+    test_command_events();
+    test_banks();
+    test_reduction_failure();
     test_indirect_tables();
     test_synthetic_registers();
     test_fragment_gain();

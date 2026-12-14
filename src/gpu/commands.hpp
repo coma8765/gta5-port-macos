@@ -1,6 +1,7 @@
 #pragma once
 #include <ps5/gpu.hpp>
 #include <array>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -38,6 +39,31 @@ struct Packet {
 // there, while normal inspection requires every referenced register pair.
 enum class RegisterTables { all, c1_uc_only };
 std::vector<Packet> inspect(Submission input, RegisterTables tables = RegisterTables::all);
+
+// Generated draw and 1D dispatch boundaries. The consumer decides which
+// register values are required by its shader and resource layout.
+enum class CommandKind { draw, dispatch };
+struct RegisterFile;
+struct CommandEvent {
+    CommandKind kind;
+    std::size_t offset;
+    Word count; // vertices or dispatch X
+    std::shared_ptr<const RegisterFile> state;
+
+    std::optional<Word> get(Word absolute) const;
+    Word require(Word absolute) const;
+};
+
+// One instance per ordered queue. Accept only writes in the consumer's
+// supported layout when a filter is supplied. Failed reductions commit nothing.
+class CommandReducer {
+    bool (*allowed)(Word);
+    std::shared_ptr<const RegisterFile> state;
+public:
+    explicit CommandReducer(bool (*filter)(Word) = nullptr) : allowed(filter) {}
+    std::vector<CommandEvent> reduce(Submission input);
+    void reset() { state.reset(); }
+};
 
 struct Move {
     Word vdst;
