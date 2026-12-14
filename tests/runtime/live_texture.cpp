@@ -246,11 +246,13 @@ void continued_upload() {
     const auto source = heap.malloc(bytes);
     std::stop_source cancel;
     auto deadline = std::chrono::steady_clock::time_point::max();
+    cpu::Exit exit{};
     auto select = [&](const PlatformCall& site, cpu::Registers r = {}) {
         r.rsp = site.rsp;
         r.rip = site.trap_pc + 1;
-        return upload.select(sites, *engine, heap, direct, source, bytes,
-                             {cpu::Reason::service, r, {}, site.trap_pc}, site.return_pc, cancel.get_token(), deadline);
+        exit = {cpu::Reason::service, r, {}, site.trap_pc};
+        return upload.dispatch(sites, *engine, heap, direct, source, bytes, exit,
+                               site.return_pc, cancel.get_token(), deadline);
     };
     auto returned = [&](const PlatformCall& call) { upload.returned(*engine, call, source, bytes); };
     cpu::Registers args{.rdi = size, .rsi = size, .rdx = 12, .rcx = frame - 280};
@@ -297,15 +299,23 @@ void continued_upload() {
         services::guest_memcpy(memory, copy.output, copy.source, copy.length);
         returned(copy);
     }
+    auto rejected = [&](cpu::Reason reason, std::string_view detail) {
+        return !select(sites.release, {.rdi = source}) && exit.reason == reason && exit.detail == detail &&
+               exit.trap_pc == sites.release.trap_pc && upload.active() && heap.owns(source, bytes);
+    };
     engine->write(base + 31, std::array<uint8_t, 1>{1});
-    check(!select(sites.release, {.rdi = source}), "corrupt padding");
-    engine->write(base + 31, std::array<uint8_t, 1>{0});
+    check(!select(sites.label) && exit.reason == cpu::Reason::service, "unsupported site");
+    check(rejected(cpu::Reason::fault, "texture_upload_mismatch"), "corrupt padding");
     cancel.request_stop();
-    check(!select(sites.release, {.rdi = source}), "release during cancellation");
+    check(rejected(cpu::Reason::cancelled, "cancelled"), "release during cancellation");
     cancel = std::stop_source{};
     deadline = std::chrono::steady_clock::now();
-    check(!select(sites.release, {.rdi = source}), "release after deadline");
+    check(rejected(cpu::Reason::cancelled, "deadline"), "release after deadline");
     deadline = std::chrono::steady_clock::time_point::max();
+    engine->write(base + 31, std::array<uint8_t, 1>{0});
+    engine->write(base + 27, std::array<uint8_t, 1>{1});
+    check(rejected(cpu::Reason::fault, "texture_upload_mismatch"), "corrupt row");
+    engine->write(base + 27, std::array<uint8_t, 1>{0});
     auto release = select(sites.release, {.rdi = source}).value();
     heap.free(release.output);
     returned(release);

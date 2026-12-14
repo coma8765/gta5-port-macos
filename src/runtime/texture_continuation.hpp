@@ -33,13 +33,9 @@ class TextureUpload {
         return true;
     }
 
-public:
-    bool active() const { return step != Step::allocate; }
-
     std::optional<PlatformCall> select(const TextureSites& sites, cpu::Engine& engine,
                                        const services::Heap& heap, const services::DirectMemory& direct,
-                                       uint64_t pixels, uint64_t extent, const cpu::Exit& exit, uint64_t ret,
-                                       std::stop_token cancel, Clock::time_point deadline) const {
+                                       uint64_t pixels, uint64_t extent, const cpu::Exit& exit, uint64_t ret) const {
         const auto& r = exit.state;
         auto match = [&](const PlatformCall& call) {
             return exit.reason == cpu::Reason::service && exit.trap_pc == call.trap_pc &&
@@ -88,11 +84,35 @@ public:
         case Step::release: {
             auto call = sites.release;
             if (!match(call) || r.rdi != source || !direct.mapped(destination, size) ||
-                !engine.gpu_readable(destination, size) || !uploaded(engine, cancel, deadline)) return {};
+                !engine.gpu_readable(destination, size)) return {};
             call.output = source;
             return call;
         }
         }
+        return {};
+    }
+
+public:
+    bool active() const { return step != Step::allocate; }
+
+    std::optional<PlatformCall> dispatch(const TextureSites& sites, cpu::Engine& engine,
+                                         const services::Heap& heap, const services::DirectMemory& direct,
+                                         uint64_t pixels, uint64_t extent, cpu::Exit& exit, uint64_t ret,
+                                         std::stop_token cancel, Clock::time_point deadline) const {
+        auto call = select(sites, engine, heap, direct, pixels, extent, exit, ret);
+        const bool verify = call && step == Step::release;
+        const bool mismatch = verify && !uploaded(engine, cancel, deadline);
+        // Verification polls both limits. An interrupted comparison is not a mismatch.
+        if (cancel.stop_requested() || Clock::now() >= deadline) {
+            exit.reason = cpu::Reason::cancelled;
+            exit.detail = cancel.stop_requested() ? "cancelled" : "deadline";
+        } else if (mismatch) {
+            exit.reason = cpu::Reason::fault;
+            exit.detail = "texture_upload_mismatch";
+        } else {
+            return call;
+        }
+        engine.cancel();
         return {};
     }
 
