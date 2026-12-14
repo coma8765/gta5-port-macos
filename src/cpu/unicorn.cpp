@@ -1,5 +1,6 @@
 #include "ps5/cpu.hpp"
 #include "vex.hpp"
+#include "aes_rounds.hpp"
 #include "forward_copy.hpp"
 #include "paeth.hpp"
 #include "vector.hpp"
@@ -16,7 +17,7 @@
 
 namespace ps5::cpu {
 #ifdef PS5_TEST_DEADLINE_POLLS
-thread_local unsigned deadline_polls{}, fill_batches{};
+thread_local unsigned deadline_polls{}, round_batches{}, fill_batches{};
 #endif
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -232,6 +233,20 @@ class Unicorn final : public Engine {
             self.started = true;
             if (size < 3 || size > 9 || size == 7) return;
             if (const auto* op = self.checked.immutable_text(uc, pc)) {
+#ifdef __ARM_FEATURE_AES
+                if (size == 4 && op[0] == 0x83 && pc % 4096 <= 4096 - aes_rounds::width &&
+                    op[1] == 0x7d && op[3] == 10) {
+#ifdef PS5_TEST_DEADLINE_POLLS
+                    const auto before = self.remaining;
+#endif
+                    if (!aes_rounds::batch(uc, self.checked, op, pc, self.checkpoint, self.remaining))
+                        self.halt(Reason::fault, "aes_round_commit_failed");
+#ifdef PS5_TEST_DEADLINE_POLLS
+                    if (self.remaining < before) ++round_batches;
+#endif
+                    return;
+                }
+#endif
                 if (size == 3 && op[0] == 0x8b && pc % 4096 <= 4096 - 123 &&
                     op[1] == 0x45 && op[3] == 0x3b && op[4] == 0x45) {
                     if (!paeth::batch(uc, self.checked, op, pc, self.checkpoint, self.remaining))

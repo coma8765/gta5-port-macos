@@ -845,6 +845,7 @@ LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limit
             checkpoints(report, stages, limits.max_dispatches, [&](auto current, auto& next, auto budget) {
                 auto remaining = limits;
                 remaining.max_dispatches = budget;
+                remaining.upload_slices = current == LiveMode::launch && count == 1;
                 attempt(next, *tree, current, {remaining, prep.deadline});
             });
         } catch (const std::exception& error) {

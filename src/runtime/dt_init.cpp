@@ -890,6 +890,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (call.service == Service::copy) ++texture_rows;
             if (call.service == Service::deallocate) ++texture_uploads;
         } else if (next && call.service != Service::fill_run) ++continued_calls;
+        // The pinned first upload checks all rows before free. Subsequent
+        // uploads pass TextureUpload's comparison and release state machine.
+        // In both cases the guest RET and caller frame have been checked.
+        if (call.service == Service::deallocate && main.texture && guarded_releases == 1 &&
+            (texture || call.before_free) && call.trap_pc == main.texture->release.trap_pc &&
+            call.return_pc == main.texture->release.return_pc && call.rsp == main.texture->release.rsp)
+            slices.released(1 + texture_uploads, elapsed, cancel, max_ticks, deadline);
         if (call.batch_after_return) {
             // A single runnable context needs no rotation during long guest
             // loops. All service traps, checkpoints and the absolute deadline

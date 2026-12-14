@@ -2,6 +2,7 @@
 #include "gpu/capture.hpp"
 #include "gpu/submission.hpp"
 #include "ps5/cpu.hpp"
+#include "runtime/upload_slices.hpp"
 #include "services/read.hpp"
 #include "services/constructors.hpp"
 #include "services/game_intent.hpp"
@@ -54,6 +55,7 @@ class Session {
     std::vector<unsigned> runnable;
     uint64_t quantum;
     unsigned max_ticks;
+    UploadSlices slices;
     std::chrono::steady_clock::time_point deadline;
     std::size_t next{};
     std::optional<unsigned> previous;
@@ -202,5 +204,11 @@ public:
     void retire(unsigned thread);
     unsigned switches() const { return changes; }
     unsigned ticks() const { return elapsed; }
+    void enable_upload_slices(unsigned dispatches, std::chrono::milliseconds timeout) {
+        if (elapsed) throw std::logic_error("session_already_running");
+        slices = {dispatches, timeout};
+    }
+    unsigned execution_slices() const { return slices.count; }
+    auto current_deadline() const { return deadline; }
 };
 }

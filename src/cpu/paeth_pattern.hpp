@@ -1,27 +1,11 @@
 #pragma once
 
-#include <array>
-#include <bit>
-#include <cstdint>
-#include <cstddef>
-#include <initializer_list>
+#include "instruction_pattern.hpp"
 
 // Restricted x86-64 instruction templates for the PNG Paeth predictor.
 // Derive stack operands and direct relative branches from local parameters.
 // No guest addresses, source bytes, symbols or title identifiers are needed.
 namespace ps5::cpu::paeth {
-template<size_t N> struct Pattern {
-    std::array<uint8_t, N> code{};
-    unsigned cursor{};
-    constexpr void emit(std::initializer_list<uint8_t> instruction) {
-        for (auto byte : instruction) code.at(cursor++) = byte;
-    }
-    constexpr void word(int32_t value) {
-        for (auto byte : std::bit_cast<std::array<uint8_t, 4>>(value)) code.at(cursor++) = byte;
-    }
-    constexpr void branch(unsigned target) { word(int32_t(target) - int32_t(cursor + 4)); }
-};
-
 constexpr auto predictor() {
     Pattern<166> p;
     // Signed 32-bit operands at disp8(%rsp). All slots are defined
