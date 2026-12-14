@@ -1,11 +1,12 @@
 #pragma once
 #include "runtime/agc_indirect.hpp"
+#include "runtime/agc_rebind.hpp"
 
 #include <array>
 #include <bit>
 #include <stdexcept>
 
-// Exercise both register spaces with generated guest descriptors and packets.
+// Exercise all register spaces with generated guest descriptors and packets.
 inline void test_agc_indirect() {
     using namespace ps5;
     using namespace ps5::runtime;
@@ -72,8 +73,30 @@ inline void test_agc_indirect() {
             p[index] ^= index == 1 ? 8u : 1u;
         }
         store(buffer, p);
-        if (add(*engine, {.rdi = buffer, .rsi = 2}) || add(*engine, {.rdi = buffer, .rsi = 3}))
-            throw std::runtime_error("indirect count patch failed");
+        if (add(*engine, {.rdi = buffer, .rsi = 2}))
+            throw std::runtime_error("initial indirect count patch failed");
+        p[4] = 2;
+        uint64_t count = 2, pending = 0;
+        auto copy = [&](const auto& pairs) {
+            indirect::verify_copy(*engine, buffer, opcode, regs, count, pending);
+            pending = pairs.size();
+            store(regs + count * 8, pairs);
+        };
+        const std::array<uint64_t, 3> original{1, 2, 3};
+        copy(original);
+        // The first rebind is in sequence but cannot displace a staged append.
+        PixelRebind bind;
+        if (opcode == indirect::cx && !bind.accepts(0, Service::cx_copy, 0))
+            throw std::runtime_error("expected first pixel rebind");
+        reject([&](cpu::Engine&, const cpu::Registers&) {
+            copy(std::array<uint64_t, 1>{sentinel});
+        }, {});
+        verify(regs + 16, original);
+        if (count != 2 || pending != 3 || bind.pending() || add(*engine, {.rdi = buffer, .rsi = pending}))
+            throw std::runtime_error("lost pending register copy");
+        count += pending;
+        pending = 0;
+        indirect::verify_copy(*engine, buffer, opcode, regs, count, pending);
         p[4] = 5;
         indirect::verify_list(*engine, buffer, opcode, regs, 5);
         verify_all();

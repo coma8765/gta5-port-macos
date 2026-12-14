@@ -1709,10 +1709,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             const bool cx = call.service <= Service::cx_add, uc = call.service >= Service::uc_indirect;
             auto& [packet, table, count, pending] = cx ? context : uc ? config : shader_list;
-            auto verify_list = [&] {
-                indirect::verify_list(engine, packet, cx ? indirect::cx : uc ? indirect::uc : indirect::sh,
-                                      table, count);
-            };
+            const auto header = cx ? indirect::cx : uc ? indirect::uc : indirect::sh;
             const auto dcb = call.output;
             if (call.service == Service::cx_indirect || call.service == Service::sh_indirect ||
                 call.service == Service::uc_indirect) {
@@ -1736,7 +1733,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (call.service == Service::cx_copy || call.service == Service::sh_copy ||
                        call.service == Service::uc_copy) {
                 if (!run(services::memcpy_binding, [&](const auto& args) {
-                    verify_list();
+                    indirect::verify_copy(engine, packet, header, table, count, pending);
                     uint64_t source{};
                     if (call.output) {
                         pending = call.output;
@@ -1754,7 +1751,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
                 })) return event;
             } else if (!run(cx ? cx_add_binding : uc ? uc_add_binding : sh_add_binding, [&](const auto& args) {
-                verify_list();
+                indirect::verify_list(engine, packet, header, table, count);
                 if (args.rdi != packet || args.rsi != pending)
                     throw std::runtime_error("invalid_register_count");
                 const auto status = (cx ? agc_cx_add : uc ? agc_uc_add : agc_sh_add)(engine, args);
