@@ -55,6 +55,7 @@ struct PlatformCall {
 struct TextureSites {
     PlatformCall allocate, label, map, clear, copy, release;
     uint64_t row_pitch;
+    bool mapping_only{};
 };
 struct LibcContinuation {
     uint64_t image_begin, image_end, stack_begin, stack_end, temporary_begin;
@@ -69,7 +70,7 @@ struct MainCall {
     std::optional<UserServiceCall> user_service{};
     std::vector<PlatformCall> calls{};
     std::optional<LibcContinuation> continuation{};
-    std::optional<TextureSites> texture{}, nested_texture{};
+    std::optional<TextureSites> texture{}, nested_texture{}, direct_mapping{};
 };
 MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);
 

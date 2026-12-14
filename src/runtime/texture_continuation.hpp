@@ -11,6 +11,7 @@ namespace ps5::runtime {
 class TextureUpload {
     enum class Step { allocate, label, map, clear, copy, release };
     Step step{Step::allocate};
+    const TextureSites* pinned{};
     uint64_t source{}, bytes{}, physical{}, destination{}, size{};
     uint64_t row{}, width{}, pitch{};
 
@@ -41,7 +42,9 @@ class TextureUpload {
             return exit.reason == cpu::Reason::service && exit.trap_pc == call.trap_pc &&
                    r.rip == call.trap_pc + 1 && ret == call.return_pc && r.rsp == call.rsp;
         };
-        if (!extent || !heap.owns(pixels, extent)) return {};
+        if (sites.mapping_only) {
+            if (pixels || extent) return {};
+        } else if (!extent || !heap.owns(pixels, extent)) return {};
         if (active() && (pixels != source || extent != bytes)) return {};
         switch (step) {
         case Step::allocate: {
@@ -93,6 +96,17 @@ class TextureUpload {
     }
 
 public:
+    // The profile lives for the session. Pin the caller at allocation,
+    // including its output slots, until the sequence has returned.
+    const TextureSites& layout(const MainCall& main, uint64_t rsp) {
+        if (!active()) {
+            pinned = &main.texture.value();
+            for (const auto* alt : {&main.nested_texture, &main.direct_mapping})
+                if (*alt && (*alt)->allocate.rsp == rsp) pinned = &alt->value();
+        }
+        return *pinned;
+    }
+
     bool active() const { return step != Step::allocate; }
 
     std::optional<PlatformCall> dispatch(const TextureSites& sites, cpu::Engine& engine,
@@ -128,7 +142,8 @@ public:
         case Step::label: step = Step::map; break;
         case Step::map:
             destination = word(engine, call.output);
-            step = Step::clear;
+            if (!bytes) *this = {};
+            else step = Step::clear;
             break;
         case Step::clear: step = Step::copy; break;
         case Step::copy:

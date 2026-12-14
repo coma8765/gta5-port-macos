@@ -329,15 +329,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             const auto ret = stack_word(engine, event.exit.state.rsp);
             texture = main.texture && (upload.active() || ret == main.texture->allocate.return_pc);
             if (texture) {
-                if (!last_allocation || *last_allocation < main.continuation->temporary_begin) return event;
-                // Pin one complete caller layout until its verified release.
-                if (!upload.active()) {
-                    sites = &*main.texture;
-                    if (main.nested_texture && event.exit.state.rsp == main.nested_texture->allocate.rsp)
-                        sites = &*main.nested_texture;
-                }
+                sites = &upload.layout(main, event.exit.state.rsp);
+                if (sites->mapping_only ? last_allocation.has_value() :
+                    (!last_allocation || *last_allocation < main.continuation->temporary_begin)) return event;
                 next = upload.dispatch(*sites, engine, heap, direct_memory,
-                                       *last_allocation, allocation_size, event.exit, ret, cancel, deadline);
+                                       last_allocation.value_or(0), allocation_size, event.exit, ret, cancel, deadline);
             } else {
                 next = next_libc_call(*main.continuation, heap, binding, event.exit, ret);
             }

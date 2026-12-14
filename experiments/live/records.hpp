@@ -52,6 +52,11 @@ inline TextureSites texture_sites(uint64_t bias, uint64_t frame) {
     };
 }
 
+inline TextureSites mapping_sites(uint64_t bias, uint64_t frame) {
+    const auto sites = texture_sites(bias, frame + 128);
+    return {sites.allocate, sites.label, sites.map, {}, {}, {}, 0, true};
+}
+
 inline PlatformCall allocator_site(uint64_t bias, uint64_t rsp, uint64_t size) {
     return {Service::callback_allocate, allocation_trap, bias + 0x100d60, rsp,
             bias + 0x2d77938, bias + 0x2272580, size, bias + 0x2252620};

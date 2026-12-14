@@ -456,6 +456,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 constexpr uint64_t nested_depth = 96;
                                 startup.main_call->texture = texture_sites(image.bias, inner_frame);
                                 startup.main_call->nested_texture = texture_sites(image.bias, inner_frame - nested_depth);
+                                // The same mapping helper also runs without a pixel source.
+                                startup.main_call->direct_mapping = mapping_sites(image.bias, inner_frame);
                                 startup.main_call->continuation = LibcContinuation{
                                     image.bias, image.bias + image.module.segments.back().vaddr,
                                     top - stack_size, startup.entry.rsp - 48, image_data,

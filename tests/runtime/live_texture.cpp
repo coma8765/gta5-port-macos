@@ -248,7 +248,7 @@ void continuation() {
           release->return_pc == bias + 0x58dd && release->rsp == frame - 344, "allocation site");
 }
 
-void continued_upload(uint64_t depth) {
+void continued_upload(uint64_t depth, bool mapping = false) {
     auto engine = cpu::unicorn();
     auto& memory = engine->memory();
     engine->map(frame - 16384, 16384, 6);
@@ -256,9 +256,13 @@ void continued_upload(uint64_t depth) {
     services::Heap heap;
     services::DirectMemory direct;
     TextureUpload upload;
-    const auto sites = texture_sites(0x800000, frame - depth);
+    MainCall main{};
+    main.texture = texture_sites(0x800000, frame);
+    main.nested_texture = texture_sites(0x800000, frame - 96);
+    main.direct_mapping = mapping_sites(0x800000, frame);
+    const auto sites = mapping ? *main.direct_mapping : texture_sites(0x800000, frame - depth);
     constexpr uint64_t size = 65536, bytes = 24;
-    const auto source = heap.malloc(bytes);
+    const auto source = mapping ? 0 : heap.malloc(bytes);
     std::stop_source cancel;
     auto deadline = std::chrono::steady_clock::time_point::max();
     cpu::Exit exit{};
@@ -266,11 +270,16 @@ void continued_upload(uint64_t depth) {
         r.rsp = site.rsp;
         r.rip = site.trap_pc + 1;
         exit = {cpu::Reason::service, r, {}, site.trap_pc};
-        return upload.dispatch(sites, *engine, heap, direct, source, bytes, exit,
+        const auto& selected = upload.layout(main, site.rsp);
+        return upload.dispatch(selected, *engine, heap, direct, source, mapping ? 0 : bytes, exit,
                                site.return_pc, cancel.get_token(), deadline);
     };
-    auto returned = [&](const PlatformCall& call) { upload.returned(*engine, call, source, bytes); };
+    auto returned = [&](const PlatformCall& call) { upload.returned(*engine, call, source, mapping ? 0 : bytes); };
     cpu::Registers args{.rdi = size, .rsi = size, .rdx = 12, .rcx = frame - depth - 280};
+    if (mapping) {
+        check(!select(main.texture->allocate, args), "upload without source");
+        args.rcx = frame - 152;
+    }
     auto allocate = select(sites.allocate, args).value();
     check(allocate.length == size, "guest allocation size");
     direct.allocate(memory, size, size, 12, allocate.output);
@@ -291,6 +300,11 @@ void continued_upload(uint64_t depth) {
                          engine->write(base, data);
                      });
     returned(map);
+    if (mapping) {
+        check(!upload.active() && direct.mapped(base, size), "standalone mapping lifetime");
+        check(!select(main.texture->release), "mapping has no source release");
+        return;
+    }
     returned(select(sites.clear).value());
     auto locals = [&](uint32_t y, uint32_t pitch) {
         engine->write(sites.row_pitch, std::bit_cast<std::array<uint8_t, 8>>(std::array{y, pitch}));
@@ -415,6 +429,7 @@ int main() try {
     continuation();
     continued_upload(0);
     continued_upload(96);
+    continued_upload(0, true);
     upload();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
