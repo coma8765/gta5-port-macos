@@ -553,6 +553,77 @@ void forward_loop(uint64_t from, uint64_t to, uint64_t budget, uint64_t stop = 0
     check(execute(1) == execute(7), "forward byte copy disagrees with scalar execution");
 }
 
+// Generate a byte run with independent local offsets. The scalar control
+// reverses the encoding of movq %rax,%rdx without changing instruction size.
+void byte_runs() {
+    constexpr uint64_t frame = data + 256, cursor = frame - 40;
+    constexpr uint32_t count = 117;
+    constexpr uint8_t value = 0x47;
+    constexpr uint64_t initial = 0x123456789abcdef0;
+    auto execute = [&](bool scalar, unsigned quantum, uint64_t dst, uint64_t stop) {
+        std::vector<uint8_t> body{
+            0x8a, 0x4d, 256 - 65,        // movb value,%cl
+            0x48, 0x8b, 0x45, 256 - 40,  // movq cursor,%rax
+            0x48, 0x89, 0xc2,            // movq %rax,%rdx
+            0x48, 0x83, 0xc2, 1,         // addq $1,%rdx
+            0x48, 0x89, 0x55, 256 - 40,  // movq %rdx,cursor
+            0x88, 0x08,                  // movb %cl,(%rax)
+            0x8b, 0x45, 256 - 60, 0x83, 0xc0, 0xff, // load and decrement
+            0x89, 0x45, 256 - 60, 0x83, 0xf8, 0,    // store and compare
+        };
+        if (scalar) {
+            body[8] = 0x8b;
+            body[9] = 0xd0;
+        }
+        body.insert(body.end(), {0x0f, 0x85, uint8_t(0 - body.size() - 6), 0xff, 0xff, 0xff,
+                                 0x9c, 0x41, 0x58, 0xcc}); // jne start; pushfq; pop r8; int3
+        auto cpu = unicorn();
+        cpu->map(code, page, 1);
+        cpu->map(data, page, 6);
+        cpu->map(source, page, 6);
+        cpu->write(code, body);
+        cpu->write(frame - 65, std::array<uint8_t, 1>{value});
+        cpu->write(frame - 60, std::bit_cast<std::array<uint8_t, 4>>(count));
+        cpu->write(cursor, std::bit_cast<std::array<uint8_t, 8>>(dst));
+        auto id = cpu->create({.rip = code, .rsp = data + page, .rcx = initial, .rbp = frame});
+        std::vector<std::array<uint64_t, 7>> trace;
+        deadline_polls = 0;
+        Exit result;
+        do {
+            result = run(*cpu, id, quantum, stop);
+            const auto& r = result.state;
+            trace.push_back({r.rip, r.rsp, r.rax, r.rcx, r.rdx, r.r8, deadline_polls});
+            check(trace.size() <= (11 * count + 3) / quantum + 1, "byte run dispatch limit");
+        } while (result.reason == Reason::budget);
+        std::array<uint8_t, page> output{}, stack{};
+        cpu->read(source, output);
+        cpu->read(data, stack);
+        const auto& r = result.state;
+        if (stop) check(result.reason == Reason::stopped && r.rip == stop, "byte run checkpoint");
+        else if (dst > source) check(result.reason == Reason::fault && result.fault_address == source + page,
+                                     "byte run fault");
+        else {
+            check(result.reason == Reason::service && result.trap_pc == code + body.size() - 1 &&
+                  r.rcx == ((initial & ~uint64_t{255}) | value) && (r.r8 & 0x8d5) == 0x44,
+                  "byte run exit or flags");
+            if (dst == source) {
+                std::array<uint8_t, page> expected{};
+                std::fill_n(expected.begin(), count, value);
+                check(output == expected && r.rdx == dst + count && !r.rax, "byte run output");
+            }
+        }
+        return std::tuple{std::move(trace), output, stack};
+    };
+    auto compare = [&](unsigned quantum, uint64_t dst = source, uint64_t stop = 0) {
+        check(execute(true, quantum, dst, stop) == execute(false, quantum, dst, stop),
+              "byte run differs from scalar execution");
+    };
+    for (unsigned quantum : {21, 22, 23, 1024, 1045, 1046, 1047, 2048}) compare(quantum);
+    compare(2048, source, code + 18); // stop before the store
+    compare(2048, source + page - 95);
+    compare(2048, cursor); // first store redirects subsequent writes
+}
+
 // Keep code permissions, lengths, guest traffic and dispatches identical.
 // Reverse the MOV encoding direction for the scalar control only.
 void benchmark_copy() {
@@ -795,6 +866,7 @@ int main(int argc, char** argv) try {
     prefix_collisions();
     rewritten_operand(false);
     rewritten_operand(true);
+    byte_runs();
     for (unsigned budget : {29, 30, 45, 56, 1024, 2048, 2580, 2581})
         forward_loop(source, source + 3, budget);
     forward_loop(source, source + 512, 3000);

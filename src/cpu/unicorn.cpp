@@ -238,6 +238,12 @@ class Unicorn final : public Engine {
                         self.halt(Reason::fault, "paeth_commit_failed");
                     return;
                 }
+                if (size == 3 && op[0] == 0x8a && pc % 4096 <= 4096 - forward_copy::fill_width &&
+                    op[1] == 0x4d && self.checkpoint - pc >= forward_copy::fill_width) {
+                    if (!forward_copy::batch<true>(uc, self.checked, op, self.remaining))
+                        self.halt(Reason::fault, "fill_commit_failed");
+                    return;
+                }
                 if (size == 4 && op[0] == 0x48 && pc % 4096 <= 4096 - forward_copy::width &&
                     op[1] == 0x8b && op[2] == 0x45 && self.checkpoint - pc >= forward_copy::width) {
                     if (!forward_copy::batch(uc, self.checked, op, self.remaining))
