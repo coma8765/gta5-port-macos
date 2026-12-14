@@ -10,8 +10,16 @@ Master at `d0a5811` contains the application services, upload checks and #42 win
 | --- | --- |
 | Release master, texture upload | All 97 tests passed. The guest returned from 919 main services and stopped before freeing the pixels. The source digest matched. |
 | Runtime `902e274` with the AppKit change from `05d02eb`, automatic launch via CLI | The guest freed the pixels and reached a new 565,184-byte allocation request. The run took 56,338 dispatches and 3.300 seconds. The source digest matched. The new call was initially unverified. |
+| AppKit with the same changes | Stop interrupted qualification and the restarted worker reached the same allocation request. This covers startup cancellation only. |
+| [Runtime #47](https://github.com/coma8765/gta5-port-macos/pull/47) through `443c30b` with [AppKit #48](https://github.com/coma8765/gta5-port-macos/pull/48) | The CLI and restarted app both confirmed texture source release and 12 subsequent automatic libc returns, with 933 services in main. Both reached the deadline in a later resource decode. |
+| With [CPU #49](https://github.com/coma8765/gta5-port-macos/pull/49) at `ab6b0de` | The same service count reached the 65,536-dispatch limit in 4.454 seconds. Timing varies across runs. |
+| With launch-only batching at `12ef60e` and the CPU change | All 97 CPU-enabled tests passed, including 8 private checks. All 30 tests in the separate CPU-disabled build had also passed. The guest returned through 940 main services, including 19 automatic libc calls. It reached an indirect allocator request for 15,110 bytes in 61,719 dispatches and 4.814 seconds. |
+| AppKit launch with runtime `2381ca3` and CPU `ab6b0de` | All 97 tests passed again. The app acknowledged cancellation during qualification, restarted and reached 948 main-service returns. The indirect allocation returned. The decoder then requested a resize of an existing buffer to 16,384 bytes. The worker reported an unverified service boundary after 61,739 dispatches in 4.769 seconds. |
+| Runtime `7b01392` and CPU `ab6b0de` | All 97 Release tests passed with the resize checks. One worker failed qualification before dispatch. The qualified CLI retry and AppKit restart hit the deadline after 933 main services at 59,830 and 52,321 dispatches respectively. Both preserved the source digest. The guest resize return remains unverified. |
 
-Both attempts reported `not_reached` for graphics and produced no submission file. Retain the five-second and 65,536-dispatch safeguards. Continue from the latest qualified operation. Capture only checked guest submissions and wait for an observed controller read before connecting the focused keyboard to that call.
+**Next experiment** — Profile the second resource decode under the same five-second limit. Compare dispatches and guest progress at the checked reader release, pixel release and decoder entry under matched conditions. Reproduce the hot instruction sequence in a generated test before changing CPU behavior. Recheck the observed resize and subsequent guest operation after qualification.
+
+These attempts reported `not_reached` for graphics and produced no submission file. Retain the five-second and 65,536-dispatch safeguards. Continue from the latest qualified operation. Capture only checked guest submissions and wait for an observed controller read before connecting the focused keyboard to that call.
 
 ## Historical status after #40
 

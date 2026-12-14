@@ -285,12 +285,17 @@ callback. It maps the texture, checks the 832-pixel pitch and compares
 each uploaded row and its padding before the source pixels are freed.
 Automatic launch checks the same rows while the allocation is live, then
 allows the guest to free it and continue. Reports can contain guest register
-values. Keep them outside the repository.
+values. Keep them outside the repository. Automatic launch uses the existing
+16,384-instruction quantum from the reader release onward when only one
+context is runnable. Diagnostic profiles keep their original schedules.
 
 To exercise the AppKit controls with the same private image, run
 `build/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui --smoke-launch "$SOURCE"`
 in an active desktop session. This interrupts qualification, waits for
-cancellation, restarts and prints the second worker report.
+cancellation, restarts and prints the second worker report. The probe can
+succeed at a diagnostic service stop after a confirmed pixel release. Inspect
+the worker JSON for the actual reason and verification status. A budget stop
+still exits unsuccessfully.
 
 These modes stop at a service boundary. They open no host audio device and
 present no frames. See the [static inventory](tools/inventory.md) for a
