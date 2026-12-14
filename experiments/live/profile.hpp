@@ -183,6 +183,16 @@ inline constexpr std::array adapters{
             user_trap + 122, services::thread_join_binding},
     Adapter{Through::launch, "libc", services::memcmp_nid,
             user_trap + 124, services::memcmp_binding},
+    Adapter{Through::launch, "libc", services::qsort_nid,
+            user_trap + 126, services::qsort_binding},
+    Adapter{Through::launch, "libc", services::ldexp_nid,
+            user_trap + 128, services::ldexp_binding},
+    Adapter{Through::launch, "libc", services::log_nid,
+            user_trap + 130, services::log_binding},
+    Adapter{Through::launch, "libc", services::exp_nid,
+            user_trap + 132, services::exp_binding},
+    Adapter{Through::launch, "libc", services::pow_nid,
+            user_trap + 134, services::pow_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

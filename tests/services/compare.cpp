@@ -56,6 +56,28 @@ void binding() {
 
 int main() {
     binding();
+    struct Sort final : cpu::GuestMemory {
+        std::array<uint32_t, 5> values{UINT32_MAX, 3, 0, 3, 0x80000000};
+        bool deny{true};
+        cpu::CopyResult read(uint64_t address, std::span<uint8_t> out) override {
+            if (address != 8 || out.size() != sizeof(values)) return cpu::CopyResult::unmapped;
+            std::copy_n(reinterpret_cast<uint8_t*>(values.data()), out.size(), out.data());
+            return cpu::CopyResult::ok;
+        }
+        cpu::CopyResult write(uint64_t address, std::span<const uint8_t> in) override {
+            if (deny || address != 8 || in.size() != sizeof(values)) return cpu::CopyResult::protected_access;
+            std::copy(in.begin(), in.end(), reinterpret_cast<uint8_t*>(values.data()));
+            return cpu::CopyResult::ok;
+        }
+    } sort;
+    for (auto count : {0, 4, 5, 4097}) {
+        try { sort_u32(sort, 8, count); }
+        catch (const std::runtime_error&) { require(sort.values == Sort{}.values, "failed sort mutated input"); continue; }
+        throw std::runtime_error("invalid sort allowed");
+    }
+    sort.deny = false;
+    sort_u32(sort, 8, 5);
+    require(sort.values == std::array<uint32_t, 5>{0, 3, 3, 0x80000000, UINT32_MAX}, "unsigned sort");
     struct Records final : cpu::GuestMemory {
         uint8_t last{};
         cpu::CopyResult read(uint64_t address, std::span<uint8_t> out) override {

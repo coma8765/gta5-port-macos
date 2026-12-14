@@ -36,7 +36,7 @@ struct Preparation {
     }
 };
 
-std::string hash(const content::Bytes& bytes) {
+std::string hash(const auto& bytes) {
     std::array<uint8_t, CC_SHA256_DIGEST_LENGTH> digest;
     require(bytes.size() <= UINT32_MAX, "image_limit");
     CC_SHA256(bytes.data(), static_cast<CC_LONG>(bytes.size()), digest.data());
@@ -494,6 +494,19 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->join = PlatformCall{Service::thread_join,
                                     activate(Through::launch, 0x2253260, "YvmY5Jf0VYU#D#E"),
                                     image.bias + 0x16195d, inner_frame + 56, 0};
+                                startup.main_call->worker_sort = PlatformCall{Service::sort_u32,
+                                    activate(Through::launch, 0x22526b0, "AEJdIVZTEmo#D#E"),
+                                    image.bias + 0x14761, 0, 0, image.bias + 0x15150};
+                                startup.main_call->unsigned_comparator = [](cpu::Engine& cpu, uint64_t pc, uint64_t text_end) {
+                                    std::array<uint8_t, 85> code{};
+                                    if (pc >= text_end || code.size() > text_end - pc) return false;
+                                    cpu.read(pc, code);
+                                    return hash(code) == "96a9c158c713105ab0b7f8b077f195da4f650a37d85a7eee44812f95127d9719";
+                                };
+                                activate(Through::launch, 0x22526c8, "JrwFIMzKNr0#D#E");
+                                activate(Through::launch, 0x22526d0, "rtV7-jWC6Yg#D#E");
+                                activate(Through::launch, 0x22526d8, "NVadfnzQhHQ#D#E");
+                                activate(Through::launch, 0x22526e0, "9LCjpWyQ5Zc#D#E");
                                 activate(Through::launch, 0x22526a8, "DfivPArhucg#D#E");
                                 activate(Through::launch, 0x2253278, "np6xXcXEnXE#D#E");
                                 activate(Through::launch, 0x2252828, "88Vv-AzHVj8#D#E");

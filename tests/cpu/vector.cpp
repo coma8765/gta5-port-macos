@@ -207,6 +207,7 @@ void boundary(bool store, unsigned suffix) {
 
 void saved_double() {
     auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x4f, 0x40, // vmovdqu 64(%rdi), %ymm1
         0xc5, 0xfe, 0x6f, 0x07, 0xcc, // vmovdqu (%rdi), %ymm0 then service
         0xc5, 0xfe, 0x7f, 0x07, 0xcc, // return the complete saved register
     });
@@ -215,11 +216,13 @@ void saved_double() {
     const Lanes peer{0x3ff0000000000001, 0x1234, 0x5678, 0x9abc};
     cpu->write(data, std::bit_cast<Ymm>(first));
     cpu->write(data + 32, std::bit_cast<Ymm>(peer));
+    cpu->write(data + 64, std::bit_cast<Ymm>(peer));
     auto a = cpu->create({.rip = code, .rdi = data});
     auto b = cpu->create({.rip = code, .rdi = data + 32});
     check(run(*cpu, a).reason == Reason::service && run(*cpu, b).reason == Reason::service,
           "double argument service traps");
     check(std::bit_cast<uint64_t>(cpu->double_arg(a)) == first[0], "double argument bits");
+    check(std::bit_cast<uint64_t>(cpu->double_arg(a, 1)) == peer[0], "second scalar argument");
     first[0] = 0x7ff8000012345678; // quiet NaN with payload
     cpu->set_double_result(a, std::bit_cast<double>(first[0]));
     check(std::bit_cast<uint64_t>(cpu->double_arg(a)) == first[0] &&

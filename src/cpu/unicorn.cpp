@@ -447,9 +447,10 @@ public:
         check(uc_context_reg_write(context, UC_X86_REG_XMM0, lanes.data()));
     }
 
-    double double_arg(unsigned thread) override {
+    double double_arg(unsigned thread, unsigned index) override {
+        if (index > 1) throw std::invalid_argument("invalid_double_arg");
         std::array<uint64_t, 2> xmm{};
-        check(uc_context_reg_read(threads.at(thread).get(), UC_X86_REG_XMM0, xmm.data()));
+        check(uc_context_reg_read(threads.at(thread).get(), index ? UC_X86_REG_XMM1 : UC_X86_REG_XMM0, xmm.data()));
         return std::bit_cast<double>(xmm[0]);
     }
 

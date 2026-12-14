@@ -19,6 +19,7 @@
 #include "runtime/generated_startup.hpp"
 
 #include <algorithm>
+#include <set>
 #include <bit>
 #include <cstring>
 #include <stdexcept>
@@ -222,6 +223,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     size_t parked_count{};
     std::optional<WaitingParent> joining;
     Worker* joined_worker{};
+    std::set<uint64_t> worker_allocations;
     // Platform calls return through a verified guest RET. Check the
     // frame, immutable CALL/PLT and current slot before changing session state.
     auto platform_call = [&](const auto& site, auto binding_matches, auto invoke,
@@ -348,6 +350,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     joined_worker->state.fs = 0;
                     joining.reset();
                     joined_worker = nullptr;
+                    worker_allocations.clear();
                     runnable.front() = parent.thread;
                     active_fs = caller.fs;
                     last_state = parent.state;
@@ -379,8 +382,23 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 LibcContinuation worker{ranges.image_begin, ranges.image_end,
                                         active_fs + 0x2000, active_fs + 0x42000 - 8, ranges.temporary_begin};
                 next = next_libc_call(worker, heap, binding, event.exit, ret);
+                const auto& r = event.exit.state;
+                if (main.worker_sort && ret == main.worker_sort->return_pc) {
+                    const auto after = worker_allocations.upper_bound(r.rdi);
+                    if (after == worker_allocations.begin() || !r.rsi || r.rsi > 4096 || r.rdx != 4 ||
+                        r.rcx != main.worker_sort->source || r.rsp < worker.stack_begin || r.rsp >= worker.stack_end ||
+                        !heap.contains(r.rdi, r.rsi * 4) ||
+                        !heap.contains(*std::prev(after), r.rdi - *std::prev(after) + r.rsi * 4)) return event;
+                    next = *main.worker_sort;
+                    next->rsp = r.rsp;
+                }
                 if (!next || (next->service != Service::copy && next->service != Service::fill &&
-                              next->service != Service::memcmp)) return event;
+                              next->service != Service::memcmp && next->service != Service::sort_u32 &&
+                              next->service != Service::log && next->service != Service::exp &&
+                              next->service != Service::pow && next->service != Service::ldexp &&
+                              next->service != Service::allocate &&
+                              !(next->service == Service::deallocate && worker_allocations.contains(next->output))))
+                    return event;
             } else if (shader_step) {
                 if (!shader_upload.active()) {
                     if (!main.shader_image_slot || !shader_upload.begin(engine.memory(), *main.continuation,
@@ -636,6 +654,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 heap.free(args.rdi);
                 return args.rax;
             })) return event;
+            if (joining) worker_allocations.erase(call.output);
             if (call.before_free) {
                 if (heap.contains(call.output, 1)) throw std::runtime_error("release_still_owned");
                 ++guarded_releases;
@@ -652,8 +671,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (args.rdi != call.length) throw std::runtime_error("invalid_platform_call");
                 return call.service == Service::operator_new ? heap.operator_new(args.rdi) : heap.malloc(args.rdi);
             })) return event;
-            last_allocation = event.exit.state.rax;
-            allocation_size = call.length;
+            if (joining) {
+                if (event.exit.state.rax) worker_allocations.insert(event.exit.state.rax);
+            } else {
+                last_allocation = event.exit.state.rax;
+                allocation_size = call.length;
+            }
             break;
         case Service::ngs2_create:
             if (!returned_query || !last_allocation || !*last_allocation || allocation_size != Audio::system_buffer_size)
@@ -1030,6 +1053,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 throw std::runtime_error("unknown_join_worker");
             })) return event;
             continue;
+        case Service::sort_u32:
+            if (!run(services::qsort_binding, [&](const auto& args) {
+                if (!joining || !main.unsigned_comparator || args.rcx != call.source ||
+                    args.rcx < init.text_begin || args.rcx >= init.text_end ||
+                    !main.unsigned_comparator(engine, args.rcx, init.text_end))
+                    throw std::runtime_error("unsupported_sort_comparator");
+                services::sort_u32(engine.memory(), args.rdi, args.rsi);
+                return args.rax;
+            })) return event;
+            break;
         case Service::memcmp:
             if (!run(services::memcmp_binding, [&](const auto& args) {
                 return services::guest_memcmp(engine.memory(), args.rdi, args.rsi, args.rdx);
@@ -1038,6 +1071,27 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::thread_id:
             if (!run(services::thread_id_binding, [&](const auto& args) {
                 return services::current_thread_id(engine.memory(), args.fs);
+            })) return event;
+            break;
+        case Service::log:
+        case Service::exp:
+        case Service::pow: {
+            const auto match = call.service == Service::log ? services::log_binding :
+                               call.service == Service::exp ? services::exp_binding : services::pow_binding;
+            if (!run(match, [&](const auto& args) {
+                const auto op = call.service == Service::log ? services::MathOp::log :
+                                call.service == Service::exp ? services::MathOp::exp : services::MathOp::pow;
+                const double b = call.service == Service::pow ? engine.double_arg(event.thread, 1) : 0;
+                engine.set_double_result(event.thread, services::guest_math(op, engine.double_arg(event.thread), b));
+                return args.rax;
+            })) return event;
+            break;
+        }
+        case Service::ldexp:
+            if (!run(services::ldexp_binding, [&](const auto& args) {
+                const auto value = engine.double_arg(event.thread);
+                engine.set_double_result(event.thread, services::guest_ldexp(value, args.rdi));
+                return args.rax;
             })) return event;
             break;
         case Service::fmodf:

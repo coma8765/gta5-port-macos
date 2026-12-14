@@ -67,6 +67,15 @@ int main() {
         if (!launch(true, false, 3, 22, true, 1, reason, true) ||
             !launch(false, false, 0, 0, false, 0, reason, true)) return 1;
     }
+    using ps5::services::MathOp;
+    if (guest_math(MathOp::log, 1) != 0 || guest_math(MathOp::exp, 0) != 1 ||
+        guest_math(MathOp::pow, 3, 8) != 6561) return 1;
+    try { guest_math(MathOp::log, 0); return 1; } catch (const std::runtime_error&) {}
+    using ps5::services::guest_ldexp;
+    if (guest_ldexp(1048576.5, 0xffffffec) != 1.0 + 0x1p-21 ||
+        guest_ldexp(0x1.0000000000001p0, 0x100000002ull) != 0x1.0000000000001p2 ||
+        !std::signbit(guest_ldexp(-0.0, 4))) return 1;
+    try { guest_ldexp(1.0, 1024); return 1; } catch (const std::runtime_error&) {}
     using ps5::services::guest_fmodf;
     if (guest_fmodf(-5.5f, 2) != -1.5f || guest_fmodf(5.5f, -2) != 1.5f ||
         !std::signbit(guest_fmodf(-4, 2))) return 1;

@@ -30,6 +30,10 @@ With stereo support at `9aa7ff4`, the guest completed 32 sampler voices. A secon
 
 [Mutex #62](https://github.com/coma8765/gta5-port-macos/pull/62) resolves the constructor-initialized handle at its original address. The guest locked it, mapped 64 KiB through [CPU-only direct memory #63](https://github.com/coma8765/gta5-port-macos/pull/63) and released it. The mapping was excluded from GPU registration. After 218 scalar remainder calls, a third stack layout was observed for sampler index 72. The gain update returned at `3121096`, followed by the guest’s request to attach a waveform block. This was a service boundary at 75,240 dispatches with no submission.
 
+[Block validation #64](https://github.com/coma8765/gta5-port-macos/pull/64) allowed the guest to queue a validated block and issue PLAY on each of five voices. Only metadata is checked. No samples are rendered. At `61e3d2d` the guest requested its first worker join after 77,110 dispatches.
+
+[Worker join #65](https://github.com/coma8765/gta5-port-macos/pull/65) resumes only the guest worker whose handle the parent supplied. Generated tests verify a worker stack fill, sibling isolation, a valid parent return and rejection of an incorrect worker stack on return. In the private run the parent remained suspended while the worker copied and compared records and requested an 89,040-byte allocation. With the worker heap path enabled the guest sorted 50 unsigned integers. The live profile checks the comparator’s executable extent and digest before dispatching the sort. The next call was double-precision `ldexp` after 77,616 dispatches.
+
 [CPU #56](https://github.com/coma8765/gta5-port-macos/pull/56) batches checked VAESDEC rounds on Apple silicon. The generated `vector_test --bench-rounds` benchmark measured a median 46.89 ms scalar and 4.38 ms batched for 73,728 rounds across five pairs. [CPU #57](https://github.com/coma8765/gta5-port-macos/pull/57) handles the repeated-byte inflate loop. Both use scalar fallback, preserve the instruction budget and leave deadline polling to the instruction hook. Host load varies between private launches.
 
 ## Automatic launch on the integrated platform

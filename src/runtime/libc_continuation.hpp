@@ -43,6 +43,14 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
         return PlatformCall{Service::thread_id, pc, ret, r.rsp, 0};
     // Pure scalar operation. The dispatcher verifies the direct call,
     // PLT binding, active frame and guest RET at every caller.
+    if (services::log_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
+        return PlatformCall{Service::log, pc, ret, r.rsp, 0};
+    if (services::exp_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
+        return PlatformCall{Service::exp, pc, ret, r.rsp, 0};
+    if (services::pow_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
+        return PlatformCall{Service::pow, pc, ret, r.rsp, 0};
+    if (services::ldexp_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
+        return PlatformCall{Service::ldexp, pc, ret, r.rsp, 0};
     if (services::fmodf_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
         return PlatformCall{Service::fmodf, pc, ret, r.rsp, 0};
     if (services::malloc_binding(binding, pc) && r.rdi && r.rdi <= services::Heap::capacity)
