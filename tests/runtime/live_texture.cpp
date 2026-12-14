@@ -29,6 +29,7 @@
 #include "agc_interpolant.hpp"
 #include "agc_tables.hpp"
 #include "agc_shaders.hpp"
+#include "agc_buffers.hpp"
 #include "stream_copy.hpp"
 #include "agc_copy_guard.hpp"
 #include "runtime/libc_continuation.hpp"
@@ -1827,6 +1828,7 @@ int main(int argc, char** argv) try {
     test_agc_interpolant();
     test_agc_tables();
     test_agc_shaders();
+    test_agc_buffers();
     test_stream_copy();
     test_agc_copy_guard();
     decoded_upload();
