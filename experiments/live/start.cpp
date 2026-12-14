@@ -751,6 +751,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     site.callers = PlatformCall::Callers{config_sp + 0x38, config_sp + 0x68,
                                                                          site.length, image.bias + 0x1c887};
                                     updates.push_back(site);
+                                    const auto stream_sp = startup.main_call->stream_views->rsp - 64;
+                                    site.rsp = stream_sp;
+                                    site.source = stream_sp + 0x50;
+                                    site.callers = PlatformCall::Callers{stream_sp + 0x38, stream_sp + 0x68,
+                                                                         site.length, image.bias + 0x1a25b};
+                                    updates.push_back(site);
                                 }
                                 const auto draw_sp = config_sp + 0x50;
                                 updates.push_back({Service::draw_auto,

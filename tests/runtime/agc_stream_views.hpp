@@ -3,11 +3,11 @@
 
 inline void test_stream_views() {
     using namespace ps5;
-    constexpr uint64_t sp = 0x100008, dcb = 0x101000, owner = 0x102000, bias = 0x800000;
+    constexpr uint64_t sp = 0x100108, dcb = 0x101000, owner = 0x102000, bias = 0x800000;
     constexpr uint64_t base = 0x100000000, dst = base + 0x3fcc00, stream = base + 0x400000;
     constexpr uint64_t capacity = 300 * 8192, mapping = 38 * 65536;
     auto engine = cpu::unicorn();
-    engine->map(sp - 8, 16384, 6);
+    engine->map(sp - 0x108, 16384, 6);
     engine->map(base, 0x400000 + mapping, 6);
     engine->protect_data(base, 0x400000 + mapping, 6);
     auto put = [&](uint64_t address, uint64_t value) {
@@ -60,4 +60,51 @@ inline void test_stream_views() {
     }
     put(r.rsi + 8, mapping / 32);
     if (valid()) throw std::runtime_error("stream mapping padding included");
+
+    put(r.rsi + 8, capacity / 32);
+    runtime::VertexDescriptors installed{};
+    engine->read(r.rsi, installed);
+    engine->write(dst, installed);
+    constexpr uint64_t anchor = sp - 64, id = owner + 8, entry = base + 0x3fd068;
+    put(anchor + 0x68, anchor + 0xa8);
+    put(anchor + 0x70, bias + 0x1a25b);
+    put(anchor + 0x80, 0);
+    put(id, 0x18a);
+    put(anchor + 0x50, 0x18a);
+    auto config = [&](bool copied) {
+        return runtime::valid_stream_config(*engine, anchor, id, entry, copied, site, dcb, base,
+                                             base + 128, bias, owner, installed);
+    };
+    if (!config(false) || config(true)) throw std::runtime_error("stream configuration rejected");
+    put(entry, 0x18a);
+    if (!config(true)) throw std::runtime_error("copied stream configuration rejected");
+    for (auto address : {anchor + 0x68, anchor + 0x70, anchor + 0x88, anchor + 0xa8,
+                         anchor + 0xb0, anchor + 0xd8, anchor + 0xe0, anchor + 0x128,
+                         anchor + 0x130, anchor + 0x148, anchor + 0x150, anchor + 0x50,
+                         entry, dst, dst + 31, id, r.rsi, r.rsi + 31, dcb + 16, dcb + 24}) {
+        std::array<uint8_t, 1> before{};
+        engine->read(address, before);
+        engine->write(address, std::array{uint8_t(before[0] ^ 1)});
+        if (config(true)) throw std::runtime_error("changed stream configuration accepted");
+        engine->write(address, before);
+    }
+
+    for (auto bad : {base + 0x3fcff8, base + 0x3fe000, entry + 4}) {
+        if (runtime::valid_stream_config(*engine, anchor, id, bad, false, site, dcb, base,
+                                         base + 128, bias, owner, installed))
+            throw std::runtime_error("wrong stream configuration table accepted");
+    }
+    // Equality between the two live descriptor copies does not prove
+    // that either still contains the views accepted at upload time.
+    auto changed = installed;
+    changed.back() ^= 1;
+    engine->write(r.rsi, changed);
+    engine->write(dst, changed);
+    if (config(true)) throw std::runtime_error("replaced descriptor pair accepted");
+    engine->write(r.rsi, installed);
+    engine->write(dst, installed);
+    put(entry, 0);
+    put(id, 0);
+    put(anchor + 0x50, 0);
+    if (config(true)) throw std::runtime_error("empty stream configuration accepted");
 }
