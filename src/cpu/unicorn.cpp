@@ -187,7 +187,12 @@ class Unicorn final : public Engine {
     std::unique_ptr<uc_engine, decltype(&uc_close)> engine{nullptr, uc_close};
     CheckedMemory checked{*this};
     Context initial{nullptr, uc_context_free};
-    std::vector<Context> threads;
+    struct Thread {
+        Context saved;
+        uint64_t service_stop{};
+        bool at_service{};
+    };
+    std::vector<Thread> threads;
     std::atomic<bool> cancelled{};
     bool started{};
     Clock::time_point deadline;
@@ -219,12 +224,15 @@ class Unicorn final : public Engine {
 
     // A new stop can lie inside a block cached on an earlier dispatch.
     // Unicorn's translation-time end address alone misses those stops.
-    uint64_t checkpoint{};
+    uint64_t checkpoint{}, service_stop{};
+    bool at_stop(uint64_t pc) const {
+        return pc && (pc == checkpoint || pc == service_stop);
+    }
     static void instruction(uc_engine* uc, uint64_t pc, uint32_t size, void* arg) {
         auto& self = *static_cast<Unicorn*>(arg);
         self.instruction_pc = pc;
         self.saved_start.reset();
-        if (self.checkpoint && pc == self.checkpoint) self.halt(Reason::stopped);
+        if (self.at_stop(pc)) self.halt(Reason::stopped);
         else if (!self.remaining) self.halt(Reason::budget);
         else if (self.cancelled.load(std::memory_order_relaxed))
             self.halt(Reason::cancelled, "cancelled");
@@ -235,7 +243,7 @@ class Unicorn final : public Engine {
             if (size < 3 || size > 9 || size == 7) return;
             if (const auto* op = self.checked.immutable_text(uc, pc)) {
 #ifdef __ARM_FEATURE_AES
-                if (size == 4 && op[0] == 0x83 && pc % 4096 <= 4096 - aes_rounds::width &&
+                if (!self.service_stop && size == 4 && op[0] == 0x83 && pc % 4096 <= 4096 - aes_rounds::width &&
                     op[1] == 0x7d && op[3] == 10) {
 #ifdef PS5_TEST_DEADLINE_POLLS
                     const auto before = self.remaining;
@@ -248,13 +256,13 @@ class Unicorn final : public Engine {
                     return;
                 }
 #endif
-                if (size == 3 && op[0] == 0x8b && pc % 4096 <= 4096 - 123 &&
+                if (!self.service_stop && size == 3 && op[0] == 0x8b && pc % 4096 <= 4096 - 123 &&
                     op[1] == 0x45 && op[3] == 0x3b && op[4] == 0x45) {
                     if (!paeth::batch(uc, self.checked, op, pc, self.checkpoint, self.remaining))
                         self.halt(Reason::fault, "paeth_commit_failed");
                     return;
                 }
-                if (size == 3 && op[0] == 0x8a && pc % 4096 <= 4096 - forward_copy::fill_width &&
+                if (!self.service_stop && size == 3 && op[0] == 0x8a && pc % 4096 <= 4096 - forward_copy::fill_width &&
                     op[1] == 0x4d && self.checkpoint - pc >= forward_copy::fill_width) {
 #ifdef PS5_TEST_DEADLINE_POLLS
                     const auto before = self.remaining;
@@ -266,7 +274,7 @@ class Unicorn final : public Engine {
 #endif
                     return;
                 }
-                if (size == 4 && op[0] == 0x48 && pc % 4096 <= 4096 - forward_copy::width &&
+                if (!self.service_stop && size == 4 && op[0] == 0x48 && pc % 4096 <= 4096 - forward_copy::width &&
                     op[1] == 0x8b && op[2] == 0x45 && self.checkpoint - pc >= forward_copy::width) {
                     if (!forward_copy::batch(uc, self.checked, op, self.remaining))
                         self.halt(Reason::fault, "copy_commit_failed");
@@ -423,16 +431,41 @@ public:
         set(UC_X86_REG_R8, regs.r8);
         set(UC_X86_REG_R9, regs.r9);
         set(UC_X86_REG_RBP, regs.rbp);
-        threads.push_back(snapshot());
+        threads.push_back({snapshot()});
         return threads.size() - 1;
     }
 
+    void set_service_stop(unsigned thread, uint64_t entry) override {
+        auto& t = threads.at(thread);
+        if (entry && !checked.immutable_text(engine.get(), entry))
+            throw std::runtime_error("invalid_service_entry");
+        if (t.service_stop != entry) t.at_service = false;
+        t.service_stop = entry;
+    }
+
+    void service_ret(unsigned thread, uint64_t entry, uint64_t rsp,
+                     uint64_t ret_instruction, uint64_t value) override {
+        auto& t = threads.at(thread);
+        auto* context = t.saved.get();
+        uint64_t pc{}, sp{};
+        check(uc_context_reg_read(context, UC_X86_REG_RIP, &pc));
+        check(uc_context_reg_read(context, UC_X86_REG_RSP, &sp));
+        if (!t.at_service || t.service_stop != entry || pc != entry || sp != rsp)
+            throw std::runtime_error("invalid_service_context");
+        const auto* op = checked.immutable_text(engine.get(), ret_instruction);
+        if (!op || *op != 0xc3 || ret_instruction == entry)
+            throw std::runtime_error("invalid_service_ret");
+        check(uc_context_reg_write(context, UC_X86_REG_RAX, &value));
+        check(uc_context_reg_write(context, UC_X86_REG_RIP, &ret_instruction));
+        t.at_service = false;
+    }
+
     void set_rax(unsigned thread, uint64_t value) override {
-        check(uc_context_reg_write(threads.at(thread).get(), UC_X86_REG_RAX, &value));
+        check(uc_context_reg_write(threads.at(thread).saved.get(), UC_X86_REG_RAX, &value));
     }
 
     std::array<float, 2> scalar_args(unsigned thread) override {
-        auto* context = threads.at(thread).get();
+        auto* context = threads.at(thread).saved.get();
         std::array<float, 4> x{}, y{};
         check(uc_context_reg_read(context, UC_X86_REG_XMM0, x.data()));
         check(uc_context_reg_read(context, UC_X86_REG_XMM1, y.data()));
@@ -440,7 +473,7 @@ public:
     }
 
     void set_scalar_result(unsigned thread, float value) override {
-        auto* context = threads.at(thread).get();
+        auto* context = threads.at(thread).saved.get();
         std::array<float, 4> lanes{};
         check(uc_context_reg_read(context, UC_X86_REG_XMM0, lanes.data()));
         lanes[0] = value;
@@ -450,12 +483,12 @@ public:
     double double_arg(unsigned thread, unsigned index) override {
         if (index > 1) throw std::invalid_argument("invalid_double_arg");
         std::array<uint64_t, 2> xmm{};
-        check(uc_context_reg_read(threads.at(thread).get(), index ? UC_X86_REG_XMM1 : UC_X86_REG_XMM0, xmm.data()));
+        check(uc_context_reg_read(threads.at(thread).saved.get(), index ? UC_X86_REG_XMM1 : UC_X86_REG_XMM0, xmm.data()));
         return std::bit_cast<double>(xmm[0]);
     }
 
     void set_double_result(unsigned thread, double value) override {
-        auto* context = threads.at(thread).get();
+        auto* context = threads.at(thread).saved.get();
         std::array<uint64_t, 2> xmm{};
         check(uc_context_reg_read(context, UC_X86_REG_XMM0, xmm.data()));
         xmm[0] = std::bit_cast<uint64_t>(value);
@@ -463,11 +496,12 @@ public:
     }
 
     void set_r11(unsigned thread, uint64_t value) override {
-        check(uc_context_reg_write(threads.at(thread).get(), UC_X86_REG_R11, &value));
+        check(uc_context_reg_write(threads.at(thread).saved.get(), UC_X86_REG_R11, &value));
     }
 
     Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
-        auto* context = threads.at(thread).get();
+        auto& t = threads.at(thread);
+        auto* context = t.saved.get();
         check(uc_context_restore(engine.get(), context));
         auto regs = state();
         if (cancelled.load()) return {Reason::cancelled, regs, "cancelled"};
@@ -476,6 +510,8 @@ public:
         deadline = limit;
         remaining = budget;
         checkpoint = stop;
+        service_stop = t.service_stop;
+        t.at_service = false;
         reason = Reason::stopped;
         fault_address.reset();
         saved_start.reset();
@@ -491,7 +527,7 @@ public:
             check(uc_reg_read(engine.get(), UC_X86_REG_RIP, &pc));
             // Some invalid translations never reach UC_HOOK_CODE. Charge
             // exactly one instruction and honor the same stop precedence.
-            if (pc == checkpoint && checkpoint) { result = UC_ERR_OK; break; }
+            if (at_stop(pc)) { result = UC_ERR_OK; break; }
             if (instruction_pc != pc) {
                 if (!remaining) { reason = Reason::budget; result = UC_ERR_OK; break; }
                 --remaining;
@@ -536,8 +572,9 @@ public:
         case UC_ERR_INSN_INVALID: return {Reason::fault, regs, "invalid_instruction"};
         default: return {Reason::fault, regs, uc_strerror(result)};
         }
-        if (reason == Reason::stopped && (!stop || regs.rip != stop))
+        if (reason == Reason::stopped && !at_stop(regs.rip))
             return {Reason::fault, regs, "unexpected_halt"};
+        t.at_service = reason == Reason::stopped && regs.rip == service_stop;
         return {reason, regs, detail,
                 reason == Reason::service || reason == Reason::fault ? instruction_pc : 0, fault_address};
     }

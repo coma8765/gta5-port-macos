@@ -54,6 +54,54 @@ Exit run(Engine& cpu, unsigned thread, uint64_t budget = 32, uint64_t stop = 0) 
     return cpu.run(thread, budget, std::chrono::steady_clock::now() + 1s, stop);
 }
 
+void service_stops() {
+    auto cpu = program({
+        0xe8, 1, 0, 0, 0, 0xcc, // call entry, then stop at the caller
+        0xb8, 7, 0, 0, 0, 0xc3, // mov $7,%eax and ret
+        0xf3, 0xc3, 0xc2, 8, 0});
+    constexpr auto entry = code + 6, ret = code + 11, caller = code + 5, sp = data + 128;
+    auto id = cpu->create({.rip = code, .rsp = sp + 8, .rax = 42});
+    auto other = cpu->create({.rip = code, .rsp = sp + 64});
+    auto reject = [](auto operation) {
+        try { operation(); }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("accepted invalid service transition");
+    };
+    cpu->map(source, page, 7);
+    cpu->write(source, std::array<uint8_t, 1>{0xc3});
+    reject([&] { cpu->set_service_stop(id, source); });
+    cpu->set_service_stop(id, entry);
+    auto stopped = run(*cpu, id, 8, caller);
+    check(stopped.reason == Reason::stopped && stopped.state.rip == entry &&
+          stopped.state.rsp == sp && stopped.state.rax == 42, "missed service entry");
+    auto sibling = run(*cpu, other, 8, caller);
+    check(sibling.reason == Reason::stopped && sibling.state.rip == caller &&
+          sibling.state.rax == 7, "service stop leaked across contexts");
+    reject([&] { cpu->service_ret(other, entry, sp, ret, 99); });
+    reject([&] { cpu->service_ret(id, entry + 1, sp, ret, 99); });
+    reject([&] { cpu->service_ret(id, entry, sp + 8, ret, 99); });
+    for (auto invalid : {entry + 1, ret + 1, ret + 3, source, source + page})
+        reject([&] { cpu->service_ret(id, entry, sp, invalid, 99); });
+    check(run(*cpu, id, 0).state.rax == 42, "rejected return modified RAX");
+    cpu->service_ret(id, entry, sp, ret, 123);
+    reject([&] { cpu->service_ret(id, entry, sp, ret, 99); });
+    auto ready = run(*cpu, id, 0);
+    check(ready.reason == Reason::budget && ready.state.rip == ret && ready.state.rsp == sp &&
+          ready.state.rax == 123, "service bypassed the guest RET");
+    auto returned = run(*cpu, id, 1, caller);
+    check(returned.reason == Reason::stopped && returned.state.rip == caller &&
+          returned.state.rsp == sp + 8 && returned.state.rax == 123, "lost primary checkpoint");
+
+    auto fresh = cpu->create({.rip = code, .rsp = sp + 8});
+    cpu->set_service_stop(fresh, entry);
+    check(run(*cpu, fresh, 8).state.rip == entry, "missed cached service entry");
+    cpu->set_service_stop(fresh, 0);
+    reject([&] { cpu->service_ret(fresh, entry, sp, ret, 99); });
+    auto cleared = run(*cpu, fresh, 8, caller);
+    check(cleared.reason == Reason::stopped && cleared.state.rip == caller &&
+          cleared.state.rax == 7, "service stop remained armed");
+}
+
 void expand_bytes() {
     auto cpu = program({
         0xc4, 0xe2, 0x79, 0x31, 0x46, 0xd4, // vpmovzxbd -44(%rsi), %xmm0
@@ -661,7 +709,7 @@ void byte_runs() {
     constexpr uint32_t count = 117;
     constexpr uint8_t value = 0x47;
     constexpr uint64_t initial = 0x123456789abcdef0;
-    auto execute = [&](bool scalar, unsigned quantum, uint64_t dst, uint64_t stop) {
+    auto execute = [&](bool scalar, unsigned quantum, uint64_t dst, uint64_t stop, bool secondary = false) {
         std::vector<uint8_t> body{
             0x8a, 0x4d, 256 - 65,        // movb value,%cl
             0x48, 0x8b, 0x45, 256 - 40,  // movq cursor,%rax
@@ -687,11 +735,12 @@ void byte_runs() {
         cpu->write(frame - 60, std::bit_cast<std::array<uint8_t, 4>>(count));
         cpu->write(cursor, std::bit_cast<std::array<uint8_t, 8>>(dst));
         auto id = cpu->create({.rip = code, .rsp = data + page, .rcx = initial, .rbp = frame});
+        if (secondary) cpu->set_service_stop(id, stop);
         std::vector<std::array<uint64_t, 7>> trace;
         deadline_polls = 0;
         Exit result;
         do {
-            result = run(*cpu, id, quantum, stop);
+            result = run(*cpu, id, quantum, secondary ? code + body.size() - 1 : stop);
             const auto& r = result.state;
             trace.push_back({r.rip, r.rsp, r.rax, r.rcx, r.rdx, r.r8, deadline_polls});
             check(trace.size() <= (11 * count + 3) / quantum + 1, "byte run dispatch limit");
@@ -726,6 +775,8 @@ void byte_runs() {
     };
     for (unsigned quantum : {21, 22, 23, 1024, 1045, 1046, 1047, 2048}) compare(quantum);
     compare(2048, source, code + 18); // stop before the store
+    check(execute(true, 2048, source, code + 18) == execute(false, 2048, source, code + 18, true) &&
+          !fill_batches, "batched across alternate service stop");
     compare(2048, source + page - 95);
     compare(2048, cursor); // first store redirects subsequent writes
 }
@@ -1033,6 +1084,7 @@ int main(int argc, char** argv) try {
         return 0;
     }
     if (argc != 1) return 2;
+    service_stops();
     rounds_tests();
     paeth_tests();
     expand_bytes();
