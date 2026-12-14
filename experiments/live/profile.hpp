@@ -3,6 +3,7 @@
 #include "runtime/agc_submit.hpp"
 #include "runtime/agc_flip.hpp"
 #include "runtime/agc_event.hpp"
+#include "runtime/agc_scratch.hpp"
 #include "runtime/agc_indirect.hpp"
 #include "runtime/agc_prim.hpp"
 #include "runtime/agc_direct.hpp"
@@ -244,6 +245,10 @@ inline constexpr std::array adapters{
     Adapter{Through::launch, "libSceNgs2", services::ngs2_voice_get_port_info_nid, user_trap + 194, services::ngs2_voice_get_port_info_binding},
     Adapter{Through::launch, "libScePad", services::pad_set_vibration_nid, user_trap + 196, services::pad_set_vibration_binding},
     Adapter{Through::launch, "libSceAgc", event_write_nid, user_trap + 198, event_write_binding},
+    Adapter{Through::launch, "libSceAgc", scratch_nop_nid, user_trap + 200, scratch_nop_binding},
+    Adapter{Through::launch, "libSceAgc", scratch_write_nid, user_trap + 202, scratch_write_binding},
+    Adapter{Through::launch, "libSceAgc", scratch_release_nid, user_trap + 204, scratch_release_binding},
+    Adapter{Through::launch, "libSceAgc", scratch_wait_nid, user_trap + 206, scratch_wait_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {
