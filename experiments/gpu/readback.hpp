@@ -13,13 +13,18 @@ class MetalRenderer {
     std::unique_ptr<Resources> resources;
 
 public:
-    MetalRenderer();
+    enum class Path { translated, reference };
+    explicit MetalRenderer(Path = Path::translated);
+    unsigned translations() const;
+
     ~MetalRenderer();
     int render(const ps5::gpu::Triangle&, const ps5::gpu::ShaderPair&,
                Readback& clear, Readback& frame);
     unsigned uploads() const;
     unsigned pipelines() const;
+    // Cumulative host times. Draw includes upload, clear, GPU waits and readback.
     double compile_ms() const;
+    double draw_ms() const;
     std::string device_name() const;
     int check_draw(const ps5::gpu::Triangle& state, const ps5::gpu::ShaderPair& pair,
                    Pixel top_left, Pixel top_right, Pixel bottom_left, Readback& frame);

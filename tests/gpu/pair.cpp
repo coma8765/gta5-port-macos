@@ -26,10 +26,31 @@ int main() {
     if (pair.vertices != expected || pair.gain != .5f || pair.color_op != ColorOp::identity)
         throw std::runtime_error("incorrect synthetic shader result");
 
+    const auto program = lower_pair(pair);
+    const std::array<EmitUV, 3> corners{{{false,false}, {true,false}, {false,true}}};
+    if (program.vertex != corners || program.fragment.rgb.gain != .5f ||
+        program.fragment.rgb.operation != ColorOp::identity)
+        throw std::runtime_error("incorrect lowered program");
+    const auto source = emit_msl(program);
+    auto invocation = pair;
+    invocation.gain = .25f;
+    invocation.color_op = ColorOp::invert;
+    if (source.empty() || emit_msl(lower_pair(invocation)) != source)
+        throw std::runtime_error("baked in dynamic fragment data");
+    invocation.vertices[0][0] = 0;
+    try {
+        lower_pair(invocation);
+        throw std::runtime_error("accepted inconsistent clip position");
+    } catch (const Error& e) {
+        if (std::string_view(e.reason) != "invalid_vertex_operand" || e.offset != 0) throw;
+    }
+
     Word vertex[]{0x01030000, 0x01030101, 0x01030001, 0};
     auto v = std::span(vertex).first(3);
     if (translate_pair(v, code).vertices[1] != std::array<float, 4>{1, -1, 1, 1})
         throw std::runtime_error("ignored synthetic vertex operand");
+    if (emit_msl(lower_pair(translate_pair(v, code))) == source)
+        throw std::runtime_error("ignored constant UV in Metal");
     rejects(vertex, code, "unsupported_vertex_opcode", 3);
     rejects(v.first(2), code, "truncated_vertex", 2);
     vertex[1] = 0x02030100;
