@@ -20,7 +20,7 @@ The baseline on master `d5a9094` reached the deadline at 39,080 dispatches after
 
 After a pre-dispatch cancellation, the AppKit restart with repeated shader support completed **21 texture uploads and 45 guest pixel shader creations** in 7.014 seconds. The next request was a 384 KiB direct allocation. The CLI at `49a6717` confirmed the same counts and returned from mapping to the AGC driver color surface owner query after 73,212 dispatches. The image digest matched. Neither run reached a graphics submission.
 
-The qualified CLI at `1cefb15` reached a second save mount after the color and texture view registrations and a checked update to a registered GPU buffer. It completed 10,111 main service returns in 73,902 dispatches. Review in `700d4f0` pinned the buffer size and excluded its return address from generic copies.
+The qualified CLI at `1cefb15` reached a second save mount after the color and texture driver queries and a checked update to a mapped GPU buffer. It completed 10,111 main service returns in 73,902 dispatches. Review in `700d4f0` pinned the buffer size and excluded its return address from generic copies.
 
 [SaveData #60](https://github.com/coma8765/gta5-port-macos/pull/60) supplies a transient directory for the guest’s CREATE2 request. With the launch caller connected, the guest formatted a path and checked for a missing file before requesting the system language at dispatch 73,910. The mount exists only for this execution. No files are created.
 
@@ -37,6 +37,12 @@ With stereo support at `9aa7ff4`, the guest completed 32 sampler voices. A secon
 [Double ABI #66](https://github.com/coma8765/gta5-port-macos/pull/66) let the worker return from the decoder’s scaling, logarithm, exponential and power operations. The guest then reached an assertion. A generated instruction test reproduced an incorrect scalar add when the destination was the second source. [CPU #67](https://github.com/coma8765/gta5-port-macos/pull/67) corrected operand selection. The same regression passed, and the unmodified guest passed the assertion and reached a fused multiply-add after 77,634 dispatches. Master at `8133462` contains #55, #56 and #59. Updated #57 and the integration branch retain the two tested CPU counters.
 
 [CPU #56](https://github.com/coma8765/gta5-port-macos/pull/56) batches checked VAESDEC rounds on Apple silicon. The generated `vector_test --bench-rounds` benchmark measured a median 46.89 ms scalar and 4.38 ms batched for 73,728 rounds across five pairs. [CPU #57](https://github.com/coma8765/gta5-port-macos/pull/57) handles the repeated-byte inflate loop. Both use scalar fallback, preserve the instruction budget and leave deadline polling to the instruction hook. Host load varies between private launches.
+
+[CPU #68](https://github.com/coma8765/gta5-port-macos/pull/68) returned from the fused multiply-add. The next sort used the low 16 bits of stack records. After validating the second comparator, returning scalar sine and cosine, and mapping CPU-only memory on the worker stack, Launch reached 96,885 dispatches in 8.687 seconds. The parent still awaited the first worker. The eight-slice cap held. No queue submission was observed.
+
+A separate qualified run sampled every eighth dispatch late in worker setup and recorded service intervals. After the allocator unlocked at dispatch 89,168, the worker repeated groups of three libc calls roughly every 22 ms. The deadline interrupted the decoder at a different instruction after 96,280 dispatches. The host was spending time executing guest code while the main thread waited for the join. The profiling changes and private traces are excluded from the PR.
+
+Master at `921fc79` includes #57. Review on #58 now ties buffer updates to the exact live mapping, independent of the two driver queries. The guest can release its transient mount, query its worker identity and free a null pointer. Nonzero worker frees still require ownership. The scalar add also clears upper lanes for an aliased first operand.
 
 ## Automatic launch on the integrated platform
 
