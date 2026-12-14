@@ -24,6 +24,7 @@ void Session::capture_register_resources(gpu::SubmissionCapture& capture) const 
         up < bottom || up > down || down > top || top - down < 3 * 4096 ||
         up - bottom != capture.commands.words.size() * sizeof(gpu::Word)) return;
     capture_agc_resources(engine, shaders, capture, down, top);
+    vertex_capture.append(engine, direct_memory, capture, down, top);
 }
 
 namespace {
