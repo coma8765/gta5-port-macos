@@ -330,7 +330,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (texture) {
                 if (!last_allocation || *last_allocation < main.continuation->temporary_begin) return event;
                 next = upload.select(*main.texture, engine, heap, direct_memory,
-                                     *last_allocation, allocation_size, event.exit, ret);
+                                     *last_allocation, allocation_size, event.exit, ret, cancel, deadline);
+                if (cancel.stop_requested() || std::chrono::steady_clock::now() >= deadline) {
+                    engine.cancel();
+                    event.exit.reason = cpu::Reason::cancelled;
+                    event.exit.detail = cancel.stop_requested() ? "cancelled" : "deadline";
+                    return event;
+                }
             } else {
                 next = next_libc_call(*main.continuation, heap, binding, event.exit, ret);
             }

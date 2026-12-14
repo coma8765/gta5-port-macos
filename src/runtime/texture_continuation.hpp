@@ -3,6 +3,7 @@
 #include "services/direct_memory.hpp"
 #include "services/heap.hpp"
 #include <bit>
+#include <stop_token>
 
 namespace ps5::runtime {
 // One synchronous upload at a time. Only a checked guest RET can advance
@@ -20,12 +21,15 @@ class TextureUpload {
         return std::bit_cast<uint64_t>(data);
     }
 
-    bool uploaded(cpu::Engine& engine) const {
+    using Clock = std::chrono::steady_clock;
+    bool uploaded(cpu::Engine& engine, std::stop_token cancel, Clock::time_point deadline) const {
         std::vector<uint8_t> expected(pitch), actual(pitch);
-        for (uint64_t y = 0; y < row; ++y)
+        for (uint64_t y = 0; y < row; ++y) {
+            if (cancel.stop_requested() || Clock::now() >= deadline) return false;
             if (engine.memory().read(source + y * width, std::span(expected).first(width)) != cpu::CopyResult::ok ||
                 engine.memory().read(destination + y * pitch, actual) != cpu::CopyResult::ok ||
                 expected != actual) return false;
+        }
         return true;
     }
 
@@ -34,7 +38,8 @@ public:
 
     std::optional<PlatformCall> select(const TextureSites& sites, cpu::Engine& engine,
                                        const services::Heap& heap, const services::DirectMemory& direct,
-                                       uint64_t pixels, uint64_t extent, const cpu::Exit& exit, uint64_t ret) const {
+                                       uint64_t pixels, uint64_t extent, const cpu::Exit& exit, uint64_t ret,
+                                       std::stop_token cancel, Clock::time_point deadline) const {
         const auto& r = exit.state;
         auto match = [&](const PlatformCall& call) {
             return exit.reason == cpu::Reason::service && exit.trap_pc == call.trap_pc &&
@@ -83,7 +88,7 @@ public:
         case Step::release: {
             auto call = sites.release;
             if (!match(call) || r.rdi != source || !direct.mapped(destination, size) ||
-                !engine.gpu_readable(destination, size) || !uploaded(engine)) return {};
+                !engine.gpu_readable(destination, size) || !uploaded(engine, cancel, deadline)) return {};
             call.output = source;
             return call;
         }
