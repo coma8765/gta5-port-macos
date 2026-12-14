@@ -24,8 +24,7 @@ static void constructor_service_checks() {
         return std::bit_cast<uint64_t>(bytes);
     };
     services::ConstructorServices services;
-    auto call = [&](std::string nid, uint64_t dest, uint64_t arg, uint64_t count,
-                    uint64_t result, std::string_view error = {}) {
+    auto binding = [&](std::string nid) {
         loader::Binding b;
         b.symbol = nid + "#B#C";
         b.required = {"libc.prx", 0x209, "257/1", loader::SymbolKind::function, b.symbol};
@@ -34,6 +33,11 @@ static void constructor_service_checks() {
         b.type = 7;
         b.value = trap;
         b.target = 0x2000;
+        return b;
+    };
+    auto call = [&](std::string nid, uint64_t dest, uint64_t arg, uint64_t count,
+                    uint64_t result, std::string_view error = {}) {
+        const auto b = binding(nid);
         auto thread = engine->create({.rip = 0x1000, .rsp = 0x3000, .rax = 99,
                                       .rdi = dest, .rsi = arg, .rdx = count});
         auto run = [&] {
@@ -73,6 +77,45 @@ static void constructor_service_checks() {
     call("YaHc3GS7y7g", 0x3ff8, 2, 0, 0);
     call("YaHc3GS7y7g", 0x3ff0, 2, 0, 0);
     if (word(0x3ff8) != 1 || word(0x3ff0) != 2) throw std::runtime_error("mutex handle leak");
+    auto lock = binding("iS4aWbUonl0"), unlock = binding("gTuXQwP9rrs");
+    if (!services::mutex_lock_binding(lock, trap) || !services::mutex_unlock_binding(unlock, trap) ||
+        services::mutex_unlock_binding(lock, trap) || services::mutex_lock_binding(unlock, trap))
+        throw std::runtime_error("mutex binding mismatch");
+    lock.deferred = true;
+    unlock.required.module = "other.prx";
+    if (services::mutex_lock_binding(lock, trap) || services::mutex_unlock_binding(unlock, trap))
+        throw std::runtime_error("invalid mutex binding accepted");
+
+    auto mutex = [&](services::ConstructorServices& registry, unsigned thread, uint64_t address,
+                     bool release, std::string_view error = {}) {
+        try {
+            if (registry.mutex(engine->memory(), thread, address, release))
+                throw std::runtime_error("wrong mutex result");
+        } catch (const std::runtime_error& e) {
+            if (error.empty() || error != e.what()) throw;
+            return;
+        }
+        if (!error.empty()) throw std::runtime_error("invalid mutex operation accepted");
+    };
+    services::ConstructorServices other;
+    mutex(other, 0, 0x3ff8, false, "invalid_mutex_handle");
+    mutex(services, 0, 0x3ffc, false, "mutex_read_denied");
+    mutex(services, 0, 0x3ff8, true, "invalid_mutex_owner");
+    mutex(services, 0, 0x3ff8, false);
+    mutex(services, 0, 0x3ff8, false, "recursive_mutex_lock");
+    mutex(services, 1, 0x3ff8, false, "mutex_contention");
+    mutex(services, 1, 0x3ff8, true, "invalid_mutex_owner");
+    mutex(services, 1, 0x3ff0, false);
+    for (uint64_t handle : std::array<uint64_t, 3>{0, 2, UINT64_MAX}) {
+        engine->write(0x3ff8, std::bit_cast<Word>(handle));
+        mutex(services, 0, 0x3ff8, true, "invalid_mutex_handle");
+    }
+    engine->write(0x3ff8, std::bit_cast<Word>(uint64_t{1}));
+    mutex(services, 0, 0x3ff8, true);
+    mutex(services, 1, 0x3ff8, false);
+    mutex(services, 1, 0x3ff8, true);
+    mutex(services, 1, 0x3ff0, true);
+    if (word(0x3ff8) != 1 || word(0x3ff0) != 2) throw std::runtime_error("changed mutex slot");
     call("tsvEmnenz48", 0, 1, 2, 0, "invalid_destructor");
     call("tsvEmnenz48", 0x1000, 1, 2, 0);
     call("1D0H2KNjshE", 0, 0, 0, 0, "unsupported_powf_arguments");

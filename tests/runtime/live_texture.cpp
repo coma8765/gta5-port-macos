@@ -1,6 +1,8 @@
 #include "records.hpp"
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
+#include "runtime/shader_upload.hpp"
+#include "runtime/sample_decoder.hpp"
 
 #include <stdexcept>
 #include <string_view>
@@ -14,6 +16,74 @@ constexpr uint64_t frame = 0x100000;
 
 void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+void sample_decoder() {
+    auto engine = cpu::unicorn();
+    auto& memory = engine->memory();
+    constexpr uint64_t fs = 0x400000, stack = fs + 0x2000, input = 0x800000;
+    static constexpr uint64_t size = 16384;
+    engine->map(stack, size, 6);
+    engine->map(input, 4096, 4); // Zero-filled malformed stream.
+    services::DirectMemory direct;
+    direct.allocate(memory, size, size, 12, stack);
+    constexpr auto output = services::DirectMemory::base;
+    direct.map_named(memory, stack + 8, size, 2, 0, 0, size, stack + 16,
+                     [&](uint64_t address, auto bytes) { engine->map(address, bytes.size(), 6); }, true);
+    constexpr std::array<uint8_t, 8> sentinel{1, 2, 3, 4, 5, 6, 7, 8};
+    engine->write(output, sentinel);
+    SampleDecoder site{0x1000, 0x1010, 0x1020, input, input + 32,
+        [](cpu::Engine&, uint64_t entry, uint64_t caller) { return entry == 0x1000 && caller == 0x1020; }};
+    cpu::Registers r{.rip = site.entry, .rsp = stack + 136, .fs = fs, .rdi = 0x50000000,
+                     .rsi = 2, .rdx = output, .rcx = 4, .rbp = stack + 256};
+    auto put = [&](unsigned offset, auto value) {
+        engine->write(r.rbp - offset, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    put(120, site.caller);
+    put(104, output);
+    put(96, 8u);
+    put(92, 2u);
+    put(88, r.rdi);
+    put(68, 32u);
+    put(64, input);
+    put(36, 48000u);
+    put(32, 2u);
+    using Clock = std::chrono::steady_clock;
+    auto reject = [&](std::string_view reason, uint64_t extent = size, std::stop_token cancel = {},
+                      Clock::time_point deadline = Clock::time_point::max()) {
+        try {
+            decode_samples(*engine, site, r, fs, output, extent, direct, cancel, deadline);
+        } catch (const std::runtime_error& e) {
+            if (reason != e.what()) throw;
+            std::array<uint8_t, 8> after{};
+            check(memory.read(output, after) == cpu::CopyResult::ok && after == sentinel,
+                  "failed sample decode published output");
+            return;
+        }
+        throw std::runtime_error("accepted invalid sample decode");
+    };
+    ++r.fs;
+    reject("invalid_decoder_frame");
+    --r.fs;
+    put(120, site.caller + 1);
+    reject("invalid_decoder_frame");
+    put(120, site.caller);
+    ++r.rdi;
+    reject("invalid_decoder_arguments");
+    --r.rdi;
+    put(68, 33u);
+    reject("invalid_decoder_arguments");
+    put(68, 32u);
+    put(92, 3u);
+    reject("invalid_decoder_arguments");
+    put(92, 2u);
+    reject("invalid_decoder_arguments", sentinel.size() - 1);
+    reject("invalid_decoder_arguments", size + 1);
+    std::stop_source stop;
+    stop.request_stop();
+    reject("cancelled", size, stop.get_token());
+    reject("deadline", size, {}, Clock::now());
+    reject(services::vorbis_available() ? "invalid_vorbis_stream" : "vorbis_unavailable");
 }
 
 void layout() {
@@ -78,6 +148,8 @@ void libc_calls() {
         b.decision = loader::BindingDecision::bound;
         return next_libc_call(ranges, heap, b, exit, 0x800123);
     };
+    check(resolve("88Vv-AzHVj8#D#E").value().service == Service::fmodf, "scalar remainder");
+    check(!resolve("88Vv-AzHVj8#D#E", true), "deferred scalar remainder");
     r.rdi = 32;
     check(resolve("gQX+4GDQjpM#D#E").value().service == Service::allocate, "malloc");
     check(!resolve("gQX+4GDQjpM#D#E", true), "deferred malloc");
@@ -113,6 +185,15 @@ void libc_calls() {
     r.rsp -= 16;
     check(!resize(), "changed resize frame");
     r.rsp += 16;
+    ranges.nested_decoder_depth = 96;
+    r.rsp -= 96;
+    check(resize().value().rsp == r.rsp, "nested resize");
+    ++r.rdi;
+    check(!resize(), "interior nested resize");
+    --r.rdi;
+    r.rsp += 16;
+    check(!resize(), "incorrect nested resize depth");
+    r.rsp += 80;
     ++ranges.resize->trap_pc;
     check(!resize(), "changed resize trap");
     --ranges.resize->trap_pc;
@@ -136,6 +217,9 @@ void libc_calls() {
     r.rsi = 0x810000 - 32;
     r.rdx = 32;
     check(resolve("Q3VBxCXhUHs#D#E").value().service == Service::copy, "copy");
+    ranges.buffer_copy = PlatformCall{Service::copy, pc, 0x800123, r.rsp, 0, 0, 65536};
+    check(!resolve("Q3VBxCXhUHs#D#E"), "buffer update fell back to generic heap copy");
+    ranges.buffer_copy.reset();
     ++r.rsi;
     check(!resolve("Q3VBxCXhUHs#D#E"), "image overrun");
     r.rsi = r.rsp;
@@ -177,6 +261,12 @@ void libc_calls() {
     r.rsp += 16;
     check(!fill(), "unqualified decoder frame");
 
+    r.rsp -= 112;
+    r.rdi -= 96;
+    const auto nested = fill().value();
+    check(nested.output == r.rdi && nested.rsp == r.rsp, "nested table start");
+    r.rdi += 181;
+    check(!fill(), "nested table overrun");
     ranges.stack_fill_run.reset();
     ranges.allocator = allocator_site(0x800123 - 0x100d60, frame - 88, services::Heap::capacity);
     ranges.allocator->trap_pc = pc;
@@ -200,6 +290,25 @@ void libc_calls() {
     r.rsp -= 16;
     ++r.rax;
     check(!callback(), "changed callback register");
+
+    ranges.allocator.reset();
+    ranges.section_name = PlatformCall{Service::compare, pc, 0x800123, r.rsp, 0x800200, 0x800300};
+    auto name = [&] { return resolve("Ovb2dSJOAuE#D#E"); };
+    r.rdi = 0x800400;
+    for (auto key : {0x800200, 0x800300}) {
+        r.rsi = key;
+        auto call = name().value();
+        check(call.service == Service::compare && call.output == r.rdi && call.source == r.rsi,
+              "shader section comparison");
+    }
+    ++r.rsi;
+    check(!name(), "unexpected section key");
+    --r.rsi;
+    r.rsp -= 16;
+    check(!name(), "wrong section frame");
+    r.rsp += 16;
+    r.rdi = ranges.image_end;
+    check(!name(), "section name outside image");
 }
 
 void continuation() {
@@ -233,7 +342,201 @@ void continuation() {
           release->return_pc == bias + 0x58dd && release->rsp == frame - 344, "allocation site");
 }
 
-void continued_upload() {
+void shader_upload() {
+    auto engine = cpu::unicorn();
+    auto& memory = engine->memory();
+    engine->map(frame - 16384, 16384, 6);
+    services::DirectMemory direct;
+    ShaderUpload upload;
+    const auto sites = pixel_shader_sites(0x800000, frame);
+    auto event = [](const PlatformCall& site) {
+        return cpu::Exit{cpu::Reason::service, {.rip = site.trap_pc + 1, .rsp = site.rsp,
+            .rdi = site.output, .rsi = site.source, .rdx = site.length}, {}, site.trap_pc};
+    };
+    auto word = [&](uint64_t address) {
+        std::array<uint8_t, 8> bytes{};
+        check(memory.read(address, bytes) == cpu::CopyResult::ok, "shader result word");
+        return std::bit_cast<uint64_t>(bytes);
+    };
+    constexpr uint64_t base = 0x800000;
+    engine->map(base, 4096, 6);
+    LibcContinuation ranges{base, base + 4096, frame - 16384, frame, services::Heap::base};
+    auto put = [&](uint64_t offset, auto value) {
+        engine->write(base + offset, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    put(0, 0x464c457fu);
+    put(4, uint16_t{0x0102});
+    put(40, 2048ull);
+    put(58, uint16_t{64});
+    put(60, uint16_t{6});
+    put(62, uint16_t{5});
+    auto section = [&](size_t i, unsigned name, unsigned kind, uint64_t offset, uint64_t length) {
+        const auto pos = 2048 + 64 * i;
+        put(pos, name);
+        put(pos + 4, kind);
+        put(pos + 24, offset);
+        put(pos + 32, length);
+    };
+    section(1, 1, 1, 256, 400);
+    section(2, 14, 1, 640, 368);
+    section(5, 44, 3, 1600, 64);
+    check(!upload.begin(memory, ranges, base), "overlapping shader sections");
+    section(2, 14, 1, 704, 368);
+    auto short_range = ranges;
+    short_range.image_end = base + 2048 + 383;
+    check(!upload.begin(memory, short_range, base), "truncated shader table");
+    put(1601, uint8_t{65});
+    put(1614, uint8_t{66});
+    section(5, 44, 3, 1600, 15);
+    check(!upload.begin(memory, ranges, base), "truncated section name");
+    section(5, 44, 3, 1600, 64);
+    check(upload.begin(memory, ranges, base), "checked shader sections");
+    auto first = event(sites.front());
+    first.state.rsp -= 64;
+    check(!upload.accepts(sites, first, sites.front().return_pc), "texture confused with shader");
+    // Reserve an unrelated offset so even the first map must use the returned physical address.
+    direct.allocate(memory, 65536, 65536, 12, frame - 8);
+    uint64_t physical{}, header{}, code{};
+    for (const auto& site : sites) {
+        auto exit = event(site);
+        auto& r = exit.state;
+        auto select = [&] { return upload.select(sites, exit, site.return_pc); };
+        check(upload.accepts(sites, exit, site.return_pc), "lost shader sequence");
+        r.rsp -= 16;
+        check(!select(), "wrong shader frame");
+        r.rsp += 16;
+        auto reject = [&](uint64_t& reg) {
+            ++reg;
+            check(!select(), "invalid shader argument");
+            --reg;
+        };
+        if (site.service == Service::direct_map) {
+            r.r8 = physical;
+            reject(r.r8);
+        } else if (site.service == Service::copy) {
+            r.rdi = code ? code : header;
+            r.rsi = base + (code ? 256 : 704);
+            r.rdx = code ? 400 : 368;
+            reject(r.rdi);
+            reject(r.rsi);
+            reject(r.rdx);
+        } else if (site.service == Service::compare) {
+            r.rdi += base + 1600;
+            reject(r.rdi);
+        } else if (site.service == Service::shader) {
+            r.rsi = header;
+            r.rdx = code;
+            reject(r.rsi);
+            reject(r.rdx);
+        }
+        auto call = select().value();
+        uint64_t returned{};
+        if (call.service == Service::direct_allocate) {
+            direct.allocate(memory, call.length, call.source, 12, call.output);
+            returned = physical = word(call.output);
+        } else if (call.service == Service::direct_map) {
+            engine->write(call.output, std::array<uint8_t, 8>{});
+            direct.map_named(memory, call.output, call.length, 0x32, 0, r.r8, call.source, call.options,
+                             [&](uint64_t address, auto bytes) {
+                                 engine->map(address, bytes.size(), 6);
+                                 engine->protect_data(address, bytes.size(), 6);
+                             });
+            returned = word(call.output);
+            (header ? code : header) = returned;
+        } else if (call.service == Service::copy) {
+            check(call.output == r.rdi && call.length == (code ? 400 : 368), "shader copy selection");
+        } else if (call.service == Service::shader) {
+            check(header && code && header != code && call.source == header && call.length == code &&
+                  call.output == frame - 16, "shader register selection");
+        }
+        upload.returned(call, returned, direct, *engine);
+    }
+    first = event(sites.front());
+    check(!upload.active() && !upload.select(sites, first, sites.front().return_pc),
+          "reused stale shader state");
+    check(upload.begin(memory, ranges, base), "fresh shader sequence");
+}
+
+void standalone_mapping(uint64_t variant) {
+    MainCall main{};
+    main.texture = texture_sites(0x800000, frame);
+    main.alternate_textures = {standalone_sites(0x800000, frame), standalone_sites(0x800000, frame - 16),
+                               direct_sites(0x800000, frame)};
+    const auto& layout = main.alternate_textures.at(variant);
+    const auto& site = layout.allocate;
+    auto engine = cpu::unicorn();
+    engine->map(frame - 16384, 16384, 6);
+    services::Heap heap;
+    services::DirectMemory direct;
+    TextureUpload upload;
+    auto select = [&](const PlatformCall& call, cpu::Registers regs) {
+        regs.rsp = call.rsp;
+        regs.rip = call.trap_pc + 1;
+        cpu::Exit exit{cpu::Reason::service, regs, {}, call.trap_pc};
+        return upload.dispatch(upload.layout(main, regs.rsp), *engine, heap, direct, 0, 0, exit,
+                               call.return_pc, {}, std::chrono::steady_clock::time_point::max());
+    };
+    cpu::Registers args{.rdi = 65535, .rsi = 65536, .rdx = 12, .rcx = site.output};
+    check(!select(site, args), "wrong mapping extent");
+    if (variant == 2) {
+        args.rdi = 131072;
+        check(!select(site, args), "oversized aligned buffer allocation");
+    }
+    args.rdi = variant == 2 ? 65536 : variant ? 3932160 : 393216;
+    auto allocate = select(site, args).value();
+    direct.allocate(engine->memory(), allocate.length, allocate.source, 12, allocate.output);
+    upload.returned(*engine, allocate, 0, 0);
+    check(!select(main.alternate_textures[variant ? 0 : 1].label, {}), "changed surface frame");
+    upload.returned(*engine, select(layout.label, {}).value(), 0, 0);
+    if (variant == 2)
+        check(!select(layout.map, {.rsi = 131072}), "oversized aligned buffer mapping");
+    auto map = select(layout.map, {.rsi = args.rdi}).value();
+    direct.map_named(engine->memory(), map.output, map.length, 0x32, 0, 0, map.source, map.options,
+                     [&](uint64_t address, auto data) {
+                         engine->map(address, data.size(), 6);
+                         engine->protect_data(address, data.size(), 6);
+                     });
+    upload.returned(*engine, map, 0, 0);
+    MappedBuffers buffers;
+    if (variant == 2) buffers.record(upload.mapped_buffer(), upload.extent());
+    else check(!upload.mapped_buffer(), "surface accepted as buffer");
+    const auto& reg = *layout.registration;
+    if (variant != 2) {
+        check(!select(reg.limit, {.rdi = reg.limit.output}), "standalone skipped owner");
+        upload.returned(*engine, select(reg.owner, {.rdi = reg.owner.output}).value(), 0, 0);
+        upload.returned(*engine, select(reg.limit, {.rdi = reg.limit.output}).value(), 0, 0);
+        check(!select(reg.owner, {.rdi = reg.owner.output}), "repeated surface registration");
+    }
+    check(upload.awaiting_view(), "missing view registration");
+    check(!select(reg.view_limit, {.rdi = reg.view_limit.output}), "skipped view owner");
+    upload.returned(*engine, select(reg.view_owner, {.rdi = reg.view_owner.output}).value(), 0, 0);
+    auto limit = select(reg.view_limit, {.rdi = reg.view_limit.output}).value();
+    upload.returned(*engine, limit, 0, 0);
+    if (variant == 2) {
+        const PlatformCall site{Service::copy, 0x4040, 0x800020, frame - 120, 0, 0, 65536};
+        const auto src = heap.malloc(32);
+        cpu::Exit copy{cpu::Reason::service, {.rip = site.trap_pc + 1, .rsp = site.rsp,
+            .rdi = services::DirectMemory::base, .rsi = src, .rdx = 16, .rbp = site.rsp + 40}, {}, site.trap_pc};
+        auto accepts = [&] { return buffers.copy(site, copy, heap, direct, *engine); };
+        check(!accepts(), "missing saved buffer arguments");
+        engine->write(copy.state.rbp - 20, std::bit_cast<std::array<uint8_t, 4>>(16u));
+        engine->write(copy.state.rbp - 16, std::bit_cast<std::array<uint8_t, 8>>(src));
+        check(!MappedBuffers{}.copy(site, copy, heap, direct, *engine), "queries alone authorized buffer");
+        check(!buffers.copy(site, copy, heap, services::DirectMemory{}, *engine), "missing direct mapping");
+        MappedBuffers wrong;
+        wrong.record(copy.state.rdi, 32768);
+        check(!wrong.copy(site, copy, heap, direct, *engine), "mismatched mapping extent");
+        check(accepts().value().length == 16, "mapped buffer copy");
+        ++copy.state.rdi;
+        check(!accepts(), "interior buffer destination");
+        --copy.state.rdi;
+        heap.free(src);
+        check(!accepts(), "stale buffer source");
+    }
+    check(!upload.active() && direct.mapped(services::DirectMemory::base, args.rdi), "mapping lifetime");
+}
+
+void continued_upload(uint64_t depth, bool mapping = false) {
     auto engine = cpu::unicorn();
     auto& memory = engine->memory();
     engine->map(frame - 16384, 16384, 6);
@@ -241,9 +544,17 @@ void continued_upload() {
     services::Heap heap;
     services::DirectMemory direct;
     TextureUpload upload;
-    const auto sites = texture_sites(0x800000, frame);
+    MainCall main{};
+    main.texture = texture_sites(0x800000, frame);
+    main.alternate_textures = {texture_sites(0x800000, frame - 96), mapping_sites(0x800000, frame)};
     constexpr uint64_t size = 65536, bytes = 24;
-    const auto source = heap.malloc(bytes);
+    const auto storage = heap.malloc(mapping ? 128 : bytes);
+    const auto source = mapping ? storage + 32 : storage;
+    auto& reg = *main.alternate_textures.back().registration;
+    reg.pixels = source;
+    reg.width = 12;
+    reg.rows = 2;
+    const auto sites = mapping ? main.alternate_textures.back() : texture_sites(0x800000, frame - depth);
     std::stop_source cancel;
     auto deadline = std::chrono::steady_clock::time_point::max();
     cpu::Exit exit{};
@@ -251,16 +562,23 @@ void continued_upload() {
         r.rsp = site.rsp;
         r.rip = site.trap_pc + 1;
         exit = {cpu::Reason::service, r, {}, site.trap_pc};
-        return upload.dispatch(sites, *engine, heap, direct, source, bytes, exit,
+        const auto& selected = upload.layout(main, site.rsp);
+        return upload.dispatch(selected, *engine, heap, direct, mapping ? 0 : source, mapping ? 0 : bytes, exit,
                                site.return_pc, cancel.get_token(), deadline);
     };
-    auto returned = [&](const PlatformCall& call) { upload.returned(*engine, call, source, bytes); };
-    cpu::Registers args{.rdi = size, .rsi = size, .rdx = 12, .rcx = frame - 280};
+    auto returned = [&](const PlatformCall& call) { upload.returned(*engine, call, source, mapping ? 0 : bytes); };
+    cpu::Registers args{.rdi = size, .rsi = size, .rdx = 12, .rcx = frame - depth - 280};
+    if (mapping) {
+        check(!select(main.texture->allocate, args), "upload without source");
+        args.rcx = frame - 152;
+    }
     auto allocate = select(sites.allocate, args).value();
     check(allocate.length == size, "guest allocation size");
     direct.allocate(memory, size, size, 12, allocate.output);
     returned(allocate);
     check(!select(sites.allocate, args), "overlapping upload");
+    auto other = texture_sites(0x800000, depth ? frame : frame - 96);
+    check(!select(other.label), "changed upload frame");
     returned(select(sites.label).value());
     args = {.rsi = size, .r8 = size};
     check(!select(sites.map, args), "wrong allocation offset");
@@ -274,6 +592,18 @@ void continued_upload() {
                          engine->write(base, data);
                      });
     returned(map);
+    if (mapping) {
+        const auto& owner = reg.owner;
+        const auto& limit = reg.limit;
+        check(!select(owner, {.rdi = owner.output}), "unprotected mapping");
+        engine->protect_data(base, size, 6);
+        check(!select(limit, {.rdi = limit.output}), "skipped mapping owner");
+        check(!select(owner, {.rdi = owner.output + 4}), "wrong owner output");
+        returned(select(owner, {.rdi = owner.output}).value());
+        check(!select(limit, {.rdi = limit.output + 4}), "wrong name limit output");
+        returned(select(limit, {.rdi = limit.output}).value());
+        engine->write(sites.row_pitch + 56, std::bit_cast<std::array<uint8_t, 8>>(std::array{2u, 3u}));
+    }
     returned(select(sites.clear).value());
     auto locals = [&](uint32_t y, uint32_t pitch) {
         engine->write(sites.row_pitch, std::bit_cast<std::array<uint8_t, 8>>(std::array{y, pitch}));
@@ -281,7 +611,7 @@ void continued_upload() {
     for (uint32_t y = 0; y < 2; ++y) {
         args = {.rdi = base + 16 * y, .rsi = source + 12 * y, .rdx = 12};
         locals(y, 4);
-        if (!y) {
+        if (!y && !mapping) {
             check(!select(sites.copy, args), "CPU-only destination");
             engine->protect_data(base, size, 6);
         }
@@ -298,6 +628,16 @@ void continued_upload() {
         engine->write(copy.source, std::array<uint8_t, 1>{uint8_t(11 + y)});
         services::guest_memcpy(memory, copy.output, copy.source, copy.length);
         returned(copy);
+    }
+    if (mapping) {
+        engine->write(base + 31, std::array<uint8_t, 1>{1});
+        check(!upload.finish_borrowed(*engine, exit, cancel.get_token(), deadline) &&
+              exit.detail == "texture_upload_mismatch", "borrowed row padding");
+        engine->write(base + 31, std::array<uint8_t, 1>{0});
+        exit = {cpu::Reason::stopped};
+        check(upload.finish_borrowed(*engine, exit, cancel.get_token(), deadline) &&
+              !upload.active() && heap.owns(storage, 128) && direct.mapped(base, size), "borrowed lifetime");
+        return;
     }
     auto rejected = [&](cpu::Reason reason, std::string_view detail) {
         return !select(sites.release, {.rdi = source}) && exit.reason == reason && exit.detail == detail &&
@@ -321,7 +661,7 @@ void continued_upload() {
     returned(release);
     check(!upload.active() && direct.mapped(base, size) && engine->gpu_readable(base, size),
           "texture lifetime");
-    check(!select(sites.allocate, {.rdi = size, .rsi = size, .rdx = 12, .rcx = frame - 280}),
+    check(!select(sites.allocate, {.rdi = size, .rsi = size, .rdx = 12, .rcx = frame - depth - 280}),
           "released source reused");
 }
 
@@ -392,11 +732,18 @@ void upload() {
 }
 
 int main() try {
+    sample_decoder();
     layout();
     mapping();
     libc_calls();
     continuation();
-    continued_upload();
+    shader_upload();
+    standalone_mapping(0);
+    standalone_mapping(1);
+    standalone_mapping(2);
+    continued_upload(0);
+    continued_upload(96);
+    continued_upload(0, true);
     upload();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;

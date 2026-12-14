@@ -1,10 +1,20 @@
 #pragma once
 #include "runtime/native_startup.hpp"
 #include "services/heap.hpp"
+#include "services/compare.hpp"
+#include "services/scalar_math.hpp"
+#include "services/thread_pad.hpp"
 #include "services/memory.hpp"
 #include <bit>
 
 namespace ps5::runtime {
+inline constexpr std::array math_bindings{
+    std::pair{services::MathOp::log, services::log_binding},
+    std::pair{services::MathOp::exp, services::exp_binding},
+    std::pair{services::MathOp::pow, services::pow_binding},
+    std::pair{services::MathOp::cos, services::cos_binding},
+    std::pair{services::MathOp::sin, services::sin_binding}
+};
 // Select an existing handler while stopped at a live guest trap. The caller
 // still verifies the direct PLT or pinned allocator load chain, slot, stub and RET.
 inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges,
@@ -16,6 +26,15 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
     if (exit.reason != cpu::Reason::service || !pc || r.rip != pc + 1 ||
         r.rsp < ranges.stack_begin || r.rsp >= ranges.stack_end || (r.rsp & 15) != 8)
         return std::nullopt;
+    // Only MappedBuffers can authorize the buffer update, including while
+    // the guest makes ordinary libc calls between driver queries.
+    if (ranges.buffer_copy && ret == ranges.buffer_copy->return_pc) return std::nullopt;
+    // The same decoder runs directly and under a nested caller. Only
+    // permit the profiled stack depth and keep its table frame-relative.
+    const auto depth = ranges.nested_decoder_depth;
+    auto nested = [&](const PlatformCall& site) {
+        return depth && site.rsp >= depth && site.rsp - depth == r.rsp;
+    };
     if (const auto& site = ranges.allocator; site && site->return_pc == ret) {
         if (site->service != Service::callback_allocate || site->trap_pc != pc ||
             !services::malloc_binding(binding, pc) || r.rax != pc || r.rsp != site->rsp ||
@@ -27,6 +46,19 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
         call.length = r.rdi;
         return call;
     }
+    if (services::thread_id_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
+        return PlatformCall{Service::thread_id, pc, ret, r.rsp, 0};
+    // Pure scalar operation. The dispatcher verifies the direct call,
+    // PLT binding, active frame and guest RET at every caller.
+    if (ret >= ranges.image_begin && ret < ranges.image_end) {
+        for (const auto& [op, matches] : math_bindings)
+            if (matches(binding, pc))
+                return PlatformCall{Service::scalar_math, pc, ret, r.rsp, static_cast<uint64_t>(op)};
+    }
+    if (services::ldexp_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
+        return PlatformCall{Service::ldexp, pc, ret, r.rsp, 0};
+    if (services::fmodf_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
+        return PlatformCall{Service::fmodf, pc, ret, r.rsp, 0};
     if (services::malloc_binding(binding, pc) && r.rdi && r.rdi <= services::Heap::capacity)
         return PlatformCall{Service::allocate, pc, ret, r.rsp, 0, 0, r.rdi};
     if (services::realloc_binding(binding, pc) && r.rsi && r.rsi <= services::Heap::capacity) {
@@ -35,7 +67,7 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
             // The decoder doubles its 8 KiB buffer. The site pins the
             // minimum growth request and the heap tracks unpadded lengths.
             if (!site || site->service != Service::reallocate || site->trap_pc != pc ||
-                site->return_pc != ret || site->rsp != r.rsp ||
+                site->return_pc != ret || (site->rsp != r.rsp && !nested(*site)) ||
                 r.rsi < site->length || !std::has_single_bit(r.rsi) ||
                 r.rdi < ranges.temporary_begin || !heap.owns(r.rdi, r.rsi / 2)) return std::nullopt;
         }
@@ -44,6 +76,14 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
     if (services::free_binding(binding, pc) &&
         (!r.rdi || (r.rdi >= ranges.temporary_begin && heap.owns(r.rdi))))
         return PlatformCall{Service::deallocate, pc, ret, r.rsp, r.rdi};
+    if (services::strcmp_binding(binding, pc)) {
+        const auto& site = ranges.section_name;
+        if (!site || site->service != Service::compare || pc != site->trap_pc ||
+            ret != site->return_pc || r.rsp != site->rsp ||
+            r.rdi < ranges.image_begin || r.rdi >= ranges.image_end ||
+            (r.rsi != site->output && r.rsi != site->source)) return {};
+        return PlatformCall{Service::compare, pc, ret, r.rsp, r.rdi, r.rsi};
+    }
     if (!r.rdx || r.rdx > 1024 * 1024) return std::nullopt;
     auto allowed = [&](uint64_t address) {
         auto within = [&](uint64_t begin, uint64_t end) {
@@ -54,10 +94,17 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
                (address >= ranges.temporary_begin && heap.contains(address, r.rdx));
     };
     if (!allowed(r.rdi)) return std::nullopt;
+    if (services::memcmp_binding(binding, pc) && r.rdx == 6 && allowed(r.rsi))
+        return PlatformCall{Service::memcmp, pc, ret, r.rsp, r.rdi, r.rsi, r.rdx};
     if (services::memcpy_binding(binding, pc) && allowed(r.rsi))
         return PlatformCall{Service::copy, pc, ret, r.rsp, r.rdi, r.rsi, r.rdx};
     if (!services::libc_function_binding(binding, pc, "8zTFvBIAIN8")) return std::nullopt;
-    if (const auto& run = ranges.stack_fill_run; run && run->return_pc == ret) {
+    if (auto run = ranges.stack_fill_run; run && run->return_pc == ret) {
+        if (nested(*run)) {
+            if (run->output < depth) return std::nullopt;
+            run->rsp -= depth;
+            run->output -= depth;
+        }
         // Do not fall back to an ordinary memset for a rejected table run.
         if (run->service != Service::fill_run || run->trap_pc != pc || run->rsp != r.rsp ||
             run->output < r.rsp + 8 || run->output >= ranges.stack_end ||

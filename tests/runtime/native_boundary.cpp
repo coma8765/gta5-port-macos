@@ -48,7 +48,7 @@ void reject(Verify verify, const loader::Plan& plan, const std::vector<uint8_t>&
 }
 
 enum class Mode {
-    unresolved, boundary, init_env, register_callbacks, dt_init, init_budget, init_fault,
+    unresolved, boundary, init_env, register_callbacks, dt_init, init_budget, init_fault, decoder_budget,
     init_bad_return, guest_main, main_budget, main_return, main_bad_return,
     bad_argc, bad_argv, bad_terminator,
     constructors, wrong_target, constructor_budget, main_fills, wrong_fill,
@@ -81,7 +81,7 @@ enum class Mode {
     repeat_owner, repeat_length, wrong_repeat_output,
     first_surface_fill, second_surface_fill, wrong_surface_length,
     nested_surface_fill, surface_map, wrong_buffer_count, wrong_shader_thunk, wrong_fill_byte, wrong_callback_slot,
-    wrong_child_entry, wrong_fill_extent
+    wrong_child_entry, wrong_fill_extent, join, bad_join_free, bad_join_stack
 };
 
 namespace submixer {
@@ -1202,6 +1202,7 @@ constexpr PlatformCall launch_call{Service::thread_pad_launch, launch_pc, 0x8041
 constexpr uint64_t output_stride = 40, worker_stride = 0x50000;
 constexpr uint64_t free_pc = first + 160, recycled = 0x5047ca00;
 constexpr uint64_t realloc_pc = first + 162, replacement = recycled + 16, realloc_size = 112888;
+constexpr uint64_t join_pc = first + 164, self_pc = first + 166;
 constexpr uint64_t fill_range = extra + 0xf40;
 constexpr PlatformCall repeated_fill{Service::fill_run, fill_pc, 0x804ab5, attribute_rsp, fill_range, 15, 32, 6};
 using ExtraGuards = std::array<uint8_t, fill_range + 32 + 8 - extra>;
@@ -2252,7 +2253,14 @@ void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
     }
 }
 
-unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}, bool continue_libc = false) {
+unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}, bool continue_libc = false,
+               bool pinned_return = false) {
+    const bool decoder_budget = mode == Mode::decoder_budget;
+    if (decoder_budget) mode = Mode::join;
+    const bool bad_join_stack = mode == Mode::bad_join_stack;
+    const bool bad_join_free = mode == Mode::bad_join_free;
+    const bool join = mode == Mode::join || bad_join_stack || bad_join_free;
+    if (join) mode = Mode::surface_map; // Same prefix through both parked workers.
     const bool provide = mode != Mode::unresolved;
     const auto direct_calls = direct::returns(mode);
     const auto protection_calls = protection::returns(mode);
@@ -2318,6 +2326,10 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
         libc.exports.push_back({"fJnpuVVBbKk", loader::SymbolKind::function, direct::new_pc});
         libc.exports.push_back({"a-z7wxuYO2E", loader::SymbolKind::function, direct::release_pc});
         libc.exports.push_back({"gjLRZgfb3i0", loader::SymbolKind::function, direct::destroy_pc});
+        if (join) {
+            libc.exports.push_back({"YvmY5Jf0VYU", loader::SymbolKind::function, direct::join_pc});
+            libc.exports.push_back({"np6xXcXEnXE", loader::SymbolKind::function, direct::self_pc});
+        }
         libc.exports.push_back({"tIhsqj0qsFE", loader::SymbolKind::function, direct::free_pc});
         libc.exports.push_back({"Y7aJ1uydPMo", loader::SymbolKind::function, direct::realloc_pc});
     }
@@ -2447,7 +2459,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
     const auto entry_binding = std::ranges::find(plan.bindings, prefix.slot, &loader::Binding::target);
     const auto exit_binding = std::ranges::find(plan.bindings, prefix.slot + 8, &loader::Binding::target);
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 63 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 65 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             entry_binding != plan.bindings.end() && exit_binding != plan.bindings.end() &&
             entry_binding->deferred == !provide && exit_binding->deferred == !bind_exit &&
             exit_binding->symbol == "8G2LB+A3rzg#D#E",
@@ -2709,6 +2721,18 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
         else --rejected.length;
         startup.main_call->calls.push_back(rejected);
     }
+    if (join) {
+        auto& entry = *startup.main_call;
+        if (decoder_budget)
+            entry.decoder = decltype(entry.decoder)::value_type{SampleDecoder{0x804b40, 0, 0, 0, 0, {}}};
+        const auto slot = std::ranges::find(entry.calls, direct::free_pc, &PlatformCall::trap_pc);
+        require(slot != entry.calls.end(), "missing join slot");
+        engine->write(direct::join_pc + 1, std::array<uint8_t, 1>{0xc3});
+        engine->write(direct::self_pc + 1, std::array<uint8_t, 1>{0xc3});
+        entry.join = PlatformCall{Service::thread_join, direct::join_pc, 0x804b15, slot->rsp, 0};
+        entry.calls.erase(slot, entry.calls.end());
+        entry.continuation = LibcContinuation{0x800000, 0x805000, 0x7ffec000, 0x7fff0000, direct::recycled};
+    }
     if (continue_libc) {
         auto& main = *startup.main_call;
         auto release = std::ranges::find(main.calls, direct::free_pc, &PlatformCall::trap_pc);
@@ -2717,15 +2741,53 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
             return address == direct::recycled && size == 16;
         };
         main.texture.emplace().release = *release;
+        if (pinned_return) main.launch_calls.push_back(*(release + 2));
         main.calls.erase(release + 1, main.calls.end());
         main.continuation = LibcContinuation{0x800000, 0x805000, 0x7ffec000, 0x7fff0000, direct::recycled};
     }
     Result result;
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    if (join) {
+        if (decoder_budget) {
+            require(result.exit.reason == cpu::Reason::cancelled && result.reason == "dispatch_limit" &&
+                    result.exit.state.rip == 0x804b40 && result.exit.state.fs == direct::child_fs &&
+                    result.dispatches == limits.max_dispatches && result.continued_libc_calls == 1 &&
+                    !result.joined_workers && !result.decoded_streams && !result.continued_platform_calls,
+                    "decoder stop on final dispatch did not preserve worker and budget");
+            return result.dispatches;
+        }
+        // After _Launch the parent writes byte 16. Only the joined child may
+        // reach the write to byte 17 immediately following its _Release RET.
+        require((word(direct::parent_marker) & 0xffff) == 0x0101 &&
+                (word(direct::parent_marker + direct::output_stride) & 0xffff) == 0xa501,
+                "join did not resume exactly the selected worker");
+        require(result.joined_workers == unsigned(!bad_join_stack && !bad_join_free) && !result.decoded_streams,
+                "worker progress counted before the parent returned");
+        const auto& r = result.exit.state;
+        if (bad_join_stack) {
+            require(result.exit.reason == cpu::Reason::fault && result.reason == "invalid_join_return" &&
+                    !result.continued_platform_calls && r.fs == direct::child_fs,
+                    "accepted wrong worker return stack");
+        } else if (bad_join_free) {
+            require(result.exit.reason == cpu::Reason::service && result.exit.trap_pc == direct::free_pc &&
+                    result.continued_libc_calls == 1 && !result.continued_platform_calls &&
+                    r.fs == direct::child_fs && r.rdi == direct::recycled, "accepted parent allocation in worker free");
+        } else {
+            require(result.continued_libc_calls == 3 && word(direct::child_rsp - 8) == UINT64_MAX &&
+                    word(direct::child_rsp + direct::worker_stride - 8) == direct::child_rsp + direct::worker_stride,
+                    "joined worker did not fill its own stack");
+            require(result.exit.reason == cpu::Reason::stopped && result.reason == "main_returned" &&
+                    result.continued_platform_calls == 1 && r.rip == 0x80203f &&
+                    r.rsp == 0x7ffeffa0 && r.fs == fs && !r.rax,
+                    "join did not resume parent with success");
+        }
+        return result.dispatches;
+    }
     if (continue_libc) {
         require(result.execution_slices == (limits.upload_slices ? 2 : 1) &&
-                result.verified_releases == 1 && result.continued_libc_calls == 2 &&
+                result.verified_releases == 1 && result.continued_libc_calls == (pinned_return ? 1u : 2u) &&
+                result.continued_platform_calls == unsigned(pinned_return) &&
                 result.allocation == direct::replacement && result.reason == "service_boundary" &&
                 result.exit.trap_pc == fill_pc && result.return_pc == 0x804ab5,
                 "expected checked release, resumed malloc, fresh realloc and unsupported fill");
@@ -3196,7 +3258,28 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::wrong_child_entry);
         check(bytes, Mode::wrong_fill_extent);
         check(bytes, Mode::surface_map);
+
+        // After the parent allocates 16 bytes, branch from 0x39c5 to join_first.
+        auto joined = bytes;
+        const uint8_t jump[]{0xe9, 0x36, 0x01, 0, 0}; // 0x39ca + 0x136 = 0x3b00
+        std::copy_n(jump, sizeof(jump), joined.begin() + 0x39c5);
+        check(joined, Mode::join);
+        auto foreign = joined;
+        require(foreign.at(0x3b40) == 0xbf, "missing worker free argument");
+        const auto ptr = std::bit_cast<std::array<uint8_t, 4>>(uint32_t(direct::recycled));
+        std::copy(ptr.begin(), ptr.end(), foreign.begin() + 0x3b41);
+        const auto worker_ticks = check(foreign, Mode::bad_join_free);
+        // The move at 0x804b40 and the subsequent free trap share a dispatch.
+        // Stop on that move with no dispatch remaining for the guest RET.
+        check(foreign, Mode::decoder_budget, {.max_dispatches = worker_ticks});
+        // Pop the saved RSP and return to the correct sentinel, but consume
+        // an extra stack word. The parent must remain suspended.
+        const uint8_t wrong_ret[]{0x59, 0x31, 0xc0, 0xc2, 8, 0};
+        std::copy_n(wrong_ret, sizeof(wrong_ret), joined.begin() + 0x3949);
+        check(joined, Mode::bad_join_stack);
         const auto ticks = check(bytes, Mode::surface_map, {}, true);
+        require(check(bytes, Mode::surface_map, {}, true, true) == ticks,
+                "pinned platform continuation changed guest execution");
         require(check(bytes, Mode::surface_map, {.max_dispatches = ticks - 1,
                 .timeout = std::chrono::seconds(1), .upload_slices = true}, true) == ticks,
                 "verified release did not preserve total dispatches across slices");

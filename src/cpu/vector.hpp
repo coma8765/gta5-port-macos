@@ -3,6 +3,8 @@
 #include <unicorn/unicorn.h>
 #include <algorithm>
 #include <bit>
+#include <cfenv>
+#include <cmath>
 
 namespace ps5::cpu {
 // Checked VEX subset. A null detail with no result delegates unrelated
@@ -12,6 +14,41 @@ struct VectorStep {
     std::optional<uint64_t> fault;
     const char* detail = "invalid_instruction";
 };
+
+// One rounded binary32 operation. Limit this path to finite inputs with
+// masked exceptions, nearest rounding and gradual underflow. Host exception
+// bits differ from MXCSR on Apple silicon.
+inline bool fused_scalar(uint32_t& dst, uint32_t lhs, uint32_t rhs, uint32_t& mxcsr) {
+#pragma STDC FENV_ACCESS ON
+    if ((mxcsr & ~63u) != 0x1f80) return false;
+    for (auto word : {dst, lhs, rhs}) {
+        const auto magnitude = word & 0x7fffffffu;
+        if (magnitude >= 0x7f800000u) return false;
+        if (magnitude && magnitude < 0x00800000u) mxcsr |= 2; // denormal operand
+    }
+    std::fenv_t saved;
+    if (std::fegetenv(&saved) || std::fesetenv(FE_DFL_ENV)) return false;
+    const float a = std::bit_cast<float>(dst), b = std::bit_cast<float>(lhs);
+    const float c = std::bit_cast<float>(rhs);
+    const float result = std::fma(a, b, c);
+    const auto flags = std::fetestexcept(FE_OVERFLOW | FE_INEXACT);
+    // x86 tests tininess after rounding with an unbounded exponent. At
+    // minimum normal, doubling the exact expression moves the rounding
+    // boundary into the normal range. Scale the smaller factor to avoid
+    // overflow. Keep the original result and inexact flag.
+    bool tiny = std::fabs(result) < 0x1p-126f;
+    if ((flags & FE_INEXACT) && std::fabs(result) == 0x1p-126f) {
+        const float scaled = std::fabs(a) < std::fabs(b)
+            ? std::fma(2 * a, b, 2 * c) : std::fma(a, 2 * b, 2 * c);
+        tiny = std::fabs(scaled) < 0x1p-125f;
+    }
+    if (std::fesetenv(&saved)) return false;
+    if (flags & FE_OVERFLOW) mxcsr |= 8;
+    if (tiny && (flags & FE_INEXACT)) mxcsr |= 16;
+    if (flags & FE_INEXACT) mxcsr |= 32;
+    dst = std::bit_cast<uint32_t>(result);
+    return true;
+}
 
 inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned decoded_size = 0) {
     using Vector = std::array<uint32_t, 8>;
@@ -46,6 +83,19 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool relative = mod == 0 && low == 5;
     const bool direct = mod == 3;
     if ((vex3 && !(op[1] & 64)) || (!direct && low == 4)) return delegate; // no SIB or X
+    // VFMADD213SS dst = (dst * VEX.vvvv) + ModRM.rm. Read all operands
+    // before writing, retain dst[127:32] and zero the high half of YMM.
+    if (map == 2 && pp == 1 && !w && !wide && direct && opcode == 0xa9) {
+        if (decoded_size && decoded_size != 5) return delegate;
+        Vector dst{};
+        std::array<uint32_t, 4> a{}, b{};
+        uint32_t mxcsr{};
+        if (!read(UC_X86_REG_XMM0 + reg, dst) || !read(UC_X86_REG_XMM0 + lhs, a) ||
+            !read(UC_X86_REG_XMM0 + rm, b) || !read(UC_X86_REG_MXCSR, mxcsr) ||
+            !fused_scalar(dst[0], a[0], b[0], mxcsr) ||
+            !write(UC_X86_REG_MXCSR, mxcsr) || !write(UC_X86_REG_YMM0 + reg, dst)) return {};
+        return {pc + 5};
+    }
     constexpr int bases[]{UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
                           UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
                           UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,

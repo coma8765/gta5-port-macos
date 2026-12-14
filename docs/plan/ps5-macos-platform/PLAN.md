@@ -2,19 +2,17 @@
 
 Build one macOS runtime for multiple PS5 games. ANIMAL WELL is the first private integration fixture. Select behavior by capability and keep title-specific expectations in tests.
 
-**Current milestone** — Master at `4f000ed` includes #47 and #49. The integration branch also brings in #48 and #50 from the feature branches they merged into, plus the changes reviewed in #51–#53.
+**Current milestone** — Master at `8133462` includes the automatic launcher, the #42 display and input components, the bounded runtime, VAESDEC batching and the pixel shader service. [Launch #58](https://github.com/coma8765/gta5-port-macos/pull/58) integrates the bounded runtime and CPU changes in #55–#57 and the pixel shader service in #59.
 
-**Baseline** — Master at `d0a5811` included #41 and #42. A qualified private run of the upload profile verified 540 rows at an 832-pixel pitch, including all padding, in 56,336 dispatches. The guest had registered two video buffers but had yet to submit a frame.
+**Observed progress** — [Qualified launch results](../parallel-platform-services/PLAN.md#automatic-launch-after-54) include a fresh AppKit session after cancellation before dispatch. The guest completed 21 checked texture uploads, retained the final source in application storage, and created 45 pixel shaders. The CLI then queried surface information, updated a GPU buffer, checked the transient save directory and initialized settings using US English. The first joined worker resumed and passed a decoder assertion after the scalar-add fix. It now allocates CPU-only memory and decodes blocks until the execution deadline. No game frame or guest input sample has been observed.
 
-**Integrated branch evidence** — [Automatic launch](../parallel-platform-services/PLAN.md) from AppKit confirmed cancellation before guest dispatch and a fresh launch. [Decoder profiling](../parallel-platform-services/PLAN.md#resource-decode-profile) showed that the guest spends much of the next resource decode copying overlapping byte ranges. The optimized CPU and runtime passed the resize and code-length table fills. The app confirmed four uploads and reached another PNG filter loop. No game frame or guest input sample has been observed.
-
-**Next action** — Profile the remaining inflate work across repeated resources. Keep the existing limits and evaluate how to preserve verified session state across bounded execution slices. The latest restart reached two uploads, while the best earlier run reached four. Continue to the first submission, fault or budget stop.
+**Next action** — Follow the joined guest worker through resource decoding to a verified submission or the first unsupported operation. Retain checked memory, the session-local execution cap and source validation. Bind controller input only at a verified guest read.
 
 ### Parallel workstreams
 
 | Workstream | Current work | Evidence to advance |
 | --- | --- | --- |
-| [5D · Runtime](#5d-implement-services-as-the-guest-reaches-them) | Continue through the resource loader after the first texture upload | Check source release, destination lifetime and the next guest operation within the existing limits |
+| [5D · Runtime](#5d-implement-services-as-the-guest-reaches-them) | Continue through startup after GPU resource setup | Verify the guest’s next service calls within the slice limits |
 | [6 Live · Graphics](#step-6-live-present-a-frame-from-a-running-game) | Preserve generated display and replay coverage while identifying the first actual submission | Verify the binding, caller and ABI. Retain checked snapshots and reproduce the first unsupported operation offline |
 | [7 · Input](#step-7--add-interaction-audio-and-persistent-state) | Test #42 window and controller handling alongside runtime work | Verify focus changes, guest-visible input and buffer conversion independently. Confirm a fresh guest flip on the integrated runtime |
 

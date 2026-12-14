@@ -52,6 +52,60 @@ inline TextureSites texture_sites(uint64_t bias, uint64_t frame) {
     };
 }
 
+inline TextureSites direct_sites(uint64_t bias, uint64_t frame) {
+    auto sites = texture_sites(bias, frame + 240);
+    sites.allocate.length = sites.map.length = 65536;
+    const auto local = ((frame - 296) & ~uint64_t{31}) - 64;
+    sites.registration = TextureSites::Registration{{}, {}, 0, 0, 0,
+        {Service::default_owner, user_trap + 82, bias + 0x30c54,
+         frame - 248, frame - 52, 0, 0, bias + 0x22ae0},
+        {Service::max_name_length, user_trap + 84, bias + 0x2f5bf,
+         local - 8, local + 28, 0, 0, bias + 0x22a60}};
+    return sites;
+}
+
+inline TextureSites standalone_sites(uint64_t bias, uint64_t frame) {
+    auto sites = texture_sites(bias, frame + 112);
+    const auto local = ((frame - 424) & ~uint64_t{31}) - 64;
+    sites.registration = TextureSites::Registration{
+        {Service::default_owner, user_trap + 82, bias + 0x30e14,
+         frame - 376, frame - 180, 0, 0, bias + 0x22ae0},
+        {Service::max_name_length, user_trap + 84, bias + 0x2f9b0,
+         local - 8, local + 28, 0, 0, bias + 0x22a60}, 0, 0, 0,
+        {Service::default_owner, user_trap + 82, bias + 0x30d34,
+         frame - 376, frame - 180, 0, 0, bias + 0x22ae0},
+        {Service::max_name_length, user_trap + 84, bias + 0x2f780,
+         local - 8, local + 28, 0, 0, bias + 0x22a60}};
+    return sites;
+}
+
+inline TextureSites mapping_sites(uint64_t bias, uint64_t frame) {
+    const auto sites = texture_sites(bias, frame + 128);
+    const auto local = ((frame - 408) & ~uint64_t{31}) - 64;
+    return {sites.allocate, sites.label, sites.map, sites.clear, sites.copy, {}, sites.row_pitch, TextureSites::Registration{
+        {Service::default_owner, user_trap + 82, bias + 0x30d34,
+         frame - 360, frame - 164, 0, 0, bias + 0x22ae0},
+        {Service::max_name_length, user_trap + 84, bias + 0x2f780,
+         local - 8, local + 28, 0, 0, bias + 0x22a60},
+        application_storage + 2396328, 3200, 528}};
+}
+
+// After resolving the section names the guest maps the header, looks
+// up the text length and maps the code. Destinations come from checked RETs.
+inline std::vector<PlatformCall> pixel_shader_sites(uint64_t bias, uint64_t frame) {
+    auto sites = texture_sites(bias, frame + 64);
+    sites.allocate.length = sites.map.length = 65536;
+    return {
+        sites.allocate, sites.label, sites.map,
+        {Service::copy, user_trap + 10, bias + 0x1ca3c, frame - 152, 0},
+        {Service::compare, user_trap + 90, bias + 0x1c580, frame - 328, 0, bias + 0x21f13f2},
+        {Service::compare, user_trap + 90, bias + 0x1c580, frame - 328, 1, bias + 0x21f13f2},
+        sites.allocate, sites.label, sites.map,
+        {Service::copy, user_trap + 10, bias + 0x1ca7d, frame - 152, 0},
+        {Service::shader, user_trap + 92, bias + 0x1ca8e, frame - 152, frame - 16, 0, 0, bias + 0x22bd0}
+    };
+}
+
 inline PlatformCall allocator_site(uint64_t bias, uint64_t rsp, uint64_t size) {
     return {Service::callback_allocate, allocation_trap, bias + 0x100d60, rsp,
             bias + 0x2d77938, bias + 0x2272580, size, bias + 0x2252620};

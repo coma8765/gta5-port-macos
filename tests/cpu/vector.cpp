@@ -7,6 +7,7 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cfenv>
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
@@ -51,6 +52,54 @@ auto program(std::initializer_list<uint8_t> bytes) {
 
 Exit run(Engine& cpu, unsigned thread, uint64_t budget = 32, uint64_t stop = 0) {
     return cpu.run(thread, budget, std::chrono::steady_clock::now() + 1s, stop);
+}
+
+void service_stops() {
+    auto cpu = program({
+        0xe8, 1, 0, 0, 0, 0xcc, // call entry, then stop at the caller
+        0xb8, 7, 0, 0, 0, 0xc3, // mov $7,%eax and ret
+        0xf3, 0xc3, 0xc2, 8, 0});
+    constexpr auto entry = code + 6, ret = code + 11, caller = code + 5, sp = data + 128;
+    auto id = cpu->create({.rip = code, .rsp = sp + 8, .rax = 42});
+    auto other = cpu->create({.rip = code, .rsp = sp + 64});
+    auto reject = [](auto operation) {
+        try { operation(); }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("accepted invalid service transition");
+    };
+    cpu->map(source, page, 7);
+    cpu->write(source, std::array<uint8_t, 1>{0xc3});
+    reject([&] { cpu->set_service_stop(id, source); });
+    cpu->set_service_stop(id, entry);
+    auto stopped = run(*cpu, id, 8, caller);
+    check(stopped.reason == Reason::stopped && stopped.state.rip == entry &&
+          stopped.state.rsp == sp && stopped.state.rax == 42, "missed service entry");
+    auto sibling = run(*cpu, other, 8, caller);
+    check(sibling.reason == Reason::stopped && sibling.state.rip == caller &&
+          sibling.state.rax == 7, "service stop leaked across contexts");
+    reject([&] { cpu->service_ret(other, entry, sp, ret, 99); });
+    reject([&] { cpu->service_ret(id, entry + 1, sp, ret, 99); });
+    reject([&] { cpu->service_ret(id, entry, sp + 8, ret, 99); });
+    for (auto invalid : {entry + 1, ret + 1, ret + 3, source, source + page})
+        reject([&] { cpu->service_ret(id, entry, sp, invalid, 99); });
+    check(run(*cpu, id, 0).state.rax == 42, "rejected return modified RAX");
+    cpu->service_ret(id, entry, sp, ret, 123);
+    reject([&] { cpu->service_ret(id, entry, sp, ret, 99); });
+    auto ready = run(*cpu, id, 0);
+    check(ready.reason == Reason::budget && ready.state.rip == ret && ready.state.rsp == sp &&
+          ready.state.rax == 123, "service bypassed the guest RET");
+    auto returned = run(*cpu, id, 1, caller);
+    check(returned.reason == Reason::stopped && returned.state.rip == caller &&
+          returned.state.rsp == sp + 8 && returned.state.rax == 123, "lost primary checkpoint");
+
+    auto fresh = cpu->create({.rip = code, .rsp = sp + 8});
+    cpu->set_service_stop(fresh, entry);
+    check(run(*cpu, fresh, 8).state.rip == entry, "missed cached service entry");
+    cpu->set_service_stop(fresh, 0);
+    reject([&] { cpu->service_ret(fresh, entry, sp, ret, 99); });
+    auto cleared = run(*cpu, fresh, 8, caller);
+    check(cleared.reason == Reason::stopped && cleared.state.rip == caller &&
+          cleared.state.rax == 7, "service stop remained armed");
 }
 
 void expand_bytes() {
@@ -205,6 +254,33 @@ void boundary(bool store, unsigned suffix) {
         check(std::bit_cast<uint32_t>(cpu->scalar_args(id)[0]) == 0, "partial load changed XMM0");
 }
 
+void saved_double() {
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x4f, 0x40, // vmovdqu 64(%rdi), %ymm1
+        0xc5, 0xfe, 0x6f, 0x07, 0xcc, // vmovdqu (%rdi), %ymm0 then service
+        0xc5, 0xfe, 0x7f, 0x07, 0xcc, // return the complete saved register
+    });
+    using Lanes = std::array<uint64_t, 4>;
+    Lanes first{0x8000000000000000, 0xabcd123456789abc, 0xdeadbeef, 0xcafe}; // negative zero
+    const Lanes peer{0x3ff0000000000001, 0x1234, 0x5678, 0x9abc};
+    cpu->write(data, std::bit_cast<Ymm>(first));
+    cpu->write(data + 32, std::bit_cast<Ymm>(peer));
+    cpu->write(data + 64, std::bit_cast<Ymm>(peer));
+    auto a = cpu->create({.rip = code, .rdi = data});
+    auto b = cpu->create({.rip = code, .rdi = data + 32});
+    check(run(*cpu, a).reason == Reason::service && run(*cpu, b).reason == Reason::service,
+          "double argument service traps");
+    check(std::bit_cast<uint64_t>(cpu->double_arg(a)) == first[0], "double argument bits");
+    check(std::bit_cast<uint64_t>(cpu->double_arg(a, 1)) == peer[0], "second scalar argument");
+    first[0] = 0x7ff8000012345678; // quiet NaN with payload
+    cpu->set_double_result(a, std::bit_cast<double>(first[0]));
+    check(std::bit_cast<uint64_t>(cpu->double_arg(a)) == first[0] &&
+          std::bit_cast<uint64_t>(cpu->double_arg(b)) == peer[0], "double saved context isolation");
+    check(run(*cpu, b).reason == Reason::service && run(*cpu, a).reason == Reason::service &&
+          read(*cpu, data) == std::bit_cast<Ymm>(first) && read(*cpu, data + 32) == std::bit_cast<Ymm>(peer),
+          "double result or upper lanes changed on resume");
+}
+
 void scalar_moves() {
     auto cpu = program({
         0x49, 0x89, 0xd7,                   // mov %rdx, %r15
@@ -251,6 +327,84 @@ void arithmetic(std::initializer_list<uint8_t> instruction, Words expected, cons
     const auto result = run(*cpu, id, 6);
     check(result.reason == Reason::service && read(*cpu, data + 128) == std::bit_cast<Ymm>(expected),
           message);
+}
+
+void scalar_add() {
+    auto trial = [](uint32_t lhs, uint32_t rhs, uint32_t expected, uint32_t status, bool dst_lhs = false) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,       // vmovdqu (%rdi),%ymm0
+            0xc5, 0xfe, 0x6f, 0x4f, 0x20, // vmovdqu 32(%rdi),%ymm1
+            0x0f, 0xae, 0x57, 0x40,       // ldmxcsr 64(%rdi)
+            0xc5, 0xfa, 0x58, uint8_t(dst_lhs ? 0xc1 : 0xc9), // vaddss %xmm1,%xmm0,dst
+            0xc5, 0xfe, 0x7f, 0x07,       // vmovdqu %ymm0,(%rdi)
+            0xc5, 0xfe, 0x7f, 0x4f, 0x20, // vmovdqu %ymm1,32(%rdi)
+            0x0f, 0xae, 0x5f, 0x40, 0xcc, // stmxcsr 64(%rdi) then service
+        });
+        const Words first{lhs, 11, 12, 13, 14, 15, 16, 17};
+        const Words second{rhs, 21, 22, 23, 24, 25, 26, 27};
+        cpu->write(data, std::bit_cast<Ymm>(first));
+        cpu->write(data + 32, std::bit_cast<Ymm>(second));
+        cpu->write(data + 64, std::bit_cast<Ymm>(Words{0x1f81})); // sticky invalid flag
+        const auto thread = cpu->create({.rip = code, .rdi = data});
+        const auto step = run(*cpu, thread, 4);
+        check(step.reason == Reason::budget && step.state.rip == code + 17, "VADDSS budget");
+        check(run(*cpu, thread).reason == Reason::service, "VADDSS resume");
+        check(read(*cpu, dst_lhs ? data + 32 : data) == std::bit_cast<Ymm>(dst_lhs ? second : first),
+              "VADDSS changed non-destination source");
+        const auto out = std::bit_cast<Words>(read(*cpu, dst_lhs ? data : data + 32));
+        check(out[0] == expected, "VADDSS ignored lhs");
+        check(out == Words{expected, 11, 12, 13}, "VADDSS source lanes or YMM upper clearing");
+        check(std::bit_cast<Words>(read(*cpu, data + 64))[0] == status, "VADDSS sticky flags");
+    };
+    trial(0x40400000, 0x3f800000, 0x40800000, 0x1f81); // 3 + 1 = 4
+    trial(0x40400000, 0x3f800000, 0x40800000, 0x1f81, true); // dirty YMM0, dst == lhs
+    trial(0x3f800000, 0x0d800000, 0x3f800000, 0x1fa1); // 1 + 2^-100 rounds to 1
+    trial(0x3f800000, 0xbf800000, 0, 0x1f81); // exact cancellation
+}
+
+void scalar_fma() {
+    auto trial = [](uint32_t dst, uint32_t lhs, uint32_t rhs, uint32_t expected, uint32_t flags) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,       // vmovdqu (%rdi),%ymm0
+            0xc5, 0xfe, 0x6f, 0x4f, 0x20, // vmovdqu 32(%rdi),%ymm1
+            0xc5, 0xfe, 0x6f, 0x57, 0x40, // vmovdqu 64(%rdi),%ymm2
+            0x0f, 0xae, 0x57, 0x60,       // ldmxcsr 96(%rdi)
+            0xc4, 0xe2, 0x71, 0xa9, 0xc2, // vfmadd213ss %xmm2,%xmm1,%xmm0
+            0xc5, 0xfe, 0x7f, 0x07,
+            0xc5, 0xfe, 0x7f, 0x4f, 0x20,
+            0xc5, 0xfe, 0x7f, 0x57, 0x40,
+            0x0f, 0xae, 0x5f, 0x60, 0xcc, // stmxcsr 96(%rdi) then service
+        });
+        const Words a{lhs, 11, 12, 13, 14, 15, 16, 17}, b{rhs, 21, 22, 23, 24, 25, 26, 27};
+        cpu->write(data, std::bit_cast<Ymm>(Words{dst, 1, 2, 3, 4, 5, 6, 7}));
+        cpu->write(data + 32, std::bit_cast<Ymm>(a));
+        cpu->write(data + 64, std::bit_cast<Ymm>(b));
+        cpu->write(data + 96, std::bit_cast<Ymm>(Words{0x1f81}));
+        const auto thread = cpu->create({.rip = code, .rdi = data});
+        std::fenv_t saved;
+        check(!std::fegetenv(&saved) && !std::fesetround(FE_UPWARD) &&
+              !std::feraiseexcept(FE_DIVBYZERO), "host FP setup");
+        const auto step = run(*cpu, thread, 5);
+        const bool preserved = std::fegetround() == FE_UPWARD && std::fetestexcept(FE_DIVBYZERO);
+        check(!std::fesetenv(&saved) && preserved, "VFMADD213SS host environment");
+        check(step.reason == Reason::budget && step.state.rip == code + 23, "VFMADD213SS budget");
+        check(run(*cpu, thread).reason == Reason::service, "VFMADD213SS resume");
+        check(read(*cpu, data) == std::bit_cast<Ymm>(Words{expected, 1, 2, 3}), "VFMADD213SS lanes");
+        check(read(*cpu, data + 32) == std::bit_cast<Ymm>(a) &&
+              read(*cpu, data + 64) == std::bit_cast<Ymm>(b), "VFMADD213SS sources");
+        check(std::bit_cast<Words>(read(*cpu, data + 96))[0] == (0x1f81 | flags), "VFMADD213SS MXCSR");
+    };
+    trial(0x40000000, 0x40400000, 0x40a00000, 0x41300000, 0); // 2 * 3 + 5 = 11
+    // (1 + 2^-23) * (1 - 2^-23) - 1 = -2^-46. Separate MUL + ADD would yield zero.
+    trial(0x3f800001, 0x3f7ffffe, 0xbf800000, 0xa8800000, 0);
+    trial(0x3f800000, 0x3f800000, 0x33800000, 0x3f800000, 0x20); // tie rounds to even
+    // Both products round to minimum normal. Only the second is still
+    // tiny after binary32 precision rounding with an unbounded exponent.
+    trial(0x00800001, 0x3f7ffffe, 0, 0x00800000, 0x20);
+    trial(0x00800000, 0x3f7fffff, 0, 0x00800000, 0x30);
+    trial(0x00800001, 0x3f000000, 0, 0x00400000, 0x30); // tiny and inexact
+    trial(0x00800000, 0x3f000000, 0, 0x00400000, 0);    // exact subnormal
+    trial(0x7f7fffff, 0x40000000, 0, 0x7f800000, 0x28); // overflow and inexact
 }
 
 void integer_lanes() {
@@ -561,7 +715,7 @@ void byte_runs() {
     constexpr uint32_t count = 117;
     constexpr uint8_t value = 0x47;
     constexpr uint64_t initial = 0x123456789abcdef0;
-    auto execute = [&](bool scalar, unsigned quantum, uint64_t dst, uint64_t stop) {
+    auto execute = [&](bool scalar, unsigned quantum, uint64_t dst, uint64_t stop, bool secondary = false) {
         std::vector<uint8_t> body{
             0x8a, 0x4d, 256 - 65,        // movb value,%cl
             0x48, 0x8b, 0x45, 256 - 40,  // movq cursor,%rax
@@ -587,11 +741,12 @@ void byte_runs() {
         cpu->write(frame - 60, std::bit_cast<std::array<uint8_t, 4>>(count));
         cpu->write(cursor, std::bit_cast<std::array<uint8_t, 8>>(dst));
         auto id = cpu->create({.rip = code, .rsp = data + page, .rcx = initial, .rbp = frame});
+        if (secondary) cpu->set_service_stop(id, stop);
         std::vector<std::array<uint64_t, 7>> trace;
         deadline_polls = 0;
         Exit result;
         do {
-            result = run(*cpu, id, quantum, stop);
+            result = run(*cpu, id, quantum, secondary ? code + body.size() - 1 : stop);
             const auto& r = result.state;
             trace.push_back({r.rip, r.rsp, r.rax, r.rcx, r.rdx, r.r8, deadline_polls});
             check(trace.size() <= (11 * count + 3) / quantum + 1, "byte run dispatch limit");
@@ -626,6 +781,8 @@ void byte_runs() {
     };
     for (unsigned quantum : {21, 22, 23, 1024, 1045, 1046, 1047, 2048}) compare(quantum);
     compare(2048, source, code + 18); // stop before the store
+    check(execute(true, 2048, source, code + 18) == execute(false, 2048, source, code + 18, true) &&
+          !fill_batches, "batched across alternate service stop");
     compare(2048, source + page - 95);
     compare(2048, cursor); // first store redirects subsequent writes
 }
@@ -933,6 +1090,7 @@ int main(int argc, char** argv) try {
         return 0;
     }
     if (argc != 1) return 2;
+    service_stops();
     rounds_tests();
     paeth_tests();
     expand_bytes();
@@ -945,7 +1103,10 @@ int main(int argc, char** argv) try {
         boundary(store, 0);
         boundary(store, store ? 4 : 2);
     }
+    saved_double();
     scalar_moves();
+    scalar_add();
+    scalar_fma();
     integer_lanes();
     packed_xor();
     broadcast_indirect();

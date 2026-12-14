@@ -2,6 +2,52 @@
 
 The goal is to cover every imported function with an explicit policy, develop service families in parallel, and advance one bounded guest run at a time toward the first live game frame. This plan extends [Step 5D and Step 6 Live](../ps5-macos-platform/PLAN.md). Follow the [isolation and review process](../ps5-macos-platform/PROCESS.md) for each PR.
 
+## Automatic launch after #54
+
+The baseline on master `d5a9094` reached the deadline at 39,080 dispatches after one verified upload. Sampling every eighth dispatch attributed approximately 1.52 seconds to resource preparation, 1.16 seconds to forward copies and 0.32 seconds to repeated-byte fills. A dispatch may include instructions from several loops, so these are approximate costs.
+
+[Runtime #55](https://github.com/coma8765/gta5-port-macos/pull/55) continues in the same session only after the texture contents, release and guest return have been checked. Each new slice discards unused time and dispatches. Automatic Launch permits at most eight slices of five seconds and 65,536 dispatches each. Diagnostic modes keep their single budget. No timeout, rejected upload or unrecognized call renews a slice.
+
+| Qualified build | Observed progress |
+| --- | --- |
+| Runtime `e6813be` | Five uploads in six slices. After 54,513 dispatches and 7.017 seconds, the guest asked to grow its decoder buffer to 16 KiB from a stack frame 96 bytes deeper than the earlier caller. |
+| [Launch #58](https://github.com/coma8765/gta5-port-macos/pull/58) at `ca92d53` | The nested resize returned. After 55,239 dispatches and 4.728 seconds, the guest requested a 256 KiB direct allocation for the next texture at the same additional depth. |
+| AppKit at `58f2f92` | Stop cancelled the first worker before dispatch. Restart completed **20 verified uploads**, including 4,748 rows after the first texture. After 70,298 dispatches, 8,325 main returns and 5.257 seconds, the next direct allocation had no temporary pixel buffer. All eight execution slices had started. No submission was reached. |
+| Launch at `e57eb89` | The guest returned from allocation, labeling and mapping. It then requested the AGC driver default owner. |
+| Launch at `e5a9f58` | The guest used existing application storage for an 800 × 528 texture. All 528 row copies and padding were verified before the next guest instruction. This raised the total to **21 uploads**. The guest retained the allocation, compared shader section names eight times and requested another direct mapping. |
+
+[Shader service #59](https://github.com/coma8765/gta5-port-macos/pull/59) handles the next pixel stage. The first qualified run with the 368-byte header and 400-byte program completed both section copies and shader creation, then reached another resource lookup. The caller skipped optional registration. The runtime reads section extents from the checked guest image, validates the two mapping results independently, and requires the copied lengths to match the shader header. Creating a shader object does not submit it to a queue.
+
+After a pre-dispatch cancellation, the AppKit restart with repeated shader support completed **21 texture uploads and 45 guest pixel shader creations** in 7.014 seconds. The next request was a 384 KiB direct allocation. The CLI at `49a6717` confirmed the same counts and returned from mapping to the AGC driver color surface owner query after 73,212 dispatches. The image digest matched. Neither run reached a graphics submission.
+
+The qualified CLI at `1cefb15` reached a second save mount after the color and texture driver queries and a checked update to a mapped GPU buffer. It completed 10,111 main service returns in 73,902 dispatches. Review in `700d4f0` pinned the buffer size and excluded its return address from generic copies.
+
+[SaveData #60](https://github.com/coma8765/gta5-port-macos/pull/60) supplies a transient directory for the guest’s CREATE2 request. With the launch caller connected, the guest formatted a path and checked for a missing file before requesting the system language at dispatch 73,910. The mount exists only for this execution. No files are created.
+
+At `160143f` the launch profile answers the system language query with US English. The guest copied 36 bytes of defaults into its application allocation and requested a sampler voice. [Sampler #61](https://github.com/coma8765/gta5-port-macos/pull/61) checks the setup, matrix, route and volume commands without rendering audio. The first loop completed 24 mono voices before the next setup differed at dispatch 74,206. Routing and gain changes do not count as playback events.
+
+With stereo support at `9aa7ff4`, the guest completed 32 sampler voices. A second caller used a stack frame 32 bytes deeper. Retaining the selected layout through each voice’s four commands brought the total to **72 voices**. At 74,778 dispatches the guest requested a lock around another allocator. The run recorded 10,549 main service returns in 7.122 seconds and the original image digest matched.
+
+[Mutex #62](https://github.com/coma8765/gta5-port-macos/pull/62) resolves the constructor-initialized handle at its original address. The guest locked it, mapped 64 KiB through [CPU-only direct memory #63](https://github.com/coma8765/gta5-port-macos/pull/63) and released it. The mapping was excluded from GPU registration. After 218 scalar remainder calls, a third stack layout was observed for sampler index 72. The gain update returned at `3121096`, followed by the guest’s request to attach a waveform block. This was a service boundary at 75,240 dispatches with no submission.
+
+[Block validation #64](https://github.com/coma8765/gta5-port-macos/pull/64) allowed the guest to queue a validated block and issue PLAY on each of five voices. Only metadata is checked. No samples are rendered. At `61e3d2d` the guest requested its first worker join after 77,110 dispatches.
+
+[Worker join #65](https://github.com/coma8765/gta5-port-macos/pull/65) resumes only the guest worker whose handle the parent supplied. Generated tests verify a worker stack fill, sibling isolation, a valid parent return and rejection of an incorrect worker stack on return. In the private run the parent remained suspended while the worker copied and compared records and requested an 89,040-byte allocation. With the worker heap path enabled the guest sorted 50 unsigned integers. The live profile checks the comparator’s executable extent and digest before dispatching the sort. The next call was double-precision `ldexp` after 77,616 dispatches.
+
+[Double ABI #66](https://github.com/coma8765/gta5-port-macos/pull/66) let the worker return from the decoder’s scaling, logarithm, exponential and power operations. The guest then reached an assertion. A generated instruction test reproduced an incorrect scalar add when the destination was the second source. [CPU #67](https://github.com/coma8765/gta5-port-macos/pull/67) corrected operand selection. The same regression passed, and the unmodified guest passed the assertion and reached a fused multiply-add after 77,634 dispatches. Master at `8133462` contains #55, #56 and #59. Updated #57 and the integration branch retain the two tested CPU counters.
+
+[CPU #56](https://github.com/coma8765/gta5-port-macos/pull/56) batches checked VAESDEC rounds on Apple silicon. The generated `vector_test --bench-rounds` benchmark measured a median 46.89 ms scalar and 4.38 ms batched for 73,728 rounds across five pairs. [CPU #57](https://github.com/coma8765/gta5-port-macos/pull/57) handles the repeated-byte inflate loop. Both use scalar fallback, preserve the instruction budget and leave deadline polling to the instruction hook. Host load varies between private launches.
+
+[CPU #68](https://github.com/coma8765/gta5-port-macos/pull/68) returned from the fused multiply-add. The next sort used the low 16 bits of stack records. After validating the second comparator, returning scalar sine and cosine, and mapping CPU-only memory on the worker stack, Launch reached 96,885 dispatches in 8.687 seconds. The parent still awaited the first worker. The eight-slice cap held. No queue submission was observed.
+
+A separate qualified run sampled every eighth dispatch late in worker setup and recorded service intervals. After the allocator unlocked at dispatch 89,168, the worker repeated groups of three libc calls roughly every 22 ms. The deadline interrupted the decoder at a different instruction after 96,280 dispatches. The host was spending time executing guest code while the main thread waited for the join. The profiling changes and private traces are excluded from the PR.
+
+Master at `921fc79` includes #57. Review on #58 now ties buffer updates to the exact live mapping, independent of the two driver queries. The guest can release its transient mount, query its worker identity and free a null pointer. Nonzero worker frees still require ownership. The scalar add also clears upper lanes for an aliased first operand.
+
+The AppKit restart at `1f4bbfc` reached the worker deadline at 94,790 dispatches after the same 21 textures and 45 shaders. Release passed 97/97 CPU-enabled tests, including eight private read-only checks, 30/30 CPU-disabled tests and five generated AppKit frames. All six #58 review threads were resolved.
+
+The worker requested 1,440,000 stereo frames at 48 kHz from a memory-backed Vorbis stream. The optional [decoder #70](https://github.com/coma8765/gta5-port-macos/pull/70) returned the requested count. A temporary in-memory comparison of the first 8,192 signed samples with the guest found 309 differences of one unit each. This is approximate. No audio playback is enabled. The [per-context stop #69](https://github.com/coma8765/gta5-port-macos/pull/69) checks the library entry and the saved context before executing the actual guest RET under the original budget. After two stereo streams the same worker reached a 2,667-frame mono stream at dispatch 114,803. The first two streams requested 5,760,000 and 10,944,000 bytes of output. No media or private trace is stored in Git.
+
 ## Automatic launch on the integrated platform
 
 Master at `d0a5811` contains the application services, upload checks and #42 window. The branch integration checklist below records the earlier sequence. Do not replay those patches.

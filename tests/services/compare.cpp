@@ -56,6 +56,57 @@ void binding() {
 
 int main() {
     binding();
+    struct Sort final : cpu::GuestMemory {
+        std::array<uint32_t, 5> values{UINT32_MAX, 3, 0, 3, 0x80000000};
+        bool deny{true};
+        cpu::CopyResult read(uint64_t address, std::span<uint8_t> out) override {
+            if (address != 8 || out.size() != sizeof(values)) return cpu::CopyResult::unmapped;
+            std::copy_n(reinterpret_cast<uint8_t*>(values.data()), out.size(), out.data());
+            return cpu::CopyResult::ok;
+        }
+        cpu::CopyResult write(uint64_t address, std::span<const uint8_t> in) override {
+            if (deny || address != 8 || in.size() != sizeof(values)) return cpu::CopyResult::protected_access;
+            std::copy(in.begin(), in.end(), reinterpret_cast<uint8_t*>(values.data()));
+            return cpu::CopyResult::ok;
+        }
+    } sort;
+    for (auto count : {0, 4, 5, 4097}) {
+        try { sort_u32(sort, 8, count); }
+        catch (const std::runtime_error&) { require(sort.values == Sort{}.values, "failed sort mutated input"); continue; }
+        throw std::runtime_error("invalid sort allowed");
+    }
+    sort.deny = false;
+    sort_u32(sort, 8, 5);
+    require(sort.values == std::array<uint32_t, 5>{0, 3, 3, 0x80000000, UINT32_MAX}, "unsigned sort");
+    sort.values = {0x10003, 0xa0000002, 0x40001, 0x50000, 4};
+    sort_u32(sort, 8, 5, true);
+    require(sort.values == std::array<uint32_t, 5>{0x50000, 0x40001, 0xa0000002, 0x10003, 4},
+            "sort by unsigned low half preserves payload");
+    struct Records final : cpu::GuestMemory {
+        uint8_t last{};
+        cpu::CopyResult read(uint64_t address, std::span<uint8_t> out) override {
+            require(out.size() == 6, "comparison width");
+            if (address != 1 && address != 7) return cpu::CopyResult::unmapped;
+            out.back() = address == 1 ? last : 0;
+            return cpu::CopyResult::ok;
+        }
+        cpu::CopyResult write(uint64_t, std::span<const uint8_t>) override {
+            throw std::runtime_error("unexpected comparison write");
+        }
+    } records;
+    require(!guest_memcmp(records, 1, 7, 6), "equal records");
+    records.last = 255;
+    require(guest_memcmp(records, 1, 7, 6) == 255 && guest_memcmp(records, 7, 1, 6) == uint32_t(-255),
+            "unsigned comparison beyond a zero");
+    for (auto length : {5, 6, 7}) {
+        try { guest_memcmp(records, 1, 9, length); }
+        catch (const std::runtime_error& e) {
+            require(std::string_view(e.what()) == (length == 6 ? "memcmp_read_denied" : "unsupported_memcmp_length"),
+                    "comparison error");
+            continue;
+        }
+        throw std::runtime_error("unchecked comparison");
+    }
     Memory m;
     auto reject = [&](uint64_t a, uint64_t b, std::string_view reason = "strcmp_read_denied") {
         try {

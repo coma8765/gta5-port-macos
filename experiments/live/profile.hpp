@@ -18,6 +18,8 @@
 #include "services/shader.hpp"
 #include "services/counter.hpp"
 #include "services/system_status.hpp"
+#include "services/constructors.hpp"
+#include "services/scalar_math.hpp"
 #include "services/thread_pad.hpp"
 #include "services/defaults.hpp"
 #include "services/registration.hpp"
@@ -167,6 +169,34 @@ inline constexpr std::array adapters{
             free_trap, services::free_binding},
     Adapter{Through::image_data, "libc", services::realloc_nid,
             user_trap + 110, services::realloc_binding},
+    Adapter{Through::launch, "libSceSystemService", services::system_param_nid,
+            user_trap + 112, services::system_param_binding},
+    Adapter{Through::launch, "libc", services::mutex_lock_nid,
+            user_trap + 114, services::mutex_lock_binding},
+    Adapter{Through::launch, "libc", services::mutex_unlock_nid,
+            user_trap + 116, services::mutex_unlock_binding},
+    Adapter{Through::launch, "libc", services::fmodf_nid,
+            user_trap + 118, services::fmodf_binding},
+    Adapter{Through::launch, "libc", services::thread_id_nid,
+            user_trap + 120, services::thread_id_binding},
+    Adapter{Through::launch, "libc", services::thread_join_nid,
+            user_trap + 122, services::thread_join_binding},
+    Adapter{Through::launch, "libc", services::memcmp_nid,
+            user_trap + 124, services::memcmp_binding},
+    Adapter{Through::launch, "libc", services::qsort_nid,
+            user_trap + 126, services::qsort_binding},
+    Adapter{Through::launch, "libc", services::ldexp_nid,
+            user_trap + 128, services::ldexp_binding},
+    Adapter{Through::launch, "libc", services::log_nid,
+            user_trap + 130, services::log_binding},
+    Adapter{Through::launch, "libc", services::exp_nid,
+            user_trap + 132, services::exp_binding},
+    Adapter{Through::launch, "libc", services::pow_nid,
+            user_trap + 134, services::pow_binding},
+    Adapter{Through::launch, "libc", services::cos_nid,
+            user_trap + 136, services::cos_binding},
+    Adapter{Through::launch, "libc", services::sin_nid,
+            user_trap + 138, services::sin_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {
@@ -174,7 +204,8 @@ constexpr bool valid_registry(std::span<const Adapter> entries) {
             a.trap < user_trap || a.trap >= callbacks - 1) return false;
         for (const auto& b : entries) {
             if (&a == &b) continue;
-            if (a.since == b.since || (a.module == b.module && a.nid == b.nid) ||
+            if ((a.since == b.since && a.since != Through::launch) ||
+                (a.since == b.since && a.nid == b.nid) || (a.module == b.module && a.nid == b.nid) ||
                 (a.trap <= b.trap + 1 && b.trap <= a.trap + 1)) return false;
         }
     }

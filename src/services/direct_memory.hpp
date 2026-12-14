@@ -36,6 +36,7 @@ class DirectMemory {
         uint64_t size;
         std::unique_ptr<uint8_t[]> backing;
         uint64_t address{};
+        bool cpu_only{};
         std::array<uint8_t, 32> name{};
     };
     std::map<uint64_t, Allocation> allocations;
@@ -78,12 +79,24 @@ public:
     static constexpr uint64_t capacity = 128 * 1024 * 1024;
     static_assert(base + capacity <= 0x60000000);
 
-    // Registration requires an entire named allocation owned by this
+    // GPU registration requires an entire GPU-visible allocation owned by this
     // session. Adjacent mappings do not form one larger surface.
     bool mapped(uint64_t address, uint64_t size) const {
         if (!address || !size) return false;
         for (const auto& [_, allocation] : allocations) {
-            if (allocation.address == address && allocation.size == size)
+            if (!allocation.cpu_only && allocation.address == address && allocation.size == size)
+                return true;
+        }
+        return false;
+    }
+
+    // Guest CPU ranges may start inside one live CPU-only mapping. Check
+    // the offset by subtraction so a wrapped end cannot pass.
+    bool cpu_contains(uint64_t address, uint64_t size) const {
+        if (!size) return false;
+        for (const auto& [_, allocation] : allocations) {
+            if (allocation.cpu_only && address >= allocation.address && size <= allocation.size &&
+                address - allocation.address <= allocation.size - size)
                 return true;
         }
         return false;
@@ -108,12 +121,13 @@ public:
     // OpenAGC/OpenAGC@3c7e8072f0d7684e930454794fd5c02056946d73
     // examples/cube/ps5_platform.c:14-17. 0x32 requests CPU RW and GPU RW.
     // The paused runtime installs non-executable RW pages, copies the backing
-    // and marks GPU visibility. A backend failure ends the session.
+    // and marks GPU visibility only for the default profile. CPU-only
+    // mapping requires explicit opt-in and the exact observed protection.
     template<class Map>
     uint32_t map_named(cpu::GuestMemory& memory, uint64_t output, uint64_t size,
                        uint64_t protection, uint64_t flags, uint64_t physical,
-                       uint64_t alignment, uint64_t name, Map map) {
-        if (protection != 0x32 || flags)
+                       uint64_t alignment, uint64_t name, Map map, bool cpu_only = false) {
+        if (protection != (cpu_only ? 2u : 0x32u) || flags)
             throw std::runtime_error("unsupported_direct_mapping");
         auto it = allocations.find(physical);
         if (it == allocations.end() || size != it->second.size || !it->second.backing)
@@ -130,6 +144,7 @@ public:
         map(address, std::span<const uint8_t>(allocation.backing.get(), size));
         store(memory, output, address);
         allocation.address = address;
+        allocation.cpu_only = cpu_only;
         allocation.name = label;
         allocation.backing.reset();
         next_virtual = address + size;

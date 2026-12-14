@@ -2,6 +2,7 @@
 #include "mastering.hpp"
 #include "records.hpp"
 #include "services/atexit.hpp"
+#include "services/vorbis.hpp"
 #include "backing.hpp"
 #include "init.hpp"
 #include "runtime/generated_startup.hpp"
@@ -36,7 +37,7 @@ struct Preparation {
     }
 };
 
-std::string hash(const content::Bytes& bytes) {
+std::string hash(const auto& bytes) {
     std::array<uint8_t, CC_SHA256_DIGEST_LENGTH> digest;
     require(bytes.size() <= UINT32_MAX, "image_limit");
     CC_SHA256(bytes.data(), static_cast<CC_LONG>(bytes.size()), digest.data());
@@ -354,7 +355,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                 if (user) {
                     const auto sp = inner_frame - 48 - 8;
                     auto activate = [&](Through step, uint64_t offset, std::string_view symbol) {
-                        auto entry = std::ranges::find(adapters, step, &Adapter::since);
+                        auto entry = std::ranges::find_if(adapters, [&](const Adapter& a) {
+                            return a.since == step && a.nid == symbol.substr(0, 11);
+                        });
                         require(entry != adapters.end(), "missing_platform_adapter");
                         const auto& adapter = *entry;
                         const auto pc = adapter.trap;
@@ -453,14 +456,116 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                             if (through > Through::outputs)
                                 records(calls, through, image.bias, inner_frame, activate);
                             if (through == Through::launch) {
+                                constexpr uint64_t nested_depth = 96;
                                 startup.main_call->texture = texture_sites(image.bias, inner_frame);
+                                startup.main_call->alternate_textures = {
+                                    texture_sites(image.bias, inner_frame - nested_depth),
+                                    mapping_sites(image.bias, inner_frame),
+                                    standalone_sites(image.bias, inner_frame),
+                                    standalone_sites(image.bias, inner_frame - 16),
+                                    direct_sites(image.bias, inner_frame)};
+                                const auto save = image.bias + 0x2d77670;
+                                const auto lookup = inner_frame + 96;
+                                startup.main_call->launch_calls = {
+                                    {Service::save_create, user_trap + 48, image.bias + 0x1dedd,
+                                     lookup - 584, save + 120, save + 40},
+                                    {Service::format, user_trap + 50, image.bias + 0x1dc88,
+                                     lookup - 264, lookup - 80, image.bias + 0x21f12d7, 64, save + 120},
+                                    {Service::save_stat, user_trap + 52, image.bias + 0x1e2a0,
+                                     lookup - 232, lookup - 200, lookup - 80},
+                                    {Service::language, activate(Through::launch, 0x22529b0, "fZo48un7LK4#J#K"),
+                                     image.bias + 0x1e5f4, inner_frame + 24, inner_frame + 52},
+                                    {Service::copy, user_trap + 10, image.bias + 0x16121c, inner_frame + 104,
+                                     application_storage + 0x75448, inner_frame + 300, 36}};
+                                if (services::vorbis_available()) {
+                                    // The one-shot caller obtains the complete interleaved stream,
+                                    // queries the error and closes the decoder without another read.
+                                    startup.main_call->decoder = SampleDecoder{
+                                        image.bias + 0xcba0, image.bias + 0xccf6, image.bias + 0x2f33,
+                                        image.bias + 0x274000, image.bias + 0x22145f8,
+                                        [](cpu::Engine& cpu, uint64_t entry, uint64_t caller) {
+                                            std::array<uint8_t, 343> routine{};
+                                            std::array<uint8_t, 246> consumer{};
+                                            cpu.read(entry, routine);
+                                            cpu.read(caller - 113, consumer);
+                                            return hash(routine) == "f1384cf99298d9e60dd72fed10f7eab1a6b9be28b5ed9f827228b7f237533a32" &&
+                                                   hash(consumer) == "31aaaad83572be0c9ec6d4702db5da672286531d506b73b2e902cedc98f576fb";
+                                        }};
+                                }
+                                startup.main_call->worker_lock_depth = 632;
+                                startup.main_call->sample_upload = {
+                                    {Service::mutex_lock, activate(Through::launch, 0x2252850, "iS4aWbUonl0#D#E"),
+                                     image.bias + 0x182e5, inner_frame - 184, image.bias + 0x22724f0},
+                                    {Service::direct_allocate, user_trap + 76, image.bias + 0x16565,
+                                     inner_frame - 264, inner_frame - 184, 65536, 65536},
+                                    {Service::direct_label, user_trap + 78, image.bias + 0x165af,
+                                     inner_frame - 264, inner_frame - 176, image.bias + 0x21f27bb, 32},
+                                    {Service::cpu_map, user_trap + 80, image.bias + 0x165d3,
+                                     inner_frame - 264, inner_frame - 192, 65536, 65536, inner_frame - 176},
+                                    {Service::mutex_unlock, activate(Through::launch, 0x2252858, "gTuXQwP9rrs#D#E"),
+                                     image.bias + 0x18315, inner_frame - 184, image.bias + 0x22724f0},
+                                    {Service::sampler_block, user_trap + 28, image.bias + 0x187b1,
+                                     inner_frame - 296, inner_frame - 248, 0x1048, 0, inner_frame - 144},
+                                    {Service::sampler_play, user_trap + 30, image.bias + 0x17410,
+                                     inner_frame - 264, inner_frame - 232, 0x1048, 1}};
+                                startup.main_call->join = PlatformCall{Service::thread_join,
+                                    activate(Through::launch, 0x2253260, "YvmY5Jf0VYU#D#E"),
+                                    image.bias + 0x16195d, inner_frame + 56, 0};
+                                startup.main_call->worker_sort = PlatformCall{Service::sort_u32,
+                                    activate(Through::launch, 0x22526b0, "AEJdIVZTEmo#D#E"),
+                                    image.bias + 0x14761, 0, 0, image.bias + 0x15150};
+                                startup.main_call->stack_sort = PlatformCall{Service::sort_u32,
+                                    user_trap + 126, image.bias + 0x9750, 0, 0, image.bias + 0x14c80, 0, 1};
+                                startup.main_call->unsigned_comparator = [](cpu::Engine& cpu, uint64_t pc,
+                                                                           uint64_t text_end, bool low_half) {
+                                    if (low_half) {
+                                        std::array<uint8_t, 103> code{};
+                                        if (pc >= text_end || code.size() > text_end - pc) return false;
+                                        cpu.read(pc, code);
+                                        return hash(code) == "19b7c9bf6296e8aebcb0f52b13f0bc788fec811dff073849999a8d7ee5cdf93b";
+                                    }
+                                    std::array<uint8_t, 85> code{};
+                                    if (pc >= text_end || code.size() > text_end - pc) return false;
+                                    cpu.read(pc, code);
+                                    return hash(code) == "96a9c158c713105ab0b7f8b077f195da4f650a37d85a7eee44812f95127d9719";
+                                };
+                                activate(Through::launch, 0x22526c8, "JrwFIMzKNr0#D#E");
+                                activate(Through::launch, 0x22526d0, "rtV7-jWC6Yg#D#E");
+                                activate(Through::launch, 0x22526d8, "NVadfnzQhHQ#D#E");
+                                activate(Through::launch, 0x22526e0, "9LCjpWyQ5Zc#D#E");
+                                activate(Through::launch, 0x22526e8, "2WE3BTYVwKM#D#E");
+                                activate(Through::launch, 0x22526f0, "H8ya2H00jbI#D#E");
+                                activate(Through::launch, 0x22526a8, "DfivPArhucg#D#E");
+                                activate(Through::launch, 0x2253278, "np6xXcXEnXE#D#E");
+                                activate(Through::launch, 0x2252828, "88Vv-AzHVj8#D#E");
+                                startup.main_call->gain = PlatformCall{Service::sampler_gain,
+                                    user_trap + 30, image.bias + 0x184be, inner_frame - 200,
+                                    inner_frame - 168, image.bias + 0x1794a, 1};
+                                startup.main_call->sampler_depths = {0, 32, 128};
+                                startup.main_call->sampler_setup = {
+                                    {Service::voice_handle, user_trap + 26, image.bias + 0x176b2,
+                                     inner_frame - 56, image.bias + 0x2271ce8, 0, services::Ngs2::sampler_handle},
+                                    {Service::voice_control, user_trap + 28, image.bias + 0x183c0,
+                                     inner_frame - 152, inner_frame - 112, 0x1000},
+                                    {Service::voice_run, user_trap + 30, image.bias + 0x1843a,
+                                     inner_frame - 120, inner_frame - 88, 0x1000, 1},
+                                    {Service::voice_control, user_trap + 28, image.bias + 0x174d7,
+                                     inner_frame - 136, inner_frame - 96, 0x1000},
+                                    {Service::voice_run, user_trap + 30, image.bias + 0x184be,
+                                     inner_frame - 120, inner_frame - 88, 0x1000, 1}};
+                                startup.main_call->shader_image_slot = inner_frame - 80;
+                                startup.main_call->shader_upload = pixel_shader_sites(image.bias, inner_frame);
                                 startup.main_call->continuation = LibcContinuation{
                                     image.bias, image.bias + image.module.segments.back().vaddr,
                                     top - stack_size, startup.entry.rsp - 48, image_data,
                                     allocator_site(image.bias, inner_frame - 88, services::Heap::capacity),
                                     PlatformCall{Service::reallocate, user_trap + 110, image.bias + 0x192e3f,
                                                  inner_frame - 1992, 0, 0, 16384},
-                                    decoder_fill_run(image.bias, inner_frame)};
+                                    decoder_fill_run(image.bias, inner_frame), nested_depth,
+                                    PlatformCall{Service::compare, user_trap + 90, image.bias + 0x1c580,
+                                                 inner_frame - 328, image.bias + 0x21f13f2, image.bias + 0x21f3efe},
+                                    PlatformCall{Service::copy, user_trap + 10, image.bias + 0x1cfa5,
+                                                 inner_frame + 56, 0, 0, 65536}};
                             }
                         }
                     }
@@ -517,7 +622,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             result.pad_initialized == pad && result.initial_user.has_value() == initial &&
             result.pad_handle.has_value() == opened &&
             result.game_intent_returned == intent && result.user_service_priority.has_value() == user &&
-            result.main_services + (through == Through::thread_pad_launch) == unsigned(2 + intent + 2 * video + user + startup.main_call->calls.size() + result.extra_fills + result.continued_libc_calls + result.continued_texture_calls) &&
+            result.main_services + (through == Through::thread_pad_launch) == unsigned(2 + intent + 2 * video + user + startup.main_call->calls.size() + result.extra_fills + result.continued_libc_calls + result.continued_texture_calls + result.continued_shader_calls + result.continued_platform_calls) &&
             result.reason == ((query && !allocate) || (sampler && !sampler_alloc) || (sampler_create && !mix_create) || (control && through != Through::parameters && through < Through::outputs) ||
                               (through >= Through::attr_destroy && through <= Through::dialog_module &&
                                through != Through::save_zero) || through == Through::save_dialog ||

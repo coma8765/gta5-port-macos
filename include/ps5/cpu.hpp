@@ -42,9 +42,19 @@ struct Engine {
     [[nodiscard]] virtual bool gpu_readable(uint64_t, uint64_t) const { return false; }
     // Optional partial RW page and saved-context service ABI.
     virtual void map_tail(uint64_t, uint64_t) { throw std::runtime_error("unsupported_tail"); }
+    // Optional second stop for a checked, statically linked service. A
+    // zero entry disarms it for this context. The guest executes its own RET.
+    virtual void set_service_stop(unsigned, uint64_t) {
+        throw std::runtime_error("unsupported_service_stop");
+    }
+    virtual void service_ret(unsigned, uint64_t, uint64_t, uint64_t, uint64_t) {
+        throw std::runtime_error("unsupported_service_ret");
+    }
     virtual void set_rax(unsigned, uint64_t) { throw std::runtime_error("unsupported_rax"); }
     virtual std::array<float, 2> scalar_args(unsigned) { throw std::runtime_error("unsupported_xmm"); }
     virtual void set_scalar_result(unsigned, float) { throw std::runtime_error("unsupported_xmm"); }
+    virtual double double_arg(unsigned, unsigned = 0) { throw std::runtime_error("unsupported_xmm"); }
+    virtual void set_double_result(unsigned, double) { throw std::runtime_error("unsupported_xmm"); }
     virtual void write(uint64_t address, std::span<const uint8_t>) = 0;
     virtual void read(uint64_t address, std::span<uint8_t>) = 0;
     virtual unsigned create(Registers) = 0;

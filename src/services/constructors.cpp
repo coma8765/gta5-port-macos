@@ -1,10 +1,30 @@
 #include "services/constructors.hpp"
-#include "services/libc_binding.hpp"
 
 #include <bit>
 #include <cmath>
 
 namespace ps5::services {
+uint32_t ConstructorServices::mutex(cpu::GuestMemory& memory, unsigned thread, uint64_t address, bool unlock) {
+    std::array<uint8_t, 8> bytes{};
+    if (!address || memory.read(address, bytes) != cpu::CopyResult::ok)
+        throw std::runtime_error("mutex_read_denied");
+    const auto handle = std::bit_cast<uint64_t>(bytes);
+    if (!handle || handle > mutexes.size() || mutexes[handle - 1].slot != address)
+        throw std::runtime_error("invalid_mutex_handle");
+
+    // Never block the dispatch thread. No waiting or recursive acquisition
+    // has been observed on the serialized path.
+    auto& owner = mutexes[handle - 1].owner;
+    if (unlock) {
+        if (owner != thread) throw std::runtime_error("invalid_mutex_owner");
+        owner.reset();
+    } else {
+        if (owner) throw std::runtime_error(*owner == thread ? "recursive_mutex_lock" : "mutex_contention");
+        owner = thread;
+    }
+    return 0;
+}
+
 void ConstructorServices::invoke(cpu::Engine& engine, unsigned thread, const loader::Binding& b,
                                  const cpu::Registers& regs, uint64_t trap) {
     using Word = std::array<uint8_t, 8>;
@@ -38,7 +58,7 @@ void ConstructorServices::invoke(cpu::Engine& engine, unsigned thread, const loa
         const uint64_t handle = mutexes.size() + 1;
         if (memory.write(regs.rdi, std::bit_cast<Word>(handle)) != cpu::CopyResult::ok)
             throw std::runtime_error("mutex_write_denied");
-        mutexes.push_back(2);
+        mutexes.push_back({regs.rdi, std::nullopt});
         engine.set_rax(thread, 0);
     } else if (libc_function_binding(b, trap, "tsvEmnenz48")) { // __cxa_atexit
         if (!regs.rdi) throw std::runtime_error("invalid_destructor");

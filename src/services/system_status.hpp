@@ -18,10 +18,27 @@ inline bool hide_splash_binding(const loader::Binding& binding, uint64_t trap) {
            runtime_function_binding(binding, trap, "libSceSystemService.prx", hide_splash_nid);
 }
 
+// zecoxao/sce_symbols, aerolib.csv at 2883963a0a514ba6e77407a08ef4730a65e88254
+inline constexpr auto system_param_nid = "fZo48un7LK4";
+inline bool system_param_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceSystemService.prx", system_param_nid);
+}
+
 class SystemStatus {
     bool hidden_{};
 
 public:
+    // sceSystemServiceParamGetInt(int, int*). Offline locale is US English.
+    // https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/blob/master/include/orbis/_types/sys_service.h
+    uint32_t language(cpu::GuestMemory& memory, uint64_t id, uint64_t output) const {
+        if (id != 1) throw std::runtime_error("unsupported_system_param");
+        if (!output || output % 4 ||
+            memory.write(output, std::array<uint8_t, 4>{1}) != cpu::CopyResult::ok)
+            throw std::runtime_error("system_param_unwritable");
+        return 0;
+    }
+
     // sceSystemServiceGetStatus: foreground offline session, no queued events
     // (int32 at +0), overlays or background flags. Hardware wrote exactly
     // 136 zero bytes including reserved space and padding, returning zero.

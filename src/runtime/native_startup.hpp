@@ -39,10 +39,10 @@ struct UserServiceCall {
 };
 enum class Service { pad_init, initial_user, pad_open, pad_info, copy, bulk_copy, bulk_zero, sysmodule, ngs2_query, allocate, deallocate, reallocate, callback_allocate, operator_new, thread_pad_construct, thread_pad_launch, thread_pad_release, thread_pad_destroy, ngs2_create, rack_query, rack_create, rack_info, voice_handle, voice_control, voice_run,
                      attr_init, attr_stack, thread_create, attr_destroy, fill, fill_run, strlcpy, save_data, common_dialog, save_dialog,
-                     save_mount, format, save_stat, save_unmount,
+                     save_mount, save_create, format, save_stat, save_unmount,
                      uds_initialize, uds_context, uds_handle, uds_register, protect_data, agc_init, agc_defaults, agc_internal, agc_trinity, registration_query,
-                     direct_allocate, direct_label, direct_map, default_owner, max_name_length,
-                     video_attribute, video_buffers, compare, shader, counter_frequency, system_status };
+                     direct_allocate, direct_label, direct_map, cpu_map, default_owner, max_name_length,
+                     video_attribute, video_buffers, compare, shader, counter_frequency, system_status, language, mutex_lock, mutex_unlock, thread_id, thread_join, sort_u32, scalar_math, ldexp, memcmp, fmodf, sampler_gain, sampler_block, sampler_play };
 struct PlatformCall {
     Service service;
     uint64_t trap_pc, return_pc, rsp, output;
@@ -55,10 +55,24 @@ struct PlatformCall {
 struct TextureSites {
     PlatformCall allocate, label, map, clear, copy, release;
     uint64_t row_pitch;
+    // A registered texture can borrow pixels from persistent guest storage.
+    struct Registration {
+        PlatformCall owner, limit;
+        uint64_t pixels, width, rows;
+        PlatformCall view_owner{}, view_limit{};
+    };
+    std::optional<Registration> registration{};
+    bool buffer_only() const { return registration && !registration->owner.trap_pc; }
 };
 struct LibcContinuation {
     uint64_t image_begin, image_end, stack_begin, stack_end, temporary_begin;
     std::optional<PlatformCall> allocator{}, resize{}, stack_fill_run{};
+    uint64_t nested_decoder_depth{};
+    std::optional<PlatformCall> section_name{}, buffer_copy{};
+};
+struct SampleDecoder {
+    uint64_t entry, ret, caller, source_begin, source_end;
+    bool (*verified)(cpu::Engine&, uint64_t, uint64_t);
 };
 struct MainCall {
     uint64_t address, return_pc;
@@ -69,7 +83,18 @@ struct MainCall {
     std::vector<PlatformCall> calls{};
     std::optional<LibcContinuation> continuation{};
     std::optional<TextureSites> texture{};
+    std::vector<TextureSites> alternate_textures{};
+    std::vector<PlatformCall> shader_upload{};
+    uint64_t shader_image_slot{};
+    std::vector<PlatformCall> launch_calls{}, sampler_setup{}, sample_upload{};
+    std::vector<uint64_t> sampler_depths{};
+    uint64_t worker_lock_depth{};
+    std::optional<SampleDecoder> decoder{};
+    std::optional<PlatformCall> gain{}, join{}, worker_sort{}, stack_sort{};
+    bool (*unsigned_comparator)(cpu::Engine&, uint64_t, uint64_t, bool){};
 };
+inline uint64_t first_decoder_entry(const SampleDecoder& decoder) { return decoder.entry; }
+
 MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);
 
 // Single thread, no guest TLS templates. Reserve a fresh page for the TCB.

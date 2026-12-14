@@ -279,12 +279,95 @@ void create_checks() {
     mem.bytes[mix_info + 168] ^= 1;
     fails("invalid_ngs2_voice_backing", control);
     mem.bytes[mix_info + 168] ^= 1;
+    // Separate generated sampler records with nonzero reserved and union tails.
+    constexpr auto pcm = result + 48, matrix = result + 96, route = result + 120, unity = result + 160;
+    put(pcm, uint64_t{0x10000000} << 32 | 40);
+    put(pcm + 8, uint64_t{1} << 32 | 0x12);
+    put(pcm + 16, 48000);
+    put(pcm + 24, 0);
+    put(pcm + 32, uint64_t{0xaaaa} << 32);
+    put(matrix, uint64_t{0x300} << 32 | 7);
+    put(matrix + 8, uint64_t{0xbbbb} << 32);
+    put(route, uint64_t{5} << 32 | 24);
+    put(route + 8, 0);
+    put(route + 16, 0x2000);
+    put(unity, uint64_t{0x100} << 32 | 6);
+    put(unity + 8, uint64_t{0xcccc} << 32 | 0x3f800000);
+    const auto sampler_writes = mem.writes;
+    auto setup_sampler = [&] { return system.sampler_control(mem, 0x1000, pcm); };
+    auto set_matrix = [&] { return system.sampler_run(mem, 0x1000, matrix, 1); };
+    auto patch_sampler = [&] { return system.sampler_control(mem, 0x1000, route); };
+    auto set_volume = [&] { return system.sampler_run(mem, 0x1000, unity, 1); };
+    auto corrupt = [&](size_t address, size_t count, auto invoke) {
+        for (size_t i = 0; i < count; ++i) {
+            mem.bytes[address + i] ^= 1;
+            fails("unsupported_ngs2_voice_command", invoke);
+            mem.bytes[address + i] ^= 1;
+        }
+    };
+    fails("invalid_ngs2_voice", [&] { system.sampler_control(mem, 0x1100, pcm); });
+    fails("invalid_ngs2_voice", [&] { system.sampler_run(mem, 0x2000, matrix, 1); });
+    fails("ngs2_command_unreadable", [&] { system.sampler_control(mem, 0x1000, mem.bytes.size() - 39); });
+    fails("invalid_ngs2_sampler_sequence", set_matrix);
+    mem.bytes[rack_info + 168] ^= 1;
+    fails("invalid_ngs2_voice_backing", setup_sampler);
+    mem.bytes[rack_info + 168] ^= 1;
+    corrupt(pcm, 36, setup_sampler);
+    check(!setup_sampler());
+    fails("invalid_ngs2_sampler_sequence", patch_sampler);
+    fails("unsupported_ngs2_voice_count", [&] { system.sampler_run(mem, 0x1000, matrix, 2); });
+    fails("ngs2_command_unreadable", [&] { system.sampler_run(mem, 0x1000, UINT64_MAX, 1); });
+    corrupt(matrix, 12, set_matrix);
+    check(!set_matrix());
+    fails("invalid_ngs2_sampler_sequence", set_volume);
+    fails("ngs2_voice_not_configured", patch_sampler);
+    check(!system.voice_destination(0x1000));
+
     const auto before_control = mem.bytes;
     for (size_t i = 0; i < 5; ++i) {
         check(system.submixer_channels(i) == 0);
         check(system.voice_control(mem, 0x2000 + i, command) == 0);
         check(system.submixer_channels(i) == 2 && mem.bytes == before_control);
     }
+    for (unsigned i = 0; i < 16; ++i) {
+        mem.bytes[route + i] ^= 1;
+        fails("unsupported_ngs2_patch", patch_sampler);
+        mem.bytes[route + i] ^= 1;
+    }
+    put(route + 16, 0x2005);
+    fails("unsupported_ngs2_patch", patch_sampler);
+    put(route + 16, 0x2000);
+    mem.bytes[mix_info + 168] ^= 1;
+    fails("invalid_ngs2_voice_backing", patch_sampler);
+    mem.bytes[mix_info + 168] ^= 1;
+    check(!system.voice_destination(0x1000) && !patch_sampler());
+    check(system.voice_destination(0x1000) == 0x2000);
+    corrupt(unity, 12, set_volume);
+    check(!system.sampler_ready(0x1000) && !set_volume() && system.sampler_ready(0x1000));
+    fails("invalid_ngs2_sampler_sequence", set_volume);
+    check(system.gain(0x1000) == 1);
+    auto update = [&] { return system.sampler_gain(mem, 0x1000, unity, 1); };
+    put(unity + 8, 0x3f000000);
+    check(!update() && system.gain(0x1000) == 0.5f);
+    for (auto invalid : {0x7fc00000u, 0xbf800000u, 0x40000000u}) {
+        put(unity + 8, invalid);
+        fails("unsupported_ngs2_voice_command", update);
+        check(system.gain(0x1000) == 0.5f);
+    }
+    put(unity + 8, uint64_t{0xcccc} << 32 | 0x3f800000);
+    fails("invalid_ngs2_sampler_sequence", [&] { system.sampler_gain(mem, 0x1001, unity, 1); });
+    check(!system.voice_playing(0x1000) && !system.sampler_ready(0x1001));
+    put(pcm + 8, uint64_t{3} << 32 | 0x12);
+    fails("unsupported_ngs2_voice_command", [&] { system.sampler_control(mem, 0x10ff, pcm); });
+    put(pcm + 8, uint64_t{2} << 32 | 0x12);
+    check(!system.sampler_control(mem, 0x10ff, pcm));
+    put(pcm + 8, uint64_t{1} << 32 | 0x12);
+    check(!system.sampler_run(mem, 0x10ff, matrix, 1));
+    check(!system.sampler_control(mem, 0x10ff, route));
+    check(!system.sampler_run(mem, 0x10ff, unity, 1));
+    check(system.sampler_ready(0x10ff) && !Ngs2{}.sampler_ready(0x10ff));
+    check(mem.writes == sampler_writes && mem.bytes == before_control);
+
     constexpr uint64_t reverb_work = 71300, reverb_info = 71304, reverb_output = result + 80;
     mem.bytes.resize(reverb_work + 199, 0xa5);
     fails("unsupported_ngs2_rack", [&] { Ngs2::rack_query(mem, 8193, options, context); });
@@ -441,6 +524,66 @@ void create_checks() {
         check(send() == 0 && system.mastering_output(i) == i);
         check(start() == 0 && system.voice_playing(handle) && mem.bytes == before_master);
     }
+    // The fixture has no audio bytes. Only checked direct-memory ownership
+    // and the two guest metadata records participate in silent playback.
+    services::DirectMemory direct;
+    constexpr uint64_t page = 16384, add = result, block = result + 96;
+    put(result + 16, 0);
+    put(result + 24, 0);
+    check(!direct.allocate(mem, page, 0, 12, result + 8));
+    check(!direct.map_named(mem, result + 16, page, 2, 0, word(result + 8), 0,
+                            result + 24, [](auto, auto) {}, true));
+    const auto data = word(result + 16) + page - 32;
+    put(add, uint64_t{0x10000001} << 32 | 32);
+    put(add + 8, data);
+    put(add + 16, uint64_t{1} << 32 | 4);
+    put(add + 24, block);
+    put(block, 0);
+    put(block + 8, 32);
+    put(block + 16, 0);
+    put(block + 24, 16); // mono I16
+    put(block + 32, 0);
+    put(event, uint64_t{0x400} << 32 | 2);
+    put(event + 8, uint64_t{0xa5} << 32 | 1);
+    const auto writes = mem.writes;
+    auto add_mono = [&] { return system.sampler_block(mem, 0x1000, add, block, direct); };
+    auto add_stereo = [&] { return system.sampler_block(mem, 0x10ff, add, block, direct); };
+    auto play_mono = [&] { return system.sampler_play(mem, 0x1000, event, 1); };
+    fails("invalid_ngs2_sampler_sequence", play_mono);
+    fails("invalid_ngs2_sampler_sequence", [&] { system.sampler_block(mem, 0x1001, add, block, direct); });
+    fails("ngs2_command_unreadable", [&] { system.sampler_block(mem, 0x1000, UINT64_MAX, block, direct); });
+    put(add + 24, UINT64_MAX);
+    fails("ngs2_command_unreadable", [&] { system.sampler_block(mem, 0x1000, add, UINT64_MAX, direct); });
+    put(add + 24, block);
+    for (unsigned i : {0, 4, 8, 16, 20, 24}) {
+        mem.bytes[add + i] ^= 1;
+        fails(i == 8 ? "invalid_ngs2_sampler_block" : "unsupported_ngs2_voice_command", add_mono);
+        mem.bytes[add + i] ^= 1;
+    }
+    for (unsigned i : {0, 8, 16, 20, 24, 28, 32}) {
+        mem.bytes[block + i] ^= 1;
+        fails("invalid_ngs2_sampler_block", add_mono);
+        mem.bytes[block + i] ^= 1;
+    }
+    put(block + 8, 0);
+    fails("invalid_ngs2_sampler_block", add_mono);
+    put(block + 8, 32);
+    fails("invalid_ngs2_sampler_block", add_stereo);
+    fails("invalid_ngs2_sampler_sequence", play_mono);
+    check(!add_mono());
+    fails("invalid_ngs2_sampler_sequence", add_mono);
+    fails("unsupported_ngs2_voice_count", [&] { system.sampler_play(mem, 0x1000, event, 0); });
+    put(event + 8, 2);
+    fails("unsupported_ngs2_voice_event", play_mono);
+    check(!system.voice_playing(0x1000));
+    put(event + 8, uint64_t{0xa5} << 32 | 1);
+    check(!play_mono() && system.voice_playing(0x1000));
+    fails("invalid_ngs2_sampler_sequence", play_mono);
+    put(block + 16, UINT32_MAX);
+    put(block + 24, 8); // stereo I16
+    check(!add_stereo() && !system.sampler_play(mem, 0x10ff, event, 1));
+    check(system.voice_playing(0x10ff) && mem.writes == writes);
+
     Ngs2 fresh;
     check(!fresh.mastering_output(0) && fresh.mastering_channels(1) == 0 && !fresh.voice_playing(0x4000));
     check(!fresh.voice_destination(0x2000));

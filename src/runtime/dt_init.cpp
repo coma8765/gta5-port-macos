@@ -1,7 +1,10 @@
 #include "runtime/session.hpp"
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
+#include "runtime/shader_upload.hpp"
 #include "services/strings.hpp"
+#include "runtime/sample_decoder.hpp"
+#include "services/scalar_math.hpp"
 #include "services/compare.hpp"
 #include "services/format.hpp"
 #include "services/mount.hpp"
@@ -17,6 +20,7 @@
 #include "runtime/generated_startup.hpp"
 
 #include <algorithm>
+#include <set>
 #include <bit>
 #include <cstring>
 #include <stdexcept>
@@ -131,12 +135,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     if (!init.address || init.return_pc != caller.rip + 5 || caller.rsp < 48 ||
         caller.rsp % 16 || !startup.constructors.empty() || !returned)
         throw std::runtime_error("invalid_dt_init_entry");
+    uint64_t active_fs = caller.fs;
     bool pending_boundary{};
-    auto stopped = [&](uint64_t pc) {
+    auto stopped = [&](uint64_t pc, uint64_t alternate = 0) {
         if (!pending_boundary) event = dispatch(traps, pc);
         pending_boundary = false;
         if (event.exit.reason != cpu::Reason::stopped) return false;
-        if (event.exit.state.rip != pc || event.exit.state.fs != caller.fs)
+        if (alternate && event.exit.state.rip == alternate) {
+            // Decoder entry needs another dispatch for the guest RET.
+            // Report exhaustion before validating or invoking the service.
+            if (elapsed == max_ticks) event = dispatch();
+            return false;
+        }
+        if (event.exit.state.rip != pc || event.exit.state.fs != active_fs)
             throw std::runtime_error("invalid_init_checkpoint");
         return true;
     };
@@ -154,7 +165,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (fill && !binding.symbol.starts_with("8zTFvBIAIN8#")) return false;
         const auto regs = event.exit.state;
         auto ret = stack_word(engine, regs.rsp);
-        if ((regs.rsp & 15) != 8 || regs.rsp >= ceiling ||
+        if (regs.fs != active_fs || (regs.rsp & 15) != 8 || regs.rsp >= ceiling ||
             !service_call(engine, init, ret, binding.target) ||
             (binding.symbol.starts_with("tsvEmnenz48#") &&
              (regs.rdi < init.text_begin || regs.rdi >= init.text_end)))
@@ -171,7 +182,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         event = dispatch({}, ret);
         if (event.exit.reason != cpu::Reason::stopped) return false;
         if (event.exit.state.rip != ret || event.exit.state.rsp != regs.rsp + 8 ||
-            event.exit.state.fs != caller.fs) throw std::runtime_error("invalid_service_return");
+            event.exit.state.fs != active_fs) throw std::runtime_error("invalid_service_return");
         return true;
     };
     for (auto target : init.targets) {
@@ -217,7 +228,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     };
     std::array<Worker, 16> parked{};
     size_t parked_count{};
-    uint64_t active_fs = caller.fs;
+    std::optional<WaitingParent> joining;
+    Worker* joined_worker{};
+    std::set<uint64_t> worker_allocations;
     // Platform calls return through a verified guest RET. Check the
     // frame, immutable CALL/PLT and current slot before changing session state.
     auto platform_call = [&](const auto& site, auto binding_matches, auto invoke,
@@ -250,6 +263,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         // Launch suspends the caller at its trap. Only _Release can
         // enable that caller's RET after the worker owns its arguments.
         if (waiting_parent && waiting_parent->thread == event.thread) return true;
+        if (joining && joining->thread == event.thread) return true;
         engine.set_rax(event.thread, status);
         last_state.rax = status;
         event = dispatch({}, site.return_pc);
@@ -306,38 +320,219 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                            "invalid_user_service_call", "invalid_user_service_return")) return event;
         returned_user_service = true;
     }
-    // The only supported filesystem sequence is a failed read-only mount
-    // followed by a lookup in this session's empty save namespace.
-    uint64_t missing_point{}, formatted_address{};
+    // Startup probes a missing save. Later the guest creates an empty
+    // session directory and checks for its first file.
+    services::SaveMount saves;
+    std::optional<uint64_t> cpu_physical;
+    auto lookup = main.launch_calls.begin();
+    auto sample = main.sample_upload.begin();
+    uint64_t sample_address{}, sample_size{};
+    unsigned sample_index{};
+    auto sampler = main.sampler_setup.begin();
+    unsigned sampler_index{};
+    uint64_t sampler_depth{};
+    uint64_t save_point{}, formatted_address{};
     std::array<uint8_t, 64> formatted{};
     size_t formatted_length{};
     TextureUpload upload;
+    MappedBuffers buffers;
+    ShaderUpload shader_upload;
+    unsigned texture_releases{};
+    const TextureSites* sites = main.texture ? &*main.texture : nullptr;
     auto site = main.calls.begin();
     for (;;) {
         std::optional<PlatformCall> next;
-        bool texture = false;
+        bool texture = false, shader_step = false, launch_step = false, sampler_step = false, sample_step = false;
         if (site == main.calls.end()) {
             if (!main.continuation) break;
-            if (stopped(main.return_pc)) {
+            if (stopped(main.return_pc, joining && main.decoder ? main.decoder->entry : 0)) {
+                if (joining) {
+                    // The child must actually return through its entry sentinel.
+                    // No parent RET on service boundaries, faults or cancellation.
+                    if (sample != main.sample_upload.begin() || event.thread != joined_worker->thread ||
+                        event.exit.state.rsp != active_fs + 0x42000)
+                        throw std::runtime_error("invalid_join_return");
+                    const auto parent = *joining;
+                    if (stack_word(engine, parent.state.rsp) != parent.return_pc)
+                        throw std::runtime_error("invalid_join_parent");
+                    joined_worker->state.fs = 0;
+                    joining.reset();
+                    joined_worker = nullptr;
+                    worker_allocations.clear();
+                    runnable.front() = parent.thread;
+                    active_fs = caller.fs;
+                    last_state = parent.state;
+                    engine.set_rax(parent.thread, 0);
+                    last_state.rax = 0;
+                    event = dispatch({}, parent.return_pc);
+                    if (event.exit.reason != cpu::Reason::stopped) return event;
+                    const auto& after = event.exit.state;
+                    if (event.thread != parent.thread || after.rip != parent.return_pc ||
+                        after.rsp != parent.state.rsp + 8 || after.fs != active_fs || after.rax)
+                        throw std::runtime_error("invalid_join_parent_return");
+                    ++joined_workers;
+                    ++main_services;
+                    ++platform_calls;
+                    continue;
+                }
                 pending_boundary = true;
                 break;
+            }
+            if (joining && main.decoder && event.exit.reason == cpu::Reason::stopped &&
+                event.exit.state.rip == main.decoder->entry) {
+                const auto& decoder = *main.decoder;
+                const auto r = event.exit.state;
+                if (event.thread != joined_worker->thread || !worker_allocations.contains(r.rdi) ||
+                    !heap.owns(r.rdi) || sample != main.sample_upload.begin() || elapsed >= max_ticks)
+                    throw std::runtime_error("invalid_worker_decoder");
+                const auto frames = decode_samples(engine, decoder, r, active_fs, sample_address,
+                                                   sample_size, direct_memory, cancel, deadline);
+                engine.service_ret(event.thread, decoder.entry, r.rsp, decoder.ret, frames);
+                engine.set_service_stop(event.thread, 0);
+                event = dispatch({}, decoder.caller);
+                if (event.exit.reason != cpu::Reason::stopped) return event;
+                const auto& after = event.exit.state;
+                if (event.thread != joined_worker->thread || after.rip != decoder.caller ||
+                    after.rsp != r.rsp + 8 || after.fs != active_fs || after.rax != frames)
+                    throw std::runtime_error("invalid_decoder_return");
+                ++decoded_streams;
+                continue;
             }
             if (event.exit.reason != cpu::Reason::service || event.exit.state.fs != active_fs ||
                 event.exit.state.rsp >= regs.rsp) return event;
             const auto& binding = *startup.targets.at(event.exit.trap_pc);
             const auto ret = stack_word(engine, event.exit.state.rsp);
-            texture = main.texture && (upload.active() || ret == main.texture->allocate.return_pc);
-            if (texture) {
-                if (!last_allocation || *last_allocation < main.continuation->temporary_begin) return event;
-                next = upload.dispatch(*main.texture, engine, heap, direct_memory,
-                                       *last_allocation, allocation_size, event.exit, ret, cancel, deadline);
+            shader_step = !joining && !upload.active() && shader_upload.accepts(main.shader_upload, event.exit, ret);
+            texture = !joining && !shader_step && main.texture && (upload.active() || ret == main.texture->allocate.return_pc);
+            if (joining && (event.thread != joined_worker->thread || active_fs != joined_worker->state.fs))
+                throw std::runtime_error("invalid_join_worker");
+            if (!texture && !shader_step && sample != main.sample_upload.end() && ret == sample->return_pc) {
+                const auto& r = event.exit.state;
+
+                sample_step = true;
+                next = *sample;
+                if (joining) {
+                    // The worker uses the same allocator with its own stack.
+                    // The lock pointer and label format remain image-relative.
+                    const auto parent_lock = main.sample_upload.front().rsp;
+                    const auto depth = main.worker_lock_depth;
+                    if (!depth || depth > 0x40000 || sample->rsp > parent_lock ||
+                        parent_lock - sample->rsp > 0x40000 - depth ||
+                        sample->service == Service::sampler_block || sample->service == Service::sampler_play)
+                        return event;
+                    const auto worker_lock = active_fs + 0x42000 - depth;
+                    next->rsp = worker_lock - (parent_lock - sample->rsp);
+                    if (sample->service != Service::mutex_lock && sample->service != Service::mutex_unlock)
+                        next->output = next->rsp + (sample->output - sample->rsp);
+                    if (sample->service == Service::cpu_map)
+                        next->options = next->rsp + (sample->options - sample->rsp);
+                }
+                if (r.rsp != next->rsp) return event;
+                if (sample->service == Service::direct_allocate) {
+                    if (!sample->source || !r.rdi || r.rdi > services::DirectMemory::capacity ||
+                        r.rdi % sample->source || r.rsi != sample->source) return event;
+                    next->length = r.rdi;
+                } else if (sample->service == Service::cpu_map) {
+                    next->length = sample_size;
+                } else if (sample->service == Service::sampler_block || sample->service == Service::sampler_play) {
+                    next->source += sample_index;
+                    if (r.rdi != next->source || !ngs2.sampler_ready(r.rdi)) return event;
+                    if (sample->service == Service::sampler_block &&
+                        stack_word(engine, sample->output + 8) != sample_address) return event;
+                }
+            } else if (joining) {
+                const auto& ranges = *main.continuation;
+                LibcContinuation worker{ranges.image_begin, ranges.image_end,
+                                        active_fs + 0x2000, active_fs + 0x42000 - 8, ranges.temporary_begin};
+                next = next_libc_call(worker, heap, binding, event.exit, ret);
+                const auto& r = event.exit.state;
+                if (main.worker_sort && ret == main.worker_sort->return_pc) {
+                    const auto after = worker_allocations.upper_bound(r.rdi);
+                    if (after == worker_allocations.begin() || !r.rsi || r.rsi > 4096 || r.rdx != 4 ||
+                        r.rcx != main.worker_sort->source || r.rsp < worker.stack_begin || r.rsp >= worker.stack_end ||
+                        !heap.contains(r.rdi, r.rsi * 4) ||
+                        !heap.contains(*std::prev(after), r.rdi - *std::prev(after) + r.rsi * 4)) return event;
+                    next = *main.worker_sort;
+                    next->rsp = r.rsp;
+                } else if (main.stack_sort && ret == main.stack_sort->return_pc) {
+                    if (r.rsp < worker.stack_begin || r.rsp >= worker.stack_end ||
+                        r.rdi < r.rsp + 8 || r.rdi >= worker.stack_end || r.rbp != r.rdi + 0x3f0 ||
+                        !r.rsi || r.rsi > (0x3f0 - 8) / 4 || r.rsi > (worker.stack_end - r.rdi) / 4 ||
+                        r.rdx != 4 || r.rcx != main.stack_sort->source) return event;
+                    next = *main.stack_sort;
+                    next->rsp = r.rsp;
+                }
+                if (!next || (next->service != Service::copy && next->service != Service::fill &&
+                              next->service != Service::memcmp && next->service != Service::sort_u32 &&
+                              next->service != Service::scalar_math && next->service != Service::ldexp &&
+                              next->service != Service::allocate && next->service != Service::thread_id &&
+                              !(next->service == Service::deallocate &&
+                                (!next->output || worker_allocations.contains(next->output)))))
+                    return event;
+            } else if (shader_step) {
+                if (!shader_upload.active()) {
+                    if (!main.shader_image_slot || !shader_upload.begin(engine.memory(), *main.continuation,
+                                                                        stack_word(engine, main.shader_image_slot)))
+                        return event;
+                }
+                next = shader_upload.select(main.shader_upload, event.exit, ret);
+            } else if (upload.awaiting_view() && ret != sites->registration->view_owner.return_pc) {
+                // The guest prepares its view descriptor between registrations.
+                // Keep the mapping pinned while normal libc validation runs.
+                texture = false;
+                next = next_libc_call(*main.continuation, heap, binding, event.exit, ret);
+                if (!next || (next->service != Service::fill && next->service != Service::copy)) return event;
+            } else if (texture) {
+                sites = &upload.layout(main, event.exit.state.rsp);
+                if (sites->registration ? last_allocation.has_value() :
+                    (!last_allocation || *last_allocation < main.continuation->temporary_begin)) return event;
+                next = upload.dispatch(*sites, engine, heap, direct_memory,
+                                       last_allocation.value_or(0), allocation_size, event.exit, ret, cancel, deadline);
+            } else if (const auto& copy = main.continuation->buffer_copy; copy && ret == copy->return_pc) {
+                next = buffers.copy(*copy, event.exit, heap, direct_memory, engine);
+            } else if (sampler != main.sampler_setup.end() && ret == sampler->return_pc) {
+                const auto& r = event.exit.state;
+                if (sampler_index >= services::Ngs2::sampler_voices || r.rsp > sampler->rsp) return event;
+                // Select the stack layout at voice lookup and retain it
+                // through both command records and both control records.
+                if (sampler == main.sampler_setup.begin()) {
+                    sampler_depth = sampler->rsp - r.rsp;
+                    if (std::ranges::find(main.sampler_depths, sampler_depth) == main.sampler_depths.end())
+                        return event;
+                }
+                if (sampler->rsp - r.rsp != sampler_depth) return event;
+                sampler_step = true;
+                next = *sampler;
+                next->rsp = r.rsp;
+                if (next->service == Service::voice_handle) {
+                    next->output += sizeof(uint64_t) * sampler_index;
+                    next->source = sampler_index;
+                    if (r.rdi != next->length || r.rsi != next->source || r.rdx != next->output) return event;
+                } else {
+                    if (next->output < sampler_depth) return event;
+                    next->output -= sampler_depth;
+                    next->source += sampler_index;
+                }
+            } else if (main.join && ret == main.join->return_pc) {
+                next = *main.join;
+            } else if (main.gain && ret == main.gain->return_pc && event.exit.state.rsp == main.gain->rsp &&
+                       stack_word(engine, main.gain->rsp + 64) == main.gain->source) {
+                next = *main.gain;
+            } else if (lookup != main.launch_calls.end() && ret == lookup->return_pc) {
+                launch_step = true;
+                next = *lookup;
             } else {
                 next = next_libc_call(*main.continuation, heap, binding, event.exit, ret);
             }
             if (!next) return event;
             if (next->service == Service::callback_allocate) {
                 if (!allocator_callback(engine, startup, *next, event.exit.state)) return event;
-            } else if (!service_call(engine, init, ret, binding.target)) return event;
+            } else {
+                const auto thunk = next->service == Service::default_owner ||
+                                   next->service == Service::max_name_length || next->service == Service::shader
+                                   ? next->options : 0;
+                if (!service_call(engine, init, ret, binding.target, thunk, next->service == Service::shader)) return event;
+            }
             pending_boundary = true;
         }
         const auto& call = next ? *next : *site++;
@@ -393,6 +588,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::memcpy_binding, [&](const auto& args) {
                 if (args.rdi != call.output || args.rsi != call.source || args.rdx != call.length)
                     throw std::runtime_error("invalid_platform_call");
+                if (launch_step && !heap.contains(args.rdi, args.rdx))
+                    throw std::runtime_error("invalid_application_destination");
                 if (call.service == Service::bulk_copy) {
                     if (!last_allocation || !*last_allocation || args.rsi < *last_allocation ||
                         args.rdx > allocation_size || args.rsi - *last_allocation > allocation_size - args.rdx)
@@ -510,6 +707,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 heap.free(args.rdi);
                 return args.rax;
             })) return event;
+            if (joining) worker_allocations.erase(call.output);
             if (call.before_free) {
                 if (heap.contains(call.output, 1)) throw std::runtime_error("release_still_owned");
                 ++guarded_releases;
@@ -526,8 +724,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (args.rdi != call.length) throw std::runtime_error("invalid_platform_call");
                 return call.service == Service::operator_new ? heap.operator_new(args.rdi) : heap.malloc(args.rdi);
             })) return event;
-            last_allocation = event.exit.state.rax;
-            allocation_size = call.length;
+            if (joining) {
+                if (event.exit.state.rax) worker_allocations.insert(event.exit.state.rax);
+            } else {
+                last_allocation = event.exit.state.rax;
+                allocation_size = call.length;
+            }
             break;
         case Service::ngs2_create:
             if (!returned_query || !last_allocation || !*last_allocation || allocation_size != Audio::system_buffer_size)
@@ -576,6 +778,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::ngs2_voice_handle_binding, [&](const auto& args) {
                 if (args.rsi != call.source || args.rdx != call.output)
                     throw std::runtime_error("invalid_platform_call");
+                if (sampler_step && args.rdi != call.length)
+                    throw std::runtime_error("invalid_sampler_rack");
                 return ngs2.voice_handle(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
             ++looked_up;
@@ -584,16 +788,45 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::ngs2_voice_control_binding, [&](const auto& args) {
                 if (args.rdi != call.source || args.rsi != call.output)
                     throw std::runtime_error("invalid_platform_call");
+                if (sampler_step) return ngs2.sampler_control(engine.memory(), args.rdi, args.rsi);
                 return ngs2.voice_control(engine.memory(), args.rdi, args.rsi);
             })) return event;
             ++configured;
+            break;
+        case Service::sampler_block:
+            if (!run(services::ngs2_voice_control_binding, [&](const auto& args) {
+                if (args.rdi != call.source || args.rsi != call.output)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.sampler_block(engine.memory(), args.rdi, args.rsi, call.options, direct_memory);
+            })) return event;
+            ++configured;
+            break;
+        case Service::sampler_play:
+            if (!run(services::ngs2_voice_run_binding, [&](const auto& args) {
+                if (args.rdi != call.source || args.rsi != call.output || args.rdx != call.length)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.sampler_play(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            playing = ngs2.voice_playing(call.source);
+            ++play_count;
+            break;
+        case Service::sampler_gain:
+            if (!run(services::ngs2_voice_run_binding, [&](const auto& args) {
+                if (args.rsi != call.output || args.rdx != call.length ||
+                    stack_word(engine, args.rsp + 24) != args.rdi)
+                    throw std::runtime_error("invalid_platform_call");
+                return ngs2.sampler_gain(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
             break;
         case Service::voice_run:
             if (!run(services::ngs2_voice_run_binding, [&](const auto& args) {
                 if (args.rdi != call.source || args.rsi != call.output || args.rdx != call.length)
                     throw std::runtime_error("invalid_platform_call");
+                if (sampler_step) return ngs2.sampler_run(engine.memory(), args.rdi, args.rsi, args.rdx);
                 return ngs2.voice_run(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
+            // Sampler routing and gain commands are not PLAY events.
+            if (sampler_step) break;
             playing = ngs2.voice_playing(call.source);
             ++play_count;
             break;
@@ -690,18 +923,28 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return dialogs.initialize_save_dialog(modules.save_dialog_loaded());
             })) return event;
             break;
+        case Service::save_create:
+            if (!run(services::save_mount_binding, [&](const auto& args) {
+                if (!launch_step || save_point || formatted_address || args.rdi != call.source ||
+                    args.rsi != call.output || stack_word(engine, args.rdi + 8) != call.source - 40)
+                    throw std::runtime_error("invalid_platform_call");
+                return saves.create(engine.memory(), args.rdi, args.rsi, save_data_initialized());
+            })) return event;
+            if (event.exit.state.rax || !saves.active()) throw std::runtime_error("save_create_failed");
+            save_point = call.output;
+            break;
         case Service::save_mount:
             if (!run(services::save_mount_binding, [&](const auto& args) {
                 if (args.rdi != call.source || args.rsi != call.output)
                     throw std::runtime_error("invalid_platform_call");
                 return services::SaveMount::mount(engine.memory(), args.rdi, args.rsi, save_data_initialized());
             })) return event;
-            if (event.exit.state.rax == services::SaveMount::not_found) missing_point = call.output;
+            if (event.exit.state.rax == services::SaveMount::not_found) save_point = call.output;
             break;
         case Service::format:
             if (!run(services::snprintf_binding, [&](const auto& args) {
-                if (!missing_point || args.rdi != call.output || args.rsi != call.length ||
-                    args.rdx != call.source || args.rcx != call.options || args.rcx != missing_point)
+                if (!save_point || args.rdi != call.output || args.rsi != call.length ||
+                    args.rdx != call.source || args.rcx != call.options || args.rcx != save_point)
                     throw std::runtime_error("invalid_platform_call");
                 return services::guest_snprintf(engine.memory(), args.rdi, args.rsi, args.rdx,
                                                 args.rcx, args.r8, args.rax);
@@ -714,7 +957,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         case Service::save_stat:
             if (!run(services::kernel_stat_binding, [&](const auto& args) {
-                if (!missing_point || !formatted_address || args.rdi != formatted_address ||
+                if (!save_point || !formatted_address || args.rdi != formatted_address ||
                     args.rdi != call.source || args.rsi != call.output)
                     throw std::runtime_error("invalid_platform_call");
                 return services::save_stat(engine.memory(), args.rdi, args.rsi,
@@ -723,11 +966,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         case Service::save_unmount:
             if (!run(services::save_unmount_binding, [&](const auto& args) {
-                if (!missing_point || args.rsi != call.output || args.rsi != missing_point)
+                if (!save_point || args.rsi != call.output || args.rsi != save_point)
                     throw std::runtime_error("invalid_platform_call");
-                return services::SaveMount::unmount(engine.memory(), args.rdi, args.rsi, save_data_initialized());
+                return saves.unmount(engine.memory(), args.rdi, args.rsi, save_data_initialized());
             })) return event;
-            missing_point = formatted_address = 0;
+            // A mismatched point leaves the live slot available for retry.
+            if (!saves.active()) save_point = formatted_address = 0;
             break;
         case Service::uds_initialize:
             if (!run(services::uds_initialize_binding, [&](const auto& args) {
@@ -807,17 +1051,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                                  args.rcx, args.r8, args.rax);
             })) return event;
             break;
+        case Service::cpu_map:
         case Service::direct_map:
             if (!run(services::direct_map_binding, [&](const auto& args) {
                 if (args.rdi != call.output || args.rsi != call.length || args.r9 != call.source ||
                     stack_word(engine, args.rsp + 8) != call.options)
                     throw std::runtime_error("invalid_platform_call");
+                const bool cpu_only = call.service == Service::cpu_map;
+                if (cpu_only && (!cpu_physical || *cpu_physical != args.r8))
+                    throw std::runtime_error("invalid_cpu_mapping");
                 return direct_memory.map_named(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx,
                     args.r8, args.r9, call.options, [&](uint64_t address, auto bytes) {
                         engine.map(address, bytes.size(), 6);
                         engine.write(address, bytes);
-                        engine.protect_data(address, bytes.size(), 6);
-                    });
+                        if (!cpu_only) engine.protect_data(address, bytes.size(), 6);
+                    }, cpu_only);
             })) return event;
             break;
         case Service::default_owner:
@@ -832,6 +1080,83 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         }
+        case Service::mutex_lock:
+        case Service::mutex_unlock: {
+            const bool unlock = call.service == Service::mutex_unlock;
+            if (!run(unlock ? services::mutex_unlock_binding : services::mutex_lock_binding, [&](const auto& args) {
+                if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                return constructor_services.mutex(engine.memory(), event.thread, args.rdi, unlock);
+            })) return event;
+            break;
+        }
+        case Service::thread_join:
+            if (!run(services::thread_join_binding, [&](const auto& args) {
+                if (runnable.size() != 1 || waiting_parent || joining || active_fs != caller.fs ||
+                    !args.rdi || args.rsi || args.rdi == active_fs)
+                    throw std::runtime_error("invalid_join");
+                for (size_t i = 0; i < parked_count; ++i) {
+                    if (parked[i].state.fs != args.rdi) continue;
+                    services::current_thread_id(engine.memory(), args.rdi);
+                    joined_worker = &parked[i];
+                    joining = WaitingParent{event.thread, args, call.return_pc};
+                    runnable.front() = joined_worker->thread;
+                    active_fs = args.rdi;
+                    if (main.decoder) engine.set_service_stop(joined_worker->thread, first_decoder_entry(*main.decoder));
+                    last_state = joined_worker->state;
+                    return args.rax;
+                }
+                throw std::runtime_error("unknown_join_worker");
+            })) return event;
+            continue;
+        case Service::sort_u32:
+            if (!run(services::qsort_binding, [&](const auto& args) {
+                if (!joining || !main.unsigned_comparator || args.rcx != call.source ||
+                    args.rcx < init.text_begin || args.rcx >= init.text_end ||
+                    !main.unsigned_comparator(engine, args.rcx, init.text_end, call.options != 0))
+                    throw std::runtime_error("unsupported_sort_comparator");
+                services::sort_u32(engine.memory(), args.rdi, args.rsi, call.options != 0);
+                return args.rax;
+            })) return event;
+            break;
+        case Service::memcmp:
+            if (!run(services::memcmp_binding, [&](const auto& args) {
+                return services::guest_memcmp(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            break;
+        case Service::thread_id:
+            if (!run(services::thread_id_binding, [&](const auto& args) {
+                return services::current_thread_id(engine.memory(), args.fs);
+            })) return event;
+            break;
+        case Service::scalar_math: {
+            const auto& [op, match] = math_bindings.at(call.output);
+            if (!run(match, [&](const auto& args) {
+                const double b = op == services::MathOp::pow ? engine.double_arg(event.thread, 1) : 0;
+                engine.set_double_result(event.thread, services::guest_math(op, engine.double_arg(event.thread), b));
+                return args.rax;
+            })) return event;
+            break;
+        }
+        case Service::ldexp:
+            if (!run(services::ldexp_binding, [&](const auto& args) {
+                const auto value = engine.double_arg(event.thread);
+                engine.set_double_result(event.thread, services::guest_ldexp(value, args.rdi));
+                return args.rax;
+            })) return event;
+            break;
+        case Service::fmodf:
+            if (!run(services::fmodf_binding, [&](const auto& args) {
+                const auto [value, divisor] = engine.scalar_args(event.thread);
+                engine.set_scalar_result(event.thread, services::guest_fmodf(value, divisor));
+                return args.rax;
+            })) return event;
+            break;
+        case Service::language:
+            if (!run(services::system_param_binding, [&](const auto& args) {
+                if (args.rsi != call.output) throw std::runtime_error("invalid_platform_call");
+                return system_status.language(engine.memory(), args.rdi, args.rsi);
+            })) return event;
+            break;
         case Service::system_status:
             if (!run(services::system_status_binding, [&](const auto& args) {
                 if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
@@ -851,7 +1176,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return shaders.create(engine.memory(), args.rdi, args.rsi, args.rdx,
                     [&](uint64_t base, uint64_t size) {
                         return direct_memory.mapped(base, 65536) && engine.gpu_readable(base, size);
-                    });
+                    }, shader_step ? std::optional{shader_upload.copied()} : std::nullopt);
             })) return event;
             break;
         case Service::compare:
@@ -884,19 +1209,63 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         default: throw std::runtime_error("unsupported_platform_service");
         }
-        if (texture) {
+        if (shader_step) {
+            const auto word = call.service == Service::direct_allocate || call.service == Service::direct_map
+                ? stack_word(engine, call.output) : 0;
+            shader_upload.returned(call, word, direct_memory, engine);
+            ++shader_calls;
+            if (call.service == Service::shader) ++pixel_shaders;
+        } else if (texture) {
             upload.returned(engine, call, last_allocation.value_or(0), allocation_size);
+            if (call.service == Service::direct_map && upload.mapped_buffer())
+                buffers.record(upload.mapped_buffer(), upload.extent());
             ++texture_calls;
-            if (call.service == Service::copy) ++texture_rows;
+            if (call.service == Service::copy) {
+                ++texture_rows;
+                if (upload.finish_borrowed(engine, event.exit, cancel, deadline)) ++texture_uploads;
+                if (event.exit.reason != cpu::Reason::stopped) return event;
+            }
             if (call.service == Service::deallocate) ++texture_uploads;
+        } else if (sampler_step) {
+            if (++sampler == main.sampler_setup.end()) {
+                if (!ngs2.sampler_ready(call.source)) throw std::runtime_error("incomplete_sampler_setup");
+                sampler = main.sampler_setup.begin();
+                ++sampler_index;
+            }
+            ++platform_calls;
+        } else if (call.service == Service::sampler_gain) {
+            ++platform_calls;
+        } else if (sample_step) {
+            if (call.service == Service::direct_allocate) {
+                cpu_physical = stack_word(engine, call.output);
+                sample_size = call.length;
+            }
+            if (call.service == Service::cpu_map) {
+                const auto address = stack_word(engine, call.output);
+                if (!direct_memory.cpu_contains(address, call.length) || engine.gpu_readable(address, call.length))
+                    throw std::runtime_error("invalid_cpu_mapping");
+                sample_address = address;
+                cpu_physical.reset();
+            }
+            if (joining && call.service == Service::mutex_unlock) {
+                if (main.decoder) engine.set_service_stop(event.thread, main.decoder->entry);
+                sample = main.sample_upload.begin();
+            } else if (++sample == main.sample_upload.end()) {
+                sample = main.sample_upload.begin();
+                ++sample_index;
+            }
+            ++platform_calls;
+        } else if (launch_step) {
+            ++lookup;
+            ++platform_calls;
         } else if (next && call.service != Service::fill_run) ++continued_calls;
         // The pinned first upload checks all rows before free. Subsequent
         // uploads pass TextureUpload's comparison and release state machine.
         // In both cases the guest RET and caller frame have been checked.
-        if (call.service == Service::deallocate && main.texture && guarded_releases == 1 &&
-            (texture || call.before_free) && call.trap_pc == main.texture->release.trap_pc &&
-            call.return_pc == main.texture->release.return_pc && call.rsp == main.texture->release.rsp)
-            slices.released(1 + texture_uploads, elapsed, cancel, max_ticks, deadline);
+        if (call.service == Service::deallocate && sites && guarded_releases == 1 &&
+            (texture || call.before_free) && call.trap_pc == sites->release.trap_pc &&
+            call.return_pc == sites->release.return_pc && call.rsp == sites->release.rsp)
+            slices.released(++texture_releases, elapsed, cancel, max_ticks, deadline);
         if (call.batch_after_return) {
             // A single runnable context needs no rotation during long guest
             // loops. All service traps, checkpoints and the absolute deadline
@@ -914,8 +1283,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
 } catch (const std::exception& error) {
     // Preserve the last checkpoint or service trap for fault diagnostics.
     engine.cancel();
-    event.exit.reason = cpu::Reason::fault;
     event.exit.detail = error.what();
+    // A checked service can observe interruption between CPU dispatches.
+    event.exit.reason = event.exit.detail == "cancelled" || event.exit.detail == "deadline"
+        ? cpu::Reason::cancelled : cpu::Reason::fault;
     return event;
 }
 }
