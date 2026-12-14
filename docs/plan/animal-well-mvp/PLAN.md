@@ -54,6 +54,8 @@ Start all five now in isolated branches. A owns changes to live call registratio
 
 ## First engineering experiments
 
+Start with [the five implementation assignments](TASKS.md). Each gives a file scope, test inputs, execution commands and a decision for the next PR. Recheck the pending branch evidence before assigning runtime work.
+
 | Priority | Work to start | Acceptance evidence |
 | --- | --- | --- |
 | P0 · Runtime | Verify the current copy and continue to a live submission | Reproducible service return or a precise blocker, then a private capture |
