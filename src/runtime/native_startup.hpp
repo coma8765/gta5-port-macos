@@ -45,7 +45,7 @@ enum class Service { pad_init, initial_user, pad_open, pad_info, copy, bulk_copy
                      direct_allocate, direct_label, direct_map, cpu_map, default_owner, max_name_length,
                      video_attribute, video_buffers, compare, shader, counter_frequency, system_status, language, mutex_lock, mutex_unlock, thread_id, thread_join, sort_u32, scalar_math, ldexp, memcmp, powf, fmodf, sampler_gain, mixer_gain, sampler_pitch, sampler_block, sampler_play, pad_light_bar, hide_splash, counter_read, pad_read, dialog_update, reset_queue, set_flip,
                      cx_indirect, cx_address, cx_copy, cx_add, sh_indirect, sh_address, sh_copy, sh_add,
-                     uc_indirect, uc_address, uc_copy, uc_add, prim, interpolant, sh_direct, payload };
+                     uc_indirect, uc_address, uc_copy, uc_add, prim, interpolant, sh_direct, pixel_direct, payload };
 struct PlatformCall {
     Service service;
     uint64_t trap_pc, return_pc, rsp, output;
@@ -54,6 +54,16 @@ struct PlatformCall {
     unsigned batch_after_return{};
     // Optional live profile invariant checked while the allocation is still owned.
     bool (*before_free)(cpu::Engine&, uint64_t pointer, uint64_t size){};
+    // Pin two frame-pointer callers when several sites share one import wrapper.
+    struct Callers {
+        uint64_t rbp, parent, resume, parent_resume;
+        bool matches(const cpu::Registers& r, auto word) const {
+            return r.rbp == rbp && rbp <= UINT64_MAX - 15 && parent <= UINT64_MAX - 15 &&
+                   word(rbp) == parent && word(rbp + 8) == resume && word(parent + 8) == parent_resume;
+        }
+    };
+    std::optional<Callers> callers{};
+    uint64_t parent_return{};
 };
 struct TextureSites {
     PlatformCall allocate, label, map, clear, copy, release;
@@ -93,7 +103,7 @@ struct MainCall {
     std::vector<uint64_t> sampler_depths{};
     uint64_t worker_lock_depth{};
     std::optional<std::array<SampleDecoder, 7>> decoder{};
-    std::vector<PlatformCall> frame_calls{};
+    std::vector<PlatformCall> frame_calls{}, update_gains{}, update_upload{};
     std::optional<PlatformCall> gain{}, post_join_gain{}, nested_gain{}, nested_mixer{}, mixer_gain{}, master_gain{}, pitch{}, join{}, worker_sort{}, stack_sort{}, worker_delete{};
     bool (*unsigned_comparator)(cpu::Engine&, uint64_t, uint64_t, bool){};
 };

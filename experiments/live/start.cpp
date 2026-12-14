@@ -1,4 +1,5 @@
 #include "live.hpp"
+#include "post_pixel.hpp"
 #include "mastering.hpp"
 #include "records.hpp"
 #include "dcb.hpp"
@@ -561,6 +562,37 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 frame.push_back({Service::payload, activate(Through::launch, 0x2252ed8, "V++UgBtQhn0#B#C"),
                                     image.bias + 0x247a0, main_sp - 184, main_sp - 168,
                                     0, 0, image.bias + 0x27e00});
+                                // The first PS bind reuses both existing register lists.
+                                const auto pixel_sp = main_sp - 456;
+                                const auto dcb = image.bias + 0x2d74368;
+                                auto pixel_list = [&](bool cx, uint64_t caller, bool mapped = false) {
+                                    frame.push_back({cx ? Service::cx_copy : Service::sh_copy, user_trap + 10,
+                                        image.bias + (cx ? 0x32372 : 0x324c2), pixel_sp, mapped ? 32ull : 0ull,
+                                        mapped ? pixel_sp + 72 : image.bias + 0x2d76fc8, image.bias + caller});
+                                    frame.push_back({cx ? Service::cx_add : Service::sh_add,
+                                        user_trap + (cx ? 162 : 168), image.bias + (cx ? 0x32382 : 0x324d2),
+                                        pixel_sp, dcb, 0, image.bias + caller, image.bias + (cx ? 0x27d00 : 0x27cd0)});
+                                };
+                                pixel_list(true, 0x268710);
+                                pixel_list(false, 0x268721);
+                                frame.push_back({Service::interpolant, user_trap + 178, image.bias + 0x268766,
+                                    pixel_sp + 64, dcb, image.bias + 0x2d76fc0, image.bias + 0x2d76fc8,
+                                    image.bias + 0x22c70});
+                                pixel_list(true, 0x268802, true);
+                                append_post_pixel(frame, image.bias, main_sp);
+                                for (const auto depth : {0x448, 0x848}) {
+                                    const auto sp = main_sp - depth;
+                                    startup.main_call->update_gains.push_back({Service::sampler_gain, user_trap + 30,
+                                        image.bias + 0x184be, sp, sp + 32, image.bias + 0x1794a, 1});
+                                }
+                                const auto block_sp = main_sp - 0x8a8;
+                                startup.main_call->update_upload = {
+                                    {Service::sampler_block, user_trap + 28, image.bias + 0x187b1,
+                                     block_sp, block_sp + 48, 0, 0, block_sp + 152},
+                                    {Service::sampler_play, user_trap + 30, image.bias + 0x17410,
+                                     block_sp + 32, block_sp + 64, 0, 1}};
+                                startup.main_call->update_upload[0].parent_return = image.bias + 0x17884;
+                                startup.main_call->update_upload[1].parent_return = image.bias + 0x17898;
                                 if (services::vorbis_available()) {
                                     // The one-shot caller obtains the complete interleaved stream,
                                     // queries the error and closes the decoder without another read.

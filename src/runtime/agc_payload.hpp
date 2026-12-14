@@ -14,7 +14,7 @@ inline bool payload_binding(const loader::Binding& binding, uint64_t trap) {
 }
 
 // sceAgcGetDataPacketPayloadAddress, type 1. The address skips the packet
-// header and register offset. Only the observed 12-word primitive range.
+// header and register offset. Only the two observed 12-word ranges.
 // https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/prx/libSceAgc/Misc/src/PacketInfo.cpp#L22-L38
 inline uint64_t agc_payload(cpu::Engine& engine, const cpu::Registers& args, uint32_t reserved_offset) {
     static_assert(std::endian::native == std::endian::little);
@@ -28,7 +28,8 @@ inline uint64_t agc_payload(cpu::Engine& engine, const cpu::Registers& args, uin
         !engine.gpu_readable(packet, bytes.size()) || memory.read(packet, bytes) != cpu::CopyResult::ok)
         throw std::runtime_error("invalid_agc_payload_packet");
     const auto words = std::bit_cast<Packet>(bytes);
-    if (words[0] != 0xc00c7600u || reserved_offset != 0x8c || words[1] != reserved_offset)
+    if (words[0] != 0xc00c7600u || (reserved_offset != 0x8c && reserved_offset != 12) ||
+        words[1] != reserved_offset)
         throw std::runtime_error("unsupported_agc_payload_packet");
     const auto address = std::bit_cast<std::array<uint8_t, 8>>(packet + 8);
     if (!out || out % 8 || out > UINT64_MAX - address.size() ||

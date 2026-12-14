@@ -3,6 +3,8 @@
 #include "runtime/agc_flip.hpp"
 #include "agc_indirect.hpp"
 #include "agc_prim.hpp"
+#include "agc_pixel.hpp"
+#include "post_pixel.hpp"
 #include "agc_direct.hpp"
 #include "agc_payload.hpp"
 #include "agc_interpolant.hpp"
@@ -843,6 +845,51 @@ void nested_gain() {
     check(!mixed(), "accepted sampler caller at nested mixer site");
 }
 
+void post_pixel_calls() {
+    constexpr uint64_t bias = 0x800000;
+    std::vector<PlatformCall> calls;
+    append_post_pixel(calls, bias, frame);
+    check(calls.size() == 11, "incomplete post-pixel calls");
+    constexpr std::array wrappers{0x266fa0, 0x26a3f0, 0x26b131};
+    constexpr std::array parents{0x1a4d7, 0x1a4f5, 0x1a505};
+    for (size_t i = 0; i < calls.size(); ++i) {
+        const auto& call = calls[i];
+        if (i == 6 || i == 7) {
+            check(i == 6 ? call.service == Service::pixel_direct && call.rsp == frame - 248 :
+                           call.service == Service::payload && call.rsp == frame - 216,
+                  "wrong PS reservation site");
+            continue;
+        }
+        const bool cx = i < 6;
+        const auto sp = frame - (cx ? 184 : 72);
+        check(call.rsp == sp && call.callers.has_value(), "wrong post-pixel stack");
+        if (cx) {
+            check(call.length == bias + wrappers[i / 2] &&
+                  (i % 2 ? call.service == Service::cx_add :
+                   call.service == Service::cx_copy && call.output == 1 && call.source == sp + 80),
+                  "wrong single-pair CX append");
+        } else {
+            constexpr std::array offsets{0xb01680, 0xb01828, 0xb019d4};
+            check(call.service == Service::fill && call.length == 424 && !call.source &&
+                  call.output == bias + 0x2272580 + offsets[i - 8], "wrong game update clear");
+        }
+        cpu::Registers r{.rsp = sp, .rbp = sp + (cx ? 56 : 24)};
+        const auto parent = sp + (cx ? 104 : 56);
+        std::map<uint64_t, uint64_t> saved{
+            {r.rbp, parent}, {r.rbp + 8, bias + (cx ? wrappers[i / 2] : 0x100d15)},
+            {parent + 8, bias + (cx ? parents[i / 2] : 0x19013)}};
+        auto valid = [&] { return call.callers->matches(r, [&](uint64_t p) { return saved.at(p); }); };
+        check(valid(), "valid post-pixel callers rejected");
+        for (auto& entry : saved) {
+            ++entry.second;
+            check(!valid(), "accepted changed post-pixel caller");
+            --entry.second;
+        }
+        ++r.rbp;
+        check(!valid(), "accepted changed frame pointer");
+    }
+}
+
 void frame_call_order() {
     constexpr PlatformCall clock{Service::counter_read, 0x1004, 0x5000, frame - 8, 0};
     constexpr PlatformCall pad{Service::pad_read, 0x1006, 0x6000, frame - 56, 0x20000, 0, 1};
@@ -1321,6 +1368,7 @@ int main(int argc, char** argv) try {
     reset_queue();
     test_agc_indirect();
     test_agc_prim();
+    test_agc_pixel();
     test_agc_direct();
     test_agc_payload();
     test_agc_interpolant();
@@ -1330,6 +1378,7 @@ int main(int argc, char** argv) try {
     layout();
     mapping();
     libc_calls();
+    post_pixel_calls();
     frame_call_order();
     voice_return_counts();
     repeated_lookup();

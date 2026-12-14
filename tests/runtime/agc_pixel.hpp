@@ -1,0 +1,76 @@
+#pragma once
+#include "runtime/agc_pixel.hpp"
+
+#include <string_view>
+
+inline void test_agc_pixel() {
+    using namespace ps5;
+    constexpr uint64_t gs = 0x100020000ull, ps = 0x100030000ull, stack = 0x40000;
+    constexpr uint64_t rsp = stack + 8, dst = rsp + 8;
+    const cpu::Registers args{.rsp = rsp, .rdi = dst, .rsi = gs, .rdx = ps, .rbp = rsp + 0x138};
+    auto engine = cpu::unicorn();
+    for (auto base : {gs, ps, stack}) engine->map(base, 16384, 6);
+    auto put = [&](uint64_t address, const auto& value) {
+        engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    put(gs + 64, 376u);
+    put(gs + 90, uint8_t{2});
+    put(gs + 56, gs + 364);
+    put(gs + 86, uint16_t{3});
+    // Duplicate semantic 7 tests first-match behavior. Mapping uses five bits.
+    put(gs + 364, std::array{0x00000007u, 0x00000907u, 0x00002502u});
+    put(ps + 64, 368u);
+    put(ps + 90, uint8_t{1});
+    put(ps + 48, ps + 352);
+    put(ps + 80, 4u);
+    put(ps + 352, std::array{0x20000007u, 0x10400002u, 0x01000007u, 0x30400008u});
+    std::array<uint32_t, 66> expected{};
+    expected.front() = 0xfeed;
+    expected.back() = 0xbeef;
+    put(dst - 4, expected);
+    auto verify = [&] {
+        std::array<uint8_t, sizeof(expected)> bytes{};
+        engine->read(dst - 4, bytes);
+        if (std::bit_cast<decltype(expected)>(bytes) != expected)
+            throw std::runtime_error("wrong pixel interpolant output");
+    };
+    auto reject = [&](const cpu::Registers& input, std::string_view reason) {
+        try {
+            runtime::agc_pixel(*engine, input);
+        } catch (const std::runtime_error& e) {
+            if (e.what() != reason) throw;
+            verify();
+            return;
+        }
+        throw std::runtime_error("invalid pixel mapping accepted");
+    };
+    auto wrong = args;
+    wrong.rbp += 16;
+    reject(wrong, "invalid_interpolant_frame");
+    put(ps + 80, 33u);
+    reject(args, "invalid_interpolant_semantics");
+    put(ps + 80, 4u);
+    put(gs + 86, uint16_t{4});
+    reject(args, "invalid_interpolant_semantics");
+    put(gs + 86, uint16_t{3});
+    put(ps + 364, 0x00200008u);
+    reject(args, "unsupported_interpolant_f16");
+    put(ps + 364, 0x30400008u);
+    engine->protect_data(stack, 16384, 4);
+    reject(args, "invalid_interpolant_output");
+    engine->protect_data(stack, 16384, 6);
+    for (uint32_t i = 0; i < 32; ++i) {
+        expected[2 * i + 1] = 0x191 + i;
+        expected[2 * i + 2] = i;
+    }
+    put(ps + 80, 0u);
+    if (runtime::agc_pixel(*engine, args)) throw std::runtime_error("zero input mapping failed");
+    verify();
+    put(ps + 80, 4u);
+    expected[2] = 0x200; // matched hardware slot zero and PS default
+    expected[4] = 0x505; // flat
+    expected[6] = 0x420; // custom
+    expected[8] = 0x320; // missing semantic
+    if (runtime::agc_pixel(*engine, args)) throw std::runtime_error("pixel mapping failed");
+    verify();
+}

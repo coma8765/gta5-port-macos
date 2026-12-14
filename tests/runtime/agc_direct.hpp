@@ -65,4 +65,13 @@ inline void test_agc_direct() {
     words[1] = 0xc00c7600;
     words[2] = 0x8c;
     verify();
+    descriptor[2] = up;
+    put(desc, descriptor);
+    other = args;
+    other.rsi = 12;
+    if (runtime::agc_sh_direct(*engine, other) != up)
+        throw std::runtime_error("wrong PS packet address");
+    descriptor[2] += 56;
+    words[2] = 12;
+    verify();
 }

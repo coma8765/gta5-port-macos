@@ -14,7 +14,7 @@ inline void test_agc_prim() {
         engine->read(address, bytes);
         return std::bit_cast<decltype(words)>(bytes);
     };
-    // Publish two distinct geometry shaders and a pixel shader to one slot.
+    // Publish two distinct shaders of each type to one slot.
     constexpr auto slot = gs + 0x2000, code = gs + 0x10000;
     engine->map(code, 16384, 6);
     services::Shader shaders;
@@ -39,7 +39,7 @@ inline void test_agc_prim() {
     auto select = [&](bool first) { return bind.select(engine->memory(), shaders, slot, first); };
     auto reject_slot = [&](bool first) {
         try { select(first); } catch (const std::runtime_error&) { return; }
-        throw std::runtime_error("accepted wrong shader in primitive bind");
+        throw std::runtime_error("accepted wrong shader in register bind");
     };
     create(gs + 0x400, 1);
     reject_slot(true);
@@ -52,6 +52,18 @@ inline void test_agc_prim() {
     if (select(false) != gs + 0x800) throw std::runtime_error("lost CX selection");
     put(gs + 0x800 + 152, 1u);
     reject_slot(false); // Still selected, but the relocated image changed.
+
+    bind = runtime::ShaderBind{1};
+    put(slot, gs + 0xc00);
+    reject_slot(true); // A valid geometry shader cannot start the pixel bind.
+    put(slot, gs + 0x400);
+    if (select(true) != gs + 0x400) throw std::runtime_error("wrong pixel CX shader");
+    create(gs + 0x1000, 1);
+    reject_slot(false); // CX to SH slot swap.
+    put(slot, gs + 0x400);
+    if (select(false) != gs + 0x400) throw std::runtime_error("wrong pixel SH shader");
+    put(slot, gs + 0x1000);
+    reject_slot(false); // SH to interpolation slot swap.
 
     const cpu::Registers args{.rdi = cx, .rsi = uc, .rcx = gs, .r8 = 4};
     put(gs, 0x34333231u);
