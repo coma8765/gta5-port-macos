@@ -192,11 +192,11 @@ with tempfile.TemporaryDirectory() as directory:
         raise RuntimeError("incomplete six-vertex rectangle")
     # The recorded flip does not present anything. The two draws retain the
     # same target bytes despite the relocated scratch synchronization.
-    prefix = (0xc0001200, 9, 0xc004105c, 1, 0, 1, 0, 0)
-    if run(path, frame_prefix=prefix, **six) != rectangle:
+    frame_header = (0xc0001200, 9, 0xc004105c, 1, 0, 1, 0, 0)
+    if run(path, frame_prefix=frame_header, **six) != rectangle:
         raise RuntimeError("frame prefix changed six-vertex replay")
-    run(path, b"unsupported_frame_flip", frame_prefix=prefix[:-1]+(1,), **six)
-    run(path, b"unsupported_sync", frame_prefix=prefix, corrupted=True, **six)
+    run(path, b"unsupported_frame_flip", frame_prefix=frame_header[:-1]+(1,), **six)
+    run(path, b"unsupported_sync", frame_prefix=frame_header, corrupted=True, **six)
     # A later three-vertex draw must ignore the other three records.
     mixed = run(path, **dict(six, counts=(6, 3)))
     if mixed[:4] != row[:4] or mixed[-4:] != bytes((4, 8, 12, 255)):
@@ -235,7 +235,7 @@ with tempfile.TemporaryDirectory() as directory:
     typed = dict(vertex=attribute_program, counts=(6, 6), vs_rsrc1=2, vs_layout=16,
                  views=descriptors(vertex_buffer), payload=attributes())
     rendered = run(path, **typed)
-    if run(path, frame_prefix=prefix, **typed) != rendered:
+    if run(path, frame_prefix=frame_header, **typed) != rendered:
         raise RuntimeError("frame prefix changed typed vertex replay")
     if rendered != rectangle or rendered != run(path, **typed):
         raise RuntimeError("interleaved attributes differ from rectangle or repeat")
@@ -285,4 +285,4 @@ with tempfile.TemporaryDirectory() as directory:
         (output / "rectangle.rgba").write_bytes(rectangle)
         (output / "attributes.ps5s").write_bytes(capture(**typed))
         (output / "attributes.rgba").write_bytes(rendered)
-        (output / "frame.ps5s").write_bytes(capture(frame_prefix=prefix, **typed))
+        (output / "frame.ps5s").write_bytes(capture(frame_prefix=frame_header, **typed))
