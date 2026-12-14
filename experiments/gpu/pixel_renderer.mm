@@ -2,6 +2,7 @@
 #include "pixel_renderer.hpp"
 #include "gpu/shader/pixel.hpp"
 #include "gpu/shader/vertex.hpp"
+#include "gpu/shader/attribute.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -71,7 +72,10 @@ struct PixelRenderer::Resources {
             auto source = emit_pixel(decode_pixel(code));
             if (vertex.empty()) source += control_vertex;
             else {
-                source += emit_vertex(decode_vertex(vertex));
+                // The first opcode selects the decoder. Validate the full
+                // program even when its data extent matches another ABI.
+                if (is_attribute(vertex)) source += emit_attribute(decode_attribute(vertex));
+                else source += emit_vertex(decode_vertex(vertex));
                 candidate.vertex.assign(vertex.begin(), vertex.end());
             }
             candidate.code.assign(code.begin(), code.end());
@@ -127,8 +131,10 @@ int PixelRenderer::draw(std::span<const Word> code, const ImageView& texture,
                         std::span<const Word> vertex, std::span<const uint8_t> vertices) {
     validate_raster(state, target.width, target.height, 0);
     if (vertex.empty() && state.vertex_count != 3) throw Error{"unsupported_draw", 0};
-    const auto bytes = state.vertex_count * VertexFetch::words * sizeof(Word);
-    if (vertices.size() != (vertex.empty() ? 0 : bytes))
+    const bool typed = is_attribute(vertex);
+    const auto record_size = typed ? AttributeProgram::record_bytes : VertexFetch::words * sizeof(Word);
+    const auto bytes = vertex.empty() ? 0 : state.vertex_count * record_size;
+    if ((typed && state.vertex_count != 6) || vertices.size() != bytes)
         throw Error{"invalid_vertex_buffer", 0, 0, vertices.size(), "resource"};
     validate(texture);
     validate(target);
