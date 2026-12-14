@@ -513,6 +513,66 @@ void create_checks() {
         check(send() == 0 && system.mastering_output(i) == i);
         check(start() == 0 && system.voice_playing(handle) && mem.bytes == before_master);
     }
+    // The fixture has no audio bytes. Only checked direct-memory ownership
+    // and the two guest metadata records participate in silent playback.
+    services::DirectMemory direct;
+    constexpr uint64_t page = 16384, add = result, block = result + 96;
+    put(result + 16, 0);
+    put(result + 24, 0);
+    check(!direct.allocate(mem, page, 0, 12, result + 8));
+    check(!direct.map_named(mem, result + 16, page, 2, 0, word(result + 8), 0,
+                            result + 24, [](auto, auto) {}, true));
+    const auto data = word(result + 16) + page - 32;
+    put(add, uint64_t{0x10000001} << 32 | 32);
+    put(add + 8, data);
+    put(add + 16, uint64_t{1} << 32 | 4);
+    put(add + 24, block);
+    put(block, 0);
+    put(block + 8, 32);
+    put(block + 16, 0);
+    put(block + 24, 16); // mono I16
+    put(block + 32, 0);
+    put(event, uint64_t{0x400} << 32 | 2);
+    put(event + 8, uint64_t{0xa5} << 32 | 1);
+    const auto writes = mem.writes;
+    auto add_mono = [&] { return system.sampler_block(mem, 0x1000, add, block, direct); };
+    auto add_stereo = [&] { return system.sampler_block(mem, 0x10ff, add, block, direct); };
+    auto play_mono = [&] { return system.sampler_play(mem, 0x1000, event, 1); };
+    fails("invalid_ngs2_sampler_sequence", play_mono);
+    fails("invalid_ngs2_sampler_sequence", [&] { system.sampler_block(mem, 0x1001, add, block, direct); });
+    fails("ngs2_command_unreadable", [&] { system.sampler_block(mem, 0x1000, UINT64_MAX, block, direct); });
+    put(add + 24, UINT64_MAX);
+    fails("ngs2_command_unreadable", [&] { system.sampler_block(mem, 0x1000, add, UINT64_MAX, direct); });
+    put(add + 24, block);
+    for (unsigned i : {0, 4, 8, 16, 20, 24}) {
+        mem.bytes[add + i] ^= 1;
+        fails(i == 8 ? "invalid_ngs2_sampler_block" : "unsupported_ngs2_voice_command", add_mono);
+        mem.bytes[add + i] ^= 1;
+    }
+    for (unsigned i : {0, 8, 16, 20, 24, 28, 32}) {
+        mem.bytes[block + i] ^= 1;
+        fails("invalid_ngs2_sampler_block", add_mono);
+        mem.bytes[block + i] ^= 1;
+    }
+    put(block + 8, 0);
+    fails("invalid_ngs2_sampler_block", add_mono);
+    put(block + 8, 32);
+    fails("invalid_ngs2_sampler_block", add_stereo);
+    fails("invalid_ngs2_sampler_sequence", play_mono);
+    check(!add_mono());
+    fails("invalid_ngs2_sampler_sequence", add_mono);
+    fails("unsupported_ngs2_voice_count", [&] { system.sampler_play(mem, 0x1000, event, 0); });
+    put(event + 8, 2);
+    fails("unsupported_ngs2_voice_event", play_mono);
+    check(!system.voice_playing(0x1000));
+    put(event + 8, uint64_t{0xa5} << 32 | 1);
+    check(!play_mono() && system.voice_playing(0x1000));
+    fails("invalid_ngs2_sampler_sequence", play_mono);
+    put(block + 16, UINT32_MAX);
+    put(block + 24, 8); // stereo I16
+    check(!add_stereo() && !system.sampler_play(mem, 0x10ff, event, 1));
+    check(system.voice_playing(0x10ff) && mem.writes == writes);
+
     Ngs2 fresh;
     check(!fresh.mastering_output(0) && fresh.mastering_channels(1) == 0 && !fresh.voice_playing(0x4000));
     check(!fresh.voice_destination(0x2000));
