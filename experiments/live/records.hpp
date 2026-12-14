@@ -108,6 +108,9 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
     if (through >= Through::uds_register)
         calls.push_back({Service::uds_register, activate(Through::uds_register, 0x2252720, "tpFJ8LIKvPw#F#G"),
                          bias + 0x16014, sp_uds, 0});
+    // Enter graphics setup only after the parent's checked registration
+    // return. The session rejects quantum changes with multiple runnable contexts.
+    if (through == Through::launch) calls.back().batch_after_return = 4096;
     const auto graphics = bias + 0x2d74320;
     if (through >= Through::graphics_zero)
         calls.push_back({Service::fill, service_base + 2, bias + 0x1a9b8, frame - 920, graphics + 1720, 0, 128});
@@ -337,7 +340,7 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
                              frame + 600, bias + 0x2264030 + 179 * 48, 48});
         if (through >= Through::resource_allocation)
             calls.push_back({Service::allocate, allocation_trap, bias + 0x58dd, frame + 248,
-                             0, 0, 1804320, 0, 4096});
+                             0, 0, 1804320, 0, through == Through::launch ? 16384u : 4096u});
         if (through >= Through::bulk_copy)
             calls.push_back({Service::bulk_copy, user_trap + 10, bias + 0x428e, frame + 536,
                              bias + resource_table + 4, resource_workspace + 32, resource_bytes});
@@ -392,9 +395,6 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
         if (through >= Through::reader_free)
             calls.push_back({Service::deallocate, activate(Through::reader_free, 0x2252698, "tIhsqj0qsFE#D#E"),
                              bias + 0x181c91, frame - 632, first_worker_data + 16 * 16});
-        // Launch has only the parent runnable here. Use the existing pixel
-        // quantum for inflation too, after the checked reader release RET.
-        if (through == Through::launch) calls.back().batch_after_return = 16384;
         if (through >= Through::image_header)
             calls.push_back({Service::fill, service_base + 2, bias + 0x1923ad, frame - 1992,
                              frame - 1843, 0, 3});
