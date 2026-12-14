@@ -20,6 +20,13 @@ inline uint64_t agc_sh_direct(cpu::Engine& engine, const cpu::Registers& args) {
     return append_agc_packet<2, 12>(engine, args.rdi, std::array{0xc00c7600u, uint32_t(args.rsi)});
 }
 
+inline uint64_t agc_pixel_reserve(cpu::Engine& engine, const cpu::Registers& args) {
+    // The nested pixel writer fills the twenty reserved words itself.
+    if (args.rsi != 12 || args.rdx || args.rcx != 20)
+        throw std::runtime_error("unsupported_agc_sh_direct");
+    return append_agc_packet<2, 20>(engine, args.rdi, std::array{0xc0147600u, 12u});
+}
+
 // The non-null form snapshots eight guest words before changing the DCB.
 // Same WriteRegisterRange ABI as above, with no reserved payload.
 inline uint64_t agc_sh_upload(cpu::Engine& engine, const cpu::Registers& args) {
