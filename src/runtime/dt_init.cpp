@@ -737,9 +737,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         case Service::operator_delete:
             if (!run(services::operator_delete_binding, [&](const auto& args) {
-                if (!joining || !joined_worker->payload || args.rdi != joined_worker->payload ||
-                    !heap.owns(args.rdi, 16)) throw std::runtime_error("invalid_worker_delete");
-                heap.free(args.rdi);
+                if (!joining || !joined_worker->payload || args.rdi != joined_worker->payload)
+                    throw std::runtime_error("invalid_worker_delete");
+                heap.retire_callable(args.rdi);
                 joined_worker->payload = 0;
                 return args.rax;
             })) return event;

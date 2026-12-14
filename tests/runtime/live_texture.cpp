@@ -276,6 +276,8 @@ void libc_calls() {
     constexpr uint64_t pc = 0x4000;
     services::Heap heap;
     const auto reserved = heap.malloc(8192);
+    std::array<uint64_t, 16> callables;
+    for (auto& slot : callables) slot = heap.operator_new(16);
     const auto temporary = heap.malloc(32);
     LibcContinuation ranges{0x800000, 0x810000, frame - 4096, frame, temporary};
     cpu::Exit exit{cpu::Reason::service, {.rip = pc + 1, .rsp = frame - 56}, {}, pc};
@@ -291,6 +293,25 @@ void libc_calls() {
         b.decision = loader::BindingDecision::bound;
         return next_libc_call(ranges, heap, b, exit, 0x800123);
     };
+    heap.retire_callable(callables.front());
+    check(!heap.owns(callables.front()), "deleted callable still live");
+    r.rdi = 16;
+    auto allocation = resolve("gQX+4GDQjpM#D#E").value();
+    r.rdi = heap.malloc(allocation.length);
+    r.rdx = 16;
+    check(r.rdi >= temporary && resolve("8zTFvBIAIN8#D#E").value().service == Service::fill,
+          "temporary fill after callable delete");
+    r.rsi = temporary;
+    check(resolve("Q3VBxCXhUHs#D#E").value().service == Service::copy, "temporary copy after delete");
+    check(resolve("tIhsqj0qsFE#D#E").value().service == Service::deallocate, "temporary free after delete");
+    heap.free(r.rdi);
+    r.rsi = 0;
+    for (size_t i = 1; i < callables.size(); ++i) {
+        r.rdi = callables[i];
+        check(heap.owns(r.rdi, 16) && !resolve("8zTFvBIAIN8#D#E") && !resolve("tIhsqj0qsFE#D#E"),
+              "parked callable exposed to libc");
+    }
+    r.rdi = r.rdx = 0;
     check(resolve("88Vv-AzHVj8#D#E").value().service == Service::fmodf, "scalar remainder");
     check(!resolve("88Vv-AzHVj8#D#E", true), "deferred scalar remainder");
     r.rdi = 32;

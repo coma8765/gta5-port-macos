@@ -132,6 +132,13 @@ public:
         return address;
     }
 
+    // The parked callables occupy reserved slots below temporary_begin.
+    // Retire ownership without returning those slots to first-fit malloc.
+    void retire_callable(uint64_t address) {
+        if (!owns(address, 16)) throw std::runtime_error("invalid_worker_delete");
+        live_.erase(address);
+    }
+
     void free(uint64_t address) {
         if (!address) return;
         auto block = live_.extract(address);
