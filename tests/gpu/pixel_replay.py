@@ -80,7 +80,7 @@ def barrier(at):
             0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x320]
 
 
-def capture(sync=True, sampler=0x92, origin=1, source=texture, entry=shader,
+def capture(sync=True, frame_prefix=(), sampler=0x92, origin=1, source=texture, entry=shader,
             pixel=program, late=(), corrupted=False, vertex=None, vs_entry=vertex_shader,
             vs_layout=8, buffer=vertex_buffer, stride=24, records=3, payload=vertices(),
             rebind=(), second_source=first, table_in_target=False, vertex_prefix=0, counts=(3, 3),
@@ -96,6 +96,7 @@ def capture(sync=True, sampler=0x92, origin=1, source=texture, entry=shader,
              0xc0107600, 8, (entry >> 8) & 0xffffffff, entry >> 40, 1, 24,
              source >> 8, 0xc3800000, 0x800fc00f, 0x90000fac, 0, 0, 0, 0,
              sampler, 0, 0, 0]
+    words[:0] = frame_prefix
     if vertex is not None:
         bindings = views if views is not None else [
             buffer & 0xffffffff, (stride << 16) | (buffer >> 32), records, 0x01014fac]
@@ -189,6 +190,13 @@ with tempfile.TemporaryDirectory() as directory:
     row = bytes((60, 32, 16, 255))*32 + bytes((8, 32, 80, 255))*32
     if rectangle != row*64:
         raise RuntimeError("incomplete six-vertex rectangle")
+    # The recorded flip does not present anything. The two draws retain the
+    # same target bytes despite the relocated scratch synchronization.
+    frame_header = (0xc0001200, 9, 0xc004105c, 1, 0, 1, 0, 0)
+    if run(path, frame_prefix=frame_header, **six) != rectangle:
+        raise RuntimeError("frame prefix changed six-vertex replay")
+    run(path, b"unsupported_frame_flip", frame_prefix=frame_header[:-1]+(1,), **six)
+    run(path, b"unsupported_sync", frame_prefix=frame_header, corrupted=True, **six)
     # A later three-vertex draw must ignore the other three records.
     mixed = run(path, **dict(six, counts=(6, 3)))
     if mixed[:4] != row[:4] or mixed[-4:] != bytes((4, 8, 12, 255)):
@@ -227,6 +235,8 @@ with tempfile.TemporaryDirectory() as directory:
     typed = dict(vertex=attribute_program, counts=(6, 6), vs_rsrc1=2, vs_layout=16,
                  views=descriptors(vertex_buffer), payload=attributes())
     rendered = run(path, **typed)
+    if run(path, frame_prefix=frame_header, **typed) != rendered:
+        raise RuntimeError("frame prefix changed typed vertex replay")
     if rendered != rectangle or rendered != run(path, **typed):
         raise RuntimeError("interleaved attributes differ from rectangle or repeat")
     # Changing W alone must shrink the rectangle to the center 32x32.
@@ -275,3 +285,4 @@ with tempfile.TemporaryDirectory() as directory:
         (output / "rectangle.rgba").write_bytes(rectangle)
         (output / "attributes.ps5s").write_bytes(capture(**typed))
         (output / "attributes.rgba").write_bytes(rendered)
+        (output / "frame.ps5s").write_bytes(capture(frame_prefix=frame_header, **typed))

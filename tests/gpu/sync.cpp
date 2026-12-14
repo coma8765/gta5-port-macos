@@ -2,6 +2,7 @@
 #include "runtime/agc_acquire.hpp"
 #include "runtime/agc_compute.hpp"
 #include "runtime/agc_event.hpp"
+#include "runtime/agc_flip.hpp"
 #include "runtime/agc_patch.hpp"
 #include "../runtime/agc_scratch.hpp"
 
@@ -122,6 +123,104 @@ void test_sequence(Address commands, bool surface) {
     check(!state.active() && state.label() == label && state.value() == 1);
 }
 
+// Use the same queue writers as dt_init. The scratch packet sequence starts
+// after the prefix and therefore needs its original guest address.
+std::vector<Word> build_frame(Address commands, Word index, bool surface) {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    constexpr Address desc = 0x40000, page = 16384;
+    const Address base = commands & ~(page - 1);
+    auto engine = cpu::unicorn();
+    engine->map(desc, page, 6);
+    engine->map(base, page, 6);
+    engine->protect_data(base, page, 6);
+    const std::array<Address, 7> dcb{base, base + page, commands};
+    engine->write(desc, std::bit_cast<std::array<uint8_t, sizeof(dcb)>>(dcb));
+    check(agc_reset_queue(*engine, {.rdi = desc, .rsi = 0x3ff, .rdx = 9}) == commands);
+    check(agc_set_flip(*engine, {.rdi = desc, .rsi = 1, .rdx = index, .rcx = 1}) == commands + 8);
+    const auto body = build(commands + 32, surface);
+    const auto end = commands + 32 + body.size() * 4;
+    engine->write(commands + 32, {reinterpret_cast<const uint8_t*>(body.data()), body.size()*4});
+    engine->write(desc + 16, std::bit_cast<std::array<uint8_t, 8>>(end));
+    check(append_agc_packet(*engine, desc, std::array{0xc0012d00u, 6u, 2u}) == end);
+    std::vector<Word> result((end + 12 - commands) / 4);
+    engine->read(commands, {reinterpret_cast<uint8_t*>(result.data()), result.size()*4});
+    return result;
+}
+
+void test_frame(Address commands, bool surface) {
+    const Word index = surface ? 1 : 0;
+    auto words = build_frame(commands, index, surface);
+    CommandReducer queue;
+    reject([&]{ queue.reduce({words, {}}); }, "unsupported_operation", 0);
+    reject([&]{ queue.reduce_ordered({words, {}}, commands); }, "unsupported_operation", 0);
+    Word setup[]{0xc0017600, 8, 42};
+    queue.reduce({setup, {}});
+    const auto frame = queue.reduce_frame({words, {}}, commands);
+    const auto last = words.size() - 3;
+    std::ranges::fill(words, 0);
+    check(frame.reset_state == 9 && frame.flip.offset == 2 && frame.flip.handle == 1);
+    check(frame.flip.buffer == index && frame.flip.mode == 1 && !frame.flip.argument);
+    const auto& first = std::get<CommandEvent>(frame.events.front());
+    check(first.offset == 8 && first.kind == CommandKind::dispatch && !first.get(0x2c08));
+    const auto& draw = std::get<CommandEvent>(frame.events.back());
+    check(draw.offset == last && draw.kind == CommandKind::draw && draw.count == 6);
+    const auto& nop = std::get<SyncEvent>(frame.events.at(surface ? 3 : 4));
+    check(nop.offset == (surface ? 17 : 19));
+    check(nop.address == ((commands + nop.offset * 4 + 11) & ~Address{7}));
+    Word next[]{0xc0012d00, 3, 2};
+    check(!queue.reduce({next, {}}).front().get(0x2c08));
+}
+
+void test_frame_rejections() {
+    constexpr Address commands = 0x123400010000;
+    CommandReducer queue;
+    Word setup[]{0xc0017600, 8, 42};
+    queue.reduce({setup, {}});
+    const std::vector<Word> valid{
+        0xc0001200, 15, 0xc004105c, 1, 0, 1, 0, 0,
+        0xc0017600, 9, 7, 0xc0012d00, 6, 2
+    };
+    auto words = valid;
+    auto run = [&]{ queue.reduce_frame({words, {}}, commands); };
+    for (std::size_t i = 0; i < 8; ++i) {
+        words[i] = i == 1 ? 16 : i == 4 ? 2 : words[i] ^ 1;
+        reject(run, i < 2 ? "unsupported_frame_reset" : "unsupported_frame_flip", i < 2 ? 0 : 2);
+        words[i] = valid[i];
+    }
+    words.resize(8);
+    reject(run, "missing_frame_body", 8);
+    words.resize(7);
+    reject(run, "truncated_packet", 2);
+    words.resize(2);
+    reject(run, "unsupported_frame_flip", 2);
+    words.clear();
+    reject(run, "unsupported_frame_reset", 0);
+    words = valid;
+    words.insert(words.end(), valid.begin(), valid.begin() + 2);
+    reject(run, "unsupported_operation", valid.size());
+    words = valid;
+    words.insert(words.end(), valid.begin() + 2, valid.begin() + 8);
+    reject(run, "unsupported_operation", valid.size());
+
+    // A register table overlapping only the prefix still aliases the DCB.
+    words = valid;
+    words.insert(words.end(), {0xc0036300, Word(commands), Word(commands >> 32), 0x80000000, 1});
+    std::array<uint8_t, 8> table{};
+    Snapshot snapshots[]{{commands, table}};
+    reject([&]{ queue.reduce_frame({words, snapshots}, commands); }, "sync_table_alias", valid.size());
+    Word draw[]{0xc0012d00, 3, 2};
+    auto previous = queue.reduce({draw, {}}).front();
+    check(previous.require(0x2c08) == 42 && !previous.get(0x2c09));
+    CommandReducer restricted([](Word reg){ return reg != 0x2c09; });
+    reject([&]{ restricted.reduce_frame({valid, {}}, commands); }, "unsupported_register", 8);
+    const auto frame = queue.reduce_frame({valid, {}}, commands);
+    check(std::get<CommandEvent>(frame.events.front()).require(0x2c09) == 7);
+    auto current = queue.reduce({draw, {}}).front();
+    check(!current.get(0x2c08) && current.require(0x2c09) == 7);
+    check(previous.require(0x2c08) == 42);
+}
+
 void test_rejections() {
     constexpr Address commands = 0x123400010000;
     auto words = build(commands, false);
@@ -183,6 +282,9 @@ void test_rejections() {
 }
 
 int main() try {
+    test_frame(0x123400010000, false);
+    test_frame(0x1234000100a4, true);
+    test_frame_rejections();
     test_rejections();
     test_sequence(0x123400010000, false);
     test_sequence(0x1234000100c4, true);
