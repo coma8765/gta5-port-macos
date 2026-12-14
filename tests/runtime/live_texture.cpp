@@ -10,6 +10,7 @@
 #include "agc_direct.hpp"
 #include "agc_payload.hpp"
 #include "agc_event.hpp"
+#include "agc_acquire.hpp"
 #include "agc_scratch.hpp"
 #include "agc_relocate.hpp"
 #include "agc_patch.hpp"
@@ -1588,6 +1589,7 @@ int main(int argc, char** argv) try {
     test_agc_direct();
     test_agc_payload();
     test_agc_event();
+    test_agc_acquire();
     test_agc_scratch();
     test_agc_relocate();
     test_agc_patch();
