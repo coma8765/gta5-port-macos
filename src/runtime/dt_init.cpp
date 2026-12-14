@@ -1,5 +1,6 @@
 #include "runtime/session.hpp"
 #include "runtime/agc_flip.hpp"
+#include "runtime/agc_indirect.hpp"
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
 #include "runtime/shader_upload.hpp"
@@ -92,7 +93,9 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
             bytes[bytes.size()-4], bytes[bytes.size()-3], bytes[bytes.size()-2], bytes.back()});
     };
     auto plt = ret + displacement(call);
-    if (queue && queue->service == Service::set_flip) thunk = queue->options;
+    if (queue && (queue->service == Service::set_flip ||
+                  (queue->service >= Service::cx_indirect && queue->service <= Service::sh_add)))
+        thunk = queue->options;
     if (queue && queue->service == Service::reset_queue) {
         // CALL -> set operation and jump -> load the session state and jump -> PLT.
         const auto load = queue->length;
@@ -350,6 +353,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::optional<uint64_t> cpu_physical;
     auto lookup = main.launch_calls.begin();
     auto frame_site = main.frame_calls.begin();
+    uint64_t packet{}, table{}, pair_count{};
     auto sample = main.sample_upload.begin();
     uint64_t sample_address{}, sample_size{};
     unsigned sample_index{};
@@ -1299,6 +1303,51 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return system_status.language(engine.memory(), args.rdi, args.rsi);
             })) return event;
             break;
+        case Service::cx_indirect:
+        case Service::cx_address:
+        case Service::cx_copy:
+        case Service::cx_add:
+        case Service::sh_indirect:
+        case Service::sh_address:
+        case Service::sh_copy:
+        case Service::sh_add: {
+            if (!frame_step || !agc.initialized() || stack_word(engine, call.rsp + 64) != call.length)
+                throw std::runtime_error("invalid_register_caller");
+            const bool cx = call.service <= Service::cx_add;
+            const auto dcb = call.output;
+            if (call.service == Service::cx_indirect || call.service == Service::sh_indirect) {
+                if (!run(cx ? cx_indirect_binding : sh_indirect_binding, [&](const auto& args) {
+                    if (args.rdi != dcb || args.rsi != 8 || args.rdx)
+                        throw std::runtime_error("invalid_register_placeholder");
+                    packet = cx ? agc_cx_indirect(engine, args) : agc_sh_indirect(engine, args);
+                    return packet;
+                })) return event;
+            } else if (call.service == Service::cx_address || call.service == Service::sh_address) {
+                if (!run(cx ? cx_address_binding : sh_address_binding, [&](const auto& args) {
+                    table = stack_word(engine, dcb + 24);
+                    const auto end = stack_word(engine, dcb + 8);
+                    if (args.rdi != packet || args.rsi != table || table < packet + 20 ||
+                        table > end || end - table != (cx ? 4096 : 8192) || !engine.gpu_readable(table, 4096))
+                        throw std::runtime_error("invalid_register_table");
+                    return cx ? agc_cx_address(engine, args) : agc_sh_address(engine, args);
+                })) return event;
+            } else if (call.service == Service::cx_copy || call.service == Service::sh_copy) {
+                if (!run(services::memcpy_binding, [&](const auto& args) {
+                    const auto shader = stack_word(engine, call.source);
+                    if (!shader || shader > UINT64_MAX - 0x60) throw std::runtime_error("invalid_register_shader");
+                    pair_count = (stack_word(engine, shader + 0x58) >> (cx ? 24 : 32)) & 255;
+                    if (!pair_count || args.rdi != table || args.rdx != pair_count * 8 ||
+                        args.rsi != stack_word(engine, shader + (cx ? 0x18 : 0x20)))
+                        throw std::runtime_error("invalid_register_copy");
+                    return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+                })) return event;
+            } else if (!run(cx ? cx_add_binding : sh_add_binding, [&](const auto& args) {
+                if (args.rdi != packet || args.rsi != pair_count)
+                    throw std::runtime_error("invalid_register_count");
+                return cx ? agc_cx_add(engine, args) : agc_sh_add(engine, args);
+            })) return event;
+            break;
+        }
         case Service::reset_queue:
             if (!frame_step || !run(reset_queue_binding, [&](const auto& args) {
                 std::array<uint8_t, 4> state{};
