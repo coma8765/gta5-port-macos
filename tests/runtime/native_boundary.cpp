@@ -54,7 +54,7 @@ enum class Mode {
     constructors, wrong_target, constructor_budget, main_fills, wrong_fill,
     intent, null_intent, intent_budget, bad_reserved, wrong_intent_site,
     video, bad_video, wrong_video_site, video_budget,
-    user, bad_priority, wrong_user_site, user_budget,
+    user, bad_priority, wrong_user_site, user_budget, terminal_fill,
     pad, wrong_pad_site, wrong_user_output, protected_output, bad_pad_config, pad_budget,
     pad_info, wrong_info_output, protected_info, info_budget,
     copy, wrong_copy_source, wrong_copy_length, protected_copy,
@@ -2288,7 +2288,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
                      mode == Mode::wrong_user_output || mode == Mode::protected_output ||
                      mode == Mode::bad_pad_config || mode == Mode::pad_budget;
     const bool user = pad || mode == Mode::user || mode == Mode::bad_priority ||
-                      mode == Mode::wrong_user_site || mode == Mode::user_budget;
+                      mode == Mode::wrong_user_site || mode == Mode::user_budget || mode == Mode::terminal_fill;
     const bool video = user || mode == Mode::video || mode == Mode::bad_video ||
                        mode == Mode::wrong_video_site || mode == Mode::video_budget;
     const bool intent = video || mode == Mode::intent || mode == Mode::null_intent ||
@@ -2589,6 +2589,12 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
         engine->write(user_pc + 1, std::array<uint8_t, 1>{0xc3});
         startup.main_call->user_service = UserServiceCall{user_pc, 0x8021b5, 0x7ffeff88};
         if (mode == Mode::wrong_user_site) ++startup.main_call->user_service->return_pc;
+        if (mode == Mode::terminal_fill) {
+            auto& ranges = startup.main_call->continuation.emplace(
+                LibcContinuation{0x802000, 0x803000, 0x7ffee000, 0x7fff0000, direct::recycled});
+            ranges.stack_fill_run = PlatformCall{Service::fill_run, fill_pc, 0x8021f5, 0x7ffeff88,
+                                                0x7ffeff90, 7, 8, 8};
+        }
     }
     if (pad) {
         for (auto pc : {pad_init_pc, initial_user_pc, pad_open_pc})
@@ -2721,6 +2727,14 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
                 result.allocation == direct::replacement && result.reason == "service_boundary" &&
                 result.exit.trap_pc == fill_pc && result.return_pc == 0x804ab5,
                 "expected checked release, resumed malloc, fresh realloc and unsupported fill");
+        return result.dispatches;
+    }
+    if (mode == Mode::terminal_fill) {
+        require(result.exit.reason == cpu::Reason::stopped && result.reason == "main_returned" &&
+                result.exit.state.rip == 0x80203f && result.exit.state.rsp == 0x7ffeffa0 &&
+                result.main_services == 7 && result.continued_libc_calls == 1 &&
+                !result.extra_fills && !result.verified_releases && word(0x7ffeff90) == 0x0707070707070707,
+                "continued fill did not preserve main return or exact service counts");
         return result.dispatches;
     }
     require(!result.verified_releases && !result.continued_libc_calls, "unexpected continuation");
@@ -3201,6 +3215,10 @@ int main(int argc, char** argv) try {
         check(bad, Mode::bad_priority);
         const auto at_call = check(bytes, Mode::wrong_user_site);
         check(bytes, Mode::user_budget, {.max_dispatches = at_call});
+        auto terminal = bytes;
+        terminal.at(0x11b5) = 0xeb; // Jump from the user service return to terminal_fill.
+        terminal.at(0x11b6) = 0x1e0 - 0x1b7;
+        check(terminal, Mode::terminal_fill);
         check(bytes, Mode::user);
         return 0;
     }
