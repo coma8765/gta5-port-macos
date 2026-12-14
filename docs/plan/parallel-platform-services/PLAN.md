@@ -4,6 +4,8 @@ The goal is to cover every imported function with an explicit policy, develop se
 
 ## Automatic launch after #54
 
+**Review verification for #58 and #71.** Release passed 99/99 on `2fd2bd8` and 100/100 on `1c29be2` in separate clones, running the suites sequentially with the pinned decoder. Each included eight private preparation checks. Generated cases cover the minimum-normal FMA status, cancellation before PCM output, final-dispatch decoder entry, and on #71, missing worker cleanup and temporary allocation after callable deletion. These checks establish runtime behavior through the worker boundary. The next gameplay milestone remains a guest GPU submission.
+
 The baseline on master `d5a9094` reached the deadline at 39,080 dispatches after one verified upload. Sampling every eighth dispatch attributed approximately 1.52 seconds to resource preparation, 1.16 seconds to forward copies and 0.32 seconds to repeated-byte fills. A dispatch may include instructions from several loops, so these are approximate costs.
 
 [Runtime #55](https://github.com/coma8765/gta5-port-macos/pull/55) continues in the same session only after the texture contents, release and guest return have been checked. Each new slice discards unused time and dispatches. Automatic Launch permits at most eight slices of five seconds and 65,536 dispatches each. Diagnostic modes keep their single budget. No timeout, rejected upload or unrecognized call renews a slice.
