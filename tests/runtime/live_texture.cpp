@@ -428,6 +428,9 @@ void standalone_mapping(uint64_t variant) {
                          engine->protect_data(address, data.size(), 6);
                      });
     upload.returned(*engine, map, 0, 0);
+    MappedBuffers buffers;
+    if (variant == 2) buffers.record(upload.mapped_buffer(), upload.extent());
+    else check(!upload.mapped_buffer(), "surface accepted as buffer");
     const auto& reg = *layout.registration;
     if (variant != 2) {
         check(!select(reg.limit, {.rdi = reg.limit.output}), "standalone skipped owner");
@@ -439,20 +442,22 @@ void standalone_mapping(uint64_t variant) {
     check(!select(reg.view_limit, {.rdi = reg.view_limit.output}), "skipped view owner");
     upload.returned(*engine, select(reg.view_owner, {.rdi = reg.view_owner.output}).value(), 0, 0);
     auto limit = select(reg.view_limit, {.rdi = reg.view_limit.output}).value();
-    BufferViews views;
-    if (variant == 2) views.record(upload.buffer_view(), upload.extent());
-    else check(!upload.buffer_view(), "surface accepted as buffer");
     upload.returned(*engine, limit, 0, 0);
     if (variant == 2) {
         const PlatformCall site{Service::copy, 0x4040, 0x800020, frame - 120, 0, 0, 65536};
         const auto src = heap.malloc(32);
         cpu::Exit copy{cpu::Reason::service, {.rip = site.trap_pc + 1, .rsp = site.rsp,
             .rdi = services::DirectMemory::base, .rsi = src, .rdx = 16, .rbp = site.rsp + 40}, {}, site.trap_pc};
-        auto accepts = [&] { return views.copy(site, copy, heap, *engine); };
+        auto accepts = [&] { return buffers.copy(site, copy, heap, direct, *engine); };
         check(!accepts(), "missing saved buffer arguments");
         engine->write(copy.state.rbp - 20, std::bit_cast<std::array<uint8_t, 4>>(16u));
         engine->write(copy.state.rbp - 16, std::bit_cast<std::array<uint8_t, 8>>(src));
-        check(accepts().value().length == 16, "registered buffer copy");
+        check(!MappedBuffers{}.copy(site, copy, heap, direct, *engine), "queries alone authorized buffer");
+        check(!buffers.copy(site, copy, heap, services::DirectMemory{}, *engine), "missing direct mapping");
+        MappedBuffers wrong;
+        wrong.record(copy.state.rdi, 32768);
+        check(!wrong.copy(site, copy, heap, direct, *engine), "mismatched mapping extent");
+        check(accepts().value().length == 16, "mapped buffer copy");
         ++copy.state.rdi;
         check(!accepts(), "interior buffer destination");
         --copy.state.rdi;

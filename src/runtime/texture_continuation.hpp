@@ -6,16 +6,18 @@
 #include <stop_token>
 
 namespace ps5::runtime {
-class BufferViews {
+class MappedBuffers {
     std::map<uint64_t, uint64_t> buffers;
 public:
     void record(uint64_t base, uint64_t size) { buffers.emplace(base, size); }
 
     std::optional<PlatformCall> copy(PlatformCall site, const cpu::Exit& exit,
-                                     const services::Heap& heap, cpu::Engine& engine) const {
+                                     const services::Heap& heap, const services::DirectMemory& direct,
+                                     cpu::Engine& engine) const {
         const auto& r = exit.state;
         const auto it = buffers.find(r.rdi);
-        if (it == buffers.end() || site.service != Service::copy || exit.reason != cpu::Reason::service ||
+        if (it == buffers.end() || !direct.mapped(r.rdi, it->second) ||
+            site.service != Service::copy || exit.reason != cpu::Reason::service ||
             exit.trap_pc != site.trap_pc || r.rip != site.trap_pc + 1 || r.rsp != site.rsp ||
             r.rbp != r.rsp + 40 || !r.rdx || r.rdx > site.length || r.rdx > it->second ||
             !heap.contains(r.rsi, r.rdx) || !engine.gpu_readable(r.rdi, r.rdx)) return {};
@@ -153,11 +155,11 @@ public:
         return *pinned;
     }
 
-    // Only a registered buffer view can be the target of a later buffer
-    // update. Exclude shader, texture and render surface allocations.
+    // Only the fixed buffer mapping is eligible for updates. Driver queries
+    // neither register a descriptor nor authorize a new destination.
     uint64_t extent() const { return size; }
-    uint64_t buffer_view() const {
-        return step == Step::view_limit && pinned->buffer_only() ? destination : 0;
+    uint64_t mapped_buffer() const {
+        return step == Step::view_owner && pinned->buffer_only() ? destination : 0;
     }
 
     bool awaiting_view() const { return step == Step::view_owner; }

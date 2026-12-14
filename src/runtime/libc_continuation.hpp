@@ -26,8 +26,8 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
     if (exit.reason != cpu::Reason::service || !pc || r.rip != pc + 1 ||
         r.rsp < ranges.stack_begin || r.rsp >= ranges.stack_end || (r.rsp & 15) != 8)
         return std::nullopt;
-    // Only BufferViews can authorize the buffer update, including while
-    // descriptor setup allows ordinary libc calls between registrations.
+    // Only MappedBuffers can authorize the buffer update, including while
+    // the guest makes ordinary libc calls between driver queries.
     if (ranges.buffer_copy && ret == ranges.buffer_copy->return_pc) return std::nullopt;
     // The same decoder runs directly and under a nested caller. Only
     // permit the profiled stack depth and keep its table frame-relative.

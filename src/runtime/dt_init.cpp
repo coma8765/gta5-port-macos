@@ -328,7 +328,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::array<uint8_t, 64> formatted{};
     size_t formatted_length{};
     TextureUpload upload;
-    BufferViews views;
+    MappedBuffers buffers;
     ShaderUpload shader_upload;
     unsigned texture_releases{};
     const TextureSites* sites = main.texture ? &*main.texture : nullptr;
@@ -460,7 +460,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 next = upload.dispatch(*sites, engine, heap, direct_memory,
                                        last_allocation.value_or(0), allocation_size, event.exit, ret, cancel, deadline);
             } else if (const auto& copy = main.continuation->buffer_copy; copy && ret == copy->return_pc) {
-                next = views.copy(*copy, event.exit, heap, engine);
+                next = buffers.copy(*copy, event.exit, heap, direct_memory, engine);
             } else if (sampler != main.sampler_setup.end() && ret == sampler->return_pc) {
                 const auto& r = event.exit.state;
                 if (sampler_index >= services::Ngs2::sampler_voices || r.rsp > sampler->rsp) return event;
@@ -1185,8 +1185,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             ++shader_calls;
             if (call.service == Service::shader) ++pixel_shaders;
         } else if (texture) {
-            if (const auto address = upload.buffer_view()) views.record(address, upload.extent());
             upload.returned(engine, call, last_allocation.value_or(0), allocation_size);
+            if (call.service == Service::direct_map && upload.mapped_buffer())
+                buffers.record(upload.mapped_buffer(), upload.extent());
             ++texture_calls;
             if (call.service == Service::copy) {
                 ++texture_rows;
