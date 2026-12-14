@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_queue.hpp"
+#include <cstring>
 
 namespace ps5::runtime {
 // https://github.com/StonedModder/ps5-3.20_libs/blob/main/libSceAgc.c#L1437
@@ -17,5 +18,19 @@ inline uint64_t agc_sh_direct(cpu::Engine& engine, const cpu::Registers& args) {
     if ((args.rsi != 0x8c && args.rsi != 12) || args.rdx || args.rcx != 12)
         throw std::runtime_error("unsupported_agc_sh_direct");
     return append_agc_packet<2, 12>(engine, args.rdi, std::array{0xc00c7600u, uint32_t(args.rsi)});
+}
+
+// The non-null form snapshots eight guest words before changing the DCB.
+// Same WriteRegisterRange ABI as above, with no reserved payload.
+inline uint64_t agc_sh_upload(cpu::Engine& engine, const cpu::Registers& args) {
+    std::array<uint8_t, 32> payload{};
+    if (args.rsi != 0x240 || args.rcx != 8 || args.rsp % 16 != 8 ||
+        args.rsp > UINT64_MAX - 136 - payload.size() || args.rdx != args.rsp + 136)
+        throw std::runtime_error("unsupported_agc_sh_upload");
+    if (engine.memory().read(args.rdx, payload) != cpu::CopyResult::ok)
+        throw std::runtime_error("unreadable_agc_sh_upload");
+    std::array<uint32_t, 10> packet{0xc0087600, 0x240};
+    std::memcpy(packet.data() + 2, payload.data(), payload.size());
+    return append_agc_packet(engine, args.rdi, packet);
 }
 }

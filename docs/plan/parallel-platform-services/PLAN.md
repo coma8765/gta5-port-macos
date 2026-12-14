@@ -86,6 +86,8 @@ Four application-backed transfers and three AGC event packets returned. The gues
 
 The label and global acquire calls returned, followed by ten viewport register pairs and a second synchronization sequence. The guest registered all 62 embedded programs and continued when optional driver resource registration was unavailable. The next private stop was a 256-bit VMOVUPD load at 105,138 dispatches. All 16 targeted tests and 14 controls passed. GPU submission remains unobserved.
 
+With the packed move fix from #104, the guest recorded a direct shader data upload, six shader register runs and a compute dispatch in its command buffer. Two qualified launches reached the next one-pair context copy at 105,504 dispatches with the source unchanged. The combined Release suite passed 100/100. This verifies command recording only. No GPU submission, compute execution or frame was observed.
+
 [Graphics #79](https://github.com/coma8765/gta5-port-macos/pull/79) verifies the single-DCB import and its callers in the pinned image. A valid capture requires a live call, intact stack and import slot, and a bounded GPU-readable command range. Generated regressions cover capture and rejection. The static import alone gives no evidence of rendering. Do not treat the synthetic 32×32 display harness as a decoder for tiled guest buffers.
 
 ## Automatic launch on the integrated platform

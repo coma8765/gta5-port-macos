@@ -3,6 +3,8 @@
 #include "services/random.hpp"
 #include "runtime/agc_flip.hpp"
 #include "runtime/agc_event.hpp"
+#include "runtime/agc_compute.hpp"
+#include "runtime/agc_compute_guard.hpp"
 #include "runtime/agc_viewport.hpp"
 #include "runtime/agc_acquire.hpp"
 #include "runtime/agc_scratch.hpp"
@@ -109,12 +111,21 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
             bytes[bytes.size()-4], bytes[bytes.size()-3], bytes[bytes.size()-2], bytes.back()});
     };
     auto plt = ret + displacement(call);
-    if (queue && (queue->service == Service::register_owner || queue->service == Service::set_flip || queue->service == Service::sh_direct ||
+    if (queue && (queue->service == Service::sh_upload || queue->service == Service::compute_list ||
+                  queue->service == Service::register_owner || queue->service == Service::set_flip || queue->service == Service::sh_direct ||
                   queue->service == Service::pixel_direct || queue->service == Service::event_write ||
                   queue->service == Service::acquire || queue->service == Service::scratch || queue->service == Service::scratch_patch ||
                   (queue->service >= Service::cx_indirect && queue->service <= Service::uc_add)))
         thunk = queue->options;
-    if (queue && queue->service == Service::reset_queue) {
+    if (queue && queue->service == Service::compute_dispatch) {
+        // The guest wrapper dispatches only when the shader modifier enables it.
+        if (plt != queue->options || plt < init.text_begin || plt > init.text_end - 10) return false;
+        std::array<uint8_t, 10> branch{};
+        engine.read(plt, branch);
+        constexpr std::array<uint8_t, 6> enabled{0x41, 0xf6, 0xc0, 1, 0x0f, 0x85};
+        if (!std::ranges::equal(enabled, std::span(branch).first<6>())) return false;
+        plt += 10 + displacement(branch);
+    } else if (queue && queue->service == Service::reset_queue) {
         // CALL -> set operation and jump -> load the session state and jump -> PLT.
         const auto load = queue->length;
         if (plt != queue->options || plt < init.text_begin || plt > init.text_end - 10 ||
@@ -409,6 +420,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     bool global_pending = false;
     AcquireBuffer acquire_buffer;
     PatchOp next_patch = PatchOp::payload;
+    Service compute_next = Service::sh_upload;
+    uint32_t compute_records{};
+    uint64_t compute_parent{}, compute_cursor{};
     uint64_t direct_packet{};
     uint32_t direct_offset{};
     ShaderBind primitive_bind{2}, pixel_bind{1};
@@ -732,6 +746,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             pending_boundary = true;
         }
         const auto& call = next ? *next : *site++;
+        if (compute_next != Service::sh_upload && compute_next != call.service) return event;
 
         if (!returned_user_service) throw std::runtime_error("invalid_platform_setup");
         auto run = [&](auto matches, auto invoke) {
@@ -1530,6 +1545,60 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return enter ? update_guard.acquire(engine.memory(), args.rdi)
                              : update_guard.release(engine.memory(), args.rdi);
             })) return event;
+            break;
+        }
+        case Service::sh_upload:
+        case Service::compute_list:
+        case Service::compute_dispatch: {
+            const bool upload_data = call.service == Service::sh_upload;
+            const bool list = call.service == Service::compute_list;
+            const auto binding = upload_data ? sh_direct_binding : list ? compute_list_binding : compute_dispatch_binding;
+            if (!update_active || !run(binding, [&](const auto& args) {
+                const auto frame = call.rsp + (upload_data ? 0xe8 : 0xc8);
+                const auto parent = stack_word(engine, frame + 8);
+                if (!agc.initialized() || compute_next != call.service || args.rdi != command_buffer ||
+                    args.rdi != call.output || main.embedded_shaders.size() < 2 || embedded != main.embedded_shaders.end() ||
+                    stack_word(engine, frame - 0xa8) != args.rdi || stack_word(engine, frame) != frame + 0x70 ||
+                    (parent != call.source && parent != call.length) || stack_word(engine, frame + 0x78) != call.parent_return)
+                    throw std::runtime_error("invalid_compute_caller");
+                if (!valid_compute_buffer(engine, command_buffer, command_base, compute_cursor) ||
+                    (!upload_data && parent != compute_parent))
+                    throw std::runtime_error("invalid_compute_buffer");
+                const auto& program = main.embedded_shaders[1];
+                const auto header = stack_word(engine, program.output);
+                const auto* shader = shaders.verified(engine.memory(), header);
+                if (header != program.source || !shader || shader->type)
+                    throw std::runtime_error("invalid_compute_shader");
+                // The zero-stride caller builds a 16-byte element view. Its
+                // descriptor holds the dispatch count, not the surface pointer.
+                const auto descriptor = stack_word(engine, frame - 0x60);
+                const auto records = uint32_t(stack_word(engine, frame - 0x58));
+                const auto surface = stack_word(engine, frame - 0xb8);
+                if (upload_data) {
+                    if (!call.callers || args.rbp != call.callers->rbp || stack_word(engine, args.rbp) != frame ||
+                        stack_word(engine, args.rbp + 8) != call.callers->resume ||
+                        args.r8 != args.rdx || args.r9 != args.rcx || !records ||
+                        (descriptor & 0xffffffffffffull) != surface || ((descriptor >> 48) & 0x3fff) != 16 ||
+                        !engine.gpu_readable(surface, uint64_t(records) * 16))
+                        throw std::runtime_error("invalid_compute_descriptor");
+                    compute_parent = parent;
+                    compute_records = records;
+                    return agc_sh_upload(engine, args);
+                }
+                if (args.rbp != frame || records != compute_records)
+                    throw std::runtime_error("invalid_compute_frame");
+                if (list) {
+                    if (args.rsi != stack_word(engine, header + 32) || args.rdx != ((stack_word(engine, header + 88) >> 32) & 255))
+                        throw std::runtime_error("invalid_compute_registers");
+                    return agc_compute_list(engine, args);
+                }
+                if (args.rsi != records || !valid_compute_modifier(engine, header, args.r8))
+                    throw std::runtime_error("invalid_compute_groups");
+                return agc_compute_dispatch(engine, args);
+            })) return event;
+            // Both writers return the address of the just-published packet.
+            compute_cursor = upload_data ? event.exit.state.rax + 40 : list ? event.exit.state.rax + 88 : 0;
+            compute_next = upload_data ? Service::compute_list : list ? Service::compute_dispatch : Service::sh_upload;
             break;
         }
         case Service::sh_direct:

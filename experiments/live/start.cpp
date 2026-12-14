@@ -601,6 +601,20 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 owner_site.callers = PlatformCall::Callers{owner_sp + 56, owner_sp + 72,
                                                                            image.bias + 0x39fb7, image.bias + 0x3d918};
                                 updates.push_back(owner_site);
+                                const auto sh_sp = main_sp - 0xd18;
+                                auto compute = [&](Service op, uint64_t trap, uint64_t ret, uint64_t thunk) {
+                                    PlatformCall site{op, trap, image.bias + ret, sh_sp + (op == Service::sh_upload ? 0 : 32),
+                                                      dcb, image.bias + 0x404f1, image.bias + 0x405a4, image.bias + thunk};
+                                    site.parent_return = image.bias + 0x3e4ed;
+                                    updates.push_back(site);
+                                };
+                                compute(Service::sh_upload, user_trap + 180, 0x22db2, 0x23010);
+                                updates.back().callers = PlatformCall::Callers{sh_sp + 24, sh_sp + 0xe8,
+                                                                              image.bias + 0x3b37a, 0};
+                                compute(Service::compute_list, activate(Through::launch, 0x2252ea0, "UZbQjYAwwXM#B#C"),
+                                        0x3b3fc, 0x23030);
+                                compute(Service::compute_dispatch, activate(Through::launch, 0x22530c0, "k3GhuSNmBLU#B#C"),
+                                        0x3b41e, 0x22f70);
                                 const SyncSites sync_sites(image.bias, dcb, activate);
                                 const auto event_sp = main_sp - 0x558;
                                 sync_sites.append(updates, event_sp, event_sp + 0xf8, 0x1cffe, 0x261efd);
