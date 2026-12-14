@@ -1,5 +1,6 @@
 #pragma once
 #include "modes.hpp"
+#include "runtime/agc_submit.hpp"
 #include "runtime/agc_flip.hpp"
 #include "runtime/agc_indirect.hpp"
 #include "ps5/loader.hpp"
@@ -187,6 +188,8 @@ inline constexpr std::array adapters{
             user_trap + 124, services::memcmp_binding},
     Adapter{Through::launch, "libc", services::qsort_nid,
             user_trap + 126, services::qsort_binding},
+    Adapter{Through::launch, "libSceAgcDriver", submit_dcb_nid,
+            user_trap + 148, submit_dcb_binding},
     Adapter{Through::launch, "libc", services::ldexp_nid,
             user_trap + 128, services::ldexp_binding},
     Adapter{Through::launch, "libc", services::log_nid,

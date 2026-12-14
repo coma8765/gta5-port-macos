@@ -1,4 +1,5 @@
 #include "records.hpp"
+#include "dcb.hpp"
 #include "runtime/agc_flip.hpp"
 #include "agc_indirect.hpp"
 #include "runtime/libc_continuation.hpp"
@@ -24,6 +25,125 @@ constexpr uint64_t frame = 0x100000;
 
 void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+void dcb_profile() {
+    auto engine = cpu::unicorn();
+    constexpr uint64_t bias = 0x400000;
+    engine->map(bias + 0x1d000, 0x1000, 1);
+    engine->map(bias + 0x22000, 0x1000, 1);
+    engine->map(bias + 0x26f000, 0x1000, 1);
+    auto rel32 = [&](uint64_t end, uint64_t target) {
+        engine->write(bias + end - 4, std::bit_cast<std::array<uint8_t, 4>>(uint32_t(target - end)));
+    };
+    auto call = [&](uint64_t pc, uint64_t target) {
+        engine->write(bias + pc, std::array<uint8_t, 1>{0xe8});
+        rel32(pc + 5, target);
+    };
+    call(0x1d27b, 0x1db70);
+    call(0x1db9e, 0x22670);
+    call(0x226ba, 0x26fa50);
+    engine->write(bias + 0x26fa50, std::array<uint8_t, 2>{0xff, 0x25});
+    rel32(0x26fa56, 0x2252a10);
+    check(verify_dcb_chain(*engine, bias), "generated DCB call chain");
+    constexpr uint64_t submit = 0x700000, slot = bias + 0x2252a10;
+    auto bound = [&] { return verify_dcb_slot(engine->memory(), bias, submit); };
+    check(!bound(), "accepted unmapped DCB slot");
+    engine->map(slot & ~uint64_t{4095}, 4096, 6);
+    engine->write(slot, std::bit_cast<std::array<uint8_t, 8>>(submit));
+    check(bound(), "generated DCB slot");
+    check(engine->memory().write(slot, std::bit_cast<std::array<uint8_t, 8>>(submit + 2)) ==
+              cpu::CopyResult::ok && !bound(), "accepted changed DCB slot");
+    check(!verify_dcb_chain(*engine, bias * 2) && !verify_dcb_chain(*engine, UINT64_MAX),
+          "unmapped or wrapped DCB chain");
+    for (auto pc : {0x1d27b, 0x1db9e, 0x226ba}) {
+        engine->write(bias + pc, std::array<uint8_t, 1>{0xe9});
+        check(!verify_dcb_chain(*engine, bias), "accepted jump instead of DCB call");
+        engine->write(bias + pc, std::array<uint8_t, 1>{0xe8});
+    }
+    rel32(0x26fa56, 0x2252a18);
+    check(!verify_dcb_chain(*engine, bias), "accepted different DCB slot");
+    rel32(0x26fa56, 0x2252a10);
+    call(0x1db9e, 0x22671);
+    check(!verify_dcb_chain(*engine, bias), "accepted interior DCB wrapper");
+
+    engine->map(frame, 4096, 6);
+    constexpr uint64_t sp = frame + 8, end = sp + 0x68;
+    cpu::Registers r{.rsp = sp, .rdi = sp + 8, .rsi = 0x200004, .rdx = 1, .rbp = sp + 0x28};
+    auto put = [&](unsigned offset, uint64_t value) {
+        engine->write(sp + offset, std::bit_cast<std::array<uint8_t, 8>>(value));
+    };
+    auto valid = [&] { return verify_dcb_frame(engine->memory(), r, bias, frame, end); };
+    put(0, bias + 0x226bf);
+    put(8, r.rsi);
+    put(16, 0xffffff0000000001ull);
+    put(0x28, sp + 0x58);
+    put(0x30, bias + 0x1dba3);
+    put(0x60, bias + 0x1d280);
+    check(valid(), "generated DCB frame with nonzero padding");
+    // Move the complete frame, keeping the descriptor 8-byte aligned but
+    // violating the stack alignment at the guest call.
+    auto shifted = r;
+    shifted.rsp = frame + 0x100;
+    shifted.rdi = shifted.rsp + 8;
+    shifted.rbp = shifted.rsp + 0x28;
+    std::array<uint8_t, 0x68> copy{};
+    engine->read(sp, copy);
+    engine->write(shifted.rsp, copy);
+    engine->write(shifted.rbp, std::bit_cast<std::array<uint8_t, 8>>(shifted.rsp + 0x58));
+    check(!verify_dcb_frame(engine->memory(), shifted, bias, frame, frame + 4096),
+          "accepted misaligned DCB call");
+    check(!verify_dcb_frame(engine->memory(), r, bias, sp + 1, end) &&
+          !verify_dcb_frame(engine->memory(), r, bias, frame, end - 1), "unbounded DCB frame");
+    for (unsigned offset : {0, 8, 16, 0x28, 0x30, 0x60}) {
+        std::array<uint8_t, 8> saved{};
+        engine->read(sp + offset, saved);
+        put(offset, 0);
+        check(!valid(), "accepted mismatched DCB frame word");
+        engine->write(sp + offset, saved);
+    }
+    ++r.rdi;
+    check(!valid(), "accepted displaced DCB descriptor");
+    --r.rdi;
+
+    loader::Binding binding{};
+    binding.type = 7;
+    binding.target = slot;
+    binding.value = submit;
+    binding.decision = loader::BindingDecision::bound;
+    binding.symbol = "UglJIZjGssM#A#B";
+    binding.required = {"libSceAgcDriver.prx", 0x209, "257/1", loader::SymbolKind::function, binding.symbol};
+    binding.selected = loader::Provider{binding.required, loader::ProviderSource::runtime, submit};
+    const auto site = dcb_site(*engine, binding, submit, bias, frame, end);
+    auto reject = [&](std::string_view reason, uint64_t address, size_t bytes) {
+        try {
+            site.ranges(r);
+        } catch (const gpu::Error& e) {
+            check(reason == e.reason && e.address == address && e.bytes == bytes &&
+                  e.submit_pc == submit && e.queue_id == 1 && e.draw_index == 0,
+                  "wrong live DCB diagnostic");
+            return;
+        }
+        throw std::runtime_error("accepted invalid live DCB submission");
+    };
+    reject("invalid_dcb_slot", slot, 8);
+    engine->write(slot, std::bit_cast<std::array<uint8_t, 8>>(submit));
+    engine->map(0x200000, 16384, 6);
+    engine->protect_data(0x200000, 16384, 6);
+    check(site.ranges(r).commands.address == r.rsi, "valid live DCB command range");
+    put(16, 2);
+    reject("invalid_dcb_frame", sp, 104);
+    put(16, 0x100000001);
+    reject("unsupported_dcb_flags", r.rdi, 16);
+    for (auto count : {0u, 65537u, 0xfffffu, 0x100000u}) {
+        put(16, r.rdx = count);
+        reject("invalid_dcb_range", r.rsi, count * 4);
+    }
+    put(16, r.rdx = 1);
+    for (uint64_t base : std::array<uint64_t, 3>{0, 0x200001, UINT64_MAX - 3}) {
+        put(8, r.rsi = base);
+        reject("invalid_dcb_range", base, 4);
+    }
 }
 
 void reset_queue() {
@@ -1191,6 +1311,7 @@ int main(int argc, char** argv) try {
     }
     if (argc != 1) return 2;
     sample_decoder();
+    dcb_profile();
     reset_queue();
     test_agc_indirect();
     decoded_upload();

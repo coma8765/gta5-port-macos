@@ -1,6 +1,7 @@
 #include "live.hpp"
 #include "mastering.hpp"
 #include "records.hpp"
+#include "dcb.hpp"
 #include "services/atexit.hpp"
 #include "services/vorbis.hpp"
 #include "backing.hpp"
@@ -239,7 +240,6 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     provider_data(*engine, tree, prep, registration);
     PreparedStartup startup;
     startup.origin = gpu::Origin::live;
-    // No verified submission ABI yet. VideoOutOpen is not a graphics submit.
     prep.check();
     relocate(*engine, plan, startup, std::array<uint64_t, 2>{object, guard});
     prep.check();
@@ -456,6 +456,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                             if (through > Through::outputs)
                                 records(calls, through, image.bias, inner_frame, activate);
                             if (through == Through::launch) {
+                                // Stop at the first verified single-buffer submission.
+                                // Decoding never acknowledges or resumes the guest.
+                                require(verify_dcb_chain(*engine, image.bias), "invalid_dcb_call_chain");
+                                const auto submit = activate(Through::launch, dcb_slot_offset, "UglJIZjGssM#A#B");
+                                startup.graphics = dcb_site(*engine, *startup.targets.at(submit), submit,
+                                                            image.bias, top - stack_size, startup.entry.rsp);
                                 constexpr uint64_t nested_depth = 96;
                                 startup.main_call->texture = texture_sites(image.bias, inner_frame);
                                 startup.main_call->alternate_textures = {

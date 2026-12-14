@@ -115,6 +115,9 @@ def prepare(path, valid, mode="--prepare", before=None):
     if valid:
         expected = dict(last_stage="ready", reason="prepared", relative=2812, eager=5,
                         plt=406, deferred=DEFERRED[mode], module="eboot.bin")
+        # The submission adapter binds one additional driver import at Launch.
+        if mode == "--prepare-launch":
+            expected["deferred"] -= 1
         if any(report[k] != v for k, v in expected.items()):
             raise ValueError(f"unexpected startup plan for {mode}")
     elif report["reason"] != "unsupported_source":
