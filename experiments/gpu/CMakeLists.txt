@@ -113,3 +113,17 @@ add_custom_target(gpu_capture
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/capture.py"
           "$<TARGET_FILE:gpu_decode>" "${CMAKE_CURRENT_BINARY_DIR}/cache"
   DEPENDS gpu_decode VERBATIM)
+
+if(APPLE)
+    add_library(gpu_compute STATIC compute.mm)
+    target_include_directories(gpu_compute PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_options(gpu_compute PRIVATE -fobjc-arc)
+    target_link_libraries(gpu_compute PUBLIC ps5_gpu PRIVATE "-framework Metal" "-framework Foundation")
+
+    if(BUILD_TESTING)
+        add_executable(gpu_compute_test ../../tests/gpu/compute.cpp)
+        target_link_libraries(gpu_compute_test PRIVATE gpu_compute)
+        add_test(NAME gpu.synthetic.compute COMMAND gpu_compute_test)
+        set_tests_properties(gpu.synthetic.compute PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    endif()
+endif()
