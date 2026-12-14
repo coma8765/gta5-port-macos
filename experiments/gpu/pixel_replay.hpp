@@ -1,0 +1,107 @@
+#pragma once
+#include "pixel_renderer.hpp"
+#include "gpu/resource_versions.hpp"
+#include "gpu/shader/pair.hpp"
+#include "gpu/shader/pixel.hpp"
+
+// One self-contained generated PS5S. The vertex words select the control
+// triangle only. The fragment stage uses the captured RDNA program.
+inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<uint8_t>& output) {
+    using namespace ps5::gpu;
+    validate_submission(capture);
+    if (capture.origin != Origin::generated) throw Error{"generated_only", 8};
+    if (!std::ranges::equal(capture.vertex.words, triangle_vertex))
+        throw Error{"unsupported_vertex_control", 0, capture.vertex.address, 0, "vertex"};
+
+    const auto& code = capture.fragment.words;
+    const auto program = decode_pixel(code);
+    for (const auto& op : program.math()) {
+        // RSRC1=1 in this layout provides v0..v7. Validate even dead writes.
+        if (((code[op.offset] >> 17) & 255) >= 8)
+            throw Error{"unsupported_pixel_layout", op.offset, capture.fragment.address,
+                        code.size() * sizeof(Word), "fragment", code[op.offset]};
+    }
+
+    std::vector<Snapshot> resources;
+    for (const auto& r : capture.resources) resources.push_back({r.address, r.bytes});
+    const Submission input{capture.commands.words, resources};
+    CommandReducer reducer([](Word reg) {
+        return (reg >= 0x2c08 && reg <= 0x2c17) || // PS program, resources, user data
+               (reg >= 0xa10f && reg <= 0xa114) || // viewport
+               reg == 0xa094 || reg == 0xa095 || reg == 0xa1e0 || reg == 0xc242 ||
+               reg == 0xa318 || reg == 0xa390 || reg == 0xa3b0 || reg == 0xa3b8 ||
+               (reg >= 0xa31b && reg <= 0xa31d);
+    });
+    const auto events = reducer.reduce_ordered(input, capture.commands.address);
+    const auto packets = inspect(input);
+    auto overlaps = [](Address address, std::size_t size, const ImageView& view) {
+        return address < view.address ? view.address - address < size
+                                      : address - view.address < view.bytes.size();
+    };
+
+    // Validate all bindings before submitting any GPU work. The borrowed
+    // spans establish extent only. Actual bytes come from the visible version.
+    struct Draw {
+        ImageView texture, target;
+        RasterState raster;
+    };
+    std::vector<Draw> draws;
+    for (const auto& event : events) {
+        const auto* draw = std::get_if<CommandEvent>(&event);
+        if (!draw) continue;
+        if (draw->kind != CommandKind::draw) throw Error{"workload_order", draw->offset};
+        if (draws.size() == 64) throw Error{"draw_limit", draw->offset};
+
+        const Address lo = draw->require(0x2c08), hi = draw->require(0x2c09);
+        const Address entry = (lo << 8) | (hi << 40);
+        if (hi > 255 || entry != capture.fragment.address ||
+            code.size() * sizeof(Word) > (Address{1} << 48) - entry)
+            throw Error{"invalid_pixel_entry", draw->offset, entry};
+        if (draw->require(0x2c0a) != 1 || draw->require(0x2c0b) != 24)
+            throw Error{"unsupported_pixel_layout", draw->offset};
+        std::array<Word, 8> image;
+        std::array<Word, 4> sampler;
+        for (Word i = 0; i < image.size(); ++i) image[i] = draw->require(0x2c0c + i);
+        for (Word i = 0; i < sampler.size(); ++i) sampler[i] = draw->require(0x2c14 + i);
+        const auto texture = resolve_image(image, sampler, resources);
+        const auto target = resolve_target(*draw, resources);
+        if (overlaps(texture.address, texture.bytes.size(), target))
+            throw Error{"texture_target_alias", draw->offset, target.address, target.bytes.size()};
+        // Indirect register pairs were expanded from the pre-execution bytes.
+        // Even an acquire cannot make those pre-decoded pairs authoritative.
+        for (const auto& p : packets) {
+            if (p.offset <= draw->offset || p.pairs.empty()) continue;
+            const auto size = p.pairs.size() * sizeof(Word);
+            if (overlaps(p.address, size, target))
+                throw Error{"table_dependency", p.offset, p.address, size};
+        }
+        draws.push_back({texture, target, resolve_raster(*draw, target.width, target.height)});
+    }
+    if (draws.empty()) throw Error{"workload_order", input.words.size()};
+
+    ResourceVersions versions(resources);
+    PixelRenderer renderer;
+    std::size_t index = 0;
+    for (const auto& event : events) {
+        if (const auto* sync = std::get_if<SyncEvent>(&event)) {
+            versions.apply(*sync);
+            continue;
+        }
+        auto [texture, target, raster] = draws[index++];
+        const auto sampled = versions.read(texture.address, texture.bytes.size());
+        const auto loaded = versions.read(target.address, target.bytes.size());
+        texture.bytes = sampled.bytes();
+        target.bytes = loaded.bytes();
+        auto token = versions.begin_write(target.address, target.bytes.size());
+        std::vector<uint8_t> pixels;
+        if (int rc = renderer.draw(code, texture, target, raster, pixels)) return rc;
+        versions.complete(token, pixels);
+    }
+    versions.finish();
+    const auto& target = draws.back().target;
+    const auto final = versions.readback(target.address, target.bytes.size());
+    const auto bytes = final.bytes();
+    std::vector<uint8_t> result(bytes.begin(), bytes.end());
+    output.swap(result);
+    return 0;
+}

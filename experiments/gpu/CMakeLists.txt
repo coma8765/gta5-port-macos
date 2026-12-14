@@ -144,7 +144,7 @@ if(APPLE)
     add_library(gpu_mixed STATIC mixed.mm)
     target_compile_options(gpu_mixed PRIVATE -fobjc-arc)
     target_link_libraries(gpu_mixed PUBLIC gpu_compute gpu_readback)
-    target_link_libraries(gpu_replay PRIVATE gpu_mixed)
+    target_link_libraries(gpu_replay PRIVATE gpu_mixed gpu_pixel_renderer)
 
     if(BUILD_TESTING)
         add_test(NAME gpu.synthetic.compute_draw COMMAND "${Python3_EXECUTABLE}" -B
@@ -153,6 +153,9 @@ if(APPLE)
         add_test(NAME gpu.rdna.replay COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/gpu/rdna_replay.py" "$<TARGET_FILE:gpu_replay>")
         set_tests_properties(gpu.rdna.replay PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+        add_test(NAME gpu.rdna.pixel COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/gpu/pixel_replay.py" "$<TARGET_FILE:gpu_replay>")
+        set_tests_properties(gpu.rdna.pixel PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
         add_executable(gpu_mixed_test ../../tests/gpu/mixed.cpp)
         target_link_libraries(gpu_mixed_test PRIVATE gpu_mixed)
         add_test(NAME gpu.synthetic.mixed COMMAND gpu_mixed_test)
