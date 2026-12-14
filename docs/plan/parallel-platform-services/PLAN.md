@@ -62,6 +62,16 @@ The parallel input test exercised three generated frames across two macOS window
 
 The next AppKit restart completed the mastering gain and sampler pitch updates, invoked the existing checked power calculation from main and cleared 1,700,688 bytes inside the live application allocation. After 99,962 dispatches in four slices (9.508 seconds), a nested call requested gain for sampler 86. All 16 joins and 422 stream decodes returned. Release passed 100/100 CPU-enabled including eight private checks and 30/30 CPU-disabled, plus the generated presentation smoke. The private image was unchanged. No live submission or controller read was observed.
 
+### Parent state initialization after #78
+
+Master `513dee8` matches the tree of the combined worker, display and capture branch. All 100 Release tests passed on that tree, including eight private preparation checks. The private run sometimes exhausted its last slice in a CPU loop after all 16 joins. Scheduling one unused texture renewal at the parent’s checked state-clear return keeps the eight-slice cap and the same dispatch, deadline and cancellation checks. Repeating the clear cannot renew it again.
+
+The AppKit restart reached the next guest copy after nine additional calls at the nested sampler site. The CLI then verified two stack-to-application copies of 35,158 and 159,760 bytes with three nested submixer gain calls between them. A repeated mount of the same transient slot returned busy, and the guest proceeded through path formatting and the missing-file check. At dispatch 99,998 it requested a zero-fill of the second record. No host save was opened.
+
+The guest cleared that record, copied 200 bytes of its own defaults into it and set the virtual pad light bar. It returned from the system splash release and clock reads. At 100,014 dispatches the guest had read one neutral pad sample. Its controller information query returned before the save-dialog poll at 100,016 dispatches. The pad stays session-local and no keys are synthesized.
+
+[Graphics #79](https://github.com/coma8765/gta5-port-macos/pull/79) verifies the single-DCB import and its callers in the pinned image. A valid capture requires a live call, intact stack and import slot, and a bounded GPU-readable command range. Generated regressions cover capture and rejection. The static import alone gives no evidence of rendering. Do not treat the synthetic 32×32 display harness as a decoder for tiled guest buffers.
+
 ## Automatic launch on the integrated platform
 
 Master at `d0a5811` contains the application services, upload checks and #42 window. The branch integration checklist below records the earlier sequence. Do not replay those patches.
