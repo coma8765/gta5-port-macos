@@ -15,7 +15,9 @@ inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t,
     const unsigned dst = ((op[3] >> 3) & 7) | ((~op[1] & 128) >> 4);
     const unsigned lhs = (~op[1] & 120) >> 3;
     const unsigned rhs = op[3] & 7;
-    if (dst == lhs) return true;
+    // VADDSS must clear YMMH even when the two-operand arithmetic happens
+    // to agree with SSE. Keep the original VDIVSS delegation unchanged.
+    if (op[2] == 0x5e && dst == lhs) return true;
 
     // Only masked, nearest-even arithmetic on normal inputs or zeros
     // is qualified. Preserve source lanes 1..3 and clear YMMH.

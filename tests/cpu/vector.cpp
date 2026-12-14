@@ -282,12 +282,12 @@ void arithmetic(std::initializer_list<uint8_t> instruction, Words expected, cons
 }
 
 void scalar_add() {
-    auto trial = [](uint32_t lhs, uint32_t rhs, uint32_t expected, uint32_t status) {
+    auto trial = [](uint32_t lhs, uint32_t rhs, uint32_t expected, uint32_t status, bool dst_lhs = false) {
         auto cpu = program({
             0xc5, 0xfe, 0x6f, 0x07,       // vmovdqu (%rdi),%ymm0
             0xc5, 0xfe, 0x6f, 0x4f, 0x20, // vmovdqu 32(%rdi),%ymm1
             0x0f, 0xae, 0x57, 0x40,       // ldmxcsr 64(%rdi)
-            0xc5, 0xfa, 0x58, 0xc9,       // vaddss %xmm1,%xmm0,%xmm1
+            0xc5, 0xfa, 0x58, uint8_t(dst_lhs ? 0xc1 : 0xc9), // vaddss %xmm1,%xmm0,dst
             0xc5, 0xfe, 0x7f, 0x07,       // vmovdqu %ymm0,(%rdi)
             0xc5, 0xfe, 0x7f, 0x4f, 0x20, // vmovdqu %ymm1,32(%rdi)
             0x0f, 0xae, 0x5f, 0x40, 0xcc, // stmxcsr 64(%rdi) then service
@@ -301,13 +301,15 @@ void scalar_add() {
         const auto step = run(*cpu, thread, 4);
         check(step.reason == Reason::budget && step.state.rip == code + 17, "VADDSS budget");
         check(run(*cpu, thread).reason == Reason::service, "VADDSS resume");
-        check(read(*cpu, data) == std::bit_cast<Ymm>(first), "VADDSS changed lhs");
-        const auto out = std::bit_cast<Words>(read(*cpu, data + 32));
+        check(read(*cpu, dst_lhs ? data + 32 : data) == std::bit_cast<Ymm>(dst_lhs ? second : first),
+              "VADDSS changed non-destination source");
+        const auto out = std::bit_cast<Words>(read(*cpu, dst_lhs ? data : data + 32));
         check(out[0] == expected, "VADDSS ignored lhs");
         check(out == Words{expected, 11, 12, 13}, "VADDSS source lanes or YMM upper clearing");
         check(std::bit_cast<Words>(read(*cpu, data + 64))[0] == status, "VADDSS sticky flags");
     };
     trial(0x40400000, 0x3f800000, 0x40800000, 0x1f81); // 3 + 1 = 4
+    trial(0x40400000, 0x3f800000, 0x40800000, 0x1f81, true); // dirty YMM0, dst == lhs
     trial(0x3f800000, 0x0d800000, 0x3f800000, 0x1fa1); // 1 + 2^-100 rounds to 1
     trial(0x3f800000, 0xbf800000, 0, 0x1f81); // exact cancellation
 }
