@@ -106,6 +106,20 @@ int main(int argc, char **argv) {
             failed[field] = [field isEqual:@"reason"] ? (id)@"deadline" : @(![restart[field] boolValue]);
             if (expectedLaunchStop(failed, @"worker_exit_1", NO)) return 1;
         }
+        if ([released containsString:@"continued_texture_"]) return 1;
+        restart[@"continued_texture_calls"] = @37;
+        restart[@"continued_texture_rows"] = @24;
+        restart[@"continued_texture_uploads"] = @0;
+        NSString *partialUpload = diagnostics(restart, @"worker_exit_1", NO);
+        if (![partialUpload hasPrefix:@"Texture uploaded and source pixels released"] ||
+            ![partialUpload containsString:@"continued_texture_uploads  0"]) return 1;
+        restart[@"continued_texture_uploads"] = @2;
+        NSString *uploads = diagnostics(restart, @"worker_exit_1", NO);
+        if (![uploads hasPrefix:@"Additional texture uploads confirmed · 2"] ||
+            ![uploads containsString:@"continued_texture_calls  37"] ||
+            ![uploads containsString:@"continued_texture_rows  24"] ||
+            ![uploads containsString:@"continued_texture_uploads  2"] ||
+            [uploads containsString:@"submission decoded"]) return 1;
         restart[@"graphics_submission"] = @"decoded";
         restart[@"graphics_source"] = @"live";
         NSString *submitted = diagnostics(restart, @"worker_exit_1", NO);

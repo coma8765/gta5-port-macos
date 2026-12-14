@@ -67,6 +67,9 @@ static NSString *progress(NSDictionary *report) {
     if (![report[@"executed"] isEqual:@YES]) return nil;
     if ([report[@"graphics_submission"] isEqual:@"decoded"] &&
         [report[@"graphics_source"] isEqual:@"live"]) return @"Guest graphics submission decoded";
+    NSNumber *uploads = report[@"continued_texture_uploads"];
+    if ([uploads isKindOfClass:NSNumber.class] && uploads.integerValue > 0)
+        return [NSString stringWithFormat:@"Additional texture uploads confirmed · %@", uploads];
     if ([report[@"texture_source_released"] isEqual:@YES]) return @"Texture uploaded and source pixels released";
     if ([report[@"video_buffers_registered"] isEqual:@YES]) return @"Two video buffers registered";
     if ([report[@"agc_initialized"] isEqual:@YES]) return @"AGC version 13 initialized";
@@ -123,6 +126,7 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
     for (NSString *key in @[@"track", @"status", @"last_stage", @"reason", @"executed",
                             @"verified", @"module", @"provider", @"target", @"slot", @"guest_pc", @"fault_address", @"resume_pc",
                             @"return_pc", @"texture_source_released", @"continued_libc_calls",
+                            @"continued_texture_calls", @"continued_texture_rows", @"continued_texture_uploads",
                             @"init_env_returned", @"atexit_returns",
                             @"graphics_submission", @"graphics_source", @"queue_id",
                             @"sequence", @"submit_pc", @"command_words", @"resource_count",
