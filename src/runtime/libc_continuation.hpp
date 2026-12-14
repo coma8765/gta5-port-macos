@@ -52,7 +52,18 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
     if (!allowed(r.rdi)) return std::nullopt;
     if (services::memcpy_binding(binding, pc) && allowed(r.rsi))
         return PlatformCall{Service::copy, pc, ret, r.rsp, r.rdi, r.rsi, r.rdx};
-    if (services::libc_function_binding(binding, pc, "8zTFvBIAIN8") && (!r.rsi || r.rsi == 255))
+    if (!services::libc_function_binding(binding, pc, "8zTFvBIAIN8")) return std::nullopt;
+    if (const auto& run = ranges.stack_fill_run; run && run->return_pc == ret) {
+        // Do not fall back to an ordinary memset for a rejected table run.
+        if (run->service != Service::fill_run || run->trap_pc != pc || run->rsp != r.rsp ||
+            run->output < r.rsp + 8 || run->output >= ranges.stack_end ||
+            run->length > ranges.stack_end - run->output || r.rsi > run->source ||
+            !r.rdx || r.rdx > run->options || r.rdx > run->length ||
+            r.rdi < run->output || r.rdi - run->output > run->length - r.rdx)
+            return std::nullopt;
+        return run;
+    }
+    if (!r.rsi || r.rsi == 255)
         return PlatformCall{Service::fill, pc, ret, r.rsp, r.rdi, r.rsi, r.rdx};
     return std::nullopt;
 }

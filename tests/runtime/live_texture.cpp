@@ -151,6 +151,31 @@ void libc_calls() {
     r.rdi = reserved;
     check(!resolve("tIhsqj0qsFE#D#E"), "persistent allocation");
 
+    ranges.stack_begin = frame - 16384;
+    ranges.stack_fill_run = decoder_fill_run(0x800123 - 0x19a075, frame);
+    ranges.stack_fill_run->trap_pc = pc;
+    r.rsp = frame - 8872;
+    r.rdi = frame - 8768 + 180;
+    r.rsi = 15;
+    r.rdx = 138;
+    auto fill = [&] { return resolve("8zTFvBIAIN8#D#E"); };
+    check(fill().value().service == Service::fill_run, "decoder run");
+    ++r.rdi;
+    check(!fill(), "table overrun");
+    r.rdi = frame - 8768;
+    ++r.rdx;
+    check(!fill(), "long run");
+    --r.rdx;
+    ++r.rsi;
+    check(!fill(), "invalid code length");
+    r.rsi = 0;
+    check(fill().value().service == Service::fill_run, "zero length code run");
+    --r.rdi;
+    check(!fill(), "zero fill outside decoder table");
+    ++r.rdi;
+    r.rsp += 16;
+    check(!fill(), "unqualified decoder frame");
+
     ranges.allocator = allocator_site(0x800123 - 0x100d60, frame - 88, 15110);
     ranges.allocator->trap_pc = pc;
     r.rdi = 15110;

@@ -33,6 +33,13 @@ inline constexpr uint64_t texture_size = 28 * 65536;
 
 inline bool verify_texture_release(cpu::Engine&, uint64_t pointer, uint64_t size);
 
+// The decoder repeats a code length up to 138 times in its combined
+// literal/distance table. Both the table and call frame are stack locals.
+inline PlatformCall decoder_fill_run(uint64_t bias, uint64_t frame) {
+    return {Service::fill_run, service_base + 2, bias + 0x19a075, frame - 8872,
+            frame - 8768, 15, 318, 138};
+}
+
 inline PlatformCall allocator_site(uint64_t bias, uint64_t rsp, uint64_t size) {
     return {Service::callback_allocate, allocation_trap, bias + 0x100d60, rsp,
             bias + 0x2d77938, bias + 0x2272580, size, bias + 0x2252620};
@@ -421,8 +428,7 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
                 calls.push_back({Service::fill, service_base + 2, bias + 0x199df5, frame - 8872,
                                  frame - 8800, 0, 19});
                 table(frame - 8300);
-                calls.push_back({Service::fill_run, service_base + 2, bias + 0x19a075, frame - 8872,
-                                 frame - 8768, 15, 318, 138});
+                calls.push_back(decoder_fill_run(bias, frame));
                 table(frame - 6052);
                 table(frame - 4032);
             }
