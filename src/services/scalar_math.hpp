@@ -7,6 +7,18 @@
 
 namespace ps5::services {
 // https://github.com/zecoxao/sce_symbols/blob/2883963a0a514ba6e77407a08ef4730a65e88254/aerolib.csv
+inline bool powf_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, "1D0H2KNjshE");
+}
+
+inline float guest_powf(float base, float exponent) {
+    if (!std::isfinite(base) || base <= 0 || !std::isfinite(exponent))
+        throw std::runtime_error("unsupported_powf_arguments");
+    const float result = std::pow(base, exponent);
+    if (!std::isfinite(result)) throw std::runtime_error("unsupported_powf_result");
+    return result;
+}
+
 inline constexpr auto fmodf_nid = "88Vv-AzHVj8";
 inline bool fmodf_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, fmodf_nid);

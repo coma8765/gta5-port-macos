@@ -476,7 +476,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     {Service::language, activate(Through::launch, 0x22529b0, "fZo48un7LK4#J#K"),
                                      image.bias + 0x1e5f4, inner_frame + 24, inner_frame + 52},
                                     {Service::copy, user_trap + 10, image.bias + 0x16121c, inner_frame + 104,
-                                     application_storage + 0x75448, inner_frame + 300, 36}};
+                                     application_storage + 0x75448, inner_frame + 300, 36},
+                                    {Service::bulk_zero, service_base + 2, image.bias + 0x1186b3, inner_frame - 440,
+                                     application_storage + 691648, 0, 1700688}};
                                 if (services::vorbis_available()) {
                                     // The one-shot caller obtains the complete interleaved stream,
                                     // queries the error and closes the decoder without another read.
@@ -566,6 +568,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->mixer_gain = PlatformCall{Service::mixer_gain,
                                     user_trap + 30, image.bias + 0x184be, inner_frame - 88,
                                     inner_frame - 56, image.bias + 0x17aef, 1};
+                                startup.main_call->master_gain = PlatformCall{Service::voice_control,
+                                    user_trap + 28, image.bias + 0x186a6, inner_frame - 104,
+                                    inner_frame - 72, 0x4000, services::Ngs2::mastering_voices};
+                                startup.main_call->pitch = PlatformCall{Service::sampler_pitch,
+                                    user_trap + 28, image.bias + 0x188cc, inner_frame - 136,
+                                    inner_frame - 104};
                                 startup.main_call->sampler_depths = {0, 32, 64, 128};
                                 startup.main_call->sampler_setup = {
                                     {Service::voice_handle, user_trap + 26, image.bias + 0x176b2,
