@@ -134,6 +134,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (lhs) return {};
         if (direct || decoded_size) return delegate;
         kind = opcode == 0x7f || opcode == 0x11 ? Kind::store : Kind::load;
+    } else if (map == 1 && pp == 1 && wide && !direct && (opcode == 0x10 || opcode == 0x11)) {
+        // VMOVUPD ymm/m256 transfers raw bits, including unaligned operands.
+        if (lhs) return {};
+        kind = opcode == 0x11 ? Kind::store : Kind::load;
     } else if (map == 1 && pp == 1 && opcode == 0x62 && !wide && direct) {
         kind = Kind::unpack_low;
     } else if (map == 1 && pp == 0 && opcode == 0x13 && !direct) {
