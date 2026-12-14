@@ -82,6 +82,8 @@ On master `79278dd` plus the update continuation, the guest copied its 36-byte s
 
 The checked stack-backed graphics transfers advanced execution to a 768-byte upload into the stream allocation. With the linked record pool and stream cursor validated, the private run reached a 1,456-byte application-to-buffer request at 104,942 dispatches. All 15 targeted tests and 14 launch controls passed. The source remained unchanged. No GPU submission was observed.
 
+Four application-backed transfers and three AGC event packets returned. The guest built a 37-word synchronization sequence on its stack, copied 148 bytes into the live command buffer, advanced the cursor and patched the write, wait and release addresses. The qualified run stopped at the label acquire call after 104,974 dispatches. The image remained unchanged. All 100 Release tests passed through scratch construction. The relocation build passed 15 targeted tests and 14 launch controls. No submission or displayed frame was observed.
+
 [Graphics #79](https://github.com/coma8765/gta5-port-macos/pull/79) verifies the single-DCB import and its callers in the pinned image. A valid capture requires a live call, intact stack and import slot, and a bounded GPU-readable command range. Generated regressions cover capture and rejection. The static import alone gives no evidence of rendering. Do not treat the synthetic 32×32 display harness as a decoder for tiled guest buffers.
 
 ## Automatic launch on the integrated platform

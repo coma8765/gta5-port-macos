@@ -4,6 +4,7 @@
 #include "runtime/agc_flip.hpp"
 #include "runtime/agc_event.hpp"
 #include "runtime/agc_scratch.hpp"
+#include "runtime/agc_patch.hpp"
 #include "runtime/agc_indirect.hpp"
 #include "runtime/agc_prim.hpp"
 #include "runtime/agc_direct.hpp"
@@ -249,6 +250,9 @@ inline constexpr std::array adapters{
     Adapter{Through::launch, "libSceAgc", scratch_write_nid, user_trap + 202, scratch_write_binding},
     Adapter{Through::launch, "libSceAgc", scratch_release_nid, user_trap + 204, scratch_release_binding},
     Adapter{Through::launch, "libSceAgc", scratch_wait_nid, user_trap + 206, scratch_wait_binding},
+    Adapter{Through::launch, "libSceAgc", patch_write_nid, user_trap + 208, patch_write_binding},
+    Adapter{Through::launch, "libSceAgc", patch_wait_nid, user_trap + 210, patch_wait_binding},
+    Adapter{Through::launch, "libSceAgc", patch_release_nid, user_trap + 212, patch_release_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

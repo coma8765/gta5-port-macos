@@ -4,6 +4,8 @@
 #include "runtime/agc_flip.hpp"
 #include "runtime/agc_event.hpp"
 #include "runtime/agc_scratch.hpp"
+#include "runtime/agc_patch.hpp"
+#include "runtime/agc_relocate.hpp"
 #include "runtime/agc_indirect.hpp"
 #include "runtime/agc_prim.hpp"
 #include "runtime/agc_pixel.hpp"
@@ -105,7 +107,7 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
     auto plt = ret + displacement(call);
     if (queue && (queue->service == Service::set_flip || queue->service == Service::sh_direct ||
                   queue->service == Service::pixel_direct || queue->service == Service::event_write ||
-                  queue->service == Service::scratch ||
+                  queue->service == Service::scratch || queue->service == Service::scratch_patch ||
                   (queue->service >= Service::cx_indirect && queue->service <= Service::uc_add)))
         thunk = queue->options;
     if (queue && queue->service == Service::reset_queue) {
@@ -140,6 +142,12 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
             engine.read(branch + 15, jump);
             if (jump[0] != 0x0f || jump[1] != 0x84 || branch + 21 + displacement(jump) != plt) return false;
         }
+    } else if (queue && queue->service == Service::scratch_patch && queue->length == uint64_t(PatchOp::payload)) {
+        if (plt != queue->options || plt < init.text_begin || plt > init.text_end - 7) return false;
+        std::array<uint8_t, 7> type{};
+        engine.read(plt, type);
+        if (type[0] != 0x31 || type[1] != 0xd2 || type[2] != 0xe9) return false;
+        plt += 7 + displacement(type);
     } else if (queue && queue->service == Service::payload) {
         if (plt != queue->options || plt < init.text_begin || plt > init.text_end - 10) return false;
         std::array<uint8_t, 10> type{};
@@ -392,6 +400,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t update_voice{}, update_gain_sp{};
     struct RegisterList { uint64_t packet{}, table{}, count{}, pending{}; };
     RegisterList context{}, shader_list{}, config{};
+    uint64_t scratch_ready{}, relocated{};
+    PatchOp next_patch = PatchOp::payload;
     uint64_t direct_packet{};
     uint32_t direct_offset{};
     ShaderBind primitive_bind{2}, pixel_bind{1};
@@ -521,7 +531,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto& ranges = *main.continuation;
                 LibcContinuation worker{ranges.image_begin, ranges.image_end,
                                         active_fs + 0x2000, active_fs + 0x42000 - 8, ranges.temporary_begin};
-                next = next_libc_call(worker, heap, binding, event.exit, ret);
+                next = next_libc_call(worker, heap, binding, event.exit, ret, main.update_calls);
                 const auto& r = event.exit.state;
                 if (main.worker_delete && ret == main.worker_delete->return_pc) {
                     next = *main.worker_delete;
@@ -565,7 +575,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 // The guest prepares its view descriptor between registrations.
                 // Keep the mapping pinned while normal libc validation runs.
                 texture = false;
-                next = next_libc_call(*main.continuation, heap, binding, event.exit, ret);
+                next = next_libc_call(*main.continuation, heap, binding, event.exit, ret, main.update_calls);
                 if (!next || (next->service != Service::fill && next->service != Service::copy)) return event;
             } else if (texture) {
                 sites = &upload.layout(main, event.exit.state.rsp);
@@ -692,7 +702,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 launch_step = true;
                 next = *lookup;
             } else {
-                next = next_libc_call(*main.continuation, heap, binding, event.exit, ret);
+                next = next_libc_call(*main.continuation, heap, binding, event.exit, ret, main.update_calls);
             }
             if (!next) return event;
             if (next->service == Service::callback_allocate) {
@@ -1409,6 +1419,37 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_scratch_caller");
                 return agc_scratch(engine, args, op, call.output, call.source);
             })) return event;
+            scratch_ready = op == ScratchOp::wait ? call.output : 0;
+            break;
+        }
+        case Service::scratch_copy:
+            if (!update_active || !run(services::memcpy_binding, [&](const auto& args) {
+                if (scratch_ready != call.source || command_buffer != call.output || !call.callers ||
+                    !call.callers->matches(args, [&](uint64_t a) { return stack_word(engine, a); }) ||
+                    !valid_scratch_copy(engine, args, command_buffer, command_base, scratch_ready))
+                    throw std::runtime_error("invalid_scratch_copy");
+                return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
+            scratch_ready = 0;
+            relocated = event.exit.state.rax;
+            next_patch = PatchOp::payload;
+            break;
+        case Service::scratch_patch: {
+            const auto op = static_cast<PatchOp>(call.length);
+            const auto binding = op == PatchOp::payload ? payload_binding :
+                                 op == PatchOp::write ? patch_write_binding :
+                                 op == PatchOp::wait ? patch_wait_binding : patch_release_binding;
+            if (!update_active || !run(binding, [&](const auto& args) {
+                if (op != next_patch || !relocated || command_buffer != call.source || !call.callers ||
+                    !call.callers->matches(args, [&](uint64_t a) { return stack_word(engine, a); }) ||
+                    stack_word(engine, command_buffer + 16) != relocated + sizeof(scratch_words) ||
+                    (op == PatchOp::payload && args.rdi != call.output))
+                    throw std::runtime_error("invalid_scratch_patch");
+                return agc_patch(engine, args, op, relocated);
+            })) return event;
+            if (op == PatchOp::release) relocated = 0;
+            else next_patch = op == PatchOp::payload ? PatchOp::write :
+                              op == PatchOp::write ? PatchOp::wait : PatchOp::release;
             break;
         }
         case Service::event_write:

@@ -11,6 +11,8 @@
 #include "agc_payload.hpp"
 #include "agc_event.hpp"
 #include "agc_scratch.hpp"
+#include "agc_relocate.hpp"
+#include "agc_patch.hpp"
 #include "agc_interpolant.hpp"
 #include "agc_tables.hpp"
 #include "agc_shaders.hpp"
@@ -558,6 +560,7 @@ void libc_calls() {
     LibcContinuation ranges{0x800000, 0x810000, frame - 4096, frame, temporary};
     cpu::Exit exit{cpu::Reason::service, {.rip = pc + 1, .rsp = frame - 56}, {}, pc};
     auto& r = exit.state;
+    std::vector<PlatformCall> updates;
     auto resolve = [&](std::string symbol, bool deferred = false) {
         loader::Binding b;
         b.symbol = symbol;
@@ -567,8 +570,31 @@ void libc_calls() {
         b.required = {"libc.prx", 0x209, "257/1", loader::SymbolKind::function, symbol};
         b.selected = loader::Provider{b.required, loader::ProviderSource::runtime, pc};
         b.decision = loader::BindingDecision::bound;
-        return next_libc_call(ranges, heap, b, exit, 0x800123);
+        return next_libc_call(ranges, heap, b, exit, 0x800123, updates);
     };
+    {
+        auto engine = cpu::unicorn();
+        engine->map(frame - 4096, 4096, 6);
+        const auto saved = r;
+        r.rsp = frame - 0x308;
+        r.rdi = frame - 0x100;
+        r.rsi = frame - 0x200;
+        std::array<uint8_t, sizeof(scratch_words)> source{}, before{}, after{};
+        source.fill(0x55);
+        before.fill(0xaa);
+        r.rdx = source.size();
+        engine->write(r.rsi, source);
+        engine->write(r.rdi, before);
+        check(resolve("Q3VBxCXhUHs#D#E").value().service == Service::copy, "ordinary stack copy");
+        updates = {{Service::scratch_copy, pc, 0x800123, r.rsp - 16, 0},
+                   {Service::scratch_copy, pc, 0x800123, r.rsp + 16, 0}};
+        const auto fallback = resolve("Q3VBxCXhUHs#D#E");
+        if (fallback) services::guest_memcpy(engine->memory(), r.rdi, r.rsi, r.rdx);
+        check(engine->memory().read(r.rdi, after) == cpu::CopyResult::ok && after == before && !fallback,
+              "wrong-depth scratch frame fell back to stack copy");
+        updates.clear();
+        r = saved;
+    }
     heap.retire_callable(callables.front());
     check(!heap.owns(callables.front()), "deleted callable still live");
     r.rdi = 16;
@@ -1563,6 +1589,8 @@ int main(int argc, char** argv) try {
     test_agc_payload();
     test_agc_event();
     test_agc_scratch();
+    test_agc_relocate();
+    test_agc_patch();
     test_agc_interpolant();
     test_agc_tables();
     test_agc_shaders();
