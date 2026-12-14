@@ -29,12 +29,18 @@ int main(int argc, char** argv) {
     stop.request_stop();
     reject("cancelled", [&] { decode_vorbis(invalid, scratch, 2, 48000, stop.get_token(), limit); });
     reject("deadline", [&] { decode_vorbis(invalid, scratch, 2, 48000, {}, Clock::now()); });
+    reject("cancelled", [&] { inspect_vorbis(invalid, stop.get_token(), limit); });
+    reject("deadline", [&] { inspect_vorbis(invalid, {}, Clock::now()); });
+    auto inspect_invalid = [&] { inspect_vorbis(invalid, {}, limit); };
     auto malformed = [&] { decode_vorbis(invalid, scratch, 2, 48000, {}, limit); };
     if (!vorbis_available()) {
         reject("vorbis_unavailable", malformed);
+        reject("vorbis_unavailable", inspect_invalid);
         return argc == 1 ? 0 : 1;
     }
     reject("invalid_vorbis_stream", malformed);
+    reject("invalid_vorbis_stream", inspect_invalid);
+    reject("unsupported_vorbis_profile", [&] { inspect_vorbis({}, {}, limit); });
     reject("unsupported_vorbis_profile", [&] { decode_vorbis(invalid, scratch, 0, 48000, {}, limit); });
     reject("unsupported_vorbis_profile", [&] { decode_vorbis(invalid, scratch, 2, 44100, {}, limit); });
     if (argc == 1) return 0;
@@ -42,7 +48,12 @@ int main(int argc, char** argv) {
     // FFmpeg generates 256 ms of stereo 48 kHz sine, spanning three chunks.
     std::ifstream file(argv[1], std::ios::binary);
     std::vector<uint8_t> stream(std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{});
-    if (stream.empty()) return 1;
+    if (stream.size() < 4) return 1;
+    const auto info = inspect_vorbis(stream, {}, limit);
+    const auto [rate, channels, setup, setup_temp, temp, frame_size] = info.words;
+    if (info.frames != 12288 || rate != 48000 || channels != 2 || !setup || !setup_temp ||
+        !temp || !frame_size || frame_size > 4096) return 1;
+    reject("invalid_vorbis_stream", [&] { inspect_vorbis(std::span(stream).first(4), {}, limit); });
     std::vector<int16_t> samples(12288 * 2 + 2, 12345);
     auto output = std::span(samples).subspan(1, samples.size() - 2);
     reject("vorbis_format_mismatch", [&] { decode_vorbis(stream, output, 1, 48000, {}, limit); });
