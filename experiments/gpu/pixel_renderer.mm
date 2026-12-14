@@ -172,6 +172,8 @@ int PixelRenderer::draw_interpolated(std::span<const Word> code, const ImageView
                                      const ImageView& target, const RasterState& state,
                                      std::vector<uint8_t>& out, std::span<const uint8_t> vertices) {
     validate_raster(state, target.width, target.height, 0);
+    if (state.vertex_count != 3 && state.vertex_count != 6)
+        throw Error{"unsupported_draw", 0};
     if (vertices.size() != state.vertex_count * 28)
         throw Error{"invalid_vertex_buffer", 0, 0, vertices.size(), "resource"};
     return encode(Mode::interpolated, code, texture, target, state, out, {}, vertices);

@@ -292,6 +292,12 @@ static int interpolated(std::span<const Word> control, const ImageView& texture,
         });
     };
     reject([&] { renderer.draw(code, texture, target, state, out); });
+    reject([&] {
+        auto streamed = state;
+        streamed.vertex_count = 24;
+        std::array<uint8_t, 24 * 28> full{};
+        renderer.draw_interpolated(code, texture, target, streamed, out, full);
+    });
     invalid(control, 84);
     for (auto size : {0, 83, 85, 168}) invalid(code, size);
     invalid(std::span(code).first(28), 84);
