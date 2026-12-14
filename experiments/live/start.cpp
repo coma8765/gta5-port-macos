@@ -3,6 +3,7 @@
 #include "mastering.hpp"
 #include "records.hpp"
 #include "dcb.hpp"
+#include "sync.hpp"
 #include "services/atexit.hpp"
 #include "services/vorbis.hpp"
 #include "backing.hpp"
@@ -590,61 +591,11 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 activate(Through::launch, 0x22531e8, "Q4rRL34CEeE#D#E");
                                 activate(Through::launch, 0x22531e0, "-P6FNMzk2Kc#D#E");
                                 auto& updates = startup.main_call->update_calls;
-                                const auto event_trap = activate(Through::launch, 0x2252e48, "aJf+j5yntiU#B#C");
+                                const SyncSites sync_sites(image.bias, dcb, activate);
                                 const auto event_sp = main_sp - 0x558;
-                                auto record_event = [&](uint64_t ret, uint64_t type) {
-                                    PlatformCall site{Service::event_write, event_trap, image.bias + ret, event_sp,
-                                                      dcb, type, 0, image.bias + 0x233b0};
-                                    site.callers = PlatformCall::Callers{event_sp + 0x78, event_sp + 0xf8,
-                                                                         image.bias + 0x1cffe, image.bias + 0x261efd};
-                                    updates.push_back(site);
-                                };
-                                record_event(0x327e2, 16);
-                                record_event(0x329b1, 46);
-                                record_event(0x329ed, 44);
-                                const auto builder = main_sp - 0x560;
-                                auto scratch = [&](ScratchOp op, uint64_t trap, uint64_t ret, uint64_t depth, uint64_t thunk) {
-                                    PlatformCall site{Service::scratch, trap, image.bias + ret, builder - depth,
-                                                      builder - 0x468, image.bias + 0x22bb0, uint64_t(op),
-                                                      thunk ? image.bias + thunk : 0};
-                                    site.parent_return = image.bias + 0x32a03;
-                                    updates.push_back(site);
-                                };
-                                scratch(ScratchOp::nop, activate(Through::launch, 0x2253088, "LtTouSCZjHM#B#C"),
-                                        0x32bd5, 0x488, 0x23000);
-                                scratch(ScratchOp::write, activate(Through::launch, 0x2252f70, "i1jyy49AjXU#B#C"),
-                                        0x32c04, 0x498, 0x23210);
-                                scratch(ScratchOp::release, activate(Through::launch, 0x2253130, "wr23dPKyWc0#B#C"),
-                                        0x22fec, 0x4f8, 0);
-                                scratch(ScratchOp::wait, activate(Through::launch, 0x2252f68, "VmW0Tdpy420#B#C"),
-                                        0x32c5c, 0x4a8, 0x234b0);
-                                PlatformCall relocate{Service::scratch_copy, user_trap + 10, image.bias + 0x230db,
-                                                      builder - 0x4b8, dcb, builder - 0x468};
-                                relocate.callers = PlatformCall::Callers{builder - 0x490, builder,
-                                                                         image.bias + 0x32c80, image.bias + 0x32a03};
-                                updates.push_back(relocate);
-                                auto patch = [&](PatchOp op, uint64_t trap, uint64_t ret, uint64_t thunk) {
-                                    PlatformCall site{Service::scratch_patch, trap, image.bias + ret, builder - 0x488,
-                                                      builder - 0x478, dcb, uint64_t(op), image.bias + thunk};
-                                    site.callers = PlatformCall::Callers{builder, builder + 0x80,
-                                                                         image.bias + 0x32a03, image.bias + 0x1cffe};
-                                    updates.push_back(site);
-                                };
-                                patch(PatchOp::payload, user_trap + 182, 0x32ca2, 0x27de0);
-                                patch(PatchOp::write, activate(Through::launch, 0x2252b48, "fPSCdQxgpSw#B#C"), 0x32cbc, 0x27ec0);
-                                patch(PatchOp::wait, activate(Through::launch, 0x2252d88, "3KDcnM3lrcU#B#C"), 0x32cc7, 0x27e30);
-                                patch(PatchOp::release, activate(Through::launch, 0x2252be8, "0fWWK5uG9rQ#B#C"), 0x32cd2, 0x27e70);
-                                const auto acquire = activate(Through::launch, 0x2252ea8, "57labkp+rSQ#B#C");
-                                PlatformCall label{Service::acquire, acquire, image.bias + 0x32cf8, builder - 0x498,
-                                                   dcb, 1, 0, image.bias + 0x23190};
-                                label.callers = PlatformCall::Callers{builder, builder + 0x80,
-                                                                      image.bias + 0x32a03, image.bias + 0x1cffe};
-                                updates.push_back(label);
-                                PlatformCall global{Service::acquire, acquire, image.bias + 0x32aa9, builder - 8,
-                                                    dcb, 0, 0, image.bias + 0x23190};
-                                global.callers = PlatformCall::Callers{builder + 0x80, builder + 0x100,
-                                                                       image.bias + 0x1cffe, image.bias + 0x261efd};
-                                updates.push_back(global);
+                                sync_sites.append(updates, event_sp, event_sp + 0xf8, 0x1cffe, 0x261efd);
+                                const auto target_sp = main_sp - 0x5f8;
+                                sync_sites.append(updates, target_sp, target_sp + 0x138, 0x1d527, 0x1c8c4);
                                 const auto viewport_sp = main_sp - 0x598;
                                 for (const bool add : {false, true}) {
                                     PlatformCall site{add ? Service::cx_add : Service::cx_copy,

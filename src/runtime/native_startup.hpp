@@ -63,6 +63,7 @@ struct PlatformCall {
         }
     };
     std::optional<Callers> callers{};
+    bool surface_sync{};
     uint64_t parent_return{};
 };
 struct TextureSites {
