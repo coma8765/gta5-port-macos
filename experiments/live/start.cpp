@@ -592,6 +592,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 auto& updates = startup.main_call->update_calls;
                                 const auto copies = update_copy_sites(image.bias, main_sp);
                                 updates.insert(updates.end(), copies.begin(), copies.end());
+                                const auto buffer_sp = main_sp - 0x3d8;
+                                for (const auto parent : {0x166493, 0x166520, 0x1665a7}) {
+                                    PlatformCall buffer{Service::copy, user_trap + 10, image.bias + 0x1cfa5,
+                                                        buffer_sp, 0, buffer_sp + 0x388, 16};
+                                    buffer.parent_return = image.bias + parent;
+                                    startup.main_call->update_buffers.push_back(buffer);
+                                }
                                 const auto vibration_sp = main_sp - 0x3f8;
                                 updates.push_back({Service::pad_vibration, activate(Through::launch, 0x22528c8, "yFVnOdGxvZY#M#N"),
                                                    image.bias + 0x197eb, vibration_sp, vibration_sp + 30});

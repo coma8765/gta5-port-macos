@@ -1137,6 +1137,56 @@ void shader_upload() {
     check(upload.begin(memory, ranges, base), "fresh shader sequence");
 }
 
+void stack_buffer_copy(cpu::Engine& engine, const MappedBuffers& buffers, const services::DirectMemory& direct) {
+    constexpr uint64_t sp = frame - 0x408, descriptor = sp + 0x100, dst = services::DirectMemory::base;
+    PlatformCall site{Service::copy, 0x4040, 0x800020, sp, 0, sp + 0x388, 16};
+    site.parent_return = 0x800030;
+    cpu::Exit exit{cpu::Reason::service, {.rip = site.trap_pc + 1, .rsp = sp, .rdi = dst,
+        .rsi = site.source, .rdx = 16, .rbp = sp + 40}, {}, site.trap_pc};
+    services::Heap heap;
+    auto store = [&](uint64_t address, uint64_t value) {
+        engine.write(address, std::bit_cast<std::array<uint8_t, 8>>(value));
+    };
+    const std::array<std::array<uint64_t, 2>, 7> fields{{
+        {sp + 8, descriptor}, {sp + 16, 16ull << 32}, {sp + 24, site.source},
+        {sp + 32, descriptor}, {sp + 40, sp + 0x3a8}, {sp + 48, site.parent_return},
+        {descriptor, (0x2345ull << 48) | dst}}};
+    for (auto [address, value] : fields) store(address, value);
+    std::array<uint8_t, 16> data{};
+    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i + 1);
+    engine.write(site.source, data);
+    std::array<uint8_t, 17> sentinel{}, result{};
+    sentinel.fill(0xa5);
+    engine.write(dst, sentinel);
+    auto select = [&] { return buffers.copy(site, exit, heap, direct, engine, true); };
+    check(!buffers.copy(site, exit, heap, direct, engine), "stack source outside update");
+    check(!buffers.copy(site, exit, heap, services::DirectMemory{}, engine, true), "missing update mapping");
+    for (auto [address, value] : fields) {
+        store(address, value ^ (address == sp + 16 ? 1ull << 32 : 1ull));
+        check(!select(), "changed stack buffer field");
+        store(address, value);
+    }
+    for (auto field : {&site.length, &site.source, &exit.state.rdx, &exit.state.rdi, &exit.state.rbp}) {
+        ++*field;
+        check(!select(), "changed update copy arguments");
+        --*field;
+    }
+    const auto source = site.source;
+    for (auto address : {heap.malloc(16), sp + 48, sp + 0x3a8 - 15}) {
+        exit.state.rsi = site.source = address;
+        store(sp + 24, address);
+        check(!select(), "update source outside parent locals");
+    }
+    exit.state.rsi = site.source = source;
+    store(sp + 24, source);
+    auto& memory = engine.memory();
+    check(memory.read(dst, result) == cpu::CopyResult::ok && result == sentinel, "rejected update wrote bytes");
+    const auto copy = select().value();
+    check(services::guest_memcpy(memory, copy.output, copy.source, copy.length) == dst &&
+          memory.read(dst, result) == cpu::CopyResult::ok && result.back() == sentinel.back() &&
+          std::equal(data.begin(), data.end(), result.begin()), "checked stack buffer copy");
+}
+
 void standalone_mapping(uint64_t variant) {
     MainCall main{};
     main.texture = texture_sites(0x800000, frame);
@@ -1212,6 +1262,7 @@ void standalone_mapping(uint64_t variant) {
         --copy.state.rdi;
         heap.free(src);
         check(!accepts(), "stale buffer source");
+        stack_buffer_copy(*engine, buffers, direct);
     }
     check(!upload.active() && direct.mapped(services::DirectMemory::base, args.rdi), "mapping lifetime");
 }

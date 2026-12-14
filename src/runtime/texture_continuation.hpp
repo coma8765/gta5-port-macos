@@ -13,14 +13,28 @@ public:
 
     std::optional<PlatformCall> copy(PlatformCall site, const cpu::Exit& exit,
                                      const services::Heap& heap, const services::DirectMemory& direct,
-                                     cpu::Engine& engine) const {
+                                     cpu::Engine& engine, bool update = false) const {
         const auto& r = exit.state;
         const auto it = buffers.find(r.rdi);
         if (it == buffers.end() || !direct.mapped(r.rdi, it->second) ||
             site.service != Service::copy || exit.reason != cpu::Reason::service ||
             exit.trap_pc != site.trap_pc || r.rip != site.trap_pc + 1 || r.rsp != site.rsp ||
-            r.rbp != r.rsp + 40 || !r.rdx || r.rdx > site.length || r.rdx > it->second ||
-            !heap.contains(r.rsi, r.rdx) || !engine.gpu_readable(r.rdi, r.rdx)) return {};
+            r.rsp > UINT64_MAX - 40 || r.rbp != r.rsp + 40 || !r.rdx || r.rdx > site.length ||
+            r.rdx > it->second || !engine.gpu_readable(r.rdi, r.rdx)) return {};
+        if (update) {
+            if (site.length != 16 || r.rdx != 16 || r.rsi != site.source || !site.parent_return ||
+                r.rsp > UINT64_MAX - 0x3a8 || r.rsi < r.rsp + 56 || r.rsi > r.rsp + 0x3a8 - 16) return {};
+            auto word = [&](uint64_t address) -> std::optional<uint64_t> {
+                std::array<uint8_t, 8> data{};
+                if (engine.memory().read(address, data) != cpu::CopyResult::ok) return {};
+                return std::bit_cast<uint64_t>(data);
+            };
+            const auto descriptor = word(r.rsp + 8);
+            if (!descriptor || !*descriptor || descriptor != word(r.rsp + 32) ||
+                word(r.rsp + 40) != r.rsp + 0x3a8 || word(r.rsp + 48) != site.parent_return) return {};
+            const auto address = word(*descriptor);
+            if (!address || (*address & 0xffffffffffffull) != r.rdi) return {};
+        } else if (!heap.contains(r.rsi, r.rdx)) return {};
         std::array<uint8_t, 4> length{};
         std::array<uint8_t, 8> source{};
         if (engine.memory().read(r.rbp - 20, length) != cpu::CopyResult::ok ||
