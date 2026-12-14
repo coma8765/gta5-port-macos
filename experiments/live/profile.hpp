@@ -1,7 +1,5 @@
 #pragma once
 #include "modes.hpp"
-#include "services/static_guard.hpp"
-#include "services/random.hpp"
 #include "runtime/agc_flip.hpp"
 #include "runtime/agc_indirect.hpp"
 #include "runtime/agc_prim.hpp"
@@ -28,6 +26,8 @@
 #include "services/system_status.hpp"
 #include "services/constructors.hpp"
 #include "services/scalar_math.hpp"
+#include "services/static_guard.hpp"
+#include "services/random.hpp"
 #include "services/thread_pad.hpp"
 #include "services/defaults.hpp"
 #include "services/registration.hpp"
