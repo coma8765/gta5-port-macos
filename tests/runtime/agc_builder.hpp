@@ -18,17 +18,24 @@ inline void test_agc_builder() {
         return call;
     };
     SyncBuilder builder;
-    for (uint64_t frame : {0x8000, 0x9000}) {
+    auto exercise = [&](uint64_t frame, bool surface) {
         const auto other = frame ^ 0x1000;
-        if (!builder.accepts(copy(frame))) throw std::runtime_error("builder did not reset");
-        builder.returned(copy(frame));
+        auto start = copy(frame);
+        start.surface_sync = surface;
+        if (!builder.accepts(start)) throw std::runtime_error("builder did not reset");
+        builder.returned(start);
         if (builder.accepts(copy(other))) throw std::runtime_error("pending builder replaced");
         auto check = [&](Service service, uint64_t source, uint64_t op = 0) {
-            const auto current = step(frame, service, source, op);
+            auto current = step(frame, service, source, op);
+            current.surface_sync = surface;
+            auto crossed = step(other, service, source, op);
+            crossed.surface_sync = surface;
+            auto variant = current;
+            variant.surface_sync = !surface;
             auto missing = current;
             missing.callers.reset();
-            if (builder.accepts(step(other, service, source, op)) || builder.accepts(missing) ||
-                !builder.accepts(current))
+            if (builder.accepts(crossed) || builder.accepts(variant) ||
+                builder.accepts(missing) || !builder.accepts(current))
                 throw std::runtime_error("wrong synchronization builder");
             builder.returned(current);
         };
@@ -36,7 +43,13 @@ inline void test_agc_builder() {
             check(Service::scratch_patch, 0x4000, uint64_t(op));
         check(Service::acquire, 1);
         check(Service::acquire, 0);
-        if (builder.accepts(step(frame, Service::acquire, 0, 0)))
+        auto replay = step(frame, Service::acquire, 0, 0);
+        replay.surface_sync = surface;
+        if (builder.accepts(replay))
             throw std::runtime_error("completed builder replayed");
+    };
+    for (bool surface : {false, true}) {
+        exercise(0x8000, surface);
+        exercise(0x9000, surface);
     }
 }
