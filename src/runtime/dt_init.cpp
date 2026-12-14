@@ -4,6 +4,7 @@
 #include "runtime/shader_upload.hpp"
 #include "services/strings.hpp"
 #include "runtime/sample_decoder.hpp"
+#include "runtime/decoded_upload.hpp"
 #include "services/scalar_math.hpp"
 #include "services/compare.hpp"
 #include "services/format.hpp"
@@ -325,9 +326,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t sample_address{}, sample_size{};
     unsigned sample_index{};
     SampleStream stream;
-    std::map<uint64_t, uint64_t> decoded_bytes;
-    auto decoded = main.decoded_upload.begin();
-    uint64_t queued_voice{};
+    DecodedUpload decoded;
     auto sampler = main.sampler_setup.begin();
     unsigned sampler_index{};
     uint64_t sampler_depth{};
@@ -394,8 +393,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     after.rsp != r.rsp + 8 || after.fs != active_fs || after.rax != result)
                     throw std::runtime_error("invalid_decoder_return");
                 if (stream.index() == 4) {
-                    if (!decoded_bytes.emplace(sample_address, r.rcx * 2).second)
-                        throw std::runtime_error("duplicate_decoder_output");
+                    decoded.record(sample_address, r.rcx * 2, result);
                     ++decoded_streams;
                 }
                 if (!stream.index()) sample_address = sample_size = 0;
@@ -526,20 +524,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     next->output -= sampler_depth;
                     next->source += sampler_index;
                 }
-            } else if (joined_workers == parked.size() && decoded != main.decoded_upload.end() &&
-                       ret == decoded->return_pc) {
-                const auto& r = event.exit.state;
-                next = *decoded;
-                // The guest configures voices it does not immediately play.
-                next->source = next->service == Service::sampler_block ? r.rdi : queued_voice;
-                if (r.rsp != next->rsp || !next->source || r.rdi != next->source || r.rsi != next->output ||
-                    !ngs2.sampler_ready(r.rdi)) return event;
-                if (next->service == Service::sampler_block) {
-                    const auto data = stack_word(engine, next->output + 8);
-                    const auto it = decoded_bytes.find(data);
-                    if (it == decoded_bytes.end() || stack_word(engine, next->output + 24) != next->options ||
-                        stack_word(engine, next->options + 8) != it->second) return event;
-                }
+            } else if (joined_workers == parked.size() && decoded.accepts(main.decoded_upload, ret)) {
+                next = decoded.select(main.decoded_upload, event.exit, ret, ngs2,
+                                      [&](uint64_t address) { return stack_word(engine, address); });
                 decoded_step = true;
             } else if (main.join && ret == main.join->return_pc) {
                 next = *main.join;
@@ -1297,8 +1284,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         } else if (call.service == Service::sampler_gain || call.service == Service::mixer_gain) {
             ++platform_calls;
         } else if (decoded_step) {
-            queued_voice = call.service == Service::sampler_block ? call.source : 0;
-            if (++decoded == main.decoded_upload.end()) decoded = main.decoded_upload.begin();
+            decoded.returned(call);
             ++platform_calls;
         } else if (sample_step) {
             if (call.service == Service::direct_allocate) {
