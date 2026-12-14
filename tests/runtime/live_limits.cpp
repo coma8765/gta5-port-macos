@@ -4,7 +4,69 @@
 
 using namespace ps5::runtime;
 
+void upload_slices() {
+    using namespace std::chrono_literals;
+    using Clock = UploadSlices::Clock;
+    const auto start = Clock::now();
+    auto deadline = start + 5s;
+    unsigned end = 10;
+    UploadSlices slices{10, 5s};
+    std::stop_source stop;
+    stop.request_stop();
+    slices.released(1, 8, stop.get_token(), end, deadline, start + 1s);
+    slices.released(1, 8, {}, end, deadline, start + 5s);
+    slices.released(2, 8, {}, end, deadline, start + 1s);
+    slices.released(1, 11, {}, end, deadline, start + 1s);
+    if (slices.count != 1 || end != 10 || deadline != start + 5s)
+        throw std::logic_error("renewed cancelled, expired or skipped release");
+
+    for (unsigned i = 1; i < UploadSlices::cap; ++i) {
+        const auto now = start + i * 1s;
+        slices.released(i, 8 * i, {}, end, deadline, now);
+        slices.released(i, 8 * i + 1, {}, end, deadline, now + 1ms);
+        slices.released(i + 1, 8 * i, {}, end, deadline, now + 1ms);
+        if (slices.count != i + 1 || end != 8 * i + 10 || deadline != now + 5s)
+            throw std::logic_error("incorrect or duplicate slice");
+    }
+    const auto last = deadline;
+    const auto ticks = end;
+    slices.released(UploadSlices::cap, ticks, {}, end, deadline, last - 1s);
+    if (slices.count != UploadSlices::cap || end != ticks || deadline != last)
+        throw std::logic_error("slice cap exceeded");
+}
+
 int main() {
+    upload_slices();
+    auto launch = [](bool executed, bool verified, unsigned count, unsigned ticks, bool released,
+                     unsigned uploads, const char* reason, bool valid) {
+        LiveReport report;
+        try {
+            checkpoints(report, std::array{LiveMode::launch}, 10, [&](auto, auto& next, unsigned) {
+                next.result.executed = executed;
+                next.verified = verified;
+                next.texture_source_released = released;
+                next.result.continued_texture_uploads = uploads;
+                next.result.execution_slices = count;
+                next.result.dispatches = ticks;
+                next.result.reason = reason;
+            });
+            return valid && report.verified == verified && report.result.reason == reason;
+        } catch (const std::runtime_error& error) {
+            return !valid && !report.verified && std::string_view(error.what()) == "dispatch_limit";
+        }
+    };
+    for (bool verified : {false, true}) {
+        if (!launch(true, verified, 0, 1, false, 0, "service_boundary", false) ||
+            !launch(true, verified, UploadSlices::cap + 1, 12, true, UploadSlices::cap, "service_boundary", false) ||
+            !launch(true, verified, 2, 21, true, 0, "service_boundary", false) ||
+            !launch(true, verified, 2, 12, false, 0, "service_boundary", false) ||
+            !launch(true, verified, 3, 12, true, 0, "service_boundary", false) ||
+            !launch(true, verified, 2, 20, true, 0, "service_boundary", true)) return 1;
+    }
+    for (auto reason : {"cancelled", "deadline", "texture_upload_mismatch"}) {
+        if (!launch(true, false, 3, 22, true, 1, reason, true) ||
+            !launch(false, false, 0, 0, false, 0, reason, true)) return 1;
+    }
     using namespace live_profile;
     auto bad = adapters;
     bad[1].trap = bad[0].trap + 1;
