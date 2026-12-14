@@ -24,14 +24,17 @@ inline void test_agc_shaders() {
         put(4, 0x18u);
         put(8, uint64_t{88});   // User data starts at 96.
         put(32, uint64_t{120}); // SH starts at 152.
-        put(64, reg == 8 ? 368u : 376u);
+        put(64, reg == 0x20c ? 304u : reg == 8 ? 368u : 376u);
         put(68, reg == 8 ? 400u : 800u);
-        image[90] = reg == 8 ? 1 : reg == 0x108 ? 7 : 2;
+        image[90] = reg == 0x20c ? 0 : reg == 8 ? 1 : reg == 0x108 ? 7 : 2;
         image[92] = 2;
         put(152, Shader::ProgramPair{reg, entry, reg + 1, 0xcafe0000});
         engine->write(header, image);
-        shaders.create(engine->memory(), slot, header, code,
-                       [&](auto base, auto size) { return engine->gpu_readable(base, size); });
+        auto mapped = [&](auto base, auto size) { return engine->gpu_readable(base, size); };
+        if (reg == 0x20c)
+            shaders.create_embedded(engine->memory(), slot, header, code, {304, 800}, 0, mapped);
+        else
+            shaders.create(engine->memory(), slot, header, code, mapped);
         return Shader::ProgramPair{reg, uint32_t((code >> 8) + entry), reg + 1,
                                    0xcafe0000u | uint32_t(code >> 40)};
     };
@@ -94,6 +97,53 @@ inline void test_agc_shaders() {
         invalid.resources[0].bytes[offset] ^= 1;
         reject(shaders, invalid);
     }
+    // The compute program is embedded, has a nonzero entry offset, and
+    // shares no SH table entries with the graphics shaders.
+    constexpr auto cs = gs + 1024, program = a + 2048;
+    const auto c = create(cs, program, 0x20c, 1);
+    engine->write(program, std::array<uint8_t, 1>{81});
+    engine->write(program + 799, std::array<uint8_t, 1>{94});
+    auto compute = initial;
+    auto& stream = compute.commands.words;
+    // Opaque data includes a fake binding and dispatch, neither executable.
+    stream.insert(stream.end(), {0xc0041000, 0xc0027600, 0x20c, 0, 0, 0xc0031500});
+    const auto start = stream.size();
+    for (unsigned i = 0; i < 2; ++i) {
+        stream.insert(stream.end(), {0xc0027600, 0x20c, c[1], c[3],
+                                     0xc0017600, 0x212, 11, 0xc0031500, 17, 1, 1, 0x61});
+    }
+    capture = compute;
+    if (!runtime::capture_agc_shaders(*engine, shaders, capture, tables) ||
+        capture.resources.size() != 8 || !capture.vertex.words.empty() || !capture.fragment.words.empty())
+        throw std::runtime_error("missing or duplicated direct compute program");
+    gpu::validate_submission(capture);
+    verify(cs, 304);
+    verify(program, 800);
+    for (auto offset : {0, 1, 2, 3}) {
+        auto invalid = compute;
+        invalid.commands.words[start + offset] ^= 1;
+        reject(shaders, invalid);
+    }
+    for (uint32_t reg : {8u, 9u, 0xc7u}) {
+        auto stale = compute;
+        stale.commands.words.insert(stale.commands.words.end(), {0xc0027600, reg, 1, 2});
+        reject(shaders, stale);
+    }
+    auto invalid = compute;
+    invalid.commands.words[start + 3] ^= 0x10000; // Preserve address, alter HI flags.
+    reject(shaders, invalid);
+    invalid = compute;
+    invalid.commands.words[start + 1] = 0x20b; // LO without HI.
+    reject(shaders, invalid);
+    invalid.commands.words[start + 1] = 0x240; // User data cannot bind a dispatch.
+    reject(shaders, invalid);
+    invalid = compute;
+    invalid.commands.words.pop_back();
+    reject(shaders, invalid);
+    engine->write(cs + 303, std::array<uint8_t, 1>{1});
+    reject(shaders, compute);
+    engine->write(cs + 303, std::array<uint8_t, 1>{0});
+
     auto overlap = initial;
     overlap.commands.address = b;
     reject(shaders, overlap);
