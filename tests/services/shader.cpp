@@ -8,7 +8,7 @@ using namespace ps5::services;
 
 namespace {
 constexpr uint64_t header = 0x40000100, code = 0x123456780000, output = 0x700008;
-using Image = std::array<uint8_t, 376>;
+using Image = std::array<uint8_t, 400>;
 
 void require(bool ok, const char* why) {
     if (!ok) throw std::runtime_error(why);
@@ -57,16 +57,17 @@ struct Memory final : cpu::GuestMemory {
     uint64_t denied{};
     bool readable = true;
     unsigned header_writes{};
+    size_t extent = 376;
 
     cpu::CopyResult read(uint64_t address, std::span<uint8_t> bytes) override {
-        if (!readable || address != header || bytes.size() != image.size())
+        if (!readable || address < header || address - header > extent || bytes.size() > extent - (address - header))
             return cpu::CopyResult::protected_access;
-        std::copy(image.begin(), image.end(), bytes.begin());
+        std::copy_n(image.begin() + (address - header), bytes.size(), bytes.begin());
         return cpu::CopyResult::ok;
     }
     cpu::CopyResult write(uint64_t address, std::span<const uint8_t> bytes) override {
         if (address == denied) return cpu::CopyResult::protected_access;
-        if (address == header && bytes.size() == image.size()) {
+        if (address == header && bytes.size() == extent) {
             std::copy(bytes.begin(), bytes.end(), image.begin());
             ++header_writes;
         } else if (address == output && bytes.size() == 8) {
@@ -77,7 +78,7 @@ struct Memory final : cpu::GuestMemory {
 };
 
 bool mapped(uint64_t address, size_t count) {
-    return (address == header && count == 376) || (address == code && count == 800);
+    return (address == header && (count == 96 || count == 376)) || (address == code && count == 800);
 }
 
 void reject(std::string_view reason, auto call) {
@@ -132,8 +133,116 @@ void success() {
     Shader other;
     require(!other.lookup(header), "session leak");
     reject("unsupported_shader_header", [&] { other.create(m, output, header, code, mapped); });
-    ++m.image.back();
+    ++m.image[m.extent - 1];
     reject("shader_changed", [&] { session.create(m, output, header, code, mapped); });
+}
+
+void compact_pixel() {
+    Memory m;
+    m.extent = 368;
+    // Generated pixel header with no outputs, a program pair and an
+    // empty final array pointing exactly one past the shorter image.
+    m.image.fill(0);
+    put(m.image, 0, 0x34333231u);
+    put(m.image, 4, 0x18u);
+    put(m.image, 8, 264ull);   // user data @272
+    put(m.image, 24, 176ull);  // CX @200
+    put(m.image, 32, 120ull);  // SH @152
+    put(m.image, 40, 56ull);   // specials @96
+    put(m.image, 48, 96ull);   // inputs @144
+    put(m.image, 64, 368u);
+    put(m.image, 68, 400u);
+    put(m.image, 80, 2u);
+    m.image[88] = 48;
+    m.image[90] = 1;
+    m.image[91] = 9;
+    m.image[92] = 6;
+    put(m.image, 152, 8u);
+    put(m.image, 160, 9u);
+    put(m.image, 272, 56ull);
+    put(m.image, 304, 64ull);
+    m.image[316] = 11;
+    m.image[368] = 0xa5;
+    auto compact = [](uint64_t address, size_t n) {
+        return (address == header && (n == 96 || n == 368)) || (address == code && n == 400);
+    };
+    Shader session;
+    auto invalid = [&](size_t offset, auto value, std::string_view reason) {
+        Memory bad = m;
+        put(bad.image, offset, value);
+        reject(reason, [&] { session.create(bad, output, header, code, compact); });
+        require(!bad.header_writes && !session.lookup(header), "compact shader partially created");
+    };
+    invalid(64, 376u, "unsupported_shader_header");
+    invalid(68, 800u, "unsupported_shader_header");
+    invalid(90, uint8_t{2}, "unsupported_shader_type");
+    invalid(156, 2u, "invalid_shader_program"); // entry at +512
+    invalid(304, 66ull, "invalid_shader_pointer");
+    invalid(324, uint16_t{1}, "invalid_shader_pointer");
+
+    const auto before = m.image;
+    m.denied = output;
+    reject("shader_output_unwritable", [&] { session.create(m, output, header, code, compact); });
+    require(!session.lookup(header) && m.image == before && m.header_writes == 2, "compact rollback");
+    m.denied = 0;
+    auto expected = before;
+    put(expected, 8, header + 272);
+    put(expected, 16, code);
+    put(expected, 24, header + 200);
+    put(expected, 32, header + 152);
+    put(expected, 40, header + 96);
+    put(expected, 48, header + 144);
+    put(expected, 156, uint32_t(code >> 8));
+    put(expected, 164, uint32_t(code >> 40));
+    put(expected, 272, header + 328);
+    put(expected, 304, header + 368);
+    for (int i = 0; i < 2; ++i) {
+        require(!session.create(m, output, header, code, compact), "compact creation");
+        require(m.slot == header && m.image == expected && m.header_writes == 3, "compact relocation");
+    }
+}
+
+void copied_pixel() {
+    for (unsigned length : {360, 368, 376, 384, 392}) {
+        Memory m;
+        m.extent = length;
+        const unsigned bytes = length == 392 ? 65536 : 16;
+        put(m.image, 64, length);
+        put(m.image, 68, bytes);
+        put(m.image, 128, uint64_t(length - 128)); // empty array at end
+        put(m.image, 172, 0u);
+        m.image[length] = 0x5a;
+        auto regions = [&](uint64_t address, size_t n) {
+            return (address == header && (n == 96 || n == length)) || (address == code && n == bytes);
+        };
+        Shader session;
+        const Shader::Sizes copied{length, bytes};
+        const auto original = m.image;
+        reject("unsupported_shader_header", [&] { session.create(m, output, header, code, regions); });
+        for (auto wrong : {Shader::Sizes{length, bytes + 16}, Shader::Sizes{length + 8, bytes},
+                           Shader::Sizes{length, (1ull << 32) + bytes}})
+            reject("unsupported_shader_header", [&] { session.create(m, output, header, code, regions, wrong); });
+        m.image[90] = 2;
+        reject("unsupported_shader_type", [&] { session.create(m, output, header, code, regions, copied); });
+        m.image[90] = 1;
+        m.denied = output;
+        reject("shader_output_unwritable", [&] { session.create(m, output, header, code, regions, copied); });
+        require(m.image == original && !session.lookup(header) && m.header_writes == 2, "copied pixel rollback");
+        m.denied = 0;
+        require(!session.create(m, output, header, code, regions, copied), "copied pixel creation");
+        require(m.slot == header && m.image[length] == 0x5a && m.header_writes == 3, "copied pixel bounds");
+        ++m.image[length - 1];
+        reject("shader_changed", [&] { session.create(m, output, header, code, regions, copied); });
+    }
+    for (auto bad : {Shader::Sizes{352, 16}, Shader::Sizes{364, 16}, Shader::Sizes{400, 16},
+                     Shader::Sizes{376, 0}, Shader::Sizes{376, 17}, Shader::Sizes{376, 65552}}) {
+        Memory m;
+        put(m.image, 64, uint32_t(bad.header));
+        put(m.image, 68, uint32_t(bad.code));
+        Shader session;
+        reject("unsupported_shader_header", [&] { session.create(m, output, header, code, mapped, bad); });
+        require(!m.header_writes && !session.lookup(header), "unbounded pixel accepted");
+    }
 }
 
 void failures() {
@@ -190,5 +299,7 @@ void failures() {
 int main() {
     binding();
     success();
+    compact_pixel();
+    copied_pixel();
     failures();
 }
