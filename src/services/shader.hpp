@@ -7,6 +7,7 @@
 #include <bitset>
 #include <cstring>
 #include <map>
+#include <optional>
 
 namespace ps5::services {
 // https://github.com/claimore22/ps5rs/blob/6122a08e05bebf74f997358fa6ed3138e11fedeb/data/stubs/by_library/libSceAgc.txt#L145
@@ -23,7 +24,14 @@ inline bool shader_binding(const loader::Binding& binding, uint64_t trap) {
 // https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/SceShaders.hpp#L6-L89
 class Shader {
 public:
-    static constexpr size_t header_bytes = 376, code_bytes = 800;
+    static constexpr size_t header_bytes = 376, code_bytes = 800, max_header = 392;
+    struct Sizes {
+        uint64_t header, code;
+        bool valid_pixel() const {
+            return header >= 360 && header <= max_header && header % 8 == 0 &&
+                   code && code <= 65536 && code % 16 == 0;
+        }
+    };
     struct Record {
         uint64_t header, code;
         uint8_t type;
@@ -31,8 +39,7 @@ public:
 
 private:
     static_assert(std::endian::native == std::endian::little);
-    using Image = std::array<uint8_t, header_bytes>;
-    struct Sizes { uint32_t header, code; };
+    using Image = std::array<uint8_t, max_header>;
     static constexpr Sizes pixel{368, 400};
     struct Entry {
         Sizes sizes;
@@ -58,7 +65,7 @@ private:
         // All relative pointers are based at their own 64-bit field. Restrict
         // the profile to disjoint sections after the 96-byte fixed header.
         // Empty arrays can point one past the image, as on hardware.
-        std::bitset<header_bytes> used;
+        std::bitset<max_header> used;
         auto resolve = [&](size_t pos, uint64_t length, size_t alignment) -> size_t {
             uint64_t relative;
             read(pos, relative);
@@ -118,7 +125,7 @@ public:
     // Caller gates on AGC initialization and checks both direct mappings.
     // Alignment, allocation and size checks are this profile's restrictions.
     uint32_t create(cpu::GuestMemory& memory, uint64_t output, uint64_t header, uint64_t code,
-                    auto&& mapped) {
+                    auto&& mapped, std::optional<Sizes> copied = std::nullopt) {
         constexpr uint64_t end = 1ull << 48;
         auto fits = [&](uint64_t base, size_t bytes) {
             return base && base <= end - bytes && (base & 0xffff) + bytes <= 0x10000;
@@ -126,12 +133,15 @@ public:
         auto aliases = [&](uint64_t address, size_t length) {
             return output < address + length && address < output + 8;
         };
-        // Read the fixed portion once. Only the two observed size pairs
-        // can select the extent of any subsequent read, write or rollback.
+        // Variable pixel headers require independently checked copies of
+        // both sections. Without those extents retain the two fixed profiles.
+        if (copied && !copied->valid_pixel())
+            throw std::runtime_error("unsupported_shader_header");
+        const auto minimum_code = copied ? copied->code : pixel.code;
         constexpr size_t fixed = 96;
         if (!output || output % 8 || output > end - 8 ||
-            !fits(header, fixed) || header % 8 || !fits(code, pixel.code) || code % 256 ||
-            (header >> 16) == (code >> 16) || aliases(header, fixed) || aliases(code, pixel.code) ||
+            !fits(header, fixed) || header % 8 || !fits(code, minimum_code) || code % 256 ||
+            (header >> 16) == (code >> 16) || aliases(header, fixed) || aliases(code, minimum_code) ||
             !mapped(header, fixed))
             throw std::runtime_error("invalid_shader_mapping");
         Image original{};
@@ -140,11 +150,15 @@ public:
         Sizes sizes{};
         std::memcpy(&sizes.header, original.data() + 64, 4);
         std::memcpy(&sizes.code, original.data() + 68, 4);
-        if (sizes.header == pixel.header && sizes.code == pixel.code) {
-            if (original[90] != 1) throw std::runtime_error("unsupported_shader_type");
-        } else if (sizes.header != header_bytes || sizes.code != code_bytes) {
+        if (copied) {
+            if (sizes.header != copied->header || sizes.code != copied->code)
+                throw std::runtime_error("unsupported_shader_header");
+        } else if ((sizes.header != header_bytes || sizes.code != code_bytes) &&
+                   (sizes.header != pixel.header || sizes.code != pixel.code)) {
             throw std::runtime_error("unsupported_shader_header");
         }
+        if ((copied || sizes.header == pixel.header) && original[90] != 1)
+            throw std::runtime_error("unsupported_shader_type");
         if (!fits(header, sizes.header) || !fits(code, sizes.code) ||
             aliases(header, sizes.header) || aliases(code, sizes.code) ||
             !mapped(header, sizes.header) || !mapped(code, sizes.code))
