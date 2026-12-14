@@ -1,5 +1,6 @@
 #include "records.hpp"
 #include "dcb.hpp"
+#include "sync.hpp"
 #include "runtime/agc_flip.hpp"
 #include "agc_indirect.hpp"
 #include "agc_prim.hpp"
@@ -904,6 +905,29 @@ void nested_gain() {
     check(!mixed(), "accepted sampler caller at nested mixer site");
 }
 
+void sync_callers() {
+    constexpr uint64_t bias = 0x800000;
+    unsigned activations = 0;
+    SyncSites sites(bias, 0x900000, [&](auto mode, uint64_t, const char*) {
+        check(mode == Through::launch, "unexpected sync activation");
+        return user_trap + 2 * ++activations;
+    });
+    std::vector<PlatformCall> calls;
+    const auto first = frame - 0x558, second = frame - 0x5f8;
+    sites.append(calls, first, first + 0xf8, 0x1cffe, 0x261efd);
+    sites.append(calls, second, second + 0x138, 0x1d527, 0x1c8c4);
+    check(activations == 9 && calls.size() == 28, "shared sync import count");
+    for (size_t i = 0; i < 14; ++i) {
+        const auto& a = calls[i];
+        const auto& b = calls[i + 14];
+        check(a.service == b.service && a.return_pc == b.return_pc && a.trap_pc == b.trap_pc &&
+              a.rsp - b.rsp == first - second, "sync call layout");
+    }
+    check(calls[14].callers->parent == second + 0x138 &&
+          calls[22].callers->parent_resume == bias + 0x1d527 &&
+          calls.back().callers->parent_resume == bias + 0x1c8c4, "sync caller identity");
+}
+
 void post_pixel_calls() {
     constexpr uint64_t bias = 0x800000;
     std::vector<PlatformCall> calls;
@@ -1559,6 +1583,7 @@ int main(int argc, char** argv) try {
     layout();
     mapping();
     libc_calls();
+    sync_callers();
     post_pixel_calls();
     test_static_guard();
     test_guest_rand();

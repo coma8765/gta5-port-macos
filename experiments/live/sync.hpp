@@ -1,0 +1,67 @@
+#pragma once
+#include "profile.hpp"
+#include "runtime/native_startup.hpp"
+
+namespace ps5::runtime::live_profile {
+// Activate the shared imports once per launch. Each caller retains its own
+// exact stack locations and both return addresses.
+class SyncSites {
+    uint64_t bias, dcb;
+    uint64_t event, nop, write, release, wait, patch_write, patch_wait, patch_release, acquire;
+
+public:
+    SyncSites(uint64_t bias, uint64_t dcb, auto activate) : bias(bias), dcb(dcb) {
+        event = activate(Through::launch, 0x2252e48, "aJf+j5yntiU#B#C");
+        nop = activate(Through::launch, 0x2253088, "LtTouSCZjHM#B#C");
+        write = activate(Through::launch, 0x2252f70, "i1jyy49AjXU#B#C");
+        release = activate(Through::launch, 0x2253130, "wr23dPKyWc0#B#C");
+        wait = activate(Through::launch, 0x2252f68, "VmW0Tdpy420#B#C");
+        patch_write = activate(Through::launch, 0x2252b48, "fPSCdQxgpSw#B#C");
+        patch_wait = activate(Through::launch, 0x2252d88, "3KDcnM3lrcU#B#C");
+        patch_release = activate(Through::launch, 0x2252be8, "0fWWK5uG9rQ#B#C");
+        acquire = activate(Through::launch, 0x2252ea8, "57labkp+rSQ#B#C");
+    }
+
+    void append(std::vector<PlatformCall>& calls, uint64_t event_sp, uint64_t parent,
+                uint64_t resume, uint64_t parent_resume) const {
+        const PlatformCall::Callers outer{event_sp + 0x78, parent, bias + resume, bias + parent_resume};
+        auto record_event = [&](uint64_t ret, uint64_t type) {
+            calls.push_back({Service::event_write, event, bias + ret, event_sp, dcb, type, 0, bias + 0x233b0});
+            calls.back().callers = outer;
+        };
+        record_event(0x327e2, 16);
+        record_event(0x329b1, 46);
+        record_event(0x329ed, 44);
+
+        const auto builder = event_sp - 8;
+        const auto descriptor = builder - 0x468;
+        const PlatformCall::Callers inner{builder, outer.rbp, bias + 0x32a03, outer.resume};
+        auto scratch = [&](ScratchOp op, uint64_t trap, uint64_t ret, uint64_t depth, uint64_t thunk) {
+            calls.push_back({Service::scratch, trap, bias + ret, builder - depth, descriptor,
+                             bias + 0x22bb0, uint64_t(op), thunk ? bias + thunk : 0});
+            calls.back().parent_return = inner.resume;
+        };
+        scratch(ScratchOp::nop, nop, 0x32bd5, 0x488, 0x23000);
+        scratch(ScratchOp::write, write, 0x32c04, 0x498, 0x23210);
+        scratch(ScratchOp::release, release, 0x22fec, 0x4f8, 0);
+        scratch(ScratchOp::wait, wait, 0x32c5c, 0x4a8, 0x234b0);
+
+        calls.push_back({Service::scratch_copy, user_trap + 10, bias + 0x230db, builder - 0x4b8, dcb, descriptor});
+        calls.back().callers = PlatformCall::Callers{builder - 0x490, builder, bias + 0x32c80, inner.resume};
+        auto patch = [&](PatchOp op, uint64_t trap, uint64_t ret, uint64_t thunk) {
+            calls.push_back({Service::scratch_patch, trap, bias + ret, builder - 0x488,
+                             builder - 0x478, dcb, uint64_t(op), bias + thunk});
+            calls.back().callers = inner;
+        };
+        patch(PatchOp::payload, user_trap + 182, 0x32ca2, 0x27de0);
+        patch(PatchOp::write, patch_write, 0x32cbc, 0x27ec0);
+        patch(PatchOp::wait, patch_wait, 0x32cc7, 0x27e30);
+        patch(PatchOp::release, patch_release, 0x32cd2, 0x27e70);
+
+        calls.push_back({Service::acquire, acquire, bias + 0x32cf8, builder - 0x498, dcb, 1, 0, bias + 0x23190});
+        calls.back().callers = inner;
+        calls.push_back({Service::acquire, acquire, bias + 0x32aa9, builder - 8, dcb, 0, 0, bias + 0x23190});
+        calls.back().callers = outer;
+    }
+};
+}
