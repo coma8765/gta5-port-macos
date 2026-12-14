@@ -2,11 +2,11 @@
 #include "runtime/agc_flip.hpp"
 #include "agc_indirect.hpp"
 #include "agc_prim.hpp"
-#include "agc_tables.hpp"
-#include "agc_shaders.hpp"
 #include "agc_direct.hpp"
 #include "agc_payload.hpp"
 #include "agc_interpolant.hpp"
+#include "agc_tables.hpp"
+#include "agc_shaders.hpp"
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
 #include "runtime/shader_upload.hpp"
@@ -1200,11 +1200,11 @@ int main(int argc, char** argv) try {
     reset_queue();
     test_agc_indirect();
     test_agc_prim();
-    test_agc_tables();
-    test_agc_shaders();
     test_agc_direct();
     test_agc_payload();
     test_agc_interpolant();
+    test_agc_tables();
+    test_agc_shaders();
     decoded_upload();
     layout();
     mapping();
