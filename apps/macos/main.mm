@@ -45,7 +45,7 @@ struct ReplaySession {
     unsigned _submitted, _presented;
     NSButton *_openCapture, *_previous, *_next;
     NSSlider *_position;
-    NSURL *_captureURL, *_smokeCapture;
+    NSURL *_captureURL, *_smokeCapture, *_smokeImage;
     dispatch_queue_t _replayWorker;
     std::shared_ptr<ReplaySession> _replay;
     NSInteger _frameIndex;
@@ -165,7 +165,12 @@ struct ReplaySession {
         if (flag + 1 >= args.count) exit(2);
         _smokeCapture = [NSURL fileURLWithPath:args[flag + 1]];
     }
-    BOOL smoke = _smokeCapture || [args containsObject:@"--smoke"];
+    if ([args containsObject:@"--smoke-launch"]) {
+        if (args.count != 3 || ![args[1] isEqual:@"--smoke-launch"] || !_mode.numberOfItems ||
+            ![_launch.toolTip isEqual:@"--execute-launch"]) exit(2);
+        _smokeImage = [NSURL fileURLWithPath:args[2]];
+    }
+    BOOL smoke = _smokeCapture || _smokeImage || [args containsObject:@"--smoke"];
     if (smoke) {
         if (!_viewport.device || !NSScreen.mainScreen) {
             fprintf(stderr, "no_display_or_device\n");
@@ -241,8 +246,43 @@ struct ReplaySession {
     [self performSelector:@selector(smokeReplay) withObject:nil afterDelay:0.2];
 }
 
+// Explicit private test. Interrupt qualification, then restart only after the
+// first worker has acknowledged cancellation and released its runner slot.
+- (void)smokeLaunchCompleted:(NSDictionary *)report error:(NSString *)error stopped:(BOOL)stopped {
+    if (!_window.visible || _quitting || !_launch.enabled || _stop.enabled || ![_launch.toolTip isEqual:@"--execute-launch"]) exit(1);
+    if (_smokeStep == 0) {
+        if (stopped || error || ![report[@"status"] isEqual:@"pass"] || ![report[@"executed"] isEqual:@NO]) exit(1);
+        ++_smokeStep;
+        [_launch performClick:nil];
+        if (!_stop.enabled || _launch.enabled) exit(1);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (self->_stop.enabled) {
+                ++self->_smokeStep;
+                [self->_stop performClick:nil];
+            }
+        });
+    } else if (_smokeStep <= 2) {
+        if (_smokeStep != 2 || !stopped || ![report[@"reason"] isEqual:@"cancelled"] || ![report[@"executed"] isEqual:@NO]) {
+            fprintf(stderr, "cancellation_failed %s\n", _details.string.UTF8String);
+            exit(1);
+        }
+        fprintf(stderr, "qualification_cancelled_restarting\n");
+        ++_smokeStep;
+        [_launch performClick:nil];
+        if (!_stop.enabled || _launch.enabled) exit(1);
+    } else {
+        if (!report) exit(1);
+        NSData *json = [NSJSONSerialization dataWithJSONObject:report options:0 error:nil];
+        if (!json || fwrite(json.bytes, 1, json.length, stdout) != json.length) exit(1);
+        putchar('\n');
+        exit(!stopped && !error && [report[@"executed"] isEqual:@YES] &&
+             [report[@"source_unchanged"] isEqual:@YES] && [report[@"verified"] isEqual:@YES] ? 0 : 1);
+    }
+}
+
 // Explicit display test. Exercise the same controls as a user without opening a source.
 - (void)smoke {
+    if (_smokeImage) return [self selectSource:_smokeImage];
     if (_smokeCapture) return [self smokeReplay];
     if (!_busy) {
         if (_draw.hiddenOrHasHiddenAncestor || _details.visibleRect.size.height < 40) {
@@ -316,11 +356,15 @@ struct ReplaySession {
     picker.canChooseDirectories = YES;
     [picker beginSheetModalForWindow:_window completionHandler:^(NSModalResponse result) {
         if (result != NSModalResponseOK) return;
-        self->_source = picker.URL;
-        self->_path.stringValue = self->_source.lastPathComponent;
-        self->_path.toolTip = self->_source.path;
-        [self run:self->_inspect];
+        [self selectSource:picker.URL];
     }];
+}
+
+- (void)selectSource:(NSURL *)url {
+    _source = url;
+    _path.stringValue = url.lastPathComponent;
+    _path.toolTip = url.path;
+    [self run:_inspect];
 }
 
 - (void)openCapture:(id)sender {
@@ -447,6 +491,7 @@ struct ReplaySession {
         [self->_details scrollRangeToVisible:NSMakeRange(0, 0)];
         self->_status.stringValue = report[@"reason"] ?: error ?: @"Finished";
         [self setBusy:NO];
+        if (self->_smokeImage) [self smokeLaunchCompleted:report error:error stopped:stopRequested];
     }];
 }
 

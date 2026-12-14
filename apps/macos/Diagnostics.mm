@@ -1,6 +1,7 @@
 #import "Runner.h"
 
 NSString *startupDescription(NSString *launchFlag) {
+    if ([launchFlag isEqual:@"--execute-launch"]) return @"Continue through supported operations until a blocker or execution limit.";
     if ([launchFlag isEqual:@"--execute"]) return @"Stop before the first imported service.";
     if ([launchFlag isEqual:@"--execute-init-env"]) return @"Return from _init_env and stop before atexit.";
     if ([launchFlag isEqual:@"--execute-atexit"]) return @"Register exit handlers and stop before DT_INIT.";
@@ -55,6 +56,8 @@ NSString *startupDescription(NSString *launchFlag) {
 // Report only observed progress, even if the selected mode aimed further.
 static NSString *progress(NSDictionary *report) {
     if (![report[@"executed"] isEqual:@YES]) return nil;
+    if ([report[@"graphics_submission"] isEqual:@"decoded"] &&
+        [report[@"graphics_source"] isEqual:@"live"]) return @"Guest graphics submission decoded";
     if ([report[@"video_buffers_registered"] isEqual:@YES]) return @"Two video buffers registered";
     if ([report[@"agc_initialized"] isEqual:@YES]) return @"AGC version 13 initialized";
     if ([report[@"uds_registered"] isEqual:@YES]) return @"Local UDS context registered";
@@ -108,7 +111,7 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
         if ([descriptor[key] length]) [lines addObject:descriptor[key]];
     }
     for (NSString *key in @[@"track", @"status", @"last_stage", @"reason", @"executed",
-                            @"verified", @"module", @"target", @"guest_pc", @"resume_pc",
+                            @"verified", @"module", @"provider", @"target", @"slot", @"guest_pc", @"fault_address", @"resume_pc",
                             @"return_pc", @"init_env_returned", @"atexit_returns",
                             @"graphics_submission", @"graphics_source", @"queue_id",
                             @"sequence", @"submit_pc", @"command_words", @"resource_count",
@@ -120,12 +123,12 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
                             @"submixer_handle", @"submixer_queried", @"rack_info_returned", @"voice_returns", @"voice_controls",
                             @"reverb_handle", @"mastering_handle", @"play_events", @"thread_status",
                             @"video_buffers_registered", @"agc_initialized", @"uds_registered", @"save_dialog_loaded", @"save_data_initialized", @"common_initialized", @"save_dialog_initialized",
-                            @"verified_prefixes", @"prefix_dispatches", @"provider", @"slot",
+                            @"verified_prefixes", @"prefix_dispatches",
                             @"dispatch_count", @"elapsed_us",
                             @"relative", @"eager", @"plt", @"deferred", @"source_unchanged"]) {
         id value = report[key];
         if (!value || value == NSNull.null) continue;
-        if ([key hasSuffix:@"_pc"]) value = [NSString stringWithFormat:@"0x%llx", [value unsignedLongLongValue]];
+        if ([key hasSuffix:@"_pc"] || [key isEqual:@"fault_address"]) value = [NSString stringWithFormat:@"0x%llx", [value unsignedLongLongValue]];
         else if (CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) value = [value boolValue] ? @"yes" : @"no";
         [lines addObject:[NSString stringWithFormat:@"%@  %@", key, value]];
     }
