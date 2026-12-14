@@ -1,5 +1,6 @@
 #include "ps5/cpu.hpp"
 #include "vex.hpp"
+#include "forward_copy.hpp"
 #include "vector.hpp"
 #include <unicorn/unicorn.h>
 
@@ -57,10 +58,16 @@ public:
         if (tag == address - address % page_size) tag = UINT64_MAX;
     }
 
-    // Only a whole executable page without guest write permission can
-    // provide a negative result. Otherwise use the ordinary decoder, also
-    // on a read failure. A positive match still checks the instruction.
-    bool possible_vex(uc_engine* uc, uint64_t pc) {
+    // Exclude executable pages and partial mappings with tail hooks.
+    bool ordinary_data(uint64_t address, size_t size, bool writable) const {
+        const auto it = mappings.upper_bound(address);
+        return it != mappings.end() && it->first % page_size == 0 &&
+               it->second.start <= address && size <= it->first - address &&
+               (it->second.flags == 6 || (!writable && it->second.flags == 4));
+    }
+
+    // Only whole executable pages without guest write permission qualify.
+    const uint8_t* immutable_text(uc_engine* uc, uint64_t pc) {
         const auto base = pc & ~uint64_t{page_size - 1};
         const auto slot = (pc / page_size) % slots;
         auto& bytes = text_pages[slot];
@@ -69,13 +76,13 @@ public:
             const auto it = mappings.upper_bound(base);
             if (it == mappings.end() || it->second.start > base || it->first - base < bytes.size() ||
                 (it->second.flags & 3) != 1)
-                return true;
+                return nullptr;
             // Invalidate the victim first in case the backend reads only a prefix.
             tag = UINT64_MAX;
-            if (uc_mem_read(uc, base, bytes.data(), bytes.size()) != UC_ERR_OK) return true;
+            if (uc_mem_read(uc, base, bytes.data(), bytes.size()) != UC_ERR_OK) return nullptr;
             tag = base;
         }
-        return (bytes[pc - base] & 0xfe) == 0xc4;
+        return bytes.data() + (pc - base);
     }
 
     void record(uint64_t address, uint64_t size, unsigned flags) {
@@ -212,7 +219,16 @@ class Unicorn final : public Engine {
             self.halt(Reason::cancelled, "deadline");
         else {
             self.started = true;
-            if (size < 3 || size > 9 || size == 7 || !self.checked.possible_vex(uc, pc)) return;
+            if (size < 3 || size > 9 || size == 7) return;
+            if (const auto* op = self.checked.immutable_text(uc, pc)) {
+                if (size == 4 && op[0] == 0x48 && pc % 4096 <= 4096 - forward_copy::width &&
+                    op[1] == 0x8b && op[2] == 0x45 && self.checkpoint - pc >= forward_copy::width) {
+                    if (!forward_copy::batch(uc, self.checked, op, self.remaining))
+                        self.halt(Reason::fault, "copy_commit_failed");
+                    return;
+                }
+                if ((op[0] & 0xfe) != 0xc4) return;
+            }
             const auto step = correct_vex(uc, self.checked, pc, size);
             if (step.next) {
                 if (uc_reg_write(uc, UC_X86_REG_RIP, &step.next) != UC_ERR_OK)

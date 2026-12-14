@@ -5,8 +5,11 @@
 #include <bit>
 #include <chrono>
 #include <initializer_list>
+#include <iostream>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
+#include <vector>
 
 using namespace ps5::cpu;
 using namespace std::chrono_literals;
@@ -490,6 +493,117 @@ void rewritten_operand(bool crosses_page) {
     }
 }
 
+std::vector<uint8_t> copy_kernel(bool scalar) {
+    std::vector<uint8_t> body;
+    auto emit = [&](std::initializer_list<uint8_t> bytes) {
+        body.insert(body.end(), bytes);
+    };
+    auto advance = [&](uint8_t slot, uint8_t reg) {
+        emit({0x48, 0x8b, 0x45, slot}); // movq local,%rax
+        if (scalar) emit({0x48, 0x8b, uint8_t(0xc0 | (reg << 3))});
+        else emit({0x48, 0x89, uint8_t(0xc0 | reg)}); // movq %rax,tmp
+        emit({0x48, 0x83, uint8_t(0xc0 | reg), 1}); // addq $1,tmp
+        emit({0x48, 0x89, uint8_t(0x45 | (reg << 3)), slot}); // movq tmp,local
+    };
+    advance(256 - 80, 1);
+    emit({0x8a, 0x08}); // movb (%rax),%cl
+    advance(256 - 64, 2);
+    emit({0x88, 0x08}); // movb %cl,(%rax)
+    emit({0x8b, 0x45, 256 - 84, 0x83, 0xc0, 0xff}); // load and decrement
+    emit({0x89, 0x45, 256 - 84, 0x83, 0xf8, 0}); // store and compare
+    emit({0x0f, 0x85, uint8_t(0 - body.size() - 6), 0xff, 0xff, 0xff}); // jne start
+    return body;
+}
+
+// Emit an original forward-copy kernel with distinct stack offsets. RWX
+// code always takes the scalar path and serves as the reference.
+void forward_loop(uint64_t from, uint64_t to, uint64_t budget, uint64_t stop = 0) {
+    constexpr uint64_t frame = data + 240, counter = frame - 84;
+    constexpr uint32_t count = 172;
+    auto execute = [&](unsigned flags) {
+        auto cpu = unicorn();
+        cpu->map(code, page, flags);
+        cpu->map(data, page, 6);
+        cpu->map(source, page, 6);
+        auto body = copy_kernel(false);
+        body.push_back(0xcc);
+        cpu->write(code, body);
+        auto put = [&](uint64_t where, auto value) {
+            cpu->write(where, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+        };
+        put(counter, count);
+        put(counter + 4, from);
+        put(counter + 20, to);
+        cpu->write(source, pattern(19));
+        const auto id = cpu->create({.rip = code, .rbp = frame});
+        auto result = run(*cpu, id, budget, stop);
+        const auto& r = result.state;
+        std::array<uint8_t, page> output{}, stack{};
+        cpu->read(source, output);
+        cpu->read(data, stack);
+        return std::tuple{result.reason, result.detail, result.fault_address, result.trap_pc,
+                          r.rip, r.rax, r.rcx, r.rdx, output, stack};
+    };
+    check(execute(1) == execute(7), "forward byte copy disagrees with scalar execution");
+}
+
+// Keep code permissions, lengths, guest traffic and dispatches identical.
+// Reverse the MOV encoding direction for the scalar control only.
+void benchmark_copy() {
+    constexpr uint64_t repetitions = 16384, length = 258, quantum = 16384;
+    constexpr uint64_t bytes = repetitions * length;
+    constexpr uint64_t dispatches = (repetitions * (15 * length + 3)) / quantum + 1;
+    constexpr uint64_t frame = data + 240, counter = frame - 84;
+    using Clock = std::chrono::steady_clock;
+    auto measure = [&](bool scalar, double& elapsed) {
+        auto cpu = unicorn();
+        cpu->map(code, page, 1);
+        cpu->map(data, page, 6);
+        cpu->map(source, bytes + page, 6);
+        std::vector<uint8_t> program{0xc7, 0x45, 256 - 84, 2, 1, 0, 0}; // movl $258,counter
+        auto loop = copy_kernel(scalar);
+        program.insert(program.end(), loop.begin(), loop.end());
+        program.insert(program.end(), {0xff, 0xcf, 0x75, uint8_t(0 - program.size() - 4), 0xcc}); // dec edi; jne start; int3
+        cpu->write(code, program);
+        cpu->write(source, pattern(19));
+        cpu->write(counter + 4, std::bit_cast<std::array<uint8_t, 8>>(source));
+        cpu->write(counter + 20, std::bit_cast<std::array<uint8_t, 8>>(source + 3));
+        const auto id = cpu->create({.rip = code, .rdi = repetitions, .rbp = frame});
+        std::vector<std::array<uint64_t, 12>> trace;
+        trace.reserve(dispatches);
+        const auto start = Clock::now();
+        for (uint64_t i = 0; i < dispatches; ++i) {
+            const auto result = cpu->run(id, quantum, start + 5s);
+            const auto& r = result.state;
+            trace.push_back({r.rip, r.rsp, r.fs, r.rax, r.rdi, r.r11, r.rsi, r.rdx, r.rcx, r.r8, r.r9, r.rbp});
+            check(i + 1 < dispatches ? result.reason == Reason::budget :
+                  result.reason == Reason::service && result.trap_pc == code + program.size() - 1 && !r.rdi,
+                  "unexpected copy benchmark dispatch");
+        }
+        elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        std::vector<uint8_t> output(bytes + page);
+        std::array<uint8_t, page> stack{};
+        cpu->read(source, output);
+        cpu->read(data, stack);
+        const auto seed = pattern(19);
+        for (size_t i = 0; i < bytes; ++i)
+            check(output[i + 3] == seed[i % 3], "unexpected forward overlap");
+        return std::tuple{std::move(trace), std::move(output), stack};
+    };
+    std::array<double, 5> scalar{}, batched{};
+    for (size_t i = 0; i < scalar.size(); ++i) {
+        const bool first = i % 2 == 0;
+        auto a = measure(first, first ? scalar[i] : batched[i]);
+        auto b = measure(!first, first ? batched[i] : scalar[i]);
+        check(a == b, "copy benchmark register or memory mismatch");
+    }
+    std::sort(scalar.begin(), scalar.end());
+    std::sort(batched.begin(), batched.end());
+    std::cout << "bytes=" << bytes << " quantum=" << quantum << " dispatches=" << dispatches
+              << " samples=" << scalar.size() << " scalar_median_ms=" << scalar[2]
+              << " batched_median_ms=" << batched[2] << '\n';
+}
+
 void unsupported() {
     auto invalid = [](std::initializer_list<uint8_t> bytes) {
         auto cpu = program(bytes);
@@ -506,7 +620,12 @@ void unsupported() {
 }
 }
 
-int main() try {
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--bench-copy") {
+        benchmark_copy();
+        return 0;
+    }
+    if (argc != 1) return 2;
     expand_bytes();
     unpack_low();
     interleaved();
@@ -529,6 +648,14 @@ int main() try {
     prefix_collisions();
     rewritten_operand(false);
     rewritten_operand(true);
+    for (unsigned budget : {29, 30, 45, 56, 1024, 2048, 2580, 2581})
+        forward_loop(source, source + 3, budget);
+    forward_loop(source, source + 512, 3000);
+    forward_loop(source + 7, source, 3000);
+    forward_loop(source, source + 3, 3000, code + 32);
+    forward_loop(source, source + page - 75, 3000); // destination fault
+    forward_loop(source + page - 75, source, 3000); // source fault
+    forward_loop(source, data + 156, 3000); // aliases counter
     unsupported();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
