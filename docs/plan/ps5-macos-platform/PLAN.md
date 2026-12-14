@@ -2,7 +2,9 @@
 
 Build one macOS runtime for multiple PS5 games. ANIMAL WELL is the first private integration fixture. Select behavior by capability and keep title-specific expectations in tests.
 
-**Current milestone** — Master at `d0a5811` includes #41 and #42. A qualified private run of the upload profile verified 540 rows at an 832-pixel pitch, including all padding, in 56,336 dispatches. The guest had registered two video buffers but had yet to submit a frame.
+**Current milestone** — Master at `4f000ed` includes #47 and #49. The integration branch also brings in #48 and #50 from the feature branches they merged into, plus the changes reviewed in #51–#53.
+
+**Baseline** — Master at `d0a5811` included #41 and #42. A qualified private run of the upload profile verified 540 rows at an 832-pixel pitch, including all padding, in 56,336 dispatches. The guest had registered two video buffers but had yet to submit a frame.
 
 **Integrated branch evidence** — [Automatic launch](../parallel-platform-services/PLAN.md) from AppKit confirmed cancellation during qualification and a fresh launch. [Decoder profiling](../parallel-platform-services/PLAN.md#resource-decode-profile) showed that the guest spends much of the next resource decode copying overlapping byte ranges. The optimized CPU and runtime passed the resize and code-length table fills. The app confirmed four uploads and reached another PNG filter loop. No game frame or guest input sample has been observed.
 

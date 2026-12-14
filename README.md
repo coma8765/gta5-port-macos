@@ -286,8 +286,8 @@ each uploaded row and its padding before the source pixels are freed.
 Automatic launch checks the same rows while the allocation is live, then
 allows the guest to free it and continue. Reports can contain guest register
 values. Keep them outside the repository. Automatic launch uses the existing
-16,384-instruction quantum from the reader release onward when only one
-context is runnable. Diagnostic profiles keep their original schedules.
+4,096-instruction quantum after UDS registration and 16,384 after the first
+resource allocation when only one context is runnable. Diagnostic profiles keep their original schedules.
 
 To exercise the AppKit controls with the same private image, run
 `build/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui --smoke-launch "$SOURCE"`
