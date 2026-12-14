@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_queue.hpp"
+#include "runtime/agc_scratch.hpp"
 
 namespace ps5::runtime {
 // claimore22/ps5rs 6122a08e05bebf74f997358fa6ed3138e11fedeb,
@@ -9,6 +10,37 @@ inline bool acquire_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX &&
            services::runtime_function_binding(binding, trap, "libSceAgc.prx", acquire_nid);
 }
+
+// Snapshot the checked allocation at scratch copy. The guest advances up
+// past the template before patching it. Each acquire appends eight dwords.
+class AcquireBuffer {
+    uint64_t dcb{};
+    std::array<uint64_t, 4> expected{};
+
+public:
+    void pin(cpu::Engine& engine, uint64_t buffer) {
+        std::array<uint8_t, sizeof(expected)> bytes{};
+        if (dcb || !buffer || engine.memory().read(buffer, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("invalid_acquire_allocation");
+        expected = std::bit_cast<decltype(expected)>(bytes);
+        if (expected[2] > UINT64_MAX - sizeof(scratch_words))
+            throw std::runtime_error("invalid_acquire_cursor");
+        expected[2] += sizeof(scratch_words);
+        dcb = buffer;
+    }
+
+    void verify(cpu::Engine& engine, uint64_t buffer) const {
+        std::array<uint8_t, sizeof(expected)> bytes{};
+        if (!dcb || buffer != dcb || engine.memory().read(buffer, bytes) != cpu::CopyResult::ok ||
+            bytes != std::bit_cast<decltype(bytes)>(expected))
+            throw std::runtime_error("changed_acquire_buffer");
+    }
+
+    void appended(bool range) {
+        if (range) expected[2] += 8 * sizeof(uint32_t);
+        else dcb = 0;
+    }
+};
 
 // AnyPS5 7251c7a862859da6026950850db2287ae027ba14, core/libs/prx/libSceAgc/
 // DcbFlow/src/Memory.cpp:13-19 and Command/src/Memory.cpp:10-19.

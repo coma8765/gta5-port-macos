@@ -427,6 +427,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t scratch_ready{}, relocated{}, acquire_label{};
     uint64_t acquire_builder{};
     bool global_pending = false;
+    AcquireBuffer acquire_buffer;
     PatchOp next_patch = PatchOp::payload;
     Service compute_next = Service::sh_upload;
     uint32_t compute_records{};
@@ -1512,6 +1513,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     !call.callers->matches(args, [&](uint64_t a) { return stack_word(engine, a); }) ||
                     !valid_scratch_copy(engine, args, command_buffer, command_base, scratch_ready, call.surface_sync))
                     throw std::runtime_error("invalid_scratch_copy");
+                acquire_buffer.pin(engine, command_buffer);
                 return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
             scratch_ready = 0;
@@ -1541,6 +1543,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         }
         case Service::acquire:
             if (!update_active || !run(acquire_binding, [&](const auto& args) {
+                acquire_buffer.verify(engine, args.rdi);
                 if (!agc.initialized() || args.rdi != command_buffer || args.rdi != call.output ||
                     (call.source ? !acquire_label : !global_pending) || !call.callers ||
                     call.callers->rbp != acquire_builder + (call.source ? 0 : 0x80) ||
@@ -1548,6 +1551,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_acquire_caller");
                 return agc_acquire(engine, args, call.source ? acquire_label : 0, call.surface_sync);
             })) return event;
+            acquire_buffer.appended(call.source != 0);
             acquire_label = 0;
             global_pending = call.source != 0;
             if (!global_pending) acquire_builder = 0;
