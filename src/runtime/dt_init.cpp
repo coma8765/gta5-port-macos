@@ -626,7 +626,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             uint64_t cursor = call.output;
             unsigned completed{};
             for (;;) {
-                if (stopped(main.return_pc)) throw std::runtime_error("missing_main_memset");
+                if (stopped(main.return_pc)) {
+                    if (!next || !completed) throw std::runtime_error("missing_main_memset");
+                    pending_boundary = true;
+                    break;
+                }
                 const auto& a = event.exit.state;
                 if (event.exit.reason != cpu::Reason::service) return event;
                 if (event.exit.trap_pc != call.trap_pc || a.rsp != call.rsp ||
