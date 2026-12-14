@@ -109,6 +109,7 @@ int main() {
     rejects([&] { map(page); });
     rejects([&] { map(0, page); });
     rejects([&] { map(0, size, 0x36); });
+    rejects([&] { map(0, size, 2); }); // CPU-only must be requested explicitly
     rejects([&] { map(0, size, 0x32, 0x10); });
     rejects([&] { map(0, size, 0x32, 0, UINT64_MAX); });
     rejects([&] { map(0, size, 0x32, 0, 0, 0); });
@@ -151,7 +152,44 @@ int main() {
     check(!session.mapped(DirectMemory::base + page, size - page));
     check(!session.mapped(0, page));
     check(session.mapped(virtual_address, page));
+    check(!session.cpu_contains(DirectMemory::base, size));
+    check(!session.cpu_contains(virtual_address + 1, 1));
+
+    // Install two adjacent CPU-only pages. Never join them or register
+    // either one as a GPU surface, including after a failed first attempt.
+    constexpr auto first = virtual_address + page;
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto address = first + i * page;
+        check(allocate(page, page) == 0);
+        const auto offset = memory.word(8);
+        std::fill_n(memory.bytes.begin() + 16, 8, 0);
+        auto cpu_map = [&](uint64_t protection, uint64_t flags = 0) {
+            return session.map_named(memory, 16, page, protection, flags, offset, page, 32,
+                [&](uint64_t target, auto bytes) {
+                    ++calls;
+                    check(target == address && bytes.size() == page);
+                }, true);
+        };
+        rejects([&] { cpu_map(0x32); });
+        rejects([&] { cpu_map(3); });
+        rejects([&] { cpu_map(2, 1); });
+        rejects([&] {
+            session.map_named(memory, 16, page, 2, 0, offset, page, 32,
+                              [](auto, auto) { throw std::runtime_error("backend failure"); }, true);
+        });
+        check(!session.cpu_contains(address, 1) && !session.mapped(address, page));
+        check(cpu_map(2) == 0 && memory.word(16) == address);
+        check(session.cpu_contains(address, page));
+        check(session.cpu_contains(address + page - 1, 1));
+        check(!session.cpu_contains(address + 1, page));
+        check(!session.mapped(address, page));
+    }
+    check(!session.cpu_contains(first, 0) && !session.cpu_contains(first, 2 * page));
+    check(!session.cpu_contains(first + page - 1, 2));
+    check(!session.cpu_contains(UINT64_MAX, 2) && !session.cpu_contains(first, UINT64_MAX));
+    check(!session.cpu_contains(0, 1));
     DirectMemory other;
+    check(!other.cpu_contains(first, page));
     check(!other.mapped(DirectMemory::base, size));
     check(other.allocate(memory, page, 0, 12, 8) == 0 && memory.word(8) == 0);
 }
