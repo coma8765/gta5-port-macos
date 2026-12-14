@@ -5,7 +5,7 @@
 namespace ps5::runtime {
 gpu::SubmissionCapture snapshot_submission(cpu::GuestMemory& memory, gpu::Origin origin,
                                            gpu::Address pc, gpu::Word sequence,
-                                           const SubmissionRanges& ranges) {
+                                           const SubmissionRanges& ranges) try {
     static_assert(std::endian::native == std::endian::little);
     gpu::validate_ranges(ranges.commands, ranges.vertex, ranges.fragment, ranges.resources,
                          gpu::runtime_layout(origin));
@@ -31,5 +31,11 @@ gpu::SubmissionCapture snapshot_submission(cpu::GuestMemory& memory, gpu::Origin
     }
     gpu::validate_submission(capture, gpu::runtime_layout(origin));
     return capture;
+} catch (gpu::Error& error) {
+    // A failed range check leaves no snapshot to identify the submission.
+    error.queue_id = ranges.queue_id;
+    if (sequence) error.draw_index = sequence - 1;
+    error.submit_pc = pc;
+    throw;
 }
 }

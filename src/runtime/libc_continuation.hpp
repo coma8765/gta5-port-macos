@@ -57,6 +57,8 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
     }
     if (services::ldexp_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
         return PlatformCall{Service::ldexp, pc, ret, r.rsp, 0};
+    if (services::powf_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
+        return PlatformCall{Service::powf, pc, ret, r.rsp, 0};
     if (services::fmodf_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
         return PlatformCall{Service::fmodf, pc, ret, r.rsp, 0};
     if (services::malloc_binding(binding, pc) && r.rdi && r.rdi <= services::Heap::capacity)
@@ -117,5 +119,19 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
     if (!r.rsi || r.rsi == 255)
         return PlatformCall{Service::fill, pc, ret, r.rsp, r.rdi, r.rsi, r.rdx};
     return std::nullopt;
+}
+
+// Called after a checked RET outside the upload and sampler sequences.
+// Fixed calls have no continuation. A fill run counts each serviced fill.
+inline void finish_continuation(const std::optional<PlatformCall>& next, bool launch_step, auto& lookup,
+                                unsigned& platform_calls, unsigned& libc_calls) {
+    if (!next) return;
+    if (launch_step) {
+        ++lookup;
+        ++platform_calls;
+    } else if (next->service == Service::sampler_pitch || next->service == Service::voice_control ||
+               next->service == Service::sampler_gain || next->service == Service::mixer_gain) {
+        ++platform_calls;
+    } else if (next->service != Service::fill_run) ++libc_calls;
 }
 }

@@ -219,7 +219,7 @@ static void check_repeat(const std::filesystem::path& directory, bool advance) {
 
 static void check_boundary(const std::filesystem::path& directory) {
     using namespace std::chrono_literals;
-    for (int scenario = 0; scenario < 6; ++scenario) {
+    for (int scenario = 0; scenario < 7; ++scenario) {
         DrawGuest guest(directory, 'A');
         const auto base = guest.base;
         loader::Binding binding{}, other{};
@@ -235,7 +235,8 @@ static void check_boundary(const std::filesystem::path& directory) {
                 base + 64, base + (scenario == 1 ? 113 : 112), scenario == 2 ? &other : &binding,
                 [&](const cpu::Registers& regs) {
                     ++calls;
-                    return runtime::SubmissionRanges{23, {regs.rdi, 72}, {regs.rax + 12, 12},
+                    const auto command_bytes = scenario == 6 ? 71u : 72u;
+                    return runtime::SubmissionRanges{23, {regs.rdi, command_bytes}, {regs.rax + 12, 12},
                         {regs.rax, 12}, {{regs.r11, 16}, {base + (scenario == 3 ? 8192 : 4120), 4}}};
                 }};
         }
@@ -251,10 +252,17 @@ static void check_boundary(const std::filesystem::path& directory) {
             continue;
         }
         check(calls == 1 && result.stage == "graphics_submission", "missed submission site");
-        if (scenario == 3) {
-            check(!result.submission && result.reason == "resource_range" &&
-                  result.graphics_error && result.graphics_error->address == base + 8192,
-                  "published partial submission");
+        if (scenario == 3 || scenario == 6) {
+            check(!result.submission && result.graphics_error && result.graphics_error->queue_id == 23 &&
+                  result.graphics_error->draw_index == 0 && result.graphics_error->submit_pc == base + 64,
+                  "missing failed submission identity or published partial submission");
+            if (scenario == 3)
+                check(result.reason == "resource_range" && result.graphics_error->address == base + 8192 &&
+                      result.graphics_error->offset == 1, "lost unreadable resource");
+            else
+                check(result.reason == "unaligned_submission_buffer" &&
+                      result.graphics_error->address == result.exit.state.rdi &&
+                      result.graphics_error->bytes == 71, "lost invalid command extent");
             continue;
         }
         check(result.submission && result.submission->origin == gpu::Origin::generated &&

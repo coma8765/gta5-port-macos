@@ -188,6 +188,24 @@ int main() {
     check(!session.cpu_contains(first + page - 1, 2));
     check(!session.cpu_contains(UINT64_MAX, 2) && !session.cpu_contains(first, UINT64_MAX));
     check(!session.cpu_contains(0, 1));
+    // Worker offsets cannot alias graphics storage or become GPU-visible.
+    check(session.allocate(memory, page, page, 12, 8, true) == 0);
+    check(memory.word(8) == DirectMemory::capacity);
+    std::fill_n(memory.bytes.begin() + 16, 8, 0);
+    rejects([&] {
+        session.map_named(memory, 16, page, 0x32, 0, DirectMemory::capacity, page, 32,
+                          [](auto, auto) { check(false); });
+    });
+    check(!session.cpu_contains(DirectMemory::worker_base, page));
+    check(session.map_named(memory, 16, page, 2, 0, DirectMemory::capacity, page, 32,
+          [](auto target, auto data) {
+              check(target == DirectMemory::worker_base && data.size() == page);
+          }, true) == 0);
+    check(session.cpu_contains(DirectMemory::worker_base, page));
+    check(!session.mapped(DirectMemory::worker_base, page));
+    check(session.allocate(memory, page, page, 12, 8, true) == 0);
+    check(memory.word(8) == DirectMemory::capacity + page);
+    rejects([&] { session.allocate(memory, DirectMemory::capacity + page, page, 12, 8, true); });
     DirectMemory other;
     check(!other.cpu_contains(first, page));
     check(!other.mapped(DirectMemory::base, size));

@@ -2,6 +2,7 @@
 
 #include "ps5/cpu.hpp"
 #include "ps5/loader.hpp"
+#include <functional>
 
 namespace ps5::runtime {
 // Each verifier qualifies a specific prefix of the entry stub. DT_INIT
@@ -37,12 +38,12 @@ struct VideoOutCall {
 struct UserServiceCall {
     uint64_t trap_pc, return_pc, rsp;
 };
-enum class Service { pad_init, initial_user, pad_open, pad_info, copy, bulk_copy, bulk_zero, sysmodule, ngs2_query, allocate, deallocate, reallocate, callback_allocate, operator_new, thread_pad_construct, thread_pad_launch, thread_pad_release, thread_pad_destroy, ngs2_create, rack_query, rack_create, rack_info, voice_handle, voice_control, voice_run,
+enum class Service { pad_init, initial_user, pad_open, pad_info, copy, bulk_copy, bulk_zero, sysmodule, ngs2_query, allocate, deallocate, reallocate, callback_allocate, operator_new, operator_delete, thread_pad_construct, thread_pad_launch, thread_pad_release, thread_pad_destroy, ngs2_create, rack_query, rack_create, rack_info, voice_handle, voice_control, voice_run,
                      attr_init, attr_stack, thread_create, attr_destroy, fill, fill_run, strlcpy, save_data, common_dialog, save_dialog,
                      save_mount, save_create, format, save_stat, save_unmount,
                      uds_initialize, uds_context, uds_handle, uds_register, protect_data, agc_init, agc_defaults, agc_internal, agc_trinity, registration_query,
                      direct_allocate, direct_label, direct_map, cpu_map, default_owner, max_name_length,
-                     video_attribute, video_buffers, compare, shader, counter_frequency, system_status, language, mutex_lock, mutex_unlock, thread_id, thread_join, sort_u32, scalar_math, ldexp, memcmp, fmodf, sampler_gain, sampler_block, sampler_play };
+                     video_attribute, video_buffers, compare, shader, counter_frequency, system_status, language, mutex_lock, mutex_unlock, thread_id, thread_join, sort_u32, scalar_math, ldexp, memcmp, powf, fmodf, sampler_gain, mixer_gain, sampler_pitch, sampler_block, sampler_play };
 struct PlatformCall {
     Service service;
     uint64_t trap_pc, return_pc, rsp, output;
@@ -72,7 +73,7 @@ struct LibcContinuation {
 };
 struct SampleDecoder {
     uint64_t entry, ret, caller, source_begin, source_end;
-    bool (*verified)(cpu::Engine&, uint64_t, uint64_t);
+    std::function<bool(cpu::Engine&, uint64_t, uint64_t)> verified;
 };
 struct MainCall {
     uint64_t address, return_pc;
@@ -86,11 +87,11 @@ struct MainCall {
     std::vector<TextureSites> alternate_textures{};
     std::vector<PlatformCall> shader_upload{};
     uint64_t shader_image_slot{};
-    std::vector<PlatformCall> launch_calls{}, sampler_setup{}, sample_upload{};
+    std::vector<PlatformCall> launch_calls{}, sampler_setup{}, sample_upload{}, decoded_upload{};
     std::vector<uint64_t> sampler_depths{};
     uint64_t worker_lock_depth{};
-    std::optional<SampleDecoder> decoder{};
-    std::optional<PlatformCall> gain{}, join{}, worker_sort{}, stack_sort{};
+    std::optional<std::array<SampleDecoder, 7>> decoder{};
+    std::optional<PlatformCall> gain{}, post_join_gain{}, mixer_gain{}, master_gain{}, pitch{}, join{}, worker_sort{}, stack_sort{}, worker_delete{};
     bool (*unsigned_comparator)(cpu::Engine&, uint64_t, uint64_t, bool){};
 };
 inline uint64_t first_decoder_entry(const SampleDecoder& decoder) { return decoder.entry; }

@@ -147,6 +147,11 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
                   << R"(,"submit_pc":)" << capture.submit_pc
                   << R"(,"command_words":)" << capture.commands.words.size()
                   << R"(,"resource_count":)" << capture.resources.size();
+    } else if (r.graphics_error) {
+        const auto& error = *r.graphics_error;
+        if (error.queue_id) std::cout << R"(,"queue_id":)" << error.queue_id;
+        if (error.draw_index) std::cout << R"(,"sequence":)" << *error.draw_index + 1;
+        if (error.submit_pc) std::cout << R"(,"submit_pc":)" << error.submit_pc;
     }
     if (r.graphics_error) {
         std::cout << R"(,"graphics_error":{"mode":"runtime")";

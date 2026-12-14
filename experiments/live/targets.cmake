@@ -39,6 +39,11 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     ps5_sign_cpu(live_texture_test)
     add_test(NAME runtime.live_texture COMMAND live_texture_test)
     set_tests_properties(runtime.live_texture PROPERTIES SKIP_RETURN_CODE 77)
+    if(TEST services.vorbis.tone)
+        add_test(NAME runtime.sample_stream COMMAND live_texture_test "${tone}")
+        set_tests_properties(runtime.sample_stream PROPERTIES FIXTURES_REQUIRED vorbis_tone
+                            TIMEOUT 10 SKIP_RETURN_CODE 77)
+    endif()
 
     add_executable(ps5_live experiments/live/main.cpp)
     target_link_libraries(ps5_live PRIVATE live_session)

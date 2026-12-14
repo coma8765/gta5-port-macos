@@ -1,6 +1,7 @@
 #import "macos/guest_input.h"
 #include "macos/guest_window.hpp"
 #include <iostream>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -56,6 +57,20 @@ void check_input_and_close(ps5::macos::GuestWindow& window, std::chrono::steady_
         [candidate makeFirstResponder:nil];
         released();
         [candidate makeFirstResponder:view];
+        send(NSEventTypeKeyDown, 49, @" ");
+        send(NSEventTypeKeyDown, 13, @"w");
+        if (!keyboard->sample(4).buttons || keyboard->sample(4).left_y != 0)
+            throw std::runtime_error("missing_input_before_cancel");
+        std::stop_source stop;
+        stop.request_stop();
+        try {
+            window.present({}, deadline, stop.get_token());
+            throw std::runtime_error("ignored_cancellation");
+        } catch (const std::runtime_error& error) {
+            if (std::string_view(error.what()) != "cancelled") throw;
+        }
+        const auto after = keyboard->sample(5);
+        if (after.buttons || after.left_y != 128) throw std::runtime_error("held_input_after_cancel");
         press();
         [candidate close];
         released();

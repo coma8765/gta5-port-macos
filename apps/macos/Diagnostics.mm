@@ -68,6 +68,12 @@ static NSString *progress(NSDictionary *report) {
     if ([report[@"reason"] isEqual:@"texture_upload_mismatch"]) return @"Texture upload verification failed";
     if ([report[@"graphics_submission"] isEqual:@"decoded"] &&
         [report[@"graphics_source"] isEqual:@"live"]) return @"Guest graphics submission decoded";
+    NSNumber *workers = report[@"joined_workers"];
+    if ([workers isKindOfClass:NSNumber.class] && workers.integerValue > 0)
+        return [NSString stringWithFormat:@"Guest workers joined · %@", workers];
+    NSNumber *streams = report[@"decoded_streams"];
+    if ([streams isKindOfClass:NSNumber.class] && streams.integerValue > 0)
+        return [NSString stringWithFormat:@"Streams decoded · %@", streams];
     NSNumber *uploads = report[@"continued_texture_uploads"];
     if ([uploads isKindOfClass:NSNumber.class] && uploads.integerValue > 0)
         return [NSString stringWithFormat:@"Additional texture uploads confirmed · %@", uploads];
@@ -128,7 +134,7 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
                             @"verified", @"module", @"provider", @"target", @"slot", @"guest_pc", @"fault_address", @"resume_pc",
                             @"return_pc", @"texture_source_released", @"continued_libc_calls",
                             @"continued_texture_calls", @"continued_texture_rows", @"continued_texture_uploads", @"created_pixel_shaders",
-                            @"init_env_returned", @"atexit_returns",
+                            @"decoded_streams", @"joined_workers", @"init_env_returned", @"atexit_returns",
                             @"graphics_submission", @"graphics_source", @"queue_id",
                             @"sequence", @"submit_pc", @"command_words", @"resource_count",
                             @"graphics_error", @"capture_file",

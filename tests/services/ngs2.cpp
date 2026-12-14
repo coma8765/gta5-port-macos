@@ -349,11 +349,41 @@ void create_checks() {
     auto update = [&] { return system.sampler_gain(mem, 0x1000, unity, 1); };
     put(unity + 8, 0x3f000000);
     check(!update() && system.gain(0x1000) == 0.5f);
-    for (auto invalid : {0x7fc00000u, 0xbf800000u, 0x40000000u}) {
+    auto mixer_gain = [&] { return system.mixer_gain(mem, 0x2000, unity, 1); };
+    check(!mixer_gain() && system.gain(0x2000) == 0.5f);
+    fails("unsupported_ngs2_patch", [&] { system.mixer_gain(mem, 0x1000, unity, 1); });
+    fails("unsupported_ngs2_voice_count", [&] { system.mixer_gain(mem, 0x2000, unity, 2); });
+    for (auto invalid : {0x7fc00000u, 0xbf800000u, 0x42040000u}) {
         put(unity + 8, invalid);
         fails("unsupported_ngs2_voice_command", update);
+        fails("unsupported_ngs2_voice_command", mixer_gain);
+        check(system.gain(0x2000) == 0.5f);
         check(system.gain(0x1000) == 0.5f);
     }
+    put(unity + 8, std::bit_cast<uint32_t>(1.28f));
+    fails("unsupported_ngs2_voice_command", update);
+    check(!mixer_gain() && system.gain(0x2000) == 1.28f);
+    put(unity + 8, std::bit_cast<uint32_t>(33.0f));
+    fails("unsupported_ngs2_voice_command", mixer_gain);
+    check(system.gain(0x2000) == 1.28f);
+    auto pitch = [&] { return system.sampler_pitch(mem, 0x1000, unity); };
+    put(unity, uint64_t{0x10000005} << 32 | 16);
+    check(system.pitch(0x1000) == 1);
+    for (float value : {0.0f, 4.0f, 1.5f}) {
+        put(unity + 8, std::bit_cast<uint32_t>(value));
+        check(!pitch() && system.pitch(0x1000) == value);
+    }
+    fails("invalid_ngs2_sampler_sequence", [&] { system.sampler_pitch(mem, 0x1001, unity); });
+    fails("invalid_ngs2_voice", [&] { system.sampler_pitch(mem, 0x2000, unity); });
+    fails("ngs2_command_unreadable", [&] { system.sampler_pitch(mem, 0x1000, mem.bytes.size() - 15); });
+    corrupt(unity, 8, pitch);
+    corrupt(unity + 12, 4, pitch);
+    for (float value : {-0.01f, 4.01f, INFINITY, NAN}) {
+        put(unity + 8, std::bit_cast<uint32_t>(value));
+        fails("unsupported_ngs2_voice_command", pitch);
+        check(system.pitch(0x1000) == 1.5f);
+    }
+    put(unity, uint64_t{0x100} << 32 | 6);
     put(unity + 8, uint64_t{0xcccc} << 32 | 0x3f800000);
     fails("invalid_ngs2_sampler_sequence", [&] { system.sampler_gain(mem, 0x1001, unity, 1); });
     check(!system.voice_playing(0x1000) && !system.sampler_ready(0x1001));
@@ -366,6 +396,7 @@ void create_checks() {
     check(!system.sampler_control(mem, 0x10ff, route));
     check(!system.sampler_run(mem, 0x10ff, unity, 1));
     check(system.sampler_ready(0x10ff) && !Ngs2{}.sampler_ready(0x10ff));
+    check(system.pitch(0x10ff) == 1 && system.pitch(0x1000) == 1.5f);
     check(mem.writes == sampler_writes && mem.bytes == before_control);
 
     constexpr uint64_t reverb_work = 71300, reverb_info = 71304, reverb_output = result + 80;
@@ -513,6 +544,11 @@ void create_checks() {
         put(command + 8, master_channels[i]);
         check(send() == 0 && system.mastering_channels(i) == master_channels[i]);
         fails("ngs2_voice_not_configured", start);
+        constexpr auto gain_header = uint64_t{0x30000004} << 32 | 16;
+        put(command, gain_header);
+        put(command + 8, 0);
+        fails("ngs2_voice_not_configured", send);
+        check(!system.mastering_gain(i));
         put(command, uint64_t{0x30000005} << 32 | 16);
         put(command + 8, i + 1);
         fails("unsupported_ngs2_master_output", send);
@@ -523,6 +559,22 @@ void create_checks() {
         const auto before_master = mem.bytes;
         check(send() == 0 && system.mastering_output(i) == i);
         check(start() == 0 && system.voice_playing(handle) && mem.bytes == before_master);
+        const std::array gains{-32.0f, 32.0f};
+        put(command, gain_header + 1);
+        put(command + 8, std::bit_cast<uint64_t>(gains));
+        fails("unsupported_ngs2_voice_command", send);
+        put(command, gain_header);
+        check(!send() && system.mastering_gain(i) == gains);
+        for (float invalid : {-33.0f, 33.0f, INFINITY, NAN}) {
+            for (auto pair : {std::array{invalid, 1.0f}, std::array{1.0f, invalid}}) {
+                put(command + 8, std::bit_cast<uint64_t>(pair));
+                fails("unsupported_ngs2_voice_command", send);
+                check(system.mastering_gain(i) == gains);
+            }
+        }
+        const std::array updated{float(i), 0.5f};
+        put(command + 8, std::bit_cast<uint64_t>(updated));
+        check(!send() && system.mastering_gain(i) == updated);
     }
     // The fixture has no audio bytes. Only checked direct-memory ownership
     // and the two guest metadata records participate in silent playback.
@@ -585,6 +637,7 @@ void create_checks() {
     check(system.voice_playing(0x10ff) && mem.writes == writes);
 
     Ngs2 fresh;
+    check(!fresh.mastering_gain(0));
     check(!fresh.mastering_output(0) && fresh.mastering_channels(1) == 0 && !fresh.voice_playing(0x4000));
     check(!fresh.voice_destination(0x2000));
     check(!fresh.lookup_rack(5));

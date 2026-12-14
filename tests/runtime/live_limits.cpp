@@ -28,6 +28,23 @@ void upload_slices() {
         if (slices.count != i + 1 || end != 8 * i + 10 || deadline != now + 5s)
             throw std::logic_error("incorrect or duplicate slice");
     }
+    {
+        UploadSlices staged{10, 5s};
+        auto until = start + 5s;
+        unsigned limit = 10;
+        staged.joined(1, 2, {}, limit, until, start + 1s);
+        staged.released(1, 3, {}, limit, until, start + 1s);
+        staged.released(2, 4, {}, limit, until, start + 2s);
+        staged.released(2, 9, {}, limit, until, start + 4s);
+        staged.joined(1, 9, stop.get_token(), limit, until, start + 4s);
+        staged.joined(1, 9, {}, limit, until, start + 6s);
+        if (staged.count != 2 || limit != 13 || until != start + 6s)
+            throw std::logic_error("spent a deferred renewal too early");
+        staged.joined(1, 6, {}, limit, until, start + 4s);
+        staged.joined(2, 15, {}, limit, until, start + 8s);
+        if (staged.count != 3 || limit != 16 || until != start + 9s)
+            throw std::logic_error("join exceeded verified upload allowance");
+    }
     const auto last = deadline;
     const auto ticks = end;
     slices.released(UploadSlices::cap, ticks, {}, end, deadline, last - 1s);
@@ -77,6 +94,12 @@ int main() {
         guest_ldexp(0x1.0000000000001p0, 0x100000002ull) != 0x1.0000000000001p2 ||
         !std::signbit(guest_ldexp(-0.0, 4))) return 1;
     try { guest_ldexp(1.0, 1024); return 1; } catch (const std::runtime_error&) {}
+    using ps5::services::guest_powf;
+    if (guest_powf(2, -3) != 0.125f) return 1;
+    for (float base : {-1.0f, 0.0f, NAN, INFINITY}) {
+        try { guest_powf(base, 1); return 1; } catch (const std::runtime_error&) {}
+    }
+    try { guest_powf(2, 256); return 1; } catch (const std::runtime_error&) {}
     using ps5::services::guest_fmodf;
     if (guest_fmodf(-5.5f, 2) != -1.5f || guest_fmodf(5.5f, -2) != 1.5f ||
         !std::signbit(guest_fmodf(-4, 2))) return 1;

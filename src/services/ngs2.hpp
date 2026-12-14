@@ -252,6 +252,7 @@ public:
 
     uint32_t mastering_channels(size_t index) const { return masters_.at(index).channels; }
     std::optional<uint32_t> mastering_output(size_t index) const { return masters_.at(index).output; }
+    std::optional<std::array<float, 2>> mastering_gain(size_t index) const { return masters_.at(index).gain; }
 
     uint32_t voice_control(cpu::GuestMemory& memory, uint64_t handle, uint64_t command) {
         const auto& rack = checked_mixer(memory, handle);
@@ -360,20 +361,49 @@ public:
         return 0;
     }
 
-    uint32_t sampler_gain(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, uint64_t count) {
-        if (count != 1 || checked_sampler(memory, handle) != SamplerStage::ready)
-            throw std::runtime_error("invalid_ngs2_sampler_sequence");
-        const auto record = sampler_command<std::array<uint32_t, 4>>(memory, command);
-        const float gain = std::bit_cast<float>(record[2]);
-        if (record[0] != 6 || record[1] != 0x100 || !std::isfinite(gain) || gain < 0 || gain > 1)
-            throw std::runtime_error("unsupported_ngs2_voice_command");
+    // AnyPS5 Voice.cpp, SCE_NGS2_SAMPLER_VOICE_PARAM_PITCH.
+    uint32_t sampler_pitch(cpu::GuestMemory& memory, uint64_t handle, uint64_t command) {
+        auto& sample = checked_sample(memory, handle);
         checked_submixer(memory, voice_destination(handle));
-        gains_.insert_or_assign(handle, gain);
+        struct Pitch {
+            uint32_t size_next, id;
+            float ratio;
+            uint32_t reserved;
+        };
+        static_assert(sizeof(Pitch) == 16);
+        const auto p = sampler_command<Pitch>(memory, command);
+        if (p.size_next != 16 || p.id != 0x10000005 || p.reserved ||
+            !std::isfinite(p.ratio) || p.ratio < 0 || p.ratio > 4)
+            throw std::runtime_error("unsupported_ngs2_voice_command");
+        sample.pitch = p.ratio;
         return 0;
     }
 
-    float gain(uint64_t handle) const {
+    float pitch(uint64_t handle) const {
         if (!sampler_ready(handle)) throw std::runtime_error("invalid_ngs2_sampler_sequence");
+        return samples_[handle - lookup_rack(sampler_handle)->first_voice].pitch;
+    }
+
+    uint32_t sampler_gain(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, uint64_t count) {
+        if (count != 1 || checked_sampler(memory, handle) != SamplerStage::ready)
+            throw std::runtime_error("invalid_ngs2_sampler_sequence");
+        checked_submixer(memory, voice_destination(handle));
+        return set_gain(memory, handle, command, 1.0f);
+    }
+
+    uint32_t mixer_gain(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, uint64_t count) {
+        if (count != 1) throw std::runtime_error("unsupported_ngs2_voice_count");
+        checked_submixer(memory, handle);
+        // AnyPS5 Voice.cpp:24,41,1409. The observed submixer uses gain
+        // above unity. Only handle finite values in the supported range.
+        return set_gain(memory, handle, command, 32.0f);
+    }
+
+    float gain(uint64_t handle) const {
+        const auto* mixer = lookup_rack(submixer_handle);
+        const bool configured = mixer && handle >= mixer->first_voice &&
+            handle - mixer->first_voice < channels_.size() && channels_[handle - mixer->first_voice];
+        if (!configured && !sampler_ready(handle)) throw std::runtime_error("invalid_ngs2_sampler_sequence");
         auto it = gains_.find(handle);
         return it == gains_.end() ? 1.0f : it->second;
     }
@@ -428,8 +458,18 @@ public:
     }
 
 private:
+    uint32_t set_gain(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, float maximum) {
+        const auto record = sampler_command<std::array<uint32_t, 4>>(memory, command);
+        const float gain = std::bit_cast<float>(record[2]);
+        if (record[0] != 6 || record[1] != 0x100 || !std::isfinite(gain) || gain < 0 || gain > maximum)
+            throw std::runtime_error("unsupported_ngs2_voice_command");
+        gains_.insert_or_assign(handle, gain);
+        return 0;
+    }
+
     struct Sample {
         uint32_t channels{};
+        float pitch{1.0f};
         bool queued{};
     };
     std::array<Sample, sampler_voices> samples_{};
@@ -484,6 +524,7 @@ private:
     struct Master {
         uint32_t channels{};
         std::optional<uint32_t> output;
+        std::optional<std::array<float, 2>> gain; // FBW, LFE
     };
     std::array<Master, mastering_voices> masters_{};
     std::map<uint64_t, uint64_t> routes_;
@@ -508,14 +549,24 @@ private:
     // checks the supported channel layout and order before changing state.
     uint32_t configure_master(cpu::GuestMemory& memory, uint64_t payload,
                               const std::array<uint32_t, 2>& header, size_t index) {
-        if (header[0] != 16 || (header[1] != 0x30000000 && header[1] != 0x30000005))
+        if (header[0] != 16 ||
+            (header[1] != 0x30000000 && header[1] != 0x30000004 && header[1] != 0x30000005))
             throw std::runtime_error("unsupported_ngs2_voice_command");
         std::array<uint8_t, 8> bytes{};
         if (memory.read(payload, bytes) != cpu::CopyResult::ok)
             throw std::runtime_error("ngs2_command_unreadable");
+        auto& master = masters_[index];
+        if (header[1] == 0x30000004) {
+            if (!master.output) throw std::runtime_error("ngs2_voice_not_configured");
+            const auto gains = std::bit_cast<std::array<float, 2>>(bytes);
+            for (float gain : gains)
+                if (!std::isfinite(gain) || gain < -32 || gain > 32)
+                    throw std::runtime_error("unsupported_ngs2_voice_command");
+            master.gain = gains;
+            return 0;
+        }
         const auto [value, flags] = std::bit_cast<std::array<uint32_t, 2>>(bytes);
         if (flags) throw std::runtime_error("unsupported_ngs2_voice_command");
-        auto& master = masters_[index];
         if (header[1] == 0x30000000) {
             constexpr std::array<uint32_t, mastering_voices> supported{2, 1, 2};
             if (value != supported[index] || master.output)
