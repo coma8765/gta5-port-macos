@@ -73,6 +73,8 @@ The guest cleared that record, copied 200 bytes of its own defaults into it and 
 The guest then recorded a queue reset and flip request in its own command buffer. With #79 present, a qualified run reached sceAgcDcbSetCxRegistersIndirect at dispatch 100,030. Recording the flip did not submit or present a frame.
 The first shader bind emitted CX and SH indirect register commands, patched both addresses, copied both guest register lists and updated both counts. A qualified run stopped at sceAgcCreatePrimState after 100,046 dispatches in five slices. No submission was reached.
 Primitive-state setup, the initial null-PS interpolant mapping and the direct SH range reservation returned. The guest obtained the packet payload pointer and requested a 72-byte pixel shader register copy at dispatch 100,070. The first submission remains pending.
+The guest bound the pixel shader, consumed its semantic mapping and appended three context pairs. It reserved a second SH range, cleared three update records and entered the game callback. A qualified launch returned from the callback sampler block and PLAY commands, reaching __cxa_guard_acquire after 100,156 dispatches. This confirms the callback is running. Audio output and graphics submission remain unverified.
+
 
 
 

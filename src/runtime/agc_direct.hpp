@@ -14,8 +14,8 @@ inline bool sh_direct_binding(const loader::Binding& binding, uint64_t trap) {
 // A null source reserves space for the caller to fill in place. The returned
 // pointer addresses the packet header, two words before that payload.
 inline uint64_t agc_sh_direct(cpu::Engine& engine, const cpu::Registers& args) {
-    if (args.rsi != 0x8c || args.rdx || args.rcx != 12)
+    if ((args.rsi != 0x8c && args.rsi != 12) || args.rdx || args.rcx != 12)
         throw std::runtime_error("unsupported_agc_sh_direct");
-    return append_agc_packet<2, 12>(engine, args.rdi, std::array{0xc00c7600u, 0x8cu});
+    return append_agc_packet<2, 12>(engine, args.rdi, std::array{0xc00c7600u, uint32_t(args.rsi)});
 }
 }

@@ -52,4 +52,8 @@ inline void test_agc_payload() {
     store();
     if (runtime::agc_payload(*engine, args)) throw std::runtime_error("payload query failed");
     verify(packet + 8);
+    words[1] = 12;
+    store();
+    if (runtime::agc_payload(*engine, args)) throw std::runtime_error("PS payload query failed");
+    verify(packet + 8);
 }

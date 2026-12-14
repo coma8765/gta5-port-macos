@@ -28,7 +28,7 @@ inline uint64_t agc_payload(cpu::Engine& engine, const cpu::Registers& args) {
         !engine.gpu_readable(packet, bytes.size()) || memory.read(packet, bytes) != cpu::CopyResult::ok)
         throw std::runtime_error("invalid_agc_payload_packet");
     const auto words = std::bit_cast<Packet>(bytes);
-    if (words[0] != 0xc00c7600u || words[1] < 0x8c || words[1] > 0x8c + 32 - count)
+    if (words[0] != 0xc00c7600u || (words[1] != 0x8c && words[1] != 12))
         throw std::runtime_error("unsupported_agc_payload_packet");
     const auto address = std::bit_cast<std::array<uint8_t, 8>>(packet + 8);
     if (!out || out % 8 || out > UINT64_MAX - address.size() ||

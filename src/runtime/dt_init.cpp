@@ -2,6 +2,7 @@
 #include "runtime/agc_flip.hpp"
 #include "runtime/agc_indirect.hpp"
 #include "runtime/agc_prim.hpp"
+#include "runtime/agc_pixel.hpp"
 #include "runtime/agc_direct.hpp"
 #include "runtime/agc_payload.hpp"
 #include "runtime/agc_interpolant.hpp"
@@ -98,6 +99,7 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
     };
     auto plt = ret + displacement(call);
     if (queue && (queue->service == Service::set_flip || queue->service == Service::sh_direct ||
+                  queue->service == Service::pixel_direct ||
                   (queue->service >= Service::cx_indirect && queue->service <= Service::uc_add)))
         thunk = queue->options;
     if (queue && queue->service == Service::reset_queue) {
@@ -378,6 +380,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::optional<uint64_t> cpu_physical;
     auto lookup = main.launch_calls.begin();
     auto frame_site = main.frame_calls.begin();
+    bool update_active = false;
+    uint64_t update_voice{}, update_gain_sp{};
     struct RegisterList { uint64_t packet{}, table{}, count{}, pending{}; };
     RegisterList context{}, shader_list{}, config{};
     uint64_t direct_packet{};
@@ -400,7 +404,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     auto site = main.calls.begin();
     for (;;) {
         std::optional<PlatformCall> next;
-        bool frame_step = false;
+        bool frame_step = false, gain_step = false;
         bool decoded_step = false, texture = false, shader_step = false, launch_step = false, sampler_step = false, sample_step = false;
         if (site == main.calls.end()) {
             if (!main.continuation) break;
@@ -585,8 +589,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     next->source += sampler_index;
                 }
             } else if (joined_workers == parked.size() && decoded.accepts(main.decoded_upload, ret)) {
-                next = decoded.select(main.decoded_upload, event.exit, ret, ngs2,
+                const auto& sites = update_active ? main.update_upload : main.decoded_upload;
+                next = decoded.select(sites, event.exit, ret, ngs2,
                                       [&](uint64_t address) { return stack_word(engine, address); });
+                if (update_active && next) {
+                    const auto& r = event.exit.state;
+                    const auto sp = sites.front().rsp;
+                    if (lookup != main.launch_calls.end() || update_gain_sp != sp + 96 ||
+                        r.rdi != update_voice || r.rbp != sp + 88 ||
+                        stack_word(engine, sp + 88) != sp + 200 ||
+                        stack_word(engine, sp + 96) != next->parent_return)
+                        return event;
+                }
                 decoded_step = true;
             } else if (main.join && ret == main.join->return_pc) {
                 next = *main.join;
@@ -603,6 +617,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     r.rdi - next->source >= next->length || stack_word(engine, r.rsp + 24) != r.rdi ||
                     stack_word(engine, r.rsi) != 0x3000000400000010ull) return event;
                 next->source = r.rdi;
+            } else if (auto gain = std::ranges::find(main.update_gains, event.exit.state.rsp, &PlatformCall::rsp);
+                       gain != main.update_gains.end() && joined_workers == parked.size() &&
+                       update_active && lookup == main.launch_calls.end() &&
+                       matches_nested_gain(*gain, event.exit, ret, engine.memory(),
+                                           [&](uint64_t voice) { return ngs2.sampler_ready(voice); })) {
+                gain_step = true;
+                next = *gain;
             } else if (main.nested_gain && joined_workers == parked.size() &&
                        matches_nested_gain(*main.nested_gain, event.exit, ret, engine.memory(),
                                            [&](uint64_t voice) { return ngs2.sampler_ready(voice); })) {
@@ -626,8 +647,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 next = *main.gain;
             } else if (frame_site != main.frame_calls.end() &&
                        matches_frame_call(*frame_site, ret, event.exit.state.rsp, main.launch_calls.begin(), lookup)) {
+                if (frame_site->callers && !frame_site->callers->matches(event.exit.state,
+                        [&](uint64_t address) { return stack_word(engine, address); })) return event;
                 frame_step = true;
                 next = *frame_site;
+            } else if (frame_site != main.frame_calls.end() && frame_site->callers && ret == frame_site->return_pc) {
+                // Don't retry a rejected frame as an ordinary memcpy or memset.
+                return event;
             } else if (lookup != main.launch_calls.end() && ret == lookup->return_pc) {
                 // The ordered parent state copies follow this clear. No
                 // worker may still be outstanding when that sequence starts.
@@ -1331,10 +1357,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         case Service::sh_direct:
+        case Service::pixel_direct:
             if (!frame_step || !run(sh_direct_binding, [&](const auto& args) {
+                const bool ps = call.service == Service::pixel_direct;
                 if (!agc.initialized() || args.rdi != call.output || args.rbp != args.rsp + 24 ||
+                    args.rsi != (ps ? 12 : 0x8c) ||
                     stack_word(engine, args.rsp + 32) != call.source ||
-                    stack_word(engine, args.rsp + 144) != call.length)
+                    stack_word(engine, args.rsp + (ps ? 176 : 144)) != call.length)
                     throw std::runtime_error("invalid_direct_register_caller");
                 direct_packet = agc_sh_direct(engine, args);
                 return direct_packet;
@@ -1355,7 +1384,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!frame_step || !run(prim ? prim_binding : interpolant_binding, [&](const auto& args) {
                 const auto shader = stack_word(engine, call.source);
                 const auto* record = shaders.verified(engine.memory(), shader);
-                if (!agc.initialized() || !record || record->type != 2 || args.rbp != args.rsp + 0x148)
+                const bool pixel = !prim && call.length;
+                if (!agc.initialized() || !record || record->type != 2 ||
+                    args.rbp != args.rsp + (pixel ? 0x138 : 0x148))
                     throw std::runtime_error("invalid_primitive_shader");
                 if (prim) {
                     if (args.rcx != shader || args.rdi != args.rsp + 0x108 || args.rsi != args.rsp + 8)
@@ -1364,6 +1395,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 if (args.rsi != shader || args.rdx != stack_word(engine, call.output + 0xa8))
                     throw std::runtime_error("invalid_interpolant_shader");
+                if (pixel) {
+                    const auto* ps = shaders.verified(engine.memory(), args.rdx);
+                    if (!ps || ps->type != 1 || args.rdx != stack_word(engine, call.length) ||
+                        args.rsi != stack_word(engine, call.output + 0x118))
+                        throw std::runtime_error("invalid_pixel_shader");
+                    return agc_pixel(engine, args);
+                }
                 return agc_interpolant(engine, args);
             })) return event;
             break;
@@ -1550,6 +1588,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             ++platform_calls;
         } else if (decoded_step) {
             decoded.returned(call);
+            if (call.service == Service::sampler_play) update_voice = update_gain_sp = 0;
             ++platform_calls;
         } else if (sample_step) {
             if (call.service == Service::direct_allocate) {
@@ -1571,9 +1610,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             ++platform_calls;
         } else {
+            if (gain_step) {
+                update_voice = stack_word(engine, call.rsp + 24);
+                update_gain_sp = call.rsp;
+            }
             if (frame_step) {
+                update_voice = update_gain_sp = 0;
                 ++platform_calls;
-                if (++frame_site == main.frame_calls.end()) frame_site = main.frame_calls.begin();
+                update_active = ++frame_site == main.frame_calls.end();
+                if (update_active) frame_site = main.frame_calls.begin();
             } else finish_continuation(next, launch_step, lookup, platform_calls, continued_calls);
             // Only the pinned launch call after the parent's checked RET qualifies.
             if (launch_step && call.service == Service::bulk_zero && active_fs == caller.fs &&
