@@ -107,7 +107,7 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
             bytes[bytes.size()-4], bytes[bytes.size()-3], bytes[bytes.size()-2], bytes.back()});
     };
     auto plt = ret + displacement(call);
-    if (queue && (queue->service == Service::set_flip || queue->service == Service::sh_direct ||
+    if (queue && (queue->service == Service::register_owner || queue->service == Service::set_flip || queue->service == Service::sh_direct ||
                   queue->service == Service::pixel_direct || queue->service == Service::event_write ||
                   queue->service == Service::acquire || queue->service == Service::scratch || queue->service == Service::scratch_patch ||
                   (queue->service >= Service::cx_indirect && queue->service <= Service::uc_add)))
@@ -1698,6 +1698,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::counter_frequency:
             if (!run(services::counter_frequency_binding, [&](const auto&) {
                 return counter.frequency();
+            })) return event;
+            break;
+        case Service::register_owner:
+            if (!update_active || !run(services::register_owner_binding, [&](const auto& args) {
+                if (!agc.initialized() || main.embedded_shaders.empty() || embedded != main.embedded_shaders.end() ||
+                    args.rdi != call.output || args.rsi != call.source || !call.callers ||
+                    !call.callers->matches(args, [&](uint64_t a) { return stack_word(engine, a); }))
+                    throw std::runtime_error("invalid_register_owner_call");
+                return services::register_owner(engine.memory(), args.rdi);
             })) return event;
             break;
         case Service::embedded_shader:
