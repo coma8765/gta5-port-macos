@@ -17,7 +17,7 @@
 
 namespace ps5::cpu {
 #ifdef PS5_TEST_DEADLINE_POLLS
-thread_local unsigned deadline_polls{};
+thread_local unsigned deadline_polls{}, round_batches{};
 #endif
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -236,8 +236,14 @@ class Unicorn final : public Engine {
 #ifdef __ARM_FEATURE_AES
                 if (size == 4 && op[0] == 0x83 && pc % 4096 <= 4096 - aes_rounds::width &&
                     op[1] == 0x7d && op[3] == 10) {
+#ifdef PS5_TEST_DEADLINE_POLLS
+                    const auto before = self.remaining;
+#endif
                     if (!aes_rounds::batch(uc, self.checked, op, pc, self.checkpoint, self.remaining))
                         self.halt(Reason::fault, "aes_round_commit_failed");
+#ifdef PS5_TEST_DEADLINE_POLLS
+                    if (self.remaining < before) ++round_batches;
+#endif
                     return;
                 }
 #endif
