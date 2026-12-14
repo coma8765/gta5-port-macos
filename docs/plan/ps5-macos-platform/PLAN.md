@@ -2,9 +2,9 @@
 
 Build one macOS runtime for multiple PS5 games. ANIMAL WELL is the first private integration fixture. Select behavior by capability and keep title-specific expectations in tests.
 
-**Current milestone** — Master at `d5a9094` includes the automatic launcher, the #42 display and input components, and the resource decoder through #54. [Launch #58](https://github.com/coma8765/gta5-port-macos/pull/58) integrates the bounded runtime and CPU changes in #55–#57.
+**Current milestone** — Master at `d5a9094` includes the automatic launcher, the #42 display and input components, and the resource decoder through #54. [Launch #58](https://github.com/coma8765/gta5-port-macos/pull/58) integrates the bounded runtime and CPU changes in #55–#57 and the pixel shader service in #59.
 
-**Observed progress** — [Qualified launch results](../parallel-platform-services/PLAN.md#automatic-launch-after-54) include a fresh AppKit session after cancellation before dispatch. The guest verified 20 texture uploads across two caller layouts and requested a direct mapping without source pixels. No game frame or guest input sample has been observed.
+**Observed progress** — [Qualified launch results](../parallel-platform-services/PLAN.md#automatic-launch-after-54) include a fresh AppKit session after cancellation before dispatch. The guest completed 21 checked texture uploads, retained the final source in application storage, and created 45 pixel shaders. No game frame or guest input sample has been observed.
 
 **Next action** — Follow the new direct-memory caller to a verified submission or the first unsupported operation. Retain checked memory, the session-local execution cap and source validation. Bind controller input only at a verified guest read.
 
@@ -12,7 +12,7 @@ Build one macOS runtime for multiple PS5 games. ANIMAL WELL is the first private
 
 | Workstream | Current work | Evidence to advance |
 | --- | --- | --- |
-| [5D · Runtime](#5d-implement-services-as-the-guest-reaches-them) | Continue through the resource loader after the first texture upload | Check source release, destination lifetime and the next guest operation within the existing limits |
+| [5D · Runtime](#5d-implement-services-as-the-guest-reaches-them) | Continue past pixel shader creation and color surface setup | Verify mapping lifetimes, AGC query outputs and the next guest operation within the slice limits |
 | [6 Live · Graphics](#step-6-live-present-a-frame-from-a-running-game) | Preserve generated display and replay coverage while identifying the first actual submission | Verify the binding, caller and ABI. Retain checked snapshots and reproduce the first unsupported operation offline |
 | [7 · Input](#step-7--add-interaction-audio-and-persistent-state) | Test #42 window and controller handling alongside runtime work | Verify focus changes, guest-visible input and buffer conversion independently. Confirm a fresh guest flip on the integrated runtime |
 

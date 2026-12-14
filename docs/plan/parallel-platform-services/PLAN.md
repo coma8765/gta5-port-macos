@@ -18,6 +18,8 @@ The baseline on master `d5a9094` reached the deadline at 39,080 dispatches after
 
 [Shader service #59](https://github.com/coma8765/gta5-port-macos/pull/59) handles the next pixel stage. The first qualified run with the 368-byte header and 400-byte program completed both section copies and shader creation, then reached another resource lookup. The caller skipped optional registration. The runtime reads section extents from the checked guest image, validates the two mapping results independently, and requires the copied lengths to match the shader header. Creating a shader object does not submit it to a queue.
 
+After a pre-dispatch cancellation, the AppKit restart with repeated shader support completed **21 texture uploads and 45 guest pixel shader creations** in 7.014 seconds. The next request was a 384 KiB direct allocation. The CLI at `49a6717` confirmed the same counts and returned from mapping to the AGC driver color surface owner query after 73,212 dispatches. The image digest matched. Neither run reached a graphics submission.
+
 [CPU #56](https://github.com/coma8765/gta5-port-macos/pull/56) batches checked VAESDEC rounds on Apple silicon. The generated `vector_test --bench-rounds` benchmark measured a median 46.89 ms scalar and 4.38 ms batched for 73,728 rounds across five pairs. [CPU #57](https://github.com/coma8765/gta5-port-macos/pull/57) handles the repeated-byte inflate loop. Both use scalar fallback, preserve the instruction budget and leave deadline polling to the instruction hook. Host load varies between private launches.
 
 ## Automatic launch on the integrated platform
