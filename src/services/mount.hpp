@@ -3,8 +3,10 @@
 #include "ps5/cpu.hpp"
 #include "services/libc_binding.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string_view>
@@ -26,18 +28,29 @@ inline bool save_unmount_binding(const loader::Binding& binding, uint64_t trap) 
            runtime_function_binding(binding, trap, "libSceSaveData.native.prx", save_unmount_nid);
 }
 
-// Empty offline namespace for the session's initialized SaveData service.
-// No storage, mounted slots, path aliases, host access or guest writes.
+// One transient directory per session. No path aliases or host storage.
 // Reference layouts in SceTypes.hpp:1662,1681-1688,1697,1712-1722.
 // Status codes in prx/libSceSaveData.native/SaveData.hpp:10-29.
 struct SaveMount {
     static constexpr uint32_t not_found = 0x809f0008;
     static constexpr uint32_t not_mounted = 0x809f0004;
 
-    // sceSaveDataMount3(const SaveDataMount3*, SaveDataMountResult*).
-    // Export.cpp:1018-1029,1702-1737 checks a non-null result and returns
-    // NOT_FOUND before writing it when opening a missing save read-only.
-    static uint32_t mount(cpu::GuestMemory& memory, uint64_t input, uint64_t output, bool initialized) {
+    static constexpr uint32_t busy = 0x809f0003;
+
+private:
+    using Directory = std::array<uint8_t, 32>;
+    Directory mounted{};
+    struct MountResult {
+        char point[16] = "/savedata0";
+        uint64_t required_blocks{};
+        uint32_t unused{}, status{1};
+        uint8_t reserved[28]{};
+        uint32_t pad{};
+    };
+    static_assert(sizeof(MountResult) == 64 && offsetof(MountResult, status) == 28);
+
+    static Directory request(cpu::GuestMemory& memory, uint64_t input, uint64_t output,
+                             bool initialized, uint32_t mode) {
         if (!initialized) throw std::runtime_error("save_data_not_initialized");
         if (!output) throw std::runtime_error("invalid_save_mount_result");
         std::array<uint8_t, 80> bytes{};
@@ -45,11 +58,11 @@ struct SaveMount {
             throw std::runtime_error("save_mount_unreadable");
         static_assert(std::endian::native == std::endian::little);
         const auto fields = std::bit_cast<std::array<uint64_t, 10>>(bytes);
-        // User 1, 48 requested blocks, read-only mode, resource -1.
+        // User 1, 48 requested blocks, resource -1.
         const auto name = fields[1];
-        if (!name || fields != std::array<uint64_t, 10>{1, name, 48, 0, 1, UINT32_MAX, 0, 0, 0, 0})
+        if (!name || fields != std::array<uint64_t, 10>{1, name, 48, 0, mode, UINT32_MAX, 0, 0, 0, 0})
             throw std::runtime_error("unsupported_save_mount");
-        std::array<uint8_t, 32> directory{};
+        Directory directory{};
         if (memory.read(name, directory) != cpu::CopyResult::ok)
             throw std::runtime_error("save_name_unreadable");
         const std::string_view text(reinterpret_cast<const char*>(directory.data()), directory.size());
@@ -58,7 +71,40 @@ struct SaveMount {
         if (end == text.npos || entry.empty() || entry == "." || entry == ".." ||
             entry.find_first_of("/\\:") != text.npos)
             throw std::runtime_error("unsupported_save_name");
+        if (mode == 32) {
+            auto overlaps = [&](uint64_t start, size_t length) {
+                return start <= output ? output - start < length : start - output < sizeof(MountResult);
+            };
+            if (overlaps(input, bytes.size()) || overlaps(name, directory.size()))
+                throw std::runtime_error("invalid_save_mount_result");
+        }
+        std::fill(directory.begin() + end, directory.end(), 0);
+        return directory;
+    }
+
+public:
+    // The initial read-only sceSaveDataMount3 probe precedes any CREATE2.
+    // Export.cpp:1702-1737 leaves the result untouched on NOT_FOUND.
+    static uint32_t mount(cpu::GuestMemory& memory, uint64_t input, uint64_t output, bool initialized) {
+        request(memory, input, output, initialized, 1);
         return not_found;
+    }
+
+    bool active() const { return mounted.front() != 0; }
+
+    // Export.cpp:1702-1737,1783-1802. Publish the new slot only after
+    // the complete result reaches checked guest memory.
+    uint32_t create(cpu::GuestMemory& memory, uint64_t input, uint64_t output, bool initialized) {
+        const auto directory = request(memory, input, output, initialized, 32);
+        if (active()) {
+            if (directory == mounted) return busy;
+            throw std::runtime_error("unsupported_save_slot");
+        }
+        const auto result = std::bit_cast<std::array<uint8_t, 64>>(MountResult{});
+        if (memory.write(output, result) != cpu::CopyResult::ok)
+            throw std::runtime_error("save_mount_result_unwritable");
+        mounted = directory;
+        return 0;
     }
 
     // sceSaveDataUmount2(uint32_t, const SaveDataMountPoint*).

@@ -8,7 +8,7 @@ using namespace ps5;
 
 namespace {
 void check(bool ok) {
-    if (!ok) throw std::runtime_error("empty save mount check failed");
+    if (!ok) throw std::runtime_error("save mount check failed");
 }
 
 void rejects(std::string_view reason, auto invoke) {
@@ -33,6 +33,57 @@ struct Memory : cpu::GuestMemory {
         throw std::runtime_error("unexpected save mount write");
     }
 };
+
+void create_slot() {
+    using services::SaveMount;
+    struct Writable : Memory {
+        bool denied = true;
+        cpu::CopyResult write(uint64_t address, std::span<const uint8_t> value) override {
+            if (address > bytes.size() || value.size() > bytes.size() - address)
+                return cpu::CopyResult::unmapped;
+            if (denied) return cpu::CopyResult::protected_access;
+            std::copy(value.begin(), value.end(), bytes.begin() + address);
+            return cpu::CopyResult::ok;
+        }
+    } memory;
+    constexpr uint64_t input = 8, name = 96, output = 128;
+    const std::array<uint64_t, 10> request{1, name, 48, 0, 32, UINT32_MAX};
+    std::memcpy(memory.bytes.data() + input, request.data(), sizeof(request));
+    std::memcpy(memory.bytes.data() + name, "slot", 5);
+    std::fill(memory.bytes.begin() + output, memory.bytes.end(), 0x5a);
+    const auto original = memory.bytes;
+    SaveMount slot;
+    auto create = [&] { return slot.create(memory, input, output, true); };
+    rejects("save_data_not_initialized", [&] { slot.create(memory, input, output, false); });
+    rejects("unsupported_save_mount", [&] { SaveMount::mount(memory, input, output, true); });
+    for (auto offset : {0, 4, 16, 24, 32, 36, 40, 44, 48, 56, 64, 72}) {
+        memory.bytes[input + offset] ^= 1;
+        rejects("unsupported_save_mount", create);
+        memory.bytes = original;
+    }
+    memory.bytes[name] = '/';
+    rejects("unsupported_save_name", create);
+    memory.bytes = original;
+    for (uint64_t bad : {uint64_t{0}, input, name})
+        rejects("invalid_save_mount_result", [&] { slot.create(memory, input, bad, true); });
+    rejects("save_mount_result_unwritable", create);
+    memory.denied = false;
+    rejects("save_mount_result_unwritable", [&] { slot.create(memory, input, output + 9, true); });
+    check(!slot.active() && memory.bytes == original);
+    auto expected = original;
+    std::fill_n(expected.begin() + output, 64, 0);
+    std::memcpy(expected.data() + output, "/savedata0", 11);
+    expected[output + 28] = 1;
+    check(!create() && slot.active() && memory.bytes == expected);
+    memory.bytes = original;
+    memory.bytes[name + 9] = 1; // irrelevant bytes after the terminator
+    check(create() == 0x809f0003 && memory.bytes[output] == 0x5a);
+    memory.bytes[name] = 'z';
+    rejects("unsupported_save_slot", create);
+    memory.bytes = original;
+    SaveMount other;
+    check(!other.active() && !other.create(memory, input, output, true) && memory.bytes == expected);
+}
 
 void bindings() {
     using namespace loader;
@@ -59,6 +110,7 @@ void bindings() {
 
 int main() {
     bindings();
+    create_slot();
     using services::SaveMount;
     Memory memory;
     services::Dialogs session;
