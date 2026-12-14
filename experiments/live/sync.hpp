@@ -22,6 +22,15 @@ public:
         acquire = activate(Through::launch, 0x2252ea8, "57labkp+rSQ#B#C");
     }
 
+    void append_sampler(std::vector<PlatformCall>& calls, uint64_t main_sp) const {
+        // The nested path enters the same sampler wrapper one frame
+        // deeper. Its outer continuation differs through global acquire.
+        const auto direct = main_sp - 0x588;
+        const auto nested = main_sp - 0x5b8;
+        append(calls, direct, direct + 0xb8, 0x1a2f0, 0x35fa, true);
+        append(calls, nested, nested + 0xb8, 0x1a2f0, 0x1a371, true);
+    }
+
     void append(std::vector<PlatformCall>& calls, uint64_t event_sp, uint64_t parent,
                 uint64_t resume, uint64_t parent_resume, bool surface = false) const {
         const auto first = calls.size();

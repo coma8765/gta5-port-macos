@@ -639,8 +639,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 }
                                 const auto surface_event_sp = main_sp - 0x538;
                                 sync_sites.append(updates, surface_event_sp, surface_event_sp + 0x98, 0x1c945, 0x2621f6, true);
-                                const auto sampler_event_sp = main_sp - 0x588;
-                                sync_sites.append(updates, sampler_event_sp, sampler_event_sp + 0xb8, 0x1a2f0, 0x35fa, true);
+                                sync_sites.append_sampler(updates, main_sp);
                                 const auto viewport_sp = main_sp - 0x598;
                                 for (const bool add : {false, true}) {
                                     PlatformCall site{add ? Service::cx_add : Service::cx_copy,
