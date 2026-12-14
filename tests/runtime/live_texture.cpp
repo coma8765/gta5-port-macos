@@ -1332,6 +1332,86 @@ void heap_buffer_copy(cpu::Engine& engine, const MappedBuffers& buffers, const s
         check(memory.read(dst, result) == cpu::CopyResult::ok && result == sentinel,
               "stale heap update wrote bytes");
     }
+    // The descriptor can live in the image even though the source and
+    // the slot pointing to it belong to the session heap.
+    constexpr uint64_t image = 0x120000, owner = image + 0x58;
+    engine.map(image, 4096, 6);
+    auto bind = [&](uint64_t address) {
+        store(slot, address);
+        store(sp + 8, address);
+        store(sp + 32, address);
+    };
+    bind(owner);
+    constexpr uint64_t view = (16ull << 48) | dst;
+    constexpr uint64_t records = (0x1234ull << 32) | (bytes / 16);
+    store(owner, view);
+    store(owner + 8, records);
+    check(!select(), "unprofiled image descriptor");
+    site.image_descriptor = owner;
+    check(select().has_value(), "pinned image descriptor rejected");
+
+    // Even unanimous pointers to a different, valid-looking record must fail.
+    store(owner + 16, view);
+    store(owner + 24, records);
+    bind(owner + 16);
+    check(!select(), "substituted image descriptor");
+    bind(descriptor);
+    check(!select(), "heap descriptor substituted for pinned image record");
+    bind(owner);
+    for (auto address : {slot, sp + 8, sp + 32}) {
+        store(address, owner + 16);
+        check(!select(), "inconsistent image descriptor");
+        store(address, owner);
+    }
+    store(owner, view + 16);
+    check(!select(), "wrong image descriptor destination");
+    store(owner, view);
+    for (uint64_t stride : {0u, 8u, 32u}) {
+        store(owner, (stride << 48) | dst);
+        check(!select(), "wrong image record stride");
+    }
+    store(owner, view);
+    for (auto count : {0u, 90u, 92u, UINT32_MAX}) {
+        store(owner + 8, count);
+        check(!select(), "wrong image record count");
+    }
+    store(owner + 8, records);
+    site.image_descriptor = descriptor;
+    bind(descriptor);
+    store(descriptor, view);
+    store(descriptor + 8, records);
+    check(!select(), "heap address used as an image record");
+    bind(owner);
+    site.image_descriptor = owner;
+    for (auto released : {slot, source}) {
+        auto stale = heap;
+        stale.free(released);
+        check(!buffers.copy(site, exit, stale, direct, engine, true),
+              "image record accepted stale heap data");
+    }
+    store(image + 4088, view);
+    bind(image + 4088);
+    site.image_descriptor = image + 4088;
+    check(!select(), "truncated image descriptor");
+    bind(image + 4096);
+    site.image_descriptor = image + 4096;
+    check(!select(), "unreadable image descriptor");
+    bind(owner);
+    site.image_descriptor = owner;
+    check(memory.read(dst, result) == cpu::CopyResult::ok && result == sentinel,
+          "image descriptor validation wrote bytes");
+    const auto upload = select().value();
+    check(upload.output == dst && upload.source == source && upload.length == bytes &&
+          services::guest_memcpy(memory, upload.output, upload.source, upload.length) == dst &&
+          memory.read(dst, result) == cpu::CopyResult::ok && result.back() == sentinel.back() &&
+          std::equal(data.begin(), data.end(), result.begin()), "image descriptor upload");
+
+    // The adjacent updates use a single element of the same format.
+    site.length = exit.state.rdx = 16;
+    store(sp + 16, 16ull << 32);
+    check(!select(), "single element accepted multi-record descriptor");
+    store(owner + 8, 1);
+    check(select().has_value(), "single element image record rejected");
 }
 
 void standalone_mapping(uint64_t variant) {
