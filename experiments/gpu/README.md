@@ -430,8 +430,9 @@ textures remain outside this compute path.
 
 ## Ordered pixel replay on Metal
 
-The pixel regression uses an assembled GFX10.3 fragment shader and the generated
-triangle vertex control. Its first draw writes a scissored region of a 64×64
+The pixel regression runs an assembled GFX10.3 fragment shader twice, first
+with a control vertex stage and then with an assembled vertex shader. Each
+run starts by writing a scissored region of a 64×64
 RGBA8 target. The surface synchronization sequence releases those writes,
 waits on a label in the command buffer and acquires the label range followed
 by the global range. The second draw samples that target through an image
@@ -441,10 +442,25 @@ descriptor and writes another attachment. Omitting the barrier fails with
 ```sh
 llvm-mc -triple=amdgcn -mcpu=gfx1030 -filetype=obj tests/gpu/pixel.s -o build/pixel.o
 llvm-objcopy -O binary --only-section=.text build/pixel.o build/pixel.bin
-python3 tests/gpu/pixel_replay.py build/experiments/gpu/gpu_replay build/pixel.bin build/pixel
-build/experiments/gpu/gpu_replay build/pixel/pixel.ps5s --rdna-pixel > build/result.rgba
+llvm-mc -triple=amdgcn -mcpu=gfx1030 -filetype=obj tests/gpu/vertex.s -o build/vertex.o
+llvm-objcopy -O binary --only-section=.text build/vertex.o build/vertex.bin
+python3 tests/gpu/pixel_replay.py build/experiments/gpu/gpu_replay build/pixel.bin build/pixel build/vertex.bin
+build/experiments/gpu/gpu_replay build/pixel/pair.ps5s --rdna-pixel > build/result.rgba
 cmp build/pixel/pixel.rgba build/result.rgba
 ```
+
+The generated pair binds the vertex entry through SH 0x48–0x49 and requires
+RSRC1 and RSRC2 values of 1 and 8. SH 0x4c–0x4f describe a buffer with three
+or more records of at least 16 bytes each. Each draw reads the current version
+of the first four dwords of records 0–2. An indexed load and wait supply the
+float32 components for POS0 and PARAM0. The translated moves set Z to zero
+and W to one. Changing the XY or UV bytes reuses the compiled pipeline.
+Changing an export's register routing selects a different shader variant.
+
+The test checks both binaries against LLVM output when supplied. The control
+and translated pair must produce identical bytes, including untouched pixels.
+The test also changes positions and UVs independently so a renderer that always
+uses the built-in triangle cannot pass.
 
 The CLI accepts one generated PS5S with up to 64 triangle draws. The fragment
 address matches SH 8–9, and SH 10–11 select eight VGPRs and twelve user SGPRs.
