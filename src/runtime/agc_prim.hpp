@@ -15,6 +15,29 @@ inline bool prim_binding(const loader::Binding& binding, uint64_t trap) {
            services::runtime_function_binding(binding, trap, "libSceAgc.prx", prim_nid);
 }
 
+// The CX copy selects the shader for this bind. Guest code runs between
+// services, so verify both the selected address and the relocated image again.
+class ShaderBind {
+    uint8_t type_;
+    uint64_t header_{};
+
+public:
+    explicit ShaderBind(uint8_t type) : type_(type) {}
+
+    uint64_t select(cpu::GuestMemory& memory, const services::Shader& shaders,
+                    uint64_t slot, bool first = false) {
+        std::array<uint8_t, 8> bytes{};
+        if (!slot || memory.read(slot, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("invalid_shader_slot");
+        const auto header = std::bit_cast<uint64_t>(bytes);
+        const auto* record = shaders.verified(memory, header);
+        if (!record || record->type != type_ || (!first && header != header_))
+            throw std::runtime_error("invalid_register_shader");
+        if (first) header_ = header;
+        return header;
+    }
+};
+
 // AnyPS5 7251c7a862859da6026950850db2287ae027ba14, core/libs/SceShaders.hpp:43-89,
 // prx/libSceAgc/Shader/src/PrimState.cpp:36-95 and Shader/include/ShaderConstants.hpp.
 // The session supplies an already relocated GS. Only triangle lists without

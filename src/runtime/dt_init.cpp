@@ -385,6 +385,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     struct RegisterList { uint64_t packet{}, table{}, count{}, pending{}; };
     RegisterList context{}, shader_list{}, config{};
     uint64_t direct_packet{};
+    uint32_t direct_offset{};
+    ShaderBind primitive_bind{2}, pixel_bind{1};
     auto sample = main.sample_upload.begin();
     uint64_t sample_address{}, sample_size{};
     unsigned sample_index{};
@@ -1366,6 +1368,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     stack_word(engine, args.rsp + (ps ? 176 : 144)) != call.length)
                     throw std::runtime_error("invalid_direct_register_caller");
                 direct_packet = agc_sh_direct(engine, args);
+                direct_offset = uint32_t(args.rsi);
                 return direct_packet;
             })) return event;
             break;
@@ -1374,19 +1377,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!direct_packet || args.rsi != direct_packet || args.rdi != call.output ||
                     args.rbp != args.rsp + 72 || stack_word(engine, args.rsp + 8) != direct_packet)
                     throw std::runtime_error("invalid_payload_caller");
-                return agc_payload(engine, args);
+                return agc_payload(engine, args, direct_offset);
             })) return event;
             direct_packet = 0;
+            direct_offset = 0;
             break;
         case Service::prim:
         case Service::interpolant: {
             const bool prim = call.service == Service::prim;
             if (!frame_step || !run(prim ? prim_binding : interpolant_binding, [&](const auto& args) {
-                const auto shader = stack_word(engine, call.source);
-                const auto* record = shaders.verified(engine.memory(), shader);
+                const auto shader = primitive_bind.select(engine.memory(), shaders, call.source);
                 const bool pixel = !prim && call.length;
-                if (!agc.initialized() || !record || record->type != 2 ||
-                    args.rbp != args.rsp + (pixel ? 0x138 : 0x148))
+                if (!agc.initialized() || args.rbp != args.rsp + (pixel ? 0x138 : 0x148))
                     throw std::runtime_error("invalid_primitive_shader");
                 if (prim) {
                     if (args.rcx != shader || args.rdi != args.rsp + 0x108 || args.rsi != args.rsp + 8)
@@ -1396,8 +1398,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (args.rsi != shader || args.rdx != stack_word(engine, call.output + 0xa8))
                     throw std::runtime_error("invalid_interpolant_shader");
                 if (pixel) {
-                    const auto* ps = shaders.verified(engine.memory(), args.rdx);
-                    if (!ps || ps->type != 1 || args.rdx != stack_word(engine, call.length) ||
+                    if (args.rdx != pixel_bind.select(engine.memory(), shaders, call.length) ||
                         args.rsi != stack_word(engine, call.output + 0x118))
                         throw std::runtime_error("invalid_pixel_shader");
                     return agc_pixel(engine, args);
@@ -1455,9 +1456,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         pending = call.output;
                         source = call.source;
                     } else {
-                        const auto shader = stack_word(engine, call.source);
-                        if (!shaders.verified(engine.memory(), shader) || shader > UINT64_MAX - 0x60)
-                            throw std::runtime_error("invalid_register_shader");
+                        // The first bind initializes both lists. The pixel shader appends to each.
+                        auto& bind = count ? pixel_bind : primitive_bind;
+                        const auto shader = bind.select(engine.memory(), shaders, call.source, cx);
                         pending = (stack_word(engine, shader + 0x58) >> (cx ? 24 : 32)) & 255;
                         source = stack_word(engine, shader + (cx ? 0x18 : 0x20));
                     }

@@ -22,12 +22,14 @@ inline void test_agc_payload() {
             engine->memory().read(packet, after) != cpu::CopyResult::ok || std::bit_cast<Packet>(after) != words)
             throw std::runtime_error("incorrect payload address or modified packet");
     };
-    auto reject = [&](const cpu::Registers& args, std::string_view reason) {
+    constexpr uint64_t sentinel = 0xfeed1234cafeabcdull;
+    engine->write(out, std::bit_cast<std::array<uint8_t, 8>>(sentinel));
+    auto reject = [&](const cpu::Registers& args, std::string_view reason, uint32_t reserved = 0x8c) {
         try {
-            runtime::agc_payload(*engine, args);
+            runtime::agc_payload(*engine, args, reserved);
         } catch (const std::runtime_error& e) {
             if (reason != e.what()) throw;
-            verify(0);
+            verify(sentinel);
             return;
         }
         throw std::runtime_error("accepted invalid payload query");
@@ -48,12 +50,20 @@ inline void test_agc_payload() {
     words[1] = 0xa1;
     store();
     reject(args, "unsupported_agc_payload_packet");
+    reject(args, "unsupported_agc_payload_packet", 0xa1);
+    words[1] = 0x8d;
+    store();
+    reject(args, "unsupported_agc_payload_packet");
+    words[1] = 12;
+    store();
+    reject(args, "unsupported_agc_payload_packet");
     words[1] = 0x8c;
     store();
-    if (runtime::agc_payload(*engine, args)) throw std::runtime_error("payload query failed");
+    reject(args, "unsupported_agc_payload_packet", 12);
+    if (runtime::agc_payload(*engine, args, 0x8c)) throw std::runtime_error("payload query failed");
     verify(packet + 8);
     words[1] = 12;
     store();
-    if (runtime::agc_payload(*engine, args)) throw std::runtime_error("PS payload query failed");
+    if (runtime::agc_payload(*engine, args, 12)) throw std::runtime_error("PS payload query failed");
     verify(packet + 8);
 }
