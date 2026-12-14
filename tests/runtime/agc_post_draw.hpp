@@ -24,7 +24,7 @@ inline void check_post_draw_list(uint32_t header) {
     RegisterList list{base, table, 241, 0};
     auto reject = [&](RegisterList candidate, cpu::Registers r) {
         try {
-            candidate.restart(*engine, r, header);
+            candidate.restart(*engine, r, header, state[2]);
         } catch (const std::runtime_error&) {
             std::array<uint8_t, sizeof(state)> bytes{};
             engine->read(dcb, bytes);
@@ -36,6 +36,32 @@ inline void check_post_draw_list(uint32_t header) {
     };
     reject(list, args);
     list.drawn = true;
+    constexpr std::array<uint32_t, 3> draw{0xc0012d00, 6, 2};
+    put(base + 20, draw);
+    for (auto cursor : {base, base + 20, base + 36}) {
+        state[2] = cursor;
+        put(dcb, state);
+        const auto prior = list;
+        try {
+            list.restart(*engine, args, header, base + 32);
+        } catch (const std::runtime_error&) {
+            std::array<uint8_t, sizeof(state)> buffer{};
+            std::array<uint8_t, sizeof(draw)> after{};
+            engine->read(dcb, buffer);
+            engine->read(base + 20, after);
+            if (buffer != std::bit_cast<decltype(buffer)>(state) ||
+                after != std::bit_cast<decltype(after)>(draw) ||
+                list.packet != prior.packet || list.table != prior.table ||
+                list.count != prior.count || list.pending != prior.pending ||
+                list.drawn != prior.drawn || list.capacity != prior.capacity)
+                throw std::runtime_error("rejected restart changed list, draw or cursor");
+            indirect::verify_list(*engine, base, header, table, 241);
+            continue;
+        }
+        throw std::runtime_error("moved register restart accepted");
+    }
+    state[2] = base + 32;
+    put(dcb, state);
     auto wrong = args;
     wrong.rdx = 1;
     reject(list, wrong);
@@ -52,7 +78,7 @@ inline void check_post_draw_list(uint32_t header) {
     reject(list, args);
     --original[4];
     put(base, original);
-    if (list.restart(*engine, args, header) != base + 32 || list.count || list.pending ||
+    if (list.restart(*engine, args, header, base + 32) != base + 32 || list.count || list.pending ||
         list.packet != base + 32 || list.table != next || list.capacity != 271 || list.drawn)
         throw std::runtime_error("wrong restarted register range");
     indirect::verify_list(*engine, base, header, table, 241);
