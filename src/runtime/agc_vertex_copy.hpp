@@ -35,4 +35,39 @@ inline bool valid_vertex_copy(cpu::Engine& engine, const cpu::Registers& r, cons
     }
     return true;
 }
+
+using VertexDescriptors = std::array<uint8_t, 32>;
+
+// The copy helper has returned. Its outer frames still own the target
+// and both views must match the descriptor bytes staged for this draw.
+inline bool valid_vertex_config(cpu::Engine& engine, uint64_t sp, uint64_t id, uint64_t dst,
+                                bool copied, const PlatformCall& upload, const NestedSurface& surface,
+                                uint64_t dcb, uint64_t base, const VertexDescriptors& staged) {
+    constexpr uint64_t tail = 4 * 1024 * 1024 - 3 * 4096;
+    if (!sp || sp > UINT64_MAX - 0x128 || sp + 64 != upload.rsp || !id ||
+        !upload.callers || !upload.callers->parent_resume || !surface.storage || !surface.target ||
+        !surface.parent_resume || !valid_command_buffer(engine, dcb, base, 0) ||
+        dst < base + tail || dst > base + tail + 4096 - 8 || (dst & 7) ||
+        upload.output != base + tail - 512 || upload.source != dcb - 36) return false;
+    auto& memory = engine.memory();
+    auto word = [&](uint64_t address) -> std::optional<uint64_t> {
+        std::array<uint8_t, 8> bytes{};
+        if (memory.read(address, bytes) != cpu::CopyResult::ok) return {};
+        return std::bit_cast<uint64_t>(bytes);
+    };
+    if (word(dcb + 24) != upload.output || word(sp + 0x78) != surface.storage ||
+        word(sp + 0x80) != dcb || word(sp + 0x88) != sp + 0xb8 ||
+        word(sp + 0x90) != upload.callers->parent_resume || word(sp + 0xa0) != surface.target ||
+        word(sp + 0xa8) != surface.storage || word(sp + 0xb8) != sp + 0x128 ||
+        word(sp + 0xc0) != surface.parent_resume) return false;
+    VertexDescriptors current{};
+    for (auto address : {upload.source, upload.output})
+        if (memory.read(address, current) != cpu::CopyResult::ok || current != staged) return false;
+
+    // The wrapper supplies one template register with a zero value.
+    std::array<uint8_t, 4> reg{};
+    if (memory.read(id, reg) != cpu::CopyResult::ok) return false;
+    const uint64_t pair = std::bit_cast<uint32_t>(reg);
+    return pair && word(sp + 0x50) == pair && (!copied || word(dst) == pair);
+}
 }
