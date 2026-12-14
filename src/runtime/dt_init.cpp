@@ -141,7 +141,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (!pending_boundary) event = dispatch(traps, pc);
         pending_boundary = false;
         if (event.exit.reason != cpu::Reason::stopped) return false;
-        if (alternate && event.exit.state.rip == alternate) return false;
+        if (alternate && event.exit.state.rip == alternate) {
+            // Decoder entry needs another dispatch for the guest RET.
+            // Report exhaustion before validating or invoking the service.
+            if (elapsed == max_ticks) event = dispatch();
+            return false;
+        }
         if (event.exit.state.rip != pc || event.exit.state.fs != active_fs)
             throw std::runtime_error("invalid_init_checkpoint");
         return true;
@@ -740,6 +745,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!joining || !joined_worker->payload || args.rdi != joined_worker->payload)
                     throw std::runtime_error("invalid_worker_delete");
                 heap.retire_callable(args.rdi);
+                if (last_allocation == args.rdi) {
+                    last_allocation.reset();
+                    allocation_size = 0;
+                }
                 joined_worker->payload = 0;
                 return args.rax;
             })) return event;
@@ -1128,7 +1137,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     joining = WaitingParent{event.thread, args, call.return_pc};
                     runnable.front() = joined_worker->thread;
                     active_fs = args.rdi;
-                    if (main.decoder) engine.set_service_stop(joined_worker->thread, main.decoder->front().entry);
+                    if (main.decoder) engine.set_service_stop(joined_worker->thread, first_decoder_entry(*main.decoder));
                     last_state = joined_worker->state;
                     return args.rax;
                 }
@@ -1309,8 +1318,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
 } catch (const std::exception& error) {
     // Preserve the last checkpoint or service trap for fault diagnostics.
     engine.cancel();
-    event.exit.reason = cpu::Reason::fault;
     event.exit.detail = error.what();
+    // A checked service can observe interruption between CPU dispatches.
+    event.exit.reason = event.exit.detail == "cancelled" || event.exit.detail == "deadline"
+        ? cpu::Reason::cancelled : cpu::Reason::fault;
     return event;
 }
 }

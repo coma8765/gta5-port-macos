@@ -11,6 +11,10 @@
 #include <vector>
 
 namespace ps5::runtime {
+inline uint64_t first_decoder_entry(const std::array<SampleDecoder, 7>& stages) {
+    return first_decoder_entry(stages.front());
+}
+
 struct SampleFrame {
     cpu::GuestMemory& memory;
     const cpu::Registers& r;

@@ -48,7 +48,7 @@ void reject(Verify verify, const loader::Plan& plan, const std::vector<uint8_t>&
 }
 
 enum class Mode {
-    unresolved, boundary, init_env, register_callbacks, dt_init, init_budget, init_fault,
+    unresolved, boundary, init_env, register_callbacks, dt_init, init_budget, init_fault, decoder_budget,
     init_bad_return, guest_main, main_budget, main_return, main_bad_return,
     bad_argc, bad_argv, bad_terminator,
     constructors, wrong_target, constructor_budget, main_fills, wrong_fill,
@@ -2255,6 +2255,8 @@ void verify_ngs2(Mode mode, const Result& result, cpu::GuestMemory& memory) {
 
 unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {}, bool continue_libc = false,
                bool pinned_return = false) {
+    const bool decoder_budget = mode == Mode::decoder_budget;
+    if (decoder_budget) mode = Mode::join;
     const bool bad_join_stack = mode == Mode::bad_join_stack;
     const bool bad_join_free = mode == Mode::bad_join_free;
     const bool missing_delete = mode == Mode::missing_delete;
@@ -2724,6 +2726,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
     }
     if (join) {
         auto& entry = *startup.main_call;
+        if (decoder_budget)
+            entry.decoder = decltype(entry.decoder)::value_type{SampleDecoder{0x804b40, 0, 0, 0, 0, {}}};
         const auto slot = std::ranges::find(entry.calls, direct::free_pc, &PlatformCall::trap_pc);
         require(slot != entry.calls.end(), "missing join slot");
         engine->write(direct::join_pc + 1, std::array<uint8_t, 1>{0xc3});
@@ -2758,6 +2762,14 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
     run_prepared(*engine, startup, result, limits,
                  std::chrono::steady_clock::now() + std::chrono::seconds(1));
     if (join) {
+        if (decoder_budget) {
+            require(result.exit.reason == cpu::Reason::cancelled && result.reason == "dispatch_limit" &&
+                    result.exit.state.rip == 0x804b40 && result.exit.state.fs == direct::child_fs &&
+                    result.dispatches == limits.max_dispatches && result.continued_libc_calls == 1 &&
+                    !result.joined_workers && !result.decoded_streams && !result.continued_platform_calls,
+                    "decoder stop on final dispatch did not preserve worker and budget");
+            return result.dispatches;
+        }
         // After _Launch the parent writes byte 16. Only the joined child may
         // reach the write to byte 17 immediately following its _Release RET.
         require((word(direct::parent_marker) & 0xffff) == 0x0101 &&
@@ -2780,6 +2792,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
                     result.continued_libc_calls == 1 && !result.continued_platform_calls &&
                     r.fs == direct::child_fs && r.rdi == direct::recycled, "accepted parent allocation in worker free");
         } else {
+            if (tracked) require(!result.allocation, "deleted callable still reported live");
             require(result.continued_libc_calls == (tracked ? 4u : 3u) && word(direct::child_rsp - 8) == UINT64_MAX &&
                     (tracked || word(direct::child_rsp + direct::worker_stride - 8) == direct::child_rsp + direct::worker_stride),
                     "joined worker did not fill its own stack");
@@ -3276,7 +3289,10 @@ int main(int argc, char** argv) try {
         require(foreign.at(0x3b40) == 0xbf, "missing worker free argument");
         const auto ptr = std::bit_cast<std::array<uint8_t, 4>>(uint32_t(direct::recycled));
         std::copy(ptr.begin(), ptr.end(), foreign.begin() + 0x3b41);
-        check(foreign, Mode::bad_join_free);
+        const auto worker_ticks = check(foreign, Mode::bad_join_free);
+        // The move at 0x804b40 and the subsequent free trap share a dispatch.
+        // Stop on that move with no dispatch remaining for the guest RET.
+        check(foreign, Mode::decoder_budget, {.max_dispatches = worker_ticks});
         // Pop the saved RSP and return to the correct sentinel, but consume
         // an extra stack word. The parent must remain suspended.
         const uint8_t wrong_ret[]{0x59, 0x31, 0xc0, 0xc2, 8, 0};

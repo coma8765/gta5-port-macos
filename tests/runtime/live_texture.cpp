@@ -51,10 +51,11 @@ void sample_decoder() {
     put(64, input);
     put(36, 48000u);
     put(32, 2u);
-    auto reject = [&](std::string_view reason, uint64_t extent = size) {
+    using Clock = std::chrono::steady_clock;
+    auto reject = [&](std::string_view reason, uint64_t extent = size, std::stop_token cancel = {},
+                      Clock::time_point deadline = Clock::time_point::max()) {
         try {
-            decode_samples(*engine, site, r, fs, output, extent, direct, {},
-                           std::chrono::steady_clock::time_point::max());
+            decode_samples(*engine, site, r, fs, output, extent, direct, cancel, deadline);
         } catch (const std::runtime_error& e) {
             if (reason != e.what()) throw;
             std::array<uint8_t, 8> after{};
@@ -81,6 +82,10 @@ void sample_decoder() {
     put(92, 2u);
     reject("invalid_decoder_arguments", sentinel.size() - 1);
     reject("invalid_decoder_arguments", size + 1);
+    std::stop_source stop;
+    stop.request_stop();
+    reject("cancelled", size, stop.get_token());
+    reject("deadline", size, {}, Clock::now());
     reject(services::vorbis_available() ? "invalid_vorbis_stream" : "vorbis_unavailable");
 
     SampleStream stream;
