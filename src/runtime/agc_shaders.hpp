@@ -44,7 +44,7 @@ inline bool capture_agc_shaders(cpu::Engine& engine, const services::Shader& sha
                                 std::span<const gpu::BufferRange> sh_tables) try {
     using Pair = services::Shader::ProgramPair;
     // The observed DCB has a single SH slot in its allocation tail.
-    if (sh_tables.size() > 1 || !capture.vertex.words.empty() || !capture.fragment.words.empty())
+    if (sh_tables.size() > gpu::max_submission_resources || !capture.vertex.words.empty() || !capture.fragment.words.empty())
         return false;
     gpu::validate_submission(capture);
     auto program_lo = [](uint32_t reg) {
@@ -57,8 +57,15 @@ inline bool capture_agc_shaders(cpu::Engine& engine, const services::Shader& sha
         // No opaque packet or unavailable table may act as a program binding.
         if (!capture.resources.empty()) return false;
         gpu::indexed_dispatch({capture.commands.words, {}}, capture.commands.address);
-    } else {
-        const auto table = sh_tables.front();
+    }
+    // Keep each packet independently decodable, and accept only ordered
+    // contiguous snapshots within the single SH allocation.
+    uint64_t next{}, remaining = 4096;
+    for (const auto& table : sh_tables) {
+        if ((next && next != table.address) || table.bytes > remaining ||
+            table.address > UINT64_MAX - table.bytes) return false;
+        next = table.address + table.bytes;
+        remaining -= table.bytes;
         if (!table.address || table.address % 4 || !table.bytes || table.bytes % 8 || table.bytes > 4096)
             return false;
         const auto it = std::ranges::find(capture.resources, table.address, &gpu::Resource::address);
