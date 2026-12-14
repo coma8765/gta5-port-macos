@@ -1,4 +1,5 @@
 #include "ps5/cpu.hpp"
+#include "../../src/cpu/aes_pattern.hpp"
 #include "../../src/cpu/paeth_pattern.hpp"
 #include <cstdlib>
 
@@ -14,7 +15,7 @@
 #include <vector>
 
 namespace ps5::cpu {
-extern thread_local unsigned deadline_polls;
+extern thread_local unsigned deadline_polls, round_batches;
 }
 
 using namespace ps5::cpu;
@@ -746,6 +747,86 @@ void benchmark_paeth() {
               << " batched_median_ms=" << batched[2] << '\n';
 }
 
+// The scalar control reverses the ADD encoding. Include all local and
+// spill slots in the result, as well as the surviving vector registers.
+auto rounds_run(bool scalar, unsigned quantum, double& elapsed, unsigned repeats = 1,
+                uint64_t stop = 0, uint64_t table = source, bool changed = false) {
+    using Clock = std::chrono::steady_clock;
+    constexpr auto rbp = data + 512, helper = code + 2 * page;
+    constexpr int slot = -88;
+    constexpr auto header = code + 7;
+    auto cpu = unicorn();
+    cpu->map(code, page, 1);
+    cpu->map(helper, page, 1);
+    cpu->map(data, page, 6);
+    cpu->map(source, page, 4);
+    const auto loop = aes_rounds::loop(slot, helper - (header + aes_rounds::after_call));
+    auto body = aes_rounds::intrinsic().code;
+    if (changed) body[51] = 0xdc; // AESENC
+    cpu->write(helper, body);
+    std::vector<uint8_t> program{0xc7, 0x45, uint8_t(slot), 1, 0, 0, 0}; // mov $1,index
+    program.insert(program.end(), loop.code.begin(), loop.code.end());
+    if (scalar) { program[7 + 27] = 0x03; program[7 + 28] = 0xc1; }
+    program.insert(program.end(), {0xff, 0xcf, 0x75, uint8_t(0 - program.size() - 4), // dec edi, jne
+                                   0xc5, 0xfe, 0x7f, 0x06, 0xc5, 0xfe, 0x7f, 0x4e, 32, 0xcc});
+    cpu->write(code, program);
+    for (unsigned i = 0; i < 160; i += 32) cpu->write(source + i, pattern(i + 7));
+    for (unsigned i = 0; i < 256; i += 32) cpu->write(rbp - 256 + i, pattern(i + 1));
+    cpu->write(rbp + slot + 64, std::bit_cast<std::array<uint8_t, 8>>(table));
+    const auto id = cpu->create({.rip = code, .rsp = rbp - 128, .rdi = repeats, .rsi = data, .rbp = rbp});
+    std::vector<std::array<uint64_t, 6>> trace;
+    deadline_polls = 0;
+    const auto start = Clock::now();
+    for (;;) {
+        auto result = cpu->run(id, quantum, start + 5s, stop);
+        const auto& r = result.state;
+        trace.push_back({r.rip, r.rsp, r.rax, r.rdi, r.rcx, r.rbp});
+        if (result.reason == Reason::budget) continue;
+        elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        if (stop) check(result.reason == Reason::stopped && r.rip == stop, "AES checkpoint");
+        else if (table == source + page - 48) check(result.reason == Reason::fault, "AES operand fault");
+        else check(result.reason == Reason::service && result.trap_pc == code + program.size() - 1, "AES loop exit");
+        std::array<uint8_t, page> stack{};
+        cpu->read(data, stack);
+        return std::tuple{std::move(trace), stack, result.detail, result.fault_address, deadline_polls};
+    }
+}
+
+void rounds_tests() {
+    double ignored;
+    auto compare = [&](unsigned quantum, uint64_t stop = 0, uint64_t table = source, bool changed = false) {
+        round_batches = 0;
+        auto expected = rounds_run(true, quantum, ignored, 1, stop, table, changed);
+        check(!round_batches, "scalar AES control batched");
+        check(expected == rounds_run(false, quantum, ignored, 1, stop, table, changed), "AES rounds differ");
+#ifdef __ARM_FEATURE_AES
+        if (quantum == 16384) check(round_batches, "eligible AES loop stayed scalar");
+#endif
+        if (changed || stop || table != source) check(!round_batches, "unsafe AES batch");
+    };
+    for (unsigned q : {25, 26, 27, 51, 128, 217, 218, 219, 1050, 1242, 1243, 16384}) compare(q);
+    compare(4096, code + 7 + 38);
+    compare(4096, code + 2 * page + 48);
+    compare(4096, 0, source + page - 48);
+    compare(4096, 0, data + 300); // aliases frame
+    compare(4096, 0, source, true);
+}
+
+void benchmark_rounds() {
+    constexpr unsigned count = 8192;
+    std::array<double, 5> scalar{}, batched{};
+    for (size_t i = 0; i < scalar.size(); ++i) {
+        const bool first = i % 2 == 0;
+        auto a = rounds_run(first, 16384, first ? scalar[i] : batched[i], count);
+        auto b = rounds_run(!first, 16384, first ? batched[i] : scalar[i], count);
+        check(a == b, "AES benchmark mismatch");
+    }
+    std::sort(scalar.begin(), scalar.end());
+    std::sort(batched.begin(), batched.end());
+    std::cout << "rounds=" << count * 9 << " quantum=16384 samples=" << scalar.size()
+              << " scalar_median_ms=" << scalar[2] << " batched_median_ms=" << batched[2] << '\n';
+}
+
 void unsupported() {
     auto invalid = [](std::initializer_list<uint8_t> bytes) {
         auto cpu = program(bytes);
@@ -771,7 +852,12 @@ int main(int argc, char** argv) try {
         benchmark_paeth();
         return 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--bench-rounds") {
+        benchmark_rounds();
+        return 0;
+    }
     if (argc != 1) return 2;
+    rounds_tests();
     paeth_tests();
     expand_bytes();
     unpack_low();
