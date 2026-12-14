@@ -63,7 +63,7 @@ void libc_calls() {
     services::Heap heap;
     const auto reserved = heap.malloc(32);
     const auto temporary = heap.malloc(32);
-    const LibcContinuation ranges{0x800000, 0x810000, frame - 4096, frame, temporary};
+    LibcContinuation ranges{0x800000, 0x810000, frame - 4096, frame, temporary};
     cpu::Exit exit{cpu::Reason::service, {.rip = pc + 1, .rsp = frame - 56}, {}, pc};
     auto& r = exit.state;
     auto resolve = [&](std::string symbol, bool deferred = false) {
@@ -107,6 +107,22 @@ void libc_calls() {
     check(!resolve("Y7aJ1uydPMo#D#E"), "stale realloc");
     r.rdi = reserved;
     check(!resolve("tIhsqj0qsFE#D#E"), "persistent allocation");
+
+    ranges.allocator = allocator_site(0x800123 - 0x100d60, frame - 88, 15110);
+    ranges.allocator->trap_pc = pc;
+    r.rdi = 15110;
+    r.rax = pc;
+    r.rsp = frame - 88;
+    auto callback = [&] { return resolve("gQX+4GDQjpM#D#E"); };
+    check(callback().value().service == Service::callback_allocate, "qualified callback");
+    ++r.rdi;
+    check(!callback(), "changed callback size");
+    --r.rdi;
+    r.rsp += 16;
+    check(!callback(), "changed callback frame");
+    r.rsp -= 16;
+    ++r.rax;
+    check(!callback(), "changed callback register");
 }
 
 void continuation() {

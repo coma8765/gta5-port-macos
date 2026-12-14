@@ -324,7 +324,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             const auto& binding = *startup.targets.at(event.exit.trap_pc);
             const auto ret = stack_word(engine, event.exit.state.rsp);
             next = next_libc_call(*main.continuation, heap, binding, event.exit, ret);
-            if (!next || !service_call(engine, init, ret, binding.target)) return event;
+            if (!next) return event;
+            if (next->service == Service::callback_allocate) {
+                if (!allocator_callback(engine, startup, *next, event.exit.state)) return event;
+            } else if (!service_call(engine, init, ret, binding.target)) return event;
             pending_boundary = true;
         }
         const auto& call = next ? *next : *site++;

@@ -322,10 +322,6 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         startup.dt_init = std::move(init);
         if (enter_main) {
             startup.main_call = verify_main_call(plan, file);
-            if (through == Through::launch)
-                startup.main_call->continuation = LibcContinuation{
-                    image.bias, image.bias + image.module.segments.back().vaddr,
-                    top - stack_size, startup.entry.rsp - 48, image_data};
             require(startup.main_call->address == image.bias + 0x18e00, "unexpected_main");
             const auto frame = startup.entry.rsp - 56;
             startup.main_call->zero_fills = {
@@ -456,6 +452,11 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 if (step.stage <= through) calls.push_back(step.site);
                             if (through > Through::outputs)
                                 records(calls, through, image.bias, inner_frame, activate);
+                            if (through == Through::launch)
+                                startup.main_call->continuation = LibcContinuation{
+                                    image.bias, image.bias + image.module.segments.back().vaddr,
+                                    top - stack_size, startup.entry.rsp - 48, image_data,
+                                    allocator_site(image.bias, inner_frame - 88, 15110)};
                         }
                     }
                 }
