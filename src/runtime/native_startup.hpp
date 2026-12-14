@@ -43,7 +43,7 @@ enum class Service { pad_init, initial_user, pad_open, pad_info, copy, bulk_copy
                      save_mount, save_create, format, save_stat, save_unmount,
                      uds_initialize, uds_context, uds_handle, uds_register, protect_data, agc_init, agc_defaults, agc_internal, agc_trinity, registration_query,
                      direct_allocate, direct_label, direct_map, cpu_map, default_owner, max_name_length,
-                     video_attribute, video_buffers, compare, shader, counter_frequency, system_status, language, mutex_lock, mutex_unlock, thread_id, thread_join, sort_u32, scalar_math, ldexp, memcmp, fmodf, sampler_gain, sampler_block, sampler_play };
+                     video_attribute, video_buffers, compare, shader, counter_frequency, system_status, language, mutex_lock, mutex_unlock, thread_id, thread_join, sort_u32, scalar_math, ldexp, memcmp, fmodf, sampler_gain, mixer_gain, sampler_block, sampler_play };
 struct PlatformCall {
     Service service;
     uint64_t trap_pc, return_pc, rsp, output;
@@ -87,11 +87,11 @@ struct MainCall {
     std::vector<TextureSites> alternate_textures{};
     std::vector<PlatformCall> shader_upload{};
     uint64_t shader_image_slot{};
-    std::vector<PlatformCall> launch_calls{}, sampler_setup{}, sample_upload{};
+    std::vector<PlatformCall> launch_calls{}, sampler_setup{}, sample_upload{}, decoded_upload{};
     std::vector<uint64_t> sampler_depths{};
     uint64_t worker_lock_depth{};
     std::optional<std::array<SampleDecoder, 7>> decoder{};
-    std::optional<PlatformCall> gain{}, join{}, worker_sort{}, stack_sort{}, worker_delete{};
+    std::optional<PlatformCall> gain{}, post_join_gain{}, mixer_gain{}, join{}, worker_sort{}, stack_sort{}, worker_delete{};
     bool (*unsigned_comparator)(cpu::Engine&, uint64_t, uint64_t, bool){};
 };
 MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);

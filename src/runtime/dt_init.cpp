@@ -325,6 +325,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t sample_address{}, sample_size{};
     unsigned sample_index{};
     SampleStream stream;
+    std::map<uint64_t, uint64_t> decoded_bytes;
+    auto decoded = main.decoded_upload.begin();
+    uint64_t queued_voice{};
     auto sampler = main.sampler_setup.begin();
     unsigned sampler_index{};
     uint64_t sampler_depth{};
@@ -339,7 +342,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     auto site = main.calls.begin();
     for (;;) {
         std::optional<PlatformCall> next;
-        bool texture = false, shader_step = false, launch_step = false, sampler_step = false, sample_step = false;
+        bool decoded_step = false, texture = false, shader_step = false, launch_step = false, sampler_step = false, sample_step = false;
         if (site == main.calls.end()) {
             if (!main.continuation) break;
             const auto* decoder = joining && main.decoder ? &main.decoder->at(stream.index()) : nullptr;
@@ -369,7 +372,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (event.thread != parent.thread || after.rip != parent.return_pc ||
                         after.rsp != parent.state.rsp + 8 || after.fs != active_fs || after.rax)
                         throw std::runtime_error("invalid_join_parent_return");
-                    ++joined_workers;
+                    slices.joined(++joined_workers, elapsed, cancel, max_ticks, deadline);
                     ++main_services;
                     ++platform_calls;
                     continue;
@@ -390,7 +393,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (event.thread != joined_worker->thread || after.rip != decoder->caller ||
                     after.rsp != r.rsp + 8 || after.fs != active_fs || after.rax != result)
                     throw std::runtime_error("invalid_decoder_return");
-                if (stream.index() == 4) ++decoded_streams;
+                if (stream.index() == 4) {
+                    if (!decoded_bytes.emplace(sample_address, r.rcx * 2).second)
+                        throw std::runtime_error("duplicate_decoder_output");
+                    ++decoded_streams;
+                }
                 if (!stream.index()) sample_address = sample_size = 0;
                 stream.returned();
                 engine.set_service_stop(event.thread, main.decoder->at(stream.index()).entry);
@@ -519,8 +526,31 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     next->output -= sampler_depth;
                     next->source += sampler_index;
                 }
+            } else if (joined_workers == parked.size() && decoded != main.decoded_upload.end() &&
+                       ret == decoded->return_pc) {
+                const auto& r = event.exit.state;
+                next = *decoded;
+                // The guest configures voices it does not immediately play.
+                next->source = next->service == Service::sampler_block ? r.rdi : queued_voice;
+                if (r.rsp != next->rsp || !next->source || r.rdi != next->source || r.rsi != next->output ||
+                    !ngs2.sampler_ready(r.rdi)) return event;
+                if (next->service == Service::sampler_block) {
+                    const auto data = stack_word(engine, next->output + 8);
+                    const auto it = decoded_bytes.find(data);
+                    if (it == decoded_bytes.end() || stack_word(engine, next->output + 24) != next->options ||
+                        stack_word(engine, next->options + 8) != it->second) return event;
+                }
+                decoded_step = true;
             } else if (main.join && ret == main.join->return_pc) {
                 next = *main.join;
+            } else if (main.mixer_gain && joined_workers == parked.size() &&
+                       ret == main.mixer_gain->return_pc && event.exit.state.rsp == main.mixer_gain->rsp &&
+                       stack_word(engine, main.mixer_gain->rsp + 64) == main.mixer_gain->source) {
+                next = *main.mixer_gain;
+            } else if (main.post_join_gain && joined_workers == parked.size() &&
+                       ret == main.post_join_gain->return_pc && event.exit.state.rsp == main.post_join_gain->rsp &&
+                       stack_word(engine, main.post_join_gain->rsp + 64) == main.post_join_gain->source) {
+                next = *main.post_join_gain;
             } else if (main.gain && ret == main.gain->return_pc && event.exit.state.rsp == main.gain->rsp &&
                        stack_word(engine, main.gain->rsp + 64) == main.gain->source) {
                 next = *main.gain;
@@ -837,11 +867,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             playing = ngs2.voice_playing(call.source);
             ++play_count;
             break;
+        case Service::mixer_gain:
         case Service::sampler_gain:
             if (!run(services::ngs2_voice_run_binding, [&](const auto& args) {
                 if (args.rsi != call.output || args.rdx != call.length ||
                     stack_word(engine, args.rsp + 24) != args.rdi)
                     throw std::runtime_error("invalid_platform_call");
+                if (call.service == Service::mixer_gain)
+                    return ngs2.mixer_gain(engine.memory(), args.rdi, args.rsi, args.rdx);
                 return ngs2.sampler_gain(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
             break;
@@ -1261,7 +1294,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 ++sampler_index;
             }
             ++platform_calls;
-        } else if (call.service == Service::sampler_gain) {
+        } else if (call.service == Service::sampler_gain || call.service == Service::mixer_gain) {
+            ++platform_calls;
+        } else if (decoded_step) {
+            queued_voice = call.service == Service::sampler_block ? call.source : 0;
+            if (++decoded == main.decoded_upload.end()) decoded = main.decoded_upload.begin();
             ++platform_calls;
         } else if (sample_step) {
             if (call.service == Service::direct_allocate) {

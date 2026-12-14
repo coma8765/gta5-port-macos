@@ -363,17 +363,23 @@ public:
     uint32_t sampler_gain(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, uint64_t count) {
         if (count != 1 || checked_sampler(memory, handle) != SamplerStage::ready)
             throw std::runtime_error("invalid_ngs2_sampler_sequence");
-        const auto record = sampler_command<std::array<uint32_t, 4>>(memory, command);
-        const float gain = std::bit_cast<float>(record[2]);
-        if (record[0] != 6 || record[1] != 0x100 || !std::isfinite(gain) || gain < 0 || gain > 1)
-            throw std::runtime_error("unsupported_ngs2_voice_command");
         checked_submixer(memory, voice_destination(handle));
-        gains_.insert_or_assign(handle, gain);
-        return 0;
+        return set_gain(memory, handle, command, 1.0f);
+    }
+
+    uint32_t mixer_gain(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, uint64_t count) {
+        if (count != 1) throw std::runtime_error("unsupported_ngs2_voice_count");
+        checked_submixer(memory, handle);
+        // AnyPS5 Voice.cpp:24,41,1409. The observed submixer uses gain
+        // above unity. Only handle finite values in the supported range.
+        return set_gain(memory, handle, command, 32.0f);
     }
 
     float gain(uint64_t handle) const {
-        if (!sampler_ready(handle)) throw std::runtime_error("invalid_ngs2_sampler_sequence");
+        const auto* mixer = lookup_rack(submixer_handle);
+        const bool configured = mixer && handle >= mixer->first_voice &&
+            handle - mixer->first_voice < channels_.size() && channels_[handle - mixer->first_voice];
+        if (!configured && !sampler_ready(handle)) throw std::runtime_error("invalid_ngs2_sampler_sequence");
         auto it = gains_.find(handle);
         return it == gains_.end() ? 1.0f : it->second;
     }
@@ -428,6 +434,15 @@ public:
     }
 
 private:
+    uint32_t set_gain(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, float maximum) {
+        const auto record = sampler_command<std::array<uint32_t, 4>>(memory, command);
+        const float gain = std::bit_cast<float>(record[2]);
+        if (record[0] != 6 || record[1] != 0x100 || !std::isfinite(gain) || gain < 0 || gain > maximum)
+            throw std::runtime_error("unsupported_ngs2_voice_command");
+        gains_.insert_or_assign(handle, gain);
+        return 0;
+    }
+
     struct Sample {
         uint32_t channels{};
         bool queued{};
