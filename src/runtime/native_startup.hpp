@@ -61,6 +61,7 @@ struct TextureSites {
         uint64_t pixels, width, rows;
     };
     std::optional<Registration> registration{};
+    bool mapping_only{};
 };
 struct LibcContinuation {
     uint64_t image_begin, image_end, stack_begin, stack_end, temporary_begin;
@@ -76,7 +77,9 @@ struct MainCall {
     std::optional<UserServiceCall> user_service{};
     std::vector<PlatformCall> calls{};
     std::optional<LibcContinuation> continuation{};
-    std::optional<TextureSites> texture{}, nested_texture{}, direct_mapping{};
+    std::optional<TextureSites> texture{}, nested_texture{}, direct_mapping{}, standalone{};
+    std::vector<PlatformCall> shader_upload{};
+    uint64_t shader_image_slot{};
 };
 MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);
 

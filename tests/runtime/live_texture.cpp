@@ -1,6 +1,7 @@
 #include "records.hpp"
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
+#include "runtime/shader_upload.hpp"
 
 #include <stdexcept>
 #include <string_view>
@@ -267,6 +268,155 @@ void continuation() {
           release->return_pc == bias + 0x58dd && release->rsp == frame - 344, "allocation site");
 }
 
+void shader_upload() {
+    auto engine = cpu::unicorn();
+    auto& memory = engine->memory();
+    engine->map(frame - 16384, 16384, 6);
+    services::DirectMemory direct;
+    ShaderUpload upload;
+    const auto sites = pixel_shader_sites(0x800000, frame);
+    auto event = [](const PlatformCall& site) {
+        return cpu::Exit{cpu::Reason::service, {.rip = site.trap_pc + 1, .rsp = site.rsp,
+            .rdi = site.output, .rsi = site.source, .rdx = site.length}, {}, site.trap_pc};
+    };
+    auto word = [&](uint64_t address) {
+        std::array<uint8_t, 8> bytes{};
+        check(memory.read(address, bytes) == cpu::CopyResult::ok, "shader result word");
+        return std::bit_cast<uint64_t>(bytes);
+    };
+    constexpr uint64_t base = 0x800000;
+    engine->map(base, 4096, 6);
+    LibcContinuation ranges{base, base + 4096, frame - 16384, frame, services::Heap::base};
+    auto put = [&](uint64_t offset, auto value) {
+        engine->write(base + offset, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    put(0, 0x464c457fu);
+    put(4, uint16_t{0x0102});
+    put(40, 2048ull);
+    put(58, uint16_t{64});
+    put(60, uint16_t{6});
+    put(62, uint16_t{5});
+    auto section = [&](size_t i, unsigned name, unsigned kind, uint64_t offset, uint64_t length) {
+        const auto pos = 2048 + 64 * i;
+        put(pos, name);
+        put(pos + 4, kind);
+        put(pos + 24, offset);
+        put(pos + 32, length);
+    };
+    section(1, 1, 1, 256, 400);
+    section(2, 14, 1, 640, 368);
+    section(5, 44, 3, 1600, 64);
+    check(!upload.begin(memory, ranges, base), "overlapping shader sections");
+    section(2, 14, 1, 704, 368);
+    auto short_range = ranges;
+    short_range.image_end = base + 2048 + 383;
+    check(!upload.begin(memory, short_range, base), "truncated shader table");
+    put(1601, uint8_t{65});
+    put(1614, uint8_t{66});
+    section(5, 44, 3, 1600, 15);
+    check(!upload.begin(memory, ranges, base), "truncated section name");
+    section(5, 44, 3, 1600, 64);
+    check(upload.begin(memory, ranges, base), "checked shader sections");
+    auto first = event(sites.front());
+    first.state.rsp -= 64;
+    check(!upload.accepts(sites, first, sites.front().return_pc), "texture confused with shader");
+    // Reserve an unrelated offset so even the first map must use the returned physical address.
+    direct.allocate(memory, 65536, 65536, 12, frame - 8);
+    uint64_t physical{}, header{}, code{};
+    for (const auto& site : sites) {
+        auto exit = event(site);
+        auto& r = exit.state;
+        auto select = [&] { return upload.select(sites, exit, site.return_pc); };
+        check(upload.accepts(sites, exit, site.return_pc), "lost shader sequence");
+        r.rsp -= 16;
+        check(!select(), "wrong shader frame");
+        r.rsp += 16;
+        auto reject = [&](uint64_t& reg) {
+            ++reg;
+            check(!select(), "invalid shader argument");
+            --reg;
+        };
+        if (site.service == Service::direct_map) {
+            r.r8 = physical;
+            reject(r.r8);
+        } else if (site.service == Service::copy) {
+            r.rdi = code ? code : header;
+            r.rsi = base + (code ? 256 : 704);
+            r.rdx = code ? 400 : 368;
+            reject(r.rdi);
+            reject(r.rsi);
+            reject(r.rdx);
+        } else if (site.service == Service::compare) {
+            r.rdi += base + 1600;
+            reject(r.rdi);
+        } else if (site.service == Service::shader) {
+            r.rsi = header;
+            r.rdx = code;
+            reject(r.rsi);
+            reject(r.rdx);
+        }
+        auto call = select().value();
+        uint64_t returned{};
+        if (call.service == Service::direct_allocate) {
+            direct.allocate(memory, call.length, call.source, 12, call.output);
+            returned = physical = word(call.output);
+        } else if (call.service == Service::direct_map) {
+            engine->write(call.output, std::array<uint8_t, 8>{});
+            direct.map_named(memory, call.output, call.length, 0x32, 0, r.r8, call.source, call.options,
+                             [&](uint64_t address, auto bytes) {
+                                 engine->map(address, bytes.size(), 6);
+                                 engine->protect_data(address, bytes.size(), 6);
+                             });
+            returned = word(call.output);
+            (header ? code : header) = returned;
+        } else if (call.service == Service::copy) {
+            check(call.output == r.rdi && call.length == (code ? 400 : 368), "shader copy selection");
+        } else if (call.service == Service::shader) {
+            check(header && code && header != code && call.source == header && call.length == code &&
+                  call.output == frame - 16, "shader register selection");
+        }
+        upload.returned(call, returned, direct, *engine);
+    }
+    first = event(sites.front());
+    check(!upload.active() && !upload.select(sites, first, sites.front().return_pc),
+          "reused stale shader state");
+    check(upload.begin(memory, ranges, base), "fresh shader sequence");
+}
+
+void standalone_mapping() {
+    MainCall main{};
+    main.texture = texture_sites(0x800000, frame);
+    main.standalone = standalone_sites(0x800000, frame);
+    const auto& site = main.standalone->allocate;
+    auto engine = cpu::unicorn();
+    engine->map(frame - 16384, 16384, 6);
+    services::Heap heap;
+    services::DirectMemory direct;
+    TextureUpload upload;
+    auto select = [&](const PlatformCall& call, cpu::Registers regs) {
+        regs.rsp = call.rsp;
+        regs.rip = call.trap_pc + 1;
+        cpu::Exit exit{cpu::Reason::service, regs, {}, call.trap_pc};
+        return upload.dispatch(upload.layout(main, regs.rsp), *engine, heap, direct, 0, 0, exit,
+                               call.return_pc, {}, std::chrono::steady_clock::time_point::max());
+    };
+    cpu::Registers args{.rdi = 65536, .rsi = 65536, .rdx = 12, .rcx = frame - 168};
+    check(!select(site, args), "wrong mapping extent");
+    args.rdi = 393216;
+    auto allocate = select(site, args).value();
+    direct.allocate(engine->memory(), allocate.length, allocate.source, 12, allocate.output);
+    upload.returned(*engine, allocate, 0, 0);
+    upload.returned(*engine, select(main.standalone->label, {}).value(), 0, 0);
+    auto map = select(main.standalone->map, {.rsi = args.rdi}).value();
+    direct.map_named(engine->memory(), map.output, map.length, 0x32, 0, 0, map.source, map.options,
+                     [&](uint64_t address, auto data) {
+                         engine->map(address, data.size(), 6);
+                         engine->protect_data(address, data.size(), 6);
+                     });
+    upload.returned(*engine, map, 0, 0);
+    check(!upload.active() && direct.mapped(services::DirectMemory::base, args.rdi), "mapping lifetime");
+}
+
 void continued_upload(uint64_t depth, bool mapping = false) {
     auto engine = cpu::unicorn();
     auto& memory = engine->memory();
@@ -468,6 +618,8 @@ int main() try {
     mapping();
     libc_calls();
     continuation();
+    shader_upload();
+    standalone_mapping();
     continued_upload(0);
     continued_upload(96);
     continued_upload(0, true);

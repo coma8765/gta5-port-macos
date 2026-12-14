@@ -52,6 +52,13 @@ inline TextureSites texture_sites(uint64_t bias, uint64_t frame) {
     };
 }
 
+inline TextureSites standalone_sites(uint64_t bias, uint64_t frame) {
+    auto sites = texture_sites(bias, frame + 112);
+    sites.allocate.length = sites.map.length = 6 * 65536;
+    sites.mapping_only = true;
+    return sites;
+}
+
 inline TextureSites mapping_sites(uint64_t bias, uint64_t frame) {
     const auto sites = texture_sites(bias, frame + 128);
     const auto local = ((frame - 408) & ~uint64_t{31}) - 64;
@@ -61,6 +68,22 @@ inline TextureSites mapping_sites(uint64_t bias, uint64_t frame) {
         {Service::max_name_length, user_trap + 84, bias + 0x2f780,
          local - 8, local + 28, 0, 0, bias + 0x22a60},
         application_storage + 2396328, 3200, 528}};
+}
+
+// After resolving the section names the guest maps the header, looks
+// up the text length and maps the code. Destinations come from checked RETs.
+inline std::vector<PlatformCall> pixel_shader_sites(uint64_t bias, uint64_t frame) {
+    auto sites = texture_sites(bias, frame + 64);
+    sites.allocate.length = sites.map.length = 65536;
+    return {
+        sites.allocate, sites.label, sites.map,
+        {Service::copy, user_trap + 10, bias + 0x1ca3c, frame - 152, 0},
+        {Service::compare, user_trap + 90, bias + 0x1c580, frame - 328, 0, bias + 0x21f13f2},
+        {Service::compare, user_trap + 90, bias + 0x1c580, frame - 328, 1, bias + 0x21f13f2},
+        sites.allocate, sites.label, sites.map,
+        {Service::copy, user_trap + 10, bias + 0x1ca7d, frame - 152, 0},
+        {Service::shader, user_trap + 92, bias + 0x1ca8e, frame - 152, frame - 16, 0, 0, bias + 0x22bd0}
+    };
 }
 
 inline PlatformCall allocator_site(uint64_t bias, uint64_t rsp, uint64_t size) {

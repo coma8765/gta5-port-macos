@@ -456,8 +456,11 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 constexpr uint64_t nested_depth = 96;
                                 startup.main_call->texture = texture_sites(image.bias, inner_frame);
                                 startup.main_call->nested_texture = texture_sites(image.bias, inner_frame - nested_depth);
-                                // The same mapping helper also runs without a pixel source.
+                                // These callers have no temporary heap allocation.
+                                startup.main_call->standalone = standalone_sites(image.bias, inner_frame);
                                 startup.main_call->direct_mapping = mapping_sites(image.bias, inner_frame);
+                                startup.main_call->shader_image_slot = inner_frame - 80;
+                                startup.main_call->shader_upload = pixel_shader_sites(image.bias, inner_frame);
                                 startup.main_call->continuation = LibcContinuation{
                                     image.bias, image.bias + image.module.segments.back().vaddr,
                                     top - stack_size, startup.entry.rsp - 48, image_data,
@@ -523,7 +526,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             result.pad_initialized == pad && result.initial_user.has_value() == initial &&
             result.pad_handle.has_value() == opened &&
             result.game_intent_returned == intent && result.user_service_priority.has_value() == user &&
-            result.main_services + (through == Through::thread_pad_launch) == unsigned(2 + intent + 2 * video + user + startup.main_call->calls.size() + result.extra_fills + result.continued_libc_calls + result.continued_texture_calls) &&
+            result.main_services + (through == Through::thread_pad_launch) == unsigned(2 + intent + 2 * video + user + startup.main_call->calls.size() + result.extra_fills + result.continued_libc_calls + result.continued_texture_calls + result.continued_shader_calls) &&
             result.reason == ((query && !allocate) || (sampler && !sampler_alloc) || (sampler_create && !mix_create) || (control && through != Through::parameters && through < Through::outputs) ||
                               (through >= Through::attr_destroy && through <= Through::dialog_module &&
                                through != Through::save_zero) || through == Through::save_dialog ||

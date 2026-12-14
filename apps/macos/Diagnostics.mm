@@ -127,7 +127,7 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
     for (NSString *key in @[@"track", @"status", @"last_stage", @"reason", @"executed",
                             @"verified", @"module", @"provider", @"target", @"slot", @"guest_pc", @"fault_address", @"resume_pc",
                             @"return_pc", @"texture_source_released", @"continued_libc_calls",
-                            @"continued_texture_calls", @"continued_texture_rows", @"continued_texture_uploads",
+                            @"continued_texture_calls", @"continued_texture_rows", @"continued_texture_uploads", @"created_pixel_shaders",
                             @"init_env_returned", @"atexit_returns",
                             @"graphics_submission", @"graphics_source", @"queue_id",
                             @"sequence", @"submit_pc", @"command_words", @"resource_count",

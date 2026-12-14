@@ -1,6 +1,7 @@
 #include "runtime/session.hpp"
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
+#include "runtime/shader_upload.hpp"
 #include "services/strings.hpp"
 #include "services/compare.hpp"
 #include "services/format.hpp"
@@ -312,11 +313,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::array<uint8_t, 64> formatted{};
     size_t formatted_length{};
     TextureUpload upload;
+    ShaderUpload shader_upload;
+    unsigned texture_releases{};
     const TextureSites* sites = main.texture ? &*main.texture : nullptr;
     auto site = main.calls.begin();
     for (;;) {
         std::optional<PlatformCall> next;
-        bool texture = false;
+        bool texture = false, shader_step = false;
         if (site == main.calls.end()) {
             if (!main.continuation) break;
             if (stopped(main.return_pc)) {
@@ -327,10 +330,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 event.exit.state.rsp >= regs.rsp) return event;
             const auto& binding = *startup.targets.at(event.exit.trap_pc);
             const auto ret = stack_word(engine, event.exit.state.rsp);
-            texture = main.texture && (upload.active() || ret == main.texture->allocate.return_pc);
-            if (texture) {
+            shader_step = !upload.active() && shader_upload.accepts(main.shader_upload, event.exit, ret);
+            texture = !shader_step && main.texture && (upload.active() || ret == main.texture->allocate.return_pc);
+            if (shader_step) {
+                if (!shader_upload.active()) {
+                    if (!main.shader_image_slot || !shader_upload.begin(engine.memory(), *main.continuation,
+                                                                        stack_word(engine, main.shader_image_slot)))
+                        return event;
+                }
+                next = shader_upload.select(main.shader_upload, event.exit, ret);
+            } else if (texture) {
                 sites = &upload.layout(main, event.exit.state.rsp);
-                if (sites->registration ? last_allocation.has_value() :
+                if ((sites->registration || sites->mapping_only) ? last_allocation.has_value() :
                     (!last_allocation || *last_allocation < main.continuation->temporary_begin)) return event;
                 next = upload.dispatch(*sites, engine, heap, direct_memory,
                                        last_allocation.value_or(0), allocation_size, event.exit, ret, cancel, deadline);
@@ -342,8 +353,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!allocator_callback(engine, startup, *next, event.exit.state)) return event;
             } else {
                 const auto thunk = next->service == Service::default_owner ||
-                                   next->service == Service::max_name_length ? next->options : 0;
-                if (!service_call(engine, init, ret, binding.target, thunk)) return event;
+                                   next->service == Service::max_name_length || next->service == Service::shader
+                                   ? next->options : 0;
+                if (!service_call(engine, init, ret, binding.target, thunk, next->service == Service::shader)) return event;
             }
             pending_boundary = true;
         }
@@ -858,7 +870,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return shaders.create(engine.memory(), args.rdi, args.rsi, args.rdx,
                     [&](uint64_t base, uint64_t size) {
                         return direct_memory.mapped(base, 65536) && engine.gpu_readable(base, size);
-                    });
+                    }, shader_step ? std::optional{shader_upload.copied()} : std::nullopt);
             })) return event;
             break;
         case Service::compare:
@@ -891,7 +903,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         default: throw std::runtime_error("unsupported_platform_service");
         }
-        if (texture) {
+        if (shader_step) {
+            const auto word = call.service == Service::direct_allocate || call.service == Service::direct_map
+                ? stack_word(engine, call.output) : 0;
+            shader_upload.returned(call, word, direct_memory, engine);
+            ++shader_calls;
+            if (call.service == Service::shader) ++pixel_shaders;
+        } else if (texture) {
             upload.returned(engine, call, last_allocation.value_or(0), allocation_size);
             ++texture_calls;
             if (call.service == Service::copy) {
@@ -907,7 +925,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (call.service == Service::deallocate && sites && guarded_releases == 1 &&
             (texture || call.before_free) && call.trap_pc == sites->release.trap_pc &&
             call.return_pc == sites->release.return_pc && call.rsp == sites->release.rsp)
-            slices.released(1 + texture_uploads, elapsed, cancel, max_ticks, deadline);
+            slices.released(++texture_releases, elapsed, cancel, max_ticks, deadline);
         if (call.batch_after_return) {
             // A single runnable context needs no rotation during long guest
             // loops. All service traps, checkpoints and the absolute deadline
