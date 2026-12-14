@@ -17,7 +17,7 @@
 
 namespace ps5::cpu {
 #ifdef PS5_TEST_DEADLINE_POLLS
-thread_local unsigned deadline_polls{}, round_batches{};
+thread_local unsigned deadline_polls{}, round_batches{}, fill_batches{};
 #endif
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -255,8 +255,14 @@ class Unicorn final : public Engine {
                 }
                 if (size == 3 && op[0] == 0x8a && pc % 4096 <= 4096 - forward_copy::fill_width &&
                     op[1] == 0x4d && self.checkpoint - pc >= forward_copy::fill_width) {
+#ifdef PS5_TEST_DEADLINE_POLLS
+                    const auto before = self.remaining;
+#endif
                     if (!forward_copy::batch<true>(uc, self.checked, op, self.remaining))
                         self.halt(Reason::fault, "fill_commit_failed");
+#ifdef PS5_TEST_DEADLINE_POLLS
+                    if (self.remaining < before) ++fill_batches;
+#endif
                     return;
                 }
                 if (size == 4 && op[0] == 0x48 && pc % 4096 <= 4096 - forward_copy::width &&

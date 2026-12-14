@@ -15,7 +15,7 @@
 #include <vector>
 
 namespace ps5::cpu {
-extern thread_local unsigned deadline_polls, round_batches;
+extern thread_local unsigned deadline_polls, round_batches, fill_batches;
 }
 
 using namespace ps5::cpu;
@@ -616,8 +616,13 @@ void byte_runs() {
         return std::tuple{std::move(trace), output, stack};
     };
     auto compare = [&](unsigned quantum, uint64_t dst = source, uint64_t stop = 0) {
-        check(execute(true, quantum, dst, stop) == execute(false, quantum, dst, stop),
+        fill_batches = 0;
+        auto expected = execute(true, quantum, dst, stop);
+        check(!fill_batches, "scalar fill control batched");
+        check(expected == execute(false, quantum, dst, stop),
               "byte run differs from scalar execution");
+        if (stop) check(!fill_batches, "batched across fill checkpoint");
+        if (!stop && dst == source && quantum == 2048) check(fill_batches, "eligible fill stayed scalar");
     };
     for (unsigned quantum : {21, 22, 23, 1024, 1045, 1046, 1047, 2048}) compare(quantum);
     compare(2048, source, code + 18); // stop before the store
