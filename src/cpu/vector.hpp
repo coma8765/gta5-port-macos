@@ -88,6 +88,22 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool relative = mod == 0 && low == 5;
     const bool direct = mod == 3;
     if ((vex3 && !(op[1] & 64)) || (!direct && low == 4)) return delegate; // no SIB or X
+    // Unicorn decodes two-byte VMULSS as destructive SSE. Read both
+    // sources before writing, preserving XMM lanes 1..3 from VEX.vvvv.
+    if (!vex3 && pp == 2 && !wide && direct && opcode == 0x59) {
+        if (decoded_size && decoded_size != 4) return delegate;
+        Vector dst{};
+        std::array<uint32_t, 4> rhs{};
+        uint32_t mxcsr{};
+        if (!read(UC_X86_REG_XMM0 + lhs, dst) || !read(UC_X86_REG_XMM0 + rm, rhs) ||
+            !read(UC_X86_REG_MXCSR, mxcsr)) return {};
+        // Fusing a zero of the product's sign gives one rounded multiply,
+        // including negative zero, with the same checked MXCSR handling.
+        const auto zero = (dst[0] ^ rhs[0]) & 0x80000000u;
+        if (!fused_scalar(dst[0], rhs[0], zero, mxcsr)) return {0, {}, "unsupported_vmulss"};
+        if (!write(UC_X86_REG_MXCSR, mxcsr) || !write(UC_X86_REG_YMM0 + reg, dst)) return {};
+        return {pc + 4};
+    }
     // VFMADD213SS/SD dst = (dst * VEX.vvvv) + ModRM.rm. Preserve the
     // other XMM lanes of dst and zero the high half of YMM.
     if (map == 2 && pp == 1 && !wide && direct && opcode == 0xa9) {
