@@ -4,7 +4,6 @@
 #import <QuartzCore/QuartzCore.h>
 
 #include <atomic>
-#include <cmath>
 
 @interface PS5GuestWindowDelegate : NSObject <NSWindowDelegate>
 @property(nonatomic, readonly) BOOL closed;
@@ -139,42 +138,49 @@ double GuestWindow::present(const LinearFrame& frame, Clock::time_point deadline
         if (!pixels) throw std::runtime_error("presentation_resources");
         copy_bgra(frame, {static_cast<uint8_t *>(pixels.contents), length});
         check();
-        // An ordered window may still be occluded. Keep pumping AppKit
-        // until there is a display target, under the original deadline.
-        while (!(state.window.occlusionState & NSWindowOcclusionStateVisible)) {
-            events(true);
-            check("presentation_occluded");
-        }
-        auto drawable = [layer nextDrawable];
-        check();
-        if (!drawable || drawable.texture.width != frame.width || drawable.texture.height != frame.height)
-            throw std::runtime_error("unexpected_drawable_size");
-        auto command = [state.queue commandBuffer];
-        auto blit = [command blitCommandEncoder];
-        if (!blit) throw std::runtime_error("presentation_encoder");
-        [blit copyFromBuffer:pixels sourceOffset:0 sourceBytesPerRow:4 * frame.width sourceBytesPerImage:length
-                  sourceSize:MTLSizeMake(frame.width, frame.height, 1) toTexture:drawable.texture
-            destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-        [blit endEncoding];
-
-        // Per-submission state can outlive the window after timeout or close.
-        auto timestamp = std::make_shared<std::atomic<double>>(-1.0);
-        [drawable addPresentedHandler:^(id<MTLDrawable> result) {
-            timestamp->store(result.presentedTime);
-        }];
-        check();
-        [command presentDrawable:drawable];
-        [command commit];
-        [CATransaction flush];
-        for (;;) {
-            events(true);
+        // The compositor can drop a drawable while ordering a new window.
+        // Retry only the same detached pixels, under the original deadline.
+        for (;;) @autoreleasepool {
             check();
-            if (command.status == MTLCommandBufferStatusError)
-                throw std::runtime_error("presentation_command");
-            const auto time = timestamp->load();
-            if (command.status == MTLCommandBufferStatusCompleted && time != -1.0) {
-                if (!(time > 0) || !std::isfinite(time)) throw std::runtime_error("frame_not_presented");
-                return time;
+            while (!(state.window.occlusionState & NSWindowOcclusionStateVisible)) {
+                events(true);
+                check("presentation_occluded");
+            }
+            auto drawable = [layer nextDrawable];
+            check();
+            if (!drawable) {
+                events(true);
+                continue;
+            }
+            if (drawable.texture.width != frame.width || drawable.texture.height != frame.height)
+                throw std::runtime_error("unexpected_drawable_size");
+            auto command = [state.queue commandBuffer];
+            auto blit = [command blitCommandEncoder];
+            if (!blit) throw std::runtime_error("presentation_encoder");
+            [blit copyFromBuffer:pixels sourceOffset:0 sourceBytesPerRow:4 * frame.width sourceBytesPerImage:length
+                      sourceSize:MTLSizeMake(frame.width, frame.height, 1) toTexture:drawable.texture
+                destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [blit endEncoding];
+
+            // Per-submission state can outlive the window after timeout or close.
+            auto timestamp = std::make_shared<std::atomic<double>>(-1.0);
+            [drawable addPresentedHandler:^(id<MTLDrawable> result) {
+                timestamp->store(result.presentedTime);
+            }];
+            check();
+            [command presentDrawable:drawable];
+            [command commit];
+            [CATransaction flush];
+            for (;;) {
+                events(true);
+                check();
+                if (command.status == MTLCommandBufferStatusError)
+                    throw std::runtime_error("presentation_command");
+                const auto time = timestamp->load();
+                if (command.status == MTLCommandBufferStatusCompleted && time != -1.0) {
+                    if (window_detail::presented(time)) return time;
+                    break;
+                }
             }
         }
     }

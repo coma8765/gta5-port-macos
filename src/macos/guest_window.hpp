@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -47,6 +48,15 @@ inline void copy_bgra(const LinearFrame& frame, std::span<uint8_t> destination) 
         if (frame.format == PixelFormat::rgba8)
             for (size_t x = 0; x < row_bytes; x += 4) std::swap(out[x], out[x + 2]);
     }
+}
+
+namespace window_detail {
+// Called only after command completion and delivery of the drawable callback.
+inline bool presented(double time) {
+    if (time == 0) return false;
+    if (time < 0 || !std::isfinite(time)) throw std::runtime_error("frame_not_presented");
+    return true;
+}
 }
 
 // All window operations and destruction run on the AppKit main thread.

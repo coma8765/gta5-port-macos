@@ -37,12 +37,15 @@
 - (void)viewWillMoveToWindow:(NSWindow *)window {
     auto center = NSNotificationCenter.defaultCenter;
     if (self.window) {
+        [center removeObserver:self name:NSApplicationDidResignActiveNotification object:nil];
         [center removeObserver:self name:NSWindowDidResignKeyNotification object:self.window];
         [center removeObserver:self name:NSWindowWillCloseNotification object:self.window];
         _keyboard->reset();
     }
     [super viewWillMoveToWindow:window];
     if (window) {
+        [center addObserver:self selector:@selector(clearKeys:)
+                       name:NSApplicationDidResignActiveNotification object:nil];
         [center addObserver:self selector:@selector(clearKeys:)
                        name:NSWindowDidResignKeyNotification object:window];
         [center addObserver:self selector:@selector(clearKeys:)
@@ -63,7 +66,7 @@
 
 - (void)keyDown:(NSEvent *)event {
     const auto shortcuts = NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption;
-    if (!self.window.isKeyWindow || self.window.firstResponder != self || self.isHiddenOrHasHiddenAncestor ||
+    if (!NSApp.active || !self.window.isKeyWindow || self.window.firstResponder != self || self.isHiddenOrHasHiddenAncestor ||
         (event.modifierFlags & shortcuts) || !_keyboard->key(event.keyCode, true, event.isARepeat))
         [super keyDown:event];
 }

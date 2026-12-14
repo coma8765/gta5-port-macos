@@ -13,7 +13,8 @@ endif()
 
 # Opt-in display test. CTest stays headless.
 if(BUILD_TESTING)
-    add_executable(guest_presentation EXCLUDE_FROM_ALL tests/macos/guest_presentation.cpp)
+    add_executable(guest_presentation EXCLUDE_FROM_ALL tests/macos/guest_presentation.mm)
+    target_compile_options(guest_presentation PRIVATE -fobjc-arc)
     target_link_libraries(guest_presentation PRIVATE ps5_guest_window)
 endif()
 

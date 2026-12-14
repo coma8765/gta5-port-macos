@@ -1,6 +1,7 @@
 #include "macos/guest_window.hpp"
 
 #include <array>
+#include <limits>
 #include <string_view>
 
 using namespace ps5::macos;
@@ -23,6 +24,10 @@ void rejects(std::string_view reason, auto call) {
 
 int main() {
     using enum PixelFormat;
+    require(!window_detail::presented(0), "credited dropped drawable");
+    require(window_detail::presented(1.25), "lost confirmed drawable");
+    for (auto time : {-2.0, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
+        rejects("frame_not_presented", [&] { window_detail::presented(time); });
     require(frame_extent(3840, 2160, 15360, rgba8) == 33177600, "maximum dimensions");
     require(frame_extent(3840, 2160, 16384, bgra8) == 2159 * 16384 + 15360, "padded width");
     require(frame_extent(1, 1, 16384, bgra8) == 4, "last row padding");
@@ -39,6 +44,13 @@ int main() {
         9, 10, 11, 12, 13, 14, 15, 16
     };
     LinearFrame frame{2, 2, 12, rgba8, source};
+    // Stop checks precede creating any AppKit or Metal resources.
+    GuestWindow window;
+    std::stop_source stop;
+    stop.request_stop();
+    using Clock = std::chrono::steady_clock;
+    rejects("cancelled", [&] { window.present(frame, Clock::time_point::max(), stop.get_token()); });
+    rejects("presentation_timeout", [&] { window.present(frame, Clock::now()); });
     require(packed_size(frame) == 16, "incorrect packed length");
     std::array<uint8_t, 18> storage{};
     storage.fill(0x5a);
