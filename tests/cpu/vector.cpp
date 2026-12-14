@@ -13,6 +13,10 @@
 #include <tuple>
 #include <vector>
 
+namespace ps5::cpu {
+extern thread_local unsigned deadline_polls;
+}
+
 using namespace ps5::cpu;
 using namespace std::chrono_literals;
 
@@ -606,7 +610,7 @@ void benchmark_copy() {
               << " batched_median_ms=" << batched[2] << '\n';
 }
 
-enum class Scanline { normal, fault, input_alias, prior_alias, changed_loop, changed_helper, empty };
+enum class Scanline { normal, zeros, fault, input_alias, prior_alias, changed_loop, changed_helper, empty };
 
 // Generate the same algorithm with a different MOV direction encoding as
 // the scalar control. Compare every dispatch, including in the helper.
@@ -650,7 +654,11 @@ auto paeth_run(bool scalar, unsigned length, unsigned quantum, double& elapsed,
     put(index + 56, input);
     std::vector<uint8_t> raw(length), up(length), expected(length);
     uint32_t seed = 913;
-    auto sample = [&] { seed = seed * 1664525u + 1013904223u; return uint8_t(seed >> 24); };
+    auto sample = [&] {
+        if (mode == Scanline::zeros) return uint8_t{};
+        seed = seed * 1664525u + 1013904223u;
+        return uint8_t(seed >> 24);
+    };
     for (unsigned i = 0; i < length; ++i) {
         raw[i] = sample();
         up[i] = sample();
@@ -684,7 +692,7 @@ auto paeth_run(bool scalar, unsigned length, unsigned quantum, double& elapsed,
     else if (checkpoint) check(result.reason == Reason::stopped && result.state.rip == checkpoint, "scanline stop");
     else {
         check(result.reason == Reason::service && result.trap_pc == code + loop.size(), "scanline exit");
-        if (mode == Scanline::normal)
+        if (mode == Scanline::normal || mode == Scanline::zeros)
             check(std::equal(expected.begin(), expected.end(), rows.begin() + (output - source)), "scanline output");
     }
     return std::tuple{std::move(trace), std::move(rows), stack};
@@ -692,6 +700,17 @@ auto paeth_run(bool scalar, unsigned length, unsigned quantum, double& elapsed,
 
 void paeth_tests() {
     double ignored;
+    // A zero row takes the 69-instruction left path. After charging the
+    // first load, quantum 1094 leaves exactly 69 until the next poll.
+    for (unsigned quantum : {1093, 1094, 1095}) {
+        deadline_polls = 0;
+        auto reference = paeth_run(true, 6, quantum, ignored, 0, 4, Scanline::zeros);
+        check(deadline_polls == 1, "scalar Paeth poll count");
+        deadline_polls = 0;
+        check(reference == paeth_run(false, 6, quantum, ignored, 0, 4, Scanline::zeros),
+              "Paeth poll boundary state differs from scalar");
+        check(deadline_polls == 1, "batched Paeth poll count");
+    }
     auto compare = [&](unsigned budget, uint64_t stop = 0, unsigned stride = 4, Scanline mode = Scanline::normal) {
         auto reference = paeth_run(true, 137, budget, ignored, stop, stride, mode);
         check(reference == paeth_run(false, 137, budget, ignored, stop, stride, mode),

@@ -15,6 +15,9 @@
 #include <vector>
 
 namespace ps5::cpu {
+#ifdef PS5_TEST_DEADLINE_POLLS
+thread_local unsigned deadline_polls{};
+#endif
 namespace {
 using Clock = std::chrono::steady_clock;
 using Context = std::unique_ptr<uc_context, decltype(&uc_context_free)>;
@@ -205,6 +208,13 @@ class Unicorn final : public Engine {
         uc_emu_stop(engine.get());
     }
 
+    bool deadline_expired() const {
+#ifdef PS5_TEST_DEADLINE_POLLS
+        ++deadline_polls;
+#endif
+        return Clock::now() >= deadline;
+    }
+
     // A new stop can lie inside a block cached on an earlier dispatch.
     // Unicorn's translation-time end address alone misses those stops.
     uint64_t checkpoint{};
@@ -216,7 +226,7 @@ class Unicorn final : public Engine {
         else if (!self.remaining) self.halt(Reason::budget);
         else if (self.cancelled.load(std::memory_order_relaxed))
             self.halt(Reason::cancelled, "cancelled");
-        else if ((--self.remaining & 1023) == 0 && Clock::now() >= self.deadline)
+        else if ((--self.remaining & 1023) == 0 && self.deadline_expired())
             self.halt(Reason::cancelled, "deadline");
         else {
             self.started = true;

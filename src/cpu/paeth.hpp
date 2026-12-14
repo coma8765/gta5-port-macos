@@ -18,7 +18,11 @@ template<class T> inline T load(const uint8_t* p) {
 // complete iterations before the next poll and execute that load normally.
 inline bool batch(uc_engine* uc, auto& memory, const uint8_t* op, uint64_t pc,
                   uint64_t stop, uint64_t& remaining) {
-    const auto available = remaining & 1023;
+    // Landing exactly on a multiple of 1024 skips the poll, since the
+    // next instruction hook decrements remaining before testing it.
+    const auto until_poll = remaining & 1023;
+    if (!until_poll) return true;
+    const auto available = until_poll - 1;
     const auto slot = int8_t(op[2]);
     if (available < 68 || slot < -88 || slot > -64 || stop - pc < 123) return true;
     const auto delta = load<int32_t>(op + after_call - 4);
