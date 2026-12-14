@@ -238,6 +238,7 @@ int main() {
     check_binding("tIhsqj0qsFE#D#E", free_binding, malloc_binding);
     check_binding("fJnpuVVBbKk#D#E", operator_new_binding, malloc_binding);
     check_binding("fJnpuVVBbKk#D#E", operator_new_binding, free_binding);
+    check_binding("z+P+xCnWLBk#D#E", operator_delete_binding, operator_new_binding);
     check_operator_new();
     check_binding("Y7aJ1uydPMo#D#E", realloc_binding, malloc_binding);
     check_realloc();

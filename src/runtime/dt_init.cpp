@@ -225,6 +225,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     struct Worker {
         unsigned thread;
         cpu::Registers state;
+        uint64_t payload{};
     };
     std::array<Worker, 16> parked{};
     size_t parked_count{};
@@ -328,6 +329,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     auto sample = main.sample_upload.begin();
     uint64_t sample_address{}, sample_size{};
     unsigned sample_index{};
+    SampleStream stream;
     auto sampler = main.sampler_setup.begin();
     unsigned sampler_index{};
     uint64_t sampler_depth{};
@@ -345,16 +347,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         bool texture = false, shader_step = false, launch_step = false, sampler_step = false, sample_step = false;
         if (site == main.calls.end()) {
             if (!main.continuation) break;
-            if (stopped(main.return_pc, joining && main.decoder ? main.decoder->entry : 0)) {
+            const auto* decoder = joining && main.decoder ? &main.decoder->at(stream.index()) : nullptr;
+            if (stopped(main.return_pc, decoder ? decoder->entry : 0)) {
                 if (joining) {
                     // The child must actually return through its entry sentinel.
                     // No parent RET on service boundaries, faults or cancellation.
-                    if (sample != main.sample_upload.begin() || event.thread != joined_worker->thread ||
-                        event.exit.state.rsp != active_fs + 0x42000)
+                    if (stream.active() || sample != main.sample_upload.begin() || event.thread != joined_worker->thread ||
+                        (main.worker_delete && joined_worker->payload) || event.exit.state.rsp != active_fs + 0x42000)
                         throw std::runtime_error("invalid_join_return");
                     const auto parent = *joining;
                     if (stack_word(engine, parent.state.rsp) != parent.return_pc)
                         throw std::runtime_error("invalid_join_parent");
+                    if (decoder) engine.set_service_stop(event.thread, 0);
                     joined_worker->state.fs = 0;
                     joining.reset();
                     joined_worker = nullptr;
@@ -378,24 +382,23 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 pending_boundary = true;
                 break;
             }
-            if (joining && main.decoder && event.exit.reason == cpu::Reason::stopped &&
-                event.exit.state.rip == main.decoder->entry) {
-                const auto& decoder = *main.decoder;
+            if (decoder && event.exit.reason == cpu::Reason::stopped && event.exit.state.rip == decoder->entry) {
                 const auto r = event.exit.state;
-                if (event.thread != joined_worker->thread || !worker_allocations.contains(r.rdi) ||
-                    !heap.owns(r.rdi) || sample != main.sample_upload.begin() || elapsed >= max_ticks)
-                    throw std::runtime_error("invalid_worker_decoder");
-                const auto frames = decode_samples(engine, decoder, r, active_fs, sample_address,
-                                                   sample_size, direct_memory, cancel, deadline);
-                engine.service_ret(event.thread, decoder.entry, r.rsp, decoder.ret, frames);
-                engine.set_service_stop(event.thread, 0);
-                event = dispatch({}, decoder.caller);
+                if (event.thread != joined_worker->thread || sample != main.sample_upload.begin() ||
+                    elapsed >= max_ticks) throw std::runtime_error("invalid_worker_decoder");
+                const auto result = stream.invoke(engine, *decoder, r, active_fs, heap, sample_address,
+                                                  sample_size, direct_memory, cancel, deadline);
+                engine.service_ret(event.thread, decoder->entry, r.rsp, decoder->ret, result);
+                event = dispatch({}, decoder->caller);
                 if (event.exit.reason != cpu::Reason::stopped) return event;
                 const auto& after = event.exit.state;
-                if (event.thread != joined_worker->thread || after.rip != decoder.caller ||
-                    after.rsp != r.rsp + 8 || after.fs != active_fs || after.rax != frames)
+                if (event.thread != joined_worker->thread || after.rip != decoder->caller ||
+                    after.rsp != r.rsp + 8 || after.fs != active_fs || after.rax != result)
                     throw std::runtime_error("invalid_decoder_return");
-                ++decoded_streams;
+                if (stream.index() == 4) ++decoded_streams;
+                if (!stream.index()) sample_address = sample_size = 0;
+                stream.returned();
+                engine.set_service_stop(event.thread, main.decoder->at(stream.index()).entry);
                 continue;
             }
             if (event.exit.reason != cpu::Reason::service || event.exit.state.fs != active_fs ||
@@ -446,7 +449,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                         active_fs + 0x2000, active_fs + 0x42000 - 8, ranges.temporary_begin};
                 next = next_libc_call(worker, heap, binding, event.exit, ret);
                 const auto& r = event.exit.state;
-                if (main.worker_sort && ret == main.worker_sort->return_pc) {
+                if (main.worker_delete && ret == main.worker_delete->return_pc) {
+                    next = *main.worker_delete;
+                    next->rsp = active_fs + 0x42000 - next->rsp;
+                    next->output = joined_worker->payload;
+                    if (stream.active() || !next->output || r.rdi != next->output || r.rsp != next->rsp ||
+                        r.rbp != r.rsp + 40 || stack_word(engine, r.rbp - 24) != r.rdi ||
+                        !heap.owns(r.rdi, 16)) return event;
+                } else if (main.worker_sort && ret == main.worker_sort->return_pc) {
                     const auto after = worker_allocations.upper_bound(r.rdi);
                     if (after == worker_allocations.begin() || !r.rsi || r.rsi > 4096 || r.rdx != 4 ||
                         r.rcx != main.worker_sort->source || r.rsp < worker.stack_begin || r.rsp >= worker.stack_end ||
@@ -466,6 +476,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                               next->service != Service::memcmp && next->service != Service::sort_u32 &&
                               next->service != Service::scalar_math && next->service != Service::ldexp &&
                               next->service != Service::allocate && next->service != Service::thread_id &&
+                              next->service != Service::operator_delete &&
                               !(next->service == Service::deallocate &&
                                 (!next->output || worker_allocations.contains(next->output)))))
                     return event;
@@ -633,7 +644,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             // The worker owns its callable and has returned from _Release.
             // Resume only the waiting parent for the remainder of _Launch.
-            parked[parked_count++] = Worker{event.thread, event.exit.state};
+            auto& worker = parked[parked_count];
+            worker = Worker{event.thread, event.exit.state};
+            if (main.worker_delete) {
+                const auto& release = *main.worker_delete;
+                const auto payload = stack_word(engine, active_fs + 0x42000 - 72);
+                if (release.length != 16 || payload != release.output + parked_count * 16 ||
+                    last_allocation != payload || !heap.owns(payload, 16) ||
+                    uint32_t(stack_word(engine, payload)) != parked_count ||
+                    stack_word(engine, payload + 8) != release.source)
+                    throw std::runtime_error("invalid_worker_payload");
+                worker.payload = payload;
+            }
+            ++parked_count;
             const auto parent = *waiting_parent;
             thread_pad.finish_launch(engine.memory(), call.output);
             waiting_parent.reset();
@@ -716,6 +739,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 last_allocation.reset();
                 allocation_size = 0;
             }
+            break;
+        case Service::operator_delete:
+            if (!run(services::operator_delete_binding, [&](const auto& args) {
+                if (!joining || !joined_worker->payload || args.rdi != joined_worker->payload)
+                    throw std::runtime_error("invalid_worker_delete");
+                heap.retire_callable(args.rdi);
+                if (last_allocation == args.rdi) {
+                    last_allocation.reset();
+                    allocation_size = 0;
+                }
+                joined_worker->payload = 0;
+                return args.rax;
+            })) return event;
             break;
         case Service::operator_new:
         case Service::callback_allocate:
@@ -1248,7 +1284,6 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 cpu_physical.reset();
             }
             if (joining && call.service == Service::mutex_unlock) {
-                if (main.decoder) engine.set_service_stop(event.thread, main.decoder->entry);
                 sample = main.sample_upload.begin();
             } else if (++sample == main.sample_upload.end()) {
                 sample = main.sample_upload.begin();
