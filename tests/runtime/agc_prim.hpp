@@ -14,6 +14,45 @@ inline void test_agc_prim() {
         engine->read(address, bytes);
         return std::bit_cast<decltype(words)>(bytes);
     };
+    // Publish two distinct geometry shaders and a pixel shader to one slot.
+    constexpr auto slot = gs + 0x2000, code = gs + 0x10000;
+    engine->map(code, 16384, 6);
+    services::Shader shaders;
+    auto create = [&](uint64_t header, uint8_t type) {
+        put(header, 0x34333231u);
+        put(header + 4, 0x18u);
+        put(header + 8, uint64_t{88}); // user data at +96
+        put(header + 24, uint64_t{128}); // CX at +152
+        put(header + 32, uint64_t{128}); // SH at +160
+        put(header + 64, 376u);
+        put(header + 68, 800u);
+        put(header + 90, type);
+        put(header + 91, uint8_t{1});
+        put(header + 92, uint8_t{2});
+        put(header + 160, type == 2 ? 0xc8u : 8u);
+        put(header + 168, type == 2 ? 0xc9u : 9u);
+        shaders.create(engine->memory(), slot, header, code, [&](uint64_t base, size_t size) {
+            return (base == header && size <= 376) || (base == code && size == 800);
+        });
+    };
+    runtime::ShaderBind bind{2};
+    auto select = [&](bool first) { return bind.select(engine->memory(), shaders, slot, first); };
+    auto reject_slot = [&](bool first) {
+        try { select(first); } catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("accepted wrong shader in primitive bind");
+    };
+    create(gs + 0x400, 1);
+    reject_slot(true);
+    create(gs + 0x800, 2);
+    reject_slot(false);
+    if (select(true) != gs + 0x800) throw std::runtime_error("wrong CX shader");
+    create(gs + 0xc00, 2);
+    reject_slot(false); // Valid GS, but different from the CX selection.
+    put(slot, gs + 0x800);
+    if (select(false) != gs + 0x800) throw std::runtime_error("lost CX selection");
+    put(gs + 0x800 + 152, 1u);
+    reject_slot(false); // Still selected, but the relocated image changed.
+
     const cpu::Registers args{.rdi = cx, .rsi = uc, .rcx = gs, .r8 = 4};
     put(gs, 0x34333231u);
     put(gs + 4, 0x18u);
