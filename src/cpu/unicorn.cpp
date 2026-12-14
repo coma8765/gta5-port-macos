@@ -1,6 +1,7 @@
 #include "ps5/cpu.hpp"
 #include "vex.hpp"
 #include "forward_copy.hpp"
+#include "paeth.hpp"
 #include "vector.hpp"
 #include <unicorn/unicorn.h>
 
@@ -221,6 +222,12 @@ class Unicorn final : public Engine {
             self.started = true;
             if (size < 3 || size > 9 || size == 7) return;
             if (const auto* op = self.checked.immutable_text(uc, pc)) {
+                if (size == 3 && op[0] == 0x8b && pc % 4096 <= 4096 - 123 &&
+                    op[1] == 0x45 && op[3] == 0x3b && op[4] == 0x45) {
+                    if (!paeth::batch(uc, self.checked, op, pc, self.checkpoint, self.remaining))
+                        self.halt(Reason::fault, "paeth_commit_failed");
+                    return;
+                }
                 if (size == 4 && op[0] == 0x48 && pc % 4096 <= 4096 - forward_copy::width &&
                     op[1] == 0x8b && op[2] == 0x45 && self.checkpoint - pc >= forward_copy::width) {
                     if (!forward_copy::batch(uc, self.checked, op, self.remaining))

@@ -1,4 +1,6 @@
 #include "ps5/cpu.hpp"
+#include "../../src/cpu/paeth_pattern.hpp"
+#include <cstdlib>
 
 #include <algorithm>
 #include <array>
@@ -604,6 +606,107 @@ void benchmark_copy() {
               << " batched_median_ms=" << batched[2] << '\n';
 }
 
+// Generate the same algorithm with a different MOV direction encoding as
+// the scalar control. Compare every dispatch, including in the helper.
+auto paeth_run(bool scalar, unsigned length, unsigned quantum, double& elapsed,
+               uint64_t checkpoint = 0, unsigned stride = 4, bool fault = false) {
+    using Clock = std::chrono::steady_clock;
+    constexpr auto helper = code + 2 * page, rbp = data + 512, index = rbp - 72;
+    const uint64_t size = (length + page - 1) & ~(page - 1);
+    const auto input = source, prior = input + size, output = prior + size + (fault ? size - 17 : 0);
+    auto cpu = unicorn();
+    cpu->map(code, page, 1);
+    cpu->map(helper, page, 1);
+    cpu->map(data, page, 6);
+    cpu->map(source, 3 * size, 6);
+    auto loop = paeth::scanline(-72, helper - code - paeth::after_call, 123 - 12).code;
+    if (scalar) {
+        loop[paeth::after_call] = 0x8b;
+        loop[paeth::after_call + 1] = 0xc8;
+    }
+    cpu->write(code, loop);
+    cpu->write(code + loop.size(), std::array<uint8_t, 1>{0xcc});
+    cpu->write(helper, paeth::predictor().code);
+    auto put = [&](uint64_t address, auto value) {
+        cpu->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    put(index - 40, length);
+    put(index - 32, prior);
+    put(index - 24, output);
+    put(index - 12, stride);
+    put(index, stride);
+    put(index + 56, input);
+    std::vector<uint8_t> raw(length), up(length), expected(length);
+    uint32_t seed = 913;
+    auto sample = [&] { seed = seed * 1664525u + 1013904223u; return uint8_t(seed >> 24); };
+    for (unsigned i = 0; i < length; ++i) {
+        raw[i] = sample();
+        up[i] = sample();
+        if (i < stride) expected[i] = sample();
+        else {
+            const int a = expected[i - stride], b = up[i], c = up[i - stride];
+            const int da = std::abs(b - c), db = std::abs(a - c), dc = std::abs(a + b - 2*c);
+            expected[i] = raw[i] + (da <= db && da <= dc ? a : db <= dc ? b : c);
+        }
+    }
+    cpu->write(input, raw);
+    cpu->write(prior, up);
+    cpu->write(output, std::span(expected).first(stride));
+    const auto id = cpu->create({.rip = code, .rsp = rbp - 256, .rbp = rbp});
+    std::vector<std::array<uint64_t, 12>> trace;
+    trace.reserve(80 * length / quantum + 2);
+    const auto start = Clock::now();
+    Exit result;
+    do {
+        result = cpu->run(id, quantum, start + 5s, checkpoint);
+        const auto& r = result.state;
+        trace.push_back({r.rip, r.rsp, r.fs, r.rax, r.rdi, r.r11, r.rsi, r.rdx, r.rcx, r.r8, r.r9, r.rbp});
+        check(trace.size() <= 80 * length / quantum + 2, "scanline dispatch limit");
+    } while (result.reason == Reason::budget);
+    elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    std::vector<uint8_t> pixels(fault ? 17 : length);
+    std::array<uint8_t, page> stack;
+    cpu->read(output, pixels);
+    cpu->read(data, stack);
+    if (fault) check(result.reason == Reason::fault && result.fault_address == output + 17, "scanline fault");
+    else if (checkpoint) check(result.reason == Reason::stopped && result.state.rip == checkpoint, "scanline stop");
+    else check(result.reason == Reason::service && result.trap_pc == code + loop.size() &&
+               pixels == expected, "scanline output");
+    return std::tuple{std::move(trace), std::move(pixels), stack};
+}
+
+void paeth_tests() {
+    double ignored;
+    auto compare = [&](unsigned budget, uint64_t stop = 0, unsigned stride = 4, bool fault = false) {
+        auto reference = paeth_run(true, 137, budget, ignored, stop, stride, fault);
+        check(reference == paeth_run(false, 137, budget, ignored, stop, stride, fault),
+              "Paeth dispatch state differs from scalar");
+    };
+    for (unsigned budget : {69, 142, 213, 719, 1024, 16384}) compare(budget);
+    compare(539, 0, 1);
+    compare(1024, code + paeth::after_call);
+    compare(1024, code + 2 * page + 28);
+    compare(1024, 0, 3, true);
+}
+
+void benchmark_paeth() {
+    constexpr unsigned length = 512 * 1024;
+    std::array<double, 5> scalar{}, batched{};
+    size_t dispatches{};
+    for (unsigned i = 0; i < scalar.size(); ++i) {
+        const bool first = i % 2 == 0;
+        auto a = paeth_run(first, length, 16384, first ? scalar[i] : batched[i]);
+        auto b = paeth_run(!first, length, 16384, first ? batched[i] : scalar[i]);
+        check(a == b, "scanline benchmark mismatch");
+        dispatches = std::get<0>(a).size();
+    }
+    std::sort(scalar.begin(), scalar.end());
+    std::sort(batched.begin(), batched.end());
+    std::cout << "bytes=" << length - 4 << " quantum=16384 dispatches=" << dispatches
+              << " samples=" << scalar.size() << " scalar_median_ms=" << scalar[2]
+              << " batched_median_ms=" << batched[2] << '\n';
+}
+
 void unsupported() {
     auto invalid = [](std::initializer_list<uint8_t> bytes) {
         auto cpu = program(bytes);
@@ -625,7 +728,12 @@ int main(int argc, char** argv) try {
         benchmark_copy();
         return 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--bench-paeth") {
+        benchmark_paeth();
+        return 0;
+    }
     if (argc != 1) return 2;
+    paeth_tests();
     expand_bytes();
     unpack_low();
     interleaved();
