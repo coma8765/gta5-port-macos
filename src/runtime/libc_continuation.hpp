@@ -16,6 +16,21 @@ inline constexpr std::array math_bindings{
     std::pair{services::MathOp::cos, services::cos_binding},
     std::pair{services::MathOp::sin, services::sin_binding}
 };
+// The profiled update copies cross between a live persistent allocation
+// and a by-value stack record. Neither endpoint may come from temporary storage.
+inline bool matches_update_copy(const PlatformCall& site, const cpu::Registers& r,
+                                const LibcContinuation& ranges, const services::Heap& heap) {
+    if (r.rsp != site.rsp || r.rdi != site.output || r.rsi != site.source || r.rdx != site.length ||
+        r.rsp < ranges.stack_begin || r.rsp >= ranges.stack_end) return false;
+    auto stack = [&](uint64_t addr) {
+        return addr >= r.rsp && addr - r.rsp >= 8 && addr < ranges.stack_end && r.rdx <= ranges.stack_end - addr;
+    };
+    auto persistent = [&](uint64_t addr) {
+        return addr < ranges.temporary_begin && r.rdx <= ranges.temporary_begin - addr && heap.contains(addr, r.rdx);
+    };
+    return (stack(r.rdi) && persistent(r.rsi)) || (persistent(r.rdi) && stack(r.rsi));
+}
+
 // Select an existing handler while stopped at a live guest trap. The caller
 // still verifies the direct PLT or pinned allocator load chain, slot, stub and RET.
 inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges,

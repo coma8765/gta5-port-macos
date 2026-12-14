@@ -766,6 +766,54 @@ void repeated_lookup() {
           "shared mount with separate path buffers");
 }
 
+void update_copy() {
+    const auto [read, write] = update_copy_sites(0x800000, frame);
+    check(read.source == application_storage + 0x754a0 + 0x32fb4 && write.output == read.source &&
+          read.length == 36 && write.length == read.length && read.output == frame - 0x120 &&
+          write.source == read.rsp + 8 && write.source == write.rsp + 24 &&
+          write.source + write.length <= read.output, "update record stack layout");
+    const LibcContinuation ranges{0x800000, 0xa00000, frame - 4096, frame, image_data};
+    services::Heap heap;
+    heap.malloc(application_storage - services::Heap::base);
+    check(heap.malloc(first_worker_data - application_storage) == application_storage, "update storage");
+    auto engine = cpu::unicorn();
+    engine->map(frame - 4096, 4096, 6);
+    engine->map(read.source & ~uint64_t{4095}, 4096, 6);
+    auto& memory = engine->memory();
+    std::array<uint8_t, 36> record{};
+    for (size_t i = 0; i < record.size(); ++i) record[i] = uint8_t(i);
+    std::array<uint8_t, 38> sentinel{}, result{};
+    sentinel.fill(0xa5);
+    for (const auto& site : {read, write}) {
+        // The guest changes its by-value copy before writing it back.
+        for (auto& byte : record) ++byte;
+        engine->write(site.source, record);
+        engine->write(site.output - 1, sentinel);
+        cpu::Registers args{.rsp = site.rsp, .rdi = site.output, .rsi = site.source, .rdx = site.length};
+        auto copy = [&] {
+            return matches_update_copy(site, args, ranges, heap) &&
+                   services::guest_memcpy(memory, args.rdi, args.rsi, args.rdx) == site.output;
+        };
+        for (auto field : {&args.rsp, &args.rdi, &args.rsi, &args.rdx}) {
+            ++*field;
+            check(!copy() && memory.read(site.output - 1, result) == cpu::CopyResult::ok &&
+                  result == sentinel, "mutated update copy changed destination");
+            --*field;
+        }
+        heap.free(application_storage);
+        check(!copy() && memory.read(site.output - 1, result) == cpu::CopyResult::ok &&
+              result == sentinel, "released update record accepted");
+        check(heap.malloc(read.source - application_storage + read.length - 1) == application_storage &&
+              !copy() && memory.read(site.output - 1, result) == cpu::CopyResult::ok &&
+              result == sentinel, "short update allocation accepted");
+        heap.free(application_storage);
+        check(heap.malloc(first_worker_data - application_storage) == application_storage, "restore storage");
+        check(copy() && memory.read(site.output - 1, result) == cpu::CopyResult::ok &&
+              result.front() == sentinel.front() && result.back() == sentinel.back() &&
+              std::equal(record.begin(), record.end(), result.begin() + 1), "update record copy");
+    }
+}
+
 void state_copy(const PlatformCall& site) {
     if (site.return_pc == 0x919fe9)
         check(site.source == site.rsp + 264 && site.source + site.length == frame + 86 &&
@@ -1390,6 +1438,7 @@ int main(int argc, char** argv) try {
     frame_call_order();
     voice_return_counts();
     repeated_lookup();
+    update_copy();
     for (const auto& site : state_copy_sites(0x800000, frame)) state_copy(site);
     nested_gain();
     continuation();

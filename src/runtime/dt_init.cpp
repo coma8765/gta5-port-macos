@@ -623,16 +623,23 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     r.rdi - next->source >= next->length || stack_word(engine, r.rsp + 24) != r.rdi ||
                     stack_word(engine, r.rsi) != 0x3000000400000010ull) return event;
                 next->source = r.rdi;
-            } else if (auto callback = std::ranges::find(main.update_calls, ret, &PlatformCall::return_pc);
-                       callback != main.update_calls.end() && joined_workers == parked.size() &&
-                       update_active && lookup == main.launch_calls.end() && event.exit.state.rsp == callback->rsp) {
+            } else if (auto callback = std::ranges::find_if(main.update_calls, [&](const auto& site) {
+                           return site.return_pc == ret && (site.service == Service::copy || site.rsp == event.exit.state.rsp);
+                       }); callback != main.update_calls.end() && joined_workers == parked.size() &&
+                       update_active && lookup == main.launch_calls.end()) {
+                if (callback->service == Service::copy &&
+                    !matches_update_copy(*callback, event.exit.state, *main.continuation, heap))
+                    return event;
                 next = *callback;
             } else if (auto gain = std::ranges::find(main.update_gains, event.exit.state.rsp, &PlatformCall::rsp);
                        gain != main.update_gains.end() && joined_workers == parked.size() &&
                        update_active && lookup == main.launch_calls.end() &&
                        matches_nested_gain(*gain, event.exit, ret, engine.memory(),
-                                           [&](uint64_t voice) { return ngs2.sampler_ready(voice); })) {
-                gain_step = true;
+                                           [&](uint64_t voice) {
+                                               return gain->service == Service::mixer_gain
+                                                   ? voice == gain->options : ngs2.sampler_ready(voice);
+                                           })) {
+                gain_step = gain->service == Service::sampler_gain;
                 next = *gain;
             } else if (main.nested_gain && joined_workers == parked.size() &&
                        matches_nested_gain(*main.nested_gain, event.exit, ret, engine.memory(),

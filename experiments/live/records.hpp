@@ -60,6 +60,15 @@ inline std::array<PlatformCall, 2> state_copy_sites(uint64_t bias, uint64_t fram
     }};
 }
 
+inline std::array<PlatformCall, 2> update_copy_sites(uint64_t bias, uint64_t main_sp) {
+    // The guest passes the 36-byte record by value to its write-back helper.
+    constexpr auto record = application_storage + 0xa8454;
+    return {{
+        {Service::copy, user_trap + 10, bias + 0x16576a, main_sp - 0x3a8, main_sp - 0x120, record, 36},
+        {Service::copy, user_trap + 10, bias + 0x10273a, main_sp - 0x3b8, record, main_sp - 0x3a0, 36},
+    }};
+}
+
 inline PlatformCall nested_gain_site(uint64_t bias, uint64_t frame) {
     const auto rsp = frame - 0x8aa8;
     return {Service::sampler_gain, user_trap + 30, bias + 0x184be, rsp, rsp + 32,
