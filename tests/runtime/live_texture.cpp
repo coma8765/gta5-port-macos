@@ -1,6 +1,10 @@
 #include "records.hpp"
 #include "runtime/agc_flip.hpp"
 #include "agc_indirect.hpp"
+#include "agc_prim.hpp"
+#include "agc_direct.hpp"
+#include "agc_payload.hpp"
+#include "agc_interpolant.hpp"
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
 #include "runtime/shader_upload.hpp"
@@ -1193,6 +1197,10 @@ int main(int argc, char** argv) try {
     sample_decoder();
     reset_queue();
     test_agc_indirect();
+    test_agc_prim();
+    test_agc_direct();
+    test_agc_payload();
+    test_agc_interpolant();
     decoded_upload();
     layout();
     mapping();

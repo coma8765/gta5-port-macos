@@ -11,6 +11,9 @@ inline constexpr auto cx_address_nid = "vcmNN+AAXnY";
 inline constexpr auto sh_address_nid = "Qrj4c+61z4A";
 inline constexpr auto cx_add_nid = "d-6uF9sZDIU";
 inline constexpr auto sh_add_nid = "z2duB-hHQSM";
+inline constexpr auto uc_indirect_nid = "hvUfkUIQcOE";
+inline constexpr auto uc_address_nid = "6lNcCp+fxi4";
+inline constexpr auto uc_add_nid = "vRoArM9zaIk";
 
 namespace indirect {
 inline bool binding(const loader::Binding& b, uint64_t trap, const char* nid) {
@@ -21,7 +24,7 @@ inline bool binding(const loader::Binding& b, uint64_t trap, const char* nid) {
 // AnyPS5 7251c7a862859da6026950850db2287ae027ba14, core/libs/prx/libSceAgc/
 // DcbState/src/Registers.cpp:27-51, Command/src/Packet.cpp:309-328,
 // Patch/src/IndirectRegisters.cpp:12-35 and tests/RegisterCommands.cpp:211-252.
-inline constexpr uint32_t cx = 0xc0039f00, sh = 0xc0036300;
+inline constexpr uint32_t cx = 0xc0039f00, sh = 0xc0036300, uc = 0xc0036400;
 using Packet = std::array<uint32_t, 5>;
 
 inline uint64_t emit(cpu::Engine& engine, const cpu::Registers& args, uint32_t header) {
@@ -100,5 +103,24 @@ inline uint64_t agc_sh_address(cpu::Engine& engine, const cpu::Registers& args) 
 }
 inline uint64_t agc_sh_add(cpu::Engine& engine, const cpu::Registers& args) {
     return indirect::add(engine, args, indirect::sh);
+}
+
+inline bool uc_indirect_binding(const loader::Binding& b, uint64_t trap) {
+    return indirect::binding(b, trap, uc_indirect_nid);
+}
+inline bool uc_address_binding(const loader::Binding& b, uint64_t trap) {
+    return indirect::binding(b, trap, uc_address_nid);
+}
+inline bool uc_add_binding(const loader::Binding& b, uint64_t trap) {
+    return indirect::binding(b, trap, uc_add_nid);
+}
+inline uint64_t agc_uc_indirect(cpu::Engine& engine, const cpu::Registers& args) {
+    return indirect::emit(engine, args, indirect::uc);
+}
+inline uint64_t agc_uc_address(cpu::Engine& engine, const cpu::Registers& args) {
+    return indirect::address(engine, args, indirect::uc);
+}
+inline uint64_t agc_uc_add(cpu::Engine& engine, const cpu::Registers& args) {
+    return indirect::add(engine, args, indirect::uc);
 }
 }

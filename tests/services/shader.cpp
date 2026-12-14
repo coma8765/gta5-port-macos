@@ -137,6 +137,27 @@ void success() {
     reject("shader_changed", [&] { session.create(m, output, header, code, mapped); });
 }
 
+void verified_geometry() {
+    Memory m;
+    m.image[90] = 2;
+    put(m.image, 168, 0xc8u);
+    put(m.image, 176, 0xc9u);
+    Shader session;
+    require(!session.create(m, output, header, code, mapped), "geometry creation");
+    const auto* record = session.verified(m, header);
+    require(record && record->type == 2 && record == session.lookup(header), "geometry lookup");
+    require(!Shader{}.verified(m, header) && !session.verified(m, header + 8), "untracked shader");
+    for (auto offset : {16, 24, 32, 40, 64, 90, 91, 92, 152, 168, 184, 375}) {
+        m.image[offset] ^= 1;
+        require(!session.verified(m, header), "changed geometry metadata");
+        m.image[offset] ^= 1;
+    }
+    --m.extent;
+    require(!session.verified(m, header), "unreadable header tail");
+    ++m.extent;
+    require(session.verified(m, header) == record && m.header_writes == 1, "verification changed shader");
+}
+
 void compact_pixel() {
     Memory m;
     m.extent = 368;
@@ -231,7 +252,9 @@ void copied_pixel() {
         m.denied = 0;
         require(!session.create(m, output, header, code, regions, copied), "copied pixel creation");
         require(m.slot == header && m.image[length] == 0x5a && m.header_writes == 3, "copied pixel bounds");
+        require(session.verified(m, header), "valid pixel header extent");
         ++m.image[length - 1];
+        require(!session.verified(m, header), "changed pixel metadata");
         reject("shader_changed", [&] { session.create(m, output, header, code, regions, copied); });
     }
     for (auto bad : {Shader::Sizes{352, 16}, Shader::Sizes{364, 16}, Shader::Sizes{400, 16},
@@ -299,6 +322,7 @@ void failures() {
 int main() {
     binding();
     success();
+    verified_geometry();
     compact_pixel();
     copied_pixel();
     failures();

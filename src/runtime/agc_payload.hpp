@@ -1,0 +1,40 @@
+#pragma once
+#include "ps5/cpu.hpp"
+#include "services/libc_binding.hpp"
+
+#include <array>
+#include <bit>
+#include <stdexcept>
+
+namespace ps5::runtime {
+inline constexpr auto payload_nid = "V++UgBtQhn0";
+inline bool payload_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           services::runtime_function_binding(binding, trap, "libSceAgc.prx", payload_nid);
+}
+
+// sceAgcGetDataPacketPayloadAddress, type 1. The address skips the packet
+// header and register offset. Only the observed 12-word primitive range.
+// https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/prx/libSceAgc/Misc/src/PacketInfo.cpp#L22-L38
+inline uint64_t agc_payload(cpu::Engine& engine, const cpu::Registers& args) {
+    static_assert(std::endian::native == std::endian::little);
+    constexpr uint32_t count = 12;
+    using Packet = std::array<uint32_t, 2 + count>;
+    const auto out = args.rdi, packet = args.rsi;
+    if (args.rdx != 1) throw std::runtime_error("unsupported_agc_payload_type");
+    std::array<uint8_t, sizeof(Packet)> bytes{};
+    auto& memory = engine.memory();
+    if (!packet || packet % 4 || packet > UINT64_MAX - bytes.size() ||
+        !engine.gpu_readable(packet, bytes.size()) || memory.read(packet, bytes) != cpu::CopyResult::ok)
+        throw std::runtime_error("invalid_agc_payload_packet");
+    const auto words = std::bit_cast<Packet>(bytes);
+    if (words[0] != 0xc00c7600u || words[1] < 0x8c || words[1] > 0x8c + 32 - count)
+        throw std::runtime_error("unsupported_agc_payload_packet");
+    const auto address = std::bit_cast<std::array<uint8_t, 8>>(packet + 8);
+    if (!out || out % 8 || out > UINT64_MAX - address.size() ||
+        (out < packet + bytes.size() && packet < out + address.size()) ||
+        memory.write(out, address) != cpu::CopyResult::ok)
+        throw std::runtime_error("invalid_agc_payload_output");
+    return 0;
+}
+}
