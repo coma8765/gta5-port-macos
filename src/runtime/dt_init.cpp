@@ -3,6 +3,7 @@
 #include "services/random.hpp"
 #include "runtime/agc_flip.hpp"
 #include "runtime/agc_event.hpp"
+#include "runtime/agc_viewport.hpp"
 #include "runtime/agc_acquire.hpp"
 #include "runtime/agc_scratch.hpp"
 #include "runtime/agc_patch.hpp"
@@ -1575,8 +1576,20 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::uc_address:
         case Service::uc_copy:
         case Service::uc_add: {
-            if (!frame_step || !agc.initialized() || stack_word(engine, call.rsp + 64) != call.length)
+            if (!agc.initialized() || stack_word(engine, call.rsp + 64) != call.length)
                 throw std::runtime_error("invalid_register_caller");
+            if (!frame_step) {
+                const auto add = call.service == Service::cx_add;
+                if (!update_active || (!add && call.service != Service::cx_copy) ||
+                    !main.viewport_template || !call.callers || call.output != 10 ||
+                    !call.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
+                    stack_word(engine, call.rsp + 184) != call.rsp + 312 ||
+                    stack_word(engine, call.rsp + 320) != call.parent_return ||
+                    context.count > 502 || context.pending != (add ? 10 : 0) ||
+                    !valid_viewport(engine, main.viewport_template, call.source,
+                                    context.table + context.count * 8, add))
+                    throw std::runtime_error("invalid_viewport_caller");
+            }
             const bool cx = call.service <= Service::cx_add, uc = call.service >= Service::uc_indirect;
             auto& [packet, table, count, pending] = cx ? context : uc ? config : shader_list;
             auto verify_list = [&] {

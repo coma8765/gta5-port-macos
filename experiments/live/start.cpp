@@ -645,6 +645,18 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 global.callers = PlatformCall::Callers{builder + 0x80, builder + 0x100,
                                                                        image.bias + 0x1cffe, image.bias + 0x261efd};
                                 updates.push_back(global);
+                                const auto viewport_sp = main_sp - 0x598;
+                                for (const bool add : {false, true}) {
+                                    PlatformCall site{add ? Service::cx_add : Service::cx_copy,
+                                        user_trap + (add ? 162 : 10), image.bias + (add ? 0x32382 : 0x32372),
+                                        viewport_sp, 10, viewport_sp + 72, image.bias + 0x26a176,
+                                        add ? image.bias + 0x27d00 : 0};
+                                    site.callers = PlatformCall::Callers{viewport_sp + 56, viewport_sp + 184,
+                                                                         site.length, image.bias + 0x1d11c};
+                                    site.parent_return = image.bias + 0x261efd;
+                                    updates.push_back(site);
+                                }
+                                startup.main_call->viewport_template = image.bias + 0x226f210;
                                 const auto copies = update_copy_sites(image.bias, main_sp);
                                 updates.insert(updates.end(), copies.begin(), copies.end());
                                 startup.main_call->stream_upload = PlatformCall{Service::copy, user_trap + 10,
