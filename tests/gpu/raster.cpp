@@ -51,6 +51,12 @@ int main() try {
     require(b.left == 2 && b.top == 4 && b.scissor_width == 30 && b.scissor_height == 12,
             "incorrect exclusive scissor");
     require(!resolve_raster(reduce(0x1e0, 0).back(), 32, 16).source_over, "blend stayed on");
+    const auto disabled = reduce(0x1e0, 0x25010504);
+    require(resolve_raster(disabled.front(), 32, 16).source_over &&
+            !resolve_raster(disabled.back(), 32, 16).source_over,
+            "clearing ENABLE changed the earlier draw or kept blending enabled");
+    for (Word reserved : {0x2000u, 0x4000u, 0x8000u})
+        rejects(reduce(0x1e0, 0x25010504 | reserved).back(), "unsupported_blend");
     rejects(reduce(0x94, 0).back(), "unsupported_scissor");
     rejects(reduce(0x94, 0x80008000).back(), "unsupported_scissor");
     rejects(reduce(0x95, 0x80100020).back(), "unsupported_scissor");

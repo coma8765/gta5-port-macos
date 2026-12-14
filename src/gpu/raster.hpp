@@ -50,10 +50,14 @@ inline RasterState resolve_raster(const CommandEvent& draw, Word width, Word hei
     // Separate alpha, ADD, RGB=(SRC_ALPHA, INV_SRC_ALPHA),
     // alpha=(ONE, INV_SRC_ALPHA). Reject all other enabled modes.
     const Word blend = draw.require(0xa1e0);
-    if (blend && blend != 0x65010504) throw Error{"unsupported_blend", draw.offset};
+    // ENABLE may be cleared without resetting the previous factors. Keep
+    // bits 13..15 reserved and reject DISABLE_ROP3 in either mode.
+    const bool enabled = (blend & (1u << 30)) != 0;
+    if ((blend & 0x8000e000) || (enabled && blend != 0x65010504))
+        throw Error{"unsupported_blend", draw.offset};
 
     RasterState result{ox - sx, oy + sy, 2 * sx, -2 * sy,
-                       left, top, right - left, bottom - top, blend != 0};
+                       left, top, right - left, bottom - top, enabled};
     validate_raster(result, width, height, draw.offset);
     return result;
 }
