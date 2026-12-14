@@ -348,7 +348,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     // The child must actually return through its entry sentinel.
                     // No parent RET on service boundaries, faults or cancellation.
                     if (stream.active() || sample != main.sample_upload.begin() || event.thread != joined_worker->thread ||
-                        event.exit.state.rsp != active_fs + 0x42000)
+                        (main.worker_delete && joined_worker->payload) || event.exit.state.rsp != active_fs + 0x42000)
                         throw std::runtime_error("invalid_join_return");
                     const auto parent = *joining;
                     if (stack_word(engine, parent.state.rsp) != parent.return_pc)

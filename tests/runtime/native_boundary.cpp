@@ -81,7 +81,7 @@ enum class Mode {
     repeat_owner, repeat_length, wrong_repeat_output,
     first_surface_fill, second_surface_fill, wrong_surface_length,
     nested_surface_fill, surface_map, wrong_buffer_count, wrong_shader_thunk, wrong_fill_byte, wrong_callback_slot,
-    wrong_child_entry, wrong_fill_extent, join, bad_join_free, bad_join_stack
+    wrong_child_entry, wrong_fill_extent, join, bad_join_free, bad_join_stack, join_payload, missing_delete
 };
 
 namespace submixer {
@@ -1202,7 +1202,7 @@ constexpr PlatformCall launch_call{Service::thread_pad_launch, launch_pc, 0x8041
 constexpr uint64_t output_stride = 40, worker_stride = 0x50000;
 constexpr uint64_t free_pc = first + 160, recycled = 0x5047ca00;
 constexpr uint64_t realloc_pc = first + 162, replacement = recycled + 16, realloc_size = 112888;
-constexpr uint64_t join_pc = first + 164, self_pc = first + 166;
+constexpr uint64_t join_pc = first + 164, self_pc = first + 166, delete_pc = first + 168;
 constexpr uint64_t fill_range = extra + 0xf40;
 constexpr PlatformCall repeated_fill{Service::fill_run, fill_pc, 0x804ab5, attribute_rsp, fill_range, 15, 32, 6};
 using ExtraGuards = std::array<uint8_t, fill_range + 32 + 8 - extra>;
@@ -2257,8 +2257,10 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
                bool pinned_return = false) {
     const bool bad_join_stack = mode == Mode::bad_join_stack;
     const bool bad_join_free = mode == Mode::bad_join_free;
-    const bool join = mode == Mode::join || bad_join_stack || bad_join_free;
-    if (join) mode = Mode::surface_map; // Same prefix through both parked workers.
+    const bool missing_delete = mode == Mode::missing_delete;
+    const bool tracked = mode == Mode::join_payload || missing_delete;
+    const bool join = mode == Mode::join || bad_join_stack || bad_join_free || tracked;
+    if (join) mode = Mode::surface_map;
     const bool provide = mode != Mode::unresolved;
     const auto direct_calls = direct::returns(mode);
     const auto protection_calls = protection::returns(mode);
@@ -2324,6 +2326,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
         libc.exports.push_back({"fJnpuVVBbKk", loader::SymbolKind::function, direct::new_pc});
         libc.exports.push_back({"a-z7wxuYO2E", loader::SymbolKind::function, direct::release_pc});
         libc.exports.push_back({"gjLRZgfb3i0", loader::SymbolKind::function, direct::destroy_pc});
+        if (tracked) libc.exports.push_back({"z+P+xCnWLBk", loader::SymbolKind::function, direct::delete_pc});
         if (join) {
             libc.exports.push_back({"YvmY5Jf0VYU", loader::SymbolKind::function, direct::join_pc});
             libc.exports.push_back({"np6xXcXEnXE", loader::SymbolKind::function, direct::self_pc});
@@ -2457,7 +2460,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
     if (!constructors) require(prefix.slot == 0x8062d0, "wrong first slot");
     const auto entry_binding = std::ranges::find(plan.bindings, prefix.slot, &loader::Binding::target);
     const auto exit_binding = std::ranges::find(plan.bindings, prefix.slot + 8, &loader::Binding::target);
-    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 65 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
+    require(prefix.resume_pc == 0x802019 && plan.bindings.size() == (pad ? 66 : user ? 7 : video ? 6 : intent ? 5 : constructors ? 3 : 2) &&
             entry_binding != plan.bindings.end() && exit_binding != plan.bindings.end() &&
             entry_binding->deferred == !provide && exit_binding->deferred == !bind_exit &&
             exit_binding->symbol == "8G2LB+A3rzg#D#E",
@@ -2726,7 +2729,17 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
         engine->write(direct::join_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine->write(direct::self_pc + 1, std::array<uint8_t, 1>{0xc3});
         entry.join = PlatformCall{Service::thread_join, direct::join_pc, 0x804b15, slot->rsp, 0};
-        entry.calls.erase(slot, entry.calls.end());
+        if (tracked) {
+            // One worker owns the existing 16-byte operator new result.
+            // Both paths reach the sentinel with exactly the same stack.
+            engine->write(direct::extra + 0xf78, std::array<uint8_t, 1>{uint8_t(missing_delete ? 2 : 1)});
+            engine->write(direct::delete_pc + 1, std::array<uint8_t, 1>{0xc3});
+            entry.worker_delete = PlatformCall{Service::operator_delete, direct::delete_pc, 0x804b85,
+                                              88, direct::recycled - 16, direct::child_entry, 16};
+            auto destroy = std::ranges::find(entry.calls, direct::destroy_pc, &PlatformCall::trap_pc);
+            require(destroy != entry.calls.end(), "missing first worker");
+            entry.calls.erase(destroy + 1, entry.calls.end());
+        } else entry.calls.erase(slot, entry.calls.end());
         entry.continuation = LibcContinuation{0x800000, 0x805000, 0x7ffec000, 0x7fff0000, direct::recycled};
     }
     if (continue_libc) {
@@ -2748,12 +2761,17 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
         // After _Launch the parent writes byte 16. Only the joined child may
         // reach the write to byte 17 immediately following its _Release RET.
         require((word(direct::parent_marker) & 0xffff) == 0x0101 &&
-                (word(direct::parent_marker + direct::output_stride) & 0xffff) == 0xa501,
+                (word(direct::parent_marker + direct::output_stride) & 0xffff) == (tracked ? 0xa5a5 : 0xa501),
                 "join did not resume exactly the selected worker");
-        require(result.joined_workers == unsigned(!bad_join_stack && !bad_join_free) && !result.decoded_streams,
+        require(result.joined_workers == unsigned(!bad_join_stack && !bad_join_free && !missing_delete) && !result.decoded_streams,
                 "worker progress counted before the parent returned");
         const auto& r = result.exit.state;
-        if (bad_join_stack) {
+        if (missing_delete) {
+            require(result.exit.reason == cpu::Reason::fault && result.reason == "invalid_join_return" &&
+                    r.fs == direct::child_fs && r.rsp == direct::child_rsp + 8 && r.rip == 0x80203f &&
+                    result.continued_libc_calls == 3 && !result.continued_platform_calls,
+                    "resumed parent without callable cleanup");
+        } else if (bad_join_stack) {
             require(result.exit.reason == cpu::Reason::fault && result.reason == "invalid_join_return" &&
                     !result.continued_platform_calls && r.fs == direct::child_fs,
                     "accepted wrong worker return stack");
@@ -2762,8 +2780,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
                     result.continued_libc_calls == 1 && !result.continued_platform_calls &&
                     r.fs == direct::child_fs && r.rdi == direct::recycled, "accepted parent allocation in worker free");
         } else {
-            require(result.continued_libc_calls == 3 && word(direct::child_rsp - 8) == UINT64_MAX &&
-                    word(direct::child_rsp + direct::worker_stride - 8) == direct::child_rsp + direct::worker_stride,
+            require(result.continued_libc_calls == (tracked ? 4u : 3u) && word(direct::child_rsp - 8) == UINT64_MAX &&
+                    (tracked || word(direct::child_rsp + direct::worker_stride - 8) == direct::child_rsp + direct::worker_stride),
                     "joined worker did not fill its own stack");
             require(result.exit.reason == cpu::Reason::stopped && result.reason == "main_returned" &&
                     result.continued_platform_calls == 1 && r.rip == 0x80203f &&
@@ -3247,6 +3265,8 @@ int main(int argc, char** argv) try {
         check(bytes, Mode::wrong_fill_extent);
         check(bytes, Mode::surface_map);
 
+        check(bytes, Mode::missing_delete);
+        check(bytes, Mode::join_payload);
         // After the parent allocates 16 bytes, branch from 0x39c5 to join_first.
         auto joined = bytes;
         const uint8_t jump[]{0xe9, 0x36, 0x01, 0, 0}; // 0x39ca + 0x136 = 0x3b00
