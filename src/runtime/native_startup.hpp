@@ -111,7 +111,7 @@ struct MainCall {
     std::vector<PlatformCall> update_buffers{};
     struct StreamLayout { uint64_t root, pool_offset; };
     StreamLayout stream_layout{};
-    std::optional<PlatformCall> stream_upload{}, vertex_copy{}, primitive_copy{};
+    std::optional<PlatformCall> stream_upload{}, vertex_copy{}, primitive_copy{}, tail_copy{};
     std::vector<PlatformCall> rebind_calls{}, prim_update{}, topology_update{}, nested_prim{}, nested_topology{};
     std::vector<PlatformCall> target_topology{};
     uint64_t topology_bias{};

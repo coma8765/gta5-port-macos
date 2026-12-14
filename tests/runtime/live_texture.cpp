@@ -1,3 +1,4 @@
+#include "agc_tail_copy.hpp"
 #include "agc_primitive_frame.hpp"
 #include "records.hpp"
 #include "dcb.hpp"
@@ -1813,6 +1814,7 @@ int main(int argc, char** argv) try {
     test_agc_indirect();
     test_post_draw_list();
     test_primitive_frame();
+    test_tail_copy();
     test_agc_prim();
     test_primitive_groups();
     test_agc_pixel();
