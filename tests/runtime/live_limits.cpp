@@ -37,18 +37,35 @@ void upload_slices() {
 
 int main() {
     upload_slices();
-    for (unsigned count : {1u, 2u, 3u}) {
+    auto launch = [](bool executed, bool verified, unsigned count, unsigned ticks, bool released,
+                     unsigned uploads, const char* reason, bool valid) {
         LiveReport report;
         try {
             checkpoints(report, std::array{LiveMode::launch}, 10, [&](auto, auto& next, unsigned) {
-                next.verified = next.texture_source_released = true;
+                next.result.executed = executed;
+                next.verified = verified;
+                next.texture_source_released = released;
+                next.result.continued_texture_uploads = uploads;
                 next.result.execution_slices = count;
-                next.result.dispatches = 12;
+                next.result.dispatches = ticks;
+                next.result.reason = reason;
             });
-            if (count != 2 || !report.verified) return 1;
-        } catch (const std::runtime_error&) {
-            if (count == 2 || report.verified) return 1;
+            return valid && report.verified == verified && report.result.reason == reason;
+        } catch (const std::runtime_error& error) {
+            return !valid && !report.verified && std::string_view(error.what()) == "dispatch_limit";
         }
+    };
+    for (bool verified : {false, true}) {
+        if (!launch(true, verified, 0, 1, false, 0, "service_boundary", false) ||
+            !launch(true, verified, UploadSlices::cap + 1, 12, true, UploadSlices::cap, "service_boundary", false) ||
+            !launch(true, verified, 2, 21, true, 0, "service_boundary", false) ||
+            !launch(true, verified, 2, 12, false, 0, "service_boundary", false) ||
+            !launch(true, verified, 3, 12, true, 0, "service_boundary", false) ||
+            !launch(true, verified, 2, 20, true, 0, "service_boundary", true)) return 1;
+    }
+    for (auto reason : {"cancelled", "deadline", "texture_upload_mismatch"}) {
+        if (!launch(true, false, 3, 22, true, 1, reason, true) ||
+            !launch(false, false, 0, 0, false, 0, reason, true)) return 1;
     }
     using namespace live_profile;
     auto bad = adapters;
