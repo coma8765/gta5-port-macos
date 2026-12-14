@@ -26,11 +26,11 @@ class CheckedMemory final : public GuestMemory {
     struct Mapping { uint64_t start; unsigned flags; bool gpu{}; };
     // Keyed by exclusive end. Unicorn rejects overlapping mappings.
     std::map<uint64_t, Mapping> mappings;
-    // Engine-local, direct-mapped VEX prefix flags. Keep tags contiguous
-    // so invalidating every slot never touches the 64 KiB of flag bytes.
+    // Engine-local, direct-mapped instruction bytes. Keep tags contiguous
+    // so invalidating every slot never touches the 64 KiB of text.
     static constexpr size_t page_size = 4096, slots = 16;
-    std::array<uint64_t, slots> prefix_bases;
-    std::array<std::array<uint8_t, page_size>, slots> prefix_flags;
+    std::array<uint64_t, slots> text_bases;
+    std::array<std::array<uint8_t, page_size>, slots> text_pages;
 
     CopyResult validate(uint64_t address, size_t size, unsigned permission) const {
         if (size > UINT64_MAX - address) return CopyResult::overflow;
@@ -44,10 +44,18 @@ class CheckedMemory final : public GuestMemory {
     }
 
 public:
-    explicit CheckedMemory(Engine& owner) : engine(owner) { invalidate_prefixes(); }
+    explicit CheckedMemory(Engine& owner) : engine(owner) { invalidate_text(); }
 
-    // No aligned page can have this tag. Flags are used only after a full read.
-    void invalidate_prefixes() { prefix_bases.fill(UINT64_MAX); }
+    // No aligned page can have this tag. Bytes are used only after a full read.
+    void invalidate_text() { text_bases.fill(UINT64_MAX); }
+
+    // Most writes from emulated vector instructions target a single data
+    // page. Such a write cannot affect any cached immutable code page.
+    void invalidate_write(uint64_t address, size_t size) {
+        if (size > page_size - address % page_size) return invalidate_text();
+        auto& tag = text_bases[(address / page_size) % slots];
+        if (tag == address - address % page_size) tag = UINT64_MAX;
+    }
 
     // Only a whole executable page without guest write permission can
     // provide a negative result. Otherwise use the ordinary decoder, also
@@ -55,24 +63,23 @@ public:
     bool possible_vex(uc_engine* uc, uint64_t pc) {
         const auto base = pc & ~uint64_t{page_size - 1};
         const auto slot = (pc / page_size) % slots;
-        auto& prefixes = prefix_flags[slot];
-        auto& tag = prefix_bases[slot];
+        auto& bytes = text_pages[slot];
+        auto& tag = text_bases[slot];
         if (base != tag) {
             const auto it = mappings.upper_bound(base);
-            if (it == mappings.end() || it->second.start > base || it->first - base < prefixes.size() ||
+            if (it == mappings.end() || it->second.start > base || it->first - base < bytes.size() ||
                 (it->second.flags & 3) != 1)
                 return true;
             // Invalidate the victim first in case the backend reads only a prefix.
             tag = UINT64_MAX;
-            if (uc_mem_read(uc, base, prefixes.data(), prefixes.size()) != UC_ERR_OK) return true;
-            for (auto& byte : prefixes) byte = (byte & 0xfe) == 0xc4;
+            if (uc_mem_read(uc, base, bytes.data(), bytes.size()) != UC_ERR_OK) return true;
             tag = base;
         }
-        return prefixes[pc - base];
+        return (bytes[pc - base] & 0xfe) == 0xc4;
     }
 
     void record(uint64_t address, uint64_t size, unsigned flags) {
-        invalidate_prefixes();
+        invalidate_text();
         mappings.emplace(address + size, Mapping{address, flags});
     }
 
@@ -87,7 +94,7 @@ public:
     }
 
     void protect_data(uc_engine* uc, uint64_t address, uint64_t size, unsigned flags) {
-        invalidate_prefixes();
+        invalidate_text();
         constexpr uint64_t page = 16 * 1024;
         auto data = [](unsigned f) { return f == 4 || f == 6; };
         if (!data(flags) || !size || size > UINT64_MAX - address || (address | size) % page)
@@ -136,6 +143,14 @@ public:
     // Fetch instruction bytes from executable mappings, including execute-only
     // guest text. Data operands still go through read() and write().
     CopyResult fetch(uint64_t address, std::span<uint8_t> bytes) {
+        // The tag certifies execute permission for the entire page. Keep
+        // cross-page instructions on the checked path for both mappings.
+        const auto offset = address % page_size;
+        const auto slot = (address / page_size) % slots;
+        if (bytes.size() <= page_size - offset && text_bases[slot] == address - offset) {
+            std::copy_n(text_pages[slot].data() + offset, bytes.size(), bytes.data());
+            return CopyResult::ok;
+        }
         auto result = validate(address, bytes.size(), 1);
         if (result == CopyResult::ok) engine.read(address, bytes);
         return result;
@@ -323,7 +338,7 @@ public:
 
     void write(uint64_t address, std::span<const uint8_t> bytes) override {
         if (bytes.empty()) return;
-        checked.invalidate_prefixes();
+        checked.invalidate_write(address, bytes.size());
         check(uc_mem_write(engine.get(), address, bytes.data(), bytes.size()));
     }
 
@@ -396,7 +411,8 @@ public:
             instruction_pc = UINT64_MAX;
             result = uc_emu_start(engine.get(), resume, UINT64_MAX, 0, 0);
             if (result != UC_ERR_INSN_INVALID || reason != Reason::stopped) break;
-            auto pc = state().rip;
+            uint64_t pc{};
+            check(uc_reg_read(engine.get(), UC_X86_REG_RIP, &pc));
             // Some invalid translations never reach UC_HOOK_CODE. Charge
             // exactly one instruction and honor the same stop precedence.
             if (pc == checkpoint && checkpoint) { result = UC_ERR_OK; break; }

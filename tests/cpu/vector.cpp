@@ -464,6 +464,32 @@ void prefix_collisions() {
     execute(first + 64, 7);
 }
 
+void rewritten_operand(bool crosses_page) {
+    auto cpu = unicorn();
+    cpu->map(code, page, 1);
+    cpu->map(data, page, 5);
+    cpu->map(source, page, 6);
+    const auto body = crosses_page ? data - 7 : code + 64;
+    cpu->write(code, std::array<uint8_t, 4>{0x48, 0x89, 0xf8, 0xcc});
+    cpu->write(body, std::array<uint8_t, 9>{
+        0xf3, 0x0f, 0x10, 0x0a, // movss (%rdx), %xmm1
+        0xc5, 0xfa, 0x5e, 0xc8, // vdivss %xmm0,%xmm0,%xmm1
+        0xcc,
+    });
+    check(run(*cpu, cpu->create({.rip = code}), 2).reason == Reason::service, "prime text page");
+    // Patch only the ModRM, leaving the cached prefix unchanged. In the
+    // split case this byte is the first byte of the next mapping.
+    cpu->write(body + 7, std::array<uint8_t, 1>{0xc9});
+    for (float divisor : {2.0f, 4.0f}) {
+        check(cpu->memory().write(source, std::bit_cast<std::array<uint8_t, 4>>(divisor)) == CopyResult::ok,
+              "update divisor");
+        const auto id = cpu->create({.rip = body, .rdx = source});
+        cpu->set_scalar_result(id, 16.0f);
+        check(run(*cpu, id, 3).reason == Reason::service &&
+              cpu->scalar_args(id) == std::array{16.0f, 16.0f / divisor}, "stale VEX operand");
+    }
+}
+
 void unsupported() {
     auto invalid = [](std::initializer_list<uint8_t> bytes) {
         auto cpu = program(bytes);
@@ -501,6 +527,8 @@ int main() try {
     rewritten_prefix(false);
     rewritten_prefix(true);
     prefix_collisions();
+    rewritten_operand(false);
+    rewritten_operand(true);
     unsupported();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
