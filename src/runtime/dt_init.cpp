@@ -328,6 +328,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     services::SaveMount saves;
     std::optional<uint64_t> cpu_physical;
     auto lookup = main.launch_calls.begin();
+    auto frame_site = main.frame_calls.begin();
     auto sample = main.sample_upload.begin();
     uint64_t sample_address{}, sample_size{};
     unsigned sample_index{};
@@ -347,6 +348,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     auto site = main.calls.begin();
     for (;;) {
         std::optional<PlatformCall> next;
+        bool frame_step = false;
         bool decoded_step = false, texture = false, shader_step = false, launch_step = false, sampler_step = false, sample_step = false;
         if (site == main.calls.end()) {
             if (!main.continuation) break;
@@ -570,9 +572,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (main.gain && ret == main.gain->return_pc && event.exit.state.rsp == main.gain->rsp &&
                        stack_word(engine, main.gain->rsp + 64) == main.gain->source) {
                 next = *main.gain;
-            } else if (main.frame_clock && system_status.splash_hidden() &&
-                       ret == main.frame_clock->return_pc && event.exit.state.rsp == main.frame_clock->rsp) {
-                next = *main.frame_clock;
+            } else if (frame_site != main.frame_calls.end() &&
+                       matches_frame_call(*frame_site, ret, event.exit.state.rsp, main.launch_calls.begin(), lookup)) {
+                frame_step = true;
+                next = *frame_site;
             } else if (lookup != main.launch_calls.end() && ret == lookup->return_pc) {
                 // The ordered parent state copies follow this clear. No
                 // worker may still be outstanding when that sequence starts.
@@ -623,6 +626,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return pad.open(args.rdi, args.rsi, args.rdx, args.rcx);
             })) return event;
             returned_pad = static_cast<uint32_t>(event.exit.state.rax);
+            break;
+        case Service::pad_read:
+            if (!run(services::pad_read_binding, [&](const auto& args) {
+                if (!returned_pad || args.rdi != *returned_pad || args.rsi != call.output || args.rdx != call.length)
+                    throw std::runtime_error("invalid_platform_call");
+                // No keyboard sample yet. The session pad starts neutral.
+                return pad.read(engine.memory(), args.rdi, args.rsi, args.rdx);
+            })) return event;
             break;
         case Service::pad_light_bar:
             if (!run(services::pad_set_light_bar_binding, [&](const auto& args) {
@@ -1267,6 +1278,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return system_status.language(engine.memory(), args.rdi, args.rsi);
             })) return event;
             break;
+        case Service::dialog_update:
+            if (!frame_step || !run(services::save_dialog_update_binding, [&](const auto&) {
+                return dialogs.update_save_dialog();
+            })) return event;
+            break;
         case Service::hide_splash:
             if (!launch_step || !run(services::hide_splash_binding, [&](const auto&) {
                 return system_status.hide_splash();
@@ -1376,6 +1392,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             ++platform_calls;
         } else {
+            if (frame_step && ++frame_site == main.frame_calls.end()) frame_site = main.frame_calls.begin();
             finish_continuation(next, launch_step, lookup, platform_calls, continued_calls);
             // Only the pinned launch call after the parent's checked RET qualifies.
             if (launch_step && call.service == Service::bulk_zero && active_fs == caller.fs &&

@@ -205,6 +205,10 @@ inline constexpr std::array adapters{
             user_trap + 144, services::hide_splash_binding},
     Adapter{Through::launch, "libkernel", services::counter_nid,
             user_trap + 146, services::counter_binding},
+    Adapter{Through::launch, "libScePad", services::pad_read_nid,
+            user_trap + 150, services::pad_read_binding},
+    Adapter{Through::launch, "libSceSaveDataDialog.native", services::save_dialog_update_nid,
+            user_trap + 152, services::save_dialog_update_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

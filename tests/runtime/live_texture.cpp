@@ -647,6 +647,27 @@ void nested_gain() {
     check(!mixed(), "accepted sampler caller at nested mixer site");
 }
 
+void frame_call_order() {
+    constexpr PlatformCall clock{Service::counter_read, 0x1004, 0x5000, frame - 8, 0};
+    constexpr PlatformCall pad{Service::pad_read, 0x1006, 0x6000, frame - 56, 0x20000, 0, 1};
+    constexpr std::array launch{
+        PlatformCall{Service::hide_splash, 0x1002, 0x4000, frame - 8, 0},
+        PlatformCall{Service::counter_read, clock.trap_pc, 0x4005, clock.rsp, 0},
+        PlatformCall{Service::copy, 0x1008, 0x7000, frame - 72, frame}};
+    auto lookup = launch.begin();
+    unsigned platform{}, libc{};
+    auto accepts = [&](const PlatformCall& call) {
+        return matches_frame_call(call, call.return_pc, call.rsp, launch.begin(), lookup);
+    };
+    finish_continuation(*lookup, true, lookup, platform, libc);
+    check(!accepts(clock) && !accepts(pad), "frame calls before first clock returned");
+    finish_continuation(*lookup, true, lookup, platform, libc);
+    check(accepts(clock) && accepts(pad) && lookup != launch.end(), "frame calls blocked after first clock");
+    check(!matches_frame_call(pad, pad.return_pc, pad.rsp + 16, launch.begin(), lookup) &&
+          !matches_frame_call(clock, launch[1].return_pc, clock.rsp, launch.begin(), lookup),
+          "wrong frame call site");
+}
+
 void voice_return_counts() {
     constexpr PlatformCall pitch{Service::sampler_pitch, 0x1000, 0x2000, frame - 136, frame - 104, 0x104d};
     constexpr PlatformCall master{Service::voice_control, 0x1000, 0x3000, frame - 104, frame - 72, 0x4001};
@@ -665,6 +686,12 @@ void voice_return_counts() {
     returned(launch.front()); // Same service, now selected by the libc continuation.
     check(result.continued_platform_calls == 3 && result.continued_libc_calls == 1 && lookup == launch.end(),
           "launch and libc returns not counted separately");
+    returned(PlatformCall{Service::counter_read, 0x1004, 0x5000, frame - 8, 0});
+    returned(PlatformCall{Service::pad_read, 0x1006, 0x6000, frame - 56, 0x20000, 0, 1});
+    returned(PlatformCall{Service::pad_info, 0x1008, 0x6010, frame - 56, 0x20000 - 28});
+    returned(PlatformCall{Service::dialog_update, 0x1010, 0x6020, frame - 8, 0});
+    check(result.continued_platform_calls == 7 && result.continued_libc_calls == 1 && lookup == launch.end(),
+          "clock and pad samples changed the ordered launch sequence");
 }
 
 void continuation() {
@@ -1098,6 +1125,7 @@ int main(int argc, char** argv) try {
     layout();
     mapping();
     libc_calls();
+    frame_call_order();
     voice_return_counts();
     repeated_lookup();
     for (const auto& site : state_copy_sites(0x800000, frame)) state_copy(site);
