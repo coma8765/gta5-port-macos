@@ -110,15 +110,18 @@ public:
     // sceSaveDataUmount2(uint32_t, const SaveDataMountPoint*).
     // Export.cpp:622-630,2279-2295,2335-2348. Even a zero-filled mount
     // point is a terminated string with no matching slot.
-    static uint32_t unmount(cpu::GuestMemory& memory, uint64_t mode, uint64_t point, bool initialized) {
+    uint32_t unmount(cpu::GuestMemory& memory, uint64_t mode, uint64_t point, bool initialized) {
         if (!initialized) throw std::runtime_error("save_data_not_initialized");
         if (mode) throw std::runtime_error("unsupported_save_unmount");
         std::array<uint8_t, 16> bytes{};
         if (!point || memory.read(point, bytes) != cpu::CopyResult::ok)
             throw std::runtime_error("save_point_unreadable");
-        for (auto byte : bytes)
-            if (!byte) return not_mounted;
-        throw std::runtime_error("unsupported_save_point");
+        const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        const auto end = text.find('\0');
+        if (end == text.npos) throw std::runtime_error("unsupported_save_point");
+        if (!active() || text.substr(0, end) != MountResult{}.point) return not_mounted;
+        mounted = {};
+        return 0;
     }
 };
 }

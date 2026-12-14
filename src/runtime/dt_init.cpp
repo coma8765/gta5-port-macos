@@ -915,9 +915,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::save_unmount_binding, [&](const auto& args) {
                 if (!save_point || args.rsi != call.output || args.rsi != save_point)
                     throw std::runtime_error("invalid_platform_call");
-                return services::SaveMount::unmount(engine.memory(), args.rdi, args.rsi, save_data_initialized());
+                return saves.unmount(engine.memory(), args.rdi, args.rsi, save_data_initialized());
             })) return event;
-            save_point = formatted_address = 0;
+            // A mismatched point leaves the live slot available for retry.
+            if (!saves.active()) save_point = formatted_address = 0;
             break;
         case Service::uds_initialize:
             if (!run(services::uds_initialize_binding, [&](const auto& args) {
