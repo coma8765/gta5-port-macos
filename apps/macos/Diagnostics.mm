@@ -65,6 +65,7 @@ BOOL expectedLaunchStop(NSDictionary *report, NSString *error, BOOL stopRequeste
 // Report only observed progress, even if the selected mode aimed further.
 static NSString *progress(NSDictionary *report) {
     if (![report[@"executed"] isEqual:@YES]) return nil;
+    if ([report[@"reason"] isEqual:@"texture_upload_mismatch"]) return @"Texture upload verification failed";
     if ([report[@"graphics_submission"] isEqual:@"decoded"] &&
         [report[@"graphics_source"] isEqual:@"live"]) return @"Guest graphics submission decoded";
     NSNumber *uploads = report[@"continued_texture_uploads"];

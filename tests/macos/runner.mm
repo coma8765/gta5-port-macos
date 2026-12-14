@@ -113,6 +113,12 @@ int main(int argc, char **argv) {
         NSString *partialUpload = diagnostics(restart, @"worker_exit_1", NO);
         if (![partialUpload hasPrefix:@"Texture uploaded and source pixels released"] ||
             ![partialUpload containsString:@"continued_texture_uploads  0"]) return 1;
+        NSMutableDictionary *mismatch = restart.mutableCopy;
+        mismatch[@"reason"] = @"texture_upload_mismatch";
+        NSString *failure = diagnostics(mismatch, @"worker_exit_1", NO);
+        if (expectedLaunchStop(mismatch, @"worker_exit_1", NO) ||
+            ![failure hasPrefix:@"Texture upload verification failed"] ||
+            ![failure containsString:@"reason  texture_upload_mismatch"]) return 1;
         restart[@"continued_texture_uploads"] = @2;
         NSString *uploads = diagnostics(restart, @"worker_exit_1", NO);
         if (![uploads hasPrefix:@"Additional texture uploads confirmed · 2"] ||
