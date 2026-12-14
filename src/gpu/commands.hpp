@@ -3,6 +3,7 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <variant>
 #include <vector>
 
 namespace ps5::gpu {
@@ -55,14 +56,33 @@ struct CommandEvent {
     Word require(Word absolute) const;
 };
 
+// Owned synchronization events for the two observed AGC scratch sequences.
+// value is the event code or label data. mask holds cache or comparison bits.
+enum class SyncOp {
+    event_write, nop, write_data, release_mem, wait_begin, wait_reg_mem,
+    wait_end, acquire_range, acquire_global
+};
+struct SyncEvent {
+    SyncOp kind;
+    std::size_t offset;
+    Address address{};
+    std::size_t bytes{};
+    Word value{};
+    Word mask{};
+    Word action{}; // RELEASE_MEM event and index
+};
+using OrderedEvent = std::variant<CommandEvent, SyncEvent>;
+
 // One instance per ordered queue. Accept only writes in the consumer's
 // supported layout when a filter is supplied. Failed reductions commit nothing.
 class CommandReducer {
     bool (*allowed)(Word);
     std::shared_ptr<const RegisterFile> state;
+    std::vector<CommandEvent> reduce_impl(Submission, Address, std::vector<OrderedEvent>*);
 public:
     explicit CommandReducer(bool (*filter)(Word) = nullptr) : allowed(filter) {}
     std::vector<CommandEvent> reduce(Submission input);
+    std::vector<OrderedEvent> reduce_ordered(Submission input, Address commands);
     void reset() { state.reset(); }
 };
 
