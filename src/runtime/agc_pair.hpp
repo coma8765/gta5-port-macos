@@ -36,6 +36,15 @@ struct PostDrawContext {
     uint64_t sp{}, resume{}, state{};
     uint32_t selector{0x20};
 
+    // The restore reuses the triangle state, but enters through a
+    // different return. It never starts a fresh register list.
+    bool restores(const PostDrawContext& lines, const PostDrawContext& triangles) const {
+        return sp && sp == lines.sp && sp == triangles.sp && selector == 0x20 &&
+               triangles.selector == selector && lines.selector == 0x28 &&
+               state && state == triangles.state && state != lines.state &&
+               resume && resume != triangles.resume && resume != lines.resume;
+    }
+
     bool matches(uint64_t frame, uint64_t caller, uint64_t owner, uint64_t dcb, auto word) const {
         if (selector != 0x20 && selector != 0x28) return false;
         const uint64_t slot = 0x948 + selector * 32 + 8;

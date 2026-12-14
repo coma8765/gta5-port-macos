@@ -10,7 +10,8 @@ struct NestedSurface {
 };
 
 inline bool valid_surface_frame(uint64_t sp, uint64_t dcb, uint64_t pass,
-                                const NestedSurface& nested, auto word, uint64_t owner = 0, uint64_t target = 0) {
+                                const NestedSurface& nested, auto word, uint64_t owner = 0, uint64_t target = 0,
+                                uint64_t slot = 0x690) {
     if (bool(owner) != bool(target) || sp > UINT64_MAX - 0x198 || word(sp + 0xd8) != sp + 0xf8 || word(sp + 0xe8) != dcb)
         return false;
     // The nested caller passes the target directly in two frames. It
@@ -24,11 +25,12 @@ inline bool valid_surface_frame(uint64_t sp, uint64_t dcb, uint64_t pass,
     }
     const auto state = word(sp + 0x148);
     if (owner) {
-        // This pass selects the next target, after the nested surface.
-        return owner == state && owner <= UINT64_MAX - 0x697 && sp <= UINT64_MAX - 0x1e8 &&
+        // Each post-draw target has its own storage slot and return.
+        return (slot == 0x690 || slot == 0x698) && owner == state &&
+               owner <= UINT64_MAX - slot - 7 && sp <= UINT64_MAX - 0x1e8 &&
                pass && word(sp + 0x100) == pass && word(sp + 0xf8) == sp + 0x168 &&
                word(sp + 0x150) == owner && word(sp + 0x168) == sp + 0x1e8 &&
-               word(owner + 0x690) == target && word(sp + 0xf0) == target;
+               word(owner + slot) == target && word(sp + 0xf0) == target;
     }
     return word(sp + 0xf8) == sp + 0x168 && pass && word(sp + 0x100) == pass &&
            state && state <= UINT64_MAX - 0x687 && word(state + 0x680) == word(sp + 0xf0);

@@ -122,6 +122,24 @@ inline void test_agc_topology() {
     store(dcb + 0x41c, 4u);
 
     store(sp + 0x1b0, bias + 0x1c839);
+    // No intervening draw: the restore selects the first state again
+    // through a distinct return site on the same stack.
+    auto restore = post;
+    restore.resume = bias + 0x2623a1;
+    store(sp + 0x1c0, restore.state);
+    store(sp + 0x1f4, restore.selector);
+    store(sp + 0x210, restore.resume);
+    if (!selected(restore) || selected(second) || after())
+        throw std::runtime_error("restored triangle state rejected");
+    for (auto key : {sp + 0x1b0, sp + 0x1c0, sp + 0x1d4, sp + 0x1f4,
+                     sp + 0x210, state + 0xd48, state + 0xd50, dcb + 0x41c}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(key, byte);
+        store(key, uint8_t(byte[0] ^ 1));
+        if (selected(restore)) throw std::runtime_error("changed triangle restore accepted");
+        engine->write(key, byte);
+    }
+
     // The nested selector returns to the shorter target-setting frame.
     constexpr runtime::NestedSurface surface{sp + 0x110, bias + 0x261d85, bias + 0x262322,
                                               0x200000, state};
