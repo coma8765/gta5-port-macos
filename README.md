@@ -149,7 +149,7 @@ build/ps5_live "$SOURCE" --execute-user-service
 Preparation checks the source digest, provider set, entry instructions, mappings,
 relocation bytes, TLS and call traps without dispatch. All execution modes run
 generated CPU qualification before starting the guest. Run each without concurrent
-builds or tests. Ctrl-C cancels the attempt. The guest has five seconds and at
+builds or tests. Ctrl-C cancels the attempt. Each guest execution slice has five seconds and at
 most 16 dispatches for the early stops or 65,536 for constructor or main execution. Exit 0 requires successful preparation or the verified
 boundary for the selected mode. Exit 1 indicates a failed check or earlier stop and 2 means
 invalid arguments. Qualification goes to stderr and the local JSON report to
@@ -284,7 +284,11 @@ Select `--execute-texture-upload` to follow the guest into the graphics
 callback. It maps the texture, checks the 832-pixel pitch and compares
 each uploaded row and its padding before the source pixels are freed.
 Automatic launch checks the same rows while the allocation is live, then
-allows the guest to free it and continue. Reports can contain guest register
+allows the guest to free it and continue. Only automatic launch can start a new
+slice after the verified release returns to the caller. It keeps the same guest
+session and discards unused time and dispatches. At most eight slices can run,
+including the initial one. A timeout or failed check ends the attempt.
+Reports include `execution_slices` and cumulative `dispatch_count` and can contain guest register
 values. Keep them outside the repository. Automatic launch uses the existing
 4,096-instruction quantum after UDS registration and 16,384 after the first
 resource allocation when only one context is runnable. Diagnostic profiles keep their original schedules.

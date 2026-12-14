@@ -119,9 +119,11 @@ int main(int argc, char **argv) {
         if (expectedLaunchStop(mismatch, @"worker_exit_1", NO) ||
             ![failure hasPrefix:@"Texture upload verification failed"] ||
             ![failure containsString:@"reason  texture_upload_mismatch"]) return 1;
+        restart[@"execution_slices"] = @4;
         restart[@"continued_texture_uploads"] = @2;
         NSString *uploads = diagnostics(restart, @"worker_exit_1", NO);
         if (![uploads hasPrefix:@"Additional texture uploads confirmed · 2"] ||
+            ![uploads containsString:@"execution_slices  4"] ||
             ![uploads containsString:@"continued_texture_calls  37"] ||
             ![uploads containsString:@"continued_texture_rows  24"] ||
             ![uploads containsString:@"continued_texture_uploads  2"] ||

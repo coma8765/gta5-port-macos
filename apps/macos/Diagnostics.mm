@@ -140,7 +140,7 @@ NSString *diagnostics(NSDictionary *report, NSString *error, BOOL stopRequested)
                             @"reverb_handle", @"mastering_handle", @"play_events", @"thread_status",
                             @"video_buffers_registered", @"agc_initialized", @"uds_registered", @"save_dialog_loaded", @"save_data_initialized", @"common_initialized", @"save_dialog_initialized",
                             @"verified_prefixes", @"prefix_dispatches",
-                            @"dispatch_count", @"elapsed_us",
+                            @"execution_slices", @"dispatch_count", @"elapsed_us",
                             @"relative", @"eager", @"plt", @"deferred", @"source_unchanged"]) {
         id value = report[key];
         if (!value || value == NSNull.null) continue;
