@@ -76,13 +76,15 @@ inline void test_agc_prim() {
                                      0x2ce, 7, 0x25c, 9};
     using Context = std::array<uint32_t, 6>;
     using Primitive = std::array<uint32_t, 8>;
-    auto exercise = [&](uint32_t output) {
+    auto exercise = [&](uint32_t output, uint32_t topology = 4) {
+        auto request = args;
+        request.r8 = topology;
         put(gs + 328, specials);
         put(cx - 4, Context{8, 0, 0, 0, 0, 9});
         put(uc - 4, Primitive{6, 0, 0, 0, 0, 0, 0, 7});
-        if (runtime::agc_prim(*engine, args) ||
+        if (runtime::agc_prim(*engine, request) ||
             get(cx - 4, Context{}) != Context{8, 0x2d5, specials[3], 0x29b, output, 9} ||
-            get(uc - 4, Primitive{}) != Primitive{6, 0x25b, 0x100, specials[10], 9, 0x242, 4, 7})
+            get(uc - 4, Primitive{}) != Primitive{6, 0x25b, 0x100, specials[10], 9, 0x242, topology, 7})
             throw std::runtime_error("incorrect AGC primitive output");
     };
     auto reject = [&](cpu::Registers input) {
@@ -97,12 +99,14 @@ inline void test_agc_prim() {
         }
         throw std::runtime_error("invalid AGC primitive accepted");
     };
+    exercise(1, 2);
     exercise(2); // No GS bit. The output type follows the triangle list.
     specials[3] |= 0x20;
     put(gs + 328, specials);
     reject(args); // The GS bit requires the output register.
     specials[8] = 0x29b;
     specials[10] = 0x262;
+    exercise(7, 2);
     exercise(7);
     reject({.rdi = cx, .rsi = uc, .rdx = gs, .rcx = gs, .r8 = 4});
     reject({.rdi = cx, .rsi = uc, .rcx = gs, .r8 = 7});

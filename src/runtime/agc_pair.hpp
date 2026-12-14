@@ -34,14 +34,16 @@ public:
 
 struct PostDrawContext {
     uint64_t sp{}, resume{}, state{};
+    uint32_t selector{0x20};
 
     bool matches(uint64_t frame, uint64_t caller, uint64_t owner, uint64_t dcb, auto word) const {
-        constexpr uint64_t slot = 0x948 + 0x20 * 32 + 8;
+        if (selector != 0x20 && selector != 0x28) return false;
+        const uint64_t slot = 0x948 + selector * 32 + 8;
         return sp && sp == frame && sp <= UINT64_MAX - 0x1d8 && caller && resume && dcb &&
                owner && owner <= UINT64_MAX - slot - 7 && state && state <= UINT64_MAX - 19 &&
                word(sp + 0x68) == sp + 0xb8 && word(sp + 0x90) == dcb &&
                word(sp + 0xa0) == state && word(sp + 0xb8) == sp + 0xe8 &&
-               word(sp + 0xc0) == caller && uint32_t(word(sp + 0xd4)) == 0x20 &&
+               word(sp + 0xc0) == caller && uint32_t(word(sp + 0xd4)) == selector &&
                word(sp + 0xd8) == owner && word(sp + 0xe8) == sp + 0x158 &&
                word(sp + 0xf0) == resume && word(sp + 0x138) == owner &&
                word(sp + 0x158) == sp + 0x1d8 && word(owner + slot) == state;

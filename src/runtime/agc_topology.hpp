@@ -23,7 +23,8 @@ inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint6
         std::array<uint64_t, 2> words{};
         return read(sp + offset, words) && words[0] == sp + parent && words[1] == bias + resume;
     };
-    if (!frame(0x1a8, 0x1d8, 0x1c839) || !frame(0x1d8, 0x208, 0x26165a)) return false;
+    const bool lines = post && post->selector == 0x28;
+    if (!frame(0x1a8, 0x1d8, lines ? 0x1c826 : 0x1c839) || !frame(0x1d8, 0x208, 0x26165a)) return false;
     if (nested) {
         uint64_t target{}, selected{};
         if (!surface || nested->sp != sp + 0x120 || surface->sp != sp + 0x110 ||
@@ -35,19 +36,25 @@ inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint6
             !frame(0x238, 0x2a8, surface->parent_resume - bias)) return false;
     } else if (post) {
         uint64_t selected{}, saved{}, parent{};
-        if (!owner || owner > UINT64_MAX - 0xd57 || sp > UINT64_MAX - 0x2f8 ||
-            post->sp != sp + 0x120 || !post->state || post->resume != bias + 0x262334 ||
-            !frame(0x208, 0x278, 0x262334) || !read(sp + 0x278, parent) || parent != sp + 0x2f8 ||
-            !read(owner + 0xd50, selected) || selected != post->state ||
-            !read(sp + 0x1c0, saved) || saved != selected) return false;
+        if (post->selector != 0x20 && post->selector != 0x28) return false;
+        const uint64_t slot = 0x948 + post->selector * 32 + 8;
+        const uint64_t resume = post->selector == 0x20 ? 0x262334 : 0x262381;
+        if (!owner || owner > UINT64_MAX - slot - 7 || sp > UINT64_MAX - 0x2f8 ||
+            post->sp != sp + 0x120 || !post->state || post->resume != bias + resume ||
+            !frame(0x208, 0x278, resume) || !read(sp + 0x278, parent) || parent != sp + 0x2f8 ||
+            !read(owner + slot, selected) || selected != post->state ||
+            !read(sp + 0x1c0, saved)) return false;
+        // This helper reuses the high dword for the selected mode. The
+        // full pointer is still checked in the live owner's state slot.
+        if (lines ? (selected > UINT32_MAX || saved != (selected | (1ull << 32))) :
+                    saved != selected) return false;
     } else if (!frame(0x208, 0x278, 0x2621e1)) {
         // The second bind is qualified only for the path that skipped the optional draw.
         uint64_t input{};
         if (!frame(0x208, 0x278, 0x2622b2) || !read(sp + 0x288, input) || input) return false;
     }
-    // Each caller uses its own selector slot. Selector zero chooses
-    // topology four, which the guest stores before writing the UC pair.
-    const uint32_t expected = nested ? 0x25 : post ? 0x20 : 0x26;
+    // The streamed pass selects line lists. Earlier callers select triangles.
+    const uint32_t expected = nested ? 0x25 : post ? post->selector : 0x26;
     const uint64_t selector_offset = 0x948 + expected * 32;
     uint64_t saved_dcb{}, state{}, outer_state{};
     uint32_t index{}, selector{}, saved_selector{}, topology{};
@@ -56,9 +63,9 @@ inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint6
            read(sp + 0x1f8, state) && state && state <= UINT64_MAX - selector_offset - 3 &&
            (!nested || state == surface->storage) && (!post || state == owner) &&
            read(sp + (nested ? 0x228 : 0x258), outer_state) && outer_state == state &&
-           read(state + selector_offset, selector) && selector == 0 &&
+           read(state + selector_offset, selector) && selector == (lines ? 1u : 0u) &&
            read(sp + 0x1d4, saved_selector) && saved_selector == selector &&
-           read(dcb + 0x41c, topology) && topology == 4;
+           read(dcb + 0x41c, topology) && topology == (lines ? 2u : 4u);
 }
 
 inline bool valid_target_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t bias,

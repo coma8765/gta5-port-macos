@@ -455,6 +455,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     bool wide_pixel{};
     uint32_t direct_offset{};
     const MainCall::SurfacePass* surface_pass{};
+    const MainCall::SurfacePass* next_pass{};
+    auto active_context = [&]() -> const PostDrawContext* {
+        if (surface_pass == &main.post_pass) return &main.post_draw;
+        if (surface_pass == &main.stream_pass) return &main.after_stream;
+        return nullptr;
+    };
     // A primitive bind spans four verified returns. Select its caller
     // once, since the second service runs at a different stack depth.
     const std::vector<PlatformCall>* prim_group{};
@@ -472,9 +478,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (group == &main.nested_topology)
             return !surface_pass && valid_topology(engine, sp, command_buffer, main.topology_bias,
                                                     &main.nested_context, &main.nested_surface);
-        if (surface_pass == &main.post_pass)
+        if (active_context())
             return valid_topology(engine, sp, command_buffer, main.topology_bias, nullptr, nullptr,
-                                  &main.post_draw, main.nested_surface.storage);
+                                  active_context(), main.nested_surface.storage);
         return surface_pass && stack_word(engine, sp + 0x210) == surface_pass->state_return &&
                valid_topology(engine, sp, command_buffer, main.topology_bias);
     };
@@ -767,7 +773,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                        lookup == main.launch_calls.end() && (prim_index || ret == main.prim_update.front().return_pc)) {
                 if (!prim_index) prim_group = select_primitive_group(main, event.exit.state.rsp);
                 if (!prim_group) return event;
-                const auto& op = (*prim_group)[prim_index];
+                auto op = (*prim_group)[prim_index];
+                if (surface_pass == &main.stream_pass && prim_group == &main.topology_update && op.callers) {
+                    auto& caller = *op.callers;
+                    (op.service == Service::prim ? caller.resume : caller.parent_resume) =
+                        main.topology_bias + 0x1c826;
+                }
                 const auto sp = prim_group->front().rsp;
                 if (ret != op.return_pc || event.exit.state.rsp != op.rsp || !op.callers ||
                     !op.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
@@ -778,8 +789,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                            stack_word(engine, sp + 0x200) != main.context_return ||
                            stack_word(engine, sp + 0x1d0) != command_buffer)
                     return event;
-                if (surface_pass == &main.post_pass && prim_group == &main.prim_update &&
-                    !main.post_draw.matches(sp + 0x140, main.context_return, main.nested_surface.storage,
+                if (active_context() && prim_group == &main.prim_update &&
+                    !active_context()->matches(sp + 0x140, main.context_return, main.nested_surface.storage,
                         command_buffer, [&](uint64_t a) { return stack_word(engine, a); })) return event;
                 if (prim_group == &main.nested_prim &&
                     (surface_pass || sp > UINT64_MAX - 0x140 ||
@@ -797,8 +808,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto group = PixelRebind::group_start(rebind_site);
                 const auto sp = main.rebind_calls[group].rsp;
                 const auto pixel = main.rebind_calls[group].source;
-                if (surface_pass == &main.post_pass &&
-                    !main.post_draw.matches(sp + 0x110, main.context_return, main.nested_surface.storage,
+                if (active_context() &&
+                    !active_context()->matches(sp + 0x110, main.context_return, main.nested_surface.storage,
                         command_buffer, [&](uint64_t a) { return stack_word(engine, a); })) return event;
                 if (group && (surface_pass || sp > UINT64_MAX - 0x110 ||
                     !main.nested_context.matches(sp + 0x110, main.nested_surface, command_buffer,
@@ -826,10 +837,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     callback->callers->parent_resume == main.surface_passes.front().surface_return &&
                     (callback->service == Service::event_write ||
                      (callback->service == Service::acquire && !callback->source))) {
-                    if (!surface_pass) return event;
+                    if (!surface_pass || !surface_pass->surface_return) return event;
                     next = *callback;
                     next->callers->parent_resume = surface_pass->surface_return;
                 } else next = *callback;
+                if (surface_pass == &main.stream_pass && next->callers &&
+                    (next->service == Service::uc_copy || next->service == Service::uc_add) &&
+                    topology_group(next->rsp) == &main.topology_update)
+                    next->callers->parent_resume = main.topology_bias + 0x1c826;
             } else if (auto gain = std::ranges::find(main.update_gains, event.exit.state.rsp, &PlatformCall::rsp);
                        gain != main.update_gains.end() && joined_workers == parked.size() &&
                        update_active && lookup == main.launch_calls.end() &&
@@ -1711,6 +1726,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     return agc_draw_auto(engine, args, vertex_cursor,
                                          streamed ? DrawSource::streamed : DrawSource::initial);
                 })) return event;
+            next_pass = streamed ? &main.stream_pass : &main.post_pass;
             context.drawn = config.drawn = shader_list.drawn = true;
             vertex_entry = vertex_cursor = 0;
             drawn_vertices = streamed ? streamed_vertices : staged_vertices;
@@ -1885,14 +1901,17 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if ((!frame_step && !rebind_step && !prim_step) || !run(prim ? prim_binding : interpolant_binding, [&](const auto& args) {
                 const auto shader = primitive_bind.select(engine.memory(), shaders, call.source);
                 const bool pixel = !prim && call.length;
+                const bool lines = surface_pass == &main.stream_pass;
+                const uint64_t topology = lines ? 2 : 4;
                 if (prim_step && (call.output != command_buffer ||
-                    (!prim && (args.rcx != shader || args.r8 != args.rdx || args.r9 != 4)) ||
-                    stack_word(engine, command_buffer + 0x418) != (4ull << 32)))
+                    (prim ? args.r8 != topology : (args.rcx != shader || args.r8 != args.rdx || args.r9 != topology)) ||
+                    (lines && uint32_t(stack_word(engine, main.after_stream.state + 16)) != topology) ||
+                    stack_word(engine, command_buffer + 0x418) != (topology << 32)))
                     throw std::runtime_error("invalid_update_topology");
                 if (!agc.initialized() || args.rbp != args.rsp + (pixel ? (prim_step ? 0x38 : 0x138) : (prim_step ? 0x168 : 0x148)))
                     throw std::runtime_error("invalid_primitive_shader");
                 if (prim) {
-                    if (args.rcx != shader || args.rdi != args.rsp + (prim_step ? 0x120 : 0x108) || args.rsi != args.rsp + 8)
+                    if ((!prim_step && args.r8 != 4) || args.rcx != shader || args.rdi != args.rsp + (prim_step ? 0x120 : 0x108) || args.rsi != args.rsp + 8)
                         throw std::runtime_error("invalid_primitive_outputs");
                     const auto result = agc_prim(engine, args);
                     if (prim_step) prim_pair = stack_word(engine, args.rdi + 8);
@@ -1930,15 +1949,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             const bool restart = (!frame_step && call.service == Service::cx_indirect) ||
                                  restart_shader || restart_config;
             const auto post_draw_owner = [&](uint64_t sp) {
-                return main.post_draw.matches(sp, main.context_return, main.nested_surface.storage,
+                const auto* profile = next_pass == &main.stream_pass ? &main.after_stream :
+                                      next_pass == &main.post_pass ? &main.post_draw : active_context();
+                return profile && profile->matches(sp, main.context_return, main.nested_surface.storage,
                     command_buffer, [&](uint64_t a) { return stack_word(engine, a); });
             };
             if (restart) {
                 const auto depth = restart_shader ? 0x110u : restart_config ? 0x140u : 0u;
                 if (!update_active || !call.callers || call.output != command_buffer ||
                     !call.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
-                    (depth ? surface_pass != &main.post_pass : surface_pass != nullptr) ||
-                    !main.post_pass.surface_return || main.post_pass.state_return != main.post_draw.resume ||
+                    (depth ? !active_context() : (!next_pass || surface_pass)) ||
                     !post_draw_owner(call.rsp + depth) || !valid_command_buffer(engine, command_buffer, command_base, 0))
                     throw std::runtime_error("invalid_context_restart");
             } else if (!frame_step && !rebind_step) {
@@ -1977,7 +1997,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                          !main.nested_context.matches(sp + 0x140, main.nested_surface, command_buffer,
                             [&](uint64_t a) { return stack_word(engine, a); })))
                         throw std::runtime_error("invalid_nested_config");
-                    if (surface_pass == &main.post_pass && !post_draw_owner(sp + 0x140))
+                    if (active_context() && !post_draw_owner(sp + 0x140))
                         throw std::runtime_error("invalid_post_draw_config");
                     const auto state = stack_word(engine, sp + 0x1e0);
                     if (call.output != 1 || stack_word(engine, sp + 0x1a8) != sp + 0x1f8 ||
@@ -1991,8 +2011,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         stack_word(engine, sp + 0xc0) != main.context_return)
                         throw std::runtime_error("invalid_pair_caller");
                     const auto state = stack_word(engine, sp + 0xa0);
-                    if (main.post_draw.resume && stack_word(engine, sp + 0xf0) == main.post_draw.resume) {
-                        if (surface_pass != &main.post_pass || !post_draw_owner(sp))
+                    if (active_context()) {
+                        if (surface_pass->state_return != active_context()->resume || !post_draw_owner(sp))
                             throw std::runtime_error("invalid_post_draw_state");
                     } else if (main.nested_context.sp && sp == main.nested_context.sp) {
                         if (surface_pass || !main.nested_context.matches(sp, main.nested_surface, command_buffer,
@@ -2261,8 +2281,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 update_voice = stack_word(engine, call.rsp + 24);
                 update_gain_sp = call.rsp;
             }
-            if (call.service == Service::cx_indirect && !frame_step)
-                surface_pass = &main.post_pass;
+            if (call.service == Service::cx_indirect && !frame_step) {
+                surface_pass = next_pass;
+                next_pass = nullptr;
+            }
             if (call.service == Service::uc_add && stream_cursor) {
                 vertex_entry = config.table + (config.count - 1) * 8;
                 vertex_cursor = stream_cursor;
