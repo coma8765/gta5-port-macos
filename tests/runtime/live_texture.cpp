@@ -400,7 +400,7 @@ void standalone_mapping() {
         return upload.dispatch(upload.layout(main, regs.rsp), *engine, heap, direct, 0, 0, exit,
                                call.return_pc, {}, std::chrono::steady_clock::time_point::max());
     };
-    cpu::Registers args{.rdi = 65536, .rsi = 65536, .rdx = 12, .rcx = frame - 168};
+    cpu::Registers args{.rdi = 65535, .rsi = 65536, .rdx = 12, .rcx = frame - 168};
     check(!select(site, args), "wrong mapping extent");
     args.rdi = 393216;
     auto allocate = select(site, args).value();
@@ -414,6 +414,10 @@ void standalone_mapping() {
                          engine->protect_data(address, data.size(), 6);
                      });
     upload.returned(*engine, map, 0, 0);
+    const auto& reg = *main.standalone->registration;
+    check(!select(reg.limit, {.rdi = reg.limit.output}), "standalone skipped owner");
+    upload.returned(*engine, select(reg.owner, {.rdi = reg.owner.output}).value(), 0, 0);
+    upload.returned(*engine, select(reg.limit, {.rdi = reg.limit.output}).value(), 0, 0);
     check(!upload.active() && direct.mapped(services::DirectMemory::base, args.rdi), "mapping lifetime");
 }
 

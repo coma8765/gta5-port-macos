@@ -341,7 +341,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 next = shader_upload.select(main.shader_upload, event.exit, ret);
             } else if (texture) {
                 sites = &upload.layout(main, event.exit.state.rsp);
-                if ((sites->registration || sites->mapping_only) ? last_allocation.has_value() :
+                if (sites->registration ? last_allocation.has_value() :
                     (!last_allocation || *last_allocation < main.continuation->temporary_begin)) return event;
                 next = upload.dispatch(*sites, engine, heap, direct_memory,
                                        last_allocation.value_or(0), allocation_size, event.exit, ret, cancel, deadline);

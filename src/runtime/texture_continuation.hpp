@@ -42,12 +42,13 @@ class TextureUpload {
             return exit.reason == cpu::Reason::service && exit.trap_pc == call.trap_pc &&
                    r.rip == call.trap_pc + 1 && ret == call.return_pc && r.rsp == call.rsp;
         };
-        if (sites.mapping_only) {
-            if (pixels || extent || (step == Step::allocate && r.rdi != sites.allocate.length)) return {};
-        } else if (sites.registration) {
+        if (sites.registration) {
             const auto& reg = *sites.registration;
-            if (pixels || extent || !reg.width || !reg.rows || reg.rows > services::Heap::capacity / reg.width ||
-                !heap.contains(reg.pixels, reg.width * reg.rows)) return {};
+            if (pixels || extent) return {};
+            if (reg.pixels) {
+                if (!reg.width || !reg.rows || reg.rows > services::Heap::capacity / reg.width ||
+                    !heap.contains(reg.pixels, reg.width * reg.rows)) return {};
+            } else if (reg.width || reg.rows) return {};
             pixels = reg.pixels;
             extent = reg.width * reg.rows;
         } else if (!extent || !heap.owns(pixels, extent)) return {};
@@ -173,11 +174,13 @@ public:
         case Step::label: step = Step::map; break;
         case Step::map:
             destination = word(engine, call.output);
-            if (pinned->mapping_only) *this = {};
-            else step = pinned->registration ? Step::owner : Step::clear;
+            step = pinned->registration ? Step::owner : Step::clear;
             break;
         case Step::owner: step = Step::limit; break;
-        case Step::limit: step = Step::clear; break;
+        case Step::limit:
+            if (bytes) step = Step::clear;
+            else *this = {};
+            break;
         case Step::clear: step = Step::copy; break;
         case Step::copy:
             width = call.length;

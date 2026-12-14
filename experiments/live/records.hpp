@@ -54,8 +54,12 @@ inline TextureSites texture_sites(uint64_t bias, uint64_t frame) {
 
 inline TextureSites standalone_sites(uint64_t bias, uint64_t frame) {
     auto sites = texture_sites(bias, frame + 112);
-    sites.allocate.length = sites.map.length = 6 * 65536;
-    sites.mapping_only = true;
+    const auto local = ((frame - 424) & ~uint64_t{31}) - 64;
+    sites.registration = TextureSites::Registration{
+        {Service::default_owner, user_trap + 82, bias + 0x30e14,
+         frame - 376, frame - 180, 0, 0, bias + 0x22ae0},
+        {Service::max_name_length, user_trap + 84, bias + 0x2f9b0,
+         local - 8, local + 28, 0, 0, bias + 0x22a60}, 0, 0, 0};
     return sites;
 }
 

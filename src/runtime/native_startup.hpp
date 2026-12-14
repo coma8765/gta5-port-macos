@@ -61,7 +61,6 @@ struct TextureSites {
         uint64_t pixels, width, rows;
     };
     std::optional<Registration> registration{};
-    bool mapping_only{};
 };
 struct LibcContinuation {
     uint64_t image_begin, image_end, stack_begin, stack_end, temporary_begin;
