@@ -9,10 +9,13 @@ struct RasterState {
     double x, y, width, height;
     Word left, top, scissor_width, scissor_height;
     bool source_over;
+    Word vertex_count = 3;
 };
 
 // Reject invalid encoder arguments even when called with a hand-built state.
 inline void validate_raster(const RasterState& r, Word width, Word height, std::size_t offset) {
+    if (r.vertex_count != 3 && r.vertex_count != 6)
+        throw Error{"unsupported_draw", offset};
     if (!width || !height || width > 16384 || height > 16384 ||
         !std::isfinite(r.x) || !std::isfinite(r.y) ||
         !std::isfinite(r.width) || !std::isfinite(r.height) ||
@@ -28,7 +31,7 @@ inline void validate_raster(const RasterState& r, Word width, Word height, std::
 // and VGT_PRIMITIVE_TYPE. Register offsets are absolute dword indices.
 // One viewport, one scissor, fixed depth range [0,1], triangle list, MRT0.
 inline RasterState resolve_raster(const CommandEvent& draw, Word width, Word height) {
-    if (draw.kind != CommandKind::draw || draw.count != 3)
+    if (draw.kind != CommandKind::draw || (draw.count != 3 && draw.count != 6))
         throw Error{"unsupported_draw", draw.offset};
     if (draw.require(0xc242) != 4) throw Error{"unsupported_topology", draw.offset};
 
@@ -57,7 +60,7 @@ inline RasterState resolve_raster(const CommandEvent& draw, Word width, Word hei
         throw Error{"unsupported_blend", draw.offset};
 
     RasterState result{ox - sx, oy + sy, 2 * sx, -2 * sy,
-                       left, top, right - left, bottom - top, enabled};
+                       left, top, right - left, bottom - top, enabled, draw.count};
     validate_raster(result, width, height, draw.offset);
     return result;
 }

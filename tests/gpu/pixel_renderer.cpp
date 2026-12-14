@@ -45,6 +45,37 @@ static int guest_triangle(std::span<const Word> pixel, const ImageView& texture,
     at(10, 1, {10,120,30,128});
     at(1, 10, {10,20,110,128});
 
+    // Both triangles use the same stage pair. Count and record data are
+    // runtime inputs, so changing either must preserve the cached pipeline.
+    auto six = state;
+    six.vertex_count = 6;
+    const auto rectangle = std::bit_cast<std::array<uint8_t, 96>>(std::array<float, 24>{
+        -1,1,0,0, 1,1,1,0, -1,-1,0,1,
+        1,1,1,0, 1,-1,1,1, -1,-1,0,1});
+    if (int rc = renderer.draw(pixel, texture, target, six, out, vertex, rectangle)) return rc;
+    check(renderer.translations() == 2 && renderer.pipelines() == 2, "count rebuilt the pipeline");
+    for (Word y = 0; y < 16; ++y)
+        for (Word x = 0; x < 16; ++x)
+            at(x, y, y < 8 ? (x < 8 ? Pixel{110,20,30,128} : Pixel{10,120,30,128})
+                           : (x < 8 ? Pixel{10,20,110,128} : Pixel{127,127,127,128}));
+    const auto full = out;
+    auto invalid = [&](Word count, std::span<const Word> program, std::span<const uint8_t> data) {
+        auto bad = state;
+        bad.vertex_count = count;
+        try {
+            renderer.draw(pixel, texture, target, bad, out, program, data);
+        } catch (const Error&) {
+            check(out == full && renderer.pipelines() == 2, "invalid count published output");
+            return;
+        }
+        throw std::runtime_error("accepted invalid vertex count or extent");
+    };
+    invalid(6, {}, {});
+    invalid(6, vertex, bytes);
+    invalid(6, vertex, std::span(rectangle).first(95));
+    invalid(3, vertex, rectangle);
+    invalid(4, vertex, std::span(rectangle).first(64));
+
     // Move the triangle to the opposite half with identical shader code.
     // Uncovered pixels retain the value loaded from the target.
     bytes = std::bit_cast<Bytes>(Records{1,-1,0,0, -1,-1,1,0, 1,1,0,1});

@@ -447,14 +447,17 @@ llvm-objcopy -O binary --only-section=.text build/vertex.o build/vertex.bin
 python3 tests/gpu/pixel_replay.py build/experiments/gpu/gpu_replay build/pixel.bin build/pixel build/vertex.bin
 build/experiments/gpu/gpu_replay build/pixel/pair.ps5s --rdna-pixel > build/result.rgba
 cmp build/pixel/pixel.rgba build/result.rgba
+build/experiments/gpu/gpu_replay build/pixel/rectangle.ps5s --rdna-pixel > build/rectangle.rgba
+cmp build/pixel/rectangle.rgba build/rectangle.rgba
 ```
 
 The generated pair binds the vertex entry through SH 0x48–0x49 and requires
-RSRC1 and RSRC2 values of 1 and 8. SH 0x4c–0x4f describe a buffer with three
-or more records of at least 16 bytes each. Each draw reads the current version
-of the first four dwords of records 0–2. An indexed load and wait supply the
-float32 components for POS0 and PARAM0. The translated moves set Z to zero
-and W to one. Changing the XY or UV bytes reuses the compiled pipeline.
+RSRC1 and RSRC2 values of 1 and 8. SH 0x4c–0x4f describe a buffer with at
+least one record per vertex and a stride of at least 16 bytes. Each draw
+reads the current version of the first four dwords of each active record.
+An indexed load and wait supply the float32 components for POS0 and PARAM0.
+The translated moves set Z to zero and W to one. Changing the XY or UV
+bytes reuses the compiled pipeline.
 Changing an export's register routing selects a different shader variant.
 
 The test checks both binaries against LLVM output when supplied. The control
@@ -462,7 +465,15 @@ and translated pair must produce identical bytes, including untouched pixels.
 The test also changes positions and UVs independently so a renderer that always
 uses the built-in triangle cannot pass.
 
-The CLI accepts one generated PS5S with up to 64 triangle draws. The fragment
+The ordered path supports `DRAW_INDEX_AUTO` with three or six vertices and
+initiator 2. The six-vertex packet `0xc0012d00, 6, 2` matches the
+[Stream 1 adapter](https://github.com/coma8765/gta5-port-macos/pull/149).
+The generated rectangle uses two adjacent triangles and checks all 4,096
+pixels after the second pass, including their shared edge. The control
+vertex shader remains limited to three vertices. Both counts use the same
+compiled guest pipeline when only vertex data and count change.
+
+The CLI accepts one generated PS5S with up to 64 triangle-list draws. The fragment
 address matches SH 8–9, and SH 10–11 select eight VGPRs and twelve user SGPRs.
 The latter hold one linear image descriptor and one normalized nearest
 clamp-to-edge sampler. The CX and UC tables bind viewport, scissor,

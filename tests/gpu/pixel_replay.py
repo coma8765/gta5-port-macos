@@ -32,9 +32,11 @@ if len(sys.argv) == 5 and Path(sys.argv[4]).read_bytes() != vertex_program:
     raise RuntimeError("vertex.s assembly mismatch")
 
 
-def vertices(right=1, fixed_uv=False):
-    # Three XYUV records. Poison the padding so a packed read would fail.
+def vertices(right=1, fixed_uv=False, rectangle=False):
+    # Strided XYUV records. Poison the padding so a packed read would fail.
     records = [(-1, 1, 0, 0), (right, 1, 1, 0), (-1, -1, 0, 1)]
+    if rectangle:
+        records.extend([(right, 1, 1, 0), (right, -1, 1, 1), (-1, -1, 0, 1)])
     if fixed_uv:
         records = [(x, y, 0.75, 0.125) for x, y, _, _ in records]
     return b"".join(struct.pack("<4f", *r) + bytes([0xff])*8 for r in records)
@@ -58,7 +60,7 @@ def barrier(at):
 def capture(sync=True, sampler=0x92, origin=1, source=texture, entry=shader,
             pixel=program, late=(), corrupted=False, vertex=None, vs_entry=vertex_shader,
             vs_layout=8, buffer=vertex_buffer, stride=24, records=3, payload=vertices(),
-            rebind=(), second_source=first, table_in_target=False, vertex_prefix=0):
+            rebind=(), second_source=first, table_in_target=False, vertex_prefix=0, counts=(3, 3)):
     # Decode indirect context and user config tables, followed by direct SH runs.
     cx = pack(0x318, first >> 8, 0x390, 0, 0x31b, 0, 0x31c, 0x8028,
               0x31d, 0, 0x3b0, (63 << 14) | 63, 0x3b8, 0x09000000,
@@ -73,14 +75,14 @@ def capture(sync=True, sampler=0x92, origin=1, source=texture, entry=shader,
     if vertex is not None:
         words.extend([0xc0087600, 0x48, (vs_entry >> 8) & 0xffffffff, vs_entry >> 40, 1, vs_layout,
                       buffer & 0xffffffff, (stride << 16) | (buffer >> 32), records, 0x01014fac])
-    words.extend([0xc0012d00, 3, 2])
+    words.extend([0xc0012d00, counts[0], 2])
     if sync:
         sequence = barrier(commands+4*len(words))
         if corrupted:
             sequence[-1] ^= 1
         words.extend(sequence)
     words.extend([0xc0039f00, first if table_in_target else 0x3000, 0, 0x80000000, 2,
-                  0xc0017600, 12, second_source >> 8, *rebind, 0xc0012d00, 3, 2, *late])
+                  0xc0017600, 12, second_source >> 8, *rebind, 0xc0012d00, counts[1], 2, *late])
     table = pack(0x318, second >> 8, 0x95, 0x00400040)
     attachment = bytes([16, 64, 160, 255])*4096
     if table_in_target:
@@ -149,6 +151,31 @@ with tempfile.TemporaryDirectory() as directory:
             raise RuntimeError("unused vertex bytes changed the draw")
     run(path, b"vertex_target_alias", vertex=vertex_program, buffer=first-60,
         records=4, vertex_prefix=60)
+    # One DRAW_INDEX_AUTO per pass covers the full target with two triangles.
+    # The first scissor restricts its writes to the left 32 columns. The
+    # second pass samples both halves, including every shared-edge pixel.
+    six = dict(vertex=vertex_program, counts=(6, 6), records=6,
+               payload=vertices(rectangle=True))
+    rectangle = run(path, **six)
+    row = bytes((60, 32, 16, 255))*32 + bytes((8, 32, 80, 255))*32
+    if rectangle != row*64:
+        raise RuntimeError("incomplete six-vertex rectangle")
+    # A later three-vertex draw must ignore the other three records.
+    mixed = run(path, **dict(six, counts=(6, 3)))
+    if mixed[:4] != row[:4] or mixed[-4:] != bytes((4, 8, 12, 255)):
+        raise RuntimeError("stale vertex count")
+    # Sixth record ends at byte 136. An unused seventh record and final
+    # padding can alias the target, but even one fetched dword cannot.
+    for prefix in (144, 136):
+        if run(path, **dict(six, buffer=first-prefix, records=7, vertex_prefix=prefix)) != rectangle:
+            raise RuntimeError("inactive vertex bytes changed the rectangle")
+    run(path, b"vertex_target_alias", **dict(six, buffer=first-132, vertex_prefix=132))
+    run(path, b"buffer_bounds", **dict(six, records=5))
+    # The entire declared view still has to fit the captured allocation.
+    run(path, b"missing_range", **dict(six, records=7))
+    run(path, b"missing_range", **dict(six, payload=six["payload"][:-1]))
+    run(path, b"unsupported_draw", counts=(3, 6))
+    run(path, b"unsupported_draw", **dict(six, counts=(6, 5)))
     narrow = run(path, vertex=vertex_program, payload=vertices(right=0))
     if narrow[4*20:4*21] != bytes([8, 32, 80, 255]) or narrow[4*40:4*41] != bytes([4, 8, 12, 255]):
         raise RuntimeError("vertex positions did not resize the triangle")
@@ -174,3 +201,5 @@ with tempfile.TemporaryDirectory() as directory:
         (output / "pixel.rgba").write_bytes(data)
         (output / "pair.ps5s").write_bytes(capture(vertex=vertex_program))
         (output / "pair.rgba").write_bytes(pair)
+        (output / "rectangle.ps5s").write_bytes(capture(**six))
+        (output / "rectangle.rgba").write_bytes(rectangle)
