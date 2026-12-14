@@ -433,6 +433,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t compute_parent{}, compute_cursor{};
     uint64_t direct_packet{}, direct_outer{};
     uint32_t direct_offset{};
+    const MainCall::SurfacePass* surface_pass{};
     bool topology_step = false;
     size_t prim_index{};
     uint64_t prim_pair{};
@@ -698,7 +699,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     !op.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
                     command_buffer != group.front().output) return event;
                 if (topology_step) {
-                    if (!valid_topology(engine, sp, command_buffer, main.topology_bias)) return event;
+                    if (!surface_pass || stack_word(engine, sp + 0x210) != surface_pass->state_return ||
+                        !valid_topology(engine, sp, command_buffer, main.topology_bias)) return event;
                 } else if (stack_word(engine, sp + 0x1a8) != sp + 0x1f8 ||
                            stack_word(engine, sp + 0x200) != main.context_return ||
                            stack_word(engine, sp + 0x1d0) != command_buffer)
@@ -732,7 +734,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (callback->service == Service::copy &&
                     !matches_update_copy(*callback, event.exit.state, *main.continuation, heap))
                     return event;
-                next = *callback;
+                if (callback->surface_sync && callback->callers && !main.surface_passes.empty() &&
+                    callback->callers->parent_resume == main.surface_passes.front().surface_return &&
+                    (callback->service == Service::event_write ||
+                     (callback->service == Service::acquire && !callback->source))) {
+                    if (!surface_pass) return event;
+                    next = *callback;
+                    next->callers->parent_resume = surface_pass->surface_return;
+                } else next = *callback;
             } else if (auto gain = std::ranges::find(main.update_gains, event.exit.state.rsp, &PlatformCall::rsp);
                        gain != main.update_gains.end() && joined_workers == parked.size() &&
                        update_active && lookup == main.launch_calls.end() &&
@@ -1550,7 +1559,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             acquire_label = 0;
             global_pending = call.source != 0;
-            if (!global_pending) acquire_builder = 0;
+            if (!global_pending) {
+                acquire_builder = 0;
+                if (call.surface_sync && surface_pass && call.callers->parent_resume == surface_pass->surface_return)
+                    surface_pass = nullptr;
+            }
             break;
         case Service::event_write:
             if (!update_active || !run(event_write_binding, [&](const auto& args) {
@@ -1751,7 +1764,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         (add && stack_word(engine, dst) != prim_pair))
                         throw std::runtime_error("invalid_primitive_pair");
                 } else if (config_pair && !main.topology_update.empty() && sp == main.topology_update.front().rsp) {
-                    if (call.output != 1 || !valid_topology(engine, sp, command_buffer, main.topology_bias) ||
+                    if (call.output != 1 || !surface_pass || stack_word(engine, sp + 0x210) != surface_pass->state_return ||
+                        !valid_topology(engine, sp, command_buffer, main.topology_bias) ||
                         !valid_uc_pair(engine, main.uc_template, command_buffer + 0x41c, call.source, dst, add))
                         throw std::runtime_error("invalid_topology_pair");
                 } else if (config_pair) {
@@ -1762,13 +1776,25 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         !valid_uc_pair(engine, main.uc_template, state + 16, call.source, dst, add))
                         throw std::runtime_error("invalid_config_pair");
                 } else if (call.output == 1) {
+                    const auto parent = stack_word(engine, sp + 0xf0);
+                    const auto pass = std::ranges::find(main.surface_passes, parent, &MainCall::SurfacePass::state_return);
+                    if (pass == main.surface_passes.end() || main.context_pairs.empty() ||
+                        (pass != main.surface_passes.begin() && stack_word(engine, sp + 0x168)) ||
+                        ((!add && call.length == main.context_pairs.front().wrapper) ? surface_pass != nullptr
+                                                                                   : surface_pass != &*pass))
+                        throw std::runtime_error("invalid_surface_pass");
                     const auto pair = std::ranges::find(main.context_pairs, call.length, &MainCall::ContextPair::wrapper);
                     if (pair == main.context_pairs.end() || stack_word(engine, sp + 0x68) != sp + 0xb8 ||
                         stack_word(engine, sp + 0xb8) != sp + 0xe8 || stack_word(engine, sp + 0xc0) != main.context_return ||
-                        stack_word(engine, sp + 0xe8) != sp + 0x158 || stack_word(engine, sp + 0xf0) != call.parent_return)
+                        stack_word(engine, sp + 0xe8) != sp + 0x158 || stack_word(engine, sp + 0x158) != sp + 0x1d8 ||
+                        uint32_t(stack_word(engine, sp + 0xd4)) != 0x26)
                         throw std::runtime_error("invalid_pair_caller");
                     const auto state = stack_word(engine, sp + 0xa0);
-                    if (!state || state > UINT64_MAX - 15) throw std::runtime_error("invalid_pair_state");
+                    const auto owner = stack_word(engine, sp + 0xd8);
+                    if (!state || state > UINT64_MAX - 15 || !owner || owner > UINT64_MAX - 0xe17 ||
+                        owner != stack_word(engine, sp + 0x138) || state != stack_word(engine, owner + 0xe10))
+                        throw std::runtime_error("invalid_pair_state");
+                    surface_pass = &*pass;
                     const auto data = stack_word(engine, state + 8);
                     if (!data || data > UINT64_MAX - 8 ||
                         !valid_context_pair(engine, pair->id, data + (pair->byte ? 8 : 4), pair->byte, call.source, dst, add))
@@ -1776,7 +1802,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 } else if (call.output == 16) {
                     const auto state = stack_word(engine, sp + 0x148);
                     if (stack_word(engine, sp + 0xd8) != sp + 0xf8 || stack_word(engine, sp + 0xe8) != command_buffer ||
-                        stack_word(engine, sp + 0xf8) != sp + 0x168 || stack_word(engine, sp + 0x100) != call.parent_return ||
+                        stack_word(engine, sp + 0xf8) != sp + 0x168 || !surface_pass ||
+                        stack_word(engine, sp + 0x100) != surface_pass->surface_return ||
                         !state || state > UINT64_MAX - 0x687 ||
                         stack_word(engine, state + 0x680) != stack_word(engine, sp + 0xf0) ||
                         !valid_viewport<16>(engine, main.surface_template, call.source, dst, add))

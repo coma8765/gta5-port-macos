@@ -9,7 +9,7 @@ namespace ps5::runtime {
 // change during interpolation and primitive setup, but these callers remain.
 inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t bias) {
     static_assert(std::endian::native == std::endian::little);
-    if (!sp || sp > UINT64_MAX - 0x278 || bias > UINT64_MAX - 0x2d74368 - 0x41c - 3 ||
+    if (!sp || sp > UINT64_MAX - 0x28f || bias > UINT64_MAX - 0x2d74368 - 0x41c - 3 ||
         dcb != bias + 0x2d74368) return false;
     auto read = [&](uint64_t address, auto& value) {
         return engine.memory().read(address, {reinterpret_cast<uint8_t*>(&value), sizeof(value)}) ==
@@ -19,8 +19,12 @@ inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint6
         std::array<uint64_t, 2> words{};
         return read(sp + offset, words) && words[0] == sp + parent && words[1] == bias + resume;
     };
-    if (!frame(0x1a8, 0x1d8, 0x1c839) || !frame(0x1d8, 0x208, 0x26165a) ||
-        !frame(0x208, 0x278, 0x2621e1)) return false;
+    if (!frame(0x1a8, 0x1d8, 0x1c839) || !frame(0x1d8, 0x208, 0x26165a)) return false;
+    if (!frame(0x208, 0x278, 0x2621e1)) {
+        // The second bind is qualified only for the path that skipped the optional draw.
+        uint64_t input{};
+        if (!frame(0x208, 0x278, 0x2622b2) || !read(sp + 0x288, input) || input) return false;
+    }
     // The outer caller passes constant index 0x26. Selector zero chooses
     // topology four, which the guest stores before writing the UC pair.
     constexpr uint64_t selector_offset = 0x948 + 0x26 * 32;
