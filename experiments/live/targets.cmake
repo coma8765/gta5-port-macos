@@ -34,6 +34,12 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     target_link_libraries(live_limits_test PRIVATE live_session)
     add_test(NAME runtime.live_limits COMMAND live_limits_test)
 
+    add_executable(live_texture_test tests/runtime/live_texture.cpp)
+    target_link_libraries(live_texture_test PRIVATE live_session)
+    ps5_sign_cpu(live_texture_test)
+    add_test(NAME runtime.live_texture COMMAND live_texture_test)
+    set_tests_properties(runtime.live_texture PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(ps5_live experiments/live/main.cpp)
     target_link_libraries(ps5_live PRIVATE live_session)
     # A partial rebuild of the runner must also relink the worker and controls.

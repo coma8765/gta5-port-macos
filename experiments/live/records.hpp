@@ -443,6 +443,21 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
     }
 }
 
+inline bool verify_texture_layout(const Result& result, uint64_t frame) {
+    const auto& r = result.exit.state;
+    return r.rdi == texture_size && r.rsi == 65536 && r.rdx == 12 && r.rcx == frame - 280 &&
+           result.allocation == pixel_address;
+}
+
+inline bool verify_texture_map(cpu::Engine& engine, const cpu::Registers& r, uint64_t frame) {
+    // The current row and pitch are adjacent 32-bit locals in the caller.
+    std::array<uint8_t, 8> locals{};
+    return r.rdi == texture_address && r.rsi == pixel_address && r.rdx == 3200 &&
+           engine.gpu_readable(texture_address, texture_size) &&
+           engine.memory().read(frame - 192, locals) == cpu::CopyResult::ok &&
+           std::bit_cast<std::array<uint32_t, 2>>(locals) == std::array<uint32_t, 2>{0, 832};
+}
+
 inline bool verify_records(cpu::Engine& engine, const Result& result, Through through,
                            uint64_t bias, uint64_t frame) {
     auto& memory = engine.memory();
@@ -538,13 +553,10 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
                r.rdi == local + 28;
     case Through::texture_map:
         return next("libc.prx", "Q3VBxCXhUHs#D#E", 0x2252680, 0x1ce0f, frame - 216) &&
-               r.rdi == texture_address && r.rsi == pixel_address && r.rdx == 3200 &&
-               engine.gpu_readable(texture_address, texture_size) &&
-               read(frame - 188, uint32_t{832}) && read(frame - 192, uint32_t{0});
+               verify_texture_map(engine, r, frame);
     case Through::texture_layout:
         return next("libkernel.prx", "B+vc2AO2Zrc#C#D", 0x2252770, 0x1a105, frame - 360) &&
-               r.rdi == texture_size && r.rsi == 65536 && r.rdx == 12 && r.rcx == frame - 280 &&
-               result.allocation == pixel_address;
+               verify_texture_layout(result, frame);
     case Through::image_release:
         return next("libc.prx", "8zTFvBIAIN8#D#E", 0x22526a0, 0x47fb3, frame - 1656) &&
                r.rdi == frame - 1280 && !r.rsi && r.rdx == 848 &&
