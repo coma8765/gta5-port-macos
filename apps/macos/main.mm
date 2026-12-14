@@ -246,7 +246,7 @@ struct ReplaySession {
     [self performSelector:@selector(smokeReplay) withObject:nil afterDelay:0.2];
 }
 
-// Explicit private test. Interrupt qualification, then restart only after the
+// Explicit private test. Cancel before guest dispatch, then restart only after the
 // first worker has acknowledged cancellation and released its runner slot.
 - (void)smokeLaunchCompleted:(NSDictionary *)report error:(NSString *)error stopped:(BOOL)stopped {
     if (!_window.visible || _quitting || !_launch.enabled || _stop.enabled || ![_launch.toolTip isEqual:@"--execute-launch"]) exit(1);
@@ -266,7 +266,7 @@ struct ReplaySession {
             fprintf(stderr, "cancellation_failed %s\n", _details.string.UTF8String);
             exit(1);
         }
-        fprintf(stderr, "qualification_cancelled_restarting\n");
+        fprintf(stderr, "pre_dispatch_cancelled_restarting\n");
         ++_smokeStep;
         [_launch performClick:nil];
         if (!_stop.enabled || _launch.enabled) exit(1);

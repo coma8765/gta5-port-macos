@@ -291,7 +291,7 @@ resource allocation when only one context is runnable. Diagnostic profiles keep 
 
 To exercise the AppKit controls with the same private image, run
 `build/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui --smoke-launch "$SOURCE"`
-in an active desktop session. This interrupts qualification, waits for
+in an active desktop session. This requests Stop before guest dispatch, waits for
 cancellation, restarts and prints the second worker report. The probe can
 succeed at a diagnostic service stop after a confirmed pixel release. Inspect
 the worker JSON for the actual reason and verification status. A budget stop
