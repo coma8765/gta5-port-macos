@@ -25,11 +25,19 @@ inline double guest_ldexp(double value, uint64_t edi) {
     return result;
 }
 
-enum class MathOp { log, exp, pow };
+enum class MathOp { log, exp, pow, cos, sin };
 inline double guest_math(MathOp op, double a, double b = 0) {
-    if (!std::isfinite(a) || !std::isfinite(b) || (op != MathOp::exp && a <= 0))
+    if (!std::isfinite(a) || !std::isfinite(b) || ((op == MathOp::log || op == MathOp::pow) && a <= 0))
         throw std::runtime_error("unsupported_math_argument");
-    const auto result = op == MathOp::log ? std::log(a) : op == MathOp::exp ? std::exp(a) : std::pow(a, b);
+    double result{};
+    switch (op) {
+    case MathOp::log: result = std::log(a); break;
+    case MathOp::exp: result = std::exp(a); break;
+    case MathOp::pow: result = std::pow(a, b); break;
+    case MathOp::cos: result = std::cos(a); break;
+    case MathOp::sin: result = std::sin(a); break;
+    default: throw std::runtime_error("unsupported_math_operation");
+    }
     if (!std::isfinite(result)) throw std::runtime_error("unsupported_math_result");
     return result;
 }
@@ -45,6 +53,15 @@ inline bool exp_binding(const loader::Binding& binding, uint64_t trap) {
 inline constexpr auto pow_nid = "9LCjpWyQ5Zc";
 inline bool pow_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, pow_nid);
+}
+
+inline constexpr auto cos_nid = "2WE3BTYVwKM";
+inline bool cos_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, cos_nid);
+}
+inline constexpr auto sin_nid = "H8ya2H00jbI";
+inline bool sin_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, sin_nid);
 }
 
 inline float guest_fmodf(float value, float divisor) {

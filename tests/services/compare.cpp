@@ -78,6 +78,10 @@ int main() {
     sort.deny = false;
     sort_u32(sort, 8, 5);
     require(sort.values == std::array<uint32_t, 5>{0, 3, 3, 0x80000000, UINT32_MAX}, "unsigned sort");
+    sort.values = {0x10003, 0xa0000002, 0x40001, 0x50000, 4};
+    sort_u32(sort, 8, 5, true);
+    require(sort.values == std::array<uint32_t, 5>{0x50000, 0x40001, 0xa0000002, 0x10003, 4},
+            "sort by unsigned low half preserves payload");
     struct Records final : cpu::GuestMemory {
         uint8_t last{};
         cpu::CopyResult read(uint64_t address, std::span<uint8_t> out) override {

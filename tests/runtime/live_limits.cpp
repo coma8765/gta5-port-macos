@@ -68,6 +68,7 @@ int main() {
             !launch(false, false, 0, 0, false, 0, reason, true)) return 1;
     }
     using ps5::services::MathOp;
+    if (guest_math(MathOp::sin, 0) != 0 || guest_math(MathOp::cos, 0) != 1) return 1;
     if (guest_math(MathOp::log, 1) != 0 || guest_math(MathOp::exp, 0) != 1 ||
         guest_math(MathOp::pow, 3, 8) != 6561) return 1;
     try { guest_math(MathOp::log, 0); return 1; } catch (const std::runtime_error&) {}

@@ -36,13 +36,15 @@ inline bool qsort_binding(const loader::Binding& binding, uint64_t trap) {
 
 // Only for the live profile's verified, side-effect-free unsigned comparator.
 // Read and validate the complete extent before the single checked copy-out.
-inline void sort_u32(cpu::GuestMemory& memory, uint64_t base, uint64_t count) {
+inline void sort_u32(cpu::GuestMemory& memory, uint64_t base, uint64_t count, bool low_half = false) {
     static_assert(std::endian::native == std::endian::little);
     if (!base || !count || count > 4096) throw std::runtime_error("invalid_sort_extent");
     std::vector<uint32_t> words(count);
     std::span bytes(reinterpret_cast<uint8_t*>(words.data()), words.size() * sizeof(uint32_t));
     if (memory.read(base, bytes) != cpu::CopyResult::ok) throw std::runtime_error("sort_read_denied");
-    std::ranges::sort(words);
+    if (low_half) {
+        std::ranges::sort(words, {}, [](uint32_t record) { return static_cast<uint16_t>(record); });
+    } else std::ranges::sort(words);
     if (memory.write(base, bytes) != cpu::CopyResult::ok) throw std::runtime_error("sort_write_denied");
 }
 

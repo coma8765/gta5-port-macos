@@ -476,6 +476,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                      image.bias + 0x1e5f4, inner_frame + 24, inner_frame + 52},
                                     {Service::copy, user_trap + 10, image.bias + 0x16121c, inner_frame + 104,
                                      application_storage + 0x75448, inner_frame + 300, 36}};
+                                startup.main_call->worker_lock_depth = 632;
                                 startup.main_call->sample_upload = {
                                     {Service::mutex_lock, activate(Through::launch, 0x2252850, "iS4aWbUonl0#D#E"),
                                      image.bias + 0x182e5, inner_frame - 184, image.bias + 0x22724f0},
@@ -497,7 +498,16 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->worker_sort = PlatformCall{Service::sort_u32,
                                     activate(Through::launch, 0x22526b0, "AEJdIVZTEmo#D#E"),
                                     image.bias + 0x14761, 0, 0, image.bias + 0x15150};
-                                startup.main_call->unsigned_comparator = [](cpu::Engine& cpu, uint64_t pc, uint64_t text_end) {
+                                startup.main_call->stack_sort = PlatformCall{Service::sort_u32,
+                                    user_trap + 126, image.bias + 0x9750, 0, 0, image.bias + 0x14c80, 0, 1};
+                                startup.main_call->unsigned_comparator = [](cpu::Engine& cpu, uint64_t pc,
+                                                                           uint64_t text_end, bool low_half) {
+                                    if (low_half) {
+                                        std::array<uint8_t, 103> code{};
+                                        if (pc >= text_end || code.size() > text_end - pc) return false;
+                                        cpu.read(pc, code);
+                                        return hash(code) == "19b7c9bf6296e8aebcb0f52b13f0bc788fec811dff073849999a8d7ee5cdf93b";
+                                    }
                                     std::array<uint8_t, 85> code{};
                                     if (pc >= text_end || code.size() > text_end - pc) return false;
                                     cpu.read(pc, code);
@@ -507,6 +517,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 activate(Through::launch, 0x22526d0, "rtV7-jWC6Yg#D#E");
                                 activate(Through::launch, 0x22526d8, "NVadfnzQhHQ#D#E");
                                 activate(Through::launch, 0x22526e0, "9LCjpWyQ5Zc#D#E");
+                                activate(Through::launch, 0x22526e8, "2WE3BTYVwKM#D#E");
+                                activate(Through::launch, 0x22526f0, "H8ya2H00jbI#D#E");
                                 activate(Through::launch, 0x22526a8, "DfivPArhucg#D#E");
                                 activate(Through::launch, 0x2253278, "np6xXcXEnXE#D#E");
                                 activate(Through::launch, 0x2252828, "88Vv-AzHVj8#D#E");

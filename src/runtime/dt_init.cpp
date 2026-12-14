@@ -342,7 +342,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (joining) {
                     // The child must actually return through its entry sentinel.
                     // No parent RET on service boundaries, faults or cancellation.
-                    if (event.thread != joined_worker->thread || event.exit.state.rsp != active_fs + 0x42000)
+                    if (sample != main.sample_upload.begin() || event.thread != joined_worker->thread ||
+                        event.exit.state.rsp != active_fs + 0x42000)
                         throw std::runtime_error("invalid_join_return");
                     const auto parent = *joining;
                     if (stack_word(engine, parent.state.rsp) != parent.return_pc)
@@ -375,9 +376,43 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             const auto ret = stack_word(engine, event.exit.state.rsp);
             shader_step = !joining && !upload.active() && shader_upload.accepts(main.shader_upload, event.exit, ret);
             texture = !joining && !shader_step && main.texture && (upload.active() || ret == main.texture->allocate.return_pc);
-            if (joining) {
-                if (event.thread != joined_worker->thread || active_fs != joined_worker->state.fs)
-                    throw std::runtime_error("invalid_join_worker");
+            if (joining && (event.thread != joined_worker->thread || active_fs != joined_worker->state.fs))
+                throw std::runtime_error("invalid_join_worker");
+            if (!texture && !shader_step && sample != main.sample_upload.end() && ret == sample->return_pc) {
+                const auto& r = event.exit.state;
+
+                sample_step = true;
+                next = *sample;
+                if (joining) {
+                    // The worker uses the same allocator with its own stack.
+                    // The lock pointer and label format remain image-relative.
+                    const auto parent_lock = main.sample_upload.front().rsp;
+                    const auto depth = main.worker_lock_depth;
+                    if (!depth || depth > 0x40000 || sample->rsp > parent_lock ||
+                        parent_lock - sample->rsp > 0x40000 - depth ||
+                        sample->service == Service::sampler_block || sample->service == Service::sampler_play)
+                        return event;
+                    const auto worker_lock = active_fs + 0x42000 - depth;
+                    next->rsp = worker_lock - (parent_lock - sample->rsp);
+                    if (sample->service != Service::mutex_lock && sample->service != Service::mutex_unlock)
+                        next->output = next->rsp + (sample->output - sample->rsp);
+                    if (sample->service == Service::cpu_map)
+                        next->options = next->rsp + (sample->options - sample->rsp);
+                }
+                if (r.rsp != next->rsp) return event;
+                if (sample->service == Service::direct_allocate) {
+                    if (!sample->source || !r.rdi || r.rdi > services::DirectMemory::capacity ||
+                        r.rdi % sample->source || r.rsi != sample->source) return event;
+                    next->length = r.rdi;
+                } else if (sample->service == Service::cpu_map) {
+                    next->length = sample_size;
+                } else if (sample->service == Service::sampler_block || sample->service == Service::sampler_play) {
+                    next->source += sample_index;
+                    if (r.rdi != next->source || !ngs2.sampler_ready(r.rdi)) return event;
+                    if (sample->service == Service::sampler_block &&
+                        stack_word(engine, sample->output + 8) != sample_address) return event;
+                }
+            } else if (joining) {
                 const auto& ranges = *main.continuation;
                 LibcContinuation worker{ranges.image_begin, ranges.image_end,
                                         active_fs + 0x2000, active_fs + 0x42000 - 8, ranges.temporary_begin};
@@ -391,11 +426,17 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         !heap.contains(*std::prev(after), r.rdi - *std::prev(after) + r.rsi * 4)) return event;
                     next = *main.worker_sort;
                     next->rsp = r.rsp;
+                } else if (main.stack_sort && ret == main.stack_sort->return_pc) {
+                    if (r.rsp < worker.stack_begin || r.rsp >= worker.stack_end ||
+                        r.rdi < r.rsp + 8 || r.rdi >= worker.stack_end || r.rbp != r.rdi + 0x3f0 ||
+                        !r.rsi || r.rsi > (0x3f0 - 8) / 4 || r.rsi > (worker.stack_end - r.rdi) / 4 ||
+                        r.rdx != 4 || r.rcx != main.stack_sort->source) return event;
+                    next = *main.stack_sort;
+                    next->rsp = r.rsp;
                 }
                 if (!next || (next->service != Service::copy && next->service != Service::fill &&
                               next->service != Service::memcmp && next->service != Service::sort_u32 &&
-                              next->service != Service::log && next->service != Service::exp &&
-                              next->service != Service::pow && next->service != Service::ldexp &&
+                              next->service != Service::scalar_math && next->service != Service::ldexp &&
                               next->service != Service::allocate &&
                               !(next->service == Service::deallocate && worker_allocations.contains(next->output))))
                     return event;
@@ -448,23 +489,6 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (main.gain && ret == main.gain->return_pc && event.exit.state.rsp == main.gain->rsp &&
                        stack_word(engine, main.gain->rsp + 64) == main.gain->source) {
                 next = *main.gain;
-            } else if (sample != main.sample_upload.end() && ret == sample->return_pc) {
-                const auto& r = event.exit.state;
-                if (r.rsp != sample->rsp) return event;
-                sample_step = true;
-                next = *sample;
-                if (sample->service == Service::direct_allocate) {
-                    if (!sample->source || !r.rdi || r.rdi > services::DirectMemory::capacity ||
-                        r.rdi % sample->source || r.rsi != sample->source) return event;
-                    next->length = r.rdi;
-                } else if (sample->service == Service::cpu_map) {
-                    next->length = sample_size;
-                } else if (sample->service == Service::sampler_block || sample->service == Service::sampler_play) {
-                    next->source += sample_index;
-                    if (r.rdi != next->source || !ngs2.sampler_ready(r.rdi)) return event;
-                    if (sample->service == Service::sampler_block &&
-                        stack_word(engine, sample->output + 8) != sample_address) return event;
-                }
             } else if (lookup != main.launch_calls.end() && ret == lookup->return_pc) {
                 launch_step = true;
                 next = *lookup;
@@ -1057,9 +1081,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::qsort_binding, [&](const auto& args) {
                 if (!joining || !main.unsigned_comparator || args.rcx != call.source ||
                     args.rcx < init.text_begin || args.rcx >= init.text_end ||
-                    !main.unsigned_comparator(engine, args.rcx, init.text_end))
+                    !main.unsigned_comparator(engine, args.rcx, init.text_end, call.options != 0))
                     throw std::runtime_error("unsupported_sort_comparator");
-                services::sort_u32(engine.memory(), args.rdi, args.rsi);
+                services::sort_u32(engine.memory(), args.rdi, args.rsi, call.options != 0);
                 return args.rax;
             })) return event;
             break;
@@ -1073,15 +1097,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return services::current_thread_id(engine.memory(), args.fs);
             })) return event;
             break;
-        case Service::log:
-        case Service::exp:
-        case Service::pow: {
-            const auto match = call.service == Service::log ? services::log_binding :
-                               call.service == Service::exp ? services::exp_binding : services::pow_binding;
+        case Service::scalar_math: {
+            const auto& [op, match] = math_bindings.at(call.output);
             if (!run(match, [&](const auto& args) {
-                const auto op = call.service == Service::log ? services::MathOp::log :
-                                call.service == Service::exp ? services::MathOp::exp : services::MathOp::pow;
-                const double b = call.service == Service::pow ? engine.double_arg(event.thread, 1) : 0;
+                const double b = op == services::MathOp::pow ? engine.double_arg(event.thread, 1) : 0;
                 engine.set_double_result(event.thread, services::guest_math(op, engine.double_arg(event.thread), b));
                 return args.rax;
             })) return event;
@@ -1196,7 +1215,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 sample_address = address;
                 cpu_physical.reset();
             }
-            if (++sample == main.sample_upload.end()) {
+            if (joining && call.service == Service::mutex_unlock) {
+                sample = main.sample_upload.begin();
+            } else if (++sample == main.sample_upload.end()) {
                 sample = main.sample_upload.begin();
                 ++sample_index;
             }

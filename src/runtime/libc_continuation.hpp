@@ -8,6 +8,13 @@
 #include <bit>
 
 namespace ps5::runtime {
+inline constexpr std::array math_bindings{
+    std::pair{services::MathOp::log, services::log_binding},
+    std::pair{services::MathOp::exp, services::exp_binding},
+    std::pair{services::MathOp::pow, services::pow_binding},
+    std::pair{services::MathOp::cos, services::cos_binding},
+    std::pair{services::MathOp::sin, services::sin_binding}
+};
 // Select an existing handler while stopped at a live guest trap. The caller
 // still verifies the direct PLT or pinned allocator load chain, slot, stub and RET.
 inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges,
@@ -43,12 +50,11 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
         return PlatformCall{Service::thread_id, pc, ret, r.rsp, 0};
     // Pure scalar operation. The dispatcher verifies the direct call,
     // PLT binding, active frame and guest RET at every caller.
-    if (services::log_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
-        return PlatformCall{Service::log, pc, ret, r.rsp, 0};
-    if (services::exp_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
-        return PlatformCall{Service::exp, pc, ret, r.rsp, 0};
-    if (services::pow_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
-        return PlatformCall{Service::pow, pc, ret, r.rsp, 0};
+    if (ret >= ranges.image_begin && ret < ranges.image_end) {
+        for (const auto& [op, matches] : math_bindings)
+            if (matches(binding, pc))
+                return PlatformCall{Service::scalar_math, pc, ret, r.rsp, static_cast<uint64_t>(op)};
+    }
     if (services::ldexp_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
         return PlatformCall{Service::ldexp, pc, ret, r.rsp, 0};
     if (services::fmodf_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
