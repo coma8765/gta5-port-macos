@@ -448,7 +448,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     Service compute_next = Service::sh_upload;
     uint32_t compute_records{};
     uint64_t compute_parent{}, compute_cursor{};
-    uint64_t first_primitive{}, primitive_destination{};
+    uint64_t first_primitive{}, primitive_destination{}, sync_end{};
     uint64_t direct_packet{}, direct_outer{}, direct_sp{};
     bool wide_pixel{};
     uint32_t direct_offset{};
@@ -1645,6 +1645,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             global_pending = call.source != 0;
             if (!global_pending) {
                 acquire_builder = 0;
+                if (call.surface_sync) sync_end = stack_word(engine, command_buffer + 16);
                 if (call.surface_sync && surface_pass && call.callers->parent_resume == surface_pass->surface_return)
                     surface_pass = nullptr;
             }
@@ -1803,7 +1804,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (restart_end && config.drawn &&
                     !valid_command_buffer(engine, command_buffer, command_base, restart_end))
                     throw std::runtime_error("changed_restart_cursor");
-                direct_packet = wide_pixel ? agc_pixel_reserve(engine, args) : agc_sh_direct(engine, args);
+                if (!frame_step && !ps) {
+                    direct_packet = agc_primitive_reserve(engine, args, sync_end);
+                    sync_end = 0;
+                } else {
+                    direct_packet = wide_pixel ? agc_pixel_reserve(engine, args) : agc_sh_direct(engine, args);
+                }
                 if (restart_end && config.drawn) restart_end = direct_packet + (wide_pixel ? 88 : 56);
                 direct_offset = uint32_t(args.rsi);
                 return direct_packet;
