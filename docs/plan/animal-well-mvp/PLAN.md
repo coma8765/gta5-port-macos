@@ -52,6 +52,18 @@ CPU, services and GPU share a versioned memory model throughout. Unified memory 
 
 Start all five now in isolated branches. A owns changes to live call registration and the ordered startup sequence. B owns the shared draw description and capture format. Agree on a generated fixture and its expected state before B and C diverge. E can use that fixture until live output arrives. Integrate each change against current master. Keep experimental CPU and encoding paths independently selectable.
 
+## First engineering experiments
+
+| Priority | Work to start | Acceptance evidence |
+| --- | --- | --- |
+| P0 · Runtime | Verify the current copy and continue to a live submission | Reproducible service return or a precise blocker, then a private capture |
+| P0 · Graphics | Build the ordered PM4 reducer and typed shader front end | Two generated draws preserve distinct state. A small translated shader pair produces verified pixels. |
+| P0 · Parallel feasibility | Compare a generated Mach-O worker under Rosetta and a single ARM64 translated block. Compare a small SPIR-V path with direct Metal. | Correctness matrix and comparable timings for each available candidate. Neither experiment gates the first live capture. |
+| P1 · Reuse | Deduplicate state, prepare shader variants asynchronously and track resource residency | Identical draws and output under reordered compilation, alias writes, eviction and restart |
+| P2 · Profile-driven optimization | Precompile stable CPU blocks and batch compatible indirect draws | A repeatable gain on a representative workload with a tested fallback |
+
+Use [the graphics implementation guide](GRAPHICS.md) for record layouts, shader variants, synchronization and generated cases. Use [the execution and performance guide](EXECUTION.md) for CPU experiments, service contracts, trace fields and regression decisions. These are proposed changes. The evidence table above records what already works.
+
 ## Critical path to the MVP
 
 Merge the first runtime continuation independently. Run generated decoder and Metal tests while waiting for a live capture. A capture unlocks private replay. A reproducible draw and a tested session queue unlock live presentation. Input can be developed earlier, but only the final live run qualifies gameplay. Promote CPU optimizations independently at any stage when they pass the checks below.
@@ -69,7 +81,7 @@ Merge the first runtime continuation independently. Run generated decoder and Me
 
 1. Extend the existing register inspection in `src/gpu/commands.cpp` with ordered state updates. Merge split direct and indirect writes, preserve untouched registers and apply resets. Snapshot immutable state at each draw, including shader bindings, render targets, viewport, scissor, topology, blend state and resource versions.
 2. Validate shader header and code identity, texture layout, pitch, tiling, format, mip levels and aliases. Respect all prior clears, copies and barriers needed by the draw. Reject missing or stale inputs with the packet offset and range. Extend PS5S with a versioned state prefix if a submission depends on prior work. Retain old replay support.
-3. Translate only the observed instruction and resource subset through a typed intermediate representation into Metal shaders. Start with direct Metal encoding. Test shader math, interpolation and texture reads against independent generated expected values. An intermediate SPIR-V backend is an experiment only if it resolves a measured coverage or compilation bottleneck.
+3. Translate only the observed instruction and resource subset through a typed intermediate representation into Metal shaders. Start with direct Metal encoding. Test shader math, interpolation and texture reads against independent generated expected values. Run the small SPIR-V comparison in parallel. Expand it beyond the fixture only if it resolves a measured coverage or compilation bottleneck.
 4. Replace the synthetic-only dependency on `decode_triangle` in `src/gpu/queue.cpp` for live draws. Keep synthetic fixtures as regression controls. Replay the private capture offscreen twice. Compare state, resource identities and pixel results, using exact integer checks and explicit per-format float tolerances.
 
 **Pass** when the first guest draw produces the expected offscreen output and invalid fixtures reject deterministically. Preserve a clear distinction between a decoded draw, an offscreen render and a displayed frame.
@@ -96,7 +108,7 @@ Feed timestamped keyboard or controller state through the session pad used by ac
 2. Implement an optional x86-64 to ARM64 dynamic binary translator (DBT) behind the existing CPU interface. Start with one hot basic block and an explicit exit to the reference engine. Preserve guest PC, flags, SIMD lanes, MXCSR, TLS, fault order, dispatch accounting and cancellation at exits. Unsupported instructions exit before side effects. Compare complete state and dirty memory at every boundary on generated traces.
 3. Cache translated blocks by guest code identity and page generation, guest mode, host features, translator version and compilation options. Unlink stale branches on write, remap or permission change. Respect host executable memory policy. Test changed code at a reused address and fallback on unsupported hosts.
 4. Add block linking and native ARM64 service calls after state equivalence passes. Keep observable guest memory effects and call ordering. Qualify x86 ordering, atomic operations, waits, wakeups and TLS before running guest threads concurrently. Parallel compilation can proceed independently.
-5. Consider ahead-of-time (AOT) compilation of stable, frequently executed blocks only if cold translation is material. Use the same semantics and invalidation rules as DBT. Persist local versioned artifacts only after validating relocation across sessions. Never require a per-title executable. Keep Rosetta as an optional benchmark if its mapping and TLS constraints can be met.
+5. Consider ahead-of-time (AOT) compilation of stable, frequently executed blocks only if cold translation is material. Use the same semantics and invalidation rules as DBT. Persist local versioned artifacts only after validating relocation across sessions. Never require a per-title executable. Run the Rosetta feasibility checks early. Require mapping, fault and TLS correctness before considering it for guest execution.
 
 **Promotion rule.** Require zero differential mismatches, 20/20 cold launches, 100/100 cancellations within 100 ms each and 100 correct seeded schedules. Use the fixed tick from `experiments/cpu` with 100,000 branches seeded by `0x51a7`, 16,384 packed additions, a 512 KiB copy and 64 ordered callbacks. Verify every result. Run 100 warm-up ticks and three batches of 1,000. Measure single and paired contexts separately. Forced process termination does not demonstrate resumable interruption. Worst-batch p95 CPU plus services must be at most 10 ms. Profile and retest once up to 16.67 ms, then keep slower candidates experimental. Recheck representative live workloads before changing the default. A faster microbenchmark alone cannot qualify a backend.
 
