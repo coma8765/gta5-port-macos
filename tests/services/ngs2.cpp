@@ -346,7 +346,11 @@ void create_checks() {
     check(!system.sampler_ready(0x1000) && !set_volume() && system.sampler_ready(0x1000));
     fails("invalid_ngs2_sampler_sequence", set_volume);
     check(!system.voice_playing(0x1000) && !system.sampler_ready(0x1001));
+    put(pcm + 8, uint64_t{3} << 32 | 0x12);
+    fails("unsupported_ngs2_voice_command", [&] { system.sampler_control(mem, 0x10ff, pcm); });
+    put(pcm + 8, uint64_t{2} << 32 | 0x12);
     check(!system.sampler_control(mem, 0x10ff, pcm));
+    put(pcm + 8, uint64_t{1} << 32 | 0x12);
     check(!system.sampler_run(mem, 0x10ff, matrix, 1));
     check(!system.sampler_control(mem, 0x10ff, route));
     check(!system.sampler_run(mem, 0x10ff, unity, 1));

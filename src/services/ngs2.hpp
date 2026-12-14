@@ -313,7 +313,7 @@ public:
     uint32_t sampler_control(cpu::GuestMemory& memory, uint64_t handle, uint64_t command) {
         auto& stage = checked_sampler(memory, handle);
         if (stage == SamplerStage::empty) {
-            // One terminal setup for mono PCM I16LE at 48 kHz. The last
+            // One terminal setup for mono or stereo PCM I16LE at 48 kHz. The last
             // reserved word is outside the waveform and channel mask.
             struct Setup {
                 uint32_t size_next, id, waveform, channels, rate;
@@ -322,7 +322,7 @@ public:
             static_assert(sizeof(Setup) == 40);
             const auto p = sampler_command<Setup>(memory, command);
             if (p.size_next != 40 || p.id != 0x10000000 || p.waveform != 0x12 ||
-                p.channels != 1 || p.rate != 48000 || p.config || p.offset || p.margin || p.mask)
+                (p.channels != 1 && p.channels != 2) || p.rate != 48000 || p.config || p.offset || p.margin || p.mask)
                 throw std::runtime_error("unsupported_ngs2_voice_command");
             stage = SamplerStage::configured;
         } else if (stage == SamplerStage::matrix) {
