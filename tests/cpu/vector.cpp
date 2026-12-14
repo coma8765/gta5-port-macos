@@ -205,6 +205,30 @@ void boundary(bool store, unsigned suffix) {
         check(std::bit_cast<uint32_t>(cpu->scalar_args(id)[0]) == 0, "partial load changed XMM0");
 }
 
+void saved_double() {
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x07, 0xcc, // vmovdqu (%rdi), %ymm0 then service
+        0xc5, 0xfe, 0x7f, 0x07, 0xcc, // return the complete saved register
+    });
+    using Lanes = std::array<uint64_t, 4>;
+    Lanes first{0x8000000000000000, 0xabcd123456789abc, 0xdeadbeef, 0xcafe}; // negative zero
+    const Lanes peer{0x3ff0000000000001, 0x1234, 0x5678, 0x9abc};
+    cpu->write(data, std::bit_cast<Ymm>(first));
+    cpu->write(data + 32, std::bit_cast<Ymm>(peer));
+    auto a = cpu->create({.rip = code, .rdi = data});
+    auto b = cpu->create({.rip = code, .rdi = data + 32});
+    check(run(*cpu, a).reason == Reason::service && run(*cpu, b).reason == Reason::service,
+          "double argument service traps");
+    check(std::bit_cast<uint64_t>(cpu->double_arg(a)) == first[0], "double argument bits");
+    first[0] = 0x7ff8000012345678; // quiet NaN with payload
+    cpu->set_double_result(a, std::bit_cast<double>(first[0]));
+    check(std::bit_cast<uint64_t>(cpu->double_arg(a)) == first[0] &&
+          std::bit_cast<uint64_t>(cpu->double_arg(b)) == peer[0], "double saved context isolation");
+    check(run(*cpu, b).reason == Reason::service && run(*cpu, a).reason == Reason::service &&
+          read(*cpu, data) == std::bit_cast<Ymm>(first) && read(*cpu, data + 32) == std::bit_cast<Ymm>(peer),
+          "double result or upper lanes changed on resume");
+}
+
 void scalar_moves() {
     auto cpu = program({
         0x49, 0x89, 0xd7,                   // mov %rdx, %r15
@@ -945,6 +969,7 @@ int main(int argc, char** argv) try {
         boundary(store, 0);
         boundary(store, store ? 4 : 2);
     }
+    saved_double();
     scalar_moves();
     integer_lanes();
     packed_xor();

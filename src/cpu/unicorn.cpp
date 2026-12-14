@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <iterator>
 #include <map>
 #include <sys/sysctl.h>
@@ -444,6 +445,20 @@ public:
         check(uc_context_reg_read(context, UC_X86_REG_XMM0, lanes.data()));
         lanes[0] = value;
         check(uc_context_reg_write(context, UC_X86_REG_XMM0, lanes.data()));
+    }
+
+    double double_arg(unsigned thread) override {
+        std::array<uint64_t, 2> xmm{};
+        check(uc_context_reg_read(threads.at(thread).get(), UC_X86_REG_XMM0, xmm.data()));
+        return std::bit_cast<double>(xmm[0]);
+    }
+
+    void set_double_result(unsigned thread, double value) override {
+        auto* context = threads.at(thread).get();
+        std::array<uint64_t, 2> xmm{};
+        check(uc_context_reg_read(context, UC_X86_REG_XMM0, xmm.data()));
+        xmm[0] = std::bit_cast<uint64_t>(value);
+        check(uc_context_reg_write(context, UC_X86_REG_XMM0, xmm.data()));
     }
 
     void set_r11(unsigned thread, uint64_t value) override {
