@@ -58,7 +58,7 @@ def barrier(at):
 def capture(sync=True, sampler=0x92, origin=1, source=texture, entry=shader,
             pixel=program, late=(), corrupted=False, vertex=None, vs_entry=vertex_shader,
             vs_layout=8, buffer=vertex_buffer, stride=24, records=3, payload=vertices(),
-            rebind=(), second_source=first):
+            rebind=(), second_source=first, table_in_target=False, vertex_prefix=0):
     # Decode indirect context and user config tables, followed by direct SH runs.
     cx = pack(0x318, first >> 8, 0x390, 0, 0x31b, 0, 0x31c, 0x8028,
               0x31d, 0, 0x3b0, (63 << 14) | 63, 0x3b8, 0x09000000,
@@ -79,12 +79,16 @@ def capture(sync=True, sampler=0x92, origin=1, source=texture, entry=shader,
         if corrupted:
             sequence[-1] ^= 1
         words.extend(sequence)
-    words.extend([0xc0039f00, 0x3000, 0, 0x80000000, 2,
+    words.extend([0xc0039f00, first if table_in_target else 0x3000, 0, 0x80000000, 2,
                   0xc0017600, 12, second_source >> 8, *rebind, 0xc0012d00, 3, 2, *late])
+    table = pack(0x318, second >> 8, 0x95, 0x00400040)
+    attachment = bytes([16, 64, 160, 255])*4096
+    if table_in_target:
+        attachment = table + attachment[len(table):]
     resources = [(0x1000, cx), (0x2000, pack(0x242, 4)),
-                 (0x3000, pack(0x318, second >> 8, 0x95, 0x00400040)),
+                 (0x3000, table),
                  (texture, bytes([240, 128, 64, 255])*4096),
-                 (first, bytes([16, 64, 160, 255])*4096),
+                 (first - vertex_prefix, payload[:vertex_prefix] + attachment),
                  (second, bytes([4, 8, 12, 255])*4096)]
     vs = (0x8000, pack(0x01030000, 0x01030100, 0x01030001))
     if vertex is not None:
@@ -136,6 +140,15 @@ with tempfile.TemporaryDirectory() as directory:
     pair = run(path, vertex=vertex_program)
     if pair != data or pair != run(path, vertex=vertex_program):
         raise RuntimeError("vertex program output differs from control or repeat")
+    # The later CX table was decoded before the first draw overwrote its bytes.
+    run(path, b"table_dependency", vertex=vertex_program, table_in_target=True)
+    # An unused fourth record or the padding of the third can overlap MRT0.
+    for prefix in (72, 64):
+        if run(path, vertex=vertex_program, buffer=first-prefix,
+               records=4, vertex_prefix=prefix) != pair:
+            raise RuntimeError("unused vertex bytes changed the draw")
+    run(path, b"vertex_target_alias", vertex=vertex_program, buffer=first-60,
+        records=4, vertex_prefix=60)
     narrow = run(path, vertex=vertex_program, payload=vertices(right=0))
     if narrow[4*20:4*21] != bytes([8, 32, 80, 255]) or narrow[4*40:4*41] != bytes([4, 8, 12, 255]):
         raise RuntimeError("vertex positions did not resize the triangle")

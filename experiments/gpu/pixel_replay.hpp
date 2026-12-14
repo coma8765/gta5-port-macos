@@ -93,8 +93,11 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
             vertices = resolve_buffer(descriptor, resources, 3);
             if (vertices.stride < record_size)
                 throw Error{"unsupported_vertex_stride", draw->offset, vertices.address, vertices.stride};
-            if (overlaps(vertices.address, vertices.bytes.size(), target))
-                throw Error{"vertex_target_alias", draw->offset, target.address, target.bytes.size()};
+            // Match the indexed fetches below. Padding and inactive records
+            // do not participate in the draw's read dependencies.
+            for (Word i = 0; i < 3; ++i)
+                if (overlaps(vertices.address + i * vertices.stride, record_size, target))
+                    throw Error{"vertex_target_alias", draw->offset, target.address, target.bytes.size()};
         }
         // Indirect register pairs were expanded from the pre-execution bytes.
         // Even an acquire cannot make those pre-decoded pairs authoritative.
