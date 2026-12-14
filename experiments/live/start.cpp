@@ -522,6 +522,11 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                      inner_frame - 296, inner_frame - 248, 0x1048, 0, inner_frame - 144},
                                     {Service::sampler_play, user_trap + 30, image.bias + 0x17410,
                                      inner_frame - 264, inner_frame - 232, 0x1048, 1}};
+                                startup.main_call->decoded_upload = {
+                                    {Service::sampler_block, user_trap + 28, image.bias + 0x187b1,
+                                     inner_frame - 232, inner_frame - 184, 0, 0, inner_frame - 80},
+                                    {Service::sampler_play, user_trap + 30, image.bias + 0x17410,
+                                     inner_frame - 200, inner_frame - 168, 0, 1}};
                                 startup.main_call->join = PlatformCall{Service::thread_join,
                                     activate(Through::launch, 0x2253260, "YvmY5Jf0VYU#D#E"),
                                     image.bias + 0x16195d, inner_frame + 56, 0};
@@ -555,7 +560,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->gain = PlatformCall{Service::sampler_gain,
                                     user_trap + 30, image.bias + 0x184be, inner_frame - 200,
                                     inner_frame - 168, image.bias + 0x1794a, 1};
-                                startup.main_call->sampler_depths = {0, 32, 128};
+                                startup.main_call->post_join_gain = PlatformCall{Service::sampler_gain,
+                                    user_trap + 30, image.bias + 0x184be, inner_frame - 136,
+                                    inner_frame - 104, image.bias + 0x1794a, 1};
+                                startup.main_call->mixer_gain = PlatformCall{Service::mixer_gain,
+                                    user_trap + 30, image.bias + 0x184be, inner_frame - 88,
+                                    inner_frame - 56, image.bias + 0x17aef, 1};
+                                startup.main_call->sampler_depths = {0, 32, 64, 128};
                                 startup.main_call->sampler_setup = {
                                     {Service::voice_handle, user_trap + 26, image.bias + 0x176b2,
                                      inner_frame - 56, image.bias + 0x2271ce8, 0, services::Ngs2::sampler_handle},

@@ -4,6 +4,7 @@
 #include "runtime/shader_upload.hpp"
 #include "services/strings.hpp"
 #include "runtime/sample_decoder.hpp"
+#include "runtime/decoded_upload.hpp"
 #include "services/scalar_math.hpp"
 #include "services/compare.hpp"
 #include "services/format.hpp"
@@ -330,6 +331,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t sample_address{}, sample_size{};
     unsigned sample_index{};
     SampleStream stream;
+    DecodedUpload decoded;
     auto sampler = main.sampler_setup.begin();
     unsigned sampler_index{};
     uint64_t sampler_depth{};
@@ -344,7 +346,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     auto site = main.calls.begin();
     for (;;) {
         std::optional<PlatformCall> next;
-        bool texture = false, shader_step = false, launch_step = false, sampler_step = false, sample_step = false;
+        bool decoded_step = false, texture = false, shader_step = false, launch_step = false, sampler_step = false, sample_step = false;
         if (site == main.calls.end()) {
             if (!main.continuation) break;
             const auto* decoder = joining && main.decoder ? &main.decoder->at(stream.index()) : nullptr;
@@ -374,7 +376,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (event.thread != parent.thread || after.rip != parent.return_pc ||
                         after.rsp != parent.state.rsp + 8 || after.fs != active_fs || after.rax)
                         throw std::runtime_error("invalid_join_parent_return");
-                    ++joined_workers;
+                    slices.joined(++joined_workers, elapsed, cancel, max_ticks, deadline);
                     ++main_services;
                     ++platform_calls;
                     continue;
@@ -395,7 +397,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (event.thread != joined_worker->thread || after.rip != decoder->caller ||
                     after.rsp != r.rsp + 8 || after.fs != active_fs || after.rax != result)
                     throw std::runtime_error("invalid_decoder_return");
-                if (stream.index() == 4) ++decoded_streams;
+                if (stream.index() == 4) {
+                    decoded.record(sample_address, r.rcx * 2, result);
+                    ++decoded_streams;
+                }
                 if (!stream.index()) sample_address = sample_size = 0;
                 stream.returned();
                 engine.set_service_stop(event.thread, main.decoder->at(stream.index()).entry);
@@ -524,8 +529,20 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     next->output -= sampler_depth;
                     next->source += sampler_index;
                 }
+            } else if (joined_workers == parked.size() && decoded.accepts(main.decoded_upload, ret)) {
+                next = decoded.select(main.decoded_upload, event.exit, ret, ngs2,
+                                      [&](uint64_t address) { return stack_word(engine, address); });
+                decoded_step = true;
             } else if (main.join && ret == main.join->return_pc) {
                 next = *main.join;
+            } else if (main.mixer_gain && joined_workers == parked.size() &&
+                       ret == main.mixer_gain->return_pc && event.exit.state.rsp == main.mixer_gain->rsp &&
+                       stack_word(engine, main.mixer_gain->rsp + 64) == main.mixer_gain->source) {
+                next = *main.mixer_gain;
+            } else if (main.post_join_gain && joined_workers == parked.size() &&
+                       ret == main.post_join_gain->return_pc && event.exit.state.rsp == main.post_join_gain->rsp &&
+                       stack_word(engine, main.post_join_gain->rsp + 64) == main.post_join_gain->source) {
+                next = *main.post_join_gain;
             } else if (main.gain && ret == main.gain->return_pc && event.exit.state.rsp == main.gain->rsp &&
                        stack_word(engine, main.gain->rsp + 64) == main.gain->source) {
                 next = *main.gain;
@@ -846,11 +863,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             playing = ngs2.voice_playing(call.source);
             ++play_count;
             break;
+        case Service::mixer_gain:
         case Service::sampler_gain:
             if (!run(services::ngs2_voice_run_binding, [&](const auto& args) {
                 if (args.rsi != call.output || args.rdx != call.length ||
                     stack_word(engine, args.rsp + 24) != args.rdi)
                     throw std::runtime_error("invalid_platform_call");
+                if (call.service == Service::mixer_gain)
+                    return ngs2.mixer_gain(engine.memory(), args.rdi, args.rsi, args.rdx);
                 return ngs2.sampler_gain(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
             break;
@@ -1270,7 +1290,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 ++sampler_index;
             }
             ++platform_calls;
-        } else if (call.service == Service::sampler_gain) {
+        } else if (call.service == Service::sampler_gain || call.service == Service::mixer_gain) {
+            ++platform_calls;
+        } else if (decoded_step) {
+            decoded.returned(call);
             ++platform_calls;
         } else if (sample_step) {
             if (call.service == Service::direct_allocate) {

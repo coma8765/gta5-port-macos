@@ -349,11 +349,23 @@ void create_checks() {
     auto update = [&] { return system.sampler_gain(mem, 0x1000, unity, 1); };
     put(unity + 8, 0x3f000000);
     check(!update() && system.gain(0x1000) == 0.5f);
-    for (auto invalid : {0x7fc00000u, 0xbf800000u, 0x40000000u}) {
+    auto mixer_gain = [&] { return system.mixer_gain(mem, 0x2000, unity, 1); };
+    check(!mixer_gain() && system.gain(0x2000) == 0.5f);
+    fails("unsupported_ngs2_patch", [&] { system.mixer_gain(mem, 0x1000, unity, 1); });
+    fails("unsupported_ngs2_voice_count", [&] { system.mixer_gain(mem, 0x2000, unity, 2); });
+    for (auto invalid : {0x7fc00000u, 0xbf800000u, 0x42040000u}) {
         put(unity + 8, invalid);
         fails("unsupported_ngs2_voice_command", update);
+        fails("unsupported_ngs2_voice_command", mixer_gain);
+        check(system.gain(0x2000) == 0.5f);
         check(system.gain(0x1000) == 0.5f);
     }
+    put(unity + 8, std::bit_cast<uint32_t>(1.28f));
+    fails("unsupported_ngs2_voice_command", update);
+    check(!mixer_gain() && system.gain(0x2000) == 1.28f);
+    put(unity + 8, std::bit_cast<uint32_t>(33.0f));
+    fails("unsupported_ngs2_voice_command", mixer_gain);
+    check(system.gain(0x2000) == 1.28f);
     put(unity + 8, uint64_t{0xcccc} << 32 | 0x3f800000);
     fails("invalid_ngs2_sampler_sequence", [&] { system.sampler_gain(mem, 0x1001, unity, 1); });
     check(!system.voice_playing(0x1000) && !system.sampler_ready(0x1001));

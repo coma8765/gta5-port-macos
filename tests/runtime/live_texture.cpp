@@ -3,6 +3,7 @@
 #include "runtime/texture_continuation.hpp"
 #include "runtime/shader_upload.hpp"
 #include "runtime/sample_decoder.hpp"
+#include "runtime/decoded_upload.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -19,6 +20,71 @@ constexpr uint64_t frame = 0x100000;
 
 void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+void decoded_upload() {
+    constexpr PlatformCall block{Service::sampler_block, 0x1000, 0x2000, frame - 232,
+                                 frame - 184, 0, 0, frame - 80};
+    constexpr PlatformCall play{Service::sampler_play, 0x1002, 0x3000, frame - 200, frame - 168, 0, 1};
+    constexpr std::array sites{block, play};
+    struct Voices {
+        uint64_t playing{};
+        bool sampler_ready(uint64_t id) const { return id == 0x10fe || id == 0x104d; }
+        bool voice_playing(uint64_t id) const { return playing == id; }
+    } voices;
+    DecodedUpload upload;
+    std::map<uint64_t, uint64_t> words{{block.output + 24, block.options}};
+    auto select = [&](const PlatformCall& call, uint64_t voice, uint64_t depth = 0) {
+        cpu::Exit exit{cpu::Reason::service,
+            {.rip = call.trap_pc + 1, .rsp = call.rsp - depth, .rdi = voice,
+             .rsi = call.output, .rdx = call.length}, {}, call.trap_pc};
+        return upload.select(sites, exit, call.return_pc, voices,
+                             [&](uint64_t address) { return words.at(address); });
+    };
+    constexpr uint64_t stereo = 0x600000, mono = 0x610000;
+    upload.record(stereo, 40, 10);
+    upload.record(mono, 32, 16);
+    auto& data = words[block.output + 8];
+    auto& bytes = words[block.options + 8];
+    auto& frames = words[block.options + 24];
+    data = stereo;
+    bytes = 40;
+    frames = 10;
+    check(!select(play, 0x10fe) && !select(block, 0) && !select(block, 0x104e), "unprepared voice");
+    check(!select(block, 0x10fe, 64), "wrong sample frame");
+    words[block.output + 24] += 8;
+    check(!select(block, 0x10fe), "moved block descriptor");
+    words[block.output + 24] = block.options;
+    data += 4;
+    check(!select(block, 0x10fe), "interior PCM address");
+    data = stereo;
+    for (auto extent : {36, 44, 65536}) {
+        bytes = extent;
+        check(!select(block, 0x10fe), "inexact PCM extent");
+    }
+    bytes = 40;
+    frames = 20;
+    check(!select(block, 0x10fe), "stereo interpreted as mono");
+    frames = 10;
+    auto queued = select(block, 0x10fe).value();
+    check(queued.source == 0x10fe && !select(play, 0x10fe), "advanced before block RET");
+    upload.returned(queued);
+    check(!select(block, 0x104d) && !select(play, 0x104d) && !select(play, 0x10fe, 64),
+          "changed queued voice or play frame");
+    auto run = select(play, 0x10fe).value();
+    check(run.source == queued.source, "lost queued voice");
+    upload.returned(run);
+    voices.playing = run.source;
+    check(!select(play, run.source) && !select(block, run.source), "replayed playing voice");
+    data = mono;
+    bytes = 32;
+    frames = 16;
+    queued = select(block, 0x104d).value();
+    upload.returned(queued);
+    run = select(play, 0x104d).value();
+    check(queued.source == 0x104d && run.source == queued.source, "nonconsecutive guest voice");
+    upload.returned(run);
+    check(!select(play, 0x104d), "replayed completed PLAY");
 }
 
 void sample_decoder() {
@@ -907,6 +973,7 @@ int main(int argc, char** argv) try {
     }
     if (argc != 1) return 2;
     sample_decoder();
+    decoded_upload();
     layout();
     mapping();
     libc_calls();

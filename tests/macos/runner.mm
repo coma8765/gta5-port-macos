@@ -114,6 +114,8 @@ int main(int argc, char **argv) {
         if (![partialUpload hasPrefix:@"Texture uploaded and source pixels released"] ||
             ![partialUpload containsString:@"continued_texture_uploads  0"]) return 1;
         NSMutableDictionary *mismatch = restart.mutableCopy;
+        mismatch[@"joined_workers"] = @1;
+        mismatch[@"decoded_streams"] = @3;
         mismatch[@"reason"] = @"texture_upload_mismatch";
         NSString *failure = diagnostics(mismatch, @"worker_exit_1", NO);
         if (expectedLaunchStop(mismatch, @"worker_exit_1", NO) ||
@@ -121,6 +123,8 @@ int main(int argc, char **argv) {
             ![failure containsString:@"reason  texture_upload_mismatch"]) return 1;
         restart[@"execution_slices"] = @4;
         restart[@"continued_texture_uploads"] = @2;
+        restart[@"joined_workers"] = @0;
+        restart[@"decoded_streams"] = @0;
         NSString *uploads = diagnostics(restart, @"worker_exit_1", NO);
         if (![uploads hasPrefix:@"Additional texture uploads confirmed · 2"] ||
             ![uploads containsString:@"execution_slices  4"] ||
@@ -128,6 +132,14 @@ int main(int argc, char **argv) {
             ![uploads containsString:@"continued_texture_rows  24"] ||
             ![uploads containsString:@"continued_texture_uploads  2"] ||
             [uploads containsString:@"submission decoded"]) return 1;
+        restart[@"decoded_streams"] = @3;
+        NSString *streams = diagnostics(restart, @"worker_exit_1", NO);
+        if (![streams hasPrefix:@"Streams decoded · 3"] || ![streams containsString:@"joined_workers  0"]) return 1;
+        restart[@"joined_workers"] = @1;
+        NSString *workers = diagnostics(restart, @"worker_exit_1", NO);
+        if (![workers hasPrefix:@"Guest workers joined · 1"] || ![workers containsString:@"decoded_streams  3"] ||
+            ![workers containsString:@"joined_workers  1"] || ![workers containsString:@"verified  no"] ||
+            !expectedLaunchStop(restart, @"worker_exit_1", NO)) return 1;
         restart[@"graphics_submission"] = @"decoded";
         restart[@"graphics_source"] = @"live";
         NSString *submitted = diagnostics(restart, @"worker_exit_1", NO);

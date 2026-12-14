@@ -293,8 +293,10 @@ callback. It maps the texture, checks the 832-pixel pitch and compares
 each uploaded row and its padding before the source pixels are freed.
 Automatic launch checks the same rows while the allocation is live, then
 allows the guest to free it and continue. Only automatic launch can start a new
-slice after the verified release returns to the caller. It keeps the same guest
-session and discards unused time and dispatches. At most eight slices can run,
+slice. Each verified texture release permits at most one renewal. After the first
+release, the runtime waits until half the current dispatch or time budget is used
+and a checked release or worker join returns to its caller. The session stays
+live and discards unused time and dispatches on renewal. At most eight slices can run,
 including the initial one. A timeout or failed check ends the attempt.
 Reports include `execution_slices` and cumulative `dispatch_count` and can contain guest register
 values. Keep them outside the repository. Automatic launch uses the existing
