@@ -12,6 +12,32 @@ struct BufferView {
     std::span<const uint8_t> bytes;
 };
 
+// A resource must resolve to one unambiguous allocation. Adjacent snapshots
+// do not establish allocation identity or ownership across their boundary.
+inline std::span<const uint8_t> resource_range(Address base, Address size,
+                                                std::span<const Snapshot> resources) {
+    constexpr Address limit = Address{1} << 48;
+    if (!size || base >= limit || size > limit - base || size > SIZE_MAX)
+        throw Error{"buffer_overflow", 0, base, 0, "resource"};
+    // A complete view plus a partial alias would make the data dependent on
+    // snapshot order. Reject ambiguity even if the complete view comes first.
+    std::span<const uint8_t> bytes;
+    std::size_t intersections = 0;
+    for (const auto& [address, data] : resources) {
+        if (data.empty()) continue;
+        if (data.size() - 1 > UINT64_MAX - address)
+            throw Error{"range_overflow", 0, address, data.size(), "resource"};
+        const Address last = address + (data.size() - 1);
+        if (last < base || address >= base + size) continue;
+        ++intersections;
+        if (address <= base && last >= base + size - 1)
+            bytes = data.subspan(base - address, size);
+    }
+    if (bytes.empty()) throw Error{"missing_range", 0, base, std::size_t(size), "resource"};
+    if (intersections > 1) throw Error{"overlapping_snapshot", 0, base, bytes.size(), "resource"};
+    return bytes;
+}
+
 // AMD RDNA 2 ISA, §§8.1.5/8.1.8 (table 37) and the buffer/image format table.
 // https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/rdna2-shader-instruction-set-architecture.pdf
 // Indexed MUBUF DWORD, zero offset, one access per consecutive lane from 0.
@@ -35,25 +61,6 @@ inline BufferView resolve_buffer(std::span<const Word> descriptor,
     if (descriptor[3] != control) throw Error{"unsupported_buffer_control", 3, base, 0, "resource"};
 
     const Address size = Address(stride) * records;
-    if (size > (Address{1} << 48) - base || size > SIZE_MAX)
-        throw Error{"buffer_overflow", 0, base, 0, "resource"};
-
-    // A complete view plus a partial alias would make the data dependent on
-    // snapshot order. Reject ambiguity even if the complete view comes first.
-    std::span<const uint8_t> bytes;
-    std::size_t intersections = 0;
-    for (const auto& [address, data] : resources) {
-        if (data.empty()) continue;
-        if (data.size() - 1 > UINT64_MAX - address)
-            throw Error{"range_overflow", 0, address, data.size(), "resource"};
-        const Address last = address + (data.size() - 1);
-        if (last < base || address >= base + size) continue;
-        ++intersections;
-        if (address <= base && last >= base + size - 1)
-            bytes = data.subspan(base - address, size);
-    }
-    if (bytes.empty()) throw Error{"missing_range", 0, base, std::size_t(size), "resource"};
-    if (intersections > 1) throw Error{"overlapping_snapshot", 0, base, bytes.size(), "resource"};
-    return {base, stride, records, bytes};
+    return {base, stride, records, resource_range(base, size, resources)};
 }
 }

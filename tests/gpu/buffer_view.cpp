@@ -56,6 +56,10 @@ int main() {
     descriptor[2] = 3;
     memory[1].data = std::span(bytes).first(55);
     reject(run, "missing_range", 0);
+    // Review #124. Two adjacent snapshots cover every byte but provide
+    // no evidence of a single allocation spanning the boundary.
+    memory[0] = {base + 55, std::span(bytes).subspan(55)};
+    reject(run, "missing_range", 0);
     memory[1].data = bytes;
     memory[0].address = base + 55;
     reject(run, "overlapping_snapshot", 0);
