@@ -87,7 +87,13 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool w = vex3 && (control & 128);
     const bool relative = mod == 0 && low == 5;
     const bool direct = mod == 3;
-    if ((vex3 && !(op[1] & 64)) || (!direct && low == 4)) return delegate; // no SIB or X
+    const bool extended_index = vex3 && !(op[1] & 64);
+    const bool sib = !direct && low == 4;
+    // VMOVUPS ymm, [base + extended index], with no displacement or scale.
+    // Other SIB forms and uses of VEX.X still belong to the backend.
+    if ((sib || extended_index) &&
+        !(sib && extended_index && mod == 0 && map == 1 && pp == 0 && wide && opcode == 0x10))
+        return delegate;
     // Unicorn decodes two-byte VMULSS as destructive SSE. Read both
     // sources before writing, preserving XMM lanes 1..3 from VEX.vvvv.
     if (!vex3 && pp == 2 && !wide && direct && opcode == 0x59) {
@@ -132,7 +138,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     if (map == 1 && ((pp == 2 && (opcode == 0x6f || opcode == 0x7f)) ||
                      (pp == 0 && (opcode == 0x10 || opcode == 0x11)))) {
         if (lhs) return {};
-        if (direct || decoded_size) return delegate;
+        if (direct || (decoded_size && !sib)) return delegate;
         kind = opcode == 0x7f || opcode == 0x11 ? Kind::store : Kind::load;
     } else if (map == 1 && pp == 1 && wide && !direct && (opcode == 0x10 || opcode == 0x11)) {
         // VMOVUPD ymm/m256 transfers raw bits, including unaligned operands.
@@ -198,11 +204,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const unsigned displacement = relative || mod == 2 ? 4 : mod == 1 ? 1 : 0;
     const bool immediate = kind == Kind::insert || kind == Kind::extract ||
                            kind == Kind::shuffle || kind == Kind::blend;
-    const unsigned size = prefix + 2 + displacement + immediate;
+    const unsigned size = prefix + 2 + sib + displacement + immediate;
     // Invalid translations may first report just the prefix and opcode.
     // Let the invalid-instruction path fetch the full operand exactly once.
     if (decoded_size && size != decoded_size) return delegate;
-    if ((displacement || immediate) && !fetch(size)) return {};
+    if ((sib || displacement || immediate) && !fetch(size)) return {};
     const auto next = pc + size;
     Vector value{}, rhs{};
     const unsigned selector = immediate ? op[size - 1] : 0;
@@ -224,7 +230,15 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!read(UC_X86_REG_YMM0 + rm, rhs)) return {};
     } else {
         uint64_t address = next;
-        if (!relative && !read(bases[rm], address)) return {};
+        if (sib) {
+            const auto operand = op[prefix + 2];
+            if (operand >> 6 || (operand & 7) == 5) return delegate;
+            const auto base = (operand & 7) | (rm & 8);
+            const auto index = ((operand >> 3) & 7) | 8;
+            uint64_t offset{};
+            if (!read(bases[base], address) || !read(bases[index], offset)) return {};
+            address += offset;
+        } else if (!relative && !read(bases[rm], address)) return {};
         const auto* d = op.data() + prefix + 2;
         if (displacement == 1) address += static_cast<int8_t>(*d);
         if (displacement == 4) address += std::bit_cast<int32_t>(std::array{d[0], d[1], d[2], d[3]});
