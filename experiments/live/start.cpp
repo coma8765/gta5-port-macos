@@ -501,7 +501,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     {Service::pad_info, user_trap + 8, image.bias + 0x19da4,
                                      main_sp - 56, image.bias + 0x2d7420c},
                                     {Service::dialog_update, activate(Through::launch, 0x22528b8, "KK3Bdg1RWK0#P#Q"),
-                                     image.bias + 0x18fef, main_sp - 8, 0}};
+                                     image.bias + 0x18fef, main_sp - 8, 0},
+                                    {Service::reset_queue, activate(Through::launch, 0x22530b0, "TRO721eVt4g#B#C"),
+                                     image.bias + 0x1a45f, main_sp - 72, image.bias + 0x2d74368,
+                                     image.bias + 0x2d77734, image.bias + 0x234f0, image.bias + 0x2669e0},
+                                    {Service::set_flip, activate(Through::launch, 0x2252ed0, "YUeqkyT7mEQ#B#C"),
+                                     image.bias + 0x1a485, main_sp - 72, image.bias + 0x2d74368,
+                                     0, 0, image.bias + 0x236a0}};
                                 if (services::vorbis_available()) {
                                     // The one-shot caller obtains the complete interleaved stream,
                                     // queries the error and closes the decoder without another read.

@@ -91,12 +91,13 @@ DEFERRED = {
     "--prepare-texture-layout": 342,
     "--prepare-texture-map": 342,
     "--prepare-texture-upload": 342,
-    "--prepare-launch": 321,
+    "--prepare-launch": 320,
 }
 
 
-def prepare(path, valid, mode="--prepare"):
-    before = hashlib.sha256(path.read_bytes()).digest()
+def prepare(path, valid, mode="--prepare", before=None):
+    if before is None:
+        before = hashlib.sha256(path.read_bytes()).digest()
     proc = subprocess.run([sys.argv[1], path, mode], stdout=subprocess.PIPE, timeout=15)
     report = json.loads(proc.stdout)
     if (proc.returncode != (0 if valid else 1) or report["executed"] is not False or
@@ -114,6 +115,9 @@ def prepare(path, valid, mode="--prepare"):
     if valid:
         expected = dict(last_stage="ready", reason="prepared", relative=2812, eager=5,
                         plt=406, deferred=DEFERRED[mode], module="eboot.bin")
+        # The submission adapter binds one additional driver import at Launch.
+        if mode == "--prepare-launch":
+            expected["deferred"] -= 1
         if any(report[k] != v for k, v in expected.items()):
             raise ValueError(f"unexpected startup plan for {mode}")
     elif report["reason"] != "unsupported_source":
@@ -121,8 +125,11 @@ def prepare(path, valid, mode="--prepare"):
 
 
 if len(sys.argv) == 3:
+    # Every mode must leave the same original image intact.
+    image = Path(sys.argv[2])
+    original = hashlib.sha256(image.read_bytes()).digest()
     for mode in DEFERRED:
-        prepare(Path(sys.argv[2]), True, mode)
+        prepare(image, True, mode, original)
 else:
     with tempfile.TemporaryDirectory() as scratch:
         path = Path(scratch) / "other.ffpfsc"
