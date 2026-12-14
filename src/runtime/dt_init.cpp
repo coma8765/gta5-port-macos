@@ -3,6 +3,7 @@
 #include "services/random.hpp"
 #include "runtime/agc_flip.hpp"
 #include "runtime/agc_event.hpp"
+#include "runtime/agc_viewport.hpp"
 #include "runtime/agc_acquire.hpp"
 #include "runtime/agc_scratch.hpp"
 #include "runtime/agc_patch.hpp"
@@ -16,6 +17,7 @@
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
 #include "runtime/stream_copy.hpp"
+#include "runtime/agc_copy_guard.hpp"
 #include "runtime/shader_upload.hpp"
 #include "services/strings.hpp"
 #include "runtime/sample_decoder.hpp"
@@ -704,6 +706,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (lookup->service == Service::bulk_zero && joined_workers != parked.size()) return event;
                 launch_step = true;
                 next = *lookup;
+            } else if (reserved_register_copy(main, ret)) {
+                return event;
             } else {
                 next = next_libc_call(*main.continuation, heap, binding, event.exit, ret, main.update_calls);
             }
@@ -1579,8 +1583,20 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::uc_address:
         case Service::uc_copy:
         case Service::uc_add: {
-            if (!frame_step || !agc.initialized() || stack_word(engine, call.rsp + 64) != call.length)
+            if (!agc.initialized() || stack_word(engine, call.rsp + 64) != call.length)
                 throw std::runtime_error("invalid_register_caller");
+            if (!frame_step) {
+                const auto add = call.service == Service::cx_add;
+                if (!update_active || (!add && call.service != Service::cx_copy) ||
+                    !main.viewport_template || !call.callers || call.output != 10 ||
+                    !call.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
+                    stack_word(engine, call.rsp + 184) != call.rsp + 312 ||
+                    stack_word(engine, call.rsp + 320) != call.parent_return ||
+                    context.count > 502 || context.pending != (add ? 10 : 0) ||
+                    !valid_viewport(engine, main.viewport_template, call.source,
+                                    context.table + context.count * 8, add))
+                    throw std::runtime_error("invalid_viewport_caller");
+            }
             const bool cx = call.service <= Service::cx_add, uc = call.service >= Service::uc_indirect;
             auto& [packet, table, count, pending] = cx ? context : uc ? config : shader_list;
             auto verify_list = [&] {

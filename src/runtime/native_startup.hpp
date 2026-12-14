@@ -103,6 +103,7 @@ struct MainCall {
     std::vector<uint64_t> sampler_depths{}, update_sampler_depths{};
     std::vector<PlatformCall> update_buffers{};
     std::optional<PlatformCall> stream_upload{};
+    uint64_t viewport_template{};
     uint64_t worker_lock_depth{};
     std::optional<std::array<SampleDecoder, 7>> decoder{};
     std::vector<PlatformCall> frame_calls{}, update_gains{}, update_upload{}, update_calls{};
