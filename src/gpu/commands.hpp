@@ -34,7 +34,10 @@ struct Packet {
     std::vector<Word> pairs;
     Word first_register = 0;
 };
-std::vector<Packet> inspect(Submission input);
+// The public C1 probe has snapshots for UC only. Leave CX/SH opaque
+// there, while normal inspection requires every referenced register pair.
+enum class RegisterTables { all, c1_uc_only };
+std::vector<Packet> inspect(Submission input, RegisterTables tables = RegisterTables::all);
 
 struct Move {
     Word vdst;

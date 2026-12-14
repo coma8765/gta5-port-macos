@@ -38,9 +38,11 @@ before consulting any snapshot. Packet offsets count words from zero.
   bits 17–24 select v0 and the following word supplies 0x3f70f0f1.
   This checks one candidate instruction encoding in isolation.
 
-The indexed table layout is a C1 observation. PS5 register meanings,
-other indirect packets (0x63 and 0x9f), descriptor formats, lane masks,
-program selection and fence effects still need independent observations.
+The default inspector expands CX (0x9f), SH (0x63) and UC (0x64) pairs
+from checked snapshots. The pinned C1 run only supplies UC table bytes.
+Its probe leaves CX and SH packets opaque and checks their framing.
+PS5 register meanings, descriptor formats, lane masks, program selection
+and fence effects still need independent observations.
 Vary one binding or shader constant per capture and compare the command
 changes and pixel readback before attributing rendered output to these
 writes. The probe never executes the captured shader.

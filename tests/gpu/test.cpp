@@ -79,7 +79,54 @@ void test_synthetic_registers() {
     rejects(decode, "unsupported_state", 0);
 }
 
+void test_indirect_tables() {
+    constexpr Address base = 0x100000080;
+    std::array<uint8_t, 16> bytes{1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 10};
+    Snapshot memory[]{{base, std::span(bytes).first(6)}, {base + 6, std::span(bytes).subspan(6)}};
+    for (Word header : {0xc0039f00u, 0xc0036300u, 0xc0036400u}) {
+        Word words[]{header, 0x80, 1, 0x80000000, 2};
+        auto read = [&] { return inspect({words, memory}); };
+        const auto stream = read();
+        check(stream.size() == 1 && stream[0].address == base &&
+              stream[0].pairs == std::vector<Word>{0x04030201, 0x08070605, 9, 10});
+        rejects([&] { decode_triangle({words, memory}); }, "unsupported_operation", 0);
+        rejects([&] { inspect({words, {}}); }, "missing_range", 0, base, 16);
+        words[0] |= 1;
+        rejects(read, "unsupported_table", 0);
+        words[0] = header;
+        words[1]++;
+        rejects(read, "unsupported_table", 0);
+        words[1]--;
+        words[3] = 0;
+        rejects(read, "unsupported_table", 0);
+        words[3] = 0x80000000;
+        words[4] = 0x4000;
+        rejects(read, "unsupported_table", 0);
+    }
+
+    // Missing C1 CX and SH data must not hide missing UC bytes.
+    Word words[]{0xc0039f00, 0, 2, 0x80000000, 1,
+                 0xc0036300, 8, 2, 0x80000000, 1,
+                 0xc0036400, 0x80, 1, 0x80000000, 1};
+    const auto c1 = RegisterTables::c1_uc_only;
+    const auto stream = inspect({words, memory}, c1);
+    check(stream[0].pairs.empty() && stream[1].pairs.empty() && stream[2].pairs.size() == 2);
+    rejects([&] { inspect({words, {}}, c1); }, "missing_range", 10, base, 8);
+    rejects([&] { inspect({words, memory}); }, "missing_range", 0, 0x200000000, 8);
+
+    // Aliased references still consume the shared expansion budget.
+    std::vector<uint8_t> large(8 * 0x3fff);
+    Snapshot shared[]{{base, large}};
+    for (auto offset : {0, 5, 10}) {
+        words[offset + 1] = 0x80;
+        words[offset + 2] = 1;
+        words[offset + 4] = 0x3fff;
+    }
+    rejects([&] { inspect({words, shared}); }, "table_limit", 10);
+}
+
 int main() {
+    test_indirect_tables();
     test_synthetic_registers();
     test_fragment_gain();
     std::array<Word, 10> words{0xc0001000, 9, 0xc0036400, 0x80, 1, 0x80000000, 1,
