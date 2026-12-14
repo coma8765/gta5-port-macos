@@ -464,6 +464,18 @@ inline bool verify_texture_map(cpu::Engine& engine, const cpu::Registers& r, uin
            std::bit_cast<std::array<uint32_t, 2>>(locals) == std::array<uint32_t, 2>{0, 832};
 }
 
+inline bool verify_texture_rows(cpu::GuestMemory& memory) {
+    // Read only the active source pixels. The remaining expected bytes stay
+    // zero so the comparison also covers every byte of destination padding.
+    std::array<uint8_t, texture_pitch> expected{}, actual{};
+    for (uint64_t y = 0; y < 540; ++y) {
+        if (memory.read(pixel_address + y * 3200, std::span(expected).first(3200)) != cpu::CopyResult::ok ||
+            memory.read(texture_address + y * texture_pitch, actual) != cpu::CopyResult::ok ||
+            actual != expected) return false;
+    }
+    return true;
+}
+
 inline bool verify_records(cpu::Engine& engine, const Result& result, Through through,
                            uint64_t bias, uint64_t frame) {
     auto& memory = engine.memory();
@@ -561,14 +573,7 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
         if (!next("libc.prx", "tIhsqj0qsFE#D#E", 0x2252698, 0x168995, frame - 56) ||
             r.rdi != pixel_address || result.allocation != pixel_address ||
             !engine.gpu_readable(texture_address, texture_size)) return false;
-        // The guest uploads rows through ordinary memcpy calls. Check every
-        // pixel and the untouched end of each row before the source is freed.
-        std::array<uint8_t, texture_pitch> row{};
-        for (uint64_t y = 0; y < 540; ++y) {
-            if (memory.read(pixel_address + y * 3200, std::span(row).first(3200)) != cpu::CopyResult::ok ||
-                !read(texture_address + y * texture_pitch, row)) return false;
-        }
-        return true;
+        return verify_texture_rows(memory);
     }
     case Through::texture_map:
         return next("libc.prx", "Q3VBxCXhUHs#D#E", 0x2252680, 0x1ce0f, frame - 216) &&
