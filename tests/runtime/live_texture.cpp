@@ -4,6 +4,8 @@
 #include "agc_prim.hpp"
 #include "agc_pixel.hpp"
 #include "post_pixel.hpp"
+#include "static_guard.hpp"
+#include "random.hpp"
 #include "agc_direct.hpp"
 #include "agc_payload.hpp"
 #include "agc_interpolant.hpp"
@@ -461,6 +463,8 @@ void libc_calls() {
               "parked callable exposed to libc");
     }
     r.rdi = r.rdx = 0;
+    check(resolve("Q4rRL34CEeE#D#E").value().service == Service::sinf, "scalar sine");
+    check(resolve("-P6FNMzk2Kc#D#E").value().service == Service::cosf, "scalar cosine");
     check(resolve("88Vv-AzHVj8#D#E").value().service == Service::fmodf, "scalar remainder");
     check(!resolve("88Vv-AzHVj8#D#E", true), "deferred scalar remainder");
     r.rdi = 32;
@@ -1254,6 +1258,8 @@ int main(int argc, char** argv) try {
     mapping();
     libc_calls();
     post_pixel_calls();
+    test_static_guard();
+    test_guest_rand();
     frame_call_order();
     voice_return_counts();
     repeated_lookup();

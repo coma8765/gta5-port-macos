@@ -60,6 +60,10 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
         return PlatformCall{Service::ldexp, pc, ret, r.rsp, 0};
     if (services::powf_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
         return PlatformCall{Service::powf, pc, ret, r.rsp, 0};
+    if (services::sinf_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
+        return PlatformCall{Service::sinf, pc, ret, r.rsp, 0};
+    if (services::cosf_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
+        return PlatformCall{Service::cosf, pc, ret, r.rsp, 0};
     if (services::fmodf_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
         return PlatformCall{Service::fmodf, pc, ret, r.rsp, 0};
     if (services::malloc_binding(binding, pc) && r.rdi && r.rdi <= services::Heap::capacity)

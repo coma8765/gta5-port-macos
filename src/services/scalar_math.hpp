@@ -19,6 +19,26 @@ inline float guest_powf(float base, float exponent) {
     return result;
 }
 
+inline constexpr auto sinf_nid = "Q4rRL34CEeE";
+inline bool sinf_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, sinf_nid);
+}
+
+inline float guest_sinf(float value) {
+    if (!std::isfinite(value)) throw std::runtime_error("unsupported_sinf_argument");
+    return std::sin(value);
+}
+
+inline constexpr auto cosf_nid = "-P6FNMzk2Kc";
+inline bool cosf_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, cosf_nid);
+}
+
+inline float guest_cosf(float value) {
+    if (!std::isfinite(value)) throw std::runtime_error("unsupported_cosf_argument");
+    return std::cos(value);
+}
+
 inline constexpr auto fmodf_nid = "88Vv-AzHVj8";
 inline bool fmodf_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, fmodf_nid);

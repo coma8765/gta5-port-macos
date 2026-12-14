@@ -1,4 +1,6 @@
 #include "runtime/session.hpp"
+#include "services/static_guard.hpp"
+#include "services/random.hpp"
 #include "runtime/agc_flip.hpp"
 #include "runtime/agc_indirect.hpp"
 #include "runtime/agc_prim.hpp"
@@ -381,6 +383,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     auto lookup = main.launch_calls.begin();
     auto frame_site = main.frame_calls.begin();
     bool update_active = false;
+    services::StaticGuard update_guard;
+    services::Random random;
     uint64_t update_voice{}, update_gain_sp{};
     struct RegisterList { uint64_t packet{}, table{}, count{}, pending{}; };
     RegisterList context{}, shader_list{}, config{};
@@ -617,6 +621,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     r.rdi - next->source >= next->length || stack_word(engine, r.rsp + 24) != r.rdi ||
                     stack_word(engine, r.rsi) != 0x3000000400000010ull) return event;
                 next->source = r.rdi;
+            } else if (auto callback = std::ranges::find(main.update_calls, ret, &PlatformCall::return_pc);
+                       callback != main.update_calls.end() && joined_workers == parked.size() &&
+                       update_active && lookup == main.launch_calls.end() && event.exit.state.rsp == callback->rsp) {
+                next = *callback;
             } else if (auto gain = std::ranges::find(main.update_gains, event.exit.state.rsp, &PlatformCall::rsp);
                        gain != main.update_gains.end() && joined_workers == parked.size() &&
                        update_active && lookup == main.launch_calls.end() &&
@@ -1343,6 +1351,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return args.rax;
             })) return event;
             break;
+        case Service::sinf:
+        case Service::cosf: {
+            const bool sine = call.service == Service::sinf;
+            if (!run(sine ? services::sinf_binding : services::cosf_binding, [&](const auto& args) {
+                const auto value = engine.scalar_args(event.thread)[0];
+                engine.set_scalar_result(event.thread, sine ? services::guest_sinf(value) : services::guest_cosf(value));
+                return args.rax;
+            })) return event;
+            break;
+        }
         case Service::fmodf:
             if (!run(services::fmodf_binding, [&](const auto& args) {
                 const auto [value, divisor] = engine.scalar_args(event.thread);
@@ -1356,6 +1374,26 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return system_status.language(engine.memory(), args.rdi, args.rsi);
             })) return event;
             break;
+        case Service::random:
+            if (!update_active || !run(services::rand_binding, [&](const auto& args) {
+                if (args.rbp != call.output || !call.output ||
+                    stack_word(engine, args.rbp) != call.output + 0xc0)
+                    throw std::runtime_error("invalid_random_caller");
+                return random.next();
+            })) return event;
+            break;
+        case Service::guard_acquire:
+        case Service::guard_release: {
+            const bool enter = call.service == Service::guard_acquire;
+            if (!update_active || !run(enter ? services::guard_acquire_binding : services::guard_release_binding,
+                    [&](const auto& args) {
+                if (args.rdi != call.output || args.rbp != args.rsp + 0xb8)
+                    throw std::runtime_error("invalid_update_guard");
+                return enter ? update_guard.acquire(engine.memory(), args.rdi)
+                             : update_guard.release(engine.memory(), args.rdi);
+            })) return event;
+            break;
+        }
         case Service::sh_direct:
         case Service::pixel_direct:
             if (!frame_step || !run(sh_direct_binding, [&](const auto& args) {
