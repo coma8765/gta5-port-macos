@@ -15,7 +15,7 @@
 #include <vector>
 
 namespace ps5::cpu {
-extern thread_local unsigned deadline_polls;
+extern thread_local unsigned deadline_polls, round_batches;
 }
 
 using namespace ps5::cpu;
@@ -866,8 +866,14 @@ auto rounds_run(bool scalar, unsigned quantum, double& elapsed, unsigned repeats
 void rounds_tests() {
     double ignored;
     auto compare = [&](unsigned quantum, uint64_t stop = 0, uint64_t table = source, bool changed = false) {
+        round_batches = 0;
         auto expected = rounds_run(true, quantum, ignored, 1, stop, table, changed);
+        check(!round_batches, "scalar AES control batched");
         check(expected == rounds_run(false, quantum, ignored, 1, stop, table, changed), "AES rounds differ");
+#ifdef __ARM_FEATURE_AES
+        if (quantum == 16384) check(round_batches, "eligible AES loop stayed scalar");
+#endif
+        if (changed || stop || table != source) check(!round_batches, "unsafe AES batch");
     };
     for (unsigned q : {25, 26, 27, 51, 128, 217, 218, 219, 1050, 1242, 1243, 16384}) compare(q);
     compare(4096, code + 7 + 38);
