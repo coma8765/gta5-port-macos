@@ -363,26 +363,33 @@ void scalar_add() {
 }
 
 void scalar_multiply_rhs_alias() {
-    auto cpu = program({
-        0xc5, 0xfe, 0x6f, 0x0f,       // vmovdqu (%rdi),%ymm1
-        0xc5, 0xfe, 0x6f, 0x57, 0x20, // vmovdqu 32(%rdi),%ymm2
-        0xc5, 0xf2, 0x59, 0xd2,       // vmulss %xmm2,%xmm1,%xmm2
-        0xc5, 0xfe, 0x7f, 0x0f,
-        0xc5, 0xfe, 0x7f, 0x57, 0x20,
-        0xcc,
-    });
-    const Words lhs{0x40400000, 11, 12, 13, 14, 15, 16, 17};
-    const Words rhs{0x40000000, 21, 22, 23, 24, 25, 26, 27};
-    cpu->write(data, std::bit_cast<Ymm>(lhs));
-    cpu->write(data + 32, std::bit_cast<Ymm>(rhs));
-    const auto thread = cpu->create({.rip = code, .rdi = data});
-    const auto step = run(*cpu, thread, 3);
-    check(step.reason == Reason::budget && step.state.rip == code + 13, "VMULSS alias budget");
-    check(run(*cpu, thread).reason == Reason::service, "VMULSS alias resume");
-    const auto result = std::bit_cast<Words>(read(*cpu, data + 32));
-    check(result[0] == 0x40c00000, "VMULSS dst == rhs must multiply 3 by 2");
-    check(result == Words{0x40c00000, 11, 12, 13}, "VMULSS source lanes or YMM upper clearing");
-    check(read(*cpu, data) == std::bit_cast<Ymm>(lhs), "VMULSS changed lhs");
+    auto trial = [](uint32_t a, uint32_t b, uint32_t expected, uint32_t flags) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x0f,       // vmovdqu (%rdi),%ymm1
+            0xc5, 0xfe, 0x6f, 0x57, 0x20, // vmovdqu 32(%rdi),%ymm2
+            0xc5, 0xf2, 0x59, 0xd2,       // vmulss %xmm2,%xmm1,%xmm2
+            0xc5, 0xfe, 0x7f, 0x0f,
+            0xc5, 0xfe, 0x7f, 0x57, 0x20,
+            0x0f, 0xae, 0x5f, 0x40, 0xcc, // stmxcsr 64(%rdi)
+        });
+        const Words lhs{a, 11, 12, 13, 14, 15, 16, 17};
+        const Words rhs{b, 21, 22, 23, 24, 25, 26, 27};
+        cpu->write(data, std::bit_cast<Ymm>(lhs));
+        cpu->write(data + 32, std::bit_cast<Ymm>(rhs));
+        const auto thread = cpu->create({.rip = code, .rdi = data});
+        const auto step = run(*cpu, thread, 3);
+        check(step.reason == Reason::budget && step.state.rip == code + 13, "VMULSS alias budget");
+        check(run(*cpu, thread).reason == Reason::service, "VMULSS alias resume");
+        const auto result = std::bit_cast<Words>(read(*cpu, data + 32));
+        check(result[0] == expected, "VMULSS dst == rhs result");
+        check(result == Words{expected, 11, 12, 13}, "VMULSS source lanes or YMM upper clearing");
+        check(read(*cpu, data) == std::bit_cast<Ymm>(lhs), "VMULSS changed lhs");
+        check(std::bit_cast<Words>(read(*cpu, data + 64))[0] == (0x1f80 | flags), "VMULSS MXCSR");
+    };
+    trial(0x40400000, 0x40000000, 0x40c00000, 0); // 3 * 2 = 6
+    trial(0, 0xc0000000, 0x80000000, 0); // +0 * -2 = -0
+    trial(0x3f800001, 0x3f800001, 0x3f800002, 0x20); // rounded product
+    trial(0x00800001, 0x3f000000, 0x00400000, 0x30); // tiny and inexact
 }
 
 void scalar_fma() {
