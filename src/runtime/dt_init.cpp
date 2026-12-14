@@ -1,4 +1,5 @@
 #include "runtime/session.hpp"
+#include "runtime/agc_flip.hpp"
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
 #include "runtime/shader_upload.hpp"
@@ -81,7 +82,7 @@ bool allocator_callback(cpu::Engine& engine, const PreparedStartup& startup,
 // Qualify the direct CALL and RIP-relative PLT jump before dispatching
 // a constructor service. Only immutable executable bytes may supply them.
 bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_t slot, uint64_t thunk = 0,
-                  bool shader_guard = false) {
+                  bool shader_guard = false, const PlatformCall* queue = nullptr) {
     if (ret < init.text_begin + 5 || ret >= init.text_end) return false;
     std::array<uint8_t, 5> call{};
     engine.read(ret - 5, call);
@@ -91,7 +92,26 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
             bytes[bytes.size()-4], bytes[bytes.size()-3], bytes[bytes.size()-2], bytes.back()});
     };
     auto plt = ret + displacement(call);
-    if (shader_guard) {
+    if (queue && queue->service == Service::set_flip) thunk = queue->options;
+    if (queue && queue->service == Service::reset_queue) {
+        // CALL -> set operation and jump -> load the session state and jump -> PLT.
+        const auto load = queue->length;
+        if (plt != queue->options || plt < init.text_begin || plt > init.text_end - 10 ||
+            load < init.text_begin || load > init.text_end - 14) return false;
+        std::array<uint8_t, 10> op{};
+        engine.read(plt, op);
+        constexpr std::array<uint8_t, 6> set_op{0xbe, 0xff, 3, 0, 0, 0xe9};
+        if (!std::ranges::equal(set_op, std::span(op).first<6>()) ||
+            plt + 10 + displacement(op) != load) return false;
+        std::array<uint8_t, 14> state{};
+        engine.read(load, state);
+        int32_t rel{};
+        std::memcpy(&rel, state.data() + 3, 4);
+        if (state[0] != 0x48 || state[1] != 0x8d || state[2] != 5 ||
+            load + 7 + rel != queue->source || state[7] != 0x8b || state[8] != 0x10 ||
+            state[9] != 0xe9) return false;
+        plt = load + 14 + displacement(state);
+    } else if (shader_guard) {
         // This thunk rejects null arguments and misaligned code. Verify
         // each failure branch targets its own RET and the final JE leads
         // to the PLT for the requested provider.
@@ -117,7 +137,7 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
         std::memcpy(&rel, guard.data() + 29, 4);
         plt = thunk + 33 + rel;
     } else if (thunk) {
-        // Only driver queries may pass through the pinned tail jump.
+        // Only explicitly registered sites may use a tail jump.
         if (plt != thunk || thunk < init.text_begin || thunk > init.text_end - 5) return false;
         engine.read(thunk, call);
         if (call[0] != 0xe9) return false;
@@ -238,7 +258,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     // frame, immutable CALL/PLT and current slot before changing session state.
     auto platform_call = [&](const auto& site, auto binding_matches, auto invoke,
                              const char* bad_call, const char* bad_return, uint64_t thunk = 0,
-                             bool shader_guard = false, const PlatformCall* callback = nullptr) {
+                             bool shader_guard = false, const PlatformCall* callback = nullptr,
+                             const PlatformCall* queue = nullptr) {
         if (stopped(main.return_pc)) throw std::runtime_error(bad_call);
         if (event.exit.reason != cpu::Reason::service || event.exit.trap_pc != site.trap_pc)
             return false;
@@ -250,7 +271,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             before.fs != active_fs || before.rsp != site.rsp || (before.rsp & 15) != 8 ||
             before.rsp >= regs.rsp || stack_word(engine, before.rsp) != site.return_pc ||
             !(callback ? allocator_callback(engine, startup, *callback, before)
-                       : service_call(engine, init, site.return_pc, binding.target, thunk, shader_guard)) ||
+                       : service_call(engine, init, site.return_pc, binding.target, thunk, shader_guard, queue)) ||
             engine.memory().read(binding.target, slot) != cpu::CopyResult::ok ||
             std::bit_cast<uint64_t>(slot) != site.trap_pc ||
             engine.memory().read(site.trap_pc, stub) != cpu::CopyResult::ok ||
@@ -592,7 +613,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto thunk = next->service == Service::default_owner ||
                                    next->service == Service::max_name_length || next->service == Service::shader
                                    ? next->options : 0;
-                if (!service_call(engine, init, ret, binding.target, thunk, next->service == Service::shader)) return event;
+                if (!service_call(engine, init, ret, binding.target, thunk, next->service == Service::shader, &*next)) return event;
             }
             pending_boundary = true;
         }
@@ -604,7 +625,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                  (call.service == Service::registration_query || call.service == Service::default_owner ||
                                   call.service == Service::max_name_length || call.service == Service::shader)
                                      ? call.options : 0, call.service == Service::shader,
-                                 call.service == Service::callback_allocate ? &call : nullptr);
+                                 call.service == Service::callback_allocate ? &call : nullptr, &call);
         };
         switch (call.service) {
         case Service::pad_init:
@@ -1278,6 +1299,24 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return system_status.language(engine.memory(), args.rdi, args.rsi);
             })) return event;
             break;
+        case Service::reset_queue:
+            if (!frame_step || !run(reset_queue_binding, [&](const auto& args) {
+                std::array<uint8_t, 4> state{};
+                if (!agc.initialized() || args.rdi != call.output || args.rsi != 0x3ff ||
+                    args.rax != call.source || engine.memory().read(call.source, state) != cpu::CopyResult::ok ||
+                    args.rdx != std::bit_cast<uint32_t>(state))
+                    throw std::runtime_error("invalid_reset_queue");
+                return agc_reset_queue(engine, args);
+            })) return event;
+            break;
+        case Service::set_flip:
+            if (!frame_step || !run(set_flip_binding, [&](const auto& args) {
+                if (!agc.initialized() || args.rdi != call.output || !video_out.lookup(args.rsi) ||
+                    args.rsi > UINT32_MAX || args.rdx > UINT32_MAX || args.rcx != 1 || args.r8)
+                    throw std::runtime_error("invalid_set_flip");
+                return agc_set_flip(engine, args);
+            })) return event;
+            break;
         case Service::dialog_update:
             if (!frame_step || !run(services::save_dialog_update_binding, [&](const auto&) {
                 return dialogs.update_save_dialog();
@@ -1392,8 +1431,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             ++platform_calls;
         } else {
-            if (frame_step && ++frame_site == main.frame_calls.end()) frame_site = main.frame_calls.begin();
-            finish_continuation(next, launch_step, lookup, platform_calls, continued_calls);
+            if (frame_step) {
+                ++platform_calls;
+                if (++frame_site == main.frame_calls.end()) frame_site = main.frame_calls.begin();
+            } else finish_continuation(next, launch_step, lookup, platform_calls, continued_calls);
             // Only the pinned launch call after the parent's checked RET qualifies.
             if (launch_step && call.service == Service::bulk_zero && active_fs == caller.fs &&
                 joined_workers == parked.size())

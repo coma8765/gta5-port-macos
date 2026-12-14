@@ -1,5 +1,6 @@
 #pragma once
 #include "modes.hpp"
+#include "runtime/agc_flip.hpp"
 #include "ps5/loader.hpp"
 #include "services/game_intent.hpp"
 #include "services/video_out.hpp"
@@ -209,6 +210,8 @@ inline constexpr std::array adapters{
             user_trap + 150, services::pad_read_binding},
     Adapter{Through::launch, "libSceSaveDataDialog.native", services::save_dialog_update_nid,
             user_trap + 152, services::save_dialog_update_binding},
+    Adapter{Through::launch, "libSceAgc", reset_queue_nid, user_trap + 154, reset_queue_binding},
+    Adapter{Through::launch, "libSceAgc", set_flip_nid, user_trap + 156, set_flip_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {

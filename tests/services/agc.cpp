@@ -1,4 +1,5 @@
 #include "services/agc.hpp"
+#include "runtime/agc_queue.hpp"
 
 #include <algorithm>
 
@@ -67,6 +68,7 @@ void binding(std::string symbol, auto accept, auto other) {
 }
 
 int main() {
+    binding("TRO721eVt4g#B#C", runtime::reset_queue_binding, agc_init_binding);
     binding("23LRUSvYu1M#B#C", agc_init_binding, agc_trinity_binding);
     binding("BfBDZGbti7A#B#C", agc_trinity_binding, agc_init_binding);
     Memory memory;
