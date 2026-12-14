@@ -4,6 +4,7 @@
 #include "runtime/shader_upload.hpp"
 #include "runtime/sample_decoder.hpp"
 #include "runtime/decoded_upload.hpp"
+#include "runtime/nested_gain.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -546,6 +547,50 @@ void libc_calls() {
     check(!name(), "section name outside image");
 }
 
+void nested_gain() {
+    constexpr uint64_t bias = 0x800000, rsp = frame - 0x8aa8;
+    const auto site = nested_gain_site(bias, frame);
+    check(site.service == Service::sampler_gain, "wrong nested service");
+    cpu::Exit exit{cpu::Reason::service,
+        {.rip = user_trap + 31, .rsp = rsp, .rdi = 0x1056, .rsi = frame - 0x8a88, .rdx = 1,
+         .rbp = rsp + 56}, {}, user_trap + 30};
+    auto engine = cpu::unicorn();
+    auto ret = bias + 0x184be;
+    bool ready = true;
+    auto matches = [&] {
+        return matches_nested_gain(site, exit, ret, engine->memory(),
+                                   [&](uint64_t voice) { return ready && (voice == 0x1056 || voice == 0x104f); });
+    };
+    check(!matches(), "unmapped nested gain frame");
+    engine->map(frame - 0x9000, 4096, 6);
+    auto put = [&](uint64_t offset, uint64_t value) {
+        engine->write(rsp + offset, std::bit_cast<std::array<uint8_t, 8>>(value));
+    };
+    put(24, 0x1056);
+    put(64, bias + 0x1794a);
+    check(matches(), "valid nested sampler gain");
+    ready = false;
+    check(!matches(), "unconfigured nested voice");
+    ready = true;
+    auto& r = exit.state;
+    for (auto field : {&exit.trap_pc, &ret, &r.rip, &r.rsp, &r.rbp, &r.rsi, &r.rdx}) {
+        ++*field;
+        check(!matches(), "wrong nested gain site or frame");
+        --*field;
+    }
+    put(24, 0x1057);
+    check(!matches(), "wrong saved sampler");
+    r.rdi = 0x1057;
+    check(!matches(), "accepted an unconfigured sampler");
+    r.rdi = 0x104f;
+    put(24, r.rdi);
+    check(matches(), "second configured nested sampler");
+    r.rdi = 0x1056;
+    put(24, r.rdi);
+    put(64, bias + 0x17aef);
+    check(!matches(), "accepted mixer caller at nested sampler site");
+}
+
 void voice_return_counts() {
     constexpr PlatformCall pitch{Service::sampler_pitch, 0x1000, 0x2000, frame - 136, frame - 104, 0x104d};
     constexpr PlatformCall master{Service::voice_control, 0x1000, 0x3000, frame - 104, frame - 72, 0x4001};
@@ -998,6 +1043,7 @@ int main(int argc, char** argv) try {
     mapping();
     libc_calls();
     voice_return_counts();
+    nested_gain();
     continuation();
     shader_upload();
     standalone_mapping(0);

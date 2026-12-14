@@ -565,6 +565,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->post_join_gain = PlatformCall{Service::sampler_gain,
                                     user_trap + 30, image.bias + 0x184be, inner_frame - 136,
                                     inner_frame - 104, image.bias + 0x1794a, 1};
+                                startup.main_call->nested_gain = nested_gain_site(image.bias, inner_frame);
                                 startup.main_call->mixer_gain = PlatformCall{Service::mixer_gain,
                                     user_trap + 30, image.bias + 0x184be, inner_frame - 88,
                                     inner_frame - 56, image.bias + 0x17aef, 1};

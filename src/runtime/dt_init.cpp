@@ -5,6 +5,7 @@
 #include "services/strings.hpp"
 #include "runtime/sample_decoder.hpp"
 #include "runtime/decoded_upload.hpp"
+#include "runtime/nested_gain.hpp"
 #include "services/scalar_math.hpp"
 #include "services/compare.hpp"
 #include "services/format.hpp"
@@ -548,6 +549,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     r.rdi - next->source >= next->length || stack_word(engine, r.rsp + 24) != r.rdi ||
                     stack_word(engine, r.rsi) != 0x3000000400000010ull) return event;
                 next->source = r.rdi;
+            } else if (main.nested_gain && joined_workers == parked.size() &&
+                       matches_nested_gain(*main.nested_gain, event.exit, ret, engine.memory(),
+                                           [&](uint64_t voice) { return ngs2.sampler_ready(voice); })) {
+                next = *main.nested_gain;
             } else if (main.mixer_gain && joined_workers == parked.size() &&
                        ret == main.mixer_gain->return_pc && event.exit.state.rsp == main.mixer_gain->rsp &&
                        stack_word(engine, main.mixer_gain->rsp + 64) == main.mixer_gain->source) {

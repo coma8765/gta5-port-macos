@@ -40,6 +40,12 @@ inline PlatformCall decoder_fill_run(uint64_t bias, uint64_t frame) {
             frame - 8768, 15, 318, 138};
 }
 
+inline PlatformCall nested_gain_site(uint64_t bias, uint64_t frame) {
+    const auto rsp = frame - 0x8aa8;
+    return {Service::sampler_gain, user_trap + 30, bias + 0x184be, rsp, rsp + 32,
+            bias + 0x1794a, 1};
+}
+
 inline TextureSites texture_sites(uint64_t bias, uint64_t frame) {
     return {
         {Service::direct_allocate, user_trap + 76, bias + 0x1a105, frame - 360, frame - 280, 65536, texture_size},
