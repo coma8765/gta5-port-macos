@@ -473,9 +473,18 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     {Service::language, activate(Through::launch, 0x22529b0, "fZo48un7LK4#J#K"),
                                      image.bias + 0x1e5f4, inner_frame + 24, inner_frame + 52},
                                     {Service::copy, user_trap + 10, image.bias + 0x16121c, inner_frame + 104,
-                                     application_storage + 0x75448, inner_frame + 300, 36},
+                                     application_storage + 0x75448, inner_frame + 300, 36}};
+                                startup.main_call->sampler_setup = {
                                     {Service::voice_handle, user_trap + 26, image.bias + 0x176b2,
-                                     inner_frame - 56, image.bias + 0x2271ce8, 0, services::Ngs2::sampler_handle}};
+                                     inner_frame - 56, image.bias + 0x2271ce8, 0, services::Ngs2::sampler_handle},
+                                    {Service::voice_control, user_trap + 28, image.bias + 0x183c0,
+                                     inner_frame - 152, inner_frame - 112, 0x1000},
+                                    {Service::voice_run, user_trap + 30, image.bias + 0x1843a,
+                                     inner_frame - 120, inner_frame - 88, 0x1000, 1},
+                                    {Service::voice_control, user_trap + 28, image.bias + 0x174d7,
+                                     inner_frame - 136, inner_frame - 96, 0x1000},
+                                    {Service::voice_run, user_trap + 30, image.bias + 0x184be,
+                                     inner_frame - 120, inner_frame - 88, 0x1000, 1}};
                                 startup.main_call->shader_image_slot = inner_frame - 80;
                                 startup.main_call->shader_upload = pixel_shader_sites(image.bias, inner_frame);
                                 startup.main_call->continuation = LibcContinuation{

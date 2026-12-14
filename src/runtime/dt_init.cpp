@@ -311,6 +311,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     // session directory and checks for its first file.
     services::SaveMount saves;
     auto lookup = main.launch_calls.begin();
+    auto sampler = main.sampler_setup.begin();
+    unsigned sampler_index{};
     uint64_t save_point{}, formatted_address{};
     std::array<uint8_t, 64> formatted{};
     size_t formatted_length{};
@@ -322,7 +324,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     auto site = main.calls.begin();
     for (;;) {
         std::optional<PlatformCall> next;
-        bool texture = false, shader_step = false, launch_step = false;
+        bool texture = false, shader_step = false, launch_step = false, sampler_step = false;
         if (site == main.calls.end()) {
             if (!main.continuation) break;
             if (stopped(main.return_pc)) {
@@ -356,6 +358,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                        last_allocation.value_or(0), allocation_size, event.exit, ret, cancel, deadline);
             } else if (const auto& copy = main.continuation->buffer_copy; copy && ret == copy->return_pc) {
                 next = views.copy(*copy, event.exit, heap, engine);
+            } else if (sampler != main.sampler_setup.end() && ret == sampler->return_pc) {
+                if (sampler_index >= services::Ngs2::sampler_voices) return event;
+                sampler_step = true;
+                next = *sampler;
+                if (next->service == Service::voice_handle) {
+                    next->output += sizeof(uint64_t) * sampler_index;
+                    next->source = sampler_index;
+                } else {
+                    next->source += sampler_index;
+                }
             } else if (lookup != main.launch_calls.end() && ret == lookup->return_pc) {
                 launch_step = true;
                 next = *lookup;
@@ -611,7 +623,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::ngs2_voice_handle_binding, [&](const auto& args) {
                 if (args.rsi != call.source || args.rdx != call.output)
                     throw std::runtime_error("invalid_platform_call");
-                if (launch_step && args.rdi != call.length)
+                if (sampler_step && args.rdi != call.length)
                     throw std::runtime_error("invalid_sampler_rack");
                 return ngs2.voice_handle(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
@@ -621,6 +633,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::ngs2_voice_control_binding, [&](const auto& args) {
                 if (args.rdi != call.source || args.rsi != call.output)
                     throw std::runtime_error("invalid_platform_call");
+                if (sampler_step) return ngs2.sampler_control(engine.memory(), args.rdi, args.rsi);
                 return ngs2.voice_control(engine.memory(), args.rdi, args.rsi);
             })) return event;
             ++configured;
@@ -629,8 +642,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::ngs2_voice_run_binding, [&](const auto& args) {
                 if (args.rdi != call.source || args.rsi != call.output || args.rdx != call.length)
                     throw std::runtime_error("invalid_platform_call");
+                if (sampler_step) return ngs2.sampler_run(engine.memory(), args.rdi, args.rsi, args.rdx);
                 return ngs2.voice_run(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
+            // Sampler routing and gain commands are not PLAY events.
+            if (sampler_step) break;
             playing = ngs2.voice_playing(call.source);
             ++play_count;
             break;
@@ -953,6 +969,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (event.exit.reason != cpu::Reason::stopped) return event;
             }
             if (call.service == Service::deallocate) ++texture_uploads;
+        } else if (sampler_step) {
+            if (++sampler == main.sampler_setup.end()) {
+                if (!ngs2.sampler_ready(call.source)) throw std::runtime_error("incomplete_sampler_setup");
+                sampler = main.sampler_setup.begin();
+                ++sampler_index;
+            }
+            ++platform_calls;
         } else if (launch_step) {
             ++lookup;
             ++platform_calls;

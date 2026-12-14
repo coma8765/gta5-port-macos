@@ -82,7 +82,7 @@ struct MainCall {
     std::vector<TextureSites> alternate_textures{};
     std::vector<PlatformCall> shader_upload{};
     uint64_t shader_image_slot{};
-    std::vector<PlatformCall> launch_calls{};
+    std::vector<PlatformCall> launch_calls{}, sampler_setup{};
 };
 MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);
 
