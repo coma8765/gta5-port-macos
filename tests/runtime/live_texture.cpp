@@ -101,16 +101,44 @@ void dcb_profile() {
     ++r.rdi;
     check(!valid(), "accepted displaced DCB descriptor");
     --r.rdi;
+
+    loader::Binding binding{};
+    binding.type = 7;
+    binding.target = slot;
+    binding.value = submit;
+    binding.decision = loader::BindingDecision::bound;
+    binding.symbol = "UglJIZjGssM#A#B";
+    binding.required = {"libSceAgcDriver.prx", 0x209, "257/1", loader::SymbolKind::function, binding.symbol};
+    binding.selected = loader::Provider{binding.required, loader::ProviderSource::runtime, submit};
+    const auto site = dcb_site(*engine, binding, submit, bias, frame, end);
+    auto reject = [&](std::string_view reason, uint64_t address, size_t bytes) {
+        try {
+            site.ranges(r);
+        } catch (const gpu::Error& e) {
+            check(reason == e.reason && e.address == address && e.bytes == bytes &&
+                  e.submit_pc == submit && e.queue_id == 1 && e.draw_index == 0,
+                  "wrong live DCB diagnostic");
+            return;
+        }
+        throw std::runtime_error("accepted invalid live DCB submission");
+    };
+    reject("invalid_dcb_slot", slot, 8);
+    engine->write(slot, std::bit_cast<std::array<uint8_t, 8>>(submit));
+    engine->map(0x200000, 16384, 6);
+    engine->protect_data(0x200000, 16384, 6);
+    check(site.ranges(r).commands.address == r.rsi, "valid live DCB command range");
+    put(16, 2);
+    reject("invalid_dcb_frame", sp, 104);
     put(16, 0x100000001);
-    check(!valid(), "accepted DCB flag");
-    for (auto count : {0u, 0xfffffu, 0x100000u}) {
+    reject("unsupported_dcb_flags", r.rdi, 16);
+    for (auto count : {0u, 65537u, 0xfffffu, 0x100000u}) {
         put(16, r.rdx = count);
-        check(valid() == (count == 0xfffff), "incorrect DCB count bounds");
+        reject("invalid_dcb_range", r.rsi, count * 4);
     }
     put(16, r.rdx = 1);
     for (uint64_t base : std::array<uint64_t, 3>{0, 0x200001, UINT64_MAX - 3}) {
         put(8, r.rsi = base);
-        check(!valid(), "accepted invalid DCB command range");
+        reject("invalid_dcb_range", base, 4);
     }
 }
 

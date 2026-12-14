@@ -460,25 +460,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 // Decoding never acknowledges or resumes the guest.
                                 require(verify_dcb_chain(*engine, image.bias), "invalid_dcb_call_chain");
                                 const auto submit = activate(Through::launch, dcb_slot_offset, "UglJIZjGssM#A#B");
-                                auto site = agc_submit_dcb(*engine, *startup.targets.at(submit), submit,
-                                                           image.bias + 0x226bf);
-                                site.ranges = [read = std::move(site.ranges), &memory = engine->memory(),
-                                               bias = image.bias, low = top - stack_size, high = startup.entry.rsp,
-                                               submit](const cpu::Registers& args) {
-                                    auto reject = [&](const char* reason, uint64_t address, size_t size) {
-                                        gpu::Error e{reason, 0, address, size, "metadata"};
-                                        e.submit_pc = submit;
-                                        e.queue_id = 1;
-                                        e.draw_index = 0;
-                                        throw e;
-                                    };
-                                    if (!verify_dcb_slot(memory, bias, submit))
-                                        reject("invalid_dcb_slot", bias + dcb_slot_offset, 8);
-                                    if (!verify_dcb_frame(memory, args, bias, low, high))
-                                        reject("invalid_dcb_frame", args.rsp, 104);
-                                    return read(args);
-                                };
-                                startup.graphics = std::move(site);
+                                startup.graphics = dcb_site(*engine, *startup.targets.at(submit), submit,
+                                                            image.bias, top - stack_size, startup.entry.rsp);
                                 constexpr uint64_t nested_depth = 96;
                                 startup.main_call->texture = texture_sites(image.bias, inner_frame);
                                 startup.main_call->alternate_textures = {

@@ -1,10 +1,11 @@
 #pragma once
 
-#include "ps5/cpu.hpp"
+#include "runtime/agc_submit.hpp"
 
 #include <array>
 #include <bit>
 #include <cstring>
+#include <utility>
 
 namespace ps5::runtime::live_profile {
 inline constexpr uint32_t dcb_slot_offset = 0x2252a10;
@@ -49,11 +50,31 @@ inline bool verify_dcb_frame(cpu::GuestMemory& memory, const cpu::Registers& r, 
         (r.rsp & 15) != 8 || stack_end - r.rsp < sizeof(words) || r.rbp != r.rsp + 0x28 || r.rdi != r.rsp + 8 ||
         memory.read(r.rsp, {reinterpret_cast<uint8_t*>(words.data()), sizeof(words)}) != cpu::CopyResult::ok)
         return false;
-    const auto count = uint32_t(r.rdx);
+    // Only establish that the two arguments match the saved registers.
+    // The adapter classifies flags and command ranges with precise locations.
     return words[0] == bias + 0x226bf && words[5] == r.rsp + 0x58 &&
            words[6] == bias + 0x1dba3 && words[12] == bias + 0x1d280 &&
-           words[1] == r.rsi && r.rsi && !(r.rsi % 4) && uint32_t(words[2]) == count &&
-           uint8_t(words[2] >> 32) == 0 && count && count <= 0xfffff &&
-           r.rsi <= UINT64_MAX - uint64_t(count) * 4;
+           words[1] == r.rsi && uint32_t(words[2]) == uint32_t(r.rdx);
+}
+
+inline GraphicsSite dcb_site(cpu::Engine& engine, const loader::Binding& binding, uint64_t submit,
+                             uint64_t bias, uint64_t low, uint64_t high) {
+    auto site = agc_submit_dcb(engine, binding, submit, bias + 0x226bf);
+    site.ranges = [read = std::move(site.ranges), &memory = engine.memory(), bias, low, high,
+                   submit](const cpu::Registers& args) {
+        auto reject = [&](const char* reason, uint64_t address, size_t size) {
+            gpu::Error e{reason, 0, address, size, "metadata"};
+            e.submit_pc = submit;
+            e.queue_id = 1;
+            e.draw_index = 0;
+            throw e;
+        };
+        if (!verify_dcb_slot(memory, bias, submit))
+            reject("invalid_dcb_slot", bias + dcb_slot_offset, 8);
+        if (!verify_dcb_frame(memory, args, bias, low, high))
+            reject("invalid_dcb_frame", args.rsp, 104);
+        return read(args);
+    };
+    return site;
 }
 }
