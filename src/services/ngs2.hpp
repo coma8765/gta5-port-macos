@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps5/cpu.hpp"
+#include "services/direct_memory.hpp"
 #include "services/libc_binding.hpp"
 
 #include <array>
@@ -298,15 +299,7 @@ public:
             (rack.id == reverb_id && !reverb_outputs_) ||
             (rack.id == submixer_id && !channels_[index]))
             throw std::runtime_error("ngs2_voice_not_configured");
-        std::array<uint8_t, 16> bytes{};
-        if (!command || memory.read(command, bytes) != cpu::CopyResult::ok)
-            throw std::runtime_error("ngs2_command_unreadable");
-        const auto words = std::bit_cast<std::array<uint32_t, 4>>(bytes);
-        // flags 0, type 4, count 0. The event union consumes its low u32 only.
-        if (words[0] != 2 || words[1] != 0x400 || words[2] != 1)
-            throw std::runtime_error("unsupported_ngs2_voice_event");
-        playing_.insert(handle);
-        return 0;
+        return play_command(memory, handle, command);
     }
 
     // Silent, per-voice startup sequence. AnyPS5 at the pinned revision
@@ -325,6 +318,7 @@ public:
             if (p.size_next != 40 || p.id != 0x10000000 || p.waveform != 0x12 ||
                 (p.channels != 1 && p.channels != 2) || p.rate != 48000 || p.config || p.offset || p.margin || p.mask)
                 throw std::runtime_error("unsupported_ngs2_voice_command");
+            samples_[handle - lookup_rack(sampler_handle)->first_voice].channels = p.channels;
             stage = SamplerStage::configured;
         } else if (stage == SamplerStage::matrix) {
             struct Patch {
@@ -390,7 +384,74 @@ public:
                samplers_[handle - rack->first_voice] == SamplerStage::ready;
     }
 
+    // AnyPS5 Ngs2Types.hpp:560-569,579-585. Only a single checked I16
+    // block is accepted. The silent service neither reads nor retains PCM.
+    uint32_t sampler_block(cpu::GuestMemory& memory, uint64_t handle, uint64_t command,
+                           uint64_t expected_block, const DirectMemory& direct) {
+        auto& sample = checked_sample(memory, handle);
+        if (sample.queued || voice_playing(handle))
+            throw std::runtime_error("invalid_ngs2_sampler_sequence");
+        struct AddBlock {
+            uint32_t size_next, id;
+            uint64_t data;
+            uint32_t flags, count;
+            uint64_t blocks;
+        };
+        struct Block {
+            uint64_t offset, size;
+            uint32_t repeats, skip, frames, reserved;
+            uint64_t user_data;
+        };
+        static_assert(sizeof(AddBlock) == 32 && sizeof(Block) == 40);
+        const auto p = sampler_command<AddBlock>(memory, command);
+        if (p.size_next != 32 || p.id != 0x10000001 || p.flags != 4 || p.count != 1 ||
+            !p.blocks || p.blocks != expected_block)
+            throw std::runtime_error("unsupported_ngs2_voice_command");
+        const auto block = sampler_command<Block>(memory, p.blocks);
+        const auto stride = 2u * sample.channels;
+        if (block.offset || !block.size || (block.repeats && block.repeats != UINT32_MAX) ||
+            block.skip || block.reserved || block.user_data || !stride || block.size % stride ||
+            block.frames != block.size / stride || !direct.cpu_contains(p.data, block.size))
+            throw std::runtime_error("invalid_ngs2_sampler_block");
+        sample.queued = true;
+        return 0;
+    }
+
+    uint32_t sampler_play(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, uint64_t count) {
+        if (count != 1) throw std::runtime_error("unsupported_ngs2_voice_count");
+        auto& sample = checked_sample(memory, handle);
+        if (!sample.queued) throw std::runtime_error("invalid_ngs2_sampler_sequence");
+        checked_submixer(memory, voice_destination(handle));
+        const auto result = play_command(memory, handle, command);
+        sample.queued = false;
+        return result;
+    }
+
 private:
+    struct Sample {
+        uint32_t channels{};
+        bool queued{};
+    };
+    std::array<Sample, sampler_voices> samples_{};
+
+    Sample& checked_sample(cpu::GuestMemory& memory, uint64_t handle) {
+        if (checked_sampler(memory, handle) != SamplerStage::ready)
+            throw std::runtime_error("invalid_ngs2_sampler_sequence");
+        return samples_[handle - lookup_rack(sampler_handle)->first_voice];
+    }
+
+    uint32_t play_command(cpu::GuestMemory& memory, uint64_t handle, uint64_t command) {
+        std::array<uint8_t, 16> bytes{};
+        if (!command || memory.read(command, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("ngs2_command_unreadable");
+        const auto words = std::bit_cast<std::array<uint32_t, 4>>(bytes);
+        // flags 0, type 4, count 0. The event union consumes its low u32 only.
+        if (words[0] != 2 || words[1] != 0x400 || words[2] != 1)
+            throw std::runtime_error("unsupported_ngs2_voice_event");
+        playing_.insert(handle);
+        return 0;
+    }
+
     enum class SamplerStage : uint8_t { empty, configured, matrix, patched, ready };
     std::array<SamplerStage, sampler_voices> samplers_{};
     std::map<uint64_t, float> gains_;
