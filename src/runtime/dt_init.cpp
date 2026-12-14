@@ -2,6 +2,7 @@
 #include "services/static_guard.hpp"
 #include "services/random.hpp"
 #include "runtime/agc_flip.hpp"
+#include "runtime/agc_event.hpp"
 #include "runtime/agc_indirect.hpp"
 #include "runtime/agc_prim.hpp"
 #include "runtime/agc_pixel.hpp"
@@ -102,7 +103,7 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
     };
     auto plt = ret + displacement(call);
     if (queue && (queue->service == Service::set_flip || queue->service == Service::sh_direct ||
-                  queue->service == Service::pixel_direct ||
+                  queue->service == Service::pixel_direct || queue->service == Service::event_write ||
                   (queue->service >= Service::cx_indirect && queue->service <= Service::uc_add)))
         thunk = queue->options;
     if (queue && queue->service == Service::reset_queue) {
@@ -1392,6 +1393,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::system_param_binding, [&](const auto& args) {
                 if (args.rsi != call.output) throw std::runtime_error("invalid_platform_call");
                 return system_status.language(engine.memory(), args.rdi, args.rsi);
+            })) return event;
+            break;
+        case Service::event_write:
+            if (!update_active || !run(event_write_binding, [&](const auto& args) {
+                if (!agc.initialized() || args.rdi != command_buffer || args.rdi != call.output ||
+                    args.rsi != call.source || !call.callers ||
+                    !call.callers->matches(args, [&](uint64_t a) { return stack_word(engine, a); }))
+                    throw std::runtime_error("invalid_event_caller");
+                return agc_event_write(engine, args);
             })) return event;
             break;
         case Service::pad_vibration:
