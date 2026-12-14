@@ -31,6 +31,13 @@ inline constexpr uint64_t texture_address = input_address + 65536;
 inline constexpr uint64_t texture_pitch = 832 * 4;
 inline constexpr uint64_t texture_size = 28 * 65536;
 
+inline bool verify_texture_release(cpu::Engine&, uint64_t pointer, uint64_t size);
+
+inline PlatformCall allocator_site(uint64_t bias, uint64_t rsp, uint64_t size) {
+    return {Service::callback_allocate, allocation_trap, bias + 0x100d60, rsp,
+            bias + 0x2d77938, bias + 0x2272580, size, bias + 0x2252620};
+}
+
 inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t bias,
                     uint64_t frame, auto activate) {
     const auto save = bias + 0x2d77670;
@@ -345,8 +352,7 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
             reset_index(second_table);
         }
         if (through >= Through::callback_allocation)
-            calls.push_back({Service::callback_allocate, allocation_trap, bias + 0x100d60, frame + 72,
-                             bias + 0x2d77938, bias + 0x2272580, 4634048, bias + 0x2252620});
+            calls.push_back(allocator_site(bias, frame + 72, 4634048));
         if (through >= Through::application_storage)
             calls.push_back({Service::bulk_zero, service_base + 2, bias + 0x15f573, frame + 104,
                              application_storage, 0, 4634048});
@@ -386,6 +392,9 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
         if (through >= Through::reader_free)
             calls.push_back({Service::deallocate, activate(Through::reader_free, 0x2252698, "tIhsqj0qsFE#D#E"),
                              bias + 0x181c91, frame - 632, first_worker_data + 16 * 16});
+        // Launch has only the parent runnable here. Use the existing pixel
+        // quantum for inflation too, after the checked reader release RET.
+        if (through == Through::launch) calls.back().batch_after_return = 16384;
         if (through >= Through::image_header)
             calls.push_back({Service::fill, service_base + 2, bias + 0x1923ad, frame - 1992,
                              frame - 1843, 0, 3});
@@ -446,6 +455,12 @@ inline void records(std::vector<PlatformCall>& calls, Through through, uint64_t 
                 calls.push_back({Service::copy, user_trap + 10, bias + 0x1ce0f, frame - 216,
                                  texture_address + y * texture_pitch, pixel_address + y * 3200, 3200});
         }
+        if (through == Through::launch) {
+            calls.push_back({Service::deallocate, free_trap, bias + 0x168995, frame - 56, pixel_address});
+            calls.back().before_free = verify_texture_release;
+            calls.push_back({Service::allocate, allocation_trap, bias + 0x58dd, frame - 344,
+                             0, 0, 565184});
+        }
     }
 }
 
@@ -474,6 +489,11 @@ inline bool verify_texture_rows(cpu::GuestMemory& memory) {
             actual != expected) return false;
     }
     return true;
+}
+
+inline bool verify_texture_release(cpu::Engine& engine, uint64_t pointer, uint64_t size) {
+    return pointer == pixel_address && size == 540 * 3200 &&
+           engine.gpu_readable(texture_address, texture_size) && verify_texture_rows(engine.memory());
 }
 
 inline bool verify_records(cpu::Engine& engine, const Result& result, Through through,
@@ -569,6 +589,10 @@ inline bool verify_records(cpu::Engine& engine, const Result& result, Through th
     case Through::sync_owner:
         return next("libSceAgcDriver.prx", "uJziRsODk1c#A#B", 0x2252a88, 0x30260, local - 8) &&
                r.rdi == local + 28;
+    case Through::launch:
+        // Never compare against freed heap bytes. An unqualified next trap
+        // remains diagnostic, even after the upload and release returned.
+        return false;
     case Through::texture_upload: {
         if (!next("libc.prx", "tIhsqj0qsFE#D#E", 0x2252698, 0x168995, frame - 56) ||
             r.rdi != pixel_address || result.allocation != pixel_address ||

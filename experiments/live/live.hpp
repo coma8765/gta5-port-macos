@@ -9,7 +9,7 @@ struct LiveReport {
     Result result;
     std::optional<bool> unchanged;
     unsigned eager{}, relative{}, lazy{}, deferred{};
-    bool verified{};
+    bool verified{}, texture_source_released{};
     unsigned verified_prefixes{}, prefix_dispatches{};
 };
 // Advance only from a verified boundary. Preserve the last attempt on

@@ -49,6 +49,12 @@ struct PlatformCall {
     uint64_t source{}, length{}, options{};
     // Opt-in only after the service and its guest RET have been verified.
     unsigned batch_after_return{};
+    // Optional live profile invariant checked while the allocation is still owned.
+    bool (*before_free)(cpu::Engine&, uint64_t pointer, uint64_t size){};
+};
+struct LibcContinuation {
+    uint64_t image_begin, image_end, stack_begin, stack_end, temporary_begin;
+    std::optional<PlatformCall> allocator{}, resize{};
 };
 struct MainCall {
     uint64_t address, return_pc;
@@ -57,6 +63,7 @@ struct MainCall {
     std::optional<VideoOutCall> video{};
     std::optional<UserServiceCall> user_service{};
     std::vector<PlatformCall> calls{};
+    std::optional<LibcContinuation> continuation{};
 };
 MainCall verify_main_call(const loader::Plan&, std::span<const uint8_t> file);
 

@@ -118,7 +118,7 @@ class Session {
     services::GameIntent game_intent;
     bool returned_intent{};
     bool entered_main{};
-    unsigned main_services{}, repeated_fills{};
+    unsigned main_services{}, repeated_fills{}, continued_calls{}, guarded_releases{};
     bool entered_init{}, finished_init{};
     unsigned completed_ctors{}, completed_services{};
     Event run_dt_init(Event, std::span<const Trap>, const PreparedStartup&, std::stop_token);
@@ -184,6 +184,8 @@ public:
     bool main_entered() const { return entered_main; }
     unsigned extra_fills() const { return repeated_fills; }
     unsigned main_returns() const { return main_services; }
+    unsigned continued_libc_calls() const { return continued_calls; }
+    unsigned verified_releases() const { return guarded_releases; }
     bool dt_init_entered() const { return entered_init; }
     bool dt_init_returned() const { return finished_init; }
     unsigned constructors_returned() const { return completed_ctors; }

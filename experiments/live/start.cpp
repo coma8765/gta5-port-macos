@@ -452,6 +452,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 if (step.stage <= through) calls.push_back(step.site);
                             if (through > Through::outputs)
                                 records(calls, through, image.bias, inner_frame, activate);
+                            if (through == Through::launch)
+                                startup.main_call->continuation = LibcContinuation{
+                                    image.bias, image.bias + image.module.segments.back().vaddr,
+                                    top - stack_size, startup.entry.rsp - 48, image_data,
+                                    allocator_site(image.bias, inner_frame - 88, 15110),
+                                    PlatformCall{Service::reallocate, user_trap + 110, image.bias + 0x192e3f,
+                                                 inner_frame - 1992, 0, 0, 16384}};
                         }
                     }
                 }
@@ -466,6 +473,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         return;
     }
     run_prepared(*engine, startup, result, prep.limits, prep.deadline);
+    if (through == Through::launch)
+        report.texture_source_released = result.verified_releases == 1 &&
+            engine->gpu_readable(texture_address, texture_size);
     if (enter_main) {
         const auto frame = startup.entry.rsp - 56;
         const auto& regs = result.exit.state;
@@ -504,7 +514,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             result.pad_initialized == pad && result.initial_user.has_value() == initial &&
             result.pad_handle.has_value() == opened &&
             result.game_intent_returned == intent && result.user_service_priority.has_value() == user &&
-            result.main_services + (through == Through::thread_pad_launch) == unsigned(2 + intent + 2 * video + user + startup.main_call->calls.size() + result.extra_fills) &&
+            result.main_services + (through == Through::thread_pad_launch) == unsigned(2 + intent + 2 * video + user + startup.main_call->calls.size() + result.extra_fills + result.continued_libc_calls) &&
             result.reason == ((query && !allocate) || (sampler && !sampler_alloc) || (sampler_create && !mix_create) || (control && through != Through::parameters && through < Through::outputs) ||
                               (through >= Through::attr_destroy && through <= Through::dialog_module &&
                                through != Through::save_zero) || through == Through::save_dialog ||
@@ -765,7 +775,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                 result.target == "m87BHxt-H60#L#M" &&
                 result.return_pc == startup.main_call->address + 0x54 && regs.rdi == frame - 48;
         }
-        if (!report.verified && (result.reason == "unresolved_call" || result.reason == "service_boundary"))
+        if (through != Through::launch && !report.verified &&
+            (result.reason == "unresolved_call" || result.reason == "service_boundary"))
             result.reason = "unexpected_boundary";
         return;
     }

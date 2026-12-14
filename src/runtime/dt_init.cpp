@@ -1,4 +1,5 @@
 #include "runtime/session.hpp"
+#include "runtime/libc_continuation.hpp"
 #include "services/strings.hpp"
 #include "services/compare.hpp"
 #include "services/format.hpp"
@@ -309,7 +310,28 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t missing_point{}, formatted_address{};
     std::array<uint8_t, 64> formatted{};
     size_t formatted_length{};
-    for (const auto& call : main.calls) {
+    auto site = main.calls.begin();
+    for (;;) {
+        std::optional<PlatformCall> next;
+        if (site == main.calls.end()) {
+            if (!main.continuation) break;
+            if (stopped(main.return_pc)) {
+                pending_boundary = true;
+                break;
+            }
+            if (event.exit.reason != cpu::Reason::service || event.exit.state.fs != active_fs ||
+                event.exit.state.rsp >= regs.rsp) return event;
+            const auto& binding = *startup.targets.at(event.exit.trap_pc);
+            const auto ret = stack_word(engine, event.exit.state.rsp);
+            next = next_libc_call(*main.continuation, heap, binding, event.exit, ret);
+            if (!next) return event;
+            if (next->service == Service::callback_allocate) {
+                if (!allocator_callback(engine, startup, *next, event.exit.state)) return event;
+            } else if (!service_call(engine, init, ret, binding.target)) return event;
+            pending_boundary = true;
+        }
+        const auto& call = next ? *next : *site++;
+
         if (!returned_user_service) throw std::runtime_error("invalid_platform_setup");
         auto run = [&](auto matches, auto invoke) {
             return platform_call(call, matches, invoke, "invalid_platform_call", "invalid_platform_return",
@@ -462,15 +484,26 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_platform_call");
                 return heap.realloc(engine.memory(), args.rdi, args.rsi);
             })) return event;
-            last_allocation = event.exit.state.rax;
-            allocation_size = call.length;
+            // A failed resize leaves the original allocation and its extent live.
+            if (!call.output || event.exit.state.rax) {
+                last_allocation = event.exit.state.rax;
+                allocation_size = call.length;
+            }
             break;
         case Service::deallocate:
             if (!run(services::free_binding, [&](const auto& args) {
                 if (args.rdi != call.output) throw std::runtime_error("invalid_platform_call");
+                if (call.before_free &&
+                    (last_allocation != args.rdi || !heap.contains(args.rdi, allocation_size) ||
+                     !call.before_free(engine, args.rdi, allocation_size)))
+                    throw std::runtime_error("invalid_release_source");
                 heap.free(args.rdi);
                 return args.rax;
             })) return event;
+            if (call.before_free) {
+                if (heap.contains(call.output, 1)) throw std::runtime_error("release_still_owned");
+                ++guarded_releases;
+            }
             if (last_allocation == call.output) {
                 last_allocation.reset();
                 allocation_size = 0;
@@ -835,6 +868,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         default: throw std::runtime_error("unsupported_platform_service");
         }
+        if (next) ++continued_calls;
         if (call.batch_after_return) {
             // A single runnable context needs no rotation during long guest
             // loops. All service traps, checkpoints and the absolute deadline

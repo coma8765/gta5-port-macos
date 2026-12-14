@@ -1,4 +1,5 @@
 #include "records.hpp"
+#include "runtime/libc_continuation.hpp"
 
 #include <stdexcept>
 #include <string_view>
@@ -57,6 +58,116 @@ void mapping() {
     check(!verify_texture_map(*engine, r, frame + 16384), "unreadable locals");
 }
 
+void libc_calls() {
+    constexpr uint64_t pc = 0x4000;
+    services::Heap heap;
+    const auto reserved = heap.malloc(32);
+    const auto temporary = heap.malloc(32);
+    LibcContinuation ranges{0x800000, 0x810000, frame - 4096, frame, temporary};
+    cpu::Exit exit{cpu::Reason::service, {.rip = pc + 1, .rsp = frame - 56}, {}, pc};
+    auto& r = exit.state;
+    auto resolve = [&](std::string symbol, bool deferred = false) {
+        loader::Binding b;
+        b.symbol = symbol;
+        b.type = 7;
+        b.value = pc;
+        b.deferred = deferred;
+        b.required = {"libc.prx", 0x209, "257/1", loader::SymbolKind::function, symbol};
+        b.selected = loader::Provider{b.required, loader::ProviderSource::runtime, pc};
+        b.decision = loader::BindingDecision::bound;
+        return next_libc_call(ranges, heap, b, exit, 0x800123);
+    };
+    r.rdi = 32;
+    check(resolve("gQX+4GDQjpM#D#E").value().service == Service::allocate, "malloc");
+    check(!resolve("gQX+4GDQjpM#D#E", true), "deferred malloc");
+    r.rdi = 0;
+    r.rsi = 565107;
+    auto fresh = resolve("Y7aJ1uydPMo#D#E");
+    check(fresh && fresh->service == Service::reallocate && fresh->length == 565107, "fresh realloc");
+    r.rsi = 0;
+    check(!resolve("Y7aJ1uydPMo#D#E"), "zero realloc");
+    r.rsi = services::Heap::capacity + 1;
+    check(!resolve("Y7aJ1uydPMo#D#E"), "oversized realloc");
+    r.rdi = temporary;
+    r.rsi = 16384;
+    auto resize = [&] { return resolve("Y7aJ1uydPMo#D#E"); };
+    check(!resize(), "unqualified resize");
+    ranges.resize = PlatformCall{Service::reallocate, pc, 0x800123, r.rsp, 0, 0, 16384};
+    auto grown = resize();
+    check(grown && grown->output == temporary && grown->length == 16384, "decoder resize");
+    ++r.rdi;
+    check(!resize(), "interior resize");
+    r.rdi = reserved;
+    check(!resize(), "persistent resize");
+    r.rdi = temporary;
+    ++r.rsi;
+    check(!resize(), "changed resize length");
+    --r.rsi;
+    ++ranges.resize->return_pc;
+    check(!resize(), "changed resize return");
+    --ranges.resize->return_pc;
+    r.rsp -= 16;
+    check(!resize(), "changed resize frame");
+    r.rsp += 16;
+    r.rsi = 0x810000 - 32;
+    r.rdx = 32;
+    check(resolve("Q3VBxCXhUHs#D#E").value().service == Service::copy, "copy");
+    ++r.rsi;
+    check(!resolve("Q3VBxCXhUHs#D#E"), "image overrun");
+    r.rsi = r.rsp;
+    check(!resolve("Q3VBxCXhUHs#D#E"), "return slot");
+    r.rsi = 0;
+    check(resolve("8zTFvBIAIN8#D#E").value().service == Service::fill, "fill");
+    ++r.rdx;
+    check(!resolve("8zTFvBIAIN8#D#E"), "heap overrun");
+    check(resolve("tIhsqj0qsFE#D#E").value().service == Service::deallocate, "free");
+    heap.free(temporary);
+    check(!resolve("tIhsqj0qsFE#D#E"), "stale allocation");
+    r.rsi = 16384;
+    check(!resize(), "stale realloc");
+    r.rdi = reserved;
+    check(!resolve("tIhsqj0qsFE#D#E"), "persistent allocation");
+
+    ranges.allocator = allocator_site(0x800123 - 0x100d60, frame - 88, 15110);
+    ranges.allocator->trap_pc = pc;
+    r.rdi = 15110;
+    r.rax = pc;
+    r.rsp = frame - 88;
+    auto callback = [&] { return resolve("gQX+4GDQjpM#D#E"); };
+    check(callback().value().service == Service::callback_allocate, "qualified callback");
+    ++r.rdi;
+    check(!callback(), "changed callback size");
+    --r.rdi;
+    r.rsp += 16;
+    check(!callback(), "changed callback frame");
+    r.rsp -= 16;
+    ++r.rax;
+    check(!callback(), "changed callback register");
+}
+
+void continuation() {
+    constexpr uint64_t bias = 0x800000;
+    std::vector<PlatformCall> calls;
+    auto activate = [](Through step, uint64_t, std::string_view) {
+        return std::ranges::find(adapters, step, &Adapter::since)->trap;
+    };
+    for (auto through : {Through::texture_upload, Through::launch}) {
+        calls.clear();
+        records(calls, through, bias, frame, activate);
+        auto reader = std::ranges::find(calls, bias + 0x181c91, &PlatformCall::return_pc);
+        check(reader != calls.end() && reader->service == Service::deallocate &&
+              reader->batch_after_return == (through == Through::launch ? 16384 : 0),
+              "launch-only reader quantum");
+    }
+    auto release = std::ranges::find(calls, &verify_texture_release, &PlatformCall::before_free);
+    check(release != calls.end() && release->output == pixel_address &&
+          release->service == Service::deallocate && release->trap_pc == free_trap &&
+          release->return_pc == bias + 0x168995 && release->rsp == frame - 56, "release site");
+    check(++release != calls.end() && release->service == Service::allocate &&
+          release->trap_pc == allocation_trap && release->length == 565184 &&
+          release->return_pc == bias + 0x58dd && release->rsp == frame - 344, "allocation site");
+}
+
 void upload() {
     auto engine = cpu::unicorn();
     const auto start = pixel_address & ~(page - 1);
@@ -72,12 +183,20 @@ void upload() {
         engine->write(texture_address + y * 3328, pixels);
     }
     check(verify_texture_rows(memory), "valid upload");
+    constexpr auto size = 540 * 3200;
+    auto release = [&] { return verify_texture_release(*engine, pixel_address, size); };
+    check(!release(), "release without GPU visibility");
+    engine->protect_data(texture_address, texture_size, 6);
+    check(!verify_texture_release(*engine, pixel_address + 16, size), "wrong allocation");
+    check(!verify_texture_release(*engine, pixel_address, size - 1), "short allocation");
+    check(release(), "valid release");
     const auto last = texture_address + 539 * 3328;
     engine->write(last + 3199, std::array<uint8_t, 1>{uint8_t(pixels.back() ^ 1)});
     check(!verify_texture_rows(memory), "last pixel byte mismatch");
     engine->write(last + 3199, std::array<uint8_t, 1>{pixels.back()});
     engine->write(last + 3327, std::array<uint8_t, 1>{1});
     check(!verify_texture_rows(memory), "last padding byte mismatch");
+    check(!release(), "release with corrupt padding");
     engine->write(last + 3327, std::array<uint8_t, 1>{0});
     check(verify_texture_rows(memory), "restored upload");
 
@@ -99,12 +218,27 @@ void upload() {
     FailedRead unreadable_texture(memory, last);
     check(!verify_texture_rows(unreadable_source), "ignored source read failure");
     check(!verify_texture_rows(unreadable_texture), "ignored destination read failure");
+
+    services::Heap heap;
+    heap.malloc(pixel_address - services::Heap::base);
+    const auto source = heap.malloc(size);
+    check(source == pixel_address && release(), "owned upload source");
+    heap.free(source);
+    check(!heap.contains(source, 1), "source still owned");
+    check(heap.malloc(size) == source, "source not reusable");
+    engine->write(source + size - 1, std::array<uint8_t, 1>{uint8_t(pixels.back() ^ 1)});
+    std::array<uint8_t, 3200> retained{};
+    check(engine->gpu_readable(texture_address, texture_size) &&
+          memory.read(last, retained) == cpu::CopyResult::ok && retained == pixels,
+          "reusing source modified destination");
 }
 }
 
 int main() try {
     layout();
     mapping();
+    libc_calls();
+    continuation();
     upload();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
