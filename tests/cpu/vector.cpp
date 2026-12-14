@@ -7,6 +7,7 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cfenv>
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
@@ -309,6 +310,45 @@ void scalar_add() {
     trial(0x40400000, 0x3f800000, 0x40800000, 0x1f81); // 3 + 1 = 4
     trial(0x3f800000, 0x0d800000, 0x3f800000, 0x1fa1); // 1 + 2^-100 rounds to 1
     trial(0x3f800000, 0xbf800000, 0, 0x1f81); // exact cancellation
+}
+
+void scalar_fma() {
+    auto trial = [](uint32_t dst, uint32_t lhs, uint32_t rhs, uint32_t expected, uint32_t flags) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,       // vmovdqu (%rdi),%ymm0
+            0xc5, 0xfe, 0x6f, 0x4f, 0x20, // vmovdqu 32(%rdi),%ymm1
+            0xc5, 0xfe, 0x6f, 0x57, 0x40, // vmovdqu 64(%rdi),%ymm2
+            0x0f, 0xae, 0x57, 0x60,       // ldmxcsr 96(%rdi)
+            0xc4, 0xe2, 0x71, 0xa9, 0xc2, // vfmadd213ss %xmm2,%xmm1,%xmm0
+            0xc5, 0xfe, 0x7f, 0x07,
+            0xc5, 0xfe, 0x7f, 0x4f, 0x20,
+            0xc5, 0xfe, 0x7f, 0x57, 0x40,
+            0x0f, 0xae, 0x5f, 0x60, 0xcc, // stmxcsr 96(%rdi) then service
+        });
+        const Words a{lhs, 11, 12, 13, 14, 15, 16, 17}, b{rhs, 21, 22, 23, 24, 25, 26, 27};
+        cpu->write(data, std::bit_cast<Ymm>(Words{dst, 1, 2, 3, 4, 5, 6, 7}));
+        cpu->write(data + 32, std::bit_cast<Ymm>(a));
+        cpu->write(data + 64, std::bit_cast<Ymm>(b));
+        cpu->write(data + 96, std::bit_cast<Ymm>(Words{0x1f81}));
+        const auto thread = cpu->create({.rip = code, .rdi = data});
+        std::fenv_t saved;
+        check(!std::fegetenv(&saved) && !std::fesetround(FE_UPWARD) &&
+              !std::feraiseexcept(FE_DIVBYZERO), "host FP setup");
+        const auto step = run(*cpu, thread, 5);
+        const bool preserved = std::fegetround() == FE_UPWARD && std::fetestexcept(FE_DIVBYZERO);
+        check(!std::fesetenv(&saved) && preserved, "VFMADD213SS host environment");
+        check(step.reason == Reason::budget && step.state.rip == code + 23, "VFMADD213SS budget");
+        check(run(*cpu, thread).reason == Reason::service, "VFMADD213SS resume");
+        check(read(*cpu, data) == std::bit_cast<Ymm>(Words{expected, 1, 2, 3}), "VFMADD213SS lanes");
+        check(read(*cpu, data + 32) == std::bit_cast<Ymm>(a) &&
+              read(*cpu, data + 64) == std::bit_cast<Ymm>(b), "VFMADD213SS sources");
+        check(std::bit_cast<Words>(read(*cpu, data + 96))[0] == (0x1f81 | flags), "VFMADD213SS MXCSR");
+    };
+    trial(0x40000000, 0x40400000, 0x40a00000, 0x41300000, 0); // 2 * 3 + 5 = 11
+    // (1 + 2^-23) * (1 - 2^-23) - 1 = -2^-46. Separate MUL + ADD would yield zero.
+    trial(0x3f800001, 0x3f7ffffe, 0xbf800000, 0xa8800000, 0);
+    trial(0x3f800000, 0x3f800000, 0x33800000, 0x3f800000, 0x20); // tie rounds to even
+    trial(0x7f7fffff, 0x40000000, 0, 0x7f800000, 0x28); // overflow and inexact
 }
 
 void integer_lanes() {
@@ -1006,6 +1046,7 @@ int main(int argc, char** argv) try {
     saved_double();
     scalar_moves();
     scalar_add();
+    scalar_fma();
     integer_lanes();
     packed_xor();
     broadcast_indirect();
