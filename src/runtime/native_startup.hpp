@@ -107,6 +107,9 @@ struct MainCall {
     std::vector<PlatformCall> update_buffers{};
     std::optional<PlatformCall> stream_upload{};
     uint64_t viewport_template{};
+    struct ContextPair { uint64_t id, wrapper, caller; bool byte; };
+    std::vector<ContextPair> context_pairs{};
+    uint64_t context_return{};
     std::vector<PlatformCall> embedded_shaders{};
     uint64_t worker_lock_depth{};
     std::optional<std::array<SampleDecoder, 7>> decoder{};

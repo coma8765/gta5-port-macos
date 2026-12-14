@@ -6,6 +6,7 @@
 #include "runtime/agc_compute.hpp"
 #include "runtime/agc_compute_guard.hpp"
 #include "runtime/agc_viewport.hpp"
+#include "runtime/agc_pair.hpp"
 #include "runtime/agc_acquire.hpp"
 #include "runtime/agc_scratch.hpp"
 #include "runtime/agc_patch.hpp"
@@ -676,7 +677,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     stack_word(engine, r.rsi) != 0x3000000400000010ull) return event;
                 next->source = r.rdi;
             } else if (auto callback = std::ranges::find_if(main.update_calls, [&](const auto& site) {
-                           return site.return_pc == ret && (site.service == Service::copy || site.rsp == event.exit.state.rsp);
+                           if (site.return_pc != ret || (site.service != Service::copy && site.rsp != event.exit.state.rsp))
+                               return false;
+                           // The two state wrappers use the same stack depth and import.
+                           return (site.service != Service::cx_copy && site.service != Service::cx_add) ||
+                                  stack_word(engine, site.rsp + 64) == site.length;
                        }); callback != main.update_calls.end() && joined_workers == parked.size() &&
                        update_active && lookup == main.launch_calls.end()) {
                 if (callback->service == Service::copy &&
@@ -1667,13 +1672,27 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!frame_step) {
                 const auto add = call.service == Service::cx_add;
                 if (!update_active || (!add && call.service != Service::cx_copy) ||
-                    !main.viewport_template || !call.callers || call.output != 10 ||
-                    !call.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
-                    stack_word(engine, call.rsp + 184) != call.rsp + 312 ||
-                    stack_word(engine, call.rsp + 320) != call.parent_return ||
-                    context.count > 502 || context.pending != (add ? 10 : 0) ||
-                    !valid_viewport(engine, main.viewport_template, call.source,
-                                    context.table + context.count * 8, add))
+                    !call.callers || !call.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
+                    !context.table || context.count > 512 || call.output > 512 - context.count ||
+                    context.pending != (add ? call.output : 0))
+                    throw std::runtime_error("invalid_context_caller");
+                const auto dst = context.table + context.count * 8;
+                const auto sp = call.rsp;
+                if (call.output == 1) {
+                    const auto pair = std::ranges::find(main.context_pairs, call.length, &MainCall::ContextPair::wrapper);
+                    if (pair == main.context_pairs.end() || stack_word(engine, sp + 0x68) != sp + 0xb8 ||
+                        stack_word(engine, sp + 0xb8) != sp + 0xe8 || stack_word(engine, sp + 0xc0) != main.context_return ||
+                        stack_word(engine, sp + 0xe8) != sp + 0x158 || stack_word(engine, sp + 0xf0) != call.parent_return)
+                        throw std::runtime_error("invalid_pair_caller");
+                    const auto state = stack_word(engine, sp + 0xa0);
+                    if (!state || state > UINT64_MAX - 15) throw std::runtime_error("invalid_pair_state");
+                    const auto data = stack_word(engine, state + 8);
+                    if (!data || data > UINT64_MAX - 8 ||
+                        !valid_context_pair(engine, pair->id, data + (pair->byte ? 8 : 4), pair->byte, call.source, dst, add))
+                        throw std::runtime_error("invalid_context_pair");
+                } else if (call.output != 10 || stack_word(engine, sp + 184) != sp + 312 ||
+                           stack_word(engine, sp + 320) != call.parent_return ||
+                           !valid_viewport(engine, main.viewport_template, call.source, dst, add))
                     throw std::runtime_error("invalid_viewport_caller");
             }
             const bool cx = call.service <= Service::cx_add, uc = call.service >= Service::uc_indirect;
