@@ -53,7 +53,7 @@ inline void test_primitive_frame() {
     reserve.rdi = dcb;
     reserve.rsi = 0x8c;
     reserve.rcx = 12;
-    if (runtime::agc_sh_direct(*engine, reserve) != base)
+    if (runtime::agc_primitive_reserve(*engine, reserve, base) != base)
         throw std::runtime_error("wrong primitive update packet");
     cpu::Registers lookup{};
     lookup.rsp = sp + 32;
@@ -102,4 +102,23 @@ inline void test_primitive_frame() {
         if (allowed()) throw std::runtime_error("changed primitive packet accepted");
         engine->write(address, original);
     }
+
+    // A completed surface synchronization pins the next reservation.
+    // A rewind still leaves enough writable room to overwrite the draw.
+    constexpr std::array<uint32_t, 3> draw{0xc0012d00, 6, 2};
+    engine->write(base, std::bit_cast<std::array<uint8_t, sizeof(draw)>>(draw));
+    put(0x418, base + 256);
+    put(0x410, base);
+    try {
+        runtime::agc_primitive_reserve(*engine, reserve, base + 112);
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()) != "changed_primitive_cursor") throw;
+        std::array<uint8_t, sizeof(draw)> checked{};
+        engine->read(base, checked);
+        engine->read(dcb + 16, cursor);
+        if (std::bit_cast<std::array<uint32_t, 3>>(checked) != draw || std::bit_cast<uint64_t>(cursor) != base)
+            throw std::runtime_error("rejected reservation changed draw or cursor");
+        return;
+    }
+    throw std::runtime_error("rewound primitive reservation accepted");
 }
