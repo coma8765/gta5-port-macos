@@ -2,6 +2,20 @@
 
 The goal is to cover every imported function with an explicit policy, develop service families in parallel, and advance one bounded guest run at a time toward the first live game frame. This plan extends [Step 5D and Step 6 Live](../ps5-macos-platform/PLAN.md). Follow the [isolation and review process](../ps5-macos-platform/PROCESS.md) for each PR.
 
+## Automatic launch after #54
+
+The baseline on master `d5a9094` reached the deadline at 39,080 dispatches after one verified upload. Sampling every eighth dispatch attributed approximately 1.52 seconds to resource preparation, 1.16 seconds to forward copies and 0.32 seconds to repeated-byte fills. A dispatch may include instructions from several loops, so these are approximate costs.
+
+[Runtime #55](https://github.com/coma8765/gta5-port-macos/pull/55) continues in the same session only after the texture contents, release and guest return have been checked. Each new slice discards unused time and dispatches. Automatic Launch permits at most eight slices of five seconds and 65,536 dispatches each. Diagnostic modes keep their single budget. No timeout, rejected upload or unrecognized call renews a slice.
+
+| Qualified build | Observed progress |
+| --- | --- |
+| Runtime `e6813be` | Five uploads in six slices. After 54,513 dispatches and 7.017 seconds, the guest asked to grow its decoder buffer to 16 KiB from a stack frame 96 bytes deeper than the earlier caller. |
+| [Launch #58](https://github.com/coma8765/gta5-port-macos/pull/58) at `ca92d53` | The nested resize returned. After 55,239 dispatches and 4.728 seconds, the guest requested a 256 KiB direct allocation for the next texture at the same additional depth. |
+| AppKit at `58f2f92` | Stop cancelled the first worker before dispatch. Restart completed **20 verified uploads**, including 4,748 rows after the first texture. After 70,298 dispatches, 8,325 main returns and 5.257 seconds, the next direct allocation had no associated source pixels. All eight execution slices had started. No submission was reached. |
+
+[CPU #56](https://github.com/coma8765/gta5-port-macos/pull/56) batches checked VAESDEC rounds on Apple silicon. The generated `vector_test --bench-rounds` benchmark measured a median 46.89 ms scalar and 4.38 ms batched for 73,728 rounds across five pairs. [CPU #57](https://github.com/coma8765/gta5-port-macos/pull/57) handles the repeated-byte inflate loop. Both use scalar fallback, preserve the instruction budget and leave deadline polling to the instruction hook. Host load varies between private launches.
+
 ## Automatic launch on the integrated platform
 
 Master at `d0a5811` contains the application services, upload checks and #42 window. The branch integration checklist below records the earlier sequence. Do not replay those patches.
