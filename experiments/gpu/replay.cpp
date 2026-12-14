@@ -1,5 +1,6 @@
 #include "gpu/bridge.hpp"
 #include "gpu/capture.hpp"
+#include "gpu/vertex_views.hpp"
 #include "readback.hpp"
 #include "mixed.hpp"
 #include "rdna_replay.hpp"
@@ -7,6 +8,7 @@
 #include "diagnostics.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -36,9 +38,9 @@ struct Report {
     }
 };
 
-enum class Mode { frames, diagnose, mixed, rdna, pixel };
+enum class Mode { frames, diagnose, mixed, rdna, pixel, attributes };
 
-int play(const char* path, Mode mode, Report& report) {
+int play(const char* path, Mode mode, Report& report, Address descriptors) {
     std::ifstream input(path, std::ios::binary);
     if (!input) throw Error{"capture_open_failed", 0};
     std::vector<uint8_t> bytes(std::max(max_capture_bytes, max_submission_bytes) + 1);
@@ -50,6 +52,13 @@ int play(const char* path, Mode mode, Report& report) {
         std::cout.write(reinterpret_cast<const char*>(data.data()), data.size());
         return std::cout.flush() ? 0 : 1;
     };
+    if (mode == Mode::attributes) {
+        const auto capture = decode_submission(bytes);
+        std::vector<Snapshot> resources;
+        for (const auto& r : capture.resources) resources.push_back({r.address, r.bytes});
+        const auto packed = resolve_vertex_views(descriptors, resources).attributes();
+        return publish(packed);
+    }
     if (mode == Mode::rdna || mode == Mode::pixel) {
         std::vector<uint8_t> output;
         const auto replay_stage = mode == Mode::rdna ? replay_rdna : replay_pixel;
@@ -88,19 +97,32 @@ int play(const char* path, Mode mode, Report& report) {
 
 int main(int argc, char** argv) {
     Mode mode = Mode::frames;
+    Address descriptors{};
     const std::string_view option = argc == 3 ? argv[2] : "";
     if (option == "--diagnose") mode = Mode::diagnose;
     else if (option == "--compute-draw") mode = Mode::mixed;
     else if (option == "--rdna-compute") mode = Mode::rdna;
     else if (option == "--rdna-pixel") mode = Mode::pixel;
-    else if (argc != 2) {
-        std::cerr << "usage: gpu_replay CAPTURE [--diagnose | --compute-draw | --rdna-compute | --rdna-pixel]\n";
+    else if (argc == 4 && std::string_view(argv[2]) == "--vertex-attributes") {
+        mode = Mode::attributes;
+        std::string_view arg(argv[3]);
+        const bool hex = arg.starts_with("0x") || arg.starts_with("0X");
+        if (hex) arg.remove_prefix(2);
+        const auto end = arg.data() + arg.size();
+        const auto [pos, error] = std::from_chars(arg.data(), end, descriptors, hex ? 16 : 10);
+        if (error != std::errc{} || pos != end || !descriptors) {
+            std::cerr << "invalid_descriptor_address\n";
+            return 2;
+        }
+    } else if (argc != 2) {
+        std::cerr << "usage: gpu_replay CAPTURE [--diagnose | --compute-draw | --rdna-compute | "
+                     "--rdna-pixel | --vertex-attributes ADDRESS]\n";
         return 2;
     }
     const bool diagnose = mode == Mode::diagnose;
     Report report;
     try {
-        const int status = play(argv[1], mode, report);
+        const int status = play(argv[1], mode, report, descriptors);
         if (diagnose) report.write();
         return status;
     } catch (const Error& error) {

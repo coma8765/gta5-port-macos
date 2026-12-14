@@ -49,12 +49,17 @@ if(BUILD_TESTING)
     add_executable(gpu_buffer_view_test ../../tests/gpu/buffer_view.cpp)
     target_link_libraries(gpu_buffer_view_test PRIVATE ps5_gpu)
     add_test(NAME gpu.buffer_view COMMAND gpu_buffer_view_test)
+    add_executable(gpu_vertex_views_test ../../tests/gpu/vertex_views.cpp)
+    target_link_libraries(gpu_vertex_views_test PRIVATE ps5_gpu)
+    add_test(NAME gpu.vertex_views COMMAND gpu_vertex_views_test)
     add_executable(gpu_image_view_test ../../tests/gpu/image_view.cpp)
     target_link_libraries(gpu_image_view_test PRIVATE ps5_gpu)
     add_test(NAME gpu.image_view COMMAND gpu_image_view_test)
     add_test(NAME gpu.c1 COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/gpu/c1.py" "$<TARGET_FILE:gpu_decode>")
     if(APPLE)
+        add_test(NAME gpu.vertex_attributes COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/gpu/vertex_attributes.py" "$<TARGET_FILE:gpu_replay>")
         add_test(NAME gpu.synthetic.diagnose COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/gpu/roundtrip.py" "$<TARGET_FILE:gpu_replay>")
         add_executable(gpu_offscreen offscreen.cpp)
