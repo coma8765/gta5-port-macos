@@ -7,6 +7,7 @@
 #include "runtime/agc_compute_guard.hpp"
 #include "runtime/agc_viewport.hpp"
 #include "runtime/agc_pair.hpp"
+#include "runtime/agc_uc_pair.hpp"
 #include "runtime/agc_rebind.hpp"
 #include "runtime/agc_pixel_frame.hpp"
 #include "runtime/agc_acquire.hpp"
@@ -1704,15 +1705,24 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!agc.initialized() || stack_word(engine, call.rsp + 64) != call.length)
                 throw std::runtime_error("invalid_register_caller");
             if (!frame_step && !rebind_step) {
-                const auto add = call.service == Service::cx_add;
-                if (!update_active || (!add && call.service != Service::cx_copy) ||
+                const bool config_pair = call.service == Service::uc_copy || call.service == Service::uc_add;
+                const auto& list = config_pair ? config : context;
+                const bool add = call.service == Service::cx_add || call.service == Service::uc_add;
+                if (!update_active || (!config_pair && !add && call.service != Service::cx_copy) ||
                     !call.callers || !call.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
-                    !context.table || context.count > 512 || call.output > 512 - context.count ||
-                    context.pending != (add ? call.output : 0))
+                    !list.table || list.count > 512 || call.output > 512 - list.count ||
+                    list.pending != (add ? call.output : 0))
                     throw std::runtime_error("invalid_context_caller");
-                const auto dst = context.table + context.count * 8;
+                const auto dst = list.table + list.count * 8;
                 const auto sp = call.rsp;
-                if (call.output == 1) {
+                if (config_pair) {
+                    const auto state = stack_word(engine, sp + 0x1e0);
+                    if (call.output != 1 || stack_word(engine, sp + 0x1a8) != sp + 0x1f8 ||
+                        stack_word(engine, sp + 0x200) != main.context_return ||
+                        !state || state > UINT64_MAX - 19 ||
+                        !valid_uc_pair(engine, main.uc_template, state + 16, call.source, dst, add))
+                        throw std::runtime_error("invalid_config_pair");
+                } else if (call.output == 1) {
                     const auto pair = std::ranges::find(main.context_pairs, call.length, &MainCall::ContextPair::wrapper);
                     if (pair == main.context_pairs.end() || stack_word(engine, sp + 0x68) != sp + 0xb8 ||
                         stack_word(engine, sp + 0xb8) != sp + 0xe8 || stack_word(engine, sp + 0xc0) != main.context_return ||
