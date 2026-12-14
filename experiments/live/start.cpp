@@ -603,6 +603,18 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     buffer.parent_return = image.bias + parent;
                                     startup.main_call->update_buffers.push_back(buffer);
                                 }
+                                // The guest uploads one block and three adjacent 16-byte records.
+                                auto buffer_record = [&](uint64_t parent, uint64_t offset, uint64_t bytes, uint64_t slot) {
+                                    constexpr auto state = application_storage + 0x248110;
+                                    PlatformCall buffer{Service::copy, user_trap + 10, image.bias + 0x1cfa5,
+                                                        main_sp - 0x488, 0, state + offset, bytes, state + slot};
+                                    buffer.parent_return = image.bias + parent;
+                                    startup.main_call->update_buffers.push_back(buffer);
+                                };
+                                buffer_record(0x261e0f, 0, 0x5b0, 0x760);
+                                buffer_record(0x261e37, 0x5b0, 16, 0x778);
+                                buffer_record(0x261e5f, 0x5c0, 16, 0x780);
+                                buffer_record(0x261e87, 0x5d0, 16, 0x788);
                                 const auto vibration_sp = main_sp - 0x3f8;
                                 updates.push_back({Service::pad_vibration, activate(Through::launch, 0x22528c8, "yFVnOdGxvZY#M#N"),
                                                    image.bias + 0x197eb, vibration_sp, vibration_sp + 30});

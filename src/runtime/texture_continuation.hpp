@@ -22,8 +22,11 @@ public:
             r.rsp > UINT64_MAX - 40 || r.rbp != r.rsp + 40 || !r.rdx || r.rdx > site.length ||
             r.rdx > it->second || !engine.gpu_readable(r.rdi, r.rdx)) return {};
         if (update) {
-            if (site.length != 16 || r.rdx != 16 || r.rsi != site.source || !site.parent_return ||
-                r.rsp > UINT64_MAX - 0x3a8 || r.rsi < r.rsp + 56 || r.rsi > r.rsp + 0x3a8 - 16) return {};
+            // The heap-backed caller also pins its descriptor slot. The
+            // other caller passes a 16-byte record from its own stack.
+            const uint64_t parent = site.options ? 0x58 : 0x3a8;
+            if (r.rdx != site.length || r.rsi != site.source || !site.parent_return ||
+                r.rsp > UINT64_MAX - parent) return {};
             auto word = [&](uint64_t address) -> std::optional<uint64_t> {
                 std::array<uint8_t, 8> data{};
                 if (engine.memory().read(address, data) != cpu::CopyResult::ok) return {};
@@ -36,7 +39,11 @@ public:
                 *descriptor < services::Heap::base + services::Heap::capacity &&
                 !heap.contains(*descriptor, 8)) return {};
             if (!descriptor || !*descriptor || descriptor != word(r.rsp + 32) ||
-                word(r.rsp + 40) != r.rsp + 0x3a8 || word(r.rsp + 48) != site.parent_return) return {};
+                word(r.rsp + 40) != r.rsp + parent || word(r.rsp + 48) != site.parent_return) return {};
+            if (site.options) {
+                if (!heap.contains(r.rsi, r.rdx) || !heap.contains(site.options, 8) ||
+                    word(site.options) != descriptor || !heap.contains(*descriptor, 8)) return {};
+            } else if (site.length != 16 || r.rsi < r.rsp + 56 || r.rsi > r.rsp + parent - 16) return {};
             const auto address = word(*descriptor);
             if (!address || (*address & 0xffffffffffffull) != r.rdi) return {};
         } else if (!heap.contains(r.rsi, r.rdx)) return {};
