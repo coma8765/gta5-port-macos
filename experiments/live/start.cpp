@@ -590,6 +590,18 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 activate(Through::launch, 0x22531e8, "Q4rRL34CEeE#D#E");
                                 activate(Through::launch, 0x22531e0, "-P6FNMzk2Kc#D#E");
                                 auto& updates = startup.main_call->update_calls;
+                                const auto event_trap = activate(Through::launch, 0x2252e48, "aJf+j5yntiU#B#C");
+                                const auto event_sp = main_sp - 0x558;
+                                auto record_event = [&](uint64_t ret, uint64_t type) {
+                                    PlatformCall site{Service::event_write, event_trap, image.bias + ret, event_sp,
+                                                      dcb, type, 0, image.bias + 0x233b0};
+                                    site.callers = PlatformCall::Callers{event_sp + 0x78, event_sp + 0xf8,
+                                                                         image.bias + 0x1cffe, image.bias + 0x261efd};
+                                    updates.push_back(site);
+                                };
+                                record_event(0x327e2, 16);
+                                record_event(0x329b1, 46);
+                                record_event(0x329ed, 44);
                                 const auto copies = update_copy_sites(image.bias, main_sp);
                                 updates.insert(updates.end(), copies.begin(), copies.end());
                                 startup.main_call->stream_upload = PlatformCall{Service::copy, user_trap + 10,

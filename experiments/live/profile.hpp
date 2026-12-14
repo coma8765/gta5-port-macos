@@ -2,6 +2,7 @@
 #include "modes.hpp"
 #include "runtime/agc_submit.hpp"
 #include "runtime/agc_flip.hpp"
+#include "runtime/agc_event.hpp"
 #include "runtime/agc_indirect.hpp"
 #include "runtime/agc_prim.hpp"
 #include "runtime/agc_direct.hpp"
@@ -242,6 +243,7 @@ inline constexpr std::array adapters{
     Adapter{Through::launch, "libc", services::cosf_nid, user_trap + 192, services::cosf_binding},
     Adapter{Through::launch, "libSceNgs2", services::ngs2_voice_get_port_info_nid, user_trap + 194, services::ngs2_voice_get_port_info_binding},
     Adapter{Through::launch, "libScePad", services::pad_set_vibration_nid, user_trap + 196, services::pad_set_vibration_binding},
+    Adapter{Through::launch, "libSceAgc", event_write_nid, user_trap + 198, event_write_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {
