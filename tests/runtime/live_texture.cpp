@@ -15,6 +15,7 @@
 #include "agc_compute.hpp"
 #include "agc_compute_guard.hpp"
 #include "agc_viewport.hpp"
+#include "agc_pair.hpp"
 #include "agc_acquire.hpp"
 #include "agc_scratch.hpp"
 #include "agc_relocate.hpp"
@@ -1576,6 +1577,7 @@ int main(int argc, char** argv) try {
     test_agc_compute();
     test_agc_compute_guard();
     test_agc_viewport();
+    test_agc_pair();
     test_agc_acquire();
     test_agc_scratch();
     test_agc_relocate();
