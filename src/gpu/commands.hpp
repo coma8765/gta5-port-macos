@@ -49,6 +49,7 @@ struct CommandEvent {
     std::size_t offset;
     Word count; // vertices or dispatch X
     std::shared_ptr<const RegisterFile> state;
+    bool thread_dimensions{}; // DISPATCH_DIRECT counts threads instead of groups.
 
     std::optional<Word> get(Word absolute) const;
     Word require(Word absolute) const;

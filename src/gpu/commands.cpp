@@ -217,10 +217,11 @@ std::vector<CommandEvent> CommandReducer::reduce(Submission input) try {
             pending.reset();
             break;
         case 0x15:
-            // Only the one-dimensional, unmodified agc_compute_dispatch form.
-            if (w.size() != 4 || !w[0] || w[1] != 1 || w[2] != 1 || w[3] != 0x41)
+            // agc_compute_dispatch may also set USE_THREAD_DIMENSIONS.
+            if (w.size() != 4 || !w[0] || w[1] != 1 || w[2] != 1 ||
+                (w[3] != 0x41 && w[3] != 0x61))
                 throw Error{"unsupported_dispatch", p.offset};
-            events.push_back({CommandKind::dispatch, p.offset, w[0], current});
+            events.push_back({CommandKind::dispatch, p.offset, w[0], current, w[3] == 0x61});
             pending.reset();
             break;
         default:

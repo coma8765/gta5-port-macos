@@ -376,3 +376,51 @@ only after successful rendering. The capture is immutable.
 These bindings and the XOR/store instruction are fixture conventions. Live
 captures, arbitrary RDNA programs, tiled images and presentation are outside
 this mode. Existing replay and diagnostic modes keep their original protocols.
+
+## Indexed RDNA 2 compute replay
+
+`gpu_replay CAPTURE.ps5s --rdna-compute > result.bin` returns the complete
+destination buffer view after one successful Metal dispatch. The view includes
+unchanged padding and inactive records. Errors go to stderr and publish no data.
+This offline mode accepts either PS5S origin. It never connects to a guest or
+credits a live frame.
+
+The [assembly regression](../../tests/gpu/indexed.s) uses real gfx1030
+instruction encodings. The surrounding PS5S and inputs are constructed by the
+test. CTest uses checked words. To verify those words independently and run
+the assembled bytes with LLVM 19 and an Apple GPU:
+
+```sh
+llvm-mc -triple=amdgcn -mcpu=gfx1030 -filetype=obj tests/gpu/indexed.s -o build/indexed.o
+llvm-objcopy -O binary --only-section=.text build/indexed.o build/indexed.bin
+python3 tests/gpu/rdna_replay.py build/experiments/gpu/gpu_replay build/indexed.bin
+```
+
+### Accepted state and instructions
+
+The restricted layout follows the [AMD RDNA 2 ISA](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/rdna2-shader-instruction-set-architecture.pdf),
+the [GFX10.3 register offsets](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_3_0_offset.h)
+and [field masks](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_3_0_sh_mask.h).
+The runtime records the [compute program pair](../../src/runtime/agc_shaders.hpp)
+and an [eight-word user-data write](../../src/runtime/agc_direct.hpp).
+Interpreting those eight words as two descriptors requires the supported
+program and register layout. A matching packet length alone is insufficient.
+
+| SH offset | Required state |
+| --- | --- |
+| 0x207–209 | One workgroup of 1–1024 local X threads, Y and Z equal to one. Initiator 0x41 counts groups and 0x61 counts threads. |
+| 0x20c–20d | Entry in 256-byte units. The remaining captured code range must hold at most 256 words including padding. |
+| 0x212–213 | RSRC1 zero and RSRC2 16 for v0–v3 and eight user SGPRs |
+| 0x240–247 | Source and destination buffer descriptors with 48-bit base, positive dword-aligned stride, record count and control 0x01014fac |
+
+One indexed DWORD load through s[0:3] is followed by a wait, optional literal
+moves and bitwise AND, OR or XOR operations, one indexed DWORD store through
+s[4:7] and program end. Local X in v0 remains unchanged. The host gathers
+the first dword of each source record and scatters completed results into
+a copy of the destination view. Unsupported modifiers, missing ranges,
+output aliasing with source or code, and other control flow stop replay.
+
+A live submission needs snapshots for both complete views in addition to
+the shader code and register data. Capturing program ranges alone does not
+establish buffer contents. Graphics shaders, image descriptors and tiled
+textures remain outside this compute path.
