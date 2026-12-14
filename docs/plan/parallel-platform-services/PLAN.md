@@ -78,6 +78,8 @@ The guest constructed twelve records under the local static guard and released i
 
 With the scalar double FMA and register multiply fixes, the qualified private run returned the configured sampler gain and accepted the guest’s two motor bytes on the session pad. All 16 workers joined. The update reached a 36-byte copy from application storage at 101,866 dispatches. The source remained unchanged. All 15 targeted tests and 14 qualification controls passed. GPU submission remains unobserved.
 
+On master `79278dd` plus the update continuation, the guest copied its 36-byte state record out and back, adjusted mixer and sampler gains, and configured voices 91 through 125. At 102,332 dispatches it requested a 16-byte stack-to-buffer transfer from the graphics callback. The private image stayed unchanged. All 15 targeted tests and 14 controls passed. The transfer is upstream of submission and provides no frame evidence.
+
 [Graphics #79](https://github.com/coma8765/gta5-port-macos/pull/79) verifies the single-DCB import and its callers in the pinned image. A valid capture requires a live call, intact stack and import slot, and a bounded GPU-readable command range. Generated regressions cover capture and rejection. The static import alone gives no evidence of rendering. Do not treat the synthetic 32×32 display harness as a decoder for tiled guest buffers.
 
 ## Automatic launch on the integrated platform

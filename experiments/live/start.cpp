@@ -610,7 +610,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->update_gains.push_back({Service::mixer_gain, user_trap + 30,
                                     image.bias + 0x184be, mix_sp, mix_sp + 32, image.bias + 0x17aef, 1,
                                     services::Ngs2::submixer_id + 2});
-                                for (const auto depth : {0x448, 0x578, 0x848}) {
+                                for (const auto depth : {0x448, 0x578, 0x5b8, 0x848}) {
                                     const auto sp = main_sp - depth;
                                     startup.main_call->update_gains.push_back({Service::sampler_gain, user_trap + 30,
                                         image.bias + 0x184be, sp, sp + 32, image.bias + 0x1794a, 1});
@@ -721,6 +721,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     user_trap + 28, image.bias + 0x188cc, inner_frame - 136,
                                     inner_frame - 104};
                                 startup.main_call->sampler_depths = {0, 32, 64, 128};
+                                startup.main_call->update_sampler_depths = {0x230, 0x2b0};
                                 startup.main_call->sampler_setup = {
                                     {Service::voice_handle, user_trap + 26, image.bias + 0x176b2,
                                      inner_frame - 56, image.bias + 0x2271ce8, 0, services::Ngs2::sampler_handle},

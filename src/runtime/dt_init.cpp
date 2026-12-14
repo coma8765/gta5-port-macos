@@ -576,12 +576,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (sampler_index >= services::Ngs2::sampler_voices || r.rsp > sampler->rsp) return event;
                 // Select the stack layout at voice lookup and retain it
                 // through both command records and both control records.
-                if (sampler == main.sampler_setup.begin()) {
-                    sampler_depth = sampler->rsp - r.rsp;
-                    if (std::ranges::find(main.sampler_depths, sampler_depth) == main.sampler_depths.end())
-                        return event;
-                }
-                if (sampler->rsp - r.rsp != sampler_depth) return event;
+                if (sampler == main.sampler_setup.begin()) sampler_depth = sampler->rsp - r.rsp;
+                const auto& depths = update_active ? main.update_sampler_depths : main.sampler_depths;
+                if (sampler->rsp - r.rsp != sampler_depth ||
+                    std::ranges::find(depths, sampler_depth) == depths.end()) return event;
                 sampler_step = true;
                 next = *sampler;
                 next->rsp = r.rsp;
