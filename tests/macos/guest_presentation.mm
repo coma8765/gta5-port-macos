@@ -4,12 +4,39 @@
 #include <vector>
 
 namespace {
-void check_input_and_close(ps5::macos::GuestWindow& window) {
+void check_input_and_close(ps5::macos::GuestWindow& window, std::chrono::steady_clock::time_point deadline) {
     auto keyboard = window.keyboard();
     for (NSWindow *candidate in NSApp.windows) {
         if (![candidate.contentView isKindOfClass:PS5GuestInputView.class]) continue;
         auto view = (PS5GuestInputView *)candidate.contentView;
         if ([view keyboard] != keyboard) continue;
+        // The opt-in probe needs key-window focus for application dispatch.
+        if (!NSApp.active) [NSApp activateIgnoringOtherApps:YES];
+        [candidate makeKeyAndOrderFront:nil];
+        while ((!NSApp.active || !candidate.isKeyWindow) && std::chrono::steady_clock::now() < deadline) {
+            if (!window.poll()) throw std::runtime_error("early_close");
+            [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+        }
+        if (!NSApp.active || !candidate.isKeyWindow || candidate.firstResponder != view)
+            throw std::runtime_error("guest_input_not_focused");
+        auto send = [&](NSEventType type, uint16_t code, NSString *text, NSEventModifierFlags flags = 0) {
+            auto event = [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:flags
+                timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:candidate.windowNumber
+                context:nil characters:text charactersIgnoringModifiers:text isARepeat:NO keyCode:code];
+            [NSApp sendEvent:event];
+        };
+        send(NSEventTypeKeyDown, 49, @" ");
+        constexpr NSEventModifierFlags releases[] = {0, NSEventModifierFlagCommand};
+        for (auto flags : releases) {
+            send(NSEventTypeKeyDown, 13, @"w");
+            if (keyboard->sample(1).left_y != 0) throw std::runtime_error("missing_w_press");
+            send(NSEventTypeKeyUp, 13, @"w", flags);
+            if (keyboard->sample(2).left_y != 128)
+                throw std::runtime_error(flags ? "stuck_command_w_release" : "stuck_w_release");
+            if (keyboard->sample(2).buttons != 0x4000) throw std::runtime_error("lost_held_space");
+        }
+        send(NSEventTypeKeyUp, 49, @" ");
+        if (keyboard->sample(3).buttons) throw std::runtime_error("stuck_space_release");
         auto press = [&] {
             keyboard->key(49, true);
             if (!keyboard->sample(1).buttons) throw std::runtime_error("missing_input");
@@ -60,7 +87,7 @@ int main() try {
         if (!window.poll()) return 1;
         auto second = window.present({width, height, pitch, PixelFormat::bgra8, pixels}, deadline);
         if (!(second > first && first > 0)) return 1;
-        check_input_and_close(window);
+        check_input_and_close(window, deadline);
         GuestWindow reopened;
         auto third = reopened.present({width, height, pitch, PixelFormat::rgba8, pixels}, deadline);
         if (!(third > second) || reopened.keyboard() == window.keyboard() ||

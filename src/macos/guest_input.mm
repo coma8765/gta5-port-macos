@@ -2,6 +2,7 @@
 
 @implementation PS5GuestInputView {
     std::shared_ptr<ps5::macos::GuestKeyboard> _keyboard;
+    id _releaseMonitor;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -16,7 +17,15 @@
     return self;
 }
 
+- (void)stopMonitoringReleases {
+    if (_releaseMonitor) {
+        [NSEvent removeMonitor:_releaseMonitor];
+        _releaseMonitor = nil;
+    }
+}
+
 - (void)dealloc {
+    [self stopMonitoringReleases];
     if (_keyboard) _keyboard->reset();
 }
 
@@ -36,6 +45,7 @@
 
 - (void)viewWillMoveToWindow:(NSWindow *)window {
     auto center = NSNotificationCenter.defaultCenter;
+    [self stopMonitoringReleases];
     if (self.window) {
         [center removeObserver:self name:NSApplicationDidResignActiveNotification object:nil];
         [center removeObserver:self name:NSWindowDidResignKeyNotification object:self.window];
@@ -44,6 +54,18 @@
     }
     [super viewWillMoveToWindow:window];
     if (window) {
+        // AppKit can consume Command-modified key ups before the responder
+        // sees them. Only release the matching key in this focused view.
+        __weak PS5GuestInputView *weakView = self;
+        _releaseMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyUp
+            handler:^NSEvent *(NSEvent *event) {
+                PS5GuestInputView *view = weakView;
+                if (view && (event.modifierFlags & NSEventModifierFlagCommand) &&
+                    NSApp.active && event.window == view.window && view.window.isKeyWindow &&
+                    view.window.firstResponder == view && !view.isHiddenOrHasHiddenAncestor)
+                    view->_keyboard->key(event.keyCode, false);
+                return event;
+            }];
         [center addObserver:self selector:@selector(clearKeys:)
                        name:NSApplicationDidResignActiveNotification object:nil];
         [center addObserver:self selector:@selector(clearKeys:)
