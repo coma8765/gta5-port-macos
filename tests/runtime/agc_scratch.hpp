@@ -7,7 +7,7 @@
 #include <initializer_list>
 #include <stdexcept>
 
-inline void test_agc_scratch() {
+inline void test_agc_scratch_variant(bool surface) {
     using namespace ps5;
     using runtime::ScratchOp;
     constexpr uint64_t bias = 0x800000, callback = bias + 0x22bb0;
@@ -31,9 +31,9 @@ inline void test_agc_scratch() {
             packets != std::bit_cast<decltype(packets)>(words) || engine->gpu_readable(bottom, 4))
             throw std::runtime_error("wrong scratch packet, cursor or GPU visibility");
     };
-    auto reject = [&](ScratchOp op, cpu::Registers args) {
+    auto reject = [&](ScratchOp op, cpu::Registers args, bool mismatch = false) {
         try {
-            runtime::agc_scratch(*engine, args, op, desc, callback);
+            runtime::agc_scratch(*engine, args, op, desc, callback, surface != mismatch);
         } catch (const std::runtime_error&) {
             verify();
             return;
@@ -41,7 +41,7 @@ inline void test_agc_scratch() {
         throw std::runtime_error("invalid scratch command accepted");
     };
     auto emit = [&](ScratchOp op, cpu::Registers args, std::initializer_list<uint32_t> expected) {
-        if (runtime::agc_scratch(*engine, args, op, desc, callback) != state[2])
+        if (runtime::agc_scratch(*engine, args, op, desc, callback, surface) != state[2])
             throw std::runtime_error("wrong scratch packet pointer");
         std::copy(expected.begin(), expected.end(), words.begin() + (state[2] - bottom) / 4);
         state[2] += 4 * expected.size();
@@ -76,19 +76,26 @@ inline void test_agc_scratch() {
     put(write.rsp + 16, uint64_t{1});
     emit(ScratchOp::write, write, {0xc0033700, 0x100200, 0, 0, 0});
 
-    const cpu::Registers release{.rsp = frame - 0x4f8, .rdi = desc, .rsi = 0x14, .rcx = 1,
+    const cpu::Registers release{.rsp = frame - 0x4f8, .rdi = desc, .rsi = surface ? 0x2du : 0x14u, .rcx = 1,
         .rbp = frame - 0x4f8 + 0x48};
     put(release.rsp + 8, std::array<uint64_t, 6>{1, 1, 0, 1, 0, 0});
     put(release.rbp, frame);
     put(release.rbp + 8, bias + 0x32c2e);
     reject(ScratchOp::release, release);
     put(release.rbp + 8, bias + 0x32c2d);
-    emit(ScratchOp::release, release, {0xc0064900, 0x514, 0x20010000, 0, 0, 1, 0, 0});
+    reject(ScratchOp::release, release, true);
+    emit(ScratchOp::release, release, {0xc0064900, surface ? 0x52du : 0x514u, 0x20010000, 0, 0, 1, 0, 0});
 
     const cpu::Registers wait{.rsp = frame - 0x4a8, .rdi = desc, .rdx = 3, .rbp = frame};
     put(wait.rsp + 8, std::array<uint64_t, 3>{1, 0xffffffff, 0x180});
     reject(ScratchOp::wait, wait);
     put(wait.rsp + 24, uint64_t{0x190});
+    reject(ScratchOp::wait, wait, true);
     emit(ScratchOp::wait, wait, {0xc0027904, 0x342, 0xc8010000, 0, 0xc0053c00, 0x13, 0, 0,
                                  1, 0xffffffff, 0x19, 0xc0017904, 0x342, 0xc8000000});
+}
+
+inline void test_agc_scratch() {
+    test_agc_scratch_variant(false);
+    test_agc_scratch_variant(true);
 }

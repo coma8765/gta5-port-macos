@@ -22,7 +22,8 @@ inline bool patch_release_binding(const loader::Binding& b, uint64_t trap) {
 // AnyPS5 7251c7a862859da6026950850db2287ae027ba14, core/libs/prx/libSceAgc/
 // Misc/src/PacketInfo.cpp:22-39, Patch/src/WaitRegMem.cpp:25-30,54-72,93-96,
 // Patch/src/QueueEndOfPipeAction.cpp:38-48. Only relocate the verified template.
-inline uint64_t agc_patch(cpu::Engine& engine, const cpu::Registers& args, PatchOp op, uint64_t packet_base) {
+inline uint64_t agc_patch(cpu::Engine& engine, const cpu::Registers& args, PatchOp op,
+                          uint64_t packet_base, bool surface = false) {
     auto& memory = engine.memory();
     using Bytes = std::array<uint8_t, sizeof(scratch_words)>;
     Bytes bytes{};
@@ -35,7 +36,7 @@ inline uint64_t agc_patch(cpu::Engine& engine, const cpu::Registers& args, Patch
     // same label appears in both the WAIT wrapper and its inner command.
     const uint64_t payload = packet_base + 4, label = (payload + 7) & ~uint64_t{7};
     const uint32_t lo = uint32_t(label), hi = uint32_t(label >> 32);
-    auto expected = scratch_words;
+    auto expected = scratch_template(surface);
     auto verify = [&] {
         if (bytes != std::bit_cast<Bytes>(expected))
             throw std::runtime_error("changed_agc_patch_template");

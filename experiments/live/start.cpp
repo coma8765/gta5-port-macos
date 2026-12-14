@@ -623,6 +623,20 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 sync_sites.append(updates, event_sp, event_sp + 0xf8, 0x1cffe, 0x261efd);
                                 const auto target_sp = main_sp - 0x5f8;
                                 sync_sites.append(updates, target_sp, target_sp + 0x138, 0x1d527, 0x1c8c4);
+                                const auto surface_sp = main_sp - 0x598;
+                                startup.main_call->surface_template = image.bias + 0x226f0e0;
+                                for (const bool add : {false, true}) {
+                                    PlatformCall site{add ? Service::cx_add : Service::cx_copy,
+                                        user_trap + (add ? 162 : 10), image.bias + (add ? 0x32382 : 0x32372),
+                                        surface_sp, 16, surface_sp + 72, image.bias + 0x267403,
+                                        add ? image.bias + 0x27d00 : 0};
+                                    site.callers = PlatformCall::Callers{surface_sp + 0x38, surface_sp + 0xd8,
+                                                                         site.length, image.bias + 0x1c928};
+                                    site.parent_return = image.bias + 0x2621f6;
+                                    updates.push_back(site);
+                                }
+                                const auto surface_event_sp = main_sp - 0x538;
+                                sync_sites.append(updates, surface_event_sp, surface_event_sp + 0x98, 0x1c945, 0x2621f6, true);
                                 const auto viewport_sp = main_sp - 0x598;
                                 for (const bool add : {false, true}) {
                                     PlatformCall site{add ? Service::cx_add : Service::cx_copy,

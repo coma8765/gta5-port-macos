@@ -23,7 +23,8 @@ public:
     }
 
     void append(std::vector<PlatformCall>& calls, uint64_t event_sp, uint64_t parent,
-                uint64_t resume, uint64_t parent_resume) const {
+                uint64_t resume, uint64_t parent_resume, bool surface = false) const {
+        const auto first = calls.size();
         const PlatformCall::Callers outer{event_sp + 0x78, parent, bias + resume, bias + parent_resume};
         auto record_event = [&](uint64_t ret, uint64_t type) {
             calls.push_back({Service::event_write, event, bias + ret, event_sp, dcb, type, 0, bias + 0x233b0});
@@ -31,7 +32,7 @@ public:
         };
         record_event(0x327e2, 16);
         record_event(0x329b1, 46);
-        record_event(0x329ed, 44);
+        if (!surface) record_event(0x329ed, 44);
 
         const auto builder = event_sp - 8;
         const auto descriptor = builder - 0x468;
@@ -62,6 +63,7 @@ public:
         calls.back().callers = inner;
         calls.push_back({Service::acquire, acquire, bias + 0x32aa9, builder - 8, dcb, 0, 0, bias + 0x23190});
         calls.back().callers = outer;
+        for (auto i = first; i < calls.size(); ++i) calls[i].surface_sync = surface;
     }
 };
 }

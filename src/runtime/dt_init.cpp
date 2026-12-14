@@ -429,6 +429,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     RegisterList context{}, shader_list{}, config{};
     SyncBuilder sync_builder;
     uint64_t scratch_ready{}, relocated{}, acquire_label{};
+    uint64_t acquire_builder{};
     bool global_pending = false;
     AcquireBuffer acquire_buffer;
     PatchOp next_patch = PatchOp::payload;
@@ -804,6 +805,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (rebind.pending() && !rebind_step) return event;
         if (prim_index && !prim_step) return event;
         if (update_active && config.pending && call.service != Service::uc_add) return event;
+        if (acquire_builder && call.service != Service::acquire) return event;
         if (direct_outer && (frame_step || call.service != Service::payload)) return event;
 
         if (!returned_user_service) throw std::runtime_error("invalid_platform_setup");
@@ -1507,7 +1509,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!agc.initialized() || !command_buffer || stack_word(engine, builder) != builder + 0x80 ||
                     stack_word(engine, builder + 8) != call.parent_return)
                     throw std::runtime_error("invalid_scratch_caller");
-                return agc_scratch(engine, args, op, call.output, call.source);
+                return agc_scratch(engine, args, op, call.output, call.source, call.surface_sync);
             })) return event;
             scratch_ready = op == ScratchOp::wait ? call.output : 0;
             break;
@@ -1516,7 +1518,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!update_active || !run(services::memcpy_binding, [&](const auto& args) {
                 if (scratch_ready != call.source || command_buffer != call.output || !call.callers ||
                     !call.callers->matches(args, [&](uint64_t a) { return stack_word(engine, a); }) ||
-                    !valid_scratch_copy(engine, args, command_buffer, command_base, scratch_ready))
+                    !valid_scratch_copy(engine, args, command_buffer, command_base, scratch_ready, call.surface_sync))
                     throw std::runtime_error("invalid_scratch_copy");
                 acquire_buffer.pin(engine, command_buffer);
                 return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
@@ -1536,9 +1538,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     stack_word(engine, command_buffer + 16) != relocated + sizeof(scratch_words) ||
                     (op == PatchOp::payload && args.rdi != call.output))
                     throw std::runtime_error("invalid_scratch_patch");
-                return agc_patch(engine, args, op, relocated);
+                return agc_patch(engine, args, op, relocated, call.surface_sync);
             })) return event;
             if (op == PatchOp::release) {
+                acquire_builder = call.callers->rbp;
                 acquire_label = (relocated + 11) & ~uint64_t{7};
                 relocated = 0;
             } else next_patch = op == PatchOp::payload ? PatchOp::write :
@@ -1550,13 +1553,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 acquire_buffer.verify(engine, args.rdi);
                 if (!agc.initialized() || args.rdi != command_buffer || args.rdi != call.output ||
                     (call.source ? !acquire_label : !global_pending) || !call.callers ||
+                    call.callers->rbp != acquire_builder + (call.source ? 0 : 0x80) ||
                     !call.callers->matches(args, [&](uint64_t a) { return stack_word(engine, a); }))
                     throw std::runtime_error("invalid_acquire_caller");
-                return agc_acquire(engine, args, call.source ? acquire_label : 0);
+                return agc_acquire(engine, args, call.source ? acquire_label : 0, call.surface_sync);
             })) return event;
             acquire_buffer.appended(call.source != 0);
             acquire_label = 0;
             global_pending = call.source != 0;
+            if (!global_pending) acquire_builder = 0;
             break;
         case Service::event_write:
             if (!update_active || !run(event_write_binding, [&](const auto& args) {
@@ -1779,6 +1784,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (!data || data > UINT64_MAX - 8 ||
                         !valid_context_pair(engine, pair->id, data + (pair->byte ? 8 : 4), pair->byte, call.source, dst, add))
                         throw std::runtime_error("invalid_context_pair");
+                } else if (call.output == 16) {
+                    const auto state = stack_word(engine, sp + 0x148);
+                    if (stack_word(engine, sp + 0xd8) != sp + 0xf8 || stack_word(engine, sp + 0xe8) != command_buffer ||
+                        stack_word(engine, sp + 0xf8) != sp + 0x168 || stack_word(engine, sp + 0x100) != call.parent_return ||
+                        !state || state > UINT64_MAX - 0x687 ||
+                        stack_word(engine, state + 0x680) != stack_word(engine, sp + 0xf0) ||
+                        !valid_viewport<16>(engine, main.surface_template, call.source, dst, add))
+                        throw std::runtime_error("invalid_surface_registers");
                 } else if (call.output != 10 || stack_word(engine, sp + 184) != sp + 312 ||
                            stack_word(engine, sp + 320) != call.parent_return ||
                            !valid_viewport(engine, main.viewport_template, call.source, dst, add))

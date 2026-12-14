@@ -46,7 +46,8 @@ public:
 // DcbFlow/src/Memory.cpp:13-19 and Command/src/Memory.cpp:10-19.
 // Record the two observed ACQUIRE_MEM forms. The caller supplies the aligned
 // NOP label for a range acquire and zero for the subsequent global acquire.
-inline uint64_t agc_acquire(cpu::Engine& engine, const cpu::Registers& args, uint64_t label) {
+inline uint64_t agc_acquire(cpu::Engine& engine, const cpu::Registers& args, uint64_t label,
+                            bool surface = false) {
     std::array<uint8_t, 4> poll{};
     if (!args.rsp || args.rsp > UINT64_MAX - 12 ||
         engine.memory().read(args.rsp + 8, poll) != cpu::CopyResult::ok ||
@@ -63,10 +64,12 @@ inline uint64_t agc_acquire(cpu::Engine& engine, const cpu::Registers& args, uin
         return append_agc_packet(engine, args.rdi, Packet{0xc0065800, 0x80000000, blocks, 0,
             uint32_t(label >> 8), uint32_t(label >> 40), 0x19, 0x9000});
     }
-    if (args.rsi || args.rdx != 0x7fc0 || args.rcx != 0xc3a1 || args.r8 != 0x100 || args.r9 != UINT64_MAX)
+    // Surface synchronization omits the third event and uses a narrower global cache mask.
+    const uint32_t mask = surface ? 0x320 : 0xc3a1;
+    if (args.rsi || args.rdx != 0x7fc0 || args.rcx != mask || args.r8 != 0x100 || args.r9 != UINT64_MAX)
         throw std::runtime_error("invalid_agc_acquire_global");
     // Whole range starts at block 1 and spans ((1 << 40) - 1) - 1 blocks.
     return append_agc_packet(engine, args.rdi, Packet{0xc0065800, 0x7fc0, 0xfffffffe, 0xff,
-        1, 0, 0x19, 0xc3a1});
+        1, 0, 0x19, mask});
 }
 }

@@ -108,7 +108,7 @@ struct MainCall {
     std::optional<PlatformCall> stream_upload{};
     std::vector<PlatformCall> rebind_calls{}, prim_update{}, topology_update{};
     uint64_t topology_bias{};
-    uint64_t viewport_template{}, uc_template{};
+    uint64_t viewport_template{}, uc_template{}, surface_template{};
     struct ContextPair { uint64_t id, wrapper, caller; bool byte; };
     std::vector<ContextPair> context_pairs{};
     uint64_t context_return{};
