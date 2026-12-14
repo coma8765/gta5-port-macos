@@ -1076,7 +1076,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(services::direct_allocate_binding, [&](const auto& args) {
                 if (args.rdi != call.length || args.rsi != call.source || args.rcx != call.output)
                     throw std::runtime_error("invalid_platform_call");
-                return direct_memory.allocate(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx);
+                return direct_memory.allocate(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx,
+                                              sample_step && joining.has_value());
             })) return event;
             break;
         case Service::direct_label:
