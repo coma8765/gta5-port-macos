@@ -84,7 +84,9 @@ Address pointer(std::span<const Word> words) {
 void validate(Packet& p, const Memory& memory, std::size_t& budget) {
     const auto w = p.payload;
     switch (p.opcode) {
-    case 0x64: {
+    case 0x9f: // CX
+    case 0x63: // SH
+    case 0x64: { // UC
         if (w.size() != 4 || w[2] != 0x80000000 || (w[0] & 3) || !w[3] || w[3] > 0x3fff)
             throw Error{"unsupported_table", p.offset};
         p.address = pointer(w);
@@ -113,14 +115,20 @@ void validate(Packet& p, const Memory& memory, std::size_t& budget) {
 }
 }
 
-std::vector<Packet> inspect(Submission input) try {
+std::vector<Packet> inspect(Submission input, RegisterTables tables) try {
     if (input.words.size() > 65536) throw Error{"invalid_count", 0, 0, 0, "metadata"};
     std::vector<Packet> stream;
     for (std::size_t cursor = 0; cursor < input.words.size();)
         stream.push_back(next_packet(input.words, cursor));
     const Memory memory(input.snapshots);
     std::size_t budget = 65536 * sizeof(Word); // bound repeated table expansion
-    for (auto& p : stream) validate(p, memory, budget);
+    for (auto& p : stream) {
+        const bool cx_or_sh = p.opcode == 0x9f || p.opcode == 0x63;
+        if (cx_or_sh && tables == RegisterTables::c1_uc_only) continue;
+        if ((cx_or_sh || p.opcode == 0x64) && (input.words[p.offset] & 0xff))
+            throw Error{"unsupported_table", p.offset};
+        validate(p, memory, budget);
+    }
     return stream;
 } catch (Error& e) {
     if (!e.stage) e.at_word("packet", input.words);

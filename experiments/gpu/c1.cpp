@@ -31,7 +31,7 @@ void decode() {
         memory.push_back({addr, data[i]});
     }
     const std::array code{read<Word>(), read<Word>()};
-    const auto stream = inspect({words, memory});
+    const auto stream = inspect({words, memory}, RegisterTables::c1_uc_only);
     std::ostringstream out;
     out << R"({"schema_version":1,"track":"gpu","status":"pass","reason":"ok","last_stage":"decoded","packets":[)";
     for (const auto& packet : stream) {
