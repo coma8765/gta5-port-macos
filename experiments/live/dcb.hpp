@@ -1,0 +1,49 @@
+#pragma once
+
+#include "ps5/cpu.hpp"
+
+#include <array>
+#include <bit>
+#include <cstring>
+
+namespace ps5::runtime::live_profile {
+// Only inspect the known instruction sites in the pinned execute-only image.
+// Compare the relative offsets without following a guest-supplied target.
+inline bool verify_dcb_chain(cpu::Engine& engine, uint64_t bias) try {
+    static_assert(std::endian::native == std::endian::little);
+    if (bias > UINT64_MAX - 0x2252a17) return false;
+    auto call = [&](uint32_t pc, uint32_t target) {
+        std::array<uint8_t, 5> instruction{};
+        engine.read(bias + pc, instruction);
+        int32_t displacement{};
+        std::memcpy(&displacement, instruction.data() + 1, sizeof(displacement));
+        return instruction[0] == 0xe8 && int64_t(pc) + 5 + displacement == target;
+    };
+    if (!call(0x1d27b, 0x1db70) || !call(0x1db9e, 0x22670) || !call(0x226ba, 0x26fa50))
+        return false;
+    std::array<uint8_t, 6> plt{};
+    engine.read(bias + 0x26fa50, plt);
+    int32_t displacement{};
+    std::memcpy(&displacement, plt.data() + 2, sizeof(displacement));
+    return plt[0] == 0xff && plt[1] == 0x25 && 0x26fa56LL + displacement == 0x2252a10;
+} catch (const std::runtime_error&) {
+    return false;
+}
+
+inline bool verify_dcb_frame(cpu::GuestMemory& memory, const cpu::Registers& r, uint64_t bias,
+                             uint64_t stack_begin, uint64_t stack_end) {
+    // Both callers retain a frame pointer. Check the complete record before
+    // using the descriptor; its last three padding bytes have no defined value.
+    std::array<uint64_t, 13> words{};
+    if (bias > UINT64_MAX - 0x226bf || r.rsp < stack_begin || r.rsp >= stack_end ||
+        stack_end - r.rsp < sizeof(words) || r.rbp != r.rsp + 0x28 || r.rdi != r.rsp + 8 ||
+        memory.read(r.rsp, {reinterpret_cast<uint8_t*>(words.data()), sizeof(words)}) != cpu::CopyResult::ok)
+        return false;
+    const auto count = uint32_t(r.rdx);
+    return words[0] == bias + 0x226bf && words[5] == r.rsp + 0x58 &&
+           words[6] == bias + 0x1dba3 && words[12] == bias + 0x1d280 &&
+           words[1] == r.rsi && r.rsi && !(r.rsi % 4) && uint32_t(words[2]) == count &&
+           uint8_t(words[2] >> 32) == 0 && count && count <= 0xfffff &&
+           r.rsi <= UINT64_MAX - uint64_t(count) * 4;
+}
+}

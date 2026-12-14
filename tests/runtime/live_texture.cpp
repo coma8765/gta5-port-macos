@@ -1,4 +1,5 @@
 #include "records.hpp"
+#include "dcb.hpp"
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
 #include "runtime/shader_upload.hpp"
@@ -20,6 +21,77 @@ constexpr uint64_t frame = 0x100000;
 
 void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+void dcb_profile() {
+    auto engine = cpu::unicorn();
+    constexpr uint64_t bias = 0x400000;
+    engine->map(bias + 0x1d000, 0x1000, 1);
+    engine->map(bias + 0x22000, 0x1000, 1);
+    engine->map(bias + 0x26000, 0x1000, 1);
+    auto rel32 = [&](uint64_t end, uint64_t target) {
+        engine->write(bias + end - 4, std::bit_cast<std::array<uint8_t, 4>>(uint32_t(target - end)));
+    };
+    auto call = [&](uint64_t pc, uint64_t target) {
+        engine->write(bias + pc, std::array<uint8_t, 1>{0xe8});
+        rel32(pc + 5, target);
+    };
+    call(0x1d27b, 0x1db70);
+    call(0x1db9e, 0x22670);
+    call(0x226ba, 0x26fa50);
+    engine->write(bias + 0x26fa50, std::array<uint8_t, 2>{0xff, 0x25});
+    rel32(0x26fa56, 0x2252a10);
+    check(verify_dcb_chain(*engine, bias), "generated DCB call chain");
+    check(!verify_dcb_chain(*engine, bias * 2) && !verify_dcb_chain(*engine, UINT64_MAX),
+          "unmapped or wrapped DCB chain");
+    for (auto pc : {0x1d27b, 0x1db9e, 0x226ba}) {
+        engine->write(bias + pc, std::array<uint8_t, 1>{0xe9});
+        check(!verify_dcb_chain(*engine, bias), "accepted jump instead of DCB call");
+        engine->write(bias + pc, std::array<uint8_t, 1>{0xe8});
+    }
+    rel32(0x26fa56, 0x2252a18);
+    check(!verify_dcb_chain(*engine, bias), "accepted different DCB slot");
+    rel32(0x26fa56, 0x2252a10);
+    call(0x1db9e, 0x22671);
+    check(!verify_dcb_chain(*engine, bias), "accepted interior DCB wrapper");
+
+    engine->map(frame, 4096, 6);
+    constexpr uint64_t sp = frame + 8, end = sp + 0x68;
+    cpu::Registers r{.rsp = sp, .rdi = sp + 8, .rsi = 0x200004, .rdx = 1, .rbp = sp + 0x28};
+    auto put = [&](unsigned offset, uint64_t value) {
+        engine->write(sp + offset, std::bit_cast<std::array<uint8_t, 8>>(value));
+    };
+    auto valid = [&] { return verify_dcb_frame(engine->memory(), r, bias, frame, end); };
+    put(0, bias + 0x226bf);
+    put(8, r.rsi);
+    put(16, 0xffffff0000000001ull);
+    put(0x28, sp + 0x58);
+    put(0x30, bias + 0x1dba3);
+    put(0x60, bias + 0x1d280);
+    check(valid(), "generated DCB frame with nonzero padding");
+    check(!verify_dcb_frame(engine->memory(), r, bias, sp + 1, end) &&
+          !verify_dcb_frame(engine->memory(), r, bias, frame, end - 1), "unbounded DCB frame");
+    for (unsigned offset : {0, 8, 16, 0x28, 0x30, 0x60}) {
+        std::array<uint8_t, 8> saved{};
+        engine->read(sp + offset, saved);
+        put(offset, 0);
+        check(!valid(), "accepted mismatched DCB frame word");
+        engine->write(sp + offset, saved);
+    }
+    ++r.rdi;
+    check(!valid(), "accepted displaced DCB descriptor");
+    --r.rdi;
+    put(16, 0x100000001);
+    check(!valid(), "accepted DCB flag");
+    for (auto count : {0u, 0xfffffu, 0x100000u}) {
+        put(16, r.rdx = count);
+        check(valid() == (count == 0xfffff), "incorrect DCB count bounds");
+    }
+    put(16, r.rdx = 1);
+    for (uint64_t base : std::array<uint64_t, 3>{0, 0x200001, UINT64_MAX - 3}) {
+        put(8, r.rsi = base);
+        check(!valid(), "accepted invalid DCB command range");
+    }
 }
 
 void decoded_upload() {
@@ -993,6 +1065,7 @@ int main(int argc, char** argv) try {
     }
     if (argc != 1) return 2;
     sample_decoder();
+    dcb_profile();
     decoded_upload();
     layout();
     mapping();
