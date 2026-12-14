@@ -81,7 +81,7 @@ enum class Mode {
     repeat_owner, repeat_length, wrong_repeat_output,
     first_surface_fill, second_surface_fill, wrong_surface_length,
     nested_surface_fill, surface_map, wrong_buffer_count, wrong_shader_thunk, wrong_fill_byte, wrong_callback_slot,
-    wrong_child_entry, wrong_fill_extent, join, bad_join_free, bad_join_stack
+    wrong_child_entry, wrong_fill_extent, join, bad_join_free, bad_join_stack, decoder_budget
 };
 
 namespace submixer {
@@ -2257,7 +2257,8 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
                bool pinned_return = false) {
     const bool bad_join_stack = mode == Mode::bad_join_stack;
     const bool bad_join_free = mode == Mode::bad_join_free;
-    const bool join = mode == Mode::join || bad_join_stack || bad_join_free;
+    const bool decoder_budget = mode == Mode::decoder_budget;
+    const bool join = mode == Mode::join || bad_join_stack || bad_join_free || decoder_budget;
     if (join) mode = Mode::surface_map; // Same prefix through both parked workers.
     const bool provide = mode != Mode::unresolved;
     const auto direct_calls = direct::returns(mode);
@@ -2726,6 +2727,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
         engine->write(direct::join_pc + 1, std::array<uint8_t, 1>{0xc3});
         engine->write(direct::self_pc + 1, std::array<uint8_t, 1>{0xc3});
         entry.join = PlatformCall{Service::thread_join, direct::join_pc, 0x804b15, slot->rsp, 0};
+        if (decoder_budget) entry.decoder.emplace().front().entry = 0x804b40;
         entry.calls.erase(slot, entry.calls.end());
         entry.continuation = LibcContinuation{0x800000, 0x805000, 0x7ffec000, 0x7fff0000, direct::recycled};
     }
@@ -2750,6 +2752,14 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
         require((word(direct::parent_marker) & 0xffff) == 0x0101 &&
                 (word(direct::parent_marker + direct::output_stride) & 0xffff) == 0xa501,
                 "join did not resume exactly the selected worker");
+        if (decoder_budget) {
+            require(result.exit.reason == cpu::Reason::cancelled && result.reason == "dispatch_limit" &&
+                    result.exit.state.rip == 0x804b40 && result.exit.state.fs == direct::child_fs &&
+                    result.dispatches == limits.max_dispatches && result.continued_libc_calls == 1 &&
+                    !result.joined_workers && !result.decoded_streams && !result.continued_platform_calls,
+                    "decoder stop on final dispatch did not preserve worker and budget");
+            return result.dispatches;
+        }
         require(result.joined_workers == unsigned(!bad_join_stack && !bad_join_free) && !result.decoded_streams,
                 "worker progress counted before the parent returned");
         const auto& r = result.exit.state;
@@ -3256,7 +3266,10 @@ int main(int argc, char** argv) try {
         require(foreign.at(0x3b40) == 0xbf, "missing worker free argument");
         const auto ptr = std::bit_cast<std::array<uint8_t, 4>>(uint32_t(direct::recycled));
         std::copy(ptr.begin(), ptr.end(), foreign.begin() + 0x3b41);
-        check(foreign, Mode::bad_join_free);
+        const auto worker_ticks = check(foreign, Mode::bad_join_free);
+        // The move at 0x804b40 and the subsequent free trap share a dispatch.
+        // Stop on that move with no dispatch remaining for the guest RET.
+        check(foreign, Mode::decoder_budget, {.max_dispatches = worker_ticks});
         // Pop the saved RSP and return to the correct sentinel, but consume
         // an extra stack word. The parent must remain suspended.
         const uint8_t wrong_ret[]{0x59, 0x31, 0xc0, 0xc2, 8, 0};

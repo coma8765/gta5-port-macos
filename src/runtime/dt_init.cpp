@@ -382,8 +382,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             if (decoder && event.exit.reason == cpu::Reason::stopped && event.exit.state.rip == decoder->entry) {
                 const auto r = event.exit.state;
-                if (event.thread != joined_worker->thread || sample != main.sample_upload.begin() ||
-                    elapsed >= max_ticks) throw std::runtime_error("invalid_worker_decoder");
+                if (event.thread != joined_worker->thread || sample != main.sample_upload.begin())
+                    throw std::runtime_error("invalid_worker_decoder");
+                // As at an import trap, stop before invoking a service if
+                // no dispatch remains for its checked guest return.
+                if (elapsed == max_ticks) return dispatch();
                 const auto result = stream.invoke(engine, *decoder, r, active_fs, heap, sample_address,
                                                   sample_size, direct_memory, cancel, deadline);
                 engine.service_ret(event.thread, decoder->entry, r.rsp, decoder->ret, result);
