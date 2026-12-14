@@ -1643,10 +1643,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (!after_register_packets(command_base, vertex_cursor,
                                                 {config.packet, context.packet, shader_list.packet}))
                         throw std::runtime_error("invalid_draw_cursor");
-                    return agc_draw_auto(engine, args, vertex_cursor);
+                    const auto packet = agc_draw_auto(engine, args, vertex_cursor);
+                    // Pin the bytes at packet publication, before guest execution resumes.
+                    vertex_capture.remember(engine, direct_memory, command_base, packet,
+                                            main.vertex_copy->output, main.vertex_copy->options, *staged_vertices);
+                    return packet;
                 })) return event;
-            vertex_capture.remember(engine, direct_memory, command_base, event.exit.state.rax,
-                                    main.vertex_copy->output, main.vertex_copy->options, *staged_vertices);
             vertex_entry = vertex_cursor = 0;
             staged_vertices.reset();
             break;

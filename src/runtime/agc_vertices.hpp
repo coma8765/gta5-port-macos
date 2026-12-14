@@ -29,7 +29,7 @@ class AgcVertices {
 
 public:
     // Called after valid_vertex_config and the checked DRAW_INDEX_AUTO
-    // return. Only the pinned upload site supplies the vertex allocation.
+    // append. Only the pinned upload site supplies the vertex allocation.
     void remember(cpu::Engine& engine, const services::DirectMemory& memory, uint64_t base,
                   uint64_t packet, uint64_t tail, uint64_t data, const Descriptors& staged) {
         command = 0;
