@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu/shader/alpha_composite.hpp"
+#include "gpu/shader/filter.hpp"
 #include "gpu/shader/interpolation.hpp"
 #include "gpu/shader/masked.hpp"
 #include "gpu/shader/modulation.hpp"
@@ -144,7 +145,13 @@ inline std::optional<Allocation> match(const Resource& r, const Binding& program
     return Allocation{code, length};
 }
 
-enum class Profile { interpolated, masked, modulated, primitive, alpha_composite };
+enum class Profile {
+    interpolated, masked, modulated, primitive, alpha_composite, horizontal_filter, vertical_filter
+};
+
+inline bool is_filter(Profile profile) {
+    return profile == Profile::horizontal_filter || profile == Profile::vertical_filter;
+}
 
 inline void validate_capture(const SubmissionCapture& capture) {
     validate_submission(capture);
@@ -186,7 +193,25 @@ inline RegisteredEntry lookup(const SubmissionCapture& capture, Binding program,
     return {program, *it, vertex};
 }
 
-// The observed prefetch count and M0 source identify a single decoder.
+// Both filters share their prefix. GET_RESINFO height precedes P2,
+// whereas GET_RESINFO width follows both P2s. Check the allocation
+// relative to the registered entry before reading either discriminator.
+inline Profile identify_filter(const RegisteredEntry& entry) {
+    const auto address = entry.binding.entry();
+    const auto& r = entry.resource;
+    if (r.bytes.size() - (address - r.address) < 12 * sizeof(Word))
+        throw Error{"invalid_fragment_code", entry.binding.offset, r.address, r.bytes.size(), "resource"};
+    const Word op = entry.word(9);
+    if (op == 0xf0380208) return Profile::vertical_filter;
+    const bool p2 = (op & 0xfc03fe00) == 0xc8010000;
+    if (p2 && entry.word(11) == 0xf0380108) return Profile::horizontal_filter;
+    Error e{"invalid_filter_dimension", p2 ? 11u : 9u};
+    e.stage = "fragment";
+    e.operation = entry.word(e.offset);
+    e.locate(0, 0, address);
+    throw e;
+}
+
 // Never probe another entry or a second decoder after a failed match.
 inline Profile identify(const RegisteredEntry& entry) {
     const Word prefetch = entry.word(0), m0 = entry.word(1);
@@ -197,7 +222,8 @@ inline Profile identify(const RegisteredEntry& entry) {
         if (m0 == 0xbefc030c) return Profile::masked;
         if (m0 == 0xbefc0314) return Profile::modulated;
     }
-    const bool known = prefetch == 0xbfa00001 || prefetch == 0xbfa00002;
+    if (prefetch == 0xbfa00003 && m0 == 0xbefc0310) return identify_filter(entry);
+    const bool known = prefetch == 0xbfa00001 || prefetch == 0xbfa00002 || prefetch == 0xbfa00003;
     Error e{known ? "unsupported_fragment_profile" : "unsupported_prefetch", known ? 1u : 0u};
     e.at_word("fragment", std::array{prefetch, m0});
     e.locate(0, 0, entry.binding.entry());
@@ -248,6 +274,11 @@ inline WordBuffer extract_program(const RegisteredEntry& program, Profile profil
     case Profile::alpha_composite:
         // The decoder itself checks all three fixed T# operands and shared S#.
         return extract(alpha_composite_words, decode_alpha_composite);
+    case Profile::horizontal_filter:
+    case Profile::vertical_filter:
+        // The decoder verifies the fixed image, sampler and scalar load.
+        return extract(profile == Profile::horizontal_filter ? horizontal_filter_words : vertical_filter_words,
+                       decode_filter);
     case Profile::primitive: return extract(primitive_words, decode_primitive);
     }
     throw Error{"unsupported_fragment_profile", offset, entry};
@@ -326,7 +357,7 @@ inline DrawFragment resolve_draw_fragment(const SubmissionCapture& capture, cons
     validate_draw_inputs(draw, inputs);
     const Profile profile = identify(entry);
     const bool compatible = inputs == 1
-        ? profile == Profile::modulated || profile == Profile::alpha_composite
+        ? profile == Profile::modulated || profile == Profile::alpha_composite || is_filter(profile)
         : profile == Profile::interpolated || profile == Profile::masked;
     if (draw.require(0xa1b6) != inputs || !compatible)
         throw Error{"unsupported_input_control", draw.offset};

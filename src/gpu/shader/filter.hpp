@@ -9,6 +9,18 @@ inline constexpr std::size_t horizontal_filter_words = 110;
 inline constexpr std::size_t vertical_filter_words = 109;
 enum class FilterAxis { horizontal, vertical };
 
+// Supported host input domain for RGBA8 images up to 16384 texels per
+// axis and finite normalized UVs in [-16,16]. Zero collapses all taps.
+// Otherwise spacing / extent remains normal (>= 2^-110), and adding
+// the largest three-step offset cannot overflow single precision.
+inline void validate_filter_spacing(float spacing, std::size_t offset = 0) {
+    // Inspect the payload so flush-to-zero cannot hide a subnormal.
+    const Word magnitude = std::bit_cast<Word>(spacing) & 0x7fffffffu;
+    if (magnitude && (magnitude < std::bit_cast<Word>(0x1p-96f) ||
+                      magnitude > std::bit_cast<Word>(0x1p96f)))
+        throw Error{"invalid_filter_spacing", offset};
+}
+
 struct FilterSample {
     int tap; // -3 through +3, in units of the scalar step
     std::size_t offset;
