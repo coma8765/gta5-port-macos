@@ -6,10 +6,10 @@
 
 inline void test_agc_tables() {
     using namespace ps5;
-    constexpr uint64_t base = 0x100020000ull, end = base + 32768;
+    constexpr uint64_t base = 0x100020000ull, end = base + 49152;
     constexpr uint64_t cx = end - 4096, sh = end - 8192, uc = end - 12288;
     auto engine = cpu::unicorn();
-    engine->map(base, 32768, 6);
+    engine->map(base, end - base, 6);
     engine->protect_data(base, 16384, 6);
     gpu::SubmissionCapture original{gpu::Origin::generated, 1, 1, 0x4000};
     original.commands = {base, {
@@ -28,7 +28,7 @@ inline void test_agc_tables() {
             throw std::runtime_error("unsupported table capture changed the original snapshot");
     };
     reject(original, uc, end); // CPU-only tables.
-    engine->protect_data(base + 16384, 16384, 6);
+    engine->protect_data(base + 16384, end - base - 16384, 6);
     reject(original, uc + 4, end);
     reject(original, base + 4, end); // Tail overlaps the submitted words.
     reject(original, uc, end - 4);
@@ -243,6 +243,78 @@ inline void test_agc_tables() {
         throw std::runtime_error("final interpolant page pair rejected");
     cx_packet(overflow, page + 4096, 1);
     reject(overflow, page, end);
+    // The static draw ends at pair 478. Its successor consumes 27
+    // entries before the interpolants outgrow the seven remaining slots.
+    constexpr auto newest = end - 0x8400;
+    static_assert(newest + 4096 == page - 14 * 512);
+    auto after_static = resumed;
+    const auto viewport = cx_packet(after_static, page + 97 * 8, 171);
+    const auto draw = cx_packet(after_static, page + 268 * 8, 210);
+    const auto close = cx_packet(after_static, page + 478 * 8, 27);
+    const auto open = cx_packet(after_static, newest, 32);
+    const auto follow = cx_packet(after_static, newest + 32 * 8, 3);
+    auto expected_static = expected_pages;
+    for (auto index : {viewport, draw, close, open, follow}) {
+        const auto& input = after_static.commands.words;
+        const auto address = uint64_t(input[index + 1]) | uint64_t(input[index + 2]) << 32;
+        const std::vector<uint8_t> contents(input[index + 4] * 8, uint8_t(index));
+        engine->write(address, contents);
+        expected_static.push_back({address, contents});
+    }
+    auto captured = after_static;
+    if (!runtime::capture_agc_tables(*engine, captured, newest, end, &shaders) ||
+        captured.resources != expected_static || shaders.size() != 1 || shaders[0].address != sh ||
+        shaders[0].bytes != shader.size() || gpu::decode_submission(gpu::encode_submission(captured)) != captured)
+        throw std::runtime_error("static draw relocation changed captured ranges");
+    reject(after_static, newest + 4, end);
+    for (auto [index, value] : std::array<std::pair<size_t, uint32_t>, 10>{{
+             {close + 4, 26}, {close + 4, 28}, {open, 0xc0036300}, {open, 0xc0036400},
+             {open + 1, uint32_t(newest + 8)}, {open + 1, uint32_t(newest + 512)},
+             {open + 1, uint32_t(newest - 512)}, {open + 2, 0},
+             {follow + 1, uint32_t(newest + 31 * 8)}, {follow + 4, 481}}}) {
+        auto bad = after_static;
+        bad.commands.words.at(index) = value;
+        reject(bad, newest - 512, end);
+    }
+    auto full_static = after_static;
+    full_static.commands.words[follow + 4] = 480;
+    if (!runtime::capture_agc_tables(*engine, full_static, newest, end) ||
+        full_static.resources.back().address != newest + 32 * 8 ||
+        full_static.resources.back().bytes.size() != 480 * 8)
+        throw std::runtime_error("last CX pair on static page rejected");
+    auto short_open = after_static;
+    short_open.commands.words.resize(follow);
+    short_open.commands.words[open + 4] = 31;
+    reject(short_open, newest, end);
+    auto wrong_close = after_static;
+    ++wrong_close.commands.words[draw + 4];
+    wrong_close.commands.words[close + 1] += 8;
+    --wrong_close.commands.words[close + 4];
+    reject(wrong_close, newest, end);
+    auto pieces = after_static;
+    pieces.commands.words[close + 4] = 26;
+    pieces.commands.words.insert(pieces.commands.words.begin() + open,
+        {0xc0039f00, uint32_t(page + 504 * 8), 1, 0x80000000, 1});
+    reject(pieces, newest, end);
+    auto skipped = resumed;
+    cx_packet(skipped, newest, 32);
+    reject(skipped, newest, end);
+    for (auto address : {page + 505 * 8, next + 485 * 8, cx + 506 * 8, newest, newest - 512}) {
+        auto bad = after_static;
+        cx_packet(bad, address, 1);
+        reject(bad, newest - 512, end);
+    }
+    auto repeated = after_static;
+    cx_packet(repeated, page + 478 * 8, 27);
+    cx_packet(repeated, newest, 32);
+    cx_packet(repeated, next + 458 * 8, 27);
+    cx_packet(repeated, cx, 412);
+    if (!runtime::capture_agc_tables(*engine, repeated, newest - 512, end) ||
+        repeated.resources != expected_static)
+        throw std::runtime_error("frozen CX identities changed after static draw");
+    engine->write(newest, std::array<uint8_t, 1>{0});
+    if (captured.resources != expected_static) throw std::runtime_error("new CX page was borrowed");
+
     engine->write(page + 97 * 8 - 1, std::array<uint8_t, 1>{0});
     if (replayed.resources != expected_pages)
         throw std::runtime_error("interpolant page was borrowed");
