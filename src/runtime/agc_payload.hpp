@@ -20,7 +20,7 @@ inline bool payload_binding(const loader::Binding& binding, uint64_t trap) {
 template<uint32_t Count = 12>
 inline uint64_t agc_payload(cpu::Engine& engine, const cpu::Registers& args, uint32_t reserved_offset) {
     static_assert(std::endian::native == std::endian::little);
-    static_assert(Count == 12 || Count == 16 || Count == 20 || Count == 28);
+    static_assert(Count == 12 || Count == 16 || Count == 20 || Count == 28 || Count == 30);
     using Packet = std::array<uint32_t, 2 + Count>;
     const auto out = args.rdi, packet = args.rsi;
     if (args.rdx != 1) throw std::runtime_error("unsupported_agc_payload_type");

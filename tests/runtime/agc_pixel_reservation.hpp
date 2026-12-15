@@ -316,11 +316,13 @@ inline void test_pixel_cursor() {
         throw std::runtime_error("lost tracked pixel payload");
 }
 
+template<uint32_t Count>
 inline void test_pixel_follow_reservation() {
     using namespace ps5;
     constexpr uint64_t base = 0x200000, dcb = 0x100000, size = 4 * 1024 * 1024;
     constexpr uint64_t table = base + size - 4 * 4096 - 3 * 512;
-    constexpr uint64_t packet = table - 120, out = dcb + 64;
+    constexpr uint32_t other = Count == 28 ? 30 : 28;
+    constexpr uint64_t packet = table - (Count + 2) * 4, out = dcb + 64;
     auto engine = cpu::unicorn();
     engine->map(dcb, 16384, 6);
     engine->map(base, size, 6);
@@ -334,18 +336,18 @@ inline void test_pixel_follow_reservation() {
         if (data != std::bit_cast<decltype(data)>(expected))
             throw std::runtime_error("unexpected pixel packet mutation");
     };
-    std::array<uint32_t, 31> words{};
+    std::array<uint32_t, Count + 4> words{};
     words.fill(0xfedcba98);
     put(packet - 4, words);
     put(out, UINT64_MAX);
     std::array<uint64_t, 7> buffer{base, base + size, packet, table, 0, 0, 0};
     runtime::PixelCursor cursor{packet, table};
-    cpu::Registers args{.rdi = dcb, .rsi = 12, .rcx = 28};
+    cpu::Registers args{.rdi = dcb, .rsi = 12, .rcx = Count};
     auto reject = [&](std::string_view expected) {
         put(dcb, buffer);
         try {
-            cursor.reserve(*engine, args, base, 28);
-            throw std::runtime_error("invalid 28-word pixel reservation accepted");
+            cursor.reserve(*engine, args, base, Count);
+            throw std::runtime_error("invalid pixel reservation accepted");
         } catch (const std::runtime_error& e) {
             if (std::string_view(e.what()) != expected) throw;
         }
@@ -361,32 +363,47 @@ inline void test_pixel_follow_reservation() {
     buffer[6] = 0;
     args.rcx = 16;
     reject("unsupported_agc_sh_direct");
-    args.rcx = 28;
-    if (cursor.reserve(*engine, args, base, 28) != packet || cursor.end != table)
-        throw std::runtime_error("wrong 28-word pixel extent");
-    words[1] = 0xc01c7600;
+    args.rcx = Count;
+    if (cursor.reserve(*engine, args, base, Count) != packet || cursor.end != table)
+        throw std::runtime_error("wrong pixel extent");
+    words[1] = Count == 30 ? 0xc01e7600u : 0xc01c7600u;
     words[2] = 12;
     buffer[2] = table;
     verify(dcb, buffer);
     verify(packet - 4, words);
     const cpu::Registers lookup{.rdi = out, .rsi = packet, .rdx = 1};
     put(dcb + 24, table + 4096);
-    if (cursor.owns_payload(*engine, dcb, base, packet, 28))
-        throw std::runtime_error("released page accepted at 28-word lookup");
+    if (cursor.owns_payload(*engine, dcb, base, packet, Count))
+        throw std::runtime_error("released page accepted at payload lookup");
     verify(out, UINT64_MAX);
     put(dcb + 24, table);
-    if (!cursor.owns_payload(*engine, dcb, base, packet, 28))
-        throw std::runtime_error("valid 120-byte extent rejected");
-    put(packet, 0xc0107600u);
-    try {
-        runtime::agc_payload<28>(*engine, lookup, 12);
-        throw std::runtime_error("accepted stale 16-word header");
-    } catch (const std::runtime_error& e) {
-        if (std::string_view(e.what()) != "unsupported_agc_payload_packet") throw;
-    }
-    verify(out, UINT64_MAX);
-    put(packet, words[1]);
-    if (runtime::agc_payload<28>(*engine, lookup, 12)) throw std::runtime_error("pixel lookup failed");
+    if (!cursor.owns_payload(*engine, dcb, base, packet, Count))
+        throw std::runtime_error("valid packet extent rejected");
+    if (cursor.owns_payload(*engine, dcb, base, packet, other))
+        throw std::runtime_error("mismatched pixel width accepted");
+    auto reject_lookup = [&](uint32_t offset) {
+        put(packet - 4, words);
+        try {
+            runtime::agc_payload<Count>(*engine, lookup, offset);
+            throw std::runtime_error("substituted pixel packet accepted");
+        } catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) != "unsupported_agc_payload_packet") throw;
+        }
+        verify(out, UINT64_MAX);
+        verify(dcb, buffer);
+        verify(packet - 4, words);
+    };
+    const auto header = words[1];
+    words[1] = 0xc0107600u;
+    reject_lookup(12);
+    words[1] = 0xc0007600u | (other << 16);
+    reject_lookup(12);
+    words[1] = header;
+    words[2] = 0x8c;
+    reject_lookup(0x8c);
+    words[2] = 12;
+    put(packet - 4, words);
+    if (runtime::agc_payload<Count>(*engine, lookup, 12)) throw std::runtime_error("pixel lookup failed");
     verify(out, packet + 8);
     verify(packet - 4, words);
 }
@@ -467,7 +484,8 @@ inline void test_static_sample_copy() {
 
 inline void test_pixel_reservation() {
     test_static_sample_copy();
-    test_pixel_follow_reservation();
+    test_pixel_follow_reservation<28>();
+    test_pixel_follow_reservation<30>();
     test_pixel_cursor();
     test_sixteen_word_pixel();
     using namespace ps5;
