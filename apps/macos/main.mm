@@ -1,4 +1,6 @@
 #import "Runner.h"
+#import "RuntimeDisplay.h"
+#include "macos/pacing.hpp"
 #import "Interactive.h"
 #include "StartupModes.hpp"
 #import "macos/viewport.h"
@@ -43,6 +45,14 @@ struct ReplaySession {
     NSButton *_open, *_inspect, *_check, *_prepare, *_launch, *_pause, *_stop, *_draw;
     NSPopUpButton *_mode, *_sample;
     PS5Runner *_runner;
+    BOOL _runtimeProbe;
+    PS5RuntimeDisplay *_display;
+    NSDictionary *_metrics;
+    NSString *_displayError;
+    NSSize _textureSize;
+    uint64_t _priorSession;
+    __weak PS5RuntimeDisplay *_previousDisplay;
+    std::weak_ptr<ps5::macos::RuntimeChannel> _previousChannel;
     NSURL *_source;
     BOOL _busy, _quitting, _smokeInteractive;
     NSMenuItem *_startScene, *_sceneAudio;
@@ -57,6 +67,8 @@ struct ReplaySession {
     unsigned _smokeStep;
     presentation::Clock::time_point _visibilityDeadline;
 }
+
+#include "RuntimeProbe.inc"
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     _runner = [PS5Runner new];
@@ -75,9 +87,16 @@ struct ReplaySession {
     _startScene.target = _sceneAudio.target = self;
     NSApp.mainMenu = menu;
 
-    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 980, 618)
-        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable |
-                  NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
+#ifdef RUNTIME_FIXTURE
+    _runtimeProbe = [NSProcessInfo.processInfo.arguments containsObject:@"--smoke-runtime"];
+#endif
+    auto style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable;
+    NSWindow *host = _runtimeProbe ? [NSPanel alloc] : [NSWindow alloc];
+    _window = [host initWithContentRect:NSMakeRect(0, 0, 980, 618)
+        styleMask:style | (_runtimeProbe ? NSWindowStyleMaskNonactivatingPanel :
+            NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable)
+        backing:NSBackingStoreBuffered defer:NO];
+    if (_runtimeProbe) _window.hidesOnDeactivate = NO;
     _window.title = @"PS5 Live";
     _window.releasedWhenClosed = NO;
     _window.contentMinSize = NSMakeSize(820, 560);
@@ -158,6 +177,8 @@ struct ReplaySession {
     [root addSubview:_input];
     _caption = [NSTextField labelWithString:_viewport.device ? @"No frame submitted" : @"Metal unavailable"];
     _caption.alignment = NSTextAlignmentCenter;
+    _caption.maximumNumberOfLines = 2;
+    _caption.font = [NSFont systemFontOfSize:12];
     [root addSubview:_caption];
     _replayWorker = dispatch_queue_create("ps5.offline-replay", DISPATCH_QUEUE_SERIAL);
     _openCapture = button(@"Open Capture…", @selector(openCapture:));
@@ -190,7 +211,10 @@ struct ReplaySession {
             ![_launch.toolTip isEqual:@"--execute-launch"]) exit(2);
         _smokeImage = [NSURL fileURLWithPath:args[2]];
     }
-    BOOL smoke = _smokeCapture || _smokeImage || [args containsObject:@"--smoke"];
+#ifdef RUNTIME_FIXTURE
+    if (_runtimeProbe && args.count != 2) exit(2);
+#endif
+    BOOL smoke = _runtimeProbe || _smokeCapture || _smokeImage || [args containsObject:@"--smoke"];
     if (smoke) {
         if (!_viewport.device || !NSScreen.mainScreen) {
             fprintf(stderr, "no_display_or_device\n");
@@ -201,9 +225,22 @@ struct ReplaySession {
         _window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                      NSWindowCollectionBehaviorFullScreenAuxiliary;
     }
-    [_window center];
-    [self showWindow:nil];
-    [NSApp activate];
+    if (_runtimeProbe) {
+        // Keep this unattended probe small and leave the user's app active.
+        _window.title = @"Generated runtime display check";
+        _window.contentMinSize = NSMakeSize(320, 180);
+        [panel setHidden:YES];
+        controls.hidden = _caption.hidden = YES;
+        [_window setContentSize:NSMakeSize(320, 180)];
+        [_window setFrameTopLeftPoint:NSMakePoint(NSMinX(NSScreen.mainScreen.visibleFrame),
+                                                   NSMaxY(NSScreen.mainScreen.visibleFrame))];
+        [self layoutViewport];
+        [_window orderFrontRegardless];
+    } else {
+        [_window center];
+        [self showWindow:nil];
+        [NSApp activate];
+    }
     if (_smokeInteractive) {
         if (!_viewport.device || !NSScreen.mainScreen) exit(77);
         dispatch_async(dispatch_get_main_queue(), ^{ [self smokeInteractive]; });
@@ -309,6 +346,7 @@ struct ReplaySession {
 
 // Explicit display test. Exercise the same controls as a user without opening a source.
 - (void)smoke {
+    if (_runtimeProbe) return [self run:_launch];
     if (_smokeImage) return [self selectSource:_smokeImage];
     if (_smokeCapture) return [self smokeReplay];
     if (!_busy) {
@@ -339,13 +377,25 @@ struct ReplaySession {
     [self performSelector:@selector(smoke) withObject:nil afterDelay:0.3];
 }
 
-- (void)windowDidResize:(NSNotification *)notification {
+- (void)windowDidResize:(NSNotification *)notification { [self layoutViewport]; }
+
+- (void)layoutViewport {
     NSSize size = _window.contentView.bounds.size;
+    if (_runtimeProbe) {
+        _viewport.frame = _input.frame = _window.contentView.bounds;
+        return;
+    }
     CGFloat width = size.width - 380;
-    CGFloat side = MIN(width, size.height - 100);
-    _viewport.frame = NSMakeRect(360 + (width-side)/2, 80 + (size.height-100-side)/2, side, side);
+    auto source = _textureSize.width ? _textureSize : NSMakeSize(1, 1);
+    auto frame = ps5::macos::fit(width, size.height - 100, _window.backingScaleFactor,
+                                  source.width, source.height);
+    _viewport.frame = NSMakeRect(360 + frame.x, 80 + frame.y, frame.width, frame.height);
     _input.frame = _viewport.frame;
-    _caption.frame = NSMakeRect(350, 50, width + 20, 22);
+    _caption.frame = NSMakeRect(350, 43, width + 20, 35);
+}
+
+- (void)windowDidChangeBackingProperties:(NSNotification *)notification {
+    [self windowDidResize:notification];
 }
 
 - (void)showWindow:(id)sender {
@@ -578,17 +628,51 @@ struct ReplaySession {
     _launch.toolTip = @(mode.launch);
 }
 
+- (void)runtimeCaption {
+    _caption.stringValue = [NSString stringWithFormat:
+        @"%@ · Session %@ · %@ presented · %.1f FPS\nCPU %.2f ms · GPU %.2f ms · p95 %.2f ms · Queue %@ (peak %@)",
+        _runtimeProbe ? @"Generated" : @"Live", _metrics[@"session"], _metrics[@"presented"],
+        [_metrics[@"fps"] doubleValue], [_metrics[@"cpu_ms"] doubleValue],
+        [_metrics[@"gpu_ms"] doubleValue], [_metrics[@"p95_ms"] doubleValue],
+        _metrics[@"depth"], _metrics[@"peak"]];
+}
+
+- (void)connectRuntime:(std::shared_ptr<ps5::macos::RuntimeChannel>)channel {
+    _display = [[PS5RuntimeDisplay alloc] initWithViewport:_viewport channel:channel generated:_runtimeProbe
+        resize:^(NSSize size) {
+            if (NSEqualSizes(self->_textureSize, size)) return;
+            self->_textureSize = size;
+            [self layoutViewport];
+        } update:^(NSDictionary *metrics) {
+            self->_metrics = metrics;
+            if (!self->_runner.paused) [self runtimeCaption];
+            if (self->_runtimeProbe) [self probeFrame];
+        } failure:^(NSString *reason) {
+            self->_displayError = reason;
+            [self stop:nil];
+        }];
+    if (_runtimeProbe) [self probeConnected:channel];
+}
+
 - (void)showInput {
     _input.hidden = NO;
     [_window makeFirstResponder:_input];
+    if (_metrics) return [self runtimeCaption];
     _caption.stringValue = @"No frame submitted · Click above for input · WASD, arrows, Space, Return";
 }
 
 - (void)run:(NSButton *)sender {
-    if (_busy || !_source) return;
+    if (_busy || (!_source && !(_runtimeProbe && sender == _launch))) return;
     NSString *worker = @STATIC_RUNNER;
     NSString *operation = sender.title;
-    NSArray *args = @[sender == _check ? @"check" : @"inspect", _source.path, @"--json"];
+    NSArray *args;
+#ifdef RUNTIME_FIXTURE
+    if (_runtimeProbe) {
+        worker = @RUNTIME_FIXTURE;
+        operation = @"Generated runtime probe";
+        args = @[@"--generated"];
+    } else
+#endif
 #ifdef LIVE_RUNNER
     if (sender == _launch || sender == _prepare) {
         worker = @LIVE_RUNNER;
@@ -597,14 +681,20 @@ struct ReplaySession {
         const auto& mode = startupModes[index];
         operation = [NSString stringWithFormat:@"%@ · %@", sender.title, @(mode.title)];
         args = @[_source.path, @(sender == _prepare ? mode.prepare : mode.launch)];
-    }
+    } else
 #endif
+    {
+        args = @[sender == _check ? @"check" : @"inspect", _source.path, @"--json"];
+    }
+    _metrics = nil;
+    _displayError = nil;
     _replay.reset();
     _captureURL = nil;
     [_viewport reset];
     _caption.stringValue = @"No frame submitted";
     [self setBusy:YES];
-    _status.stringValue = sender == _launch ? @"Qualifying CPU and starting guest…" :
+    _status.stringValue = _runtimeProbe ? @"Starting generated runtime probe…" :
+        sender == _launch ? @"Qualifying CPU and starting guest…" :
         [sender.title stringByAppendingString:@"…"];
     NSString *invocation = [args componentsJoinedByString:@"\n"];
     _details.string = invocation;
@@ -614,23 +704,36 @@ struct ReplaySession {
         self->_details.string = [NSString stringWithFormat:@"%@\n\nWorker elapsed  %.0f s", invocation, elapsed.count()];
     }];
     std::shared_ptr<ps5::macos::GuestKeyboard> keyboard;
-    if (sender == _launch && [args.lastObject isEqual:@"--execute-launch"]) {
+    void (^runtime)(std::shared_ptr<ps5::macos::RuntimeChannel>) = nil;
+    if (sender == _launch && (_runtimeProbe || [args.lastObject isEqual:@"--execute-launch"])) {
         [self showInput];
         keyboard = _input.keyboard;
+        runtime = ^(std::shared_ptr<ps5::macos::RuntimeChannel> channel) {
+            [self connectRuntime:channel];
+        };
     }
     _pause.enabled = sender == _launch;
-    [_runner run:worker arguments:args keyboard:keyboard completion:^(NSDictionary *report, NSString *error, BOOL stopRequested) {
+    [_runner run:worker arguments:args keyboard:keyboard runtime:runtime
+      completion:^(NSDictionary *report, NSString *error, BOOL stopRequested) {
         [timer invalidate];
-        if (keyboard) {
-            self->_input.hidden = YES;
-            self->_caption.stringValue = @"No frame submitted";
-        }
-        self->_details.string = [NSString stringWithFormat:@"%@\n\n%@", operation,
-            diagnostics(report, error, stopRequested)];
-        [self->_details scrollRangeToVisible:NSMakeRange(0, 0)];
-        self->_status.stringValue = report[@"reason"] ?: error ?: @"Finished";
-        [self setBusy:NO];
-        if (self->_smokeImage) [self smokeLaunchCompleted:report error:error stopped:stopRequested];
+        self->_pause.enabled = NO;
+        self->_input.hidden = YES;
+        auto finish = ^{
+            self->_display = nil;
+            self->_textureSize = NSZeroSize;
+            [self layoutViewport];
+            if (self->_metrics && !self->_displayError) [self runtimeCaption];
+            else self->_caption.stringValue = self->_displayError ?: @"No frame submitted";
+            self->_details.string = [NSString stringWithFormat:@"%@\n\n%@", operation,
+                diagnostics(report, error, stopRequested)];
+            [self->_details scrollRangeToVisible:NSMakeRange(0, 0)];
+            self->_status.stringValue = self->_displayError ?: report[@"reason"] ?: error ?: @"Finished";
+            [self setBusy:NO];
+            if (self->_runtimeProbe) [self runtimeDone:report error:error stopped:stopRequested];
+            if (self->_smokeImage) [self smokeLaunchCompleted:report error:error stopped:stopRequested];
+        };
+        if (self->_display) [self->_display drain:finish];
+        else finish();
     }];
 }
 
@@ -643,11 +746,12 @@ struct ReplaySession {
     }
     _pause.title = resuming ? @"Pause" : @"Resume";
     _status.stringValue = resuming ? @"Launch worker running…" : @"Paused · Deadlines still apply";
-    if ([_launch.toolTip isEqual:@"--execute-launch"]) {
+    if (_display) {
+        _display.paused = !resuming;
         if (resuming) [self showInput];
         else {
             _input.hidden = YES;
-            _caption.stringValue = @"No frame submitted · Input paused";
+            _caption.stringValue = @"Paused · Input released";
         }
     }
 }
@@ -660,6 +764,7 @@ struct ReplaySession {
     _caption.stringValue = @"No frame submitted";
     _status.stringValue = @"Stopping…";
     [_runner stop];
+    [_display stop];
 }
 
 - (void)cancelDisplay {
@@ -737,7 +842,8 @@ int main() {
         if (arguments.count > 1 && [arguments[1] hasPrefix:@"--generated-"])
             return runGenerated(arguments);
         [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        [NSApp setActivationPolicy:[arguments containsObject:@"--smoke-runtime"] ?
+            NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
         __attribute__((objc_precise_lifetime)) LiveApp *delegate = [LiveApp new];
         NSApp.delegate = delegate;
         [NSApp run];

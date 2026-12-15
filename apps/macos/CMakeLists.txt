@@ -55,3 +55,16 @@ target_link_libraries(generated_demo PRIVATE ps5_guest_window gpu_readback)
 
 include(hud.cmake)
 include(interactive.cmake)
+
+target_sources(ps5_ui PRIVATE RuntimeDisplay.mm)
+if(BUILD_TESTING)
+    add_dependencies(ps5_ui ui_runtime_fixture)
+    target_compile_definitions(ps5_ui PRIVATE RUNTIME_FIXTURE="$<TARGET_FILE:ui_runtime_fixture>")
+    add_custom_target(runtime_desktop
+        COMMAND "$<TARGET_FILE:ps5_ui>" --smoke-runtime
+        DEPENDS ps5_ui USES_TERMINAL VERBATIM)
+    add_executable(runtime_target_test ../../tests/macos/runtime_target.cpp)
+    target_include_directories(runtime_target_test PRIVATE "${PROJECT_SOURCE_DIR}/tests/gpu")
+    target_link_libraries(runtime_target_test PRIVATE ui_scene)
+    add_test(NAME macos.runtime_target COMMAND runtime_target_test)
+endif()
