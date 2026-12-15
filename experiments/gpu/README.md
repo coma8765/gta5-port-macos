@@ -610,3 +610,6 @@ target bytes at discarded pixels and numeric products at surviving pixels.
 RGB equality is tested before modulation and ignores alpha. The saved
 16×16 RGBA8 image is the mixed case with generated vertices and texture.
 No queue submission or original frame is established by this comparison.
+
+See [registered shader replay](OBSERVED.md) for the PS5S dependency audit,
+offscreen Metal controls and the remaining live capture requirements.
