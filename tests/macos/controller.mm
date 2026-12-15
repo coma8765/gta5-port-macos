@@ -46,6 +46,38 @@ int main() {
         if (!changed) return 1;
         changed(profile, profile.buttonA);
         expect(0x4000);
+        // Both pause and resume reset the same keyboard. An unrelated
+        // axis callback still includes the held A button in its profile.
+        keyboard->reset();
+        keyboard->reset();
+        expect(0);
+        [profile.rightThumbstick setValueForXAxis:1 yAxis:0];
+        changed(profile, profile.rightThumbstick);
+        expect(0, 128, 128, 255);
+        [profile.buttonA setValue:0];
+        changed(profile, profile.buttonA);
+        expect(0, 128, 128, 255);
+        [profile.rightThumbstick setValueForXAxis:0 yAxis:0];
+        changed(profile, profile.rightThumbstick);
+        expect(0);
+        // A trigger pressed while paused also needs a release. A new
+        // button pressed on the first post-resume event is independent.
+        keyboard->reset();
+        [profile.leftTrigger setValue:1];
+        changed(profile, profile.leftTrigger);
+        keyboard->reset();
+        [profile.buttonA setValue:1];
+        changed(profile, profile.buttonA);
+        expect(0x4000);
+        [profile.leftTrigger setValue:0];
+        changed(profile, profile.leftTrigger);
+        expect(0x4000);
+        [profile.leftTrigger setValue:1];
+        changed(profile, profile.leftTrigger);
+        expect(0x4100, 128, 128, 128, 128, 255);
+        [profile.leftTrigger setValue:0];
+        changed(profile, profile.leftTrigger);
+        expect(0x4000);
         // Disconnect while Cross is sampled down. Reconnect and tap again
         // before the next guest read. The two presses need a release between them.
         [input selectFrom:@[]];

@@ -49,3 +49,4 @@ target_compile_options(generated_demo PRIVATE -fobjc-arc)
 target_link_libraries(generated_demo PRIVATE ps5_guest_window gpu_readback)
 
 include(hud.cmake)
+include(interactive.cmake)

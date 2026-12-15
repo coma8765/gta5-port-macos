@@ -33,9 +33,11 @@ class GuestKeyboard {
 
     using Observer = std::function<void(services::Pad::Input, bool, bool)>;
     Observer observer_;
+    uint64_t resetCount_{};
 
 public:
     // Main thread only. Reset invalidates queued edges from the old focus.
+    uint64_t resetCount() const { return resetCount_; }
     void observe(Observer observer) { observer_ = std::move(observer); }
 
     void controller(ControllerState state, bool disconnected = false) {
@@ -60,6 +62,7 @@ public:
     }
 
     void reset() {
+        ++resetCount_;
         held_.store(0);
         controller_.store({});
         if (observer_) observer_(sample(0), true, false);
