@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime/agc_viewport.hpp"
 #include "runtime/agc_compute_guard.hpp"
+#include "runtime/agc_event.hpp"
 #include "services/memory.hpp"
 #include <map>
 
@@ -179,35 +180,70 @@ inline void test_dispatched_surface() {
     put(packet, dispatch);
     put(dcb, std::array<uint64_t, 4>{base, top, packet + 20, table});
     runtime::DispatchedSurface saved{packet, table, 100, 32};
+    runtime::SurfaceSyncCursor cursor;
     auto valid = [&](bool committed) {
-        return saved.matches(*engine, dcb, base, table, committed ? 116 : 100, committed);
+        return saved.matches(*engine, dcb, base, table, committed ? 116 : 100, committed, cursor);
     };
-    if (!valid(false) || !valid(true) ||
-        runtime::DispatchedSurface{}.matches(*engine, dcb, base, table, 100, false) ||
-        saved.matches(*engine, dcb, base, table, 100, true) ||
-        saved.matches(*engine, dcb, base, table, 116, false) ||
-        saved.matches(*engine, dcb, base, table + 8, 100, false))
-        throw std::runtime_error("unexpected compute surface ownership");
+    if (!valid(false) || valid(true) ||
+        runtime::DispatchedSurface{}.matches(*engine, dcb, base, table, 100, false, cursor) ||
+        saved.matches(*engine, dcb, base, table, 116, false, cursor) ||
+        saved.matches(*engine, dcb, base, table + 8, 100, false, cursor))
+        throw std::runtime_error("unrelated count increase accepted as compute surface");
+    const auto pending = saved;
+    constexpr auto last_value = table + 115 * 8 + 4;
+    put(last_value, 0x12345678u);
+    if (saved.commit(*engine, table, 115) || saved.commit(*engine, table + 8, 116) ||
+        !saved.commit(*engine, table, 116) || valid(false) || !valid(true))
+        throw std::runtime_error("unexpected compute surface publication");
+    put(last_value, 0x12345679u);
+    if (valid(true) || saved.commit(*engine, table, 116))
+        throw std::runtime_error("changed committed surface pair accepted");
+    put(last_value, 0x12345678u);
     for (auto& word : dispatch) {
         word ^= 1;
         put(packet, dispatch);
-        if (valid(false) || valid(true)) throw std::runtime_error("modified dispatch accepted");
+        if (pending.matches(*engine, dcb, base, table, 100, false, cursor) || valid(true))
+            throw std::runtime_error("modified dispatch accepted");
         word ^= 1;
         put(packet, dispatch);
     }
     put(dcb + 24, table + 4096);
-    if (valid(false) || valid(true)) throw std::runtime_error("lost context page accepted");
+    if (valid(true)) throw std::runtime_error("lost context page accepted");
     put(dcb + 24, table);
     put(dcb + 16, packet + 28);
-    if (valid(false) || !valid(true)) throw std::runtime_error("incorrect sync cursor guard");
-    put(dcb + 16, packet);
-    if (valid(false) || valid(true)) throw std::runtime_error("rewound dispatch accepted");
+    if (valid(true)) throw std::runtime_error("skipped event accepted");
     put(dcb + 16, packet + 20);
+    auto emit = [&](uint64_t type) {
+        if (!valid(true)) return false;
+        cpu::Registers args{};
+        args.rdi = dcb;
+        args.rsi = type;
+        runtime::agc_event_write(*engine, args);
+        cursor.event_written();
+        return true;
+    };
+    if (!emit(16) || !valid(true)) throw std::runtime_error("first compute sync rejected");
+    put(dcb + 16, packet + 20);
+    std::array<uint8_t, 8> bytes{};
+    if (emit(46) || engine->memory().read(packet + 20, bytes) != cpu::CopyResult::ok ||
+        std::bit_cast<std::array<uint32_t, 2>>(bytes) != std::array{0xc0004600u, 0x410u} ||
+        engine->memory().read(dcb + 16, bytes) != cpu::CopyResult::ok ||
+        std::bit_cast<uint64_t>(bytes) != packet + 20)
+        throw std::runtime_error("rewind overwrote first compute sync event");
+    put(dcb + 16, packet + 28);
+    if (!emit(46) || !valid(true)) throw std::runtime_error("second compute sync rejected");
+    cursor.scratch_copied();
+    if (valid(true)) throw std::runtime_error("missing scratch advance accepted");
+    put(dcb + 16, packet + 36 + sizeof(runtime::scratch_words));
+    if (!valid(true)) throw std::runtime_error("scratch advance rejected");
+    cursor.acquired(false);
+    put(dcb + 16, packet + 20);
+    saved = pending;
     saved.prefix = 497;
-    if (saved.matches(*engine, dcb, base, table, 497, false))
+    if (saved.matches(*engine, dcb, base, table, 497, false, cursor))
         throw std::runtime_error("surface exceeds remaining page");
     saved.prefix = 496;
-    if (!saved.matches(*engine, dcb, base, table, 512, true))
+    if (!saved.commit(*engine, table, 512) || !saved.matches(*engine, dcb, base, table, 512, true, cursor))
         throw std::runtime_error("last surface slot rejected");
 }
 

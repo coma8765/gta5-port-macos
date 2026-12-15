@@ -933,7 +933,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             return event;
         if (call.surface_sync && surface_pass == &main.sampler_pass) {
             if (context.pending || !dispatched_surface.matches(engine, command_buffer, command_base,
-                                                               context.table, context.count, true)) return event;
+                                                               context.table, context.count, true, surface_cursor)) return event;
             indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
         }
         if (pending_context && (call.service != Service::cx_copy || call.output != 1 ||
@@ -2039,6 +2039,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return profile && profile->matches(sp, main.context_return, main.nested_surface.storage,
                     command_buffer, [&](uint64_t a) { return stack_word(engine, a); });
             };
+            bool publish_compute_surface = false;
             const bool relocate = !frame_step && call.service == Service::cx_address;
             const bool split = !frame_step && (call.service == Service::cx_indirect || relocate) &&
                                surface_pass == &main.third_draw_passes.back();
@@ -2145,7 +2146,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 } else if (call.output == 16) {
                     if (surface_pass == &main.sampler_pass &&
                         !dispatched_surface.matches(engine, command_buffer, command_base,
-                                                    context.table, context.count, false))
+                                                    context.table, context.count, false, surface_cursor))
                         throw std::runtime_error("changed_compute_surface");
                     // The guest runs after relocation and again between
                     // copy and add. Both cursors must still own this page.
@@ -2162,6 +2163,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                              surface_pass ? surface_pass->slot : 0) ||
                         !valid_viewport<16>(engine, main.surface_template, call.source, dst, add))
                         throw std::runtime_error("invalid_surface_registers");
+                    publish_compute_surface = call.service == Service::cx_add && surface_pass == &main.sampler_pass;
                 } else if (call.output != 10 || stack_word(engine, sp + 184) != sp + 312 ||
                            stack_word(engine, sp + 320) != call.parent_return ||
                            !valid_viewport(engine, main.viewport_template, call.source, dst, add))
@@ -2236,6 +2238,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     ? uc_pair.add(engine, args, call.source, stack_word(engine, call.source))
                     : (cx ? agc_cx_add : uc ? agc_uc_add : agc_sh_add)(engine, args);
                 count += pending;
+                if (publish_compute_surface && !dispatched_surface.commit(engine, table, count))
+                    throw std::runtime_error("invalid_compute_surface_commit");
                 pending = 0;
                 return status;
             })) return event;

@@ -5,6 +5,7 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <optional>
 
 namespace ps5::runtime {
 // The queue writer checks the packet capacity. Also require this session's
@@ -29,19 +30,34 @@ struct DispatchedSurface {
     uint64_t packet{}, table{}, prefix{};
     uint32_t groups{};
 
+    using Pairs = std::array<uint8_t, 16 * 8>;
+    std::optional<Pairs> published{};
+
+    // Only the checked surface CX add can publish this snapshot. Increasing
+    // the list count by the same amount in another wrapper does not qualify.
+    bool commit(cpu::Engine& engine, uint64_t current_table, uint64_t count) {
+        Pairs pairs{};
+        if (published || !table || table != current_table || table > UINT64_MAX - 4096 ||
+            prefix > 512 - 16 || count != prefix + 16 ||
+            engine.memory().read(table + prefix * 8, pairs) != cpu::CopyResult::ok) return false;
+        published = pairs;
+        return true;
+    }
+
     bool matches(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t current_table,
-                 uint64_t count, bool committed) const {
+                 uint64_t count, bool committed, const auto& cursor) const {
         using Dispatch = std::array<uint32_t, 5>;
         if (!packet || packet < base || packet > UINT64_MAX - sizeof(Dispatch) ||
             !groups || !table || table != current_table || prefix > 512 - 16 ||
-            count != prefix + (committed ? 16 : 0) ||
-            !valid_command_buffer(engine, dcb, base, committed ? 0 : packet + sizeof(Dispatch),
-                                  false, table)) return false;
-        if (committed) {
-            std::array<uint8_t, 8> up{};
-            if (engine.memory().read(dcb + 16, up) != cpu::CopyResult::ok ||
-                std::bit_cast<uint64_t>(up) < packet + sizeof(Dispatch)) return false;
-        }
+            committed != published.has_value() || count != prefix + (committed ? 16 : 0))
+            return false;
+        const auto end = packet + sizeof(Dispatch);
+        if (published) {
+            Pairs pairs{};
+            if (!cursor.matches(engine, dcb, base, end, table) ||
+                engine.memory().read(table + prefix * 8, pairs) != cpu::CopyResult::ok ||
+                pairs != *published) return false;
+        } else if (!valid_command_buffer(engine, dcb, base, end, false, table)) return false;
         std::array<uint8_t, sizeof(Dispatch)> bytes{};
         if (engine.memory().read(packet, bytes) != cpu::CopyResult::ok) return false;
         return std::bit_cast<Dispatch>(bytes) == Dispatch{0xc0031500, groups, 1, 1, 0x61};
