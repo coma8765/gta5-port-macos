@@ -44,6 +44,12 @@ if(BUILD_TESTING)
         add_test(NAME gpu.pixel.metal COMMAND gpu_pixel_metal)
         set_tests_properties(gpu.pixel.metal PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 
+        add_executable(gpu_modulation_metal ../../tests/gpu/modulation_metal.mm)
+        target_compile_options(gpu_modulation_metal PRIVATE -fobjc-arc)
+        target_link_libraries(gpu_modulation_metal PRIVATE ps5_gpu "-framework Metal" "-framework Foundation")
+        add_test(NAME gpu.modulation.metal COMMAND gpu_modulation_metal)
+        set_tests_properties(gpu.modulation.metal PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
         add_executable(gpu_masked_metal ../../tests/gpu/masked_metal.mm)
         target_compile_options(gpu_masked_metal PRIVATE -fobjc-arc)
         target_link_libraries(gpu_masked_metal PRIVATE ps5_gpu "-framework Metal" "-framework Foundation")
