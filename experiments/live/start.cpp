@@ -768,6 +768,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 direct_surface = startup.main_call->nested_surface;
                                 direct_surface.parent_resume = image.bias + 0x262786;
                                 direct_surface.target = image.bias + 0x2d75d9c;
+                                startup.main_call->direct_context = {
+                                    direct_surface.sp + 16, image.bias + 0x261d95, image.bias + 0x2d77260, 0x17};
                                 auto restart = updates.back();
                                 restart.rsp = direct_surface.sp;
                                 restart.callers->rbp = direct_surface.sp + 0x38;

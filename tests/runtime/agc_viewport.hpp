@@ -270,6 +270,42 @@ inline void test_dispatched_surface() {
     saved.upload.prefix = 496;
     if (!saved.upload.commit(*engine, table, 512) || !saved.matches(*engine, dcb, base, table, 512, true, cursor))
         throw std::runtime_error("last surface slot rejected");
+
+    // A restarted list begins at pair 458. The downward allocation now
+    // belongs to a descriptor slot, not the first pair of this table.
+    constexpr auto list = table + 458 * 8, slot = table - 512;
+    runtime::SurfaceUpload restarted{packet + 20, list, 0};
+    restarted.descriptor_tail = slot;
+    put(dcb + 24, slot);
+    auto matches = [&](bool published) {
+        return restarted.matches(*engine, dcb, base, list, published ? 16 : 0, published, cursor);
+    };
+    if (!matches(false) || matches(true) || restarted.commit(*engine, table, 16) ||
+        restarted.commit(*engine, list, 15) || !restarted.commit(*engine, list, 16) ||
+        !matches(true) || matches(false))
+        throw std::runtime_error("wrong nested publication phase");
+    auto original = restarted;
+    restarted.descriptor_tail = 0;
+    if (matches(true)) throw std::runtime_error("register list substituted for descriptor allocation");
+    restarted = original;
+    for (auto address : {list, list + 127, dcb + 16, dcb + 24}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        put(address, uint8_t(byte.front() ^ 4));
+        if (matches(true)) throw std::runtime_error("stale nested target accepted");
+        engine->write(address, byte);
+    }
+    cursor.event_written();
+    if (matches(true)) throw std::runtime_error("rewound nested target accepted");
+    put(dcb + 16, packet + 28);
+    if (!matches(true)) throw std::runtime_error("nested target event rejected");
+    cursor.event_written();
+    cursor.scratch_copied();
+    cursor.acquired(true);
+    put(dcb + 16, packet + 36 + sizeof(runtime::scratch_words) + 32);
+    if (!matches(true)) throw std::runtime_error("nested range acquire rejected");
+    put(dcb + 24, list);
+    if (matches(true)) throw std::runtime_error("nested target lost descriptor slot");
 }
 
 inline void test_agc_viewport() {

@@ -463,6 +463,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     auto pixel_step = PixelStep::inactive;
     bool direct_flush{};
     bool direct_restart{};
+    SurfaceUpload restarted_target{};
+    const NestedSurface* nested_target = &main.nested_surface;
     uint64_t compute_parent{}, compute_cursor{};
     DirectTail direct_tail{};
     uint64_t direct_writer_sp{};
@@ -1037,6 +1039,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                      main.nested_surface.storage) ||
                 !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end,
                                       expected != Service::sh_direct, pixel_cursor.table)) return event;
+        }
+        if (restarted_target.published) {
+            if (nested_target == &main.direct_surface) {
+                // The guest runs between the global acquire and the state
+                // copy. Keep the viewport snapshot until that pair commits.
+                if (main.context_pairs.empty() || call.rsp != main.nested_context.sp ||
+                    call.length != main.context_pairs.front().wrapper || call.output != 1 ||
+                    call.service != (context.pending ? Service::cx_add : Service::cx_copy)) return event;
+            } else if (call.sync_profile != 0x261d85 ||
+                       !pixel_order.accepts(call, true) || context.pending) return event;
+            if (context.drawn || !restarted_target.matches(engine, command_buffer, command_base, context.table,
+                                          context.count, true, surface_cursor)) return event;
+            indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
         }
         if (direct_restart && !context.drawn && (call.output != 16 ||
             call.service != (context.pending ? Service::cx_add : Service::cx_copy))) return event;
@@ -1858,7 +1873,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_direct_sample");
                 return agc_acquire(engine, args, call.source ? acquire_label : 0, call.surface_sync);
             })) return event;
-            if (pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
+            if (restarted_target.published || pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
                 (surface_pass == &main.pixel_follow && call.surface_sync)) pixel_order.returned(call);
             if (call.surface_sync || pixel_step == PixelStep::flush) surface_cursor.acquired(call.source != 0);
             acquire_buffer.appended(call.source != 0);
@@ -1867,6 +1882,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!global_pending) {
                 acquire_builder = 0;
                 if (call.surface_sync) sync_end = stack_word(engine, command_buffer + 16);
+                if (restarted_target.published) {
+                    nested_target = &main.direct_surface;
+                    restart_end = sync_end;
+                    restarted_target.end = sync_end;
+                }
                 if (pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler) {
                     pixel_cursor.end = stack_word(engine, command_buffer + 16);
                     pixel_step = pixel_step == PixelStep::flush ? PixelStep::upload : PixelStep::restore;
@@ -1973,7 +1993,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_event_caller");
                 return agc_event_write(engine, args);
             })) return event;
-            if (pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
+            if (restarted_target.published || pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
                 (surface_pass == &main.pixel_follow && call.surface_sync)) pixel_order.returned(call);
             if (call.surface_sync || pixel_step == PixelStep::flush) surface_cursor.event_written();
             break;
@@ -2324,7 +2344,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         if (surface_pass->state_return != active_context()->resume || !post_draw_owner(sp))
                             throw std::runtime_error("invalid_post_draw_state");
                     } else if (main.nested_context.sp && sp == main.nested_context.sp) {
-                        if (surface_pass || !main.nested_context.matches(sp, main.nested_surface, command_buffer,
+                        const auto& profile = nested_target == &main.direct_surface
+                            ? main.direct_context : main.nested_context;
+                        if (surface_pass || !profile.matches(sp, *nested_target, command_buffer,
                                 [&](uint64_t a) { return stack_word(engine, a); }))
                             throw std::runtime_error("invalid_nested_context");
                     } else {
@@ -2456,7 +2478,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     ? uc_pair.add(engine, args, call.source, stack_word(engine, call.source))
                     : (cx ? agc_cx_add : uc ? agc_uc_add : agc_sh_add)(engine, args);
                 count += pending;
-                if (direct_restart && call.service == Service::cx_add) direct_restart = false;
+                if (restarted_target.published && context_pair) restarted_target = {};
+                if (direct_restart && call.service == Service::cx_add) {
+                    restarted_target = {restart_end, context.table, 0};
+                    restarted_target.descriptor_tail = command_base + DirectTail::slot;
+                    publication = &restarted_target;
+                    direct_restart = false;
+                }
                 if (publication && !publication->commit(engine, table, count))
                     throw std::runtime_error("invalid_surface_commit");
                 pending = 0;
