@@ -110,6 +110,21 @@ inline void test_post_draw_list() {
         if (matches()) throw std::runtime_error("changed post-draw owner accepted");
         --value;
     }
+    // The second draw returns to the same frame depth with a different
+    // selector and state. A stale first-pass slot must not authorize it.
+    constexpr ps5::runtime::PostDrawContext second{sp, caller + 32, owner + 64, 0x28};
+    slots[sp + 0xd4] = 0x28;
+    slots[sp + 0xf0] = second.resume;
+    slots[sp + 0xa0] = slots[owner + 0xe50] = second.state;
+    auto streamed = [&] {
+        return second.matches(sp, caller, owner, dcb, [&](auto address) { return slots.at(address); });
+    };
+    if (!streamed() || matches()) throw std::runtime_error("second selector rejected");
+    for (auto key : {sp + 0xd4, sp + 0xf0, sp + 0xa0, owner + 0xe50}) {
+        ++slots[key];
+        if (streamed()) throw std::runtime_error("changed second selector accepted");
+        --slots[key];
+    }
     using namespace ps5::runtime::indirect;
     for (auto header : {cx, sh, uc}) check_post_draw_list(header);
 }

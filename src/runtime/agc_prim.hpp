@@ -40,13 +40,13 @@ public:
 
 // AnyPS5 7251c7a862859da6026950850db2287ae027ba14, core/libs/SceShaders.hpp:43-89,
 // prx/libSceAgc/Shader/src/PrimState.cpp:36-95 and Shader/include/ShaderConstants.hpp.
-// The session supplies an already relocated GS. Only triangle lists without
-// a hull shader and with both output arrays are qualified here.
+// ShaderUtils.cpp GraphicsPrimTypeToGsOut maps line and triangle lists
+// to 1 and 2 respectively, unless the GS supplies its own output type.
 inline uint64_t agc_prim(cpu::Engine& engine, const cpu::Registers& args) {
     static_assert(std::endian::native == std::endian::little);
     auto& memory = engine.memory();
     const uint64_t cx = args.rdi, uc = args.rsi, gs = args.rcx;
-    if (args.rdx || args.r8 != 4) throw std::runtime_error("unsupported_agc_prim_state");
+    if (args.rdx || (args.r8 != 4 && args.r8 != 2)) throw std::runtime_error("unsupported_agc_prim_state");
     std::array<uint8_t, services::Shader::header_bytes> image{};
     if (!gs || gs % 8 || gs > UINT64_MAX - image.size() ||
         memory.read(gs, image) != cpu::CopyResult::ok)
@@ -73,8 +73,8 @@ inline uint64_t agc_prim(cpu::Engine& engine, const cpu::Registers& args) {
     if (s[0] != 0x25b || s[2] != 0x2d5 || (geometry && s[8] != 0x29b))
         throw std::runtime_error("invalid_agc_prim_register");
     // The user VGPR pair is supplied by the shader and may vary by stage.
-    const std::array<uint32_t, 4> context{s[2], s[3], 0x29b, geometry ? s[9] : 2u};
-    const std::array<uint32_t, 6> primitive{s[0], s[1], s[10], s[11], 0x242, 4};
+    const std::array<uint32_t, 4> context{s[2], s[3], 0x29b, geometry ? s[9] : (args.r8 == 2 ? 1u : 2u)};
+    const std::array<uint32_t, 6> primitive{s[0], s[1], s[10], s[11], 0x242, uint32_t(args.r8)};
     std::array<uint8_t, sizeof(context)> prior{};
     std::array<uint8_t, sizeof(primitive)> target{};
     auto output = [&](uint64_t address, auto& bytes) {

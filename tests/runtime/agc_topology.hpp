@@ -83,6 +83,45 @@ inline void test_agc_topology() {
         runtime::valid_topology(*engine, sp, dcb, bias, nullptr, nullptr, &post, UINT64_MAX - 0xd50))
         throw std::runtime_error("missing or wrapped post-draw owner accepted");
 
+    // The frame depth is identical after the streamed draw. The caller,
+    // selected state and selector storage must change together.
+    constexpr runtime::PostDrawContext second{sp + 0x120, bias + 0x262381, state + 8192, 0x28};
+    auto selected = [&](const auto& profile) {
+        return runtime::valid_topology(*engine, sp, dcb, bias, nullptr, nullptr, &profile, state);
+    };
+    if (selected(second)) throw std::runtime_error("first topology reused by second caller");
+    store(sp + 0x1b0, bias + 0x1c826);
+    store(sp + 0x1c0, second.state | (1ull << 32));
+    store(sp + 0x1f4, second.selector);
+    store(sp + 0x210, second.resume);
+    store(state + 0xe48, 1u);
+    store(sp + 0x1d4, 1u);
+    store(dcb + 0x41c, 2u);
+    store(state + 0xe50, second.state);
+    if (!selected(second) || after() || valid())
+        throw std::runtime_error("wrong streamed topology owner");
+    for (auto address : {sp + 0x1c0, sp + 0x1c4, sp + 0x1f4, sp + 0x210, state + 0xe48, state + 0xe50}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        store(address, uint8_t(byte[0] ^ 1));
+        if (selected(second)) throw std::runtime_error("changed streamed topology accepted");
+        engine->write(address, byte);
+    }
+    auto mixed = second;
+    mixed.resume = post.resume;
+    store(sp + 0x210, mixed.resume);
+    if (selected(mixed)) throw std::runtime_error("crossed topology returns accepted");
+    store(sp + 0x210, second.resume);
+    auto unknown = second;
+    unknown.selector = 0x29;
+    store(sp + 0x1f4, unknown.selector);
+    store(state + 0xe70, second.state);
+    if (selected(unknown)) throw std::runtime_error("unsupported selector accepted");
+
+    store(sp + 0x1d4, 0u);
+    store(dcb + 0x41c, 4u);
+
+    store(sp + 0x1b0, bias + 0x1c839);
     // The nested selector returns to the shorter target-setting frame.
     constexpr runtime::NestedSurface surface{sp + 0x110, bias + 0x261d85, bias + 0x262322,
                                               0x200000, state};

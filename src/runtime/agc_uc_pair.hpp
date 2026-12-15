@@ -7,7 +7,7 @@
 namespace ps5::runtime {
 // The guest clears five template bits, then ORs the entire state dword.
 inline bool valid_uc_pair(cpu::Engine& engine, uint64_t layout, uint64_t value_address,
-                          uint64_t source, uint64_t dst, bool copied) {
+                          uint64_t source, uint64_t dst, bool copied, bool lines = false) {
     static_assert(std::endian::native == std::endian::little);
     using Pair = std::array<uint32_t, 2>;
     std::array<uint8_t, 8> pattern{}, data{};
@@ -19,6 +19,7 @@ inline bool valid_uc_pair(cpu::Engine& engine, uint64_t layout, uint64_t value_a
         memory.read(source, data) != cpu::CopyResult::ok) return false;
     auto expected = std::bit_cast<Pair>(pattern);
     expected[1] = (expected[1] & ~31u) | std::bit_cast<uint32_t>(state);
+    if (lines && (std::bit_cast<uint32_t>(state) != 2 || expected[1] != 2)) return false;
     if (std::bit_cast<Pair>(data) != expected) return false;
     return !copied || (memory.read(dst, pattern) == cpu::CopyResult::ok && pattern == data);
 }
