@@ -1924,10 +1924,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (streamed) {
                         vertex_capture.remember_stream(engine, direct_memory, command_base, packet,
                             installed_stream->output, installed_stream->options, *streamed_vertices, source, vertex_entry);
+                    } else if (direct_tail.writer) {
+                        vertex_capture.remember_direct(engine, direct_memory, command_base, packet,
+                            command_base + DirectTail::slot, main.vertex_copy->options, *staged_vertices, vertex_entry);
                     } else {
                         vertex_capture.remember(engine, direct_memory, command_base, packet,
-                            direct_tail.writer ? command_base + DirectTail::slot : main.vertex_copy->output,
-                            main.vertex_copy->options, *staged_vertices);
+                            main.vertex_copy->output, main.vertex_copy->options, *staged_vertices);
                     }
                     return packet;
                 })) return event;
