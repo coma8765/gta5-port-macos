@@ -63,8 +63,29 @@ struct SurfaceUpload {
     }
 };
 
+// A dispatch can restart the register lists instead of appending a viewport.
+// In either case preserve the exact packet and its group count across the return.
+struct DispatchRestart {
+    using Packet = std::array<uint32_t, 5>;
+    uint64_t packet{}, tail{};
+    uint32_t groups{};
+
+    bool intact(cpu::Engine& engine, uint64_t base, uint64_t end) const {
+        if (!groups || !packet || packet < base || end < packet || end - packet != sizeof(Packet))
+            return false;
+        std::array<uint8_t, sizeof(Packet)> bytes{};
+        return engine.memory().read(packet, bytes) == cpu::CopyResult::ok &&
+               std::bit_cast<Packet>(bytes) == Packet{0xc0031500, groups, 1, 1, 0x61};
+    }
+
+    bool matches(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t end) const {
+        return tail && valid_command_buffer(engine, dcb, base, end, false, tail) &&
+               intact(engine, base, end);
+    }
+};
+
 struct DispatchedSurface {
-    using Dispatch = std::array<uint32_t, 5>;
+    using Dispatch = DispatchRestart::Packet;
     SurfaceUpload upload{};
     uint32_t groups{};
 
@@ -74,12 +95,9 @@ struct DispatchedSurface {
 
     bool matches(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t current_table,
                  uint64_t count, bool committed, const auto& cursor) const {
-        if (!groups || upload.end < sizeof(Dispatch) || upload.end - sizeof(Dispatch) < base ||
-            !upload.matches(engine, dcb, base, current_table, count, committed, cursor)) return false;
-        const auto packet = upload.end - sizeof(Dispatch);
-        std::array<uint8_t, sizeof(Dispatch)> bytes{};
-        if (engine.memory().read(packet, bytes) != cpu::CopyResult::ok) return false;
-        return std::bit_cast<Dispatch>(bytes) == Dispatch{0xc0031500, groups, 1, 1, 0x61};
+        return upload.end >= sizeof(Dispatch) &&
+               upload.matches(engine, dcb, base, current_table, count, committed, cursor) &&
+               DispatchRestart{upload.end - sizeof(Dispatch), 0, groups}.intact(engine, base, upload.end);
     }
 };
 

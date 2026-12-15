@@ -467,7 +467,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     enum class PixelStep { inactive, flush, upload, sampler, restore };
     auto pixel_step = PixelStep::inactive;
     SampleCopy sample_copy{};
-    bool outer_sample{};
+    bool outer_sample{}, outer_flush{};
+    DispatchRestart outer_dispatch{};
     enum class SampleStep { inactive, sync, writer, copy };
     auto nested_sample = SampleStep::inactive;
     bool direct_flush{};
@@ -1069,6 +1070,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
              !pixel_order.accepts(call, true) ||
              !surface_cursor.matches(engine, command_buffer, command_base, pixel_cursor.end, pixel_cursor.table)))
             return event;
+        if (next_pass == &main.after_six && (call.service != Service::cx_indirect ||
+            outer_dispatch.tail != pixel_cursor.table || pixel_cursor.end != restart_end ||
+            !outer_dispatch.matches(engine, command_buffer, command_base, restart_end)))
+            return event;
         if (nested_sample == SampleStep::sync &&
             (call.sync_profile != (outer_sample ? 0x35fau : 0x1a371u) || !pixel_order.accepts(call, true) ||
              !surface_cursor.matches(engine, command_buffer, command_base, pixel_cursor.end, pixel_cursor.table)))
@@ -1237,7 +1242,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             if (nested_sample == SampleStep::copy) {
                 nested_sample = SampleStep::inactive;
-                if (!outer_sample) restarting = &main.sampled_surface;
+                if (outer_sample) {
+                    outer_flush = true;
+                    pixel_step = PixelStep::flush;
+                } else restarting = &main.sampled_surface;
                 outer_sample = false;
             }
             if (views_cursor) {
@@ -2197,7 +2205,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             compute_cursor = upload_data ? event.exit.state.rax + 40 : list ? event.exit.state.rax + 88 : 0;
             if (pixel_step == PixelStep::upload) {
                 pixel_cursor.end = compute_cursor ? compute_cursor : event.exit.state.rax + 20;
-                if (call.service == Service::compute_dispatch) pixel_step = PixelStep::sampler;
+                if (call.service == Service::compute_dispatch) {
+                    if (outer_flush) {
+                        if (nested_target != &main.sampled_surface || surface_pass || next_pass ||
+                            !context.drawn || !shader_list.drawn || !config.drawn)
+                            throw std::runtime_error("invalid_outer_dispatch");
+                        outer_dispatch = {event.exit.state.rax, pixel_cursor.table, compute_records};
+                        next_pass = &main.after_six;
+                        nested_target = &main.nested_surface;
+                        restart_end = pixel_cursor.end;
+                        outer_flush = false;
+                        pixel_step = PixelStep::inactive;
+                    } else pixel_step = PixelStep::sampler;
+                }
             }
             compute_next = upload_data ? Service::compute_list : list ? Service::compute_dispatch : Service::sh_upload;
             break;
@@ -2582,9 +2602,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 call.service == Service::uc_indirect) {
                 if (!run(cx ? cx_indirect_binding : uc ? uc_indirect_binding : sh_indirect_binding, [&](const auto& args) {
                     if (restart && args.rdi == dcb) {
+                        const bool outer = next_pass == &main.after_six || surface_pass == &main.after_six;
+                        if (outer && (pixel_cursor.end != restart_end ||
+                            !valid_command_buffer(engine, dcb, command_base, restart_end, false, pixel_cursor.table)))
+                            throw std::runtime_error("changed_outer_cursor");
                         const auto start = (cx ? context : uc ? config : shader_list).restart(
                             engine, args, header, restart_end, split_kind);
                         restart_end = start + sizeof(indirect::Packet);
+                        if (outer) pixel_cursor.end = restart_end;
                         return start;
                     }
                     if (restart || args.rdi != dcb || args.rsi != 8 || args.rdx)

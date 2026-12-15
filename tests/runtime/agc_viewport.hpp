@@ -204,6 +204,34 @@ inline void test_dispatched_surface() {
     std::array<uint32_t, 5> dispatch{0xc0031500, 32, 1, 1, 0x61};
     put(packet, dispatch);
     put(dcb, std::array<uint64_t, 4>{base, top, packet + 20, table});
+    // A list restart consumes the dispatch directly, without the
+    // viewport append required by the other compute path.
+    constexpr uint64_t end = packet + sizeof(dispatch);
+    const runtime::DispatchRestart restart{packet, table, 32};
+    auto resumes = [&](const runtime::DispatchRestart& candidate) {
+        return candidate.matches(*engine, dcb, base, end);
+    };
+    if (!resumes(restart) || resumes({}) ||
+        resumes({packet, table, 0}) || resumes({packet, table, 33}) ||
+        resumes({packet, 0, 32}) || resumes({packet, table + 512, 32}) ||
+        resumes({packet + 4, table, 32}) || resumes({packet - 4, table, 32}) ||
+        restart.matches(*engine, dcb, base, end + 4) ||
+        restart.intact(*engine, packet + 4, end) ||
+        restart.intact(*engine, base, packet - 4))
+        throw std::runtime_error("wrong dispatch restart boundary");
+    for (auto changed : {end - 4, end + 4}) {
+        put(dcb + 16, changed);
+        if (resumes(restart)) throw std::runtime_error("moved dispatch cursor accepted");
+    }
+    put(dcb + 16, end);
+    put(dcb + 24, table - 512);
+    if (resumes(restart)) throw std::runtime_error("moved dispatch tail accepted");
+    put(dcb + 24, table);
+    if (!resumes(restart)) throw std::runtime_error("restored dispatch rejected");
+    const runtime::DispatchRestart wrapped{UINT64_MAX - 15, table, 32};
+    if (wrapped.intact(*engine, base, 4))
+        throw std::runtime_error("wrapped dispatch range accepted");
+
     runtime::DispatchedSurface saved{packet, table, 100, 32};
     runtime::SurfaceSyncCursor cursor;
     auto valid = [&](bool committed) {
@@ -227,6 +255,8 @@ inline void test_dispatched_surface() {
     for (auto& word : dispatch) {
         word ^= 1;
         put(packet, dispatch);
+        if (resumes(restart))
+            throw std::runtime_error("modified dispatch accepted at register restart");
         if (pending.matches(*engine, dcb, base, table, 100, false, cursor) || valid(true))
             throw std::runtime_error("modified dispatch accepted");
         word ^= 1;
