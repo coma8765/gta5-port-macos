@@ -595,6 +595,90 @@ inline void test_agc_vertices() {
     for (const auto& resource : returned.resources) replay.push_back({resource.address, resource.bytes});
     if (resolve_vertex_views(static_tail, replay).attributes() != packed)
         throw std::runtime_error("static vertex attributes changed after tiles");
+    // The second static return crosses a 4 KiB CX page and uses a
+    // different UC reset. Both descriptors reference the first six records.
+    const auto after_eighteen = pending;
+    constexpr Address relocated_tail = top - 0x8600, relocated_entry = static_entry + 8;
+    static_assert(relocated_tail + 512 + 4096 == static_tail);
+    engine->write(relocated_tail, typed);
+    const auto relocated_list = emit_base(relocated_tail, relocated_entry, 0);
+    const auto relocated_draw = runtime::agc_draw_auto(*engine, args, relocated_list + 20);
+    SubmissionCapture nineteen{Origin::live, 1, 1, 0x2000};
+    nineteen.commands = {base, std::vector<Word>((relocated_draw + 12 - base) / 4)};
+    engine->read(base, {reinterpret_cast<uint8_t*>(nineteen.commands.words.data()), relocated_draw + 12 - base});
+    runtime::capture_agc_resources(*engine, shaders, nineteen, relocated_tail, top);
+    auto bind_relocated = [&](Address draw, Address tail, Address entry) {
+        pending.remember_direct(*engine, direct, base, draw, tail, vertices, typed, entry);
+    };
+    reject(nineteen, relocated_tail);
+    bind_relocated(relocated_draw, relocated_tail, relocated_entry);
+    reject(eighteen, relocated_tail);
+    reject(nineteen, relocated_tail + 4);
+    auto complete_static = nineteen;
+    if (!pending.append(*engine, direct, complete_static, relocated_tail, top))
+        throw std::runtime_error("missing relocated static draw");
+    // Returning to the same six records consumes a single descriptor
+    // resource per draw. Exercise the exact remaining resource budget.
+    const auto staged_count = complete_static.resources.size() - nineteen.resources.size();
+    changed = nineteen;
+    while (changed.resources.size() < max_submission_resources - staged_count)
+        changed.resources.push_back({0x20000 + changed.resources.size(), {0}});
+    auto at_limit = changed;
+    if (!pending.append(*engine, direct, at_limit, relocated_tail, top) ||
+        at_limit.resources.size() != max_submission_resources)
+        throw std::runtime_error("relocated vertex snapshot charged for repeated records");
+    changed.resources.push_back({0x20000 + changed.resources.size(), {0}});
+    reject(changed, relocated_tail);
+    auto decoded_static = decode_submission(encode_submission(complete_static));
+    if (decoded_static != complete_static || decoded_static.resources.size() != returned.resources.size() + 2 ||
+        decoded_static.resources.back().address != relocated_tail ||
+        decoded_static.resources.back().bytes != returned.resources.back().bytes)
+        throw std::runtime_error("relocated static snapshot changed");
+    std::vector<Snapshot> static_views;
+    for (const auto& resource : decoded_static.resources) static_views.push_back({resource.address, resource.bytes});
+    for (auto address : {static_tail, relocated_tail})
+        if (resolve_vertex_views(address, static_views).attributes() != packed)
+            throw std::runtime_error("relocated static attributes changed");
+    changed = nineteen;
+    changed.commands.words[changed.commands.words.size() - 7] = Word(static_entry);
+    reject(changed, relocated_tail);
+    changed = nineteen;
+    changed.resources.back().bytes[4] = 1;
+    reject(changed, relocated_tail);
+    changed = nineteen;
+    changed.commands.words[changed.commands.words.size() - 2] = 24;
+    reject(changed, relocated_tail);
+    bind_relocated(relocated_draw, relocated_tail, relocated_entry);
+    reject(nineteen, relocated_tail);
+    pending = after_tiles;
+    bind_relocated(relocated_draw, relocated_tail, relocated_entry);
+    reject(nineteen, relocated_tail);
+    for (auto wrong : {static_tail, static_tail - 512, relocated_tail + 512, relocated_tail - 512}) {
+        pending = after_eighteen;
+        bind_relocated(relocated_draw, wrong, relocated_entry);
+        reject(nineteen, relocated_tail);
+        reject(eighteen, static_tail);
+    }
+    pending = after_eighteen;
+    bind_relocated(static_draw, relocated_tail, relocated_entry);
+    reject(nineteen, relocated_tail);
+    pending = after_eighteen;
+    bind_relocated(relocated_draw, relocated_tail, static_entry);
+    reject(nineteen, relocated_tail);
+    for (auto at : {static_tail + 31, relocated_tail, relocated_tail + 31, static_entry + 4,
+                    relocated_entry + 4, vertices + 191}) {
+        std::array<uint8_t, 1> saved_byte{};
+        engine->read(at, saved_byte);
+        pending = after_eighteen;
+        bind_relocated(relocated_draw, relocated_tail, relocated_entry);
+        engine->write(at, std::array{uint8_t(saved_byte.front() ^ 1)});
+        reject(nineteen, relocated_tail);
+        pending = after_eighteen;
+        bind_relocated(relocated_draw, relocated_tail, relocated_entry);
+        engine->write(at, saved_byte);
+        reject(nineteen, relocated_tail); // Repair after the draw is too late.
+    }
+    pending = after_eighteen;
     reject(eighteen, static_tail + 4);
     for (auto address : {static_tail + 31, static_entry + 4, vertices + 191, outer_tail - 10 * 512}) {
         std::array<uint8_t, 1> byte{};

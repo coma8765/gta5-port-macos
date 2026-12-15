@@ -42,7 +42,12 @@ class AgcVertices {
         std::array<uint8_t, gpu::outer_stream_count * 32> records{};
     };
     std::vector<StreamSlice> slices{};
-    Reuse after_tiles{};
+    // The first static reuse is adjacent to the last tile. The next
+    // descriptor is below a newly allocated 4 KiB interpolant page.
+    static constexpr auto static_slot = reuse_slots.back() - (gpu::outer_stream_limit + 1) * 512;
+    static constexpr std::array static_slots{static_slot, static_slot - 4096 - 512};
+    std::array<Reuse, static_slots.size()> after_tiles{};
+    size_t returned{};
     static constexpr uint64_t outer_slot(size_t i) { return reuse_slots.back() - (i + 1) * 512; }
     static constexpr uint32_t first(size_t i) { return gpu::outer_first(static_cast<uint32_t>(i)); }
     static constexpr uint64_t outer_pair(size_t i) { return (uint64_t(first(i)) << 32) | vertex_base_offset; }
@@ -155,8 +160,8 @@ public:
         // Returning to the static data requires a fresh descriptor after
         // the complete tile sequence, never midway through a stream.
         const bool tiled = slices.size() == gpu::outer_stream_limit;
-        const bool eligible = command && command == base && following_draw && !after_tiles.packet &&
-            (tiled || (slices.empty() && reuses < reused.size()));
+        const bool eligible = command && command == base && following_draw &&
+            (tiled ? returned < after_tiles.size() : slices.empty() && reuses < reused.size());
         seen = true;
         command = 0;
         constexpr auto uc = capacity - 3 * 4096;
@@ -164,9 +169,9 @@ public:
         Records live{};
         Descriptors installed{};
         if (!eligible) return;
-        const auto previous = tiled ? slices.back().draw : reuses ? reused[reuses - 1] :
-                              Reuse{following_draw, following_entry};
-        const auto expected_slot = tiled ? outer_slot(slices.size()) : reuse_slots[reuses];
+        const auto previous = returned ? after_tiles[returned - 1] : tiled ? slices.back().draw :
+                              reuses ? reused[reuses - 1] : Reuse{following_draw, following_entry};
+        const auto expected_slot = tiled ? static_slots[returned] : reuse_slots[reuses];
         if (tail != base + expected_slot || data != vertices || staged != descriptors ||
             packet < previous.packet + 12 || packet > tail - 12 || packet % 4 ||
             entry <= previous.entry || entry > base + uc + 4088 || entry % 8 ||
@@ -175,7 +180,12 @@ public:
             std::bit_cast<uint64_t>(pair) != vertex_base_offset ||
             engine.memory().read(tail, installed) != cpu::CopyResult::ok || installed != descriptors ||
             engine.memory().read(data, live) != cpu::CopyResult::ok || live != records) return;
-        if (tiled) after_tiles = {packet, entry};
+        // Validate the clone source at the draw too. A later restoration
+        // before submission cannot make a changed source unambiguous.
+        if (returned && (engine.memory().read(base + static_slots[returned - 1], installed) != cpu::CopyResult::ok ||
+                         installed != descriptors || engine.memory().read(previous.entry, pair) != cpu::CopyResult::ok ||
+                         std::bit_cast<uint64_t>(pair) != vertex_base_offset)) return;
+        if (tiled) after_tiles[returned++] = {packet, entry};
         else reused[reuses++] = {packet, entry};
         command = base;
     }
@@ -188,9 +198,8 @@ public:
         const auto slice_count = slices.size();
         const auto first_slice = 3 + reuses;
         const auto past_slices = first_slice + slice_count;
-        const bool returned = after_tiles.packet != 0;
         const size_t draws = following_draw ? past_slices + returned : stream_draw ? 2 : 1;
-        const auto lowest = returned ? outer_slot(slice_count) :
+        const auto lowest = returned ? static_slots[returned - 1] :
                             slice_count ? outer_slot(slice_count - 1) : reuses ? reuse_slots[reuses - 1] :
                             following_draw ? following_slot : stream_draw ? stream_slot : slot;
         if (!command || capture.origin != gpu::Origin::live || capture.commands.address != command ||
@@ -226,7 +235,7 @@ public:
             }
             const bool tile = found >= first_slice && found < past_slices;
             const auto expected = found < 3 ? initial[found] : found < first_slice ? reused[found - 3] :
-                                  tile ? slices[found - first_slice].draw : after_tiles;
+                                  tile ? slices[found - first_slice].draw : after_tiles[found - past_slices];
             if (found >= 2 && p.opcode == 0x64) {
                 const auto entry = expected.entry;
                 const auto n = p.pairs.size();
@@ -275,7 +284,8 @@ public:
             ranges.push_back({command + outer_slot(i), stream_descriptors.size()});
             ranges.push_back({stream + first(i) * 32, slices[i].records.size()});
         }
-        if (returned && !static_range(after_tiles, outer_slot(slice_count))) return false;
+        for (size_t i = 0; i < returned; ++i)
+            if (!static_range(after_tiles[i], static_slots[i])) return false;
         auto extent = [](const gpu::WordBuffer& b) -> gpu::BufferRange {
             return {b.address, b.words.size() * 4};
         };
@@ -297,7 +307,8 @@ public:
         for (size_t i = 0; i < slice_count; ++i)
             if (!stage(command + outer_slot(i), stream_descriptors) ||
                 !stage(stream + first(i) * 32, slices[i].records)) return false;
-        if (returned && !stage(command + outer_slot(slice_count), descriptors)) return false;
+        for (size_t i = 0; i < returned; ++i)
+            if (!stage(command + static_slots[i], descriptors)) return false;
         capture.resources.reserve(ranges.size());
         for (auto& r : pending) capture.resources.push_back(std::move(r));
         return true;
