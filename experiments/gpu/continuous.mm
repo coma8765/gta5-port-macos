@@ -1,6 +1,7 @@
 // Generated offscreen throughput probe. The consumer releases textures in
 // sequence order. No guest loop, flip, presentation, or input is involved.
 #include "gpu/metal/executor.hpp"
+#include "mixed_sequence.hpp"
 #include "observed_fixture.hpp"
 
 #include <dispatch/dispatch.h>
@@ -37,6 +38,40 @@ ps5::gpu::SubmissionCapture alternate() {
     return capture;
 }
 
+// Expected counts describe one full frame on one slot. Distinguish
+// distinct programs and allocations from invocations within the frame.
+struct Workload {
+    bool mixed;
+    std::array<uint32_t,2> rgba;
+    std::size_t draws, dispatches, textures, buffers, translations, render_pipelines;
+
+    ps5::gpu::SubmissionCapture capture(bool second) const {
+        auto c = mixed ? mixed_sequence::fixture(second)
+                       : (second ? alternate() : observed_fixture());
+        check(c.origin == ps5::gpu::Origin::generated, "unexpected capture origin");
+        return c;
+    }
+
+    void validate(const CacheStats& stats, std::size_t slots, std::size_t frames) const {
+        const auto warm = frames - slots;
+        check(stats.textures == textures * slots && stats.buffers == buffers * slots &&
+              stats.translations == translations * slots &&
+              stats.render_pipelines == render_pipelines * slots &&
+              stats.compute_pipelines == slots, "unexpected cache creations");
+        // Repeated draws and dispatches within a cold frame already hit
+        // pipelines. Shader hits count distinct program pairs per frame.
+        check(stats.texture_hits == textures * warm && stats.buffer_hits == buffers * warm &&
+              stats.shader_hits == translations * warm &&
+              stats.render_hits == draws * frames - stats.render_pipelines &&
+              stats.compute_hits == dispatches * frames - stats.compute_pipelines,
+              "unexpected cache hits");
+    }
+};
+
+constexpr Workload control{false, {red,green}, 3,4,4,4,2,3};
+// Opaque procedural samples (50,60,70) and (5,25,90) add to (10,20,30).
+constexpr Workload mixed_frames{true, {0xff64503c,0xff782d0f}, 18,18,11,15,6,6};
+
 uint64_t footprint() {
     task_vm_info_data_t info{};
     mach_msg_type_number_t size = TASK_VM_INFO_COUNT;
@@ -64,9 +99,10 @@ class Run : public std::enable_shared_from_this<Run> {
     id<MTLDevice> device;
     Executor executor;
     const bool verify;
-    const ObservedBatch primary{observed_fixture()}, secondary{alternate()};
+    const Workload workload;
+    const ObservedBatch primary, secondary;
     std::array<Frame, count> frames{};
-    std::size_t submitted{}, retired{};
+    std::size_t submitted{}, retired{}, checked_pixels{};
     Clock::time_point start{}, blocked{};
     Clock::duration stalls{};
     uint64_t initial_bytes{}, peak_bytes{}, cold_retained{};
@@ -97,7 +133,9 @@ class Run : public std::enable_shared_from_this<Run> {
             frame.ticket = request.ticket;
             frame.encode = micros(end - frame.start);
             if (++submitted == executor.capacity()) {
-                cold_retained = executor.stats().retained_bytes;
+                const auto cold = executor.stats();
+                workload.validate(cold, executor.capacity(), submitted);
+                cold_retained = cold.retained_bytes;
                 peak_bytes = std::max(peak_bytes, footprint());
             }
         }
@@ -107,8 +145,16 @@ class Run : public std::enable_shared_from_this<Run> {
         if (verify) {
             [frame.ready getBytes:pixels.data() bytesPerRow:320 * 4
                        fromRegion:MTLRegionMake2D(0,0,320,180) mipmapLevel:0];
-            const auto expected = retired % 2 ? green : red;
-            for (uint32_t pixel : pixels) check(pixel == expected, "pixel mismatch");
+            const auto expected = workload.rgba[retired % 2];
+            const auto mismatch = std::ranges::find_if(pixels, [=](uint32_t p) { return p != expected; });
+            if (mismatch != pixels.end()) {
+                const auto index = mismatch - pixels.begin();
+                std::cerr << "sequence=" << frame.ticket.sequence << " x=" << index%320
+                          << " y=" << index/320 << " expected=" << expected << " actual=" << *mismatch
+                          << '\n';
+                throw std::runtime_error("pixel mismatch");
+            }
+            checked_pixels += pixels.size();
         }
         frame.ready = nil;
         check(executor.retire(frame.ticket), "retirement failed");
@@ -137,6 +183,9 @@ class Run : public std::enable_shared_from_this<Run> {
             check(std::isfinite(seconds) && seconds >= 0, "invalid GPU timing");
             frame.gpu = seconds * 1e6;
             frame.latency = micros(arrival - frame.start);
+            check(std::isfinite(frame.encode) && frame.encode >= 0 &&
+                  std::isfinite(frame.latency) && frame.latency >= 0 &&
+                  std::isfinite(frame.gpu), "invalid frame timing");
             frame.ready = texture;
             if (!frames[retired].ready) return;
             while (retired < submitted && frames[retired].ready) consume(frames[retired]);
@@ -179,11 +228,11 @@ class Run : public std::enable_shared_from_this<Run> {
         const auto c = executor.stats();
         check(!executor.occupancy() && executor.peak() == slots && executor.stalls(),
               "unexpected slot pressure");
-        check(c.textures == 4 * slots && c.buffers == 4 * slots && c.translations == 2 * slots &&
-              c.render_pipelines == 3 * slots && c.compute_pipelines == slots &&
-              cold_retained && c.retained_bytes == cold_retained, "cache growth after warmup");
-        check(c.texture_hits == 4 * warm && c.buffer_hits == 4 * warm && c.shader_hits == 2 * warm &&
-              c.render_hits == 3 * warm && c.compute_hits == 4 * count - slots, "unexpected cache hits");
+        check(submitted == count && retired == count, "incomplete run");
+        check(checked_pixels == (verify ? count * 320 * 180 : 0), "invalid verification coverage");
+        check(initial_bytes && peak_bytes >= initial_bytes && cold_retained &&
+              c.retained_bytes == cold_retained, "invalid footprint or cache growth");
+        workload.validate(c, slots, retired);
         std::cout << std::fixed << std::setprecision(2) << "source=generated frames=" << retired
                   << " mode=" << (verify ? "verify" : "readback_free")
                   << " slots=" << slots << " peak=" << executor.peak()
@@ -199,12 +248,23 @@ class Run : public std::enable_shared_from_this<Run> {
                   << " buffer_hits=" << c.buffer_hits << " shader_hits=" << c.shader_hits
                   << " render_hits=" << c.render_hits << " compute_hits=" << c.compute_hits
                   << " retained_bytes=" << c.retained_bytes << " initial_phys_footprint=" << initial_bytes
-                  << " sampled_peak_phys_footprint=" << peak_bytes << '\n';
+                  << " sampled_peak_phys_footprint=" << peak_bytes;
+        if (workload.mixed)
+            std::cout << " workload=mixed draws_per_frame=" << workload.draws
+                      << " dispatches_per_frame=" << workload.dispatches
+                      << " checked_pixels=" << checked_pixels;
+        std::cout << '\n';
     }
 
 public:
-    Run(id<MTLDevice> gpu, std::size_t slots, bool readback)
-        : device(gpu), executor(gpu, 1, slots), verify(readback), pixels(verify ? 320 * 180 : 0) {}
+    Run(id<MTLDevice> gpu, std::size_t slots, bool readback, Workload selected)
+        : device(gpu), executor(gpu, 1, slots), verify(readback), workload(selected),
+          primary(workload.capture(false)), secondary(workload.capture(true)),
+          pixels(verify ? 320 * 180 : 0) {
+        for (const auto* batch : {&primary, &secondary})
+            check(batch->draw_count() == workload.draws && batch->image_count() == workload.textures,
+                  "unexpected generated batch");
+    }
 
     void run() {
         auto future = finished.get_future();
@@ -233,23 +293,24 @@ public:
 
 int main(int argc, char** argv) try {
     std::size_t slots = 0;
-    bool verify = false;
+    bool verify = false, mixed = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--verify" && !verify) verify = true;
+        else if (arg == "--mixed" && !mixed) mixed = true;
         else if (arg == "--slots" && !slots && i + 1 < argc) {
             const std::string_view value(argv[++i]);
             if (value == "1" || value == "2" || value == "3") slots = value[0] - '0';
             else return 2;
         } else {
-            std::cerr << "usage: gpu_continuous [--slots 1|2|3] [--verify]\n";
+            std::cerr << "usage: gpu_continuous [--slots 1|2|3] [--verify] [--mixed]\n";
             return 2;
         }
     }
     @autoreleasepool {
         auto device = MTLCreateSystemDefaultDevice();
         if (!device) return 77;
-        std::make_shared<Run>(device, slots ? slots : 2, verify)->run();
+        std::make_shared<Run>(device, slots ? slots : 2, verify, mixed ? mixed_frames : control)->run();
     }
 } catch (const ps5::gpu::Error& e) {
     std::cerr << e.reason << '\n';
