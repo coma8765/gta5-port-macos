@@ -392,4 +392,26 @@ inline void test_agc_topology() {
         runtime::valid_target_topology(*engine, sp, dcb + 8, bias, target) ||
         runtime::valid_target_topology(*engine, UINT64_MAX - 0x267, dcb, bias, target))
         throw std::runtime_error("invalid direct target profile");
+
+    store(sp + 0x1b8, state | (5ull << 32));
+    store(sp + 0x1c8, sp + 0x238);
+    store(sp + 0x1d0, bias + 0x26273c);
+    store(sp + 0x218, state);
+    store(sp + 0x220, state);
+    store(sp + 0x238, sp + 0x2b8);
+    store(sp + 0x240, bias + 0x263b32);
+    auto update = [&] { return runtime::valid_direct_topology(*engine, sp, dcb, bias, state); };
+    if (!update() || direct()) throw std::runtime_error("direct update topology rejected");
+    for (auto address : {sp + 0x1a8, sp + 0x1b0, sp + 0x1b8, sp + 0x1bc, sp + 0x1c0,
+                         sp + 0x1c8, sp + 0x1d0, sp + 0x218, sp + 0x220, sp + 0x238,
+                         sp + 0x240, dcb + 0x41c}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        store(address, uint8_t(byte[0] ^ 1));
+        if (update()) throw std::runtime_error("changed direct update topology accepted");
+        engine->write(address, byte);
+    }
+    if (runtime::valid_direct_topology(*engine, sp, dcb, bias, state | (5ull << 32)) ||
+        runtime::valid_direct_topology(*engine, UINT64_MAX - 0x2b7, dcb, bias, state))
+        throw std::runtime_error("invalid direct update extent");
 }

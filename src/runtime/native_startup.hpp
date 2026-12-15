@@ -116,7 +116,7 @@ struct MainCall {
     StreamLayout stream_layout{};
     std::optional<PlatformCall> stream_upload{}, vertex_copy{}, primitive_copy{}, tail_copy{}, stream_views{};
     std::vector<PlatformCall> rebind_calls{}, prim_update{}, topology_update{}, nested_prim{}, nested_topology{};
-    std::vector<PlatformCall> target_topology{};
+    std::vector<PlatformCall> target_topology{}, direct_topology{};
     uint64_t topology_bias{};
     uint64_t viewport_template{}, uc_template{}, surface_template{};
     struct ContextPair { uint64_t id, wrapper, caller; bool byte; };
@@ -137,6 +137,16 @@ struct MainCall {
     SamplerRestore sampler_restore{}, pixel_sampler{};
     SurfacePass compute_lines{}, compute_restore{}, repeated_triangles{};
     SurfacePass next_state{}, pixel_restore{}, pixel_follow{};
+
+    std::array<SamplerRestore, 3> direct_samplers{};
+
+    bool direct_sampler(size_t index, uint64_t sp, uint64_t dcb, auto word) const {
+        const SurfacePass* sources[]{&sampler_pass, &post_pass, &third_draw_passes.back()};
+        if (index >= direct_samplers.size()) return false;
+        const auto& source = *sources[index];
+        return direct_samplers[index].matches(sp, dcb, nested_surface.storage, source.slot, source.target,
+                                              pixel_follow.context, word);
+    }
 
     const SurfacePass* after_pixel(const SurfacePass* active) const {
         const auto& prior = repeated_triangles.context;
@@ -178,7 +188,7 @@ struct MainCall {
 };
 
 inline const std::vector<PlatformCall>* select_primitive_group(const MainCall& main, uint64_t sp) {
-    for (const auto* group : {&main.prim_update, &main.topology_update, &main.nested_prim, &main.nested_topology, &main.target_topology})
+    for (const auto* group : {&main.prim_update, &main.topology_update, &main.nested_prim, &main.nested_topology, &main.target_topology, &main.direct_topology})
         if (group->size() == 4 && group->front().rsp == sp) return group;
     return nullptr;
 }

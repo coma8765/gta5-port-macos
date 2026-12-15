@@ -85,6 +85,25 @@ inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint6
            read(dcb + 0x41c, topology) && topology == (lines ? 2u : 4u);
 }
 
+// The fourth topology caller returns directly to the update frame.
+// Its local mode overwrites the upper half of one saved owner pointer.
+inline bool valid_direct_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t bias,
+                                  uint64_t owner) {
+    if (!sp || sp > UINT64_MAX - 0x2b8 || !owner || owner > UINT32_MAX ||
+        bias > UINT64_MAX - 0x2d74787 || dcb != bias + 0x2d74368) return false;
+    std::array<uint8_t, 20 * sizeof(uint64_t)> bytes{};
+    std::array<uint8_t, 4> mode{};
+    if (engine.memory().read(sp + 0x1a8, bytes) != cpu::CopyResult::ok ||
+        engine.memory().read(dcb + 0x41c, mode) != cpu::CopyResult::ok ||
+        std::bit_cast<uint32_t>(mode) != 4) return false;
+    auto saved = std::bit_cast<std::array<uint64_t, 20>>(bytes);
+    return saved[0] == sp + 0x1c8 && saved[1] == bias + 0x1c85f &&
+           saved[2] == (owner | (5ull << 32)) && saved[3] == dcb &&
+           saved[4] == sp + 0x238 && saved[5] == bias + 0x26273c &&
+           saved[14] == owner && saved[15] == owner &&
+           saved[18] == sp + 0x2b8 && saved[19] == bias + 0x263b32;
+}
+
 inline bool valid_target_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t bias,
                                   const NestedSurface& surface) {
     // This caller supplies topology four directly, without the selector
