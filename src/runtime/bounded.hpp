@@ -9,6 +9,8 @@
 #include <functional>
 #include <stop_token>
 
+namespace ps5::services { class DirectMemory; }
+
 namespace ps5::runtime {
 struct Limits {
     unsigned max_dispatches{10000};
@@ -18,6 +20,15 @@ struct Limits {
     services::Pad::Source pad_input{};
     // Synchronous, borrowed snapshot. Observers must not block guest execution.
     std::function<void(const gpu::SubmissionCapture&, std::array<uint64_t, 2>)> observe_submission{};
+    bool record_draw_inputs{}; // Explicit live PS5S file requests only.
+};
+
+// A best-effort diagnostic. The engine and allocations must still belong
+// to the paused session that produced the checked register snapshot.
+struct DrawInputRecording {
+    std::optional<gpu::SubmissionCapture> enriched;
+    const char* reason{"unverified_dcb"};
+    void stage(cpu::Engine&, const services::DirectMemory&, const gpu::SubmissionCapture&) noexcept;
 };
 
 struct Result {
@@ -62,6 +73,12 @@ struct Result {
     std::optional<uint64_t> return_pc, caller_word;
     std::optional<gpu::SubmissionCapture> submission;
     std::optional<gpu::Error> graphics_error;
+    std::optional<DrawInputRecording> draw_inputs;
+
+    // Execution, diagnostics and verification always use submission.
+    const auto& submission_for_file() const {
+        return draw_inputs && draw_inputs->enriched ? draw_inputs->enriched : submission;
+    }
 };
 
 struct PreparedStartup;

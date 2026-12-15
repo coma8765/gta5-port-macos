@@ -1,4 +1,6 @@
 #include "runtime/agc_draw_inputs.hpp"
+#include "runtime/bounded.hpp"
+#include "runtime/generated_startup.hpp"
 #include "../gpu/filter_submission.hpp"
 
 #include <iostream>
@@ -102,11 +104,83 @@ struct Paused {
 };
 }
 
+// The generated service trap supplies a graphics boundary but has no
+// session-owned DCB. Opting in must never resume it or change the rejection.
+static void boundary(Origin origin, bool opt_in, bool match) {
+    constexpr Address trap = 0x10000, ret = trap+16, stack = 0x20000, commands = 0x30000;
+    auto engine = cpu::unicorn();
+    engine->map(trap,4096,5);
+    engine->map(stack,4096,6);
+    engine->map(commands,16384,6);
+    engine->write(trap,std::array<uint8_t,1>{0xcc});
+    engine->write(stack,std::bit_cast<std::array<uint8_t,8>>(ret));
+    engine->write(commands,std::bit_cast<std::array<uint8_t,8>>(std::array<Word,2>{0xc000ff00,1}));
+    loader::Binding binding{};
+    binding.deferred = true;
+    runtime::PreparedStartup startup{};
+    startup.origin = origin;
+    startup.entry = {.rip = trap, .rsp = stack};
+    startup.targets.emplace(trap,&binding);
+    startup.graphics = runtime::GraphicsSite{trap,match ? ret : ret+1,&binding,[](const auto&){
+        return runtime::SubmissionRanges{1,{commands,8},{},{},{}};
+    }};
+    runtime::Result result;
+    // A reused report must never retain a save-only copy from an older run.
+    result.draw_inputs.emplace().enriched = fixture(false);
+    runtime::Limits limits;
+    if (opt_in) limits.record_draw_inputs = true;
+    runtime::run_prepared(*engine,startup,result,limits,
+                          std::chrono::steady_clock::now()+std::chrono::seconds(5));
+    check(result.exit.state.rip == trap+1 && result.exit.reason == cpu::Reason::service,
+          "capture resumed service");
+    check(bool(result.draw_inputs) == (opt_in && match && origin == Origin::live),
+          "wrong draw capture eligibility");
+    if (!match) {
+        check(!result.submission && !result.graphics_error,"mismatched submit site captured");
+        return;
+    }
+    check(result.submission && result.submission->resources.empty() &&
+          result.graphics_error && result.reason == "unsupported_operation" &&
+          std::string_view(result.graphics_error->reason) == result.reason,
+          "diagnostic changed submit outcome");
+    check(&result.submission_for_file() == &result.submission,"unverified DCB replaced original");
+    if (result.draw_inputs)
+        check(std::string_view(result.draw_inputs->reason) == "unverified_dcb","missing fallback reason");
+}
+
+static void save_only(Paused& paused, const SubmissionCapture& input, std::string_view failure) {
+    runtime::Result result;
+    result.submission = input;
+    result.graphics_error = Error{"unsupported_operation",5};
+    result.reason = "unsupported_operation";
+    auto& record = result.draw_inputs.emplace();
+    record.stage(*paused.engine,paused.direct,*result.submission);
+    check(result.submission == input && result.reason == "unsupported_operation" &&
+          result.graphics_error && result.graphics_error->offset == 5,
+          "recording changed runtime state");
+    const auto& file = result.submission_for_file();
+    if (failure.empty()) {
+        check(!record.reason && file && file->resources.size() == input.resources.size()+5,
+              "missing save-only copy");
+        for (const auto& range : draw_requirements(decode_submission(encode_submission(*file))).ranges)
+            check(range.captured,"incomplete staged capture");
+    } else {
+        check(&file == &result.submission && record.reason && record.reason == failure,
+              "failure leaked partial file capture");
+        check(encode_submission(*file) == encode_submission(input),"fallback bytes changed");
+    }
+}
+
 int main() try {
+    boundary(Origin::live,false,true);
+    boundary(Origin::live,true,true);
+    boundary(Origin::generated,true,true);
+    boundary(Origin::live,true,false);
     Paused paused;
     auto& engine = *paused.engine;
     auto original = fixture(false);
     auto missing = paused.strip(original);
+    save_only(paused,missing,"draw_input_not_visible");
     paused.reject(missing,"draw_input_not_visible",base);
     paused.reject(original,"draw_input_not_visible",base);
     engine.protect_data(base,page,6);
@@ -119,6 +193,10 @@ int main() try {
         std::erase_if(misplaced.resources,[&](const auto& r){ return r.address == address; });
         paused.reject(misplaced,"unowned_draw_input",address);
     }
+    save_only(paused,missing,{});
+    auto partial = missing;
+    partial.resources.push_back({parameters,std::vector<uint8_t>(4)});
+    save_only(paused,partial,"overlapping_submission_buffers");
     auto bad = missing;
     bad.origin = Origin::generated;
     paused.reject(bad,"expected_live_submission");
@@ -165,6 +243,7 @@ int main() try {
         auto restored = runtime::capture_agc_draw_inputs(engine,paused.direct,missing);
         check(std::ranges::find(restored.resources,padded) != restored.resources.end(),"padding changed");
         engine.write(active+3,std::array<uint8_t,1>{0xff});
+        save_only(paused,missing,"stale_draw_input");
         paused.reject(missing,"stale_draw_input",active);
         paused.reject(result,"stale_draw_input",active);
     }

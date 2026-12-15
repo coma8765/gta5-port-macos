@@ -39,6 +39,7 @@ using Flip = std::function<int(unsigned)>;
 using PresentFrame = std::function<int(unsigned)>;
 
 struct PreparedStartup;
+struct DrawInputRecording;
 struct AtexitSite;
 
 struct Trap {
@@ -200,7 +201,7 @@ public:
     unsigned continued_shader_calls() const { return shader_calls; }
     unsigned continued_platform_calls() const { return platform_calls; }
     unsigned created_pixel_shaders() const { return pixel_shaders; }
-    void capture_register_resources(gpu::SubmissionCapture&) const;
+    void capture_register_resources(gpu::SubmissionCapture&, DrawInputRecording* = nullptr) const;
     unsigned continued_texture_calls() const { return texture_calls; }
     unsigned continued_texture_rows() const { return texture_rows; }
     unsigned completed_decodes() const { return decoded_streams; }

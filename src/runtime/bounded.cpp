@@ -2,6 +2,7 @@
 #include "runtime/generated_startup.hpp"
 #include "runtime/session.hpp"
 #include "runtime/agc_buffers.hpp"
+#include "runtime/agc_draw_inputs.hpp"
 #include "runtime/startup.hpp"
 
 #include <algorithm>
@@ -10,9 +11,26 @@
 #include <stdexcept>
 
 namespace ps5::runtime {
+void DrawInputRecording::stage(cpu::Engine& engine, const services::DirectMemory& memory,
+                               const gpu::SubmissionCapture& source) noexcept {
+    enriched.reset();
+    try {
+        enriched = capture_agc_draw_inputs(engine, memory, source);
+        reason = nullptr;
+    } catch (const gpu::Error& error) {
+        // Only retain the static error code, never fault addresses or data.
+        reason = error.reason;
+    } catch (...) {
+        // Optional file staging must not replace the graphics outcome,
+        // including when the diagnostic copy cannot be allocated.
+        reason = "draw_input_capture_failed";
+    }
+}
+
 // Capture only the active guest DCB. A failed resource lookup leaves the
 // command words available for diagnosis. No command execution is implied.
-void Session::capture_register_resources(gpu::SubmissionCapture& capture) const {
+void Session::capture_register_resources(gpu::SubmissionCapture& capture,
+                                         DrawInputRecording* recording) const {
     if (capture.origin != gpu::Origin::live || !command_buffer || capture.commands.address != command_base)
         return;
     std::array<uint64_t, 4> descriptor{};
@@ -23,8 +41,21 @@ void Session::capture_register_resources(gpu::SubmissionCapture& capture) const 
     if (bottom != command_base || bottom >= top || top - bottom != 4 * 1024 * 1024 ||
         up < bottom || up > down || down > top || top - down < 3 * 4096 ||
         up - bottom != capture.commands.words.size() * sizeof(gpu::Word)) return;
+    const bool command_only = capture.resources.empty() && capture.vertex.words.empty() &&
+                              capture.fragment.words.empty();
     capture_agc_resources(engine, shaders, capture, down, top);
+    // Register tables alone live in the DCB tail. Only the verified shader
+    // stage can introduce external resources before vertex capture. The
+    // draw planner still validates both active registrations on every draw.
+    bool registered = false;
+    if (recording && command_only && direct_memory.mapped(bottom, top - bottom)) {
+        registered = std::ranges::any_of(capture.resources, [&](const auto& r) {
+            return r.address < bottom || r.address >= top;
+        });
+        if (!registered) recording->reason = "missing_registered_resources";
+    }
     vertex_capture.append(engine, direct_memory, capture, down, top);
+    if (registered) recording->stage(engine, direct_memory, capture);
 }
 
 namespace {
@@ -148,7 +179,10 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         try {
             result.submission = snapshot_submission(engine.memory(), startup.origin,
                 site->trap_pc, 1, site->ranges(result.exit.state));
-            session.capture_register_resources(*result.submission);
+            DrawInputRecording* recording = nullptr;
+            if (limits.record_draw_inputs && startup.origin == gpu::Origin::live)
+                recording = &result.draw_inputs.emplace();
+            session.capture_register_resources(*result.submission, recording);
             if (limits.observe_submission) {
                 const auto* registration = session.video_registration();
                 try {
@@ -237,6 +271,7 @@ void attempt(Result& result, const loader::Reader& read, const loader::LinkOptio
 
 void run_prepared(cpu::Engine& engine, const PreparedStartup& startup, Result& result,
                   Limits limits, Clock::time_point deadline) {
+    result.draw_inputs.reset();
     launch(engine, startup, result, limits, deadline, false);
 }
 

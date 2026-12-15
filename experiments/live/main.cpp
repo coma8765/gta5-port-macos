@@ -141,6 +141,14 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
     const char* status = r.graphics_error ? "rejected" : r.submission ? "decoded" : "not_reached";
     std::cout << R"(,"graphics_submission":)" << std::quoted(status)
               << R"(,"capture_file":)" << std::quoted(file_status);
+    if (r.draw_inputs) {
+        const auto& inputs = *r.draw_inputs;
+        std::cout << R"(,"draw_input_capture":)" << std::quoted(inputs.enriched ? "captured" : "unavailable");
+        if (inputs.reason)
+            std::cout << R"(,"draw_input_reason":)" << std::quoted(inputs.reason);
+        if (inputs.enriched)
+            std::cout << R"(,"capture_resource_count":)" << inputs.enriched->resources.size();
+    }
     if (r.submission) {
         const auto& capture = *r.submission;
         std::cout << R"(,"graphics_source":)" << std::quoted(
@@ -222,11 +230,12 @@ int main(int argc, char** argv) {
     limits.max_dispatches = budget;
     limits.timeout = 5s;
     limits.cancel = cancel.get_token();
+    limits.record_draw_inputs = capture;
     auto report = ps5::runtime::live(argv[1], mode, limits);
     const char* file_status = "none";
     if (capture && report.result.submission) {
         try {
-            ps5::gpu::save_capture(argv[4], ps5::gpu::encode_submission(*report.result.submission));
+            ps5::gpu::save_capture(argv[4], ps5::gpu::encode_submission(*report.result.submission_for_file()));
             file_status = "saved";
         } catch (const std::runtime_error& error) {
             print(report, error.what(), user_initiated);
