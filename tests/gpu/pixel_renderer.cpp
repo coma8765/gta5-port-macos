@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <string_view>
 #include <iostream>
 #include <stdexcept>
@@ -227,6 +228,106 @@ static int guest_triangle(std::span<const Word> pixel, const ImageView& texture,
     return 0;
 }
 
+struct InterpolatedVertex {
+    std::array<float, 4> position;
+    std::array<float, 2> uv;
+    Pixel rgba;
+};
+static_assert(sizeof(InterpolatedVertex) == 28);
+
+// The 16x16 target and the 2x2 nearest-filtered texture are shared with
+// interpolated(). Each texel has a distinct RGB value and the same alpha.
+// Keep vertex RGB white to isolate UV routing. Vary only vertex alpha so
+// a correct texture lookup cannot hide an affine color interpolation.
+static int perspective(std::span<const Word> code, const ImageView& texture,
+                       const ImageView& target, const RasterState& state) {
+    check(texture.width == 2 && texture.height == 2 &&
+          target.width == 16 && target.height == 16 && state.vertex_count == 3,
+          "perspective oracle requires a 2x2 texture and 16x16 triangle");
+    using Weights = std::array<float, 3>;
+    constexpr Weights affine{1, 1, 1};
+    auto triangle = [](Weights w) {
+        // Scale XY with W to leave all three projected corners unchanged.
+        return std::array{
+            InterpolatedVertex{{-w[0],  w[0], 0, w[0]}, {0,0}, {255,255,255,255}},
+            InterpolatedVertex{{ w[1],  w[1], 0, w[1]}, {1,0}, {255,255,255,  0}},
+            InterpolatedVertex{{-w[2], -w[2], 0, w[2]}, {0,1}, {255,255,255,  0}}
+        };
+    };
+
+    // Binary16 truncation via the spacing of the binade, independently
+    // of the emitted bit operations. Alpha is positive inside the triangle.
+    auto alpha_byte = [](double alpha) {
+        const int shift = 10 - std::ilogb(alpha);
+        const double truncated = std::ldexp(std::floor(std::ldexp(alpha, shift)), -shift);
+        return static_cast<uint8_t>(std::lround(truncated * 255));
+    };
+    auto expected = [&](Word x, Word y, Weights w) {
+        // Screen barycentrics at the pixel center, divided by clip W.
+        const double right = (x + 0.5) / target.width;
+        const double bottom = (y + 0.5) / target.height;
+        const double a = (1 - right - bottom) / w[0];
+        const double b = right / w[1];
+        const double c = bottom / w[2];
+        const double denominator = a + b + c;
+        const double u = b / denominator, v = c / denominator;
+        check(u != 0.5 && v != 0.5, "ambiguous nearest texel in perspective fixture");
+        const size_t offset = (v > 0.5 ? texture.row_bytes : 0) + (u > 0.5 ? 4 : 0);
+        const auto texel = texture.bytes.subspan(offset, 4);
+        const double alpha = (texel[3] / 255.0) * (a / denominator);
+        return Pixel{texel[0], texel[1], texel[2], alpha_byte(alpha)};
+    };
+
+    PixelRenderer renderer;
+    std::vector<uint8_t> out;
+    auto draw = [&](Weights w) {
+        const auto data = std::bit_cast<std::array<uint8_t, 84>>(triangle(w));
+        if (int rc = renderer.draw_interpolated(code, texture, target, state, out, data))
+            return rc;
+        check(renderer.translations() == 1 && renderer.pipelines() == 1,
+              "clip W rebuilt the interpolation pipeline");
+        check(out.size() == target.bytes.size(), "wrong perspective readback extent");
+        unsigned changed_uv = 0, changed_alpha = 0;
+        for (Word y = 0; y < target.height; ++y) {
+            const auto row = y * target.row_bytes;
+            for (Word x = 0; x < target.width; ++x) {
+                const auto offset = row + 4 * x;
+                const auto actual = out.begin() + offset;
+                // The diagonal is the excluded bottom-right edge. All
+                // covered pixels have alpha <= 128, the prior target 255.
+                if (x + y + 1 >= target.width) {
+                    check(std::equal(actual, actual + 4, target.bytes.begin() + offset),
+                          "clip W expanded triangle coverage");
+                    continue;
+                }
+                check(actual[3] != 255, "clip W shrank triangle coverage");
+                const auto pixel = expected(x, y, w);
+                const auto linear = expected(x, y, affine);
+                changed_uv += !std::equal(pixel.begin(), pixel.begin() + 3, linear.begin());
+                changed_alpha += pixel[3] != linear[3];
+                check(std::equal(pixel.begin(), pixel.begin() + 3, actual),
+                      "perspective UV selected the wrong texel");
+                check(actual[3] == pixel[3], "incorrect perspective vertex alpha");
+            }
+            const auto end = row + target.width * 4;
+            check(std::equal(out.begin() + end, out.begin() + row + target.row_bytes,
+                             target.bytes.begin() + end), "perspective draw changed padding");
+        }
+        if (w != affine) {
+            check(changed_uv != 0, "UV oracle cannot distinguish affine interpolation");
+            check(changed_alpha != 0, "color oracle cannot distinguish affine interpolation");
+        }
+        return 0;
+    };
+
+    // Exchange the right and bottom W values to probe both UV axes.
+    // Restore uniform W after drawing with the same cached pipeline.
+    if (int rc = draw(affine)) return rc;
+    if (int rc = draw({1, 2, 4})) return rc;
+    if (int rc = draw({1, 4, 2})) return rc;
+    return draw(affine);
+}
+
 static int interpolated(std::span<const Word> control, const ImageView& texture,
                         const ImageView& target, RasterState state) {
     // gfx1030 tests/gpu/interpolation.s, including the two RTZ packs.
@@ -238,12 +339,8 @@ static int interpolated(std::span<const Word> control, const ImageView& texture,
         0xbf8c3f70, 0x1008090a, 0x100a1705, 0x100c1906, 0x100e0f00,
         0x5e120f06, 0x5e100b04, 0xbefe046a, 0xf8001c0f, 0x00000908, 0xbf810000
     };
-    struct Record {
-        std::array<float, 4> position;
-        std::array<float, 2> uv;
-        Pixel rgba;
-    };
-    static_assert(sizeof(Record) == 28);
+    if (int rc = perspective(code, texture, target, state)) return rc;
+    using Record = InterpolatedVertex;
     constexpr Pixel magenta{255,0,255,255};
     const Record tl{{-2, 2,0,2}, {0,0}, magenta}, tr{{2, 2,0,2}, {1,0}, magenta};
     const Record bl{{-2,-2,0,2}, {0,1}, magenta}, br{{2,-2,0,2}, {1,1}, magenta};
