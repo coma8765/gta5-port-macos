@@ -1,4 +1,5 @@
 #import "Runner.h"
+#import "Interactive.h"
 #include "StartupModes.hpp"
 #import "macos/viewport.h"
 #import "macos/guest_input.h"
@@ -624,6 +625,9 @@ struct ReplaySession {
 
 int main() {
     @autoreleasepool {
+        NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
+        if (arguments.count > 1 && [arguments[1] hasPrefix:@"--generated-"])
+            return runGenerated(arguments);
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         __attribute__((objc_precise_lifetime)) LiveApp *delegate = [LiveApp new];
