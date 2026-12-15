@@ -23,6 +23,7 @@
 #include "runtime/agc_pixel.hpp"
 #include "runtime/agc_prim_tail.hpp"
 #include "runtime/agc_direct.hpp"
+#include "runtime/agc_update_guards.hpp"
 #include "runtime/agc_payload.hpp"
 #include "runtime/agc_interpolant.hpp"
 #include "runtime/libc_continuation.hpp"
@@ -456,6 +457,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     DispatchedSurface dispatched_surface{};
     PixelCursor pixel_cursor{};
     PixelPublication next_payload{};
+    InterpolantPage interpolants{};
+    RegisterSnapshot<256> generated_pairs{};
     size_t sampled_targets{};
     PixelPublication follow_payload{};
     SurfaceUpload pixel_surface{};
@@ -480,6 +483,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         return surface_pass && surface_pass->context.sp ? &surface_pass->context : nullptr;
     };
     const auto pixel_owner = [&](uint64_t sp) {
+        if (interpolants.end) {
+            return !surface_pass && direct_words == 16 && sp <= UINT64_MAX - 0x40 &&
+                   nested_target == &main.direct_surface && pixel_cursor.table == interpolants.table &&
+                   main.direct_context.matches(sp + 0x40, *nested_target, command_buffer,
+                       [&](uint64_t a) { return stack_word(engine, a); }) &&
+                   interpolants.matches(engine, context, command_buffer, command_base,
+                                        pixel_cursor.end, direct_packet != 0);
+        }
         const auto* profile = direct_words == 28 ? &main.pixel_follow : &main.next_state;
         return surface_pass == profile && sp <= UINT64_MAX - 0x40 &&
                profile->context.matches(sp + 0x40, main.context_return, main.nested_surface.storage,
@@ -1047,6 +1058,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end,
                                       expected != Service::sh_direct, pixel_cursor.table)) return event;
         }
+        if (interpolants.end && call.service != (direct_packet ? Service::payload : Service::pixel_direct))
+            return event;
         if (restarted_target.published) {
             if (nested_target == &main.direct_surface) {
                 // The guest runs between the global acquire and the state
@@ -2110,11 +2123,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::pixel_direct:
             if (!run(sh_direct_binding, [&](const auto& args) {
                 const bool ps = call.service == Service::pixel_direct;
-                const bool wide_pixel = !frame_step && main.nested_context.sp && args.rsp <= UINT64_MAX - 0x40 &&
+                const bool wide_pixel = !frame_step && !interpolants.end && main.nested_context.sp && args.rsp <= UINT64_MAX - 0x40 &&
                              args.rsp + 0x40 == main.nested_context.sp;
                 const bool selected_pixel = ps && !frame_step &&
-                    (surface_pass == &main.next_state || surface_pass == &main.pixel_follow);
-                direct_words = selected_pixel ? (surface_pass == &main.next_state ? 16 : 28) :
+                    (interpolants.end || surface_pass == &main.next_state || surface_pass == &main.pixel_follow);
+                direct_words = selected_pixel ? (surface_pass == &main.pixel_follow ? 28 : 16) :
                                wide_pixel ? 20 : 12;
                 direct_sp = args.rsp;
                 if (!frame_step) {
@@ -2194,6 +2207,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (frame_step) previous_primitive = direct_packet;
                 else primitive_destination = direct_packet;
             }
+            if (interpolants.end) interpolants = {};
             direct_packet = 0;
             direct_offset = 0;
             direct_outer = 0;
@@ -2228,7 +2242,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (args.rdx != pixel_bind.select(engine.memory(), shaders, call.length) ||
                         args.rsi != stack_word(engine, call.output + 0x118))
                         throw std::runtime_error("invalid_pixel_shader");
-                    return agc_pixel(engine, args, prim_step ? PixelFrame::update : PixelFrame::bind);
+                    const auto status = agc_pixel(engine, args, prim_step ? PixelFrame::update : PixelFrame::bind);
+                    if (rebind_step && !generated_pairs.pin(engine, args.rdi))
+                        throw std::runtime_error("missing_generated_interpolants");
+                    return status;
                 }
                 return agc_interpolant(engine, args);
             })) return event;
@@ -2498,6 +2515,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (!pending || !table || drawn || count > capacity || pending > capacity - count || args.rdi != table + count * 8 ||
                         args.rdx != pending * 8 || args.rsi != source)
                         throw std::runtime_error("invalid_register_copy");
+                    if (rebind_step && cx && pending == 32 && !generated_pairs.matches(engine, source))
+                        throw std::runtime_error("changed_interpolant_source");
                     const auto result = services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
                     if (context_pair) cx_pair.copied(args.rsp, call.length, source, stack_word(engine, source));
                     if (uc && !frame_step) uc_pair.copied(args.rsp, source, stack_word(engine, source));
@@ -2507,6 +2526,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 indirect::verify_list(engine, packet, header, table, count);
                 if (args.rdi != packet || args.rsi != pending)
                     throw std::runtime_error("invalid_register_count");
+                if (rebind_step && cx && pending == 32 &&
+                    !generated_pairs.matches(engine, generated_pairs.source, table + 8 * count))
+                    throw std::runtime_error("changed_interpolant_copy");
                 const auto status = context_pair
                     ? cx_pair.add(engine, args, call.length, call.source, stack_word(engine, call.source))
                     : uc && !frame_step
@@ -2710,7 +2732,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 surface_pass = pending_context;
                 pending_context = nullptr;
             }
-            if (rebind_step) rebind.advance(rebind_site);
+            if (rebind_step) {
+                rebind.advance(rebind_site);
+                if (!rebind.pending() && nested_target == &main.direct_surface) {
+                    if (!interpolants.publish(engine, context, restart_end, command_base + DirectTail::slot - 4096))
+                        throw std::runtime_error("invalid_interpolant_page");
+                    pixel_cursor = {restart_end, context.table};
+                }
+            }
             if (prim_step && ++prim_index == prim_group->size()) {
                 if (surface_pass == &main.later_restore && prim_group == &main.topology_update) {
                     if (!main.repeated_lines.context.after_restore(main.later_lines.context,
