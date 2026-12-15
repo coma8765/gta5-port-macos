@@ -77,6 +77,63 @@ inline void test_nested_sample_writer() {
     if (matches()) throw std::runtime_error("changed sampler copy source");
     engine->write(src + 8, original);
     if (!matches()) throw std::runtime_error("restored sampler clone rejected");
+
+    // The next draw synchronizes the restored target and then another
+    // sampler in its caller. The owner has a mode in the upper dword.
+    words[sp + 0x118] = storage | (4ull << 32);
+    words[sp + 0x178] = storage;
+    words[sp + 0x130] = bias + 0x2627d6;
+    auto restored = [&] { return nested_sample_owner(sp, bias, dcb, surface, word, true); };
+    if (!restored() || owner()) throw std::runtime_error("wrong restored sample route");
+    for (auto offset : {0x118, 0x178, 0x130, 0xa8, 0xb8}) {
+        ++words[sp + offset];
+        if (restored()) throw std::runtime_error("changed restored sample owner");
+        --words[sp + offset];
+    }
+    words[sp + 0x118] = storage;
+    if (restored()) throw std::runtime_error("missing restored sample mode");
+    constexpr auto outer = sp + 0x30, resource = bias + 0x2d74c5c;
+    words = {{outer + 0xa0, dcb}, {outer + 0xa8, resource}, {outer + 0xb8, resource},
+             {outer + 0xc8, outer + 0xf8}, {outer + 0xd0, bias + 0x35fa},
+             {outer + 0xe0, resource}, {outer + 0xe8, storage}, {outer + 0xf8, outer + 0x168},
+             {outer + 0x100, bias + 0x2627f8}};
+    auto acquired = [&] { return outer_sample_owner(outer, bias, dcb, surface, word); };
+    if (!acquired() || restored() || owner())
+        throw std::runtime_error("incorrect outer sample owner");
+    for (auto& [address, value] : words) {
+        ++value;
+        if (acquired()) throw std::runtime_error("changed outer sample frame");
+        --value;
+    }
+    constexpr auto frame = outer - 32;
+    words[frame + 0x68] = frame + 0xa8;
+    words[frame + 0x70] = bias + 0x256e3;
+    words[frame + 0xa8] = frame + 0xe8;
+    words[frame + 0xb0] = bias + 0x1a33c;
+    words[frame + 0xb8] = resource + 4;
+    auto outer_writer = [&] { return nested_sample_writer(frame, bias, dcb, surface, word, true); };
+    if (!outer_writer() || nested_sample_writer(frame, bias, dcb, surface, word))
+        throw std::runtime_error("outer sample writer rejected");
+    for (auto& [address, value] : words) {
+        value ^= 8;
+        if (outer_writer()) throw std::runtime_error("changed outer writer frame");
+        value ^= 8;
+    }
+    if (outer_sample_owner(outer + 8, bias, dcb, surface, word) ||
+        outer_sample_owner(outer, bias, dcb + 8, surface, word) ||
+        outer_sample_owner(outer, UINT64_MAX - 16, dcb, surface, word))
+        throw std::runtime_error("unbounded outer sample owner");
+    words[src] = words[dst] = (12ull << 32) | 0xc0107600;
+    words[outer + 8] = dst;
+    words[outer + 16] = dst + 8;
+    args.rsp = outer;
+    args.rbp = outer + 0x48;
+    auto outer_copy = [&] {
+        return copy.matches(*engine, args, bias, dcb, surface, dst + 72, word, true);
+    };
+    if (!outer_copy() || matches()) throw std::runtime_error("wrong sampler copy caller");
+    words[outer + 0xe0] = target;
+    if (outer_copy()) throw std::runtime_error("changed sampler copy target");
 }
 
 inline void test_sixteen_word_pixel() {

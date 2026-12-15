@@ -80,24 +80,40 @@ inline bool valid_pixel_writer(cpu::Engine& engine, uint64_t sp, uint64_t bias, 
 // After the nested draw the guest samples the freshly installed target.
 // The global acquire and descriptor writer share these outer frames.
 inline bool nested_sample_owner(uint64_t sp, uint64_t bias, uint64_t dcb,
-                                const NestedSurface& surface, auto word) {
+                                const NestedSurface& surface, auto word, bool restored = false) {
     const auto target = surface.target;
-    return sp && sp == surface.sp && sp <= UINT64_MAX - 0x198 && bias && bias <= UINT64_MAX - 0x26279e &&
+    return sp && sp == surface.sp && sp <= UINT64_MAX - 0x198 && bias && bias <= UINT64_MAX - 0x2627d6 &&
            dcb && target && target <= UINT64_MAX - 4 && surface.storage &&
            word(sp + 0xa0) == dcb && word(sp + 0xa8) == target && word(sp + 0xb8) == target &&
            word(sp + 0xc8) == sp + 0xf8 && word(sp + 0xd0) == bias + 0x1a371 &&
            word(sp + 0xe8) == target && word(sp + 0xf8) == sp + 0x128 &&
            word(sp + 0x100) == bias + 0x35ca && word(sp + 0x110) == target &&
-           word(sp + 0x118) == surface.storage && word(sp + 0x128) == sp + 0x198 &&
-           word(sp + 0x130) == bias + 0x26279e;
+           word(sp + 0x128) == sp + 0x198 &&
+           (restored ? word(sp + 0x118) == (surface.storage | (4ull << 32)) &&
+                       word(sp + 0x178) == surface.storage && word(sp + 0x130) == bias + 0x2627d6
+                     : word(sp + 0x118) == surface.storage && word(sp + 0x130) == bias + 0x26279e);
+}
+
+// The next acquire returns through the outer update, one frame shorter.
+inline bool outer_sample_owner(uint64_t sp, uint64_t bias, uint64_t dcb,
+                               const NestedSurface& surface, auto word) {
+    if (!surface.sp || surface.sp > UINT64_MAX - 0x198 || sp != surface.sp + 0x30 ||
+        !dcb || !surface.storage || !bias || bias > UINT64_MAX - 0x2d74c60) return false;
+    const auto target = bias + 0x2d74c5c;
+    return word(sp + 0xa0) == dcb && word(sp + 0xa8) == target && word(sp + 0xb8) == target &&
+           word(sp + 0xc8) == sp + 0xf8 && word(sp + 0xd0) == bias + 0x35fa &&
+           word(sp + 0xe0) == target && word(sp + 0xe8) == surface.storage &&
+           word(sp + 0xf8) == sp + 0x168 && word(sp + 0x100) == bias + 0x2627f8;
 }
 
 inline bool nested_sample_writer(uint64_t sp, uint64_t bias, uint64_t dcb,
-                                 const NestedSurface& surface, auto word) {
-    return sp && sp <= UINT64_MAX - 32 && nested_sample_owner(sp + 32, bias, dcb, surface, word) &&
+                                 const NestedSurface& surface, auto word, bool outer = false) {
+    return sp && sp <= UINT64_MAX - 32 &&
+           (outer ? outer_sample_owner(sp + 32, bias, dcb, surface, word)
+                  : nested_sample_owner(sp + 32, bias, dcb, surface, word)) &&
            word(sp + 0x68) == sp + 0xa8 && word(sp + 0x70) == bias + 0x256e3 &&
            word(sp + 0xa8) == sp + 0xe8 && word(sp + 0xb0) == bias + 0x1a33c &&
-           word(sp + 0xb8) == surface.target + 4;
+           word(sp + 0xb8) == (outer ? bias + 0x2d74c60 : surface.target + 4);
 }
 
 struct SampleCopy {
@@ -115,14 +131,14 @@ struct SampleCopy {
     }
 
     bool matches(cpu::Engine& engine, const cpu::Registers& args, uint64_t bias, uint64_t dcb,
-                 const NestedSurface& target, uint64_t cursor, auto word) const {
+                 const NestedSurface& target, uint64_t cursor, auto word, bool outer = false) const {
         constexpr auto header = (12ull << 32) | 0xc0107600;
         decltype(data) live{};
         return source && source == pinned && destination && destination <= UINT64_MAX - 72 &&
                source < destination && destination - source >= 72 && cursor == destination + 72 &&
                args.rsp >= 32 && args.rbp == args.rsp + 0x48 && args.rdi == destination + 8 &&
                args.rsi == source + 8 && args.rdx == data.size() &&
-               nested_sample_writer(args.rsp - 32, bias, dcb, target, word) &&
+               nested_sample_writer(args.rsp - 32, bias, dcb, target, word, outer) &&
                word(args.rsp + 8) == destination && word(args.rsp + 16) == args.rdi &&
                word(source) == header && word(destination) == header &&
                engine.memory().read(source + 8, live) == cpu::CopyResult::ok && live == data;
