@@ -320,13 +320,16 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                 write(bank, p.pairs[i], p.pairs[i+1]);
             break;
         }
-        case 0x2d:
+        case 0x2d: {
             // Only ordered replay binds variable-length vertex buffers.
             // The synthetic reducer's consumers rely on exactly one triangle.
-            if ((ordered ? !ordered_draw_count(w[0]) : w[0] != 3) || w[1] != 2)
+            CommandEvent draw{CommandKind::draw, p.offset, w[0], current};
+            if (!ordered_draw_range(draw.count, draw.first_vertex()) ||
+                (!ordered && draw.count != 3) || w[1] != 2)
                 throw Error{"unsupported_draw", p.offset};
-            emit({CommandKind::draw, p.offset, w[0], current});
+            emit(draw);
             break;
+        }
         case 0x15:
             // agc_compute_dispatch may also set USE_THREAD_DIMENSIONS.
             if (w.size() != 4 || !w[0] || w[1] != 1 || w[2] != 1 ||

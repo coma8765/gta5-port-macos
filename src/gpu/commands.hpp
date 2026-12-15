@@ -45,9 +45,19 @@ std::vector<Packet> inspect(Submission input, RegisterTables tables = RegisterTa
 // register values are required by its shader and resource layout.
 enum class CommandKind { draw, dispatch };
 
+// Packet 0x64 table offset 0x18a in the UC register bank.
+inline constexpr Word vertex_base_register = 0xc18a;
 inline constexpr Word streamed_vertices = 24;
+inline constexpr Word streamed_tail_vertices = 12;
+inline constexpr bool typed_vertex_range(Word count, Word first) {
+    return (first == 0 && (count == 6 || count == streamed_vertices)) ||
+           (first == streamed_vertices && count == streamed_tail_vertices);
+}
+inline constexpr bool ordered_draw_range(Word count, Word first) {
+    return (first == 0 && count == 3) || typed_vertex_range(count, first);
+}
 inline constexpr bool ordered_draw_count(Word count) {
-    return count == 3 || count == 6 || count == streamed_vertices;
+    return ordered_draw_range(count, 0);
 }
 struct RegisterFile;
 struct CommandEvent {
@@ -59,6 +69,7 @@ struct CommandEvent {
 
     std::optional<Word> get(Word absolute) const;
     Word require(Word absolute) const;
+    Word first_vertex() const { return get(vertex_base_register).value_or(0); }
 };
 
 // Owned synchronization events for the two observed AGC scratch sequences.

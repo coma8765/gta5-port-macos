@@ -207,6 +207,53 @@ void test_draw_counts() {
     }
 }
 
+void test_stream_base() {
+    // The UC table at 0x80 commits the first vertex before DRAW_INDEX_AUTO.
+    // A later table resets it, without changing the earlier draw event.
+    std::array<uint8_t, 16> pairs{0x8a, 1, 0, 0, 24, 0, 0, 0, 0x8a, 1};
+    Snapshot memory[]{{0x80, pairs}};
+    Word words[]{0xc0012d00, 24, 2,
+                 0xc0036400, 0x80, 0, 0x80000000, 1,
+                 0xc0012d00, 12, 2,
+                 0xc0036400, 0x88, 0, 0x80000000, 1,
+                 0xc0012d00, 6, 2};
+    CommandReducer queue;
+    auto sequence = [&]{ return queue.reduce_ordered({words, memory}, 0x1000); };
+    const auto events = sequence();
+    check(events.size() == 3 && !std::get<CommandEvent>(events[0]).get(0xc18a));
+    const auto& tail = std::get<CommandEvent>(events[1]);
+    check(tail.offset == 8 && tail.count == 12 && tail.require(0xc18a) == 24 && tail.first_vertex() == 24);
+    check(std::get<CommandEvent>(events[2]).get(0xc18a) == 0);
+
+    Word draw[]{0xc0012d00, 12, 2};
+    auto ordered = [&]{ return queue.reduce_ordered({draw, {}}, 0x1000); };
+    rejects(ordered, "unsupported_draw", 0); // explicit zero
+    queue.reset();
+    rejects(ordered, "unsupported_draw", 0); // missing base
+    for (Word first : {1, 23, 25, 255}) {
+        pairs[4] = first;
+        rejects(sequence, "unsupported_draw", 8);
+    }
+    pairs[4] = 24;
+    words[3] = 0xc0039f00; // same offset in CX must not authorize UC
+    rejects(sequence, "unsupported_draw", 8);
+    words[3] = 0xc0036400;
+    const auto setup = std::span(words).subspan(3, 5);
+    check(queue.reduce_ordered({setup, memory}, 0x1000).empty());
+    check(std::get<CommandEvent>(ordered().front()).require(0xc18a) == 24);
+    for (Word count : {3, 6, 24}) {
+        draw[1] = count;
+        rejects(ordered, "unsupported_draw", 0);
+        rejects([&]{ queue.reduce({draw, {}}); }, "unsupported_draw", 0);
+    }
+    // Failed writes and draws never commit their updated register file.
+    draw[1] = 12;
+    pairs[4] = 23;
+    auto invalid = std::span(words).subspan(3, 8);
+    rejects([&]{ queue.reduce_ordered({invalid, memory}, 0x1000); }, "unsupported_draw", 5);
+    check(std::get<CommandEvent>(ordered().front()).require(0xc18a) == 24);
+}
+
 void test_reduction_failure() {
     CommandReducer queue([](Word reg) { return reg == 0x2c08; });
     Word bad[]{0xc0017600, 8, 0x11, 0xc0012d00, 3, 2, 0xc001ff00, 3, 2};
@@ -238,6 +285,7 @@ int main() {
     test_command_events();
     test_banks();
     test_draw_counts();
+    test_stream_base();
     test_reduction_failure();
     test_indirect_tables();
     test_synthetic_registers();

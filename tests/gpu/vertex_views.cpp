@@ -82,6 +82,46 @@ void test_stream() {
     reject(read, "buffer_overflow");
 }
 
+void test_stream_tail() {
+    // Adding the active offset crosses the low word of both V# addresses.
+    constexpr Address base = 0x1234ffffff00;
+    constexpr Address first = base + 24 * 32;
+    auto words = descriptors(base);
+    words[2] = words[6] = 76800;
+    words[3] = 0x0004dfac;
+    words[7] = 0x00038fac;
+    std::array<uint8_t, 36 * 32> vertices{};
+    vertices[768] = 0x63;
+    vertices.back() = 0xec;
+    Snapshot resources[]{{base, vertices}};
+    auto read = [&]{ return resolve_vertex_attributes(words, resources, 12, 24); };
+    const auto tail = read();
+    if (tail.address != first || tail.stride != 32 || tail.records != 12 ||
+        tail.bytes.size() != 384 || tail.bytes.data() != vertices.data() + 768 ||
+        tail.bytes.front() != 0x63 || tail.bytes.back() != 0xec)
+        throw std::runtime_error("stream base not applied exactly once");
+
+    // Inactive prefix and suffix may both be absent. Active bytes still
+    // require a unique backing snapshot and exact advertised capacity.
+    resources[0] = {first, std::span(vertices).last(384)};
+    if (read().bytes.data() != tail.bytes.data()) throw std::runtime_error("missing tail");
+    for (Word index : {2, 6}) {
+        words[index] = 36;
+        reject(read, "invalid_vertex_shape");
+        words[index] = 76800;
+    }
+    for (Word start : {0u, 23u, 25u, 76800u, UINT32_MAX})
+        reject([&]{ resolve_vertex_attributes(words, resources, 12, start); }, "invalid_vertex_shape");
+    for (Word count : {3, 6, 24, 36})
+        reject([&]{ resolve_vertex_attributes(words, resources, count, 24); }, "invalid_vertex_shape");
+    Snapshot alias[]{resources[0], {first + 383, std::span(vertices).last(1)}};
+    reject([&]{ resolve_vertex_attributes(words, alias, 12, 24); }, "overlapping_snapshot");
+    resources[0].data = tail.bytes.first(383);
+    reject(read, "missing_range");
+    words[1] = words[5] = 0x0020ffff;
+    reject(read, "buffer_overflow");
+}
+
 void test_attributes() {
     constexpr Address base = 0xabba00000010;
     auto words = descriptors(base);
@@ -183,4 +223,5 @@ int main() {
     test_bounds();
     test_attributes();
     test_stream();
+    test_stream_tail();
 }
