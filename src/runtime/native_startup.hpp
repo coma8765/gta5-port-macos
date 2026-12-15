@@ -217,6 +217,7 @@ struct MainCall {
     std::vector<PlatformCall> embedded_shaders{};
     uint64_t worker_lock_depth{};
     std::optional<std::array<SampleDecoder, 7>> decoder{};
+    std::array<PlatformCall, 2> outer_viewport{};
     std::vector<PlatformCall> outer_sync{};
     std::vector<PlatformCall> frame_calls{}, update_gains{}, update_upload{}, update_calls{};
     std::optional<PlatformCall> gain{}, post_join_gain{}, nested_gain{}, nested_mixer{}, mixer_gain{}, master_gain{}, pitch{}, join{}, worker_sort{}, stack_sort{}, worker_delete{};

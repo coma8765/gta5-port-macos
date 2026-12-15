@@ -660,6 +660,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                                                          site.length, image.bias + 0x1d11c};
                                     site.parent_return = image.bias + 0x261efd;
                                     updates.push_back(site);
+                                    // The viewport below the outer flush shares the inner wrappers.
+                                    site.rsp = outer_sp - 0x40;
+                                    site.source = site.rsp + 72;
+                                    site.callers->rbp = site.rsp + 56;
+                                    site.callers->parent = site.rsp + 184;
+                                    site.parent_return = image.bias + 0x2628fb;
+                                    startup.main_call->outer_viewport[add] = site;
                                 }
                                 startup.main_call->viewport_template = image.bias + 0x226f210;
                                 const auto primitive_sp = main_sp - 0x5a8;
