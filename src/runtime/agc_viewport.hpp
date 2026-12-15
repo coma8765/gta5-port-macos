@@ -50,6 +50,22 @@ struct OuterViewport {
                word(sp + 0x1b0) == bias + 0x263b32;
     }
 
+    // The second viewport opens a new list at the end of the first.
+    // Preserve the last ten register pairs while the guest is executing.
+    bool closes(cpu::Engine& engine, uint64_t table, uint64_t count, uint64_t next) const {
+        if (!destination || !table || count != 71 || table > UINT64_MAX - 8 * count ||
+            next != table + count * 8 || destination != next - snapshot.size()) return false;
+        Bytes bytes{};
+        return engine.memory().read(destination, bytes) == cpu::CopyResult::ok && bytes == snapshot;
+    }
+
+    bool next_tile(uint64_t sp, auto word) const {
+        return sp && sp <= UINT64_MAX - 0x16f &&
+               word(sp + 0xc8) == 640 && word(sp + 0xd0) == 180 &&
+               word(sp + 0xe8) == 640 && uint32_t(word(sp + 0xf0)) == 320 &&
+               word(sp + 0x160) == (144ull << 32) && word(sp + 0x168) == ((1ull << 32) | 1104);
+    }
+
     // The guest can change both the stack values and the copied list
     // between callbacks. Preserve what was supplied to the copy.
     bool check(cpu::Engine& engine, uint64_t source, uint64_t dst, bool add) {

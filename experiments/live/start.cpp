@@ -668,6 +668,14 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     site.parent_return = image.bias + 0x2628fb;
                                     startup.main_call->outer_viewport[add] = site;
                                 }
+                                auto& viewport_restart = startup.main_call->viewport_restart;
+                                viewport_restart = startup.main_call->outer_viewport.front();
+                                viewport_restart.service = Service::cx_indirect;
+                                viewport_restart.return_pc = image.bias + 0x3229f;
+                                viewport_restart.trap_pc = context_indirect;
+                                viewport_restart.options = image.bias + 0x23270;
+                                viewport_restart.output = dcb;
+                                viewport_restart.source = 0;
                                 startup.main_call->viewport_template = image.bias + 0x226f210;
                                 const auto primitive_sp = main_sp - 0x5a8;
                                 for (auto writer_sp : {primitive_sp, main_sp - 0x558, main_sp - 0x588, main_sp - 0x578}) {
