@@ -526,7 +526,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 const auto context_indirect = activate(Through::launch, 0x2253180, "ZvwO9euwYzc#B#C");
                                 registers(Service::cx_indirect, context_indirect,
                                           0x3229f, 0x23270, 0x26890c);
-                                registers(Service::cx_address, activate(Through::launch, 0x2252bf0, "vcmNN+AAXnY#B#C"),
+                                const auto context_address = activate(Through::launch, 0x2252bf0, "vcmNN+AAXnY#B#C");
+                                registers(Service::cx_address, context_address,
                                           0x3234d, 0x27ce0, 0x26890c);
                                 registers(Service::cx_copy, user_trap + 10, 0x32372, 0, 0x26890c);
                                 registers(Service::cx_add, activate(Through::launch, 0x2252dd8, "d-6uF9sZDIU#B#C"),
@@ -738,6 +739,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                                    split_sp, dcb, 0, image.bias + 0x267403, image.bias + 0x23270});
                                 updates.back().callers = PlatformCall::Callers{
                                     split_sp + 0x38, split_sp + 0xd8, image.bias + 0x267403, image.bias + 0x1c928};
+                                const auto split_callers = updates.back().callers;
+                                updates.push_back({Service::cx_address, context_address, image.bias + 0x3234d,
+                                                   split_sp, dcb, 0, image.bias + 0x267403, image.bias + 0x27ce0});
+                                updates.back().callers = split_callers;
                                 // The first rebind and primitive setup after the draw
                                 // restart their own lists at the first unused pair.
                                 const auto rebind_sp = main_sp - 0x698;

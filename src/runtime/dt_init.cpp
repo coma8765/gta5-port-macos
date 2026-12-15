@@ -2000,7 +2000,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return profile && profile->matches(sp, main.context_return, main.nested_surface.storage,
                     command_buffer, [&](uint64_t a) { return stack_word(engine, a); });
             };
-            const bool split = !frame_step && call.service == Service::cx_indirect &&
+            const bool relocate = !frame_step && call.service == Service::cx_address;
+            const bool split = !frame_step && (call.service == Service::cx_indirect || relocate) &&
                                surface_pass == &main.third_draw_passes.back();
             if (split) {
                 auto word = [&](uint64_t a) { return stack_word(engine, a); };
@@ -2103,6 +2104,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         !valid_context_pair(engine, pair->id, data + (pair->byte ? 8 : 4), pair->byte, call.source, dst, add))
                         throw std::runtime_error("invalid_context_pair");
                 } else if (call.output == 16) {
+                    // The guest runs after relocation and again between
+                    // copy and add. Both cursors must still own this page.
+                    if (surface_pass == &main.third_draw_passes.back() &&
+                        (context.count || context.capacity != 512 ||
+                         context.packet + sizeof(indirect::Packet) != restart_end ||
+                         !valid_command_buffer(engine, command_buffer, command_base, restart_end,
+                                               false, context.table)))
+                        throw std::runtime_error("changed_surface_allocation");
                     if (!valid_surface_frame(sp, command_buffer, surface_pass ? surface_pass->surface_return : 0,
                                              main.nested_surface, [&](uint64_t a) { return stack_word(engine, a); },
                                              active_context() ? main.nested_surface.storage : 0,
@@ -2139,6 +2148,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (call.service == Service::cx_address || call.service == Service::sh_address ||
                        call.service == Service::uc_address) {
                 if (!run(cx ? cx_address_binding : uc ? uc_address_binding : sh_address_binding, [&](const auto& args) {
+                    if (relocate) {
+                        if (!split) throw std::runtime_error("unexpected_surface_relocation");
+                        return context.relocate_surface(engine, args, stack_word(engine, dcb + 8),
+                                                        stack_word(engine, dcb + 24), restart_end);
+                    }
                     table = stack_word(engine, dcb + 24);
                     const auto end = stack_word(engine, dcb + 8);
                     if (args.rdi != packet || args.rsi != table || table < packet + 20 ||

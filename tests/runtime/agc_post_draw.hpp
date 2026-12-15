@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_pair.hpp"
+#include "runtime/agc_compute_guard.hpp"
 
 #include <map>
 
@@ -93,6 +94,100 @@ inline void check_post_draw_list(uint32_t header) {
     reject(list, wrong);
 }
 
+inline void test_surface_relocation() {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    constexpr uint64_t base = 0x120000, top = base + 4 * 1024 * 1024;
+    constexpr uint64_t packet = base + 64, old = top - 48;
+    constexpr uint64_t down = top - 3 * 4096 - 3 * 512 - 4096;
+    auto engine = cpu::unicorn();
+    engine->map(base, top - base, 6);
+    engine->protect_data(base, top - base, 6);
+    auto put = [&](uint64_t at, const auto& value) {
+        engine->write(at, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    const indirect::Packet empty{indirect::cx, uint32_t(old), 0, 0x80000000, 0};
+    put(packet, empty);
+    put(packet + 20, empty);
+    RegisterList list{packet, old, 0, 0, 6};
+    const cpu::Registers args{.rdi = packet, .rsi = down};
+    auto patch = [&](RegisterList& candidate, const cpu::Registers& r, uint64_t tail) {
+        return candidate.relocate_surface(*engine, r, top, tail, packet + 20);
+    };
+    auto reject = [&](RegisterList candidate, cpu::Registers r, uint64_t tail = down) {
+        const auto before = candidate;
+        std::array<uint8_t, 40> bytes{}, after{};
+        engine->read(packet, bytes);
+        try {
+            patch(candidate, r, tail);
+        } catch (const std::runtime_error&) {
+            engine->read(packet, after);
+            if (bytes != after || candidate.table != before.table || candidate.capacity != before.capacity)
+                throw std::runtime_error("failed relocation mutated list");
+            return;
+        }
+        throw std::runtime_error("unchecked surface relocation");
+    };
+    auto moved = args;
+    moved.rdi += 20;
+    reject(list, moved);
+    moved = args;
+    moved.rsi += 8;
+    reject(list, moved);
+    reject(list, moved, down + 8);
+    reject(list, args, down - 8);
+    auto bad = list;
+    bad.pending = 1;
+    reject(bad, args);
+    bad = list;
+    bad.drawn = true;
+    reject(bad, args);
+    bad = list;
+    bad.capacity = 7;
+    reject(bad, args);
+    for (uint64_t cursor : {packet, packet + 24}) {
+        try {
+            list.relocate_surface(*engine, args, top, down, cursor);
+            throw std::logic_error("moved cursor accepted");
+        } catch (const std::runtime_error&) {
+            indirect::verify_list(*engine, packet, indirect::cx, old, 0);
+        }
+    }
+    put(packet + 16, 1u);
+    reject(list, args);
+    put(packet, empty);
+    put(packet + 4, uint32_t(old - 8));
+    reject(list, args);
+    put(packet, empty);
+    if (patch(list, args, down) || list.capacity != 512 || list.table != down || list.packet != packet)
+        throw std::runtime_error("surface table not relocated");
+    indirect::verify_list(*engine, packet, indirect::cx, down, 0);
+    reject(list, args);
+
+    constexpr uint64_t dcb = 0x100000, up = packet + sizeof(indirect::Packet);
+    engine->map(dcb, 16384, 6);
+    put(dcb, std::array<uint64_t, 4>{base, top, up, down});
+    for (bool add : {false, true}) {
+        list.pending = add ? 16 : 0;
+        auto upload = [&] {
+            if (!valid_command_buffer(*engine, dcb, base, up, false, list.table)) return false;
+            if (add) indirect::add(*engine, {.rdi = packet, .rsi = 16}, indirect::cx);
+            else put(down, uint64_t{17});
+            return true;
+        };
+        put(dcb + 24, down + 4096);
+        if (upload()) throw std::runtime_error("abandoned surface allocation accepted");
+        indirect::verify_list(*engine, packet, indirect::cx, down, 0);
+        put(dcb + 24, down);
+        put(dcb + 16, up + 4);
+        if (upload()) throw std::runtime_error("moved surface cursor accepted");
+        indirect::verify_list(*engine, packet, indirect::cx, down, 0);
+        put(dcb + 16, up);
+        if (!upload()) throw std::runtime_error("stable surface allocation rejected");
+    }
+    indirect::verify_list(*engine, packet, indirect::cx, down, 16);
+}
+
 inline void test_surface_split() {
     using namespace ps5;
     using namespace ps5::runtime;
@@ -156,6 +251,7 @@ inline void test_surface_split() {
 }
 
 inline void test_post_draw_list() {
+    test_surface_relocation();
     test_surface_split();
     constexpr uint64_t sp = 0x100008, owner = 0x200000, caller = 0x300000, dcb = 0x400000;
     constexpr ps5::runtime::PostDrawContext post{sp, caller + 16, owner + 32};
