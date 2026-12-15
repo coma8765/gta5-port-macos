@@ -26,13 +26,28 @@ struct BatchDraw {
     std::array<float, 3> modulation{}; // amplitude, angular frequency, phase
 };
 
-// One serial device session. Spans are borrowed through completion. Only
-// the final target is published, tightly packed, after a successful wait.
+// One serial owner per renderer. Source spans are borrowed only during
+// encoding. run() waits and publishes a tightly packed CPU copy.
 class BatchRenderer {
     struct Resources;
-    std::unique_ptr<Resources> resources;
+    std::shared_ptr<Resources> resources;
 public:
     BatchRenderer();
+    BatchRenderer(const BatchRenderer&) = delete;
+    BatchRenderer& operator=(const BatchRenderer&) = delete;
+#ifdef __OBJC__
+    using Completion = void (^)(uint64_t token, id<MTLTexture> texture, double gpu_seconds, NSError *error);
+    explicit BatchRenderer(id<MTLDevice> device);
+    // Tokens increase from 1 or greater per renderer. Only a zero return
+    // schedules a callback on a Metal thread, even if this renderer dies.
+    // GPU failure supplies nil texture and an error. Success supplies a
+    // read-only RGBA8Unorm texture and GPU seconds (zero if unavailable).
+    int submit(std::span<const BatchImage>, std::span<const BatchDraw>, ps5::gpu::Address final_target,
+               const FillBatch*, uint64_t token, Completion);
+    // After callback delivery AND the last texture consumer, retire on the
+    // serial owner before reusing this renderer, including on GPU failure.
+    bool retire(uint64_t token);
+#endif
     ~BatchRenderer();
     int run(std::span<const BatchImage> images, std::span<const BatchDraw> draws,
             ps5::gpu::Address final_target, std::vector<uint8_t>& out,

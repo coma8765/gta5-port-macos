@@ -147,6 +147,11 @@ public:
 
     size_t draw_count() const { return draws.size(); }
     size_t image_count() const { return images.size(); }
+#ifdef __OBJC__
+    int submit(BatchRenderer& renderer, uint64_t token, BatchRenderer::Completion completion) const {
+        return renderer.submit(images, draws, draws.back().target, &fills, token, completion);
+    }
+#endif
     int run(BatchRenderer& renderer, std::vector<uint8_t>& rgba) const {
         return renderer.run(images, draws, draws.back().target, rgba, &fills);
     }
