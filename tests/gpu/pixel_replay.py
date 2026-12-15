@@ -98,7 +98,8 @@ def capture(sync=True, frame_prefix=(), sampler=0x92, origin=1, source=texture, 
             pixel=program, late=(), corrupted=False, vertex=None, vs_entry=vertex_shader,
             vs_layout=8, buffer=vertex_buffer, stride=24, records=3, payload=vertices(),
             rebind=(), second_source=first, table_in_target=False, vertex_prefix=0, counts=(3, 3),
-            vs_rsrc1=1, views=None, image=None, attachment=None, write_pixel=None):
+            vs_rsrc1=1, views=None, image=None, attachment=None, write_pixel=None,
+            bases=(None, None)):
     # For the vertex rebind test, restrict the producer to a single texel
     # and restore the full scissor before issuing the consuming draw.
     tl, br = 0x80000000, 0x00400020
@@ -125,21 +126,34 @@ def capture(sync=True, frame_prefix=(), sampler=0x92, origin=1, source=texture, 
             buffer & 0xffffffff, (stride << 16) | (buffer >> 32), records, 0x01014fac]
         words.extend([0xc0007600 | ((4 + len(bindings)) << 16), 0x48,
                       (vs_entry >> 8) & 0xffffffff, vs_entry >> 40, vs_rsrc1, vs_layout, *bindings])
-    words.extend([0xc0012d00, counts[0], 2])
+    base_tables = []
+
+    def set_base(index):
+        # UC pairs are loaded from captured memory. No packet means the
+        # previous draw's value persists, including a nonzero base.
+        if bases[index] is None:
+            return []
+        address = 0x2100 + 8*index
+        base_tables.append((address, pack(0x24a, bases[index])))
+        return [0xc0036400, address, 0, 0x80000000, 1]
+
+    words.extend([*set_base(0), 0xc0012d00, counts[0], 2])
     if sync:
         sequence = barrier(commands+4*len(words))
         if corrupted:
             sequence[-1] ^= 1
         words.extend(sequence)
-    words.extend([0xc0039f00, first if table_in_target else 0x3000, 0, 0x80000000, len(table)//8,
-                  0xc0017600, 12, second_source >> 8, *rebind, 0xc0012d00, counts[1], 2, *late])
+    if len(counts) == 2:
+        words.extend([0xc0039f00, first if table_in_target else 0x3000, 0, 0x80000000, len(table)//8,
+                      0xc0017600, 12, second_source >> 8, *rebind,
+                      *set_base(1), 0xc0012d00, counts[1], 2, *late])
     if image is None:
         image = bytes([240, 128, 64, 255])*4096
     if attachment is None:
         attachment = bytes([16, 64, 160, 255])*4096
     if table_in_target:
         attachment = table + attachment[len(table):]
-    resources = [(0x1000, cx), (0x2000, pack(0x242, 4)),
+    resources = [(0x1000, cx), (0x2000, pack(0x242, 4)), *base_tables,
                  (0x3000, table),
                  (texture, image),
                  (first - vertex_prefix, payload[:vertex_prefix] + attachment),
@@ -172,6 +186,68 @@ def run(path, error=None, **args):
     elif result.returncode or len(result.stdout) != 16384:
         raise RuntimeError(("missing RGBA8 target", result.stderr))
     return result.stdout
+
+
+def following_vertices(right_u=64):
+    # Two vertical halves. Reverse the sampler's horizontal coordinate so
+    # selecting the original four quads cannot reproduce the expected image.
+    data = bytearray()
+    for left, u in ((-1, 192), (0, right_u)):
+        for x, y in ((0,1), (1,1), (0,-1), (1,1), (1,-1), (0,-1)):
+            data += struct.pack("<4f4B", left+x, y, 0, 1, u, 128, 0, 255)
+            data += bytes([0xbc])*12
+    return data
+
+
+def test_vertex_base(path, stream, row, frame_header, six):
+    tail = following_vertices()
+    payload = quadrants() + tail
+    options = dict(stream, counts=(24, 12), bases=(0, 24), payload=payload)
+    pixels = run(path, **options)
+    expected = (row[128:] + row[:128])*64
+    if pixels != expected or run(path, **options, frame_prefix=frame_header) != expected:
+        raise RuntimeError("base 24 did not select the two following quads")
+
+    changed = dict(options, payload=quadrants() + following_vertices(right_u=192))
+    if run(path, **changed) != row[128:]*128:
+        raise RuntimeError("last six vertices did not control the right half")
+
+    # UC state survives the first draw. Only the selected twelve records
+    # are needed in this capture, even on the first draw.
+    capacity = 76800
+    sparse = dict(options, counts=(12, 12), bases=(24, None), payload=tail,
+                  views=descriptors(vertex_buffer-24*32, capacity=capacity))
+    standalone = run(path, **dict(sparse, counts=(12,), sync=False))
+    left = bytes((120, 64, 32, 255))*32
+    right = bytes((16, 64, 160, 255))*32
+    if standalone != (left + right)*64:
+        raise RuntimeError("standalone draw lost selected vertices or scissor")
+    if run(path, **sparse) != expected:
+        raise RuntimeError("inherited base required inactive stream bytes")
+    run(path, b"missing_range", **dict(sparse, payload=tail[:-1]))
+
+    # Resetting the base makes the original four quads active again.
+    restored = dict(options, counts=(12, 24), bases=(24, 0))
+    if run(path, **restored) != row*64:
+        raise RuntimeError("base reset did not select the start of the stream")
+    run(path, b"unsupported_draw", **dict(restored, bases=(24, None)))
+
+    # A target starting in the final unused twelve bytes is legal. Moving
+    # it one dword earlier would clobber the last normalized color.
+    def adjacent(prefix):
+        return dict(sparse, payload=payload, vertex_prefix=prefix,
+                    views=descriptors(first-prefix, capacity=capacity))
+    if run(path, **adjacent(36*32-12)) != expected:
+        raise RuntimeError("tail padding participated in reads")
+    run(path, b"vertex_target_alias", **adjacent(36*32-16))
+    for base in (None, 0, 23, 25, 76800, 0xffffffff):
+        run(path, b"unsupported_draw", **dict(options, bases=(0, base)))
+    for count in (3, 6, 24):
+        run(path, b"unsupported_draw", **dict(options, counts=(24, count)))
+    run(path, b"invalid_vertex_shape", **dict(sparse, views=descriptors(vertex_buffer)))
+    run(path, b"unsupported_register", **dict(six, counts=(6, 12), bases=(None, 24)))
+    run(path, b"unsupported_register", counts=(3, 12), bases=(None, 24))
+    return options, pixels
 
 
 def gradient(x, y):
@@ -389,6 +465,7 @@ with tempfile.TemporaryDirectory() as directory:
     capacity = 300 * 8192 // 32
     stream = dict(typed, counts=(24, 24), payload=quadrants(),
                   views=descriptors(vertex_buffer, capacity=capacity))
+    following, offset_pixels = test_vertex_base(path, stream, row, frame_header, six)
     streamed = run(path, **stream)
     if streamed != rectangle:
         raise RuntimeError("24 vertices did not cover all four quadrants")
@@ -432,3 +509,5 @@ with tempfile.TemporaryDirectory() as directory:
         (output / "frame.ps5s").write_bytes(capture(frame_prefix=frame_header, **typed))
         (output / "streamed.ps5s").write_bytes(capture(**stream))
         (output / "streamed.rgba").write_bytes(streamed)
+        (output / "following.ps5s").write_bytes(capture(**following))
+        (output / "following.rgba").write_bytes(offset_pixels)

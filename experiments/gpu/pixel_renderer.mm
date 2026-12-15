@@ -163,9 +163,9 @@ int PixelRenderer::draw(std::span<const Word> code, const ImageView& texture,
     const bool typed = is_attribute(vertex);
     const auto record_size = typed ? AttributeProgram::record_bytes : VertexFetch::words * sizeof(Word);
     const auto bytes = vertex.empty() ? 0 : state.vertex_count * record_size;
-    const bool valid_count = typed ? state.vertex_count == 6 || state.vertex_count == streamed_vertices
-                                   : state.vertex_count == 3 || state.vertex_count == 6;
-    if (!valid_count || vertices.size() != bytes)
+    const bool valid_range = typed ? typed_vertex_range(state.vertex_count, state.first_vertex)
+                                   : state.first_vertex == 0 && (state.vertex_count == 3 || state.vertex_count == 6);
+    if (!valid_range || vertices.size() != bytes)
         throw Error{"invalid_vertex_buffer", 0, 0, vertices.size(), "resource"};
     return encode(Mode::pixel, code, texture, target, state, out, vertex, vertices);
 }
@@ -174,7 +174,7 @@ int PixelRenderer::draw_interpolated(std::span<const Word> code, const ImageView
                                      const ImageView& target, const RasterState& state,
                                      std::vector<uint8_t>& out, std::span<const uint8_t> vertices) {
     validate_raster(state, target.width, target.height, 0);
-    if (state.vertex_count != 3 && state.vertex_count != 6)
+    if (state.first_vertex || (state.vertex_count != 3 && state.vertex_count != 6))
         throw Error{"unsupported_draw", 0};
     if (vertices.size() != state.vertex_count * 28)
         throw Error{"invalid_vertex_buffer", 0, 0, vertices.size(), "resource"};
@@ -208,6 +208,8 @@ int PixelRenderer::encode(Mode mode, std::span<const Word> code, const ImageView
             [encoder setVertexBytes:vertices.data() length:vertices.size() atIndex:VertexFetch::buffer_slot];
         [encoder setFragmentTexture:src atIndex:PixelSample::texture_slot];
         [encoder setFragmentSamplerState:r.sampler atIndex:PixelSample::sampler_slot];
+        // The upload begins at the first selected record. Applying the
+        // guest base again here would index past the packed vertex bytes.
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:state.vertex_count];
         [encoder endEncoding];
         [commands commit];
