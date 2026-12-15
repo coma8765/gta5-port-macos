@@ -156,7 +156,20 @@ struct NestedContext {
 
     bool config_owner(uint64_t frame, const NestedSurface& surface, uint64_t caller,
                       uint64_t dcb, auto word) const {
-        return frame && frame <= UINT64_MAX - 0x2c8 && caller && (selector == 0x17 || selector == 0x18) &&
+        return (selector == 0x17 || selector == 0x18) && config_frame(frame, surface, caller, dcb, word);
+    }
+
+    // The post-clear caller appends to the live UC list. It must never
+    // qualify as a restart, even with the same triangle pair and frame.
+    bool clear_config_owner(uint64_t frame, const NestedSurface& surface, uint64_t caller,
+                            uint64_t dcb, auto word) const {
+        return selector == 0x1d && config_frame(frame, surface, caller, dcb, word) &&
+               word(surface.storage + 0x6d8) == surface.target;
+    }
+
+    bool config_frame(uint64_t frame, const NestedSurface& surface, uint64_t caller,
+                      uint64_t dcb, auto word) const {
+        return frame && frame <= UINT64_MAX - 0x2c8 && caller &&
                state && state <= UINT64_MAX - 19 && matches(frame + 0x140, surface, dcb, word) &&
                word(frame + 0x1a8) == frame + 0x1f8 && word(frame + 0x200) == caller &&
                word(frame + 0x170) == (4ull << 32 | 0x242);

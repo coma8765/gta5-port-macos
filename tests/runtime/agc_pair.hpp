@@ -81,7 +81,46 @@ inline void test_clear_pair_publication() {
     }
 }
 
+inline void test_clear_config() {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    constexpr uint64_t packet = 0x100000, dst = 0x110000, sp = 0x120008;
+    auto engine = cpu::unicorn();
+    engine->map(packet, 16384, 6);
+    engine->protect_data(packet, 16384, 6);
+    ClearConfig config{};
+    PlatformCall copy{Service::uc_copy, 0, 0, sp, 1, sp + 0x170};
+    auto add = copy;
+    add.service = Service::uc_add;
+    if (config.accepts(copy, sp, 0) || config.verify(*engine, dst, false) ||
+        config.completed(packet, packet, packet + 72, 16) ||
+        config.completed(packet, packet + 4, packet + 88, 20) ||
+        config.completed(packet, packet, packet + 84, 20) ||
+        config.completed(UINT64_MAX - 87, UINT64_MAX - 87, 0, 20))
+        throw std::runtime_error("unmatched clear writer accepted");
+    if (!config.completed(packet, packet, packet + 88, 20) ||
+        config.completed(packet, packet, packet + 88, 20) ||
+        !config.accepts(copy, sp, 0) || config.accepts(copy, sp, 1) ||
+        config.accepts(add, sp, 1) || config.accepts(copy, sp + 8, 0) ||
+        config.verify(*engine, dst, false))
+        throw std::runtime_error("incorrect clear copy phase");
+    engine->write(packet, std::bit_cast<std::array<uint8_t, 8>>(0x0000000cc0147600ull));
+    if (!config.verify(*engine, dst, false) || config.verify(*engine, dst, false) ||
+        config.accepts(copy, sp, 0) || !config.accepts(add, sp, 1) ||
+        config.accepts(add, sp, 0) || config.verify(*engine, dst + 8, true) ||
+        !config.verify(*engine, dst, true))
+        throw std::runtime_error("incorrect clear add phase");
+    for (auto member : {&PlatformCall::source, &PlatformCall::output, &PlatformCall::rsp}) {
+        ++(add.*member);
+        if (config.accepts(add, sp, 1)) throw std::runtime_error("substituted clear add accepted");
+        --(add.*member);
+    }
+    engine->write(packet + 87, std::array<uint8_t, 1>{1});
+    if (config.verify(*engine, dst, true)) throw std::runtime_error("changed writer data accepted");
+}
+
 inline void test_post_clear_context() {
+    test_clear_config();
     test_clear_pair_publication();
     using namespace ps5::runtime;
     constexpr uint64_t sp = 0x100008, dcb = 0x200000;
@@ -115,6 +154,21 @@ inline void test_post_clear_context() {
     saved[sp + 0xd4] = 0x18;
     if (matches()) throw std::runtime_error("sampled selector reused after clear");
     saved[sp + 0xd4] = profile.selector;
+
+    constexpr uint64_t frame = sp - 0x140, caller = 0x400040;
+    saved[frame + 0x1a8] = frame + 0x1f8;
+    saved[frame + 0x200] = caller;
+    saved[frame + 0x170] = (4ull << 32) | 0x242;
+    saved[surface.storage + 0x6d8] = surface.target;
+    auto owns = [&] { return profile.clear_config_owner(frame, surface, caller, dcb, word); };
+    if (!owns() || profile.config_owner(frame, surface, caller, dcb, word))
+        throw std::runtime_error("wrong post-clear UC route");
+    for (auto address : {frame + 0x1a8, frame + 0x200, frame + 0x170,
+                         surface.storage + 0x6d8, surface.storage + 0xcf0, sp + 0xd4}) {
+        ++saved[address];
+        if (owns()) throw std::runtime_error("changed clear UC owner");
+        --saved[address];
+    }
 
     // Check all four returns independently. A repeated wrapper must
     // never publish the second pair by increasing the destination.
