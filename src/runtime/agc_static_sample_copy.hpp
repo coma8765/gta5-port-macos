@@ -25,9 +25,8 @@ class StaticSampleCopy {
     }
 
     bool intact(cpu::Engine& engine) const {
-        return pinned && source == pinned && destination >= first_free && destination % 4 == 0 &&
-               destination <= tail - bytes && header(engine, source) && header(engine, destination) &&
-               unchanged(engine, source);
+        return source_retained(engine) && destination >= first_free && destination % 4 == 0 &&
+               destination <= tail - bytes && header(engine, destination);
     }
 
 public:
@@ -54,6 +53,11 @@ public:
                args.rsp <= UINT64_MAX - 0x48 && args.rbp == args.rsp + 0x48 &&
                args.rdi == destination + 8 && args.rsi == source + 8 && args.rdx == data.size() &&
                word(args.rsp + 8) == destination && word(args.rsp + 16) == args.rdi;
+    }
+
+    // After publication only the original draw must keep these exact bytes.
+    bool source_retained(cpu::Engine& engine) const {
+        return pinned && source == pinned && header(engine, source) && unchanged(engine, source);
     }
 
     bool copied(cpu::Engine& engine) const {

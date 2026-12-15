@@ -1524,7 +1524,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (nested_sample == SampleStep::copy) {
                 nested_sample = SampleStep::inactive;
                 if (static_dispatch.packet) {
-                    if (!static_copy.copied(engine) || !static_dispatch.resume_after_copy(pixel_cursor.end)) return event;
+                    if (!static_dispatch.resume_after_copy(engine, pixel_cursor.end, static_copy)) return event;
                     restart_end = pixel_cursor.end;
                     pixel_step = PixelStep::sampler;
                 } else if (outer_sample) {
@@ -2328,7 +2328,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (static_dispatch.packet && pixel_step == PixelStep::sampler) {
                         if (surface_pass || outer_sample || nested_sample != SampleStep::inactive) return event;
                         using Next = StaticDispatch::Next;
-                        switch (static_dispatch.acquired(sync_end, main.samplers.inputs.size(), main.samplers.copy_index)) {
+                        switch (static_dispatch.acquired(engine, sync_end, main.samplers.inputs.size(), main.samplers.copy_index)) {
                         case Next::invalid: return event;
                         case Next::writer:
                             nested_sample = SampleStep::writer;

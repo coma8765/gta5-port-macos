@@ -1,5 +1,6 @@
 #pragma once
 #include "ps5/cpu.hpp"
+#include "agc_static_sample_copy.hpp"
 #include "services/shader.hpp"
 
 #include <array>
@@ -100,7 +101,8 @@ struct DispatchRestart {
 // a dispatch. Freeze each append before the guest resumes. The sampler
 // may advance the DCB, but cannot replace any of these commands.
 class StaticDispatch {
-    bool writing{}, copied{};
+    bool writing{};
+    std::optional<StaticSampleCopy> copied;
     static constexpr uint64_t reservation_bytes = 22 * sizeof(uint32_t);
     using Upload = std::array<uint32_t, 10>;
     using List = std::array<uint32_t, 22>;
@@ -122,7 +124,8 @@ class StaticDispatch {
         Upload current{};
         List registers{};
         const auto surface = uint64_t(upload[2]) | (uint64_t(upload[3] & 0xffff) << 32);
-        return read(engine, start, current) && current == upload &&
+        return (!copied || copied->source_retained(engine)) &&
+               read(engine, start, current) && current == upload &&
                engine.gpu_readable(surface, uint64_t(records) * 16) &&
                (stage == Stage::upload || (read(engine, start + sizeof(Upload), registers) && registers == list)) &&
                (stage != Stage::dispatch || DispatchRestart{packet, tail, records}.intact(engine, base, end));
@@ -149,9 +152,10 @@ public:
 
     // Advance only on a completed global acquire. The packed binding number
     // belongs to the caller and need not equal the ordinal in this sequence.
-    Next acquired(uint64_t up, size_t count, unsigned copy_index) {
+    Next acquired(cpu::Engine& engine, uint64_t up, size_t count, unsigned copy_index) {
         if (stage != Stage::dispatch || writing || sampler >= count || copy_index + 1ull >= count ||
-            copied != (sampler > copy_index) || up < end || up > tail ||
+            copied.has_value() != (sampler > copy_index) || up < end || up > tail ||
+            (copied && !copied->source_retained(engine)) ||
             up - end != (sampler + 1) * sampler_bytes + (copied ? reservation_bytes : 0))
             return Next::invalid;
         if (sampler == copy_index) {
@@ -161,11 +165,12 @@ public:
         return ++sampler == count ? Next::complete : Next::sampler;
     }
 
-    bool resume_after_copy(uint64_t up) {
-        if (!writing || up < end || up > tail || up - end != (sampler + 1) * sampler_bytes + reservation_bytes)
+    bool resume_after_copy(cpu::Engine& engine, uint64_t up, const StaticSampleCopy& copy) {
+        if (!writing || up < end || up > tail || up - end != (sampler + 1) * sampler_bytes + reservation_bytes ||
+            copy.destination != up - reservation_bytes || !copy.copied(engine))
             return false;
         writing = false;
-        copied = true;
+        copied = copy;
         ++sampler;
         return true;
     }
