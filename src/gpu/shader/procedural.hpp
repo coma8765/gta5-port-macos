@@ -23,13 +23,18 @@ struct ProceduralNode {
     std::size_t offset;
 };
 
+class ProceduralProgram;
+namespace procedural_detail {
+inline ProceduralProgram decode(std::span<const Word>, std::size_t* consumed);
+}
+
 class ProceduralProgram {
     std::vector<ProceduralNode> graph;
     std::array<Word,2> coordinate{};
     std::size_t sample{};
     Word count{};
     ProceduralProgram() = default;
-    friend ProceduralProgram decode_procedural(std::span<const Word>);
+    friend ProceduralProgram procedural_detail::decode(std::span<const Word>, std::size_t*);
 
 public:
     std::span<const ProceduralNode> nodes() const { return graph; }
@@ -115,7 +120,8 @@ public:
     }
 };
 
-inline ProceduralProgram decode_procedural(std::span<const Word> code) try {
+inline ProceduralProgram procedural_detail::decode(std::span<const Word> code,
+                                                    std::size_t* consumed) try {
     using enum ProceduralOp;
     if (code.size() > max_procedural_words)
         throw Error{"procedural_limit", max_procedural_words};
@@ -343,10 +349,24 @@ inline ProceduralProgram decode_procedural(std::span<const Word> code) try {
     expect(0xf8001c0f, "invalid_procedural_export");
     expect(rg | (ba << 8), "invalid_procedural_export");
     expect(0xbf810000, "missing_procedural_end");
-    if (pc != code.size()) throw Error{"procedural_trailing_code", pc};
+    if (consumed) *consumed = pc;
+    else if (pc != code.size()) throw Error{"procedural_trailing_code", pc};
     return result;
 } catch (Error& e) {
     e.at_word("fragment", code);
     throw;
+}
+
+inline ProceduralProgram decode_procedural(std::span<const Word> code) {
+    return procedural_detail::decode(code, nullptr);
+}
+
+// Registered allocations can include padding and other programs. The same
+// decoder must reach the packed export and END at instruction boundaries.
+// An END bit pattern in an immediate operand cannot terminate this walk.
+inline std::size_t procedural_extent(std::span<const Word> entry) {
+    std::size_t consumed{};
+    procedural_detail::decode(entry, &consumed);
+    return consumed;
 }
 }

@@ -92,7 +92,8 @@ DrawRequirements collect(const SubmissionCapture& capture, OnDispatch on_dispatc
         draw.selectors = add(views.selectors_address(), 8);
         draw.viewport = add(views.viewport_buffer().load_address<2>(0), 8);
         draw.dimensions = add(views.dimensions_buffer().load_address<2>(0), 8);
-        if (fragment.profile == fragment_resource::Profile::modulated) {
+        if (fragment.profile == fragment_resource::Profile::modulated ||
+            fragment.profile == fragment_resource::Profile::procedural) {
             draw.parameters = add(parameter_buffer(*cmd).load_address<2>(0), 8);
             draw.phase = add(phase_buffer(*cmd).load_address<1>(0x570), 4);
         }

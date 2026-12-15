@@ -1,6 +1,7 @@
 #include "gpu/shader/fragment_resource.hpp"
 #include "alpha_fixture.hpp"
 #include "batch_shaders.hpp"
+#include "procedural_fixture.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -394,6 +395,71 @@ void active_profiles() {
     fail(routed_pair(2, masked, batch_shaders::alpha_composite), 2, "unsupported_input_control", [](auto&){});
 }
 
+void procedural_entries() {
+    using fragment_resource::Profile;
+    // The selected shader starts 256 bytes into a shared allocation. Leave
+    // more than 512 words after it and another valid program before it.
+    auto c = routed_pair(1, batch_shaders::modulation, {});
+    auto& code = c.resources[2];
+    auto resize = [&](size_t bytes) {
+        code.bytes.resize(bytes, 0xcd);
+        for (auto i : {1,3}) put(c.resources[i], 68, bytes);
+    };
+    resize(4096);
+    std::vector<Word> generated(procedural_fixture.begin(), procedural_fixture.end());
+    auto install = [&] {
+        for (size_t i = 0; i < generated.size(); ++i) put(code, 256+4*i, generated[i]);
+    };
+    auto verify = [&] {
+        check(selected(c, 0, 1).profile == Profile::modulated);
+        for (size_t index : {1,2}) {
+            const auto result = selected(c, index, 1);
+            check(result.profile == Profile::procedural && result.code.address == entry);
+            check(result.code.words == generated);
+        }
+    };
+    auto fail = [&](const char* reason, size_t at) {
+        try {
+            selected(c, 1, 1);
+        } catch (const Error& e) {
+            if (std::string_view(e.reason) != reason || e.offset != at) throw;
+            check(e.stage && std::string_view(e.stage) == "fragment");
+            if (e.operation) check(e.word_address == entry + 4*at);
+            return;
+        }
+        throw std::runtime_error("accepted invalid procedural shader");
+    };
+    install();
+    verify();
+    generated[8] = 0xbf810000; // A finite scalar immediate, not an instruction.
+    install();
+    verify();
+    put(code, 256+4*generated.size(), 0xbf810000);
+    put(code, 256+4*(generated.size()-1), 0);
+    fail("missing_procedural_end", generated.size()-1);
+    put(code, 256+4, 0);
+    fail("unsupported_fragment_profile", 1);
+    install();
+    put(code, 256+4*5, 0xfa000574);
+    fail("invalid_procedural_phase", 5);
+    install();
+    resize(256+56*4);
+    fail("truncated_shader", 56);
+
+    // Extend only this independent fixture using repeated MAX(0, U)
+    // definitions before the sample. Test the observed length as well as
+    // both sides of the decoder budget without relying on a fixed size.
+    resize(4096);
+    for (size_t words : {procedural_words, max_procedural_words}) {
+        generated.insert(generated.end()-10, words-generated.size(), 0x20282880);
+        install();
+        verify();
+    }
+    generated.insert(generated.end()-10, 0x20282880);
+    install();
+    fail("truncated_shader", max_procedural_words);
+}
+
 void masked_resources() {
     auto fail = [](std::string_view reason, auto modify) {
         auto c = masked_fixture();
@@ -484,6 +550,7 @@ int main() try {
     masked_bindings();
     bound_fragments();
     active_profiles();
+    procedural_entries();
     masked_resources();
 } catch (const Error& e) {
     std::cerr << e.reason << " at word " << e.offset << '\n';

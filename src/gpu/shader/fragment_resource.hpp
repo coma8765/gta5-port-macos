@@ -5,6 +5,7 @@
 #include "gpu/shader/masked.hpp"
 #include "gpu/shader/modulation.hpp"
 #include "gpu/shader/primitive.hpp"
+#include "gpu/shader/procedural.hpp"
 #include "gpu/submission.hpp"
 
 #include <bitset>
@@ -146,7 +147,8 @@ inline std::optional<Allocation> match(const Resource& r, const Binding& program
 }
 
 enum class Profile {
-    interpolated, masked, modulated, primitive, alpha_composite, horizontal_filter, vertical_filter
+    interpolated, masked, modulated, primitive, alpha_composite, horizontal_filter, vertical_filter,
+    procedural
 };
 
 inline bool is_filter(Profile profile) {
@@ -222,7 +224,10 @@ inline Profile identify(const RegisteredEntry& entry) {
         if (m0 == 0xbefc030c) return Profile::masked;
         if (m0 == 0xbefc0314) return Profile::modulated;
     }
-    if (prefetch == 0xbfa00003 && m0 == 0xbefc0310) return identify_filter(entry);
+    if (prefetch == 0xbfa00003) {
+        if (m0 == 0xbefc0310) return identify_filter(entry);
+        if (m0 == 0xbefc0314) return Profile::procedural;
+    }
     const bool known = prefetch == 0xbfa00001 || prefetch == 0xbfa00002 || prefetch == 0xbfa00003;
     Error e{known ? "unsupported_fragment_profile" : "unsupported_prefetch", known ? 1u : 0u};
     e.at_word("fragment", std::array{prefetch, m0});
@@ -271,6 +276,13 @@ inline WordBuffer extract_program(const RegisteredEntry& program, Profile profil
                 p.phase().resource_sgpr != 12 || p.phase().byte_offset != 0x570))
                 throw Error{"unsupported_modulation_binding", offset};
         });
+    case Profile::procedural: {
+        const auto& r = program.resource;
+        const std::size_t available = (r.bytes.size() - (entry - r.address)) / sizeof(Word);
+        return extract(std::min(available, max_procedural_words), [](auto& words) {
+            words.resize(procedural_extent(words));
+        });
+    }
     case Profile::alpha_composite:
         // The decoder itself checks all three fixed T# operands and shared S#.
         return extract(alpha_composite_words, decode_alpha_composite);
@@ -357,7 +369,8 @@ inline DrawFragment resolve_draw_fragment(const SubmissionCapture& capture, cons
     validate_draw_inputs(draw, inputs);
     const Profile profile = identify(entry);
     const bool compatible = inputs == 1
-        ? profile == Profile::modulated || profile == Profile::alpha_composite || is_filter(profile)
+        ? profile == Profile::modulated || profile == Profile::procedural ||
+          profile == Profile::alpha_composite || is_filter(profile)
         : profile == Profile::interpolated || profile == Profile::masked;
     if (draw.require(0xa1b6) != inputs || !compatible)
         throw Error{"unsupported_input_control", draw.offset};
