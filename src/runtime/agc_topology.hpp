@@ -41,7 +41,7 @@ inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint6
         switch (post->selector) {
         case 0x20:
             if (resume != 0x262334 && resume != 0x2623a1 &&
-                resume != 0x262428 && resume != 0x26247d) return false;
+                resume != 0x262428 && resume != 0x26247d && resume != 0x262501) return false;
             break;
         case 0x22: if (resume != 0x2623e8) return false; break;
         case 0x23: if (resume != 0x262408) return false; break;
