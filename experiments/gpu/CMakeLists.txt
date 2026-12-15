@@ -79,6 +79,10 @@ if(BUILD_TESTING)
     target_link_libraries(display_test PRIVATE ps5_display)
     add_test(NAME video.synthetic.buffers COMMAND display_test)
 
+    add_executable(gpu_tiled_test ../../tests/gpu/tiled.cpp)
+    target_link_libraries(gpu_tiled_test PRIVATE ps5_gpu)
+    add_test(NAME gpu.synthetic.tiled COMMAND gpu_tiled_test)
+
     add_executable(gpu_test ../../tests/gpu/test.cpp)
     add_test(NAME gpu.miniatures COMMAND gpu_test)
     target_link_libraries(gpu_test PRIVATE ps5_gpu)
