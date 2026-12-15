@@ -80,12 +80,54 @@ do
 done
 ```
 
-## Measurements
+## Mixed offscreen sequence
+
+Add `--mixed` to alternate two generated [18-draw inputs](../../tests/gpu/mixed_sequence.hpp).
+Each frame also executes 18 fill dispatches. Two immutable batches are
+prepared before timing. One slot owns each submitted frame until its
+completion has been consumed in sequence. The default remains two slots.
+
+```sh
+for slots in 1 2 3
+do
+    build/experiments/gpu/gpu_continuous --mixed --slots "$slots" --verify
+    build/experiments/gpu/gpu_continuous --mixed --slots "$slots"
+done
+```
+
+Verification checks all 320 × 180 final pixels on each of 120 completions.
+A complete verification run reports `checked_pixels=6912000`.
+The procedural draw adds an opaque sample to a background of (10,20,30,0).
+Odd sequences produce RGBA8 (60,80,100,255) and even sequences produce
+(15,45,120,255). Use the separate `gpu.metal.mixed_sequence` test for
+pixel comparisons at every intermediate draw. Without `--verify`, the
+consumer checks the texture metadata and retires its ticket without CPU
+readback (`checked_pixels=0`).
+Use that mode for timing. Neither mode measures presentation.
+
+The mixed run checks the following counters after filling all S slots
+and again at the end. N is the number of submitted frames at each check.
+
+| Cached resource | Creations | Hits |
+| --- | ---: | ---: |
+| Textures | 11 × S | 11 × (N − S) |
+| Fill buffers | 15 × S | 15 × (N − S) |
+| Shader pairs | 6 × S | 6 × (N − S) |
+| Render pipelines | 6 × S | 18 × N − 6 × S |
+| Compute pipelines | S | 18 × N − S |
+
+Pipeline hits include reuse within each frame. Allocated texture and
+buffer bytes must stay constant after warmup. Process footprint may vary
+with compiler and runtime allocations. CPU encoding and GPU intervals
+overlap across slots, and a missing GPU timestamp contributes no sample.
+
+## Measurements for the default three-draw control
 
 Apple M3 Pro, macOS 26.7.3, Apple Clang 21, Release CPU off, revision
 1d292ac. Each column reports the median of five separate processes per
-slot count in the order above. No display pacing or CPU readback was
-enabled. Application caches start empty. The driver cache state is unknown.
+slot count in the order under [Reproduce the generated run](#reproduce-the-generated-run).
+No display pacing or CPU readback was enabled. Application caches start
+empty. The driver cache state is unknown.
 
 | Metric | One slot | Two slots | Three slots |
 | --- | ---: | ---: | ---: |
