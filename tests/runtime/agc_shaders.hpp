@@ -73,6 +73,31 @@ inline void test_agc_shaders() {
             throw std::runtime_error("invalid or partial shader capture");
     };
     reject(Shader{}, initial);
+    auto split_programs = [&](size_t cut, bool valid) {
+        auto candidate = initial;
+        candidate.resources = {{0x50000, {bytes.begin(), bytes.begin() + cut}},
+                               {0x50000 + cut, {bytes.begin() + cut, bytes.end()}}};
+        const std::array parts{gpu::BufferRange{0x50000, cut},
+                               gpu::BufferRange{0x50000 + cut, bytes.size() - cut}};
+        candidate.commands.words = {
+            0xc0036300, 0x50000, 0, 0x80000000, uint32_t(cut / 8),
+            0xc0012d00, 6, 2,
+            0xc0036300, uint32_t(0x50000 + cut), 0, 0x80000000, uint32_t((bytes.size() - cut) / 8)};
+        const auto before = candidate;
+        if (runtime::capture_agc_shaders(*engine, shaders, candidate, parts) != valid ||
+            (!valid && candidate != before) || (valid && candidate.resources.size() != 7))
+            throw std::runtime_error("shader programs crossed register packet boundary");
+        if (!valid) return;
+        if (gpu::decode_submission(gpu::encode_submission(candidate)) != candidate)
+            throw std::runtime_error("restarted shader snapshot did not round trip");
+        for (auto wrong : {std::array{parts[1], parts[0]}, std::array{parts[0], parts[0]}}) {
+            auto copy = before;
+            if (runtime::capture_agc_shaders(*engine, shaders, copy, wrong) || copy != before)
+                throw std::runtime_error("out-of-order shader snapshots accepted");
+        }
+    };
+    split_programs(32, true);
+    split_programs(24, false);
     // A known pixel program cannot hide an unresolved program in another stage.
     // Replace the final duplicate with each previously skipped register pair.
     for (auto reg : {0x108u, 0x88u, 0x148u, 0x20cu}) {
