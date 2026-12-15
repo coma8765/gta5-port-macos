@@ -103,6 +103,13 @@ using namespace std::chrono_literals;
 
 - (void)finish:(NSString *)error {
     const bool native = _texture != nil;
+    if (native && error) {
+        fprintf(stderr, "%s visible=%d occluded=%d minimized=%d activeSpace=%d copied=%d time=%g\n",
+                error.UTF8String, self.window.visible,
+                !(self.window.occlusionState & NSWindowOcclusionStateVisible),
+                self.window.miniaturized, self.window.onActiveSpace,
+                _attempt && _attempt->copied, _attempt ? _attempt->time.value_or(-1) : -1);
+    }
     if (native) [self cancelTexture];
     auto completion = _completion;
     _completion = nil;
@@ -183,6 +190,10 @@ using namespace std::chrono_literals;
         });
     };
     auto layer = (CAMetalLayer *)self.layer;
+    // AppKit layout can resize the layer independently of MTKView's
+    // cached extent, particularly when first showing a hidden viewport.
+    const auto size = CGSizeMake(_texture.width, _texture.height);
+    if (!CGSizeEqualToSize(layer.drawableSize, size)) layer.drawableSize = size;
     auto queue = _queue;
     auto source = _texture;
     auto converter = _copy;

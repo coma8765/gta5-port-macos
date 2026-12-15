@@ -46,20 +46,20 @@ static int desktop() {
     auto device = MTLCreateSystemDefaultDevice();
     [NSApplication sharedApplication];
     if (!device || !NSScreen.mainScreen) return 77;
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     [NSApp finishLaunching];
     auto rect = NSMakeRect(0, 0, 480, 270);
     auto host = [[NSWindow alloc] initWithContentRect:rect styleMask:NSWindowStyleMaskTitled
                                               backing:NSBackingStoreBuffered defer:NO];
     host.releasedWhenClosed = NO;
     host.title = @"Generated viewport test";
+    host.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                              NSWindowCollectionBehaviorFullScreenAuxiliary;
     host.level = NSFloatingWindowLevel;
     auto view = [[PS5Viewport alloc] initWithFrame:rect device:device];
     host.contentView = view;
     [host center];
-    [host makeKeyAndOrderFront:nil];
     [host orderFrontRegardless];
-    [NSApp activate];
     [CATransaction flush];
 
     auto texture = [&](MTLPixelFormat format) {
@@ -104,7 +104,12 @@ static int desktop() {
         }
         auto deadline = Clock::now() + 6s;
         while (!calls && Clock::now() < deadline) @autoreleasepool {
-            [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
+            // NSRunLoop alone does not dispatch window occlusion changes.
+            auto event = [NSApp nextEventMatchingMask:NSEventMaskAny
+                    untilDate:[NSDate dateWithTimeIntervalSinceNow:0.005]
+                       inMode:NSDefaultRunLoopMode dequeue:YES];
+            if (event) [NSApp sendEvent:event];
+            [NSApp updateWindows];
         }
         check(!failure, failure.UTF8String);
         check(calls == 1 && !view.hidden && !stale, "missing or stale completion");
