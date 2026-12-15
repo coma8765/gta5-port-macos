@@ -20,3 +20,6 @@ for launch in range(2):
     assert report["input_resets"] == 13 and report["closed"] is True
     assert report["submitted"] >= report["completed"] >= report["presented"] >= 8
     assert report["audio"] == "off" and report["errors"] == 0
+    if (report["tracked_sessions"] != 13 or report["pending_keyboards"] or
+            report["pending_producers"] or report["pending_textures"]):
+        raise RuntimeError(f"resources still held at stress completion: {report}")

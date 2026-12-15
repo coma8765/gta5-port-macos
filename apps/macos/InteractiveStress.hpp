@@ -21,12 +21,27 @@ struct Stress {
     FrameStats finalStats{};
     uint64_t session{}, submitted{}, completed{};
 
-    unsigned released() const {
-        return std::ranges::count_if(retired, [](const Retired& r) {
-            return r.tracked && r.keyboard.expired() && r.renderers[0].expired() &&
-                   r.renderers[1].expired() && !r.texture;
-        });
+    struct References {
+        unsigned tracked{}, released{}, keyboards{}, producers{}, textures{};
+    };
+
+    References references() const {
+        References refs{};
+        for (const auto& r : retired) {
+            if (!r.tracked) continue;
+            ++refs.tracked;
+            const bool keyboard = !r.keyboard.expired();
+            const bool producer = !r.renderers[0].expired() || !r.renderers[1].expired();
+            const bool texture = r.texture != nil;
+            refs.keyboards += keyboard;
+            refs.producers += producer;
+            refs.textures += texture;
+            refs.released += !keyboard && !producer && !texture;
+        }
+        return refs;
     }
+
+    unsigned released() const { return references().released; }
 
     // Exercise the real GameController adapter using a generated profile.
     // No external device, synthetic guest returns or texture readback.
@@ -55,7 +70,10 @@ struct Stress {
     }
 
     NSDictionary *metrics() const {
-        return @{@"stale_rejected": @(rejected), @"released_sessions": @(released()),
+        const auto refs = references();
+        return @{@"stale_rejected": @(rejected), @"released_sessions": @(refs.released),
+                 @"tracked_sessions": @(refs.tracked), @"pending_keyboards": @(refs.keyboards),
+                 @"pending_producers": @(refs.producers), @"pending_textures": @(refs.textures),
                  @"input_resets": @(resets), @"closed": @(closed)};
     }
 };

@@ -78,11 +78,15 @@ int report(NSDictionary *fields, int code) {
     BOOL _controllerResume;
     unsigned _restarts;
     NSString *_reason;
+    NSDictionary *_stressResult;
     int _code;
 }
 
 - (void)finish:(NSString *)reason code:(int)code {
     if (_reason) return;
+    // Sample before NSApp unwinds. Event-loop teardown can release the
+    // last input view and hide the reference responsible for a timeout.
+    if (_stress) _stressResult = _stress->metrics();
     _reason = reason;
     _code = code;
     [NSApp stop:nil];
@@ -360,8 +364,13 @@ int report(NSDictionary *fields, int code) {
     test.submitted = _session->submitted;
     test.completed = _session->completed;
     test.closing = true;
-    [_session->stream.hostWindow() close];
+    NSWindow *window = _session->stream.hostWindow();
+    [window close];
     if (!test.closed) return [self finish:@"no_close_callback" code:1];
+    // Detach the key view on the main thread while the session still
+    // owns its window. AppKit may keep a closed window alive until exit.
+    [window makeFirstResponder:nil];
+    [window setContentView:nil];
     _session.reset();
     __weak PS5Interactive *worker = self;
     // AppKit and the GPU may retain a window or a resource past close.
@@ -484,7 +493,7 @@ int report(NSDictionary *fields, int code) {
     NSApp.delegate = nil;
     if (_stress) {
         NSMutableDictionary *fields = result.mutableCopy;
-        [fields addEntriesFromDictionary:_stress->metrics()];
+        [fields addEntriesFromDictionary:(_stressResult ?: _stress->metrics())];
         if (_stress->closed) {
             fields[@"session"] = @(_stress->session);
             fields[@"submitted"] = @(_stress->submitted);
