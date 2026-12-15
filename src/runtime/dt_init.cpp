@@ -459,6 +459,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     PixelPublication next_payload{};
     InterpolantPage interpolants{};
     NestedPublication nested_payload{};
+    ClearConfig clear_config{};
     RegisterSnapshot<256> generated_pairs{};
     RegisterSnapshot<48> prior_primitive{};
     ClearStatePair clear_pairs{};
@@ -1280,6 +1281,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end,
                                       expected != Service::sh_direct, pixel_cursor.table)) return event;
         }
+        if (clear_config.end &&
+            (nested_target != &main.post_clear_surface || main.nested_prim.empty() ||
+             !clear_config.accepts(call, main.nested_prim.front().rsp, config.pending))) return event;
         if (interpolants.end && call.service != (direct_packet ? Service::payload : Service::pixel_direct))
             return event;
         if (restarting == &main.sampled_surface &&
@@ -2603,7 +2607,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 else primitive_destination = direct_packet;
             }
             if (interpolants.end) {
-                nested_payload.end = pixel_cursor.end;
+                if (nested_target == &main.post_clear_surface) {
+                    if (config.drawn || config.pending || nested_payload.end ||
+                        !clear_config.completed(restart_end, direct_packet, pixel_cursor.end, direct_words))
+                        return event;
+                    restart_end = pixel_cursor.end;
+                } else nested_payload.end = pixel_cursor.end;
                 sample_copy.source = direct_packet;
                 interpolants = {};
             }
@@ -2814,12 +2823,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                              main.nested_surface, command_buffer, command_base, *staged_vertices))
                         throw std::runtime_error("invalid_vertex_configuration");
                 } else if (config_pair) {
-                    if (nested_target != &main.nested_surface && !main.nested_prim.empty() &&
-                        sp == main.nested_prim.front().rsp &&
-                        (!nested_profile().config_owner(sp, *nested_target, main.context_return, command_buffer,
-                            [&](uint64_t a) { return stack_word(engine, a); }) ||
-                         !valid_command_buffer(engine, command_buffer, command_base, restart_end, false,
-                                               pixel_cursor.table)))
+                    if (nested_target == &main.post_clear_surface && !main.nested_prim.empty() &&
+                        sp == main.nested_prim.front().rsp) {
+                        if (clear_config.end != restart_end || restart_end != pixel_cursor.end ||
+                            !nested_profile().clear_config_owner(sp, *nested_target, main.context_return,
+                                command_buffer, [&](uint64_t a) { return stack_word(engine, a); }) ||
+                            !valid_command_buffer(engine, command_buffer, command_base, restart_end, false,
+                                                  pixel_cursor.table) ||
+                            !clear_config.verify(engine, dst, add))
+                            throw std::runtime_error("changed_post_clear_config");
+                    } else if (nested_target != &main.nested_surface && !main.nested_prim.empty() &&
+                               sp == main.nested_prim.front().rsp &&
+                               (!nested_profile().config_owner(sp, *nested_target, main.context_return, command_buffer,
+                                   [&](uint64_t a) { return stack_word(engine, a); }) ||
+                                !valid_command_buffer(engine, command_buffer, command_base, restart_end, false,
+                                                      pixel_cursor.table)))
                         throw std::runtime_error("changed_nested_uc_restart");
                     if (!main.nested_prim.empty() && sp == main.nested_prim.front().rsp &&
                         (surface_pass || sp > UINT64_MAX - 0x140 ||
@@ -3223,6 +3241,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             if (call.service == Service::uc_indirect && direct_tail.tile && stream_cursor)
                 stream_cursor = pixel_cursor.end = restart_end;
+            if (call.service == Service::uc_add && clear_config.end) clear_config = {};
             if (call.service == Service::uc_add && stream_cursor) {
                 vertex_entry = config.table + (config.count - 1) * 8;
                 vertex_cursor = stream_cursor;

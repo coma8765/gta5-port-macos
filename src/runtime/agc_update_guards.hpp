@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/native_startup.hpp"
+#include <cstring>
 
 namespace ps5::runtime {
 
@@ -35,6 +36,36 @@ struct ClearStatePair {
     bool intact(cpu::Engine& engine, uint64_t table, uint64_t count) const {
         return count == 164 || (count == 165 && table && table <= UINT64_MAX - offset - 7 &&
                                 first.matches(engine, table + offset));
+    }
+};
+
+// Unlike a restarted UC list, the post-clear append follows the writer
+// directly. Preserve its payload and the exact UC slot until count publication.
+struct ClearConfig {
+    uint64_t end{}, destination{};
+    RegisterSnapshot<88> writer{};
+
+    bool completed(uint64_t start, uint64_t packet, uint64_t cursor, uint32_t words) {
+        if (end || !start || start != packet || words != 20 ||
+            start > UINT64_MAX - 88 || cursor != start + 88) return false;
+        end = cursor;
+        return true;
+    }
+
+    bool accepts(const PlatformCall& call, uint64_t frame, uint64_t pending) const {
+        return end && frame && frame <= UINT64_MAX - 0x177 && call.rsp == frame &&
+               call.source == frame + 0x170 && call.output == 1 && pending == (destination ? 1 : 0) &&
+               call.service == (destination ? Service::uc_add : Service::uc_copy);
+    }
+
+    bool verify(cpu::Engine& engine, uint64_t dst, bool add) {
+        if (!end || !dst || add != bool(destination)) return false;
+        if (add) return destination == dst && writer.matches(engine, end - 88);
+        if (!writer.pin(engine, end - 88)) return false;
+        constexpr uint64_t header = (12ull << 32) | 0xc0147600;
+        if (std::memcmp(writer.bytes.data(), &header, sizeof(header))) return false;
+        destination = dst;
+        return true;
     }
 };
 
