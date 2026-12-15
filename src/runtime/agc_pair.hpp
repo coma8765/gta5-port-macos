@@ -107,6 +107,23 @@ struct SamplerRestore {
     }
 };
 
+// The 0x24 sampler keeps its input in three stack slots. Unlike the
+// following viewport, it does not use a render target from the owner table.
+inline bool outer_sampler(uint64_t sp, uint64_t bias, uint64_t dcb, uint64_t owner,
+                          const PostDrawContext& state, auto word) {
+    if (!bias || bias > UINT64_MAX - 0x2d74c5c || !sp || sp > UINT64_MAX - 0x1ef ||
+        !dcb || !owner || state.sp != sp + 16 || state.selector != 0x24 ||
+        state.resume != bias + 0x262830 || !state.selected(owner, word)) return false;
+    const auto input = bias + 0x2d74c5c;
+    return word(sp + 0xa0) == dcb && word(sp + 0xa8) == input &&
+           word(sp + 0xb0) == state.state && word(sp + 0xb8) == input &&
+           word(sp + 0xc8) == sp + 0xf8 && word(sp + 0xd0) == bias + 0x35fa &&
+           word(sp + 0xd8) == sp + 0xf8 && word(sp + 0xe0) == input &&
+           word(sp + 0xe8) == owner && word(sp + 0xf8) == sp + 0x168 &&
+           word(sp + 0x100) == bias + 0x262848 && word(sp + 0x148) == owner &&
+           word(sp + 0x150) == owner && word(sp + 0x168) == sp + 0x1e8;
+}
+
 struct NestedContext {
     uint64_t sp{}, resume{}, state{};
     uint32_t selector{0x25};

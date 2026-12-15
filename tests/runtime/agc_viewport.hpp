@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_viewport.hpp"
+#include "runtime/agc_pair.hpp"
 #include "runtime/agc_compute_guard.hpp"
 #include "runtime/agc_event.hpp"
 #include "services/memory.hpp"
@@ -190,6 +191,49 @@ inline void test_surface_frame() {
     if (valid(old_return, other)) throw std::runtime_error("changed surface target");
 }
 
+inline void test_outer_sampler() {
+    using namespace ps5::runtime;
+    constexpr uint64_t bias = 0x400000, sp = 0x100008, dcb = 0x200000, owner = 0x300000;
+    constexpr uint64_t input = bias + 0x2d74c5c, target = 0x500000;
+    constexpr PostDrawContext state{sp + 16, bias + 0x262830, 0x600000, 0x24};
+    std::map<uint64_t, uint64_t> saved{
+        {sp + 0xa0, dcb}, {sp + 0xa8, input}, {sp + 0xb0, state.state}, {sp + 0xb8, input},
+        {sp + 0xc8, sp + 0xf8}, {sp + 0xd0, bias + 0x35fa}, {sp + 0xd8, sp + 0xf8},
+        {sp + 0xe0, input}, {sp + 0xe8, owner}, {sp + 0xf8, sp + 0x168},
+        {sp + 0x100, bias + 0x262848}, {sp + 0x148, owner}, {sp + 0x150, owner},
+        {sp + 0x168, sp + 0x1e8}, {owner + 0xdd0, state.state}};
+    auto word = [&](uint64_t address) { return saved.at(address); };
+    auto sampled = [&] { return outer_sampler(sp, bias, dcb, owner, state, word); };
+    if (!sampled() || outer_sampler(sp, UINT64_MAX, dcb, owner, state, word) ||
+        outer_sampler(UINT64_MAX - 15, bias, dcb, owner, state, word))
+        throw std::runtime_error("invalid outer sampler bounds");
+    for (auto& entry : saved) {
+        ++entry.second;
+        if (sampled()) throw std::runtime_error("changed outer sampler accepted");
+        --entry.second;
+    }
+    auto earlier = state;
+    earlier.resume = bias + 0x2623c8;
+    if (outer_sampler(sp, bias, dcb, owner, earlier, word))
+        throw std::runtime_error("earlier state accepted as outer sampler");
+    saved[sp + 0xa8] = saved[sp + 0xb8] = saved[sp + 0xe0] = target;
+    if (sampled()) throw std::runtime_error("target substituted for sampler input");
+
+    // The viewport then overwrites the same stack with the destination.
+    saved[sp + 0xe8] = dcb;
+    saved[sp + 0xf0] = saved[owner + 0x6c0] = target;
+    saved[sp + 0x100] = bias + 0x26285d;
+    auto viewport = [&] {
+        return valid_surface_frame(sp, dcb, bias + 0x26285d, {}, word, owner, target, 0x6c0);
+    };
+    if (!viewport() || sampled()) throw std::runtime_error("outer viewport caller confused");
+    for (auto key : {sp + 0xf0, sp + 0x100, sp + 0x148, sp + 0x150, sp + 0x168, owner + 0x6c0}) {
+        ++saved[key];
+        if (viewport()) throw std::runtime_error("changed outer viewport accepted");
+        --saved[key];
+    }
+}
+
 inline void test_dispatched_surface() {
     using namespace ps5;
     constexpr uint64_t dcb = 0x100000, base = 0x200000, top = base + 4 * 1024 * 1024;
@@ -339,6 +383,7 @@ inline void test_dispatched_surface() {
 }
 
 inline void test_agc_viewport() {
+    test_outer_sampler();
     test_dispatched_surface();
     test_surface_frame();
     test_viewport_pairs<10>();
