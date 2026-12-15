@@ -34,7 +34,7 @@ struct Session {
     Hud hud{stream};
     std::unique_ptr<Tone> tone;
     std::array<Slot, 2> slots;
-    uint64_t submitted{}, completed{}, nextDisplay{1};
+    uint64_t queued{}, submitted{}, completed{}, nextDisplay{1};
     bool paused{}, pressing{}, moved{}, action{}, released{};
 
     explicit Session(bool audio) {
@@ -189,13 +189,18 @@ int report(NSDictionary *fields, int code) {
 - (void)encode:(FrameId)key state:(SceneState)state {
     std::weak_ptr<BatchRenderer> producer = _session->slots[key.slot].renderer;
     __weak PS5Interactive *worker = self;
-    dispatch_async(_producer, ^{
+    auto queue = _producer;
+    dispatch_async(queue, ^{
         @autoreleasepool {
             auto renderer = producer.lock();
             if (!renderer) return;
             auto deliver = ^(id<MTLTexture> texture, double seconds, NSString *error) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [worker completed:key texture:texture gpuSeconds:seconds error:error];
+                // Metal can call back before submit returns. Publish admission
+                // first, including for a completion that arrives immediately.
+                dispatch_async(queue, ^{
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [worker completed:key texture:texture gpuSeconds:seconds error:error];
+                    });
                 });
             };
             try {
@@ -205,7 +210,12 @@ int report(NSDictionary *fields, int code) {
                         if (token != key.sequence) return deliver(nil, 0, @"wrong_render_token");
                         deliver(texture, seconds, error ? @"render_failed" : nil);
                     });
-                if (result) deliver(nil, 0, @"encode_failed");
+                if (result) return deliver(nil, 0, @"encode_failed");
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    auto owner = worker;
+                    if (!owner || !owner->_session || owner->_session->id != key.session) return;
+                    ++owner->_session->submitted;
+                });
             } catch (const ps5::gpu::Error& error) {
                 deliver(nil, 0, @(error.reason));
             } catch (const std::exception& error) {
@@ -229,7 +239,7 @@ int report(NSDictionary *fields, int code) {
 
 - (void)produce {
     auto& s = *_session;
-    auto sequence = s.submitted + 1;
+    auto sequence = s.queued + 1;
     auto& slot = s.slotFor(sequence);
     if (slot.phase != Phase::free) return;
     if (_probe) [self script:sequence];
@@ -238,7 +248,7 @@ int report(NSDictionary *fields, int code) {
     s.pressing = slot.state.action;
     slot.key = {s.id, sequence, slot.key.generation + 1, unsigned((sequence - 1) % s.slots.size())};
     slot.phase = Phase::encoding;
-    s.submitted = sequence;
+    s.queued = sequence;
     [self encode:slot.key state:slot.state];
 }
 
