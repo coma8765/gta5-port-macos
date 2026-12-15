@@ -5,6 +5,12 @@ target_include_directories(ps5_gpu PUBLIC include src)
 target_link_libraries(ps5_gpu PRIVATE ZLIB::ZLIB)
 
 if(BUILD_TESTING)
+    add_executable(gpu_procedural_test tests/gpu/procedural.cpp)
+    target_link_libraries(gpu_procedural_test PRIVATE ps5_gpu)
+    add_test(NAME gpu.procedural COMMAND gpu_procedural_test)
+endif()
+
+if(BUILD_TESTING)
     add_executable(gpu_metal_slots_test tests/gpu/metal_slots.cpp)
     target_link_libraries(gpu_metal_slots_test PRIVATE ps5_gpu)
     add_test(NAME gpu.metal.slots COMMAND gpu_metal_slots_test)
