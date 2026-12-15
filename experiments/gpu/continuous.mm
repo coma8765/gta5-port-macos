@@ -41,13 +41,13 @@ ps5::gpu::SubmissionCapture alternate() {
 // Expected counts describe one full frame on one slot. Distinguish
 // distinct programs and allocations from invocations within the frame.
 struct Workload {
-    bool mixed;
+    std::string_view name;
+    ps5::gpu::SubmissionCapture (*generate)(bool);
     std::array<uint32_t,2> rgba;
     std::size_t draws, dispatches, textures, buffers, translations, render_pipelines;
 
     ps5::gpu::SubmissionCapture capture(bool second) const {
-        auto c = mixed ? mixed_sequence::fixture(second)
-                       : (second ? alternate() : observed_fixture());
+        auto c = generate(second);
         check(c.origin == ps5::gpu::Origin::generated, "unexpected capture origin");
         return c;
     }
@@ -68,9 +68,15 @@ struct Workload {
     }
 };
 
-constexpr Workload control{false, {red,green}, 3,4,4,4,2,3};
+constexpr Workload control{"", [](bool second) { return second ? alternate() : observed_fixture(); },
+                           {red,green}, 3,4,4,4,2,3};
 // Opaque procedural samples (50,60,70) and (5,25,90) add to (10,20,30).
-constexpr Workload mixed_frames{true, {0xff64503c,0xff782d0f}, 18,18,11,15,6,6};
+constexpr Workload mixed_frames{"mixed", [](bool second) { return mixed_sequence::fixture(second); },
+                                {0xff64503c,0xff782d0f}, 18,18,11,15,6,6};
+// Draw 19 adds (34,67,134) or (134,67,34). The trailing clear has
+// its own buffer and must leave this RGBA8 attachment unchanged.
+constexpr Workload mixed_color{"mixed_color", mixed_sequence::color_frame,
+                               {0xffea935e,0xff9a7095}, 19,19,11,16,7,7};
 
 uint64_t footprint() {
     task_vm_info_data_t info{};
@@ -249,8 +255,8 @@ class Run : public std::enable_shared_from_this<Run> {
                   << " render_hits=" << c.render_hits << " compute_hits=" << c.compute_hits
                   << " retained_bytes=" << c.retained_bytes << " initial_phys_footprint=" << initial_bytes
                   << " sampled_peak_phys_footprint=" << peak_bytes;
-        if (workload.mixed)
-            std::cout << " workload=mixed draws_per_frame=" << workload.draws
+        if (!workload.name.empty())
+            std::cout << " workload=" << workload.name << " draws_per_frame=" << workload.draws
                       << " dispatches_per_frame=" << workload.dispatches
                       << " checked_pixels=" << checked_pixels;
         std::cout << '\n';
@@ -293,24 +299,26 @@ public:
 
 int main(int argc, char** argv) try {
     std::size_t slots = 0;
-    bool verify = false, mixed = false;
+    bool verify = false;
+    const Workload* selected = &control;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--verify" && !verify) verify = true;
-        else if (arg == "--mixed" && !mixed) mixed = true;
+        else if (arg == "--mixed" && selected == &control) selected = &mixed_frames;
+        else if (arg == "--mixed-color" && selected == &control) selected = &mixed_color;
         else if (arg == "--slots" && !slots && i + 1 < argc) {
             const std::string_view value(argv[++i]);
             if (value == "1" || value == "2" || value == "3") slots = value[0] - '0';
             else return 2;
         } else {
-            std::cerr << "usage: gpu_continuous [--slots 1|2|3] [--verify] [--mixed]\n";
+            std::cerr << "usage: gpu_continuous [--slots 1|2|3] [--verify] [--mixed|--mixed-color]\n";
             return 2;
         }
     }
     @autoreleasepool {
         auto device = MTLCreateSystemDefaultDevice();
         if (!device) return 77;
-        std::make_shared<Run>(device, slots ? slots : 2, verify, mixed ? mixed_frames : control)->run();
+        std::make_shared<Run>(device, slots ? slots : 2, verify, *selected)->run();
     }
 } catch (const ps5::gpu::Error& e) {
     std::cerr << e.reason << '\n';

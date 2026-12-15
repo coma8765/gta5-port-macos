@@ -53,6 +53,57 @@ void dependencies(const SubmissionCapture& c, const ObservedBatch& batch) {
           "wrong additive attachment history");
 }
 
+void trailing_clear() {
+    using namespace mixed_sequence;
+    const auto prefix = fixture(false,19);
+    auto c = decode_submission(encode_submission(color_frame(false)));
+    check(c.commands.words.size() > prefix.commands.words.size() &&
+          std::equal(prefix.commands.words.begin(),prefix.commands.words.end(),c.commands.words.begin()),
+          "changed 19-draw prefix");
+    const FillBatch fills(c,FillScope::all);
+    check(fills.dispatches() == 19 && fills.destinations() == 16, "missing final dispatch");
+    const auto step = fills.step(18);
+    check(step.prior_draws == 19 && step.slot == 15 && step.extent.address == image(trailing) &&
+          step.extent.records == 24576 && step.extent.size == 24576*16 &&
+          step.expected == std::array<Word,4>{}, "wrong trailing clear");
+    std::vector<Snapshot> memory;
+    for (const auto& r : c.resources) memory.push_back({r.address,r.bytes});
+    const auto frame = CommandReducer{}.reduce_frame({c.commands.words,memory},c.commands.address);
+    check(frame.events.size() >= 2, "incomplete trailing sequence");
+    const auto& barrier = std::get<SyncEvent>(frame.events[frame.events.size()-2]);
+    const auto& dispatch = std::get<CommandEvent>(frame.events.back());
+    check(barrier.kind == SyncOp::acquire_global && barrier.offset >= prefix.commands.words.size() &&
+          dispatch.kind == CommandKind::dispatch && dispatch.offset == step.offset &&
+          dispatch.offset > barrier.offset, "missing final acquire");
+    const ObservedBatch batch(c);
+    dependencies(c,batch);
+    check(batch.image_count() == 11, "compute-only destination became a texture");
+
+    auto reject = [](const SubmissionCapture& bad, std::string_view reason) {
+        try {
+            ObservedBatch accepted(bad);
+        } catch (const Error& e) {
+            if (e.reason != reason || e.draw_index != 19 || e.offset != bad.commands.words.size()-5)
+                throw;
+            return;
+        }
+        throw std::runtime_error("accepted unsafe trailing overwrite");
+    };
+    // A nominally new ID inside the large grid would partially overwrite
+    // that allocation even with a complete barrier.
+    auto overlap = prefix;
+    acquire(overlap);
+    clear(overlap,grid+1,0);
+    reject(overlap,"partial_fill_alias");
+    // Independent writes need no release, so force a genuine hazard by
+    // reusing the most recent draw's source or destination without one.
+    for (auto slot : {layer,output}) {
+        auto hazard = prefix;
+        clear(hazard,slot,0);
+        reject(hazard,"missing_batch_release");
+    }
+}
+
 int frames(bool first) {
     BatchRenderer renderer;
     std::vector<uint8_t> out;
@@ -112,6 +163,7 @@ int frames(bool first) {
 
 int main() try {
     check(mixed_sequence::fixture() == mixed_sequence::fixture(false,18),"default prefix changed");
+    trailing_clear();
     if (int rc = frames(false)) return rc;
     return frames(true);
 } catch (const Error& e) {

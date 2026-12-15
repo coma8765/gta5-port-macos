@@ -191,4 +191,15 @@ inline SubmissionCapture fixture(bool alternate = false, size_t draws = 18) {
     draw(c, 19, color_shader, layer, output);
     return c;
 }
+
+// Keep fixture(...,19) ending exactly at the draw. Continuous replay
+// additionally executes a full, independent compute overwrite. The grid
+// at slot 14 occupies 60 tiles (3.75 MiB) across four 1 MiB address slots.
+constexpr Word trailing = grid + 4;
+inline SubmissionCapture color_frame(bool alternate) {
+    auto c = fixture(alternate,19);
+    acquire(c);
+    clear(c, trailing, 0);
+    return c;
+}
 }
