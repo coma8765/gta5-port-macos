@@ -295,7 +295,9 @@ struct BatchRenderer::Resources {
             [encoder setFragmentBytes:d.modulation.data() length:2*sizeof(float) atIndex:0];
             [encoder setFragmentBytes:&d.modulation[2] length:sizeof(float) atIndex:1];
         }
-        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:r.vertex_count];
+        const auto primitive = r.topology == PrimitiveTopology::line_list
+            ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle;
+        [encoder drawPrimitives:primitive vertexStart:0 vertexCount:r.vertex_count];
         [encoder endEncoding];
         return 0;
     }
