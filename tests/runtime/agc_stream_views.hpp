@@ -177,4 +177,37 @@ inline void test_stream_views() {
         if (check_next(true, true)) throw std::runtime_error("changed stream range accepted");
         engine->write(address, before);
     }
+
+    // The outer writer replaces a cloned static descriptor with the
+    // same stream views, but has no intervening target wrapper.
+    runtime::DirectTail outer{sp - 0x70};
+    outer.outer = true;
+    auto outer_site = site;
+    outer_site.output = r.rdi = base + 0x3fa200;
+    put(dcb + 24, r.rdi);
+    engine->write(r.rdi, original);
+    put(sp + 0x30, bias + 0x1a242);
+    put(sp + 0x48, dcb);
+    auto outer_views = [&] {
+        return runtime::valid_stream_views(*engine, r, outer_site, upload, dcb, base,
+                                           base + 128, bias, owner, original, true, &outer);
+    };
+    if (outer_views()) throw std::runtime_error("nested frame accepted by outer view");
+    put(sp + 0x68, sp + 0xd8);
+    put(sp + 0x70, bias + 0x262935);
+    put(sp + 0xb8, owner);
+    put(sp + 0xc0, owner);
+    put(sp + 0xd8, sp + 0x158);
+    put(sp + 0xe0, bias + 0x263b32);
+    if (!outer_views() || valid() || following()) throw std::runtime_error("outer view profile");
+    for (auto address : {sp + 0x68, sp + 0x70, sp + 0xb8, sp + 0xc0, sp + 0xd8,
+                         sp + 0xe0, dcb + 24, r.rsi, r.rsi + 16, r.rdi + 31}) {
+        std::array<uint8_t, 1> before{};
+        engine->read(address, before);
+        engine->write(address, std::array{uint8_t(before[0] ^ 1)});
+        if (outer_views()) throw std::runtime_error("changed outer stream views accepted");
+        engine->write(address, before);
+    }
+    outer.writer += 8;
+    if (outer_views()) throw std::runtime_error("unrelated writer installed outer views");
 }

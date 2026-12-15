@@ -2,6 +2,7 @@
 #include "runtime/agc_compute_guard.hpp"
 #include "runtime/native_startup.hpp"
 #include "runtime/agc_topology.hpp"
+#include "runtime/agc_pixel_frame.hpp"
 
 namespace ps5::runtime {
 inline bool valid_vertex_copy(cpu::Engine& engine, const cpu::Registers& r, const PlatformCall& site,
@@ -84,18 +85,22 @@ struct DirectTail {
     const NestedSurface* nested{};
     uint32_t selector{0x17};
 
+    // The outer update keeps the existing CX page. Its list restarts
+    // after the 35 previous pairs and the 62 pairs from the sampled pass.
+    bool outer{};
     bool adjacent() const { return nested && selector == 0x18; }
     uint64_t source_slot() const {
+        if (outer) return slot - 4096 - 1024;
         if (adjacent()) return slot - 4096 - 512;
         return nested ? slot : previous;
     }
-    uint64_t register_page() const { return nested ? slot - 4096 : page; }
-    uint64_t register_table() const { return register_page() + (adjacent() ? 35 * 8 : 0); }
-    uint64_t destination_slot() const { return source_slot() - (adjacent() ? 512 : 4096 + 512); }
+    uint64_t register_page() const { return (nested || outer) ? slot - 4096 : page; }
+    uint64_t register_table() const { return register_page() + (outer ? 97 * 8 : adjacent() ? 35 * 8 : 0); }
+    uint64_t destination_slot() const { return source_slot() - (outer || adjacent() ? 512 : 4096 + 512); }
 
     bool owner_matches(cpu::Engine& engine, uint64_t dcb, uint64_t bias, uint64_t owner,
                        DirectReturn caller) const {
-        if (writer <= 0x110) return false;
+        if (outer || writer <= 0x110) return false;
         if (nested) return (selector == 0x17 || selector == 0x18) && nested->storage == owner &&
             valid_target_topology(engine, writer - 0x110, dcb, bias, *nested, selector, caller);
         return valid_direct_topology(engine, writer - 0x110, dcb, bias, owner, caller);
@@ -143,7 +148,8 @@ struct DirectTail {
             args.rbp != args.rsp + 0x28 || !cursor || args.rdx != 512 ||
             !valid_command_buffer(engine, dcb, base, cursor, true, base + destination_slot()) ||
             args.rsi != base + source_slot() || args.rdi != base + destination_slot() ||
-            !owner_matches(engine, dcb, bias, owner, DirectReturn::views)) return false;
+            (outer ? (nested || !valid_outer_writer(engine, writer, dcb, bias, owner, true))
+                   : !owner_matches(engine, dcb, bias, owner, DirectReturn::views))) return false;
         std::array<uint8_t, 16> frame{};
         VertexDescriptors live{};
         return engine.memory().read(args.rbp, frame) == cpu::CopyResult::ok &&
@@ -183,14 +189,14 @@ inline bool valid_tail_copy(cpu::Engine& engine, const cpu::Registers& r, uint64
 inline bool valid_stream_views(cpu::Engine& engine, const cpu::Registers& r, const PlatformCall& site,
                                const PlatformCall& upload, uint64_t dcb, uint64_t base, uint64_t cursor,
                                uint64_t bias, uint64_t owner, const VertexDescriptors& previous,
-                               bool following = false) {
+                               bool following = false, const DirectTail* outer = nullptr) {
     constexpr uint64_t capacity = 300 * 0x2000, mapping = 38 * 65536;
     const auto sp = r.rsp, stream = upload.output;
     if (!sp || sp > UINT64_MAX - 0x188 || sp != site.rsp || r.rbp != sp + 0x28 ||
         !bias || bias > UINT64_MAX - 0x263b32 || !owner || !cursor || dcb < 68 ||
         !stream || stream > (1ull << 48) - mapping || !upload.options || upload.length != mapping ||
         !engine.gpu_readable(stream, mapping) || !valid_command_buffer(engine, dcb, base, cursor, true) ||
-        site.options != stream || r.rdi != site.output || r.rdi != base + (following ? 0x3fca00 : 0x3fcc00) ||
+        site.options != stream || r.rdi != site.output || r.rdi != base + (outer ? outer->destination_slot() : following ? 0x3fca00 : 0x3fcc00) ||
         r.rsi != site.source || r.rsi != dcb - 68 || r.rdx != site.length || r.rdx != 32) return false;
 
     auto word = [&](uint64_t address) {
@@ -201,12 +207,19 @@ inline bool valid_stream_views(cpu::Engine& engine, const cpu::Registers& r, con
     VertexDescriptors cloned{};
     if (word(dcb + 24) != r.rdi || word(upload.options) != stream ||
         word(sp + 0x28) != sp + 0x68 || word(sp + 0x30) != bias + 0x1a242 ||
-        word(sp + 0x40) != (following ? bias + 0x1c839 : dcb) || word(sp + 0x48) != dcb ||
-        word(sp + 0x68) != sp + 0x98 || word(sp + 0x70) != bias + 0x261d56 ||
-        word(sp + 0x98) != sp + 0x108 || word(sp + 0xa0) != bias + (following ? 0x2623d6 : 0x26236f) ||
-        word(sp + 0xe8) != owner || word(sp + 0xf0) != owner ||
-        word(sp + 0x108) != sp + 0x188 || word(sp + 0x110) != bias + 0x263b32 ||
-        engine.memory().read(r.rdi, cloned) != cpu::CopyResult::ok || cloned != previous) return false;
+        word(sp + 0x48) != dcb || engine.memory().read(r.rdi, cloned) != cpu::CopyResult::ok ||
+        cloned != previous) return false;
+    if (outer) {
+        if (!outer->outer || outer->nested || !outer->writer || !following || sp < 0x70 ||
+            outer->writer != sp - 0x70 || word(sp + 0x68) != sp + 0xd8 ||
+            word(sp + 0x70) != bias + 0x262935 || word(sp + 0xb8) != owner ||
+            word(sp + 0xc0) != owner || word(sp + 0xd8) != sp + 0x158 ||
+            word(sp + 0xe0) != bias + 0x263b32) return false;
+    } else if (word(sp + 0x40) != (following ? bias + 0x1c839 : dcb) ||
+               word(sp + 0x68) != sp + 0x98 || word(sp + 0x70) != bias + 0x261d56 ||
+               word(sp + 0x98) != sp + 0x108 || word(sp + 0xa0) != bias + (following ? 0x2623d6 : 0x26236f) ||
+               word(sp + 0xe8) != owner || word(sp + 0xf0) != owner ||
+               word(sp + 0x108) != sp + 0x188 || word(sp + 0x110) != bias + 0x263b32) return false;
     // Capacity excludes the final 32 KiB of alignment padding. This is
     // independent of how many vertices the guest will actually draw.
     for (uint64_t offset : {0, 16})
