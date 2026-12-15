@@ -9,6 +9,10 @@
 - (void)run:(NSString *)executable arguments:(NSArray<NSString *> *)arguments
    keyboard:(std::shared_ptr<ps5::macos::GuestKeyboard>)keyboard
  completion:(void (^)(NSDictionary *report, NSString *error, BOOL stopRequested))completion;
+// Suspending a worker does not extend any wall-clock deadline.
+@property(nonatomic, readonly, getter=isPaused) BOOL paused;
+- (BOOL)pause;
+- (BOOL)resume;
 - (void)stop;
 @end
 

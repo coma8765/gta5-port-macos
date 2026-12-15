@@ -38,7 +38,7 @@ struct ReplaySession {
     PS5GuestInputView *_input;
     NSTextField *_path, *_status, *_caption, *_scope;
     NSTextView *_details;
-    NSButton *_open, *_inspect, *_check, *_prepare, *_launch, *_stop, *_draw;
+    NSButton *_open, *_inspect, *_check, *_prepare, *_launch, *_pause, *_stop, *_draw;
     NSPopUpButton *_mode, *_sample;
     PS5Runner *_runner;
     NSURL *_source;
@@ -102,6 +102,8 @@ struct ReplaySession {
     [_mode addItemWithTitle:@"Live startup unavailable"];
     _scope.stringValue = @"Requires CPU support and tests.";
 #endif
+    _pause = button(@"Pause", @selector(togglePause:));
+    _pause.toolTip = @"Suspend the launch worker. Wall-clock deadlines continue while paused.";
     _stop = button(@"Stop", @selector(stop:));
     _status = heading(@"Ready");
     [_status.widthAnchor constraintLessThanOrEqualToConstant:322].active = YES;
@@ -123,7 +125,7 @@ struct ReplaySession {
 #endif
     NSStackView *panel = [NSStackView stackViewWithViews:@[
         heading(@"Local source"), row(@[_open, _path]), row(@[_inspect, _check, _prepare]),
-        heading(@"Bounded startup"), _mode, _scope, row(@[_launch, _stop]), _status, scroll,
+        heading(@"Bounded startup"), _mode, _scope, row(@[_launch, _pause, _stop]), _status, scroll,
         heading(@"Metal samples"), row(@[_sample, _draw])]];
     panel.orientation = NSUserInterfaceLayoutOrientationVertical;
     panel.alignment = NSLayoutAttributeLeading;
@@ -357,6 +359,8 @@ struct ReplaySession {
 #else
     _prepare.enabled = _launch.enabled = _mode.enabled = NO;
 #endif
+    _pause.enabled = NO;
+    _pause.title = @"Pause";
     _stop.enabled = busy;
     if (!busy && _quitting) [NSApp replyToApplicationShouldTerminate:YES];
 }
@@ -465,6 +469,12 @@ struct ReplaySession {
     _launch.toolTip = @(mode.launch);
 }
 
+- (void)showInput {
+    _input.hidden = NO;
+    [_window makeFirstResponder:_input];
+    _caption.stringValue = @"No frame submitted · Click above for input · WASD, arrows, Space, Return";
+}
+
 - (void)run:(NSButton *)sender {
     if (_busy || !_source) return;
     NSString *worker = @STATIC_RUNNER;
@@ -496,14 +506,13 @@ struct ReplaySession {
     }];
     std::shared_ptr<ps5::macos::GuestKeyboard> keyboard;
     if (sender == _launch && [args.lastObject isEqual:@"--execute-launch"]) {
-        _input.hidden = NO;
-        [_window makeFirstResponder:_input];
+        [self showInput];
         keyboard = _input.keyboard;
-        _caption.stringValue = @"No frame submitted · Click above for input · WASD, arrows, Space, Return";
     }
+    _pause.enabled = sender == _launch;
     [_runner run:worker arguments:args keyboard:keyboard completion:^(NSDictionary *report, NSString *error, BOOL stopRequested) {
         [timer invalidate];
-        if (!self->_input.hidden) {
+        if (keyboard) {
             self->_input.hidden = YES;
             self->_caption.stringValue = @"No frame submitted";
         }
@@ -516,18 +525,37 @@ struct ReplaySession {
     }];
 }
 
+- (void)togglePause:(id)sender {
+    if (!_pause.enabled) return;
+    BOOL resuming = _runner.paused;
+    if (!(resuming ? [_runner resume] : [_runner pause])) {
+        _status.stringValue = resuming ? @"Could not resume worker" : @"Could not pause worker";
+        return;
+    }
+    _pause.title = resuming ? @"Pause" : @"Resume";
+    _status.stringValue = resuming ? @"Launch worker running…" : @"Paused · Deadlines still apply";
+    if ([_launch.toolTip isEqual:@"--execute-launch"]) {
+        if (resuming) [self showInput];
+        else {
+            _input.hidden = YES;
+            _caption.stringValue = @"No frame submitted · Input paused";
+        }
+    }
+}
+
 - (void)stop:(id)sender {
     if (!_stop.enabled) return;
     _stop.enabled = NO;
+    _pause.enabled = NO;
+    _input.hidden = YES;
+    _caption.stringValue = @"No frame submitted";
     _status.stringValue = @"Stopping…";
     [_runner stop];
 }
 
-- (void)windowWillClose:(NSNotification *)notification {
-    if (!_activeSample) {
-        [self stop:nil];
-        return;
-    }
+- (void)cancelDisplay {
+    // Invalidate both the worker token and the pending viewport callback.
+    // Neither can publish into a new session after the window reopens.
     _activeSample = nil;
     _replay.reset();
     _captureURL = nil;
@@ -538,7 +566,13 @@ struct ReplaySession {
     [self setBusy:NO];
 }
 
+- (void)windowWillClose:(NSNotification *)notification {
+    if (_activeSample) [self cancelDisplay];
+    else [self stop:nil];
+}
+
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    if (_activeSample) [self cancelDisplay];
     if (!_busy) return NSTerminateNow;
     _quitting = YES;
     [self stop:nil];

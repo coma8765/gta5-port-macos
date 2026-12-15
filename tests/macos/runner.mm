@@ -1,6 +1,7 @@
 #import "Runner.h"
 #include "StartupModes.hpp"
 #include "macos/pad_channel.hpp"
+#include <fcntl.h>
 #include <thread>
 #include <spawn.h>
 #include <string_view>
@@ -27,13 +28,55 @@ static int qualify(bool withReport) {
     return 0;
 }
 
+// A separate rendezvous file lets both sides stop polling the Pad while
+// AppKit suspends the worker, resumes it and delivers an entire new tap.
+static bool awaitMarker(int fd, char expected) {
+    using namespace std::chrono;
+    auto end = steady_clock::now() + seconds(3);
+    do {
+        char marker{};
+        if (pread(fd, &marker, 1, 0) == 1 && marker == expected) return true;
+        std::this_thread::yield();
+    } while (steady_clock::now() < end);
+    return false;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && std::string_view(argv[1]) == "held" && std::string_view(argv[3]) == "--pad-stdin") {
+        auto sample = ps5::macos::pad_source(STDIN_FILENO);
+        if (!sample) return 1;
+        using namespace std::chrono;
+        auto end = steady_clock::now() + seconds(3);
+        while (sample().buttons != 0x4000) {
+            if (steady_clock::now() >= end) return 1;
+            std::this_thread::yield();
+        }
+        int fd = open(argv[2], O_RDWR);
+        if (fd < 0 || pwrite(fd, "H", 1, 0) != 1 || !awaitMarker(fd, 'T')) return 1;
+        close(fd);
+        auto released = sample().buttons;
+        auto pressed = sample().buttons;
+        auto lifted = sample().buttons;
+        printf(R"({"buttons":[%u,%u,%u]})", released, pressed, lifted);
+        return 0;
+    }
     // Run a second process through the real NSTask transport. A launch
     // starts with a fresh channel even if its predecessor held a key.
     if (argc == 3 && std::string_view(argv[2]) == "--pad-stdin") {
         auto sample = ps5::macos::pad_source(STDIN_FILENO);
         if (!sample) return 1;
-        if (std::string_view(argv[1]) == "tap") {
+        if (std::string_view(argv[1]) == "resume") {
+            // Return is sent after resume. A may have been seen before pause,
+            // but Space during pause must never reach this worker.
+            using namespace std::chrono;
+            auto end = steady_clock::now() + seconds(3);
+            for (;;) {
+                auto state = sample();
+                if (state.buttons == 8 && state.left_x == 128) break;
+                if (state.buttons || steady_clock::now() > end) return 1;
+                std::this_thread::sleep_for(milliseconds(1));
+            }
+        } else if (std::string_view(argv[1]) == "tap") {
             using namespace std::chrono;
             auto end = steady_clock::now() + seconds(2);
             uint64_t last = 0;
@@ -204,6 +247,58 @@ int main(int argc, char **argv) {
         };
 
         auto keyboard = std::make_shared<ps5::macos::GuestKeyboard>();
+        if (runner.paused || [runner pause] || [runner resume]) return 1;
+        char path[] = "/tmp/ps5-runner-XXXXXX";
+        int fd = mkstemp(path);
+        if (fd < 0) return 1;
+        [runner run:@(argv[0]) arguments:@[@"held", @(path)] keyboard:keyboard completion:complete];
+        keyboard->key(49, true);
+        bool ready = awaitMarker(fd, 'H');
+        unlink(path);
+        bool resumed = ready && [runner pause] && [runner resume];
+        keyboard->key(49, true);
+        keyboard->key(49, false);
+        bool tapped = resumed && pwrite(fd, "T", 1, 0) == 1;
+        close(fd);
+        if (!tapped) [runner stop];
+        wait();
+        if (!tapped || error || stopped || ![report[@"buttons"] isEqual:@[@0, @0x4000, @0]]) {
+            fprintf(stderr, "expected release before fresh Cross tap, got %s\n", report.description.UTF8String ?: "no report");
+            return 1;
+        }
+
+        [runner run:@(argv[0]) arguments:@[@"resume"] keyboard:keyboard completion:complete];
+        keyboard->key(0, true);
+        if (![runner pause] || !runner.paused || [runner pause] || keyboard->sample(0).left_x != 128) {
+            fprintf(stderr, "pause failed to suspend the worker and release input\n");
+            [runner stop];
+            wait();
+            return 1;
+        }
+        keyboard->key(49, true);
+        if (![runner resume] || runner.paused || [runner resume] || keyboard->sample(0).buttons) return 1;
+        keyboard->key(36, true);
+        wait();
+        if (error || stopped || ![report[@"pad"] isEqual:@"pass"] || runner.paused) return 1;
+
+        [runner run:@(argv[0]) arguments:@[@"resume"] keyboard:keyboard completion:complete];
+        if (![runner pause]) return 1;
+        [runner stop];
+        [runner stop];
+        if ([runner resume] || [runner pause] || runner.paused) return 1;
+        // The previous slot must stay occupied through child exit and delivery.
+        __block BOOL rejected = NO;
+        [runner run:@(argv[0]) arguments:@[@"restart"] keyboard:keyboard
+            completion:^(NSDictionary *result, NSString *reason, BOOL cancelled) {
+                if (result || cancelled || ![reason isEqual:@"busy"]) abort();
+                rejected = YES;
+            }];
+        wait();
+        NSDate *end = [NSDate dateWithTimeIntervalSinceNow:2];
+        while (!rejected && end.timeIntervalSinceNow > 0)
+            [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode beforeDate:end];
+        if (!rejected || !stopped || report || ![error isEqual:@"cancelled"]) return 1;
+
         [runner run:@(argv[0]) arguments:@[@"tap"] keyboard:keyboard completion:complete];
         keyboard->key(0, true);
         keyboard->key(126, true);
@@ -268,10 +363,13 @@ int main(int argc, char **argv) {
         for (NSString *mode in @[@"qualify", @"report"]) {
             [runner run:@(argv[0]) arguments:@[mode] completion:complete];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                // A suspended qualification process must still receive the
+                // interruption and preserve its diagnostic after child exit.
+                if ([mode isEqual:@"report"] && ![runner pause]) abort();
                 [runner stop];
             });
             wait();
-            if (!stopped) return 1;
+            if (!stopped || runner.paused) return 1;
             if ([mode isEqual:@"qualify"]) {
                 if (![error isEqual:@"cancelled"] || report) return 1;
             } else {
