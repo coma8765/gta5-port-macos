@@ -21,12 +21,32 @@ inline bool valid_primitive_frame(cpu::Engine& engine, uint64_t sp, uint64_t bia
            matches(0x178, 0x1f8, 0x263b32);
 }
 
+// This writer follows the ten-pair viewport. It returns directly to
+// the outer update, skipping the nested target preparation frame.
+inline bool valid_outer_writer(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t bias,
+                               uint64_t owner) {
+    if (!sp || sp > UINT64_MAX - 0x1cf || !dcb || !owner || !bias ||
+        bias > UINT64_MAX - 0x263b32) return false;
+    std::array<uint64_t, 30> frame{};
+    std::array<uint8_t, sizeof(frame)> bytes{};
+    if (engine.memory().read(sp + 0x68, bytes) != cpu::CopyResult::ok) return false;
+    frame = std::bit_cast<decltype(frame)>(bytes);
+    auto saved = [&](unsigned offset) { return frame[(offset - 0x68) / 8]; };
+    return saved(0x68) == sp + 0x98 && saved(0x70) == bias + 0x24edd &&
+           saved(0x98) == sp + 0xd8 && saved(0xa0) == bias + 0x1a242 &&
+           saved(0xb8) == dcb && saved(0xd8) == sp + 0x148 &&
+           saved(0xe0) == bias + 0x262935 && saved(0x128) == owner &&
+           saved(0x130) == owner && saved(0x148) == sp + 0x1c8 &&
+           saved(0x150) == bias + 0x263b32;
+}
+
 // The source and destination are both produced by checked SH writers.
 // Recheck their live headers and the published payload slot after lookup.
 inline bool valid_primitive_copy(cpu::Engine& engine, const cpu::Registers& r, uint64_t bias,
                                  uint64_t owner, uint64_t dcb, uint64_t first, uint64_t packet,
                                  bool following = false, bool direct = false,
-                                 const NestedSurface* nested = nullptr, uint32_t selector = 0x17) {
+                                 const NestedSurface* nested = nullptr, uint32_t selector = 0x17,
+                                 bool outer = false) {
     constexpr uint64_t header = (uint64_t{0x8c} << 32) | 0xc00c7600;
     auto matches = [&](uint64_t address, uint64_t value) {
         std::array<uint8_t, 8> bytes{};
@@ -36,7 +56,10 @@ inline bool valid_primitive_copy(cpu::Engine& engine, const cpu::Registers& r, u
     if (!dcb || dcb > UINT64_MAX - 23 || !owner || !first || first >= packet ||
         packet - first < 56 || packet > UINT64_MAX - 56 || ((first | packet) & 3) ||
         r.rsp < 32) return false;
-    if (nested) {
+    if (outer) {
+        if (!direct || nested || !valid_outer_writer(engine, r.rsp - 32, dcb, bias, owner))
+            return false;
+    } else if (nested) {
         if (!direct || owner != nested->storage ||
             !valid_nested_writer(engine, r.rsp - 32, dcb, bias, *nested, selector)) return false;
     } else if (direct) {

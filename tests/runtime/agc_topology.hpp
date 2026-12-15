@@ -597,4 +597,63 @@ inline void test_agc_topology() {
         if (sampled_copy()) throw std::runtime_error("stale sampled primitive owner");
         engine->write(writer + offset, byte);
     }
+
+    // The viewport writer takes the short path back to the update.
+    // A nested frame cannot authorize it, even with a valid packet pair.
+    auto outer_frame = [&] {
+        return runtime::valid_outer_writer(*engine, writer, dcb, bias, state);
+    };
+    auto outer_copy = [&] {
+        return runtime::valid_primitive_copy(*engine, copy, bias, state, dcb, first, packet,
+                                             true, true, nullptr, 0x17, true);
+    };
+    if (outer_frame() || outer_copy()) throw std::runtime_error("nested writer used as outer");
+    store(writer + 0x98, writer + 0xd8);
+    store(writer + 0xa0, bias + 0x1a242);
+    store(writer + 0xb8, dcb);
+    store(writer + 0xd8, writer + 0x148);
+    store(writer + 0xe0, bias + 0x262935);
+    store(writer + 0x128, state);
+    store(writer + 0x130, state);
+    store(writer + 0x148, writer + 0x1c8);
+    store(writer + 0x150, bias + 0x263b32);
+    if (!outer_frame() || !outer_copy() || sampled_copy() || nested_copy() || clone())
+        throw std::runtime_error("outer writer return confused with nested path");
+    for (auto offset : {0x68, 0x70, 0x98, 0xa0, 0xb8, 0xd8, 0xe0, 0x128, 0x130, 0x148, 0x150}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(writer + offset, byte);
+        store(writer + offset, uint8_t(byte[0] ^ 1));
+        if (outer_frame() || outer_copy()) throw std::runtime_error("changed outer writer frame");
+        engine->write(writer + offset, byte);
+    }
+    if (runtime::valid_outer_writer(*engine, 0, dcb, bias, state) ||
+        runtime::valid_outer_writer(*engine, UINT64_MAX - 0x1c8, dcb, bias, state) ||
+        runtime::valid_outer_writer(*engine, writer, dcb, UINT64_MAX, state) ||
+        runtime::valid_outer_writer(*engine, writer, dcb + 8, bias, state) ||
+        runtime::valid_outer_writer(*engine, writer, dcb, bias, state + 8) ||
+        runtime::valid_primitive_copy(*engine, copy, bias, state, dcb, first, packet,
+                                      true, false, nullptr, 0x17, true) ||
+        runtime::valid_primitive_copy(*engine, copy, bias, state, dcb, first, packet,
+                                      true, true, &sampled_pass, 0x18, true))
+        throw std::runtime_error("invalid outer primitive profile");
+    for (auto address : {first, packet, dcb + 16, copy.rsp + 8, copy.rsp + 16}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        store(address, uint8_t(byte[0] ^ 1));
+        if (outer_copy()) throw std::runtime_error("changed outer primitive packet");
+        engine->write(address, byte);
+    }
+    copy.rsi += 4;
+    if (outer_copy()) throw std::runtime_error("shifted outer primitive source");
+    copy.rsi -= 4;
+    copy.rdi -= 4;
+    if (outer_copy()) throw std::runtime_error("shifted outer primitive destination");
+    copy.rdi += 4;
+    copy.rbp += 8;
+    if (outer_copy()) throw std::runtime_error("shifted outer primitive caller");
+    copy.rbp -= 8;
+    copy.rdx = 44;
+    if (outer_copy()) throw std::runtime_error("short outer primitive copy");
+    copy.rdx = 48;
+    if (!outer_copy()) throw std::runtime_error("restored outer primitive copy rejected");
 }
