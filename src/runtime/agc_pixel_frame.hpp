@@ -141,7 +141,7 @@ inline bool clear_sampler(uint64_t sp, uint64_t bias, uint64_t dcb, uint64_t sou
 // sampler index above the owner and two other argument slots. Check
 // those fields independently of the inner event and scratch stack.
 inline bool static_sampler(uint64_t bias, uint64_t dcb, const NestedSurface& surface, auto word,
-                           unsigned index = 0) {
+                           unsigned index = 0, bool writer = false) {
     struct Input {
         uint32_t slot, target, resume;
     };
@@ -159,12 +159,16 @@ inline bool static_sampler(uint64_t bias, uint64_t dcb, const NestedSurface& sur
     // a pointer into only the immediately preceding sampler input.
     for (unsigned i = 0; i <= index; ++i)
         if (word(owner + inputs[i].slot) != bias + inputs[i].target) return false;
-    if (index && word(sp + 0x98) != bias + inputs[index - 1].target + 4) return false;
+    if (writer) {
+        if (index != 2 || word(sp + 0x98) != bias + inputs[index].target + 4 ||
+            word(sp + 0x48) != sp + 0x88 || word(sp + 0x50) != bias + 0x256e3)
+            return false;
+    } else if (index && word(sp + 0x98) != bias + inputs[index - 1].target + 4) return false;
     const auto input = bias + inputs[index].target;
     const auto packed = uint64_t(index) << 32;
     return word(owner + 0x6d8) == surface.target &&
            word(owner + 0xd30) == bias + 0x2d77320 &&
-           word(sp + 0x88) == sp + 0xc8 && word(sp + 0x90) == bias + 0x1a2f0 &&
+           word(sp + 0x88) == sp + 0xc8 && word(sp + 0x90) == bias + (writer ? 0x1a33c : 0x1a2f0) &&
            word(sp + 0xa0) == dcb && word(sp + 0xa8) == input && word(sp + 0xb8) == input &&
            word(sp + 0xc8) == sp + 0xf8 && word(sp + 0xd0) == bias + 0x1a371 &&
            word(sp + 0xe8) == input && word(sp + 0xf8) == sp + 0x128 &&
