@@ -361,6 +361,20 @@ inline void test_surface_frame() {
         if (pixel()) throw std::runtime_error("changed pixel surface accepted");
         --saved[key];
     }
+    // The viewport loop returns to another target on the same stack.
+    constexpr uint64_t exit_target = 0x525000, exit_return = old_return + 64;
+    saved[sp + 0x100] = exit_return;
+    saved[sp + 0xf0] = saved[state + 0x6a0] = exit_target;
+    auto exit_frame = [&] {
+        return valid_surface_frame(sp, dcb, exit_return, other, word, state, exit_target, 0x6a0);
+    };
+    if (!exit_frame() || pixel() || compute() || restored())
+        throw std::runtime_error("post-loop surface rejected");
+    for (auto key : {sp + 0xf0, sp + 0x100, sp + 0x148, sp + 0x150, sp + 0x168, state + 0x6a0}) {
+        ++saved[key];
+        if (exit_frame()) throw std::runtime_error("changed post-loop surface accepted");
+        --saved[key];
+    }
     saved[sp + 0x100] = restored_return;
     saved[sp + 0xf0] = saved[state + 0x698] = post_target;
     if (restored()) throw std::runtime_error("earlier surface reused after selector restore");
@@ -455,6 +469,26 @@ inline void test_dispatched_surface() {
     if (wrapped.intact(*engine, base, 4))
         throw std::runtime_error("wrapped dispatch range accepted");
 
+    // After the tiled draws the UC/SH tables and descriptor tail are
+    // distinct from the active CX list, which already has 55 pairs.
+    runtime::SurfaceSyncCursor restored_cursor;
+    runtime::SurfaceUpload restored{end, table, 55};
+    restored.descriptor_tail = table - 11 * 512;
+    put(dcb + 24, restored.descriptor_tail);
+    if (!restored.matches(*engine, dcb, base, table, 55, false, restored_cursor) ||
+        restored.matches(*engine, dcb, base, table, 71, true, restored_cursor) ||
+        restored.commit(*engine, table, 70) || !restored.commit(*engine, table, 71))
+        throw std::runtime_error("restored surface publication");
+    auto current = [&] { return restored.matches(*engine, dcb, base, table, 71, true, restored_cursor); };
+    if (!current()) throw std::runtime_error("restored surface not retained");
+    put(dcb + 24, table);
+    if (current()) throw std::runtime_error("rewound descriptor tail accepted");
+    put(dcb + 24, restored.descriptor_tail);
+    put(table + 70 * 8 + 4, 1u);
+    if (current()) throw std::runtime_error("changed restored surface pair accepted");
+    put(table + 70 * 8 + 4, 0u);
+    if (!current()) throw std::runtime_error("restored pair snapshot rejected");
+    put(dcb + 24, table);
     runtime::DispatchedSurface saved{packet, table, 100, 32};
     runtime::SurfaceSyncCursor cursor;
     auto valid = [&](bool committed) {

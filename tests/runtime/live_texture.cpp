@@ -1902,6 +1902,15 @@ int main(int argc, char** argv) try {
                 throw std::runtime_error("lost synchronization profile through global acquire");
         }
         if (index != calls.size()) throw std::runtime_error("unexpected sync services");
+        PixelSyncOrder target;
+        const auto& event = calls[26];
+        for (uint64_t parent : {0x2629b2, 0x262a47, 0x262a7f}) {
+            for (uint64_t live : {0x2629b2, 0x262a47, 0x262a7f})
+                if (target.accepts_target(event, parent, live) != (parent == live))
+                    throw std::runtime_error("crossed post-loop surface callers");
+            if (target.accepts_target(calls.front(), parent, parent))
+                throw std::runtime_error("sampler substituted for surface");
+        }
     }
     test_agc_payload();
     test_agc_event();
