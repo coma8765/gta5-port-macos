@@ -2,6 +2,7 @@
 #include "pixel_renderer.hpp"
 #include "gpu/shader/pixel.hpp"
 #include "gpu/shader/interpolation_msl.hpp"
+#include "gpu/shader/masked_msl.hpp"
 #include "gpu/shader/vertex.hpp"
 #include "gpu/shader/attribute.hpp"
 
@@ -19,17 +20,32 @@ vertex PixelInput triangle(uint id [[vertex_id]]) {
 }
 )";
 
-std::string interpolated_source(std::span<const Word> code) {
-    const auto program = decode_interpolation(code);
+void validate_bindings(const InterpolationProgram& program, std::span<const Word> code) {
     if (program.m0_sgpr() != 12 || program.resource_sgpr() != 0 || program.sampler_sgpr() != 8) {
         Error e{"unsupported_interpolation_bindings",
                 program.m0_sgpr() != 12 ? 1 : program.sample_offset()};
         e.at_word("fragment", code);
         throw e;
     }
+}
+
+std::string interpolated_source(std::span<const Word> code) {
+    // The two accepted schedules have distinct S_INST_PREFETCH words.
+    // Select once and validate the entire program, including both masked
+    // exits. The cache owns every word, including the RGB constants.
+    std::string source;
+    if (!code.empty() && code.front() == 0xbfa00002) {
+        const auto masked = decode_masked(code);
+        validate_bindings(masked.products(), code);
+        source = emit_masked(masked);
+    } else {
+        const auto program = decode_interpolation(code);
+        validate_bindings(program, code);
+        source = emit_interpolation(program);
+    }
     // Address words individually. A struct containing float4 would pad
     // the stride to 32 bytes, reading past the final packed record.
-    return emit_interpolation(program) + R"(
+    return source + R"(
 vertex Interpolated triangle(uint id [[vertex_id]], device const uint* records [[buffer(0)]]) {
     device const uint* p = records + id * 7;
     float4 clip = as_type<float4>(uint4(p[0], p[1], p[2], p[3]));
