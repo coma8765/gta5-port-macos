@@ -1,4 +1,5 @@
 #pragma once
+#include "gpu/commands.hpp"
 #include "ps5/cpu.hpp"
 
 #include <array>
@@ -52,18 +53,22 @@ struct OuterViewport {
 
     // The second viewport opens a new list at the end of the first.
     // Preserve the last ten register pairs while the guest is executing.
-    bool closes(cpu::Engine& engine, uint64_t table, uint64_t count, uint64_t next) const {
-        if (!destination || !table || count != 71 || table > UINT64_MAX - 8 * count ||
+    bool closes(cpu::Engine& engine, uint64_t table, uint64_t count, uint64_t next, uint32_t tile = 1) const {
+        if (!destination || !table || !tile || count != (tile == 1 ? 71 : 10) || table > UINT64_MAX - 8 * count ||
             next != table + count * 8 || destination != next - snapshot.size()) return false;
         Bytes bytes{};
         return engine.memory().read(destination, bytes) == cpu::CopyResult::ok && bytes == snapshot;
     }
 
-    bool next_tile(uint64_t sp, auto word) const {
+    bool next_tile(uint64_t sp, auto word, uint32_t tile = 1) const {
+        if (!tile || tile >= gpu::outer_stream_limit) return false;
+        const uint64_t left = tile % 4 * 320;
+        const uint64_t top = tile / 4 * 180;
+        const uint64_t right = left + 320;
         return sp && sp <= UINT64_MAX - 0x16f &&
-               word(sp + 0xc8) == 640 && word(sp + 0xd0) == 180 &&
-               word(sp + 0xe8) == 640 && uint32_t(word(sp + 0xf0)) == 320 &&
-               word(sp + 0x160) == (144ull << 32) && word(sp + 0x168) == ((1ull << 32) | 1104);
+               word(sp + 0xc8) == right && word(sp + 0xd0) == top + 180 &&
+               word(sp + 0xe8) == ((top << 32) | right) && uint32_t(word(sp + 0xf0)) == left &&
+               word(sp + 0x160) == (144ull << 32) && word(sp + 0x168) == ((uint64_t(tile) << 32) | gpu::outer_first(tile - 1));
     }
 
     // The guest can change both the stack values and the copied list

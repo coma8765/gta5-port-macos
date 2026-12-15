@@ -127,6 +127,38 @@ inline void test_second_viewport() {
     saved[sp + 0x168] = (1ull << 32) | 1104;
     saved[sp + 0x160] = 12ull << 32;
     if (valid()) throw std::runtime_error("stale streamed draw count");
+
+    saved[sp + 0x160] = 144ull << 32;
+    saved[sp + 0x168] = (2ull << 32) | 1248;
+    saved[sp + 0xc8] = saved[sp + 0xe8] = 960;
+    saved[sp + 0xf0] = 640;
+    if (valid() || !viewport.next_tile(sp, word, 2))
+        throw std::runtime_error("third viewport failed to advance");
+    for (auto& item : saved) {
+        ++item.second;
+        if (viewport.next_tile(sp, word, 2)) throw std::runtime_error("changed viewport iteration");
+        --item.second;
+    }
+    saved[sp + 0xc8] = 320;
+    saved[sp + 0xd0] = 360;
+    saved[sp + 0xe8] = (180ull << 32) | 320;
+    saved[sp + 0xf0] = 0;
+    saved[sp + 0x168] = (4ull << 32) | 1536;
+    if (!viewport.next_tile(sp, word, 4)) throw std::runtime_error("second row rejected");
+    saved[sp + 0xe8] = 320;
+    if (viewport.next_tile(sp, word, 4)) throw std::runtime_error("first row accepted twice");
+    for (auto index : {0u, ps5::gpu::outer_stream_limit, UINT32_MAX})
+        if (viewport.next_tile(sp, word, index))
+            throw std::runtime_error("invalid viewport index");
+    for (uint32_t i = 0; i < ps5::gpu::outer_stream_limit; ++i) {
+        const uint32_t start = 1104 + 144 * i;
+        if (ps5::gpu::outer_first(i) != start || !ps5::gpu::typed_vertex_range(144, start) ||
+            ps5::gpu::typed_vertex_range(144, start - 1) || ps5::gpu::typed_vertex_range(144, start + 1) ||
+            ps5::gpu::typed_vertex_range(143, start))
+            throw std::runtime_error("unbounded stream slice");
+    }
+    if (ps5::gpu::typed_vertex_range(144, ps5::gpu::outer_first(ps5::gpu::outer_stream_limit)))
+        throw std::runtime_error("stream slice beyond register page");
 }
 
 inline void test_surface_frame() {

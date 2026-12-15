@@ -52,11 +52,18 @@ inline constexpr Word streamed_vertices = 24;
 inline constexpr Word streamed_tail_vertices = 12;
 inline constexpr Word outer_stream_first = 1104;
 inline constexpr Word outer_stream_count = 144;
+// Eleven contiguous slices return through the same viewport writer.
+// The following flush has a different caller.
+inline constexpr Word outer_stream_limit = 11;
+inline constexpr Word outer_first(Word index) {
+    return outer_stream_first + index * outer_stream_count;
+}
 inline constexpr bool typed_vertex_range(Word count, Word first) {
     return (first == 0 && (count == 6 || count == streamed_vertices)) ||
            (first == streamed_vertices && count == streamed_tail_vertices) ||
-           ((first == outer_stream_first || first == outer_stream_first + outer_stream_count) &&
-            count == outer_stream_count);
+           (count == outer_stream_count && first >= outer_stream_first &&
+            (first - outer_stream_first) % outer_stream_count == 0 &&
+            (first - outer_stream_first) / outer_stream_count < outer_stream_limit);
 }
 inline constexpr bool ordered_draw_range(Word count, Word first) {
     return (first == 0 && count == 3) || typed_vertex_range(count, first);

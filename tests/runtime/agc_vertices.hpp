@@ -521,6 +521,34 @@ inline void test_agc_vertices() {
         !std::ranges::equal(slice(1104).bytes, outer_records) ||
         !std::ranges::equal(slice(1248).bytes, second_records))
         throw std::runtime_error("stream slices confused");
+    const auto after_eighth = pending;
+    constexpr Address third_slot = second_slot - 512, third_entry = second_entry + 8;
+    constexpr Address third_data = stream + 1392 * 32;
+    engine->write(third_data, outer_records);
+    engine->write(third_slot, views);
+    engine->write(scratch + 24, std::bit_cast<std::array<uint8_t, 8>>(third_slot));
+    engine->write(third_entry, std::bit_cast<std::array<uint8_t, 8>>(std::array<Word, 2>{0x24a, 1392}));
+    const auto third_list = runtime::append_agc_packet(*engine, scratch,
+        std::array{0xc0036400u, Word(third_entry), Word(third_entry >> 32), 0x80000000u, 1u});
+    args.rsi = 144;
+    const auto ninth = runtime::agc_draw_auto(*engine, args, third_list + 20, runtime::DrawSource::outer);
+    args.rsi = 6;
+    SubmissionCapture nine{Origin::live, 1, 1, 0x2000};
+    nine.commands = {base, std::vector<Word>(74)};
+    engine->read(base, {reinterpret_cast<uint8_t*>(nine.commands.words.data()), 296});
+    runtime::capture_agc_resources(*engine, shaders, nine, third_slot, top);
+    pending.remember_stream(*engine, direct, base, ninth, third_slot, stream, views,
+                            runtime::DrawSource::outer, third_entry);
+    auto nine_result = nine;
+    if (!pending.append(*engine, direct, nine_result, third_slot, top) ||
+        nine_result.resources.size() != eight_result.resources.size() + 3 ||
+        decode_submission(encode_submission(nine_result)) != nine_result)
+        throw std::runtime_error("third stream slice capture");
+    reject(eight, third_slot);
+    engine->write(third_data, std::array{uint8_t(outer_records.front() ^ 1)});
+    reject(nine, third_slot);
+    engine->write(third_data, outer_records);
+    pending = after_eighth;
     reject(seven, second_slot);
     reject(eight, outer_tail);
     changed = eight;

@@ -87,22 +87,28 @@ struct DirectTail {
 
     // The outer update keeps the existing CX page. Its list restarts
     // after the 35 previous pairs and the 62 pairs from the sampled pass.
-    bool outer{}, second{};
-    bool second_owner(uint64_t sp, auto word) const {
+    bool outer{};
+    uint32_t tile{};
+    bool tile_owner(uint64_t sp, auto word, uint32_t index) const {
+        if (!index || index >= gpu::outer_stream_limit) return false;
+        const uint64_t first = gpu::outer_first(index);
         // While the SH packet is written, the parent retains the first
         // record, the count and the viewport iteration in packed fields.
         return sp && sp <= UINT64_MAX - 0x10f && word(sp + 0xc0) == (144ull << 32) &&
-               uint32_t(word(sp + 0xc8)) == 1248 && word(sp + 0x100) == (144ull << 32) &&
-               word(sp + 0x108) == ((1ull << 32) | 1248);
+               uint32_t(word(sp + 0xc8)) == first && word(sp + 0x100) == (144ull << 32) &&
+               word(sp + 0x108) == ((uint64_t(index) << 32) | first);
     }
     bool adjacent() const { return nested && selector == 0x18; }
     uint64_t source_slot() const {
-        if (outer) return slot - 4096 - (second ? 1536 : 1024);
+        if (outer) return slot - 4096 - (1024 + 512 * tile);
         if (adjacent()) return slot - 4096 - 512;
         return nested ? slot : previous;
     }
     uint64_t register_page() const { return (nested || outer) ? slot - 4096 : page; }
-    uint64_t register_table() const { return register_page() + (outer ? (second ? 168 : 97) * 8 : adjacent() ? 35 * 8 : 0); }
+    uint64_t register_table() const {
+        const auto prior_pairs = tile ? 168 + 10 * (tile - 1) : 97;
+        return register_page() + (outer ? prior_pairs : adjacent() ? 35 : 0) * 8;
+    }
     uint64_t destination_slot() const { return source_slot() - (outer || adjacent() ? 512 : 4096 + 512); }
 
     bool owner_matches(cpu::Engine& engine, uint64_t dcb, uint64_t bias, uint64_t owner,
@@ -151,11 +157,11 @@ struct DirectTail {
 
     bool matches(cpu::Engine& engine, const cpu::Registers& args, uint64_t bias, uint64_t dcb,
                  uint64_t base, uint64_t cursor, uint64_t owner, const VertexDescriptors& staged) const {
-        if (second && (!outer || !second_owner(writer, [&](uint64_t a) {
+        if (tile && (!outer || !tile_owner(writer, [&](uint64_t a) {
                 std::array<uint8_t, 8> bytes{};
                 return engine.memory().read(a, bytes) == cpu::CopyResult::ok
                     ? std::bit_cast<uint64_t>(bytes) : uint64_t{};
-            }))) return false;
+            }, tile))) return false;
         if (writer <= 0x110 || writer > UINT64_MAX - 0x1a8 || args.rsp != writer + 64 ||
             args.rbp != args.rsp + 0x28 || !cursor || args.rdx != 512 ||
             !valid_command_buffer(engine, dcb, base, cursor, true, base + destination_slot()) ||
@@ -222,8 +228,8 @@ inline bool valid_stream_views(cpu::Engine& engine, const cpu::Registers& r, con
         word(sp + 0x48) != dcb || engine.memory().read(r.rdi, cloned) != cpu::CopyResult::ok ||
         cloned != previous) return false;
     if (outer) {
-        if (outer->second && (word(sp + 0x90) != (144ull << 32) ||
-            word(sp + 0x98) != ((1ull << 32) | 1248))) return false;
+        if (outer->tile && (outer->tile >= gpu::outer_stream_limit || word(sp + 0x90) != (144ull << 32) ||
+            word(sp + 0x98) != ((uint64_t(outer->tile) << 32) | (gpu::outer_first(outer->tile))))) return false;
         if (!outer->outer || outer->nested || !outer->writer || !following || sp < 0x70 ||
             outer->writer != sp - 0x70 || word(sp + 0x68) != sp + 0xd8 ||
             word(sp + 0x70) != bias + 0x262935 || word(sp + 0xb8) != owner ||
@@ -266,14 +272,15 @@ inline bool valid_outer_config(cpu::Engine& engine, uint64_t sp, uint64_t id, ui
         word(sp + 0x120) != bias + 0x263b32) return false;
     // UC restart, pair copy, publication and draw are separate guest returns.
     // The preceding pair must remain installed throughout this interval.
-    if (tail.second && (dst < base + 0x3fd008 || word(dst - 8) !=
-        ((1104ull << 32) | 0x24a))) return false;
+    if (tail.tile && (dst < base + 0x3fd008 || word(dst - 8) !=
+        ((uint64_t(gpu::outer_first(tail.tile - 1)) << 32) | 0x24a))) return false;
     VertexDescriptors current{};
     for (auto address : {views.source, views.output})
         if (engine.memory().read(address, current) != cpu::CopyResult::ok || current != staged) return false;
-    const uint64_t first = tail.second ? 1248 : 1104;
+    if (tail.tile >= gpu::outer_stream_limit) return false;
+    const uint64_t first = gpu::outer_first(tail.tile);
     const uint64_t pair = (first << 32) | 0x24a;
-    const uint64_t iteration = tail.second ? 1ull << 32 : 0;
+    const uint64_t iteration = uint64_t(tail.tile) << 32;
     std::array<uint8_t, 4> reg{};
     return engine.memory().read(id, reg) == cpu::CopyResult::ok && std::bit_cast<uint32_t>(reg) == 0x24a &&
            word(sp + 0x80) == first << 32 && uint32_t(word(sp + 0x98)) == first &&

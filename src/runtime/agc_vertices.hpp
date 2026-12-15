@@ -41,10 +41,9 @@ class AgcVertices {
         Reuse draw{};
         std::array<uint8_t, gpu::outer_stream_count * 32> records{};
     };
-    std::array<StreamSlice, 2> slices{};
-    size_t slice_count{};
+    std::vector<StreamSlice> slices{};
     static constexpr uint64_t outer_slot(size_t i) { return reuse_slots.back() - (i + 1) * 512; }
-    static constexpr uint32_t first(size_t i) { return gpu::outer_stream_first + i * gpu::outer_stream_count; }
+    static constexpr uint32_t first(size_t i) { return gpu::outer_first(static_cast<uint32_t>(i)); }
     static constexpr uint64_t outer_pair(size_t i) { return (uint64_t(first(i)) << 32) | vertex_base_offset; }
 
     static bool stream_readable(cpu::Engine& engine, const services::DirectMemory& memory,
@@ -90,13 +89,14 @@ public:
                          uint64_t packet, uint64_t tail, uint64_t data, const Descriptors& staged,
                          DrawSource source = DrawSource::streamed, uint64_t entry = 0) {
         if (source == DrawSource::outer) {
-            const bool eligible = command && command == base && slice_count < slices.size() && reuses == reused.size();
+            const auto slice_count = slices.size();
+            const bool eligible = command && command == base && slice_count < gpu::outer_stream_limit && reuses == reused.size();
             command = 0;
             std::array<uint8_t, 8> pair{};
             Descriptors installed{};
             if (!eligible) return;
             const auto previous = slice_count ? slices[slice_count - 1].draw : reused.back();
-            auto& slice = slices[slice_count];
+            auto& slice = slices.emplace_back();
             if (tail != base + outer_slot(slice_count) || data != stream || staged != stream_descriptors ||
                 packet < previous.packet + 12 || packet > tail - 12 || packet % 4 ||
                 entry <= previous.entry || entry > base + capacity - 8192 - 8 || entry % 8 ||
@@ -105,7 +105,6 @@ public:
                 engine.memory().read(tail, installed) != cpu::CopyResult::ok || installed != staged ||
                 engine.memory().read(stream + first(slice_count) * 32, slice.records) != cpu::CopyResult::ok) return;
             slice.draw = {packet, entry};
-            ++slice_count;
             command = base;
             return;
         }
@@ -177,6 +176,7 @@ public:
     bool append(cpu::Engine& engine, const services::DirectMemory& memory,
                 gpu::SubmissionCapture& capture, uint64_t down, uint64_t top) const try {
         const auto& words = capture.commands.words;
+        const auto slice_count = slices.size();
         const size_t draws = following_draw ? 3 + reuses + slice_count : stream_draw ? 2 : 1;
         const auto lowest = slice_count ? outer_slot(slice_count - 1) : reuses ? reuse_slots[reuses - 1] :
                             following_draw ? following_slot : stream_draw ? stream_slot : slot;
