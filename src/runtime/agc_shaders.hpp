@@ -1,5 +1,5 @@
 #pragma once
-#include "gpu/commands.hpp"
+#include "gpu/indexed_compute.hpp"
 #include "gpu/submission.hpp"
 #include "services/shader.hpp"
 
@@ -9,6 +9,32 @@
 #include <utility>
 
 namespace ps5::runtime {
+// Validate the combined layout and GPU permissions before reading any new payload.
+inline bool append_agc_resources(cpu::Engine& engine, gpu::SubmissionCapture& capture,
+                                 std::span<const gpu::BufferRange> additional) {
+    if (capture.resources.size() > gpu::max_submission_resources ||
+        additional.size() > gpu::max_submission_resources - capture.resources.size()) return false;
+    std::vector<gpu::BufferRange> ranges;
+    for (const auto& resource : capture.resources)
+        ranges.push_back({resource.address, resource.bytes.size()});
+    ranges.insert(ranges.end(), additional.begin(), additional.end());
+    auto extent = [](const gpu::WordBuffer& b) -> gpu::BufferRange {
+        return {b.address, b.words.size() * sizeof(gpu::Word)};
+    };
+    gpu::validate_ranges(extent(capture.commands), extent(capture.vertex), extent(capture.fragment), ranges);
+    for (const auto& range : additional)
+        if (!engine.gpu_readable(range.address, range.bytes)) return false;
+    std::vector<gpu::Resource> pending;
+    for (auto range : additional) {
+        gpu::Resource resource{range.address, std::vector<uint8_t>(range.bytes)};
+        if (engine.memory().read(range.address, resource.bytes) != cpu::CopyResult::ok) return false;
+        pending.push_back(std::move(resource));
+    }
+    capture.resources.reserve(ranges.size());
+    for (auto& resource : pending) capture.resources.push_back(std::move(resource));
+    return true;
+}
+
 // Combine the verified indirect SH table with direct compute bindings.
 // Each shader points to an entry within its code section. Snapshot the
 // original section, including bytes before the entry, without assigning a
@@ -18,7 +44,7 @@ inline bool capture_agc_shaders(cpu::Engine& engine, const services::Shader& sha
                                 std::span<const gpu::BufferRange> sh_tables) try {
     using Pair = services::Shader::ProgramPair;
     // The observed DCB has a single SH slot in its allocation tail.
-    if (sh_tables.size() != 1 || !capture.vertex.words.empty() || !capture.fragment.words.empty())
+    if (sh_tables.size() > gpu::max_submission_resources || !capture.vertex.words.empty() || !capture.fragment.words.empty())
         return false;
     gpu::validate_submission(capture);
     auto program_lo = [](uint32_t reg) {
@@ -26,23 +52,37 @@ inline bool capture_agc_shaders(cpu::Engine& engine, const services::Shader& sha
         return reg && std::ranges::find(registers, reg) != registers.end();
     };
     std::set<Pair> programs;
-    const auto table = sh_tables.front();
-    if (!table.address || table.address % 4 || !table.bytes || table.bytes % 8 || table.bytes > 4096)
-        return false;
-    const auto it = std::ranges::find(capture.resources, table.address, &gpu::Resource::address);
-    if (it == capture.resources.end() || it->bytes.size() != table.bytes) return false;
-    for (size_t i = 0; i < table.bytes; i += 8) {
-        uint32_t reg;
-        std::memcpy(&reg, it->bytes.data() + i, 4);
-        if (reg && program_lo(reg - 1)) return false; // Orphaned HI.
-        if (!program_lo(reg)) continue;
-        if (table.bytes - i < sizeof(Pair)) return false;
-        Pair pair;
-        std::memcpy(pair.data(), it->bytes.data() + i, sizeof(pair));
-        if (pair[2] != reg + 1) return false;
-        programs.insert(pair);
-        if (programs.size() > gpu::max_submission_resources) return false;
-        i += 8;
+    if (sh_tables.empty()) {
+        // With no indirect SH slot, require a self-contained direct dispatch.
+        // No opaque packet or unavailable table may act as a program binding.
+        if (!capture.resources.empty()) return false;
+        gpu::indexed_dispatch({capture.commands.words, {}}, capture.commands.address);
+    }
+    // Keep each packet independently decodable, and accept only ordered
+    // contiguous snapshots within the single SH allocation.
+    uint64_t next{}, remaining = 4096;
+    for (const auto& table : sh_tables) {
+        if ((next && next != table.address) || table.bytes > remaining ||
+            table.address > UINT64_MAX - table.bytes) return false;
+        next = table.address + table.bytes;
+        remaining -= table.bytes;
+        if (!table.address || table.address % 4 || !table.bytes || table.bytes % 8 || table.bytes > 4096)
+            return false;
+        const auto it = std::ranges::find(capture.resources, table.address, &gpu::Resource::address);
+        if (it == capture.resources.end() || it->bytes.size() != table.bytes) return false;
+        for (size_t i = 0; i < table.bytes; i += 8) {
+            uint32_t reg;
+            std::memcpy(&reg, it->bytes.data() + i, 4);
+            if (reg && program_lo(reg - 1)) return false; // Orphaned HI.
+            if (!program_lo(reg)) continue;
+            if (table.bytes - i < sizeof(Pair)) return false;
+            Pair pair;
+            std::memcpy(pair.data(), it->bytes.data() + i, sizeof(pair));
+            if (pair[2] != reg + 1) return false;
+            programs.insert(pair);
+            if (programs.size() > gpu::max_submission_resources) return false;
+            i += 8;
+        }
     }
     // The compute list writes its LO/HI registers in one SET_SH_REG run.
     // Inspect packet boundaries so user data and opaque payloads cannot
@@ -75,14 +115,10 @@ inline bool capture_agc_shaders(cpu::Engine& engine, const services::Shader& sha
     }
     if (compute_bound || programs.empty()) return false;
     std::vector<gpu::BufferRange> ranges;
-    for (const auto& resource : capture.resources)
-        ranges.push_back({resource.address, resource.bytes.size()});
-    const auto first = ranges.size();
     auto add = [&](uint64_t address, size_t size) {
-        for (const auto& range : std::span(ranges).subspan(first))
+        for (const auto& range : ranges)
             if (range.address == address) return range.bytes == size;
-        if (ranges.size() == gpu::max_submission_resources || !engine.gpu_readable(address, size))
-            return false;
+        if (ranges.size() == gpu::max_submission_resources) return false;
         ranges.push_back({address, size});
         return true;
     };
@@ -91,19 +127,7 @@ inline bool capture_agc_shaders(cpu::Engine& engine, const services::Shader& sha
         if (!program || !add(program->record.header, program->sizes.header) ||
             !add(program->record.code, program->sizes.code)) return false;
     }
-    auto extent = [](const gpu::WordBuffer& b) -> gpu::BufferRange {
-        return {b.address, b.words.size() * sizeof(gpu::Word)};
-    };
-    gpu::validate_ranges(extent(capture.commands), extent(capture.vertex), extent(capture.fragment), ranges);
-    std::vector<gpu::Resource> pending;
-    for (auto range : std::span(ranges).subspan(first)) {
-        gpu::Resource resource{range.address, std::vector<uint8_t>(range.bytes)};
-        if (engine.memory().read(range.address, resource.bytes) != cpu::CopyResult::ok) return false;
-        pending.push_back(std::move(resource));
-    }
-    capture.resources.reserve(ranges.size());
-    for (auto& resource : pending) capture.resources.push_back(std::move(resource));
-    return true;
+    return append_agc_resources(engine, capture, ranges);
 } catch (const gpu::Error&) {
     return false;
 }

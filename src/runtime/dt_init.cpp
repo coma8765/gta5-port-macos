@@ -1748,7 +1748,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         throw std::runtime_error("invalid_draw_cursor");
                     const auto source = !streamed ? DrawSource::initial :
                                         following_primitive ? DrawSource::following : DrawSource::streamed;
-                    return agc_draw_auto(engine, args, vertex_cursor, source);
+                    const auto packet = agc_draw_auto(engine, args, vertex_cursor, source);
+                    // Pin the bytes at packet publication, before guest execution resumes.
+                    if (!streamed)
+                        vertex_capture.remember(engine, direct_memory, command_base, packet,
+                                                main.vertex_copy->output, main.vertex_copy->options, *staged_vertices);
+                    return packet;
                 })) return event;
             next_pass = !streamed ? &main.post_pass :
                         following_primitive ? &main.third_draw_passes.front() : &main.stream_pass;
@@ -2170,6 +2175,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_reset_queue");
                 return agc_reset_queue(engine, args);
             })) return event;
+            vertex_capture = {};
             command_buffer = call.output;
             command_base = event.exit.state.rax;
             break;
