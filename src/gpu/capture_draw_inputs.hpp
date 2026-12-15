@@ -20,7 +20,17 @@ SubmissionCapture capture_draw_inputs(const SubmissionCapture& capture, Provider
     std::vector<Write> writes;
     const auto plan = draw_detail::collect(capture, [&](const CommandEvent& cmd) {
         if (writes.size() == max_fill_steps) throw Error{"fill_batch_limit", cmd.offset};
-        writes.push_back({FillDispatch(cmd).destination(), cmd.offset});
+        const auto dst = FillDispatch(cmd).destination();
+        // Apply the same full-overwrite rule across draws as within a
+        // prefix. Each dispatch counts toward the step limit, including
+        // repeats of the same destination with different fill values.
+        for (const auto& prior : writes) {
+            const auto& other = prior.extent;
+            if (dst.address == other.address && dst.size == other.size) continue;
+            if (fill_overlaps(dst, other.address, other.size))
+                throw Error{"partial_fill_alias", cmd.offset};
+        }
+        writes.push_back({dst, cmd.offset});
     });
 
     // Validate the entire proposed PS5S layout before the first callback.
