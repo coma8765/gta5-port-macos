@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_pair.hpp"
+#include "runtime/agc_update_guards.hpp"
 #include "runtime/native_startup.hpp"
 #include "services/memory.hpp"
 #include <map>
@@ -50,7 +51,38 @@ inline void test_pending_context() {
     reject(frame, wrapper, source, 1);
 }
 
+inline void test_clear_pair_publication() {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    constexpr uint64_t table = 0x100000, packet = table + 4096, first = table + 164 * 8;
+    auto engine = cpu::unicorn();
+    engine->map(table, 16384, 6);
+    engine->protect_data(table, 16384, 6);
+    const indirect::Packet initial{indirect::cx, uint32_t(table), 0, 0x80000000, 164};
+    const auto bytes = std::bit_cast<std::array<uint8_t, 8>>(0x12345678000001e0ull);
+    for (int mutation : {0, 1, 2}) {
+        ClearStatePair pairs{};
+        engine->write(packet, std::bit_cast<std::array<uint8_t, sizeof(initial)>>(initial));
+        engine->write(first, bytes);
+        agc_cx_add(*engine, {.rdi = packet, .rsi = 1});
+        if (!pairs.published(*engine, table) || pairs.intact(*engine, table + 8, 165))
+            throw std::runtime_error("wrong clear pair ownership");
+        auto attempt = [&] {
+            if (mutation == 1) engine->write(first, std::array<uint8_t, 1>{0});
+            if (!pairs.intact(*engine, table, 165)) return false;
+            engine->write(first + 8, bytes);
+            if (mutation == 2) engine->write(first + 7, std::array<uint8_t, 1>{0});
+            if (!pairs.intact(*engine, table, 165)) return false;
+            agc_cx_add(*engine, {.rdi = packet, .rsi = 1});
+            return true;
+        };
+        if (attempt() != (mutation == 0)) throw std::runtime_error("wrong clear pair publication");
+        indirect::verify_list(*engine, packet, indirect::cx, table, mutation ? 165 : 166);
+    }
+}
+
 inline void test_post_clear_context() {
+    test_clear_pair_publication();
     using namespace ps5::runtime;
     constexpr uint64_t sp = 0x100008, dcb = 0x200000;
     MainCall main{};

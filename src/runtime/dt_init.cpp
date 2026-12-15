@@ -461,7 +461,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     NestedPublication nested_payload{};
     RegisterSnapshot<256> generated_pairs{};
     RegisterSnapshot<48> prior_primitive{};
-    RegisterSnapshot<8> first_clear_pair{};
+    ClearStatePair clear_pairs{};
     size_t sampled_targets{};
     PixelPublication follow_payload{};
     SurfaceUpload pixel_surface{};
@@ -1157,7 +1157,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                           surface_pass == &main.after_clear ? &clear_surface :
                           installing_clear_target ? &post_clear_upload : nullptr;
         if (binding_clear_state) {
-            if (context.count == 165 && !first_clear_pair.matches(engine, context.table + 164 * 8))
+            if (!clear_pairs.intact(engine, context.table, context.count))
                 return event;
             // Both pairs append to the existing list. Keep its four surface
             // ranges live until the guest publishes the byte pair.
@@ -3222,7 +3222,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 vertex_cursor = stack_word(engine, command_buffer + 16);
             }
             if (binding_clear_state && call.service == Service::cx_add && context.count == 165 &&
-                !first_clear_pair.pin(engine, context.table + 164 * 8)) return event;
+                !clear_pairs.published(engine, context.table)) return event;
             if (binding_clear_state && call.service == Service::cx_add && context.count == 166)
                 binding_clear_state = false;
             if (pending_context && call.service == Service::cx_copy) {
