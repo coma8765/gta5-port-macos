@@ -1286,7 +1286,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (static_dispatch.packet && nested_sample == SampleStep::inactive &&
             !static_dispatch.matches(engine, command_buffer, command_base, pixel_cursor.end,
                                      pixel_cursor.table, surface_cursor)) return event;
-        if (static_sync.packet) {
+        if (static_sync.draw_end) {
+            if (!static_sync.retained(engine, command_base)) return event;
+        } else if (static_sync.packet) {
             if (pixel_step != PixelStep::flush || nested_target != &main.after_static ||
                 static_sync.tail != pixel_cursor.table ||
                 !static_sync.intact(engine, command_base, pixel_cursor.end, context, shader_list, config) ||
@@ -2321,7 +2323,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         restart_end = pixel_cursor.end = sync_end;
                         break;
                     }
-                    static_sync = {};
+                    if (static_sync.packet && !static_sync.draw_end)
+                        static_sync.finish_flush(pixel_cursor.end, context, shader_list, config);
                     pixel_cursor.end = stack_word(engine, command_buffer + 16);
                     pixel_step = pixel_step == PixelStep::flush ? PixelStep::upload : PixelStep::restore;
                 }

@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_indirect.hpp"
+#include "runtime/agc_acquire.hpp"
 #include "agc_static_fill.hpp"
 #include "runtime/agc_vertices.hpp"
 #include "runtime/agc_buffers.hpp"
@@ -81,6 +82,32 @@ inline void test_static_draw_sync() {
         }
         if (!event(type)) throw std::runtime_error("restored register lists rejected");
     }
+    // Advance the DCB past global acquire, keeping the original draw end.
+    put(dcb + 128, 0x190u);
+    const auto acquire = agc_acquire(*engine, {.rsp=dcb + 120, .rdi=dcb, .rdx=0x7fc0,
+        .rcx=0xc3a1, .r8=0x100, .r9=UINT64_MAX}, 0);
+    frozen.finish_flush(packet + 12, cx, sh, uc);
+    auto upload = [&] {
+        if (!frozen.retained(*engine, base)) return false;
+        return agc_sh_upload(*engine, {.rsp=dcb + 120, .rdi=dcb, .rsi=0x240, .rdx=dcb + 256, .rcx=8})
+               == acquire + 32;
+    };
+    for (auto* list : {&cx, &sh, &uc}) {
+        const auto at = list->table + 4;
+        std::array<uint8_t, 1> prior{};
+        std::array<uint8_t, 8> cursor{};
+        std::array<uint8_t, 40> commands{};
+        engine->read(at, prior);
+        put(at, uint8_t(prior[0] ^ 1));
+        if (upload()) throw std::runtime_error("modified draw authorized compute upload");
+        engine->read(dcb + 16, cursor);
+        engine->read(acquire + 32, commands);
+        if (std::bit_cast<uint64_t>(cursor) != acquire + 32 || commands != decltype(commands){})
+            throw std::runtime_error("rejected upload changed DCB");
+        put(at, prior);
+    }
+    if (!upload() || !frozen.retained(*engine, base))
+        throw std::runtime_error("intact draw rejected after acquire");
     put(cx.table + cx.count * 8, uint8_t{1});
     put(sh.table + sh.count * 8, uint8_t{1});
     put(uc.table + uc.count * 8, uint8_t{1});
