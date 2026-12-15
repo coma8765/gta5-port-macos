@@ -462,6 +462,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     enum class PixelStep { inactive, flush, upload, sampler, restore };
     auto pixel_step = PixelStep::inactive;
     uint64_t compute_parent{}, compute_cursor{};
+    DirectTail direct_tail{};
     uint64_t direct_writer_sp{};
     uint64_t previous_primitive{}, primitive_destination{}, sync_end{};
     uint64_t direct_packet{}, direct_outer{}, direct_sp{};
@@ -701,11 +702,20 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                        last_allocation.value_or(0), allocation_size, event.exit, ret, cancel, deadline);
             } else if (const auto& tail = main.tail_copy; tail && ret == tail->return_pc) {
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
-                    lookup != main.launch_calls.end() || !drawn_vertices || tail->rsp != event.exit.state.rsp ||
-                    !valid_tail_copy(engine, event.exit.state, main.topology_bias, command_buffer,
-                                     command_base, tail_cursor, *drawn_vertices, following_primitive)) return event;
+                    lookup != main.launch_calls.end() || !drawn_vertices || tail->length != 512) return event;
                 next = *tail;
-                if (following_primitive) {
+                if (direct_tail.writer) {
+                    if (!following_primitive || context.table != command_base + DirectTail::page ||
+                        !direct_tail.matches(engine, event.exit.state, main.topology_bias, command_buffer,
+                                             command_base, tail_cursor, main.nested_surface.storage, *drawn_vertices))
+                        return event;
+                    next->rsp = direct_tail.writer + 64;
+                    next->source = command_base + DirectTail::previous;
+                    next->output = command_base + DirectTail::slot;
+                } else if (tail->rsp != event.exit.state.rsp ||
+                           !valid_tail_copy(engine, event.exit.state, main.topology_bias, command_buffer,
+                                            command_base, tail_cursor, *drawn_vertices, following_primitive)) return event;
+                else if (following_primitive) {
                     next->source = tail->output;
                     next->output = tail->output - tail->length;
                 }
@@ -1115,6 +1125,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 // reservation alone does not make it a reusable source.
                 previous_primitive = primitive_destination;
                 tail_cursor = primitive_destination + 56;
+                direct_tail.writer = direct_writer_sp;
                 direct_writer_sp = 0;
             }
             primitive_destination = 0;
