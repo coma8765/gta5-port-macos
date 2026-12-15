@@ -2127,7 +2127,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         !config.count || config.pending || context.pending || shader_list.pending ||
                         vertex_entry != config.table + (config.count - 1) * 8 || args.rsp < 0x50)
                         throw std::runtime_error("invalid_auto_draw_owner");
-                    if (streamed) {
+                    if (direct_tail.outer) {
+                        if (!streamed || !valid_outer_config(engine, args.rsp - 0x30, main.vertex_config_template,
+                            vertex_entry, true, *installed_stream, command_buffer, command_base, vertex_cursor,
+                            main.topology_bias, main.nested_surface.storage, *streamed_vertices, direct_tail, true))
+                            throw std::runtime_error("invalid_outer_draw");
+                    } else if (streamed) {
                         if (!valid_stream_config(engine, args.rsp - 0x30, main.vertex_config_template, vertex_entry,
                                                  true, *installed_stream, command_buffer, command_base, vertex_cursor,
                                                  main.topology_bias, main.nested_surface.storage, *streamed_vertices, true, following_primitive))
@@ -2147,7 +2152,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (!after_register_packets(command_base, vertex_cursor,
                                                 {config.packet, context.packet, shader_list.packet}))
                         throw std::runtime_error("invalid_draw_cursor");
-                    const auto source = !streamed ? DrawSource::initial :
+                    const auto source = direct_tail.outer ? DrawSource::outer : !streamed ? DrawSource::initial :
                                         following_primitive ? DrawSource::following : DrawSource::streamed;
                     const auto packet = agc_draw_auto(engine, args, vertex_cursor, source);
                     // Pin the bytes at packet publication, before guest execution resumes.
@@ -2166,7 +2171,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             next_pass = direct_tail.writer ? nullptr : !streamed ? &main.post_pass :
                         following_primitive ? &main.third_draw_passes.front() : &main.stream_pass;
             context.drawn = config.drawn = shader_list.drawn = true;
-            if (direct_tail.nested) {
+            if (direct_tail.outer) {
+                pixel_cursor = {vertex_cursor + 12, command_base + direct_tail.destination_slot()};
+            } else if (direct_tail.nested) {
                 if (!prior_primitive.pin(engine, previous_primitive + 8) ||
                     !sample_copy.pin(engine, command_base, vertex_cursor)) return event;
                 nested_sample = SampleStep::sync;

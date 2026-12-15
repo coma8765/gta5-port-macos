@@ -217,6 +217,7 @@ inline void test_stream_views() {
     put(anchor + 0x80, 0x450ull << 32);
     put(anchor + 0x98, 0x3f80000000000450ull);
     put(anchor + 0xd8, 0x450);
+    put(anchor + 0xd0, 144ull << 32);
     put(id, 0x24a);
     constexpr auto outer_pair = (0x450ull << 32) | 0x24a;
     put(anchor + 0x50, outer_pair);

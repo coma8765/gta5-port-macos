@@ -233,7 +233,7 @@ inline bool valid_stream_views(cpu::Engine& engine, const cpu::Registers& r, con
 inline bool valid_outer_config(cpu::Engine& engine, uint64_t sp, uint64_t id, uint64_t dst,
                                bool copied, const PlatformCall& views, uint64_t dcb, uint64_t base,
                                uint64_t cursor, uint64_t bias, uint64_t owner, const VertexDescriptors& staged,
-                               const DirectTail& tail) {
+                               const DirectTail& tail, bool drawing = false) {
     if (!tail.outer || tail.nested || !tail.writer || sp < 0x30 || tail.writer != sp - 0x30 ||
         sp > UINT64_MAX - 0x19f || !bias || bias > UINT64_MAX - 0x263b32 || !id ||
         !owner || !cursor || dcb < 68 || views.rsp != sp + 64 || views.source != dcb - 68 ||
@@ -245,7 +245,7 @@ inline bool valid_outer_config(cpu::Engine& engine, uint64_t sp, uint64_t id, ui
         return engine.memory().read(address, bytes) == cpu::CopyResult::ok
             ? std::bit_cast<uint64_t>(bytes) : uint64_t{};
     };
-    if (word(sp + 0x68) != sp + 0xa8 || word(sp + 0x70) != bias + 0x1a25b ||
+    if (word(sp + 0x68) != sp + 0xa8 || word(sp + 0x70) != bias + (drawing ? 0x1a27a : 0x1a25b) ||
         word(sp + 0x88) != dcb || word(sp + 0xa8) != sp + 0x118 ||
         word(sp + 0xb0) != bias + 0x262935 || word(sp + 0xf8) != owner ||
         word(sp + 0x100) != owner || word(sp + 0x118) != sp + 0x198 ||
@@ -258,7 +258,8 @@ inline bool valid_outer_config(cpu::Engine& engine, uint64_t sp, uint64_t id, ui
     std::array<uint8_t, 4> reg{};
     return engine.memory().read(id, reg) == cpu::CopyResult::ok && std::bit_cast<uint32_t>(reg) == 0x24a &&
            word(sp + 0x80) == first << 32 && uint32_t(word(sp + 0x98)) == first &&
-           word(sp + 0xd8) == first && word(sp + 0x50) == pair && (!copied || word(dst) == pair);
+           word(sp + 0xd8) == first && word(sp + 0xd0) == (144ull << 32) &&
+           (drawing ? copied : word(sp + 0x50) == pair) && (!copied || word(dst) == pair);
 }
 
 // The UC writer reuses the descriptor upload's outer frames but has

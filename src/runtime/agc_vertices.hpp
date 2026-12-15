@@ -8,7 +8,8 @@
 #include <bit>
 
 namespace ps5::runtime {
-// An initial static draw, two streamed draws and three static reuses.
+// An initial static draw, two streamed draws and three static reuses,
+// then a noncontiguous slice of the original stream.
 // PS5S v1 cannot describe successive versions of a reused slot. Reject the
 // whole vertex stage on ambiguity, preserving earlier diagnostic stages.
 class AgcVertices {
@@ -35,6 +36,12 @@ class AgcVertices {
     uint64_t following_draw{}, following_entry{};
     Descriptors following_descriptors{};
     std::array<uint8_t, 12 * 32> following_records{};
+
+    static constexpr auto outer_slot = reuse_slots.back() - 512;
+    static constexpr uint64_t outer_offset = gpu::outer_stream_first * 32;
+    static constexpr uint64_t outer_pair = (uint64_t(gpu::outer_stream_first) << 32) | vertex_base_offset;
+    Reuse outer{};
+    std::array<uint8_t, gpu::outer_stream_count * 32> outer_records{};
 
     static bool stream_readable(cpu::Engine& engine, const services::DirectMemory& memory,
                                 uint64_t data) {
@@ -78,6 +85,22 @@ public:
     void remember_stream(cpu::Engine& engine, const services::DirectMemory& memory, uint64_t base,
                          uint64_t packet, uint64_t tail, uint64_t data, const Descriptors& staged,
                          DrawSource source = DrawSource::streamed, uint64_t entry = 0) {
+        if (source == DrawSource::outer) {
+            const bool eligible = command && command == base && !outer.packet && reuses == reused.size();
+            command = 0;
+            std::array<uint8_t, 8> pair{};
+            Descriptors installed{};
+            if (!eligible || tail != base + outer_slot || data != stream || staged != stream_descriptors ||
+                packet < reused.back().packet + 12 || packet > tail - 12 || packet % 4 ||
+                entry <= reused.back().entry || entry > base + capacity - 8192 - 8 || entry % 8 ||
+                !readable(engine, memory, base, vertices) || !stream_readable(engine, memory, stream) ||
+                engine.memory().read(entry, pair) != cpu::CopyResult::ok || std::bit_cast<uint64_t>(pair) != outer_pair ||
+                engine.memory().read(tail, installed) != cpu::CopyResult::ok || installed != staged ||
+                engine.memory().read(stream + outer_offset, outer_records) != cpu::CopyResult::ok) return;
+            outer = {packet, entry};
+            command = base;
+            return;
+        }
         const bool eligible = command && command == base && !following_draw;
         seen = true;
         command = 0; // Never fall back to a prefix on a failed publication.
@@ -146,8 +169,8 @@ public:
     bool append(cpu::Engine& engine, const services::DirectMemory& memory,
                 gpu::SubmissionCapture& capture, uint64_t down, uint64_t top) const try {
         const auto& words = capture.commands.words;
-        const size_t draws = following_draw ? 3 + reuses : stream_draw ? 2 : 1;
-        const auto lowest = reuses ? reuse_slots[reuses - 1] :
+        const size_t draws = following_draw ? 3 + reuses + bool(outer.packet) : stream_draw ? 2 : 1;
+        const auto lowest = outer.packet ? outer_slot : reuses ? reuse_slots[reuses - 1] :
                             following_draw ? following_slot : stream_draw ? stream_slot : slot;
         if (!command || capture.origin != gpu::Origin::live || capture.commands.address != command ||
             top != command + capacity || down < command ||
@@ -176,17 +199,18 @@ public:
                 for (size_t i = 0; i < p.pairs.size(); i += 2)
                     if (p.pairs[i] == vertex_base_offset) first_vertex = p.pairs[i + 1];
             }
+            const bool last_stream = outer.packet && found == 3 + reuses;
             if (found >= 2 && found < draws && p.opcode == 0x64) {
-                const auto entry = found == 2 ? following_entry : reused[found - 3].entry;
+                const auto entry = found == 2 ? following_entry : last_stream ? outer.entry : reused[found - 3].entry;
                 const auto n = p.pairs.size();
                 matched_base = words[p.offset] == 0xc0036400 && n >= 2 &&
                     (n - 2) <= entry / 4 && p.address == entry - (n - 2) * 4 &&
-                    p.pairs[n - 2] == vertex_base_offset && p.pairs[n - 1] == (found == 2 ? 24 : 0);
+                    p.pairs[n - 2] == vertex_base_offset && p.pairs[n - 1] == (found == 2 ? 24 : last_stream ? gpu::outer_stream_first : 0);
             }
             if (p.opcode != 0x2d) continue;
             if (found == draws) return false;
-            const auto packet = found < 3 ? packets[found] : reused[found - 3].packet;
-            const auto count = found < 3 ? counts[found] : counts[0];
+            const auto packet = found < 3 ? packets[found] : last_stream ? outer.packet : reused[found - 3].packet;
+            const auto count = found < 3 ? counts[found] : last_stream ? gpu::outer_stream_count : counts[0];
             if (command + p.offset * 4 != packet ||
                 words[p.offset] != 0xc0012d00 || p.payload[0] != count ||
                 !gpu::typed_vertex_range(count, first_vertex) ||
@@ -216,6 +240,13 @@ public:
                 std::bit_cast<uint64_t>(bytes) != vertex_base_offset) return false;
             ranges.push_back({command + reuse_slots[i], descriptors.size()});
         }
+        if (outer.packet) {
+            std::array<uint8_t, 8> bytes{};
+            if (engine.memory().read(outer.entry, bytes) != cpu::CopyResult::ok ||
+                std::bit_cast<uint64_t>(bytes) != outer_pair) return false;
+            ranges.push_back({command + outer_slot, stream_descriptors.size()});
+            ranges.push_back({stream + outer_offset, outer_records.size()});
+        }
         auto extent = [](const gpu::WordBuffer& b) -> gpu::BufferRange {
             return {b.address, b.words.size() * 4};
         };
@@ -234,6 +265,8 @@ public:
                                !stage(stream + stream_records.size(), following_records))) return false;
         for (size_t i = 0; i < reuses; ++i)
             if (!stage(command + reuse_slots[i], descriptors)) return false;
+        if (outer.packet && (!stage(command + outer_slot, stream_descriptors) ||
+                             !stage(stream + outer_offset, outer_records))) return false;
         capture.resources.reserve(ranges.size());
         for (auto& r : pending) capture.resources.push_back(std::move(r));
         return true;
