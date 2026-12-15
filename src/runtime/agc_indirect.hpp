@@ -163,6 +163,15 @@ struct RegisterList {
         return result;
     }
 
+    bool surface_committed(cpu::Engine& engine, uint64_t top, uint64_t tail, uint64_t cursor) const {
+        if (drawn || count != 16 || pending || capacity != 512 ||
+            top < 4 * 4096 + 3 * 512 || table != top - (4 * 4096 + 3 * 512) ||
+            tail != table || cursor < sizeof(indirect::Packet) ||
+            packet != cursor - sizeof(indirect::Packet)) return false;
+        indirect::verify_list(engine, packet, indirect::cx, table, count);
+        return true;
+    }
+
     uint64_t restart(cpu::Engine& engine, const cpu::Registers& args, uint32_t header,
                      uint64_t committed_end, bool surface_split = false) {
         std::array<uint8_t, 8> cursor{};

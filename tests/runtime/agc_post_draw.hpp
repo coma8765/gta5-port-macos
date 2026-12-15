@@ -159,16 +159,22 @@ inline void test_surface_relocation() {
     put(packet + 4, uint32_t(old - 8));
     reject(list, args);
     put(packet, empty);
+    auto can_sync = [&] {
+        return list.surface_committed(*engine, top, down, packet + sizeof(indirect::Packet));
+    };
+    if (can_sync()) throw std::runtime_error("sync before relocation");
     if (patch(list, args, down) || list.capacity != 512 || list.table != down || list.packet != packet)
         throw std::runtime_error("surface table not relocated");
     indirect::verify_list(*engine, packet, indirect::cx, down, 0);
     reject(list, args);
 
+    if (can_sync()) throw std::runtime_error("sync before surface copy");
     constexpr uint64_t dcb = 0x100000, up = packet + sizeof(indirect::Packet);
     engine->map(dcb, 16384, 6);
     put(dcb, std::array<uint64_t, 4>{base, top, up, down});
     for (bool add : {false, true}) {
         list.pending = add ? 16 : 0;
+        if (can_sync()) throw std::runtime_error("sync before surface count");
         auto upload = [&] {
             if (!valid_command_buffer(*engine, dcb, base, up, false, list.table)) return false;
             if (add) indirect::add(*engine, {.rdi = packet, .rsi = 16}, indirect::cx);
@@ -185,6 +191,9 @@ inline void test_surface_relocation() {
         put(dcb + 16, up);
         if (!upload()) throw std::runtime_error("stable surface allocation rejected");
     }
+    list.count = 16;
+    list.pending = 0;
+    if (!can_sync()) throw std::runtime_error("committed surface rejected");
     indirect::verify_list(*engine, packet, indirect::cx, down, 16);
 }
 

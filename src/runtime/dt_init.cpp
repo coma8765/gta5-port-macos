@@ -923,6 +923,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             pending_boundary = true;
         }
         const auto& call = next ? *next : *site++;
+        // No surface sync service, including the global acquire that
+        // enables the line state, may bypass relocation or the upload.
+        if (call.surface_sync && surface_pass == &main.third_draw_passes.back() &&
+            !context.surface_committed(engine, command_base + 4 * 1024 * 1024,
+                                       stack_word(engine, command_buffer + 24), restart_end))
+            return event;
         if (pending_context && (call.service != Service::cx_copy || call.output != 1 ||
             main.context_pairs.empty() || call.length != main.context_pairs.front().wrapper))
             return event;
