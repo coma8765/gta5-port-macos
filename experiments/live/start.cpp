@@ -746,6 +746,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->restored_pass =
                                     state_pass(0x20, 0x2623a1, 0x2d77338, 0x2623b6, 0x2d75ce4, 0x698);
                                 startup.main_call->following_pass = state_pass(0x24, 0x2623c8, 0x2d77398);
+                                startup.main_call->after_sample = state_pass(0x21, 0x262a32, 0x2d77350);
                                 startup.main_call->after_tiles =
                                     state_pass(0x27, 0x26299d, 0x2d773e0, 0x2629b2, 0x2d75d9c, 0x6a0);
                                 startup.main_call->after_six =

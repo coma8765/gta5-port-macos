@@ -384,6 +384,47 @@ inline void test_surface_frame() {
     if (valid(old_return, other)) throw std::runtime_error("changed surface target");
 }
 
+inline void test_restored_sampler() {
+    using namespace ps5::runtime;
+    constexpr uint64_t bias = 0x400000, sp = 0x100008, dcb = 0x200000, owner = 0x300000;
+    constexpr uint64_t input = bias + 0x2d74c5c;
+    constexpr PostDrawContext previous{sp + 16, bias + 0x26299d, bias + 0x2d773e0, 0x27};
+    constexpr PostDrawContext next{sp + 16, bias + 0x262a32, bias + 0x2d77350, 0x21};
+    std::map<uint64_t, uint64_t> saved{
+        {sp + 0xa0, dcb}, {sp + 0xa8, input}, {sp + 0xb8, input},
+        {sp + 0xc8, sp + 0xf8}, {sp + 0xd0, bias + 0x35fa}, {sp + 0xd8, sp + 0xf8},
+        {sp + 0xe0, input}, {sp + 0xe8, dcb}, {sp + 0xf8, sp + 0x168},
+        {sp + 0x100, bias + 0x2629ca}, {sp + 0x118, 11}, {sp + 0x120, 144ull << 32},
+        {sp + 0x128, (11ull << 32) | 2544}, {sp + 0x148, owner}, {sp + 0x150, owner},
+        {sp + 0x168, sp + 0x1e8}, {owner + 0xe30, previous.state}};
+    auto word = [&](uint64_t a) { return saved.at(a); };
+    auto active = [&] { return restored_sampler(sp, bias, dcb, owner, previous, word); };
+    if (!active() || restored_sampler(sp, bias, dcb, owner, next, word) ||
+        outer_sampler(sp, bias, dcb, owner, previous, word))
+        throw std::runtime_error("restored sampler caller confused");
+    for (auto& item : saved) {
+        ++item.second;
+        if (active()) throw std::runtime_error("changed restored sampler accepted");
+        --item.second;
+    }
+    saved[sp + 0xe8] = owner;
+    saved[sp + 0x100] = bias + 0x262848;
+    if (active()) throw std::runtime_error("early sampler frame reused");
+    saved[sp + 0xe8] = dcb;
+    saved[sp + 0x100] = bias + 0x2629ca;
+    saved[sp + 0xa8] = saved[sp + 0xb8] = saved[sp + 0xe0] = input + 8;
+    if (active()) throw std::runtime_error("substituted sampler input");
+    auto unreadable = [](uint64_t) -> uint64_t { throw std::runtime_error("wrapped sampler read"); };
+    if (restored_sampler(UINT64_MAX - 0x1e8, bias, dcb, owner, previous, unreadable) ||
+        restored_sampler(sp, UINT64_MAX, dcb, owner, previous, unreadable) ||
+        restored_sampler(sp, bias, 0, owner, previous, unreadable))
+        throw std::runtime_error("unbounded restored sampler");
+    saved[owner + 0xd70] = previous.state;
+    if (next.selected(owner, word)) throw std::runtime_error("stale sampled state selected");
+    saved[owner + 0xd70] = next.state;
+    if (!next.selected(owner, word)) throw std::runtime_error("sampled state rejected");
+}
+
 inline void test_outer_sampler() {
     using namespace ps5::runtime;
     constexpr uint64_t bias = 0x400000, sp = 0x100008, dcb = 0x200000, owner = 0x300000;
@@ -596,6 +637,7 @@ inline void test_dispatched_surface() {
 }
 
 inline void test_agc_viewport() {
+    test_restored_sampler();
     test_outer_sampler();
     test_dispatched_surface();
     test_outer_viewport();
