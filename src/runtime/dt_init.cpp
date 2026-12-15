@@ -883,8 +883,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (active_context() &&
                     !active_context()->matches(sp + 0x110, main.context_return, main.nested_surface.storage,
                         command_buffer, [&](uint64_t a) { return stack_word(engine, a); })) return event;
+                const auto& nested = nested_target == &main.direct_surface ? main.direct_context : main.nested_context;
                 if (group && (surface_pass || sp > UINT64_MAX - 0x110 ||
-                    !main.nested_context.matches(sp + 0x110, main.nested_surface, command_buffer,
+                    !nested.matches(sp + 0x110, *nested_target, command_buffer,
                         [&](uint64_t a) { return stack_word(engine, a); }))) return event;
                 if (stack_word(engine, sp + 0x178) != sp + 0x1c8 ||
                     stack_word(engine, sp + 0x1a8) != stack_word(engine, pixel) ||
@@ -1071,7 +1072,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (vertex_entry && call.service != Service::draw_auto) return event;
         if (compute_next != Service::sh_upload && compute_next != call.service) return event;
         const bool restart_shader = !frame_step && call.service == Service::sh_indirect;
-        if (restart_shader && !rebind.accepts(2, Service::sh_copy, 0)) return event;
+        if (restart_shader && !rebind.shader_restart(call, main.rebind_calls, event.exit.state, command_buffer,
+                [&](uint64_t a) { return stack_word(engine, a); })) return event;
         if (rebind.pending() && !rebind_step && !restart_shader) return event;
         if (prim_index && !prim_step) return event;
         if (update_active && config.pending && call.service != Service::uc_add) return event;
@@ -2269,6 +2271,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                          surface_pass->target, surface_pass->slot) ||
                     !valid_viewport_source<16>(engine, main.surface_template, call.rsp + 72))
                     throw std::runtime_error("invalid_surface_split_caller");
+            } else if (restart_shader && nested_target == &main.direct_surface) {
+                if (!update_active || surface_pass || next_pass || !shader_list.drawn ||
+                    call.rsp > UINT64_MAX - 0x110 ||
+                    !main.direct_context.matches(call.rsp + 0x110, *nested_target, command_buffer,
+                        [&](uint64_t a) { return stack_word(engine, a); }) ||
+                    stack_word(engine, call.rsp + 0x1d0) != main.context_return ||
+                    !valid_command_buffer(engine, command_buffer, command_base, restart_end, false,
+                                          command_base + DirectTail::slot))
+                    throw std::runtime_error("invalid_nested_shader_restart");
+                pixel_bind.select(engine.memory(), shaders, rebind.pixel_source(main.rebind_calls));
             } else if (restart) {
                 const auto depth = restart_shader ? 0x110u : restart_config ? 0x140u : 0u;
                 if (!update_active || !call.callers || call.output != command_buffer ||

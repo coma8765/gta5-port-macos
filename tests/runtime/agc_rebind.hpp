@@ -5,7 +5,72 @@
 #include <stdexcept>
 #include <map>
 
+inline void test_shader_restart() {
+    using namespace ps5::runtime;
+    constexpr uint64_t bias = 0x800000, main_sp = 0x100000, dcb = bias + 0x2d74368;
+    std::vector<PlatformCall> sites;
+    live_profile::append_pixel_rebind(sites, bias, main_sp);
+    for (size_t start : {0u, 7u}) {
+        PixelRebind state;
+        auto restart = sites.at(start + 2);
+        restart.service = Service::sh_indirect;
+        restart.output = dcb;
+        const auto sp = restart.rsp;
+        const auto pixel = sites[start].source;
+        const auto rbp = sp + 0x38;
+        ps5::cpu::Registers args{.rsp = sp, .rdi = dcb, .rbp = rbp};
+        std::map<uint64_t, uint64_t> words{
+            {rbp, sp + 0x178}, {rbp + 8, bias + 0x268721},
+            {sp + 0x178, sp + 0x1c8}, {sp + 0x180, bias + 0x1d3ea},
+            {sp + 0x1a8, 0x314000}, {pixel, 0x314000}};
+        auto word = [&](uint64_t address) {
+            return words.contains(address) ? words.at(address) : uint64_t{};
+        };
+        auto valid = [&] { return state.shader_restart(restart, sites, args, dcb, word); };
+        if (valid() || state.pixel_source(sites))
+            throw std::runtime_error("unowned shader restart");
+        state.advance(start);
+        if (valid() || state.pixel_source(sites) != pixel)
+            throw std::runtime_error("restart before CX commit");
+        state.advance(start + 1);
+        if (!valid() || !state.accepts(start + 2, Service::sh_copy, 0))
+            throw std::runtime_error("restart consumed shader copy");
+
+        for (auto& [address, value] : words) {
+            ++value;
+            if (valid()) throw std::runtime_error("changed shader restart frame");
+            --value;
+        }
+        for (auto field : {&ps5::cpu::Registers::rdi, &ps5::cpu::Registers::rbp,
+                           &ps5::cpu::Registers::rsp}) {
+            ++(args.*field);
+            if (valid()) throw std::runtime_error("changed shader restart register");
+            --(args.*field);
+        }
+        restart.service = Service::cx_indirect;
+        if (valid()) throw std::runtime_error("context packet used for shader restart");
+        restart.service = Service::sh_indirect;
+        ++restart.output;
+        if (valid()) throw std::runtime_error("wrong restart DCB");
+        --restart.output;
+        restart.callers = sites.at(7 - start + 2).callers;
+        if (valid()) throw std::runtime_error("restart crossed binding groups");
+        restart.callers = sites.at(start + 2).callers;
+        ++sites.at(start + 2).source;
+        if (valid()) throw std::runtime_error("mismatched restart shader slot");
+        --sites.at(start + 2).source;
+        auto truncated = sites;
+        truncated.resize(start + 2);
+        if (state.shader_restart(restart, truncated, args, dcb, word))
+            throw std::runtime_error("incomplete restart group");
+        if (!valid()) throw std::runtime_error("restart failed after restoring owner");
+        state.advance(start + 2);
+        if (valid()) throw std::runtime_error("late shader restart");
+    }
+}
+
 inline void test_agc_rebind() {
+    test_shader_restart();
     using ps5::runtime::PixelRebind;
     using ps5::runtime::Service;
     constexpr uint64_t dcb = 0x20000;
