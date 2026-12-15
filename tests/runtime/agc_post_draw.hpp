@@ -622,7 +622,78 @@ inline void test_direct_sample() {
     if (valid()) throw std::runtime_error("prior sampler resume accepted");
 }
 
+inline void test_final_sync() {
+    using namespace ps5::runtime;
+    constexpr uint64_t sp = 0x100008, bias = 0x400000, dcb = 0x200000, owner = 0x300000;
+    constexpr uint32_t last = 10;
+    std::map<uint64_t, uint64_t> saved{
+        {sp + 0x78, sp + 0xf8}, {sp + 0x80, bias + 0x1cffe},
+        {sp + 0xc0, dcb}, {sp + 0xd8, dcb}, {sp + 0xe0, 144ull << 32},
+        {sp + 0xe8, 2544}, {sp + 0xf8, sp + 0x168}, {sp + 0x100, bias + 0x262965},
+        {sp + 0x118, 0x42b400000000000bull}, {sp + 0x120, 144ull << 32},
+        {sp + 0x128, (11ull << 32) | 2544}, {sp + 0x148, owner},
+        {sp + 0x150, owner}, {sp + 0x168, sp + 0x1e8},
+        {sp + 0x170, bias + 0x263b32}};
+    auto word = [&](uint64_t a) { return saved.at(a); };
+    auto active = [&](uint32_t i) { return outer_sync_frame(sp, bias, dcb, owner, word, true, i); };
+    if (!active(last) || active(last - 1) || active(last + 1) || active(UINT32_MAX) ||
+        outer_sync_frame(sp, bias, dcb, owner, word))
+        throw std::runtime_error("invalid final viewport selection");
+    for (auto& entry : saved) {
+        ++entry.second;
+        if (active(last)) throw std::runtime_error("changed final viewport frame");
+        --entry.second;
+    }
+    saved[sp + 0x100] = bias + 0x2628fb;
+    if (active(last)) throw std::runtime_error("loop return used at exit");
+    saved[sp + 0x100] = bias + 0x262965;
+    saved[sp + 0xe8] = 2400;
+    if (active(last - 1)) throw std::runtime_error("early viewport exit");
+    saved[sp + 0xe8] = 2544;
+
+    PlatformCall site{Service::event_write, 1, 2, sp, dcb, 16};
+    site.callers = PlatformCall::Callers{sp + 0x78, sp + 0xf8, bias + 0x1cffe, bias + 0x2628fb};
+    ps5::cpu::Registers r{};
+    r.rbp = sp + 0x78;
+    for (auto type : {Service::event_write, Service::acquire}) {
+        auto selected = site;
+        selected.service = type;
+        if (type == Service::acquire) selected.source = 0;
+        if (!finish_sync_site(selected, bias) || !selected.callers->matches(r, word) ||
+            finish_sync_site(selected, bias) || site.callers->matches(r, word))
+            throw std::runtime_error("wrong terminal sync caller");
+        auto missing = site;
+        missing.callers.reset();
+        if (finish_sync_site(missing, bias)) throw std::runtime_error("no terminal caller");
+    }
+    for (auto type : {Service::scratch, Service::scratch_copy, Service::scratch_patch, Service::acquire}) {
+        auto inner = site;
+        inner.service = type;
+        inner.source = 1;
+        inner.callers->parent_resume = bias + 0x1cffe;
+        if (!finish_sync_site(inner, bias) || inner.callers->parent_resume != bias + 0x1cffe)
+            throw std::runtime_error("patched an inner sync return");
+    }
+    auto wrong = site;
+    wrong.service = Service::copy;
+    if (finish_sync_site(wrong, bias)) throw std::runtime_error("unexpected sync service");
+    wrong = site;
+    wrong.source = 17;
+    if (finish_sync_site(wrong, bias)) throw std::runtime_error("unexpected sync event");
+    wrong.service = Service::acquire;
+    if (finish_sync_site(wrong, bias)) throw std::runtime_error("unexpected acquire kind");
+    wrong = site;
+    ++wrong.callers->resume;
+    if (finish_sync_site(wrong, bias)) throw std::runtime_error("unrelated sync caller");
+    wrong = site;
+    ++wrong.callers->parent_resume;
+    if (finish_sync_site(wrong, bias) || finish_sync_site(site, UINT64_MAX) ||
+        finish_sync_site(site, 0))
+        throw std::runtime_error("invalid final sync profile");
+}
+
 inline void test_outer_sync_frame() {
+    test_final_sync();
     using namespace ps5::runtime;
     constexpr uint64_t sp = 0x100008, bias = 0x400000, dcb = 0x200000, owner = 0x300000;
     std::map<uint64_t, uint64_t> saved{
