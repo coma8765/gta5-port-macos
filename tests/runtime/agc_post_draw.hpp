@@ -524,6 +524,21 @@ inline void test_post_draw_list() {
     wrong = restored;
     wrong.resume = second.resume;
     if (wrong.restores(second, post)) throw std::runtime_error("line return reused for restore");
+    // A subsequent caller selects a different entry in the same owner.
+    constexpr ps5::runtime::PostDrawContext next_state{sp, caller + 176, owner + 384, 0x31};
+    constexpr uint64_t next_slot = owner + 0xf70;
+    slots[sp + 0xd4] = next_state.selector;
+    slots[sp + 0xf0] = next_state.resume;
+    slots[sp + 0xa0] = slots[next_slot] = next_state.state;
+    auto next_selected = [&] {
+        return next_state.matches(sp, caller, owner, dcb, [&](auto address) { return slots.at(address); });
+    };
+    if (!next_selected() || streamed() || matches()) throw std::runtime_error("later selector rejected");
+    for (auto key : {sp + 0xd4, sp + 0xa0, sp + 0xd8, sp + 0xf0, sp + 0x138, next_slot}) {
+        ++slots[key];
+        if (next_selected()) throw std::runtime_error("changed later selector accepted");
+        --slots[key];
+    }
     constexpr ps5::runtime::PostDrawContext follow{sp, caller + 64, owner + 96, 0x24};
     slots[sp + 0xd4] = follow.selector;
     slots[sp + 0xf0] = follow.resume;

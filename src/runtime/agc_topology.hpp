@@ -47,6 +47,7 @@ inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint6
         case 0x22: if (resume != 0x2623e8) return false; break;
         case 0x23: if (resume != 0x262408) return false; break;
         case 0x24: if (resume != 0x2623c8) return false; break;
+        case 0x31: if (resume != 0x262633) return false; break;
         case 0x28:
             if (resume != 0x262381 && resume != 0x26245d &&
                 resume != 0x2624c6 && resume != 0x2625d3) return false;

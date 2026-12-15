@@ -133,6 +133,7 @@ struct MainCall {
     SurfacePass later_lines{}, later_restore{}, repeated_lines{}, sampler_pass{};
     SamplerRestore sampler_restore{};
     SurfacePass compute_lines{}, compute_restore{}, repeated_triangles{};
+    SurfacePass next_state{};
 
     const SurfacePass* triangle_restore(const SurfacePass* active) const {
         const auto checked = [&](const SurfacePass& prior, const SurfacePass& next) {
