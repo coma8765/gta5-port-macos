@@ -1,5 +1,6 @@
 #import <Metal/Metal.h>
 #include "pixel_renderer.hpp"
+#include "metal_blend.hpp"
 #include "gpu/shader/pixel.hpp"
 #include "gpu/shader/interpolation_msl.hpp"
 #include "gpu/shader/masked_msl.hpp"
@@ -92,13 +93,13 @@ struct PixelRenderer::Resources {
         Mode mode;
         std::vector<Word> code, vertex;
         id<MTLLibrary> library;
-        id<MTLRenderPipelineState> pipeline[2]{};
+        id<MTLRenderPipelineState> pipeline[blend_mode_count]{};
     };
     std::array<Variant, 4> variants{};
     unsigned translations{}, pipelines{};
 
     int prepare(Mode mode, std::span<const Word> code, std::span<const Word> vertex,
-                bool blend, Variant*& result) {
+                BlendMode blend, Variant*& result) {
         for (auto& v : variants) {
             if (v.library && v.mode == mode && std::ranges::equal(v.code, code) &&
                 std::ranges::equal(v.vertex, vertex)) {
@@ -140,20 +141,17 @@ struct PixelRenderer::Resources {
             if (!candidate.library) return fail("pixel_compile ", error);
         }
         auto& variant = result ? *result : candidate;
-        if (variant.pipeline[blend]) return 0;
+        auto& pipeline = variant.pipeline[static_cast<unsigned>(blend)];
+        if (pipeline) return 0;
         auto desc = [MTLRenderPipelineDescriptor new];
         desc.vertexFunction = [variant.library newFunctionWithName:@"triangle"];
         desc.fragmentFunction = [variant.library newFunctionWithName:@"pixel_main"];
         auto color = desc.colorAttachments[0];
         color.pixelFormat = MTLPixelFormatRGBA8Unorm;
-        color.blendingEnabled = blend;
-        color.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
-        color.sourceAlphaBlendFactor = MTLBlendFactorOne;
-        color.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        color.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        configure_blend(color, blend);
         NSError* error = nil;
-        variant.pipeline[blend] = [device newRenderPipelineStateWithDescriptor:desc error:&error];
-        if (!variant.pipeline[blend]) return fail("pixel_pipeline ", error);
+        pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+        if (!pipeline) return fail("pixel_pipeline ", error);
         ++pipelines;
         if (!result) {
             // FIFO replacement after successful compilation. The prior draw
@@ -205,7 +203,7 @@ int PixelRenderer::encode(Mode mode, std::span<const Word> code, const ImageView
     @autoreleasepool {
         auto& r = *resources;
         Resources::Variant* variant = nullptr;
-        if (int rc = r.prepare(mode, code, vertex, state.source_over, variant)) return rc;
+        if (int rc = r.prepare(mode, code, vertex, state.blend, variant)) return rc;
         auto src = upload(r.device, texture, MTLTextureUsageShaderRead);
         auto dst = upload(r.device, target, MTLTextureUsageRenderTarget);
         if (!src || !dst) return fail("pixel_textures");
@@ -217,7 +215,7 @@ int PixelRenderer::encode(Mode mode, std::span<const Word> code, const ImageView
         auto commands = [r.queue commandBuffer];
         auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
         if (!encoder) return fail("pixel_encoder");
-        [encoder setRenderPipelineState:variant->pipeline[state.source_over]];
+        [encoder setRenderPipelineState:variant->pipeline[static_cast<unsigned>(state.blend)]];
         [encoder setViewport:MTLViewport{state.x, state.y, state.width, state.height, 0, 1}];
         [encoder setScissorRect:MTLScissorRect{state.left, state.top, state.scissor_width, state.scissor_height}];
         if (!vertices.empty())

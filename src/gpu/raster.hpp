@@ -5,16 +5,22 @@
 #include <cmath>
 
 namespace ps5::gpu {
+enum class BlendMode : unsigned { disabled, source_over, max_alpha };
+inline constexpr unsigned blend_mode_count = 3;
+enum class WindowOffset { unknown, verified_reset_zero };
+
 struct RasterState {
     double x, y, width, height;
     Word left, top, scissor_width, scissor_height;
-    bool source_over;
+    BlendMode blend = BlendMode::disabled;
     Word vertex_count = 3;
     Word first_vertex = 0;
 };
 
 // Reject invalid encoder arguments even when called with a hand-built state.
 inline void validate_raster(const RasterState& r, Word width, Word height, std::size_t offset) {
+    if (static_cast<unsigned>(r.blend) >= blend_mode_count)
+        throw Error{"unsupported_blend", offset};
     if (!ordered_draw_range(r.vertex_count, r.first_vertex))
         throw Error{"unsupported_draw", offset};
     if (!width || !height || width > 16384 || height > 16384 ||
@@ -31,7 +37,8 @@ inline void validate_raster(const RasterState& r, Word width, Word height, std::
 // GFX10.3 PA_CL_VPORT_*, PA_SC_VPORT_SCISSOR_0_*, CB_BLEND0_CONTROL
 // and VGT_PRIMITIVE_TYPE. Register offsets are absolute dword indices.
 // One viewport, one scissor, fixed depth range [0,1], triangle list, MRT0.
-inline RasterState resolve_raster(const CommandEvent& draw, Word width, Word height) {
+inline RasterState resolve_raster(const CommandEvent& draw, Word width, Word height,
+                                  WindowOffset initial = WindowOffset::unknown) {
     if (draw.kind != CommandKind::draw || !ordered_draw_range(draw.count, draw.first_vertex()))
         throw Error{"unsupported_draw", draw.offset};
     if (draw.require(0xc242) != 4) throw Error{"unsupported_topology", draw.offset};
@@ -42,26 +49,37 @@ inline RasterState resolve_raster(const CommandEvent& draw, Word width, Word hei
     if (fp(0xa113) != 1 || fp(0xa114) != 0)
         throw Error{"unsupported_viewport", draw.offset};
 
-    // Scissor TL must disable the window offset. Both pairs use 15-bit
-    // coordinates and an exclusive bottom-right edge.
+    // A clear WINDOW_OFFSET_DISABLE bit makes PA_SC_WINDOW_OFFSET live.
+    // An explicit register write supersedes any verified initial state.
     const Word tl = draw.require(0xa094), br = draw.require(0xa095);
     const Word left = tl & 0x7fff, top = (tl >> 16) & 0x7fff;
     const Word right = br & 0x7fff, bottom = br >> 16;
-    if ((tl & 0x80008000) != 0x80000000 || (br & 0x80008000) ||
+    if ((tl & 0x8000) || (br & 0x80008000) ||
         right <= left || bottom <= top)
         throw Error{"unsupported_scissor", draw.offset};
 
-    // Separate alpha, ADD, RGB=(SRC_ALPHA, INV_SRC_ALPHA),
-    // alpha=(ONE, INV_SRC_ALPHA). Reject all other enabled modes.
-    const Word blend = draw.require(0xa1e0);
-    // ENABLE may be cleared without resetting the previous factors. Keep
-    // bits 13..15 reserved and reject DISABLE_ROP3 in either mode.
-    const bool enabled = (blend & (1u << 30)) != 0;
-    if ((blend & 0x8000e000) || (enabled && blend != 0x65010504))
-        throw Error{"unsupported_blend", draw.offset};
+    if (!(tl & 0x80000000)) {
+        const auto window = draw.get(0xa080);
+        if (!window && initial != WindowOffset::verified_reset_zero)
+            throw Error{"unknown_window_offset", draw.offset};
+        if (window && *window != 0)
+            throw Error{"unsupported_window_offset", draw.offset};
+    }
+
+    // AMD PAL gfx9_plus_merged_registers.h CB_BLEND0_CONTROL and
+    // gfx9_plus_merged_enum.h CombFunc. Both enabled profiles use RGB
+    // ADD with SRC_ALPHA and INV_SRC_ALPHA. ALPHA_COMB_FCN[23:21] = 3
+    // selects MAX with both factors ONE in the second profile.
+    const Word control = draw.require(0xa1e0);
+    BlendMode blend = BlendMode::disabled;
+    if (control == 0x65010504) blend = BlendMode::source_over;
+    else if (control == 0x61610504) blend = BlendMode::max_alpha;
+    // ENABLE clear ignores factors, including the observed 0x21010101.
+    // Still reject reserved bits and DISABLE_ROP3.
+    else if (control & 0xc000e000) throw Error{"unsupported_blend", draw.offset};
 
     RasterState result{ox - sx, oy + sy, 2 * sx, -2 * sy,
-                       left, top, right - left, bottom - top, enabled, draw.count, draw.first_vertex()};
+                       left, top, right - left, bottom - top, blend, draw.count, draw.first_vertex()};
     validate_raster(result, width, height, draw.offset);
     return result;
 }

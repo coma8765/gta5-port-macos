@@ -99,7 +99,7 @@ def capture(sync=True, frame_prefix=(), sampler=0x92, origin=1, source=texture, 
             vs_layout=8, buffer=vertex_buffer, stride=24, records=3, payload=vertices(),
             rebind=(), second_source=first, table_in_target=False, vertex_prefix=0, counts=(3, 3),
             vs_rsrc1=1, views=None, image=None, attachment=None, write_pixel=None,
-            bases=(None, None)):
+            bases=(None, None), extra_context=()):
     # For the vertex rebind test, restrict the producer to a single texel
     # and restore the full scissor before issuing the consuming draw.
     tl, br = 0x80000000, 0x00400020
@@ -114,7 +114,7 @@ def capture(sync=True, frame_prefix=(), sampler=0x92, origin=1, source=texture, 
               0x31d, 0, 0x3b0, (63 << 14) | 63, 0x3b8, 0x09000000,
               0x10f, fp(32), 0x110, fp(32), 0x111, fp(-32), 0x112, fp(32),
               0x113, fp(1), 0x114, 0, 0x94, tl, 0x95, br,
-              0x1e0, 0)
+              0x1e0, 0, *extra_context)
     words = [0xc0039f00, 0x1000, 0, 0x80000000, len(cx)//8,
              0xc0036400, 0x2000, 0, 0x80000000, 1,
              0xc0107600, 8, (entry >> 8) & 0xffffffff, entry >> 40, 1, 24,
@@ -420,6 +420,21 @@ with tempfile.TemporaryDirectory() as directory:
     row = bytes((60, 32, 16, 255))*32 + bytes((8, 32, 80, 255))*32
     if rectangle != row*64:
         raise RuntimeError("incomplete six-vertex rectangle")
+    # With WINDOW_OFFSET_DISABLE clear, an explicit zero offset lets
+    # the scissor select the left half. Alpha MAX preserves 192 on the
+    # even columns and replaces 64 by 128 on the odd columns.
+    old = bytes((20, 40, 60, 192, 20, 40, 60, 64))
+    transparent = dict(six, counts=(6,), sync=False, attachment=old*2048,
+                       image=bytes((220, 40, 60, 128))*4096)
+    window = (0x94, 0, 0x80, 0, 0x1e0)
+    maximum = run(path, extra_context=(*window, 0x61610504), **transparent)
+    if maximum != (bytes((65, 30, 45, 192, 65, 30, 45, 128))*16 + old*16)*64:
+        raise RuntimeError("wrong RGB or MAX alpha")
+    disabled = run(path, extra_context=(*window, 0x21010101), **transparent)
+    if disabled != (bytes((110, 20, 30, 128))*32 + old*16)*64:
+        raise RuntimeError("disabled blend modified fragment output")
+    run(path, b"unknown_window_offset", extra_context=(0x94, 0), **transparent)
+    run(path, b"unsupported_window_offset", extra_context=(0x94, 0, 0x80, 1), **transparent)
     # The recorded flip does not present anything. The two draws retain the
     # same target bytes despite the relocated scratch synchronization.
     frame_header = (0xc0001200, 9, 0xc004105c, 1, 0, 1, 0, 0)
