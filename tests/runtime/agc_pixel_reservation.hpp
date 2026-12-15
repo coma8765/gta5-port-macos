@@ -121,6 +121,13 @@ inline void test_pixel_cursor() {
     if (cursor.reserve(*engine, args, base, 16) != next || cursor.end != next + 72 ||
         !runtime::valid_command_buffer(*engine, dcb, base, next + 72, false, table))
         throw std::runtime_error("wrong end of post-compute pixel packet");
+    constexpr uint64_t views = 0x100008;
+    if (runtime::direct_config_ready(views - 16, views, 0, 0) ||
+        runtime::direct_config_ready(views - 16, views, 1, 0) ||
+        runtime::direct_config_ready(views - 16, views, 0, 1) ||
+        !runtime::direct_config_ready(views - 16, views, 1, 1) ||
+        !runtime::direct_config_ready(views - 64, views, 0, 0))
+        throw std::runtime_error("direct configuration escaped its upload phase");
     runtime::PixelPublication publication;
     if (publication.can_sample() || !publication.can_reserve())
         throw std::runtime_error("cursor enabled sampler before payload");

@@ -87,8 +87,10 @@ inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint6
 
 // The fourth topology caller returns directly to the update frame.
 // Its local mode overwrites the upper half of one saved owner pointer.
+enum class DirectReturn : uint64_t { topology = 0x1c85f, views = 0x1c87c, config = 0x1c887, draw = 0x1c895 };
+
 inline bool valid_direct_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t bias,
-                                  uint64_t owner, bool writer = false) {
+                                  uint64_t owner, DirectReturn caller = DirectReturn::topology) {
     if (!sp || sp > UINT64_MAX - 0x2b8 || !owner || owner > UINT32_MAX ||
         bias > UINT64_MAX - 0x2d74787 || dcb != bias + 0x2d74368) return false;
     std::array<uint8_t, 20 * sizeof(uint64_t)> bytes{};
@@ -97,7 +99,7 @@ inline bool valid_direct_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb
         engine.memory().read(dcb + 0x41c, mode) != cpu::CopyResult::ok ||
         std::bit_cast<uint32_t>(mode) != 4) return false;
     auto saved = std::bit_cast<std::array<uint64_t, 20>>(bytes);
-    return saved[0] == sp + 0x1c8 && saved[1] == bias + (writer ? 0x1c87c : 0x1c85f) &&
+    return saved[0] == sp + 0x1c8 && saved[1] == bias + uint64_t(caller) &&
            saved[2] == (owner | (5ull << 32)) && saved[3] == dcb &&
            saved[4] == sp + 0x238 && saved[5] == bias + 0x26273c &&
            saved[14] == owner && saved[15] == owner &&
@@ -108,7 +110,7 @@ inline bool valid_direct_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb
 // to the same update but the inner return now follows the shader call.
 inline bool valid_direct_writer(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t bias,
                                 uint64_t owner) {
-    if (sp <= 0x110 || !valid_direct_topology(engine, sp - 0x110, dcb, bias, owner, true))
+    if (sp <= 0x110 || !valid_direct_topology(engine, sp - 0x110, dcb, bias, owner, DirectReturn::views))
         return false;
     std::array<uint8_t, 16> bytes{};
     return engine.memory().read(sp + 0x68, bytes) == cpu::CopyResult::ok &&

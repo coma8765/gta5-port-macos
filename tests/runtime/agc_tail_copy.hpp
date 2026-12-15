@@ -69,6 +69,34 @@ inline void test_direct_tail_copy() {
     engine->read(copy.rdi, result);
     engine->read(copy.rdi + 512, saved);
     if (result != source || saved != page) throw std::runtime_error("direct tail extent changed");
+    const runtime::PlatformCall first{runtime::Service::copy, 1, 2, 3, base + 0x3fce00,
+                                      dcb - 36, 32, base + 0x4000};
+    views = std::bit_cast<runtime::VertexDescriptors>(std::array<uint64_t, 4>{
+        first.options | (32ull << 48), 6, (first.options + 16) | (32ull << 48), 6});
+    engine->write(first.source, views);
+    if (!tail.views(*engine, writer + 0x70, dcb, base, cursor, bias, owner, first, views,
+                    runtime::DirectReturn::views)) throw std::runtime_error("direct views rejected");
+    constexpr uint64_t id = dcb + 0x80, dst = base + 0x3fd000, sp = writer + 0x30;
+    put(writer + 0xa0, bias + 0x1c887);
+    put(id, 0x24au);
+    put(sp + 0x50, uint64_t{0x24a});
+    auto config = [&](bool copied, bool draw = false) {
+        return tail.config(*engine, sp, dcb, base, cursor, bias, owner, first, views, id, dst, copied, draw);
+    };
+    if (config(false)) throw std::runtime_error("uninstalled views accepted");
+    engine->write(copy.rdi, views);
+    if (!config(false) || config(true)) throw std::runtime_error("wrong direct UC copy phase");
+    put(dst, uint64_t{0x24a});
+    if (!config(true) || config(true, true)) throw std::runtime_error("wrong direct UC add phase");
+    put(writer + 0xa0, bias + 0x1c895);
+    if (!config(true, true)) throw std::runtime_error("direct draw rejected");
+    for (auto address : {copy.rdi + 31, first.source, writer + 0x110, id, dst + 4, dcb + 16, dcb + 24}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        put(address, uint8_t(byte[0] ^ 1));
+        if (config(true, true)) throw std::runtime_error("changed direct draw state");
+        engine->write(address, byte);
+    }
 }
 
 inline void test_tail_copy() {
