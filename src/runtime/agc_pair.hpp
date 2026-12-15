@@ -63,9 +63,19 @@ struct PostDrawContext {
                original.resume && original.resume != resume && original.resume != lines.resume;
     }
 
+    // The state wrapper reuses the viewport stack. Check the loop exit
+    // still held by its parent before accepting either register pair.
+    bool after_tiles(uint64_t frame, uint64_t bias, auto word) const {
+        return frame && frame == sp && frame <= UINT64_MAX - 0x11f &&
+               bias && bias <= UINT64_MAX - 0x2d773e0 &&
+               selector == 0x27 && resume == bias + 0x26299d && state == bias + 0x2d773e0 &&
+               uint32_t(word(sp + 0x108)) == 11 && word(sp + 0x110) == (144ull << 32) &&
+               word(sp + 0x118) == ((11ull << 32) | 2544);
+    }
+
     bool selected(uint64_t owner, auto word) const {
         if (selector != 0x20 && selector != 0x22 && selector != 0x23 &&
-            selector != 0x24 && selector != 0x28 && selector != 0x31 && selector != 0x32) return false;
+            selector != 0x24 && selector != 0x27 && selector != 0x28 && selector != 0x31 && selector != 0x32) return false;
         const uint64_t slot = 0x948 + selector * 32 + 8;
         return owner && owner <= UINT64_MAX - slot - 7 && state && state <= UINT64_MAX - 19 &&
                word(owner + slot) == state;
