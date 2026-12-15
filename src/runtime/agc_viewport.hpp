@@ -37,6 +37,33 @@ inline bool valid_surface_frame(uint64_t sp, uint64_t dcb, uint64_t pass,
            state && state <= UINT64_MAX - 0x687 && word(state + 0x680) == word(sp + 0xf0);
 }
 
+struct OuterViewport {
+    using Bytes = std::array<uint8_t, 10 * 8>;
+    uint64_t destination{};
+    Bytes snapshot{};
+
+    bool frame(uint64_t sp, uint64_t bias, uint64_t dcb, uint64_t owner, auto word) const {
+        return sp && sp <= UINT64_MAX - 0x22f && bias && bias <= UINT64_MAX - 0x263b32 &&
+               owner && dcb && word(sp + 0x100) == dcb && word(sp + 0x138) == sp + 0x1a8 &&
+               word(sp + 0x140) == bias + 0x2628fb && word(sp + 0x188) == owner &&
+               word(sp + 0x190) == owner && word(sp + 0x1a8) == sp + 0x228 &&
+               word(sp + 0x1b0) == bias + 0x263b32;
+    }
+
+    // The guest can change both the stack values and the copied list
+    // between callbacks. Preserve what was supplied to the copy.
+    bool check(cpu::Engine& engine, uint64_t source, uint64_t dst, bool add) {
+        Bytes bytes{};
+        if (!dst || !source || dst > UINT64_MAX - sizeof(bytes) || source > UINT64_MAX - sizeof(bytes) ||
+            engine.memory().read(source, bytes) != cpu::CopyResult::ok) return false;
+        if (add) return destination == dst && bytes == snapshot;
+        if (destination) return false;
+        destination = dst;
+        snapshot = bytes;
+        return true;
+    }
+};
+
 // The guest computes the values on its stack. Only the register IDs are
 // fixed by the template. After memcpy the full table must match the stack.
 template<size_t Count = 10>

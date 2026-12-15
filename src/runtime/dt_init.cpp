@@ -473,6 +473,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     bool target_upload{};
     DispatchRestart target_dispatch{};
     auto target_site = main.outer_sync.begin();
+    bool viewport_pending{};
+    OuterViewport outer_viewport{};
     enum class SampleStep { inactive, sync, writer, copy };
     auto nested_sample = SampleStep::inactive;
     bool direct_flush{};
@@ -957,6 +959,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (rebind.pending()) pixel_bind.select(engine.memory(), shaders, pixel);
                 next = *bind;
                 rebind_step = true;
+            } else if (viewport_pending) {
+                const auto& viewport = main.outer_viewport[context.pending != 0];
+                if (!update_active || viewport.return_pc != ret || viewport.rsp != event.exit.state.rsp)
+                    return event;
+                next = viewport;
             } else if (target_dispatch.packet) {
                 if (!update_active || target_site == main.outer_sync.end() ||
                     target_site->return_pc != ret || target_site->rsp != event.exit.state.rsp)
@@ -1081,6 +1088,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             return event;
         // A later callback can share the same trap and stack depth.
         // Match the exact sequence selected for this dispatch.
+        if (viewport_pending) {
+            const auto& viewport = main.outer_viewport[context.pending != 0];
+            if (call.return_pc != viewport.return_pc || call.rsp != viewport.rsp ||
+                call.service != (context.pending ? Service::cx_add : Service::cx_copy) ||
+                call.output != 10 || call.source != call.rsp + 72 ||
+                !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end, false, pixel_cursor.table) ||
+                !outer_viewport.frame(call.rsp, main.topology_bias, command_buffer, main.nested_surface.storage,
+                                      [&](uint64_t a) { return stack_word(engine, a); })) return event;
+        }
         const bool target_sync = target_dispatch.packet != 0;
         if (target_sync) {
             if (target_site == main.outer_sync.end() || call.return_pc != target_site->return_pc ||
@@ -2662,7 +2678,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     }
                 } else if (call.output != 10 || stack_word(engine, sp + 184) != sp + 312 ||
                            stack_word(engine, sp + 320) != call.parent_return ||
-                           !valid_viewport(engine, main.viewport_template, call.source, dst, add))
+                           !valid_viewport(engine, main.viewport_template, call.source, dst, add) ||
+                           (viewport_pending && !outer_viewport.check(engine, call.source, dst, add)))
                     throw std::runtime_error("invalid_viewport_caller");
             }
             const bool cx = call.service <= Service::cx_add, uc = call.service >= Service::uc_indirect;
@@ -2921,10 +2938,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             ++platform_calls;
         } else {
+            if (viewport_pending && call.service == Service::cx_add) viewport_pending = false;
             if (target_sync && ++target_site == main.outer_sync.end()) {
                 if (call.service != Service::acquire || call.source) return event;
                 pixel_cursor.end = stack_word(engine, command_buffer + 16);
                 target_dispatch = {};
+                viewport_pending = true;
             }
             if (gain_step) {
                 update_voice = stack_word(engine, call.rsp + 24);

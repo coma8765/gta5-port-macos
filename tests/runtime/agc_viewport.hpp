@@ -43,6 +43,54 @@ inline void test_viewport_pairs() {
     }
 }
 
+inline void test_outer_viewport() {
+    using namespace ps5;
+    constexpr uint64_t bias = 0x400000, sp = 0x100008, dcb = 0x200000, owner = 0x300000;
+    runtime::OuterViewport viewport;
+    std::map<uint64_t, uint64_t> saved{
+        {sp + 0x100, dcb}, {sp + 0x138, sp + 0x1a8}, {sp + 0x140, bias + 0x2628fb},
+        {sp + 0x188, owner}, {sp + 0x190, owner}, {sp + 0x1a8, sp + 0x228},
+        {sp + 0x1b0, bias + 0x263b32}};
+    auto word = [&](uint64_t address) { return saved.at(address); };
+    auto frame = [&] { return viewport.frame(sp, bias, dcb, owner, word); };
+    if (!frame() || viewport.frame(UINT64_MAX - 0x228, bias, dcb, owner, word) ||
+        viewport.frame(sp, UINT64_MAX, dcb, owner, word))
+        throw std::runtime_error("outer viewport bounds");
+    for (auto& pair : saved) {
+        ++pair.second;
+        if (frame()) throw std::runtime_error("changed outer viewport frame");
+        --pair.second;
+    }
+    saved[sp + 0x140] = bias + 0x261efd;
+    if (frame()) throw std::runtime_error("early viewport accepted after outer sync");
+
+    constexpr uint64_t source = sp + 72, table = 0x500000;
+    auto engine = cpu::unicorn();
+    engine->map(sp - 8, 16384, 6);
+    engine->map(table, 16384, 6);
+    runtime::OuterViewport::Bytes bytes{};
+    bytes.front() = 1;
+    bytes.back() = 2;
+    engine->write(source, bytes);
+    if (viewport.check(*engine, source, table, true) ||
+        viewport.check(*engine, source, UINT64_MAX, false) ||
+        !viewport.check(*engine, source, table, false) ||
+        viewport.check(*engine, source, table, false) ||
+        viewport.check(*engine, source, table + 8, true))
+        throw std::runtime_error("outer viewport copy ownership");
+    services::guest_memcpy(engine->memory(), table, source, bytes.size());
+    if (!viewport.check(*engine, source, table, true))
+        throw std::runtime_error("outer viewport snapshot rejected");
+    for (auto& byte : bytes) {
+        byte ^= 1;
+        engine->write(source, bytes);
+        engine->write(table, bytes);
+        if (viewport.check(*engine, source, table, true))
+            throw std::runtime_error("rewritten outer viewport accepted");
+        byte ^= 1;
+    }
+}
+
 inline void test_surface_frame() {
     using namespace ps5::runtime;
     constexpr uint64_t sp = 0x100008, dcb = 0x200000, state = 0x300000;
@@ -385,6 +433,7 @@ inline void test_dispatched_surface() {
 inline void test_agc_viewport() {
     test_outer_sampler();
     test_dispatched_surface();
+    test_outer_viewport();
     test_surface_frame();
     test_viewport_pairs<10>();
     test_viewport_pairs<16>();
