@@ -1713,9 +1713,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     const auto packet = agc_draw_auto(engine, args, vertex_cursor,
                                                       streamed ? DrawSource::streamed : DrawSource::initial);
                     // Pin the bytes at packet publication, before guest execution resumes.
-                    if (!streamed)
+                    if (streamed) {
+                        vertex_capture.remember_stream(engine, direct_memory, command_base, packet,
+                            main.stream_views->output, main.stream_views->options, *streamed_vertices);
+                    } else {
                         vertex_capture.remember(engine, direct_memory, command_base, packet,
-                                                main.vertex_copy->output, main.vertex_copy->options, *staged_vertices);
+                            main.vertex_copy->output, main.vertex_copy->options, *staged_vertices);
+                    }
                     return packet;
                 })) return event;
             context.drawn = config.drawn = shader_list.drawn = true;

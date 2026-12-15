@@ -26,6 +26,8 @@ inline void test_agc_vertices() {
     map(0, size);
     map(size, 65536);
     map(size + 65536, 65536);
+    constexpr Address stream = vertices + 65536, mapping = 38 * 65536;
+    map(size + 2 * 65536, mapping);
     engine->protect_data(base, size, 6);
     const auto descriptors = std::bit_cast<std::array<uint8_t, 32>>(std::array<uint64_t, 4>{
         (32ull << 48) | vertices, 0xf00d00000006ull,
@@ -143,4 +145,101 @@ inline void test_agc_vertices() {
     for (size_t i = 0; i < 120; ++i)
         if (packed[i] != records[(i / 20) * 32 + i % 20])
             throw std::runtime_error("unexpected packed vertex attribute");
+
+    // The next draw restarts the UC list and uses another reserved slot.
+    // The descriptor capacity is much larger than the active 24 records.
+    constexpr Address second_tail = tail - 512;
+    const auto views = std::bit_cast<std::array<uint8_t, 32>>(std::array<uint64_t, 4>{
+        (32ull << 48) | stream, (0x4dfacull << 32) | 76800,
+        (32ull << 48) | (stream + 16), (0x38facull << 32) | 76800});
+    std::array<uint8_t, 768> active{};
+    for (size_t i = 0; i < active.size(); ++i) active[i] = uint8_t(17 * i + 3);
+    engine->write(stream, active);
+    engine->write(second_tail, views);
+    engine->write(scratch + 24, std::bit_cast<std::array<uint8_t, 8>>(second_tail));
+    engine->write(uc + 8, std::bit_cast<std::array<uint8_t, 8>>(std::array<Word, 2>{0x24a, 0}));
+    const auto list = runtime::append_agc_packet(*engine, scratch,
+        std::array{0xc0036400u, Word(uc + 8), Word(uc >> 32), 0x80000000u, 1u});
+    args.rsi = 24;
+    const auto next = runtime::agc_draw_auto(*engine, args, list + 20, runtime::DrawSource::streamed);
+    SubmissionCapture two{Origin::live, 1, 1, 0x2000};
+    two.commands = {base, std::vector<Word>(18)};
+    engine->read(base, {reinterpret_cast<uint8_t*>(two.commands.words.data()), 72});
+    runtime::capture_agc_resources(*engine, shaders, two, second_tail, top);
+    if (two.resources.size() != 2 || two.resources.back().address != uc + 8)
+        throw std::runtime_error("missing restarted table");
+
+    const auto initial = pending;
+    auto stage = [&] {
+        pending = initial;
+        pending.remember_stream(*engine, direct, base, next, second_tail, stream, views);
+    };
+    stage();
+    engine->protect_data(stream, mapping, 6);
+    reject(two, second_tail); // GPU visibility cannot be established retroactively.
+    stage();
+    engine->write(stream + 768, std::array<uint8_t, 1>{0xee}); // Unused capacity.
+    auto both = two;
+    if (!pending.append(*engine, direct, both, second_tail, top))
+        throw std::runtime_error("two-draw capture rejected");
+    auto complete = two;
+    complete.resources.push_back({tail, {typed.begin(), typed.end()}});
+    complete.resources.push_back({vertices, {records.begin(), records.end()}});
+    complete.resources.push_back({second_tail, {views.begin(), views.end()}});
+    complete.resources.push_back({stream, {active.begin(), active.end()}});
+    if (both != complete || decode_submission(encode_submission(both)) != complete)
+        throw std::runtime_error("wrong active stream extent");
+
+    reject(two, tail);
+    reject(original, second_tail);
+    changed = two;
+    changed.commands.words[16] = 6;
+    reject(changed, second_tail);
+    changed = two;
+    changed.resources.push_back({stream + 767, {0}});
+    reject(changed, second_tail);
+    changed = two;
+    changed.commands.words.insert(changed.commands.words.end(), {0xc0012d00, 24, 2});
+    reject(changed, second_tail);
+    engine->write(stream + 767, std::array<uint8_t, 1>{0});
+    reject(two, second_tail);
+    engine->write(stream, active);
+    engine->write(second_tail + 31, std::array<uint8_t, 1>{0xff});
+    reject(two, second_tail);
+    engine->write(second_tail, views);
+    // A stale first descriptor invalidates both stages. The two register
+    // snapshots collected before append must remain byte-for-byte intact.
+    auto stale = typed;
+    stale[0] ^= 1;
+    engine->write(tail, stale);
+    reject(two, second_tail);
+    engine->write(tail, typed);
+    auto restored = two;
+    if (!pending.append(*engine, direct, restored, second_tail, top) || restored != complete)
+        throw std::runtime_error("restored initial descriptor rejected");
+    engine->write(vertices + 1, std::array<uint8_t, 1>{0});
+    reject(two, second_tail);
+    engine->write(vertices, records);
+    if (both != complete) throw std::runtime_error("stream capture borrowed guest bytes");
+
+    pending.remember_stream(*engine, direct, base, next, second_tail, stream, views);
+    reject(two, second_tail); // Repeated publication.
+    pending = {};
+    pending.remember_stream(*engine, direct, base, next, second_tail, stream, views);
+    reject(two, second_tail);
+    for (const auto byte : {0u, 6u, 7u, 8u, 16u, 22u, 23u, 24u}) {
+        auto wrong = views;
+        wrong[byte] ^= byte % 16 == 7 ? 0x80 : 1;
+        engine->write(second_tail, wrong);
+        pending = initial;
+        pending.remember_stream(*engine, direct, base, next, second_tail, stream, wrong);
+        reject(two, second_tail);
+    }
+    engine->write(second_tail, views);
+    pending = initial;
+    pending.remember_stream(*engine, direct, base, next, tail, stream, views);
+    reject(two, second_tail);
+    pending = initial;
+    pending.remember_stream(*engine, direct, base, next, second_tail, vertices, views);
+    reject(two, second_tail);
 }
