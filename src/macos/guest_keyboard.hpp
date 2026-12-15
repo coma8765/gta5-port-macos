@@ -7,6 +7,12 @@
 #include <utility>
 
 namespace ps5::macos {
+struct ControllerState {
+    uint32_t buttons{};
+    uint8_t lx{128}, ly{128}, rx{128}, ry{128}, l2{}, r2{};
+    bool operator==(const ControllerState&) const = default;
+};
+
 // One main-thread writer publishes a complete key state to the guest thread.
 // Physical key positions follow HIToolbox/Events.h (kVK_ANSI_* and kVK_*).
 class GuestKeyboard {
@@ -23,12 +29,20 @@ class GuestKeyboard {
     static_assert(count <= 32);
     std::atomic<uint32_t> held_{};
 
-    using Observer = std::function<void(services::Pad::Input, bool)>;
+    std::atomic<ControllerState> controller_{ControllerState{}};
+
+    using Observer = std::function<void(services::Pad::Input, bool, bool)>;
     Observer observer_;
 
 public:
     // Main thread only. Reset invalidates queued edges from the old focus.
     void observe(Observer observer) { observer_ = std::move(observer); }
+
+    void controller(ControllerState state, bool disconnected = false) {
+        auto previous = controller_.exchange(state);
+        if (observer_ && (disconnected || previous != state))
+            observer_(sample(0), disconnected, previous.buttons == state.buttons && !disconnected);
+    }
 
     // Ignore repeats, including those delivered after refocusing the window.
     // Keep aliases distinct so releasing Space while holding Z retains Cross.
@@ -39,7 +53,7 @@ public:
             const auto before = held_.load();
             if (!pressed) held_.fetch_and(~mask);
             else if (!repeat) held_.fetch_or(mask);
-            if (observer_ && held_.load() != before) observer_(sample(0), false);
+            if (observer_ && held_.load() != before) observer_(sample(0), false, false);
             return true;
         }
         return false;
@@ -47,7 +61,8 @@ public:
 
     void reset() {
         held_.store(0);
-        if (observer_) observer_(sample(0), true);
+        controller_.store({});
+        if (observer_) observer_(sample(0), true, false);
     }
 
     services::Pad::Input sample(uint64_t timestamp_us) const {
@@ -81,6 +96,18 @@ public:
         if (held(z) || held(space)) input.buttons |= 0x4000; // Cross
         if (held(c)) input.buttons |= 0x8000; // Square
         if (held(tab)) input.buttons |= 0x00100000; // Touch pad click
+        // Keyboard overrides the corresponding stick axis while a key is
+        // held. Combine actions and cancel contradictory D-pad directions.
+        auto physical = controller_.load();
+        if (!held(a) && !held(d)) input.left_x = physical.lx;
+        if (!held(w) && !held(s)) input.left_y = physical.ly;
+        if (!held(j) && !held(l)) input.right_x = physical.rx;
+        if (!held(i) && !held(k)) input.right_y = physical.ry;
+        if (!held(one)) input.l2 = physical.l2;
+        if (!held(three)) input.r2 = physical.r2;
+        input.buttons |= physical.buttons;
+        if ((input.buttons & 0x50) == 0x50) input.buttons &= ~0x50u;
+        if ((input.buttons & 0xa0) == 0xa0) input.buttons &= ~0xa0u;
         return input;
     }
 };

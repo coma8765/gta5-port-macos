@@ -56,7 +56,7 @@ using namespace ps5::macos;
         task.arguments = [arguments arrayByAddingObject:@"--pad-stdin"];
         _keyboard = keyboard;
         _keyboard->reset();
-        _keyboard->observe([channel](auto state, bool reset) { channel->publish(state, reset); });
+        _keyboard->observe([channel](auto state, bool reset, bool motion) { channel->publish(state, reset, motion); });
     }
     // ps5_live writes qualification logs to stderr. Only stdout is a report.
     task.standardError = NSFileHandle.fileHandleWithNullDevice;

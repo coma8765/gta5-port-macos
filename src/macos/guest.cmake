@@ -2,6 +2,15 @@ include(src/macos/audio.cmake)
 
 add_library(ps5_guest_window STATIC src/macos/guest_input.mm src/macos/guest_window.mm)
 target_include_directories(ps5_guest_window PUBLIC src include)
+target_sources(ps5_guest_window PRIVATE src/macos/controller.mm)
+target_link_libraries(ps5_guest_window PUBLIC "-framework GameController")
+if(BUILD_TESTING)
+    add_executable(controller_test tests/macos/controller.mm)
+    target_compile_options(controller_test PRIVATE -fobjc-arc)
+    target_link_libraries(controller_test PRIVATE ps5_guest_window)
+    add_test(NAME macos.controller COMMAND controller_test)
+endif()
+
 target_compile_options(ps5_guest_window PRIVATE -fobjc-arc)
 target_link_libraries(ps5_guest_window PUBLIC "-framework AppKit" "-framework Metal" "-framework QuartzCore")
 
