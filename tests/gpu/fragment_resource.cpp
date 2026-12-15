@@ -18,6 +18,19 @@ const std::vector<Word> shader{
     0x100e0f00, 0x5e120f06, 0x5e100b04, 0xbefe046a, 0xf8001c0f, 0x00000908, 0xbf810000
 };
 
+// tests/gpu/masked.s assembled for GFX10.3 wave64. The branch skips
+// the first S_ENDPGM and reaches the empty export at the end of the slice.
+const std::vector<Word> masked{
+    0xbfa00002, 0xbefc030c, 0xbe90047e, 0xbefe0a7e, 0xc8200400, 0xc8240500,
+    0xc8210401, 0xc8250501, 0xf0800f08, 0x00400408, 0xbf8c3f70, 0x7c0408f9,
+    0x06869280, 0x7c040cf2, 0x7c040af9, 0x068694f2, 0x87ea126a, 0x87ea6a14,
+    0x8a906a10, 0xbf840013, 0xbefe0a10, 0xc8280000, 0xc82c0100, 0xc8300200,
+    0xc8340300, 0xc8290001, 0xc82d0101, 0xc8310201, 0xc8350301, 0x10081504,
+    0x100a1705, 0x100c1906, 0x100e1b07, 0x5e100b04, 0x5e120f06, 0xbefe0410,
+    0xf8001c0f, 0x00000908, 0xbf810000, 0xbefe0480, 0xf8001c00, 0x00000000,
+    0xbf810000
+};
+
 void put(Resource& r, std::size_t offset, Address value, unsigned bytes = 4) {
     for (unsigned i = 0; i < bytes; ++i) r.bytes.at(offset + i) = uint8_t(value >> (8*i));
 }
@@ -165,6 +178,106 @@ void user_sections() {
         check(resolve_interpolated_fragment(c, 0) == WordBuffer{entry, shader});
     }
 }
+SubmissionCapture masked_fixture() {
+    auto c = fixture();
+    auto& code = c.resources[2];
+    // Offset zero is still a valid interpolation program. The selected
+    // entry is 256 bytes later, with unrelated data after both exits.
+    code.bytes.resize(464, 0xcd);
+    put(c.resources[1], 68, code.bytes.size());
+    for (std::size_t i = 0; i < masked.size(); ++i) put(code, 256 + 4*i, masked[i]);
+    return c;
+}
+
+void masked_bindings() {
+    auto c = masked_fixture();
+    const WordBuffer expected{entry, masked};
+    check(resolve_masked_fragment(decode_submission(encode_submission(c)), 0) == expected);
+
+    // First bind the interpolation program. The second draw writes both
+    // entries and the third restarts the SH table without rewriting LO/HI.
+    c.origin = Origin::live;
+    pair(c.resources[0], 0, allocation);
+    auto first = relocated(header + 0x1000, allocation, 344);
+    put(first, 68, 464);
+    c.resources.push_back(first);
+    Resource replacement{table + 16, std::vector<uint8_t>(32)};
+    pair(replacement, 0, allocation);
+    pair(replacement, 16, entry);
+    c.resources.push_back(replacement);
+    Resource restart{table + 48, std::vector<uint8_t>(8)};
+    put(restart, 0, 10);
+    c.resources.push_back(restart);
+    auto& words = c.commands.words;
+    words[6] = 6;
+    words.insert(words.end(), {
+        0xc0036300, Word(table + 16), Word(table >> 32), 0x80000000, 4,
+        0xc0012d00, 24, 2,
+        0xc0036300, Word(table + 48), Word(table >> 32), 0x80000000, 1,
+        0xc0012d00, 12, 2});
+    auto roundtrip = decode_submission(encode_submission(c));
+    auto other = shader;
+    other[1] = 0xbefc030d;
+    check(resolve_interpolated_fragment(roundtrip, 0) == WordBuffer{allocation, other});
+    check(resolve_masked_fragment(roundtrip, 1) == expected);
+    check(resolve_masked_fragment(roundtrip, 2) == expected);
+
+    // A mismatched profile cannot fall back to an unrelated valid entry.
+    auto mismatch = [&](auto resolve, std::size_t index, Address pc, std::size_t fault) {
+        try {
+            resolve(roundtrip, index);
+        } catch (const Error& e) {
+            check(e.offset == fault && e.word_address == pc + 4*fault && e.operation.has_value());
+            return;
+        }
+        throw std::runtime_error("wrong decoder accepted fragment");
+    };
+    mismatch(resolve_masked_fragment, 0, allocation, 2); // VCC is not a scratch SGPR pair
+    mismatch(resolve_interpolated_fragment, 1, entry, 0);
+}
+
+void masked_resources() {
+    auto fail = [](std::string_view reason, auto modify) {
+        auto c = masked_fixture();
+        modify(c);
+        try {
+            resolve_masked_fragment(c, 0);
+        } catch (const Error& e) {
+            if (e.reason != reason) throw;
+            return;
+        }
+        throw std::runtime_error("invalid masked fragment resource accepted");
+    };
+    fail("missing_fragment_binding", [](auto& c){
+        auto& w = c.commands.words;
+        w.insert(w.begin()+5, {0xc0001200, 9});
+    });
+    fail("missing_fragment_header", [](auto& c){
+        auto& r = c.resources[1];
+        put(r, 8, header + 192, 8);
+        put(r, 192, header + 96, 8);
+        put(r, 236, 1, 2);
+    });
+    fail("invalid_fragment_code", [](auto& c){ c.resources[2].bytes.pop_back(); });
+    // 160 bytes include the first S_ENDPGM but truncate the branch target.
+    fail("invalid_fragment_code", [](auto& c){
+        put(c.resources[1], 68, 256 + 160);
+        c.resources[2].bytes.resize(256 + 160);
+    });
+    fail("missing_fragment_header", [](auto& c){ c.resources[1].bytes[167] ^= 1; });
+    fail("ambiguous_fragment_header", [](auto& c){
+        c.resources.push_back(relocated(header + 0x1000, entry));
+    });
+    fail("invalid_fragment_binding", [](auto& c){ put(c.resources[0], 8, 10); });
+    fail("unexpected_shader_fields", [](auto& c){ c.fragment = {0x8000, masked}; });
+    auto corrupt = [&](std::size_t i, std::string_view reason) {
+        fail(reason, [&](auto& c){ put(c.resources[2], 256 + 4*i, masked[i] ^ 1); });
+    };
+    corrupt(19, "invalid_mask_branch");
+    corrupt(38, "missing_interpolation_end");
+    corrupt(40, "invalid_empty_export");
+    corrupt(42, "missing_mask_end");
+}
 
 void resources() {
     for (auto byte : {0, 4, 8, 32, 64, 68, 90, 152, 156, 160, 167})
@@ -210,6 +323,8 @@ int main() try {
     resources();
     resets();
     user_sections();
+    masked_bindings();
+    masked_resources();
 } catch (const Error& e) {
     std::cerr << e.reason << " at word " << e.offset << '\n';
     return 1;
