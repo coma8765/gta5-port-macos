@@ -1,4 +1,5 @@
 #include "Scene.hpp"
+#include "macos/pad_channel.hpp"
 
 #include <iostream>
 #include <string_view>
@@ -62,6 +63,111 @@ void input() {
 
 }
 
+constexpr uint16_t space = 49, key_d = 2;
+
+// Force every slot to hold distinct older metadata, leaving Cross sampled
+// as held. Queue unobserved movement before focus loss to catch stale input.
+void wrapped_focus() {
+    auto keyboard = std::make_shared<GuestKeyboard>();
+    Scene scene(keyboard, event_time);
+    constexpr auto taps = PadChannel::capacity * 3;
+    for (size_t i = 0; i < taps; ++i) {
+        now = 1000 + i * 10;
+        keyboard->key(space, true);
+        auto pressed = scene.step(now + 1);
+        require(pressed.action && pressed.input_us == now, "wrong timestamp while wrapping");
+        now += 3;
+        keyboard->key(space, false);
+        auto released = scene.step(now + 1);
+        require(!released.action && released.input_us == now, "lost release while wrapping");
+    }
+    now = 4000;
+    keyboard->key(space, true);
+    require(scene.step(4001).action, "initial Cross missing");
+    now = 4002;
+    keyboard->key(key_d, true);
+    now = 4003;
+    keyboard->reset();
+    // Fill the entire retained history after reset, including a fresh Cross
+    // tap. The reset itself must still be observable before the new press.
+    constexpr unsigned history = 32;
+    for (unsigned i = 0; i < history; ++i) {
+        now = 5000 + i * 7;
+        keyboard->key(space, i % 2 == 0);
+    }
+    auto neutral = scene.step(6000);
+    require(!neutral.action && neutral.input_us == 4003 && neutral.x == 160, "wrapped focus reset");
+    for (unsigned i = 0; i < history; ++i) {
+        auto edge = scene.step(6001 + i);
+        require(edge.action == (i % 2 == 0) && edge.x == 160, "wrong edge after refocus");
+        require(edge.input_us == 5000 + i * 7, "stale event time after refocus");
+    }
+    require(scene.step(6100).input_us == 0, "refocus replayed a timestamp");
+}
+
+void overflow_and_motion() {
+    auto keyboard = std::make_shared<GuestKeyboard>();
+    Scene scene(keyboard, event_time);
+    // One more change than the retained history collapses to the latest
+    // snapshot. A subsequent release and motion must still arrive in order.
+    for (unsigned i = 0; i < 33; ++i) {
+        now = 7000 + i;
+        keyboard->key(space, i % 2 == 0);
+    }
+    auto latest = scene.step(7100);
+    require(latest.action && latest.input_us == 7032, "overflow selected stale press");
+    require(scene.step(7101).input_us == 0, "overflow replayed old history");
+    now = 7102;
+    keyboard->key(space, false);
+    for (unsigned i = 0; i < 100; ++i) {
+        now = 7103 + i;
+        keyboard->controller({0, uint8_t(i % 2 ? 255 : 0)});
+    }
+    auto release = scene.step(7300);
+    require(!release.action && release.input_us == 7102 && release.x == 160,
+            "coalesced motion replaced a release");
+    auto motion = scene.step(7301);
+    require(motion.x == 162 && motion.input_us == 7202, "wrong coalesced motion time");
+    // The producer can update the same analog slot after its first poll.
+    now = 7302;
+    keyboard->controller({0, 0});
+    auto reverse = scene.step(7303);
+    require(reverse.x == 160 && reverse.input_us == 7302, "lost same-slot axis reversal");
+    auto held = scene.step(7304);
+    require(held.x == 158 && !held.input_us, "stationary stick repeated an event");
+}
+
+void disconnect_and_pause() {
+    auto keyboard = std::make_shared<GuestKeyboard>();
+    Scene scene(keyboard, event_time);
+    now = 8000;
+    keyboard->key(key_d, true);
+    now = 8001;
+    keyboard->controller({0x4000});
+    auto move = scene.step(8010);
+    require(move.x == 162 && !move.action && move.input_us == 8000, "keyboard setup");
+    auto both = scene.step(8011);
+    require(both.x == 164 && both.action && both.input_us == 8001, "controller setup");
+    now = 8020;
+    keyboard->controller({}, true);
+    now = 8021;
+    keyboard->key(space, true);
+    auto detached = scene.step(8030);
+    require(detached.x == 166 && !detached.action && detached.input_us == 8020,
+            "disconnect lost held keyboard movement");
+    auto fresh = scene.step(8031);
+    require(fresh.x == 168 && fresh.action && fresh.input_us == 8021, "missed new keyboard action");
+
+    now = 8040;
+    scene.resetInput();
+    now = 8050;
+    keyboard->key(space, true);
+    auto paused = scene.step(8060);
+    require(!paused.action && !paused.input_us && paused.x == 168, "pause credited an event");
+    auto resumed = scene.step(8061);
+    require(resumed.action && resumed.input_us == 8050 && resumed.x == 168, "lost post-pause press");
+}
+
 int metal() {
     BatchRenderer renderer;
     auto keyboard = std::make_shared<GuestKeyboard>();
@@ -108,6 +214,12 @@ int metal() {
 int main(int argc, char** argv) try {
     if (argc == 2 && std::string_view(argv[1]) == "--metal") return metal();
     input();
+    wrapped_focus();
+    overflow_and_motion();
+    disconnect_and_pause();
+} catch (const std::runtime_error& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
 } catch (const ps5::gpu::Error& e) {
     std::cerr << e.reason << " at " << e.offset << '\n';
     return 1;
