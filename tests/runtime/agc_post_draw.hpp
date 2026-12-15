@@ -93,7 +93,70 @@ inline void check_post_draw_list(uint32_t header) {
     reject(list, wrong);
 }
 
+inline void test_surface_split() {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    constexpr uint64_t dcb = 0x100000, base = 0x120000, page = 16384;
+    constexpr uint64_t table = base + page - 800, end = base + 64;
+    auto engine = cpu::unicorn();
+    engine->map(dcb, page, 6);
+    engine->map(base, page, 6);
+    engine->protect_data(base, page, 6);
+    auto put = [&](uint64_t address, const auto& value) {
+        engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    put(dcb, std::array<uint64_t, 7>{base, base + page, end, base + page - 4096, 0, 0, 0});
+    const indirect::Packet packet{indirect::cx, uint32_t(table), 0, 0x80000000, 94};
+    put(base, packet);
+    RegisterList list{base, table, 94, 0, 100};
+    const cpu::Registers args{.rdi = dcb, .rsi = table + 94 * 8};
+    auto split = [&](RegisterList& target, const cpu::Registers& r) {
+        return target.restart(*engine, r, indirect::cx, end, true);
+    };
+    auto reject = [&](RegisterList candidate, cpu::Registers r) {
+        std::array<uint8_t, 96> before{}, after{};
+        std::array<uint8_t, 8> cursor{}, checked{};
+        engine->read(base, before);
+        engine->read(dcb + 16, cursor);
+        const auto prior = candidate;
+        try {
+            split(candidate, r);
+        } catch (const std::runtime_error&) {
+            engine->read(base, after);
+            engine->read(dcb + 16, checked);
+            if (before != after || cursor != checked || prior.table != candidate.table ||
+                prior.packet != candidate.packet || prior.capacity != candidate.capacity ||
+                prior.count != candidate.count || prior.pending != candidate.pending)
+                throw std::runtime_error("failed surface split changed commands");
+            return;
+        }
+        throw std::runtime_error("invalid surface split accepted");
+    };
+    auto bad = list;
+    bad.drawn = true;
+    reject(bad, args);
+    bad = list;
+    bad.pending = 1;
+    reject(bad, args);
+    bad = list;
+    bad.capacity = 110;
+    reject(bad, args);
+    auto moved = args;
+    moved.rsi -= 8;
+    reject(list, moved);
+    put(dcb + 16, base);
+    reject(list, args);
+    put(dcb + 16, end);
+    if (split(list, args) != end || list.count || list.pending || list.drawn ||
+        list.packet != end || list.table != args.rsi || list.capacity != 6)
+        throw std::runtime_error("bad surface split");
+    indirect::verify_list(*engine, base, indirect::cx, table, 94);
+    indirect::verify_list(*engine, end, indirect::cx, args.rsi, 0);
+    reject(list, args);
+}
+
 inline void test_post_draw_list() {
+    test_surface_split();
     constexpr uint64_t sp = 0x100008, owner = 0x200000, caller = 0x300000, dcb = 0x400000;
     constexpr ps5::runtime::PostDrawContext post{sp, caller + 16, owner + 32};
     std::map<uint64_t, uint64_t> slots{

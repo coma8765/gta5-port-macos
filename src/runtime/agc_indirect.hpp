@@ -146,15 +146,17 @@ struct RegisterList {
     bool drawn{};
 
     uint64_t restart(cpu::Engine& engine, const cpu::Registers& args, uint32_t header,
-                     uint64_t committed_end) {
+                     uint64_t committed_end, bool surface_split = false) {
         std::array<uint8_t, 8> cursor{};
         if (!committed_end || args.rdi > UINT64_MAX - 23 ||
             engine.memory().read(args.rdi + 16, cursor) != cpu::CopyResult::ok ||
             std::bit_cast<uint64_t>(cursor) != committed_end)
             throw std::runtime_error("changed_restart_cursor");
-        // A completed draw references the old prefix. The new packet
-        // starts at its exact end and owns only the remaining entries.
-        if (!drawn || pending || !count || count >= capacity || capacity > 512 ||
+        // The target wrapper also closes a live prefix when its sixteen
+        // pairs cannot fit. Never apply that exception to SH or UC.
+        if (surface_split && (header != indirect::cx || capacity != 100 || count != 94))
+            throw std::runtime_error("invalid_surface_split");
+        if (drawn == surface_split || pending || !count || count >= capacity || capacity > 512 ||
             !table || table > UINT64_MAX - 8 * capacity || args.rsi != table + 8 * count ||
             args.rdx || !engine.gpu_readable(table, capacity * 8))
             throw std::runtime_error("invalid_register_restart");

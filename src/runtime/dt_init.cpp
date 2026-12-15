@@ -1897,7 +1897,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     stack_word(engine, args.rsp + 32) != call.source ||
                     (frame_step && stack_word(engine, args.rsp + (ps ? 176 : 144)) != call.length))
                     throw std::runtime_error("invalid_direct_register_caller");
-                if (restart_end && config.drawn &&
+                const bool track_restart = restart_end && (config.drawn ||
+                    (ps && surface_pass == &main.third_draw_passes.back()));
+                if (track_restart &&
                     !valid_command_buffer(engine, command_buffer, command_base, restart_end))
                     throw std::runtime_error("changed_restart_cursor");
                 if (!frame_step && !ps) {
@@ -1906,7 +1908,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 } else {
                     direct_packet = wide_pixel ? agc_pixel_reserve(engine, args) : agc_sh_direct(engine, args);
                 }
-                if (restart_end && config.drawn) restart_end = direct_packet + (wide_pixel ? 88 : 56);
+                if (track_restart) restart_end = direct_packet + (wide_pixel ? 88 : 56);
                 direct_offset = uint32_t(args.rsi);
                 return direct_packet;
             })) return event;
@@ -1998,7 +2000,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return profile && profile->matches(sp, main.context_return, main.nested_surface.storage,
                     command_buffer, [&](uint64_t a) { return stack_word(engine, a); });
             };
-            if (restart) {
+            const bool split = !frame_step && call.service == Service::cx_indirect &&
+                               surface_pass == &main.third_draw_passes.back();
+            if (split) {
+                auto word = [&](uint64_t a) { return stack_word(engine, a); };
+                if (!update_active || next_pass || !call.callers || call.output != command_buffer ||
+                    !call.callers->matches(event.exit.state, word) ||
+                    !valid_command_buffer(engine, command_buffer, command_base, restart_end) ||
+                    !valid_surface_frame(call.rsp, command_buffer, surface_pass->surface_return,
+                                         main.nested_surface, word, main.nested_surface.storage,
+                                         surface_pass->target, surface_pass->slot) ||
+                    !valid_viewport_source<16>(engine, main.surface_template, call.rsp + 72))
+                    throw std::runtime_error("invalid_surface_split_caller");
+            } else if (restart) {
                 const auto depth = restart_shader ? 0x110u : restart_config ? 0x140u : 0u;
                 if (!update_active || !call.callers || call.output != command_buffer ||
                     !call.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
@@ -2110,7 +2124,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!run(cx ? cx_indirect_binding : uc ? uc_indirect_binding : sh_indirect_binding, [&](const auto& args) {
                     if (restart && args.rdi == dcb) {
                         const auto start = (cx ? context : uc ? config : shader_list).restart(
-                            engine, args, header, restart_end);
+                            engine, args, header, restart_end, split);
                         restart_end = start + sizeof(indirect::Packet);
                         return start;
                     }
@@ -2336,7 +2350,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 update_voice = stack_word(engine, call.rsp + 24);
                 update_gain_sp = call.rsp;
             }
-            if (call.service == Service::cx_indirect && !frame_step) {
+            if (call.service == Service::cx_indirect && !frame_step && next_pass) {
                 surface_pass = next_pass;
                 next_pass = nullptr;
             }

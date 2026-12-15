@@ -135,6 +135,13 @@ inline void test_surface_frame() {
         if (restored()) throw std::runtime_error("changed restored target accepted");
         --saved[key];
     }
+    saved[state + 0x6e0] = restored_target;
+    auto split = [&] {
+        return valid_surface_frame(sp, dcb, restored_return, other, word, state, restored_target, 0x6e0);
+    };
+    if (!split()) throw std::runtime_error("split target rejected");
+    ++saved[state + 0x6e0];
+    if (split()) throw std::runtime_error("split accepted a target from another slot");
     saved[sp + 0xf0] = saved[state + 0x698] = post_target;
     if (restored()) throw std::runtime_error("earlier surface reused after selector restore");
     saved[sp + 0x100] = old_return;
