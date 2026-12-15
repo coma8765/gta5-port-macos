@@ -809,7 +809,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     lookup != main.launch_calls.end() ||
                     (direct_writer_sp ? direct_writer_sp + 32 : copy->rsp) != event.exit.state.rsp ||
                     !valid_command_buffer(engine, command_buffer, command_base, primitive_destination + 56, true) ||
-                    ((nested_target == &main.sampled_surface || nested_target == &main.post_clear_surface) &&
+                    ((nested_target == &main.sampled_surface || nested_target == &main.post_clear_surface ||
+                      nested_target == &main.after_static) &&
                      !prior_primitive.matches(engine, previous_primitive + 8)) ||
                     !valid_primitive_copy(engine, event.exit.state, main.topology_bias, main.nested_surface.storage,
                                           command_buffer, previous_primitive, primitive_destination, following_primitive,
@@ -2387,7 +2388,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (direct_tail.post_clear()) {
                 if (nested_target != &main.post_clear_surface || restarting || restarted_target.published ||
                     tile != gpu::outer_stream_limit || context.capacity != 244 || context.count != 210 ||
-                    shader_list.count != 18 || config.count != 8) return event;
+                    shader_list.count != 18 || config.count != 8 ||
+                    !prior_primitive.pin(engine, previous_primitive + 8)) return event;
                 pixel_cursor = {vertex_cursor + 12, command_base + direct_tail.destination_slot()};
                 restarting = &main.after_static;
             } else if (direct_tail.nested) {
