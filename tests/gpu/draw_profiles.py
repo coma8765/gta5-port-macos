@@ -123,3 +123,24 @@ for mode, field in (("filter_corrupt", "fragment_shader"), ("invalid_vertex", "v
     assert summary["status"] == "incomplete" and first[field] != "ok"
     no_scalars(first)
     assert {"image", "viewport", "vertices", "dimensions", "selectors", "target_store_version"}.isdisjoint(first)
+
+for mode in ("bad_parameters", "mod_nan", "mod_tiny", "mod_huge", "mod_frequency", "mod_phase"):
+    first, _, _, summary = audit(mode)
+    assert summary["status"] == "incomplete", (mode, first)
+    bad, good = ("phase", "parameters") if mode == "mod_phase" else ("parameters", "phase")
+    assert first[bad] == "invalid_modulation_parameters" and first[good] == "ok", (mode, first)
+
+for mode, field, missing, other in (
+    ("mod_no_vertices", "parameters", "vertices", "phase"),
+    ("mod_no_dimensions", "phase", "dimensions", "parameters"),
+):
+    first, _, _, summary = audit(mode)
+    assert first[field] == "invalid_modulation_parameters" and summary["status"] == "incomplete", first
+    assert first[missing] == first[other] == "missing_range", first
+    assert "modulation" not in first
+
+for mode, result in (("mod_edge", "ok"), ("mod_angle", "invalid_modulation_parameters"),
+                     ("mod_uv", "invalid_modulation_uv")):
+    first, _, _, summary = audit(mode)
+    assert first["phase"] == first["parameters"] == "ok" and first["modulation"] == result, first
+    assert summary["status"] == ("checked" if result == "ok" else "incomplete")

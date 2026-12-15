@@ -7,15 +7,14 @@
 #include "gpu/shader/masked_msl.hpp"
 #include "gpu/shader/procedural_msl.hpp"
 #include "gpu/shader/modulation_msl.hpp"
+#include "gpu/shader/modulation_inputs.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
-#include <cstring>
 #include <iostream>
 #include <map>
-#include <numbers>
 #include <set>
 #include <stdexcept>
 #include <variant>
@@ -142,44 +141,19 @@ std::array<float,2> validate_draw(const BatchDraw& d, BatchFragment profile,
     for (unsigned j : {0u, 1u})
         if (d.texture_dimensions[j] <= 0 || !std::isnormal(d.viewport[j]) || d.viewport[j] <= 0)
             throw Error{"invalid_primitive_divisor", i};
-    // Conservative limits for texture coordinates passed through PARAM1.
-    // Position W is one. Interpolation stays within the vertex extrema.
-    // PARAM0 supplies UNORM color.xy, while PARAM1 may exceed either edge.
     if (is_filter(profile)) validate_filter_spacing(d.filter_step, i);
-    std::array<float,2> max_abs_uv{};
-    constexpr double uv_limit = 16;
-    double max_v = d.route == PrimitiveRoute::modulation_param1 ? 0.0 : 1.0;
-    for (size_t pos = 0; pos < d.vertices.size(); pos += PrimitiveProgram::record_bytes) {
-        float input[4];
-        std::memcpy(input, d.vertices.data() + pos, sizeof(input));
-        for (unsigned j : {0u, 1u}) {
-            if (!std::isfinite(2 * (input[j] / d.viewport[j])) || !std::isfinite(input[j+2]))
-                throw Error{"invalid_primitive_vertex", i};
-            if (d.route == PrimitiveRoute::modulation_param1 || profile == BatchFragment::interpolated) {
-                const auto magnitude = std::abs(double(input[j+2])) / d.texture_dimensions[j];
-                if (magnitude > uv_limit)
-                    throw Error{profile == BatchFragment::modulated ? "invalid_modulation_uv" : "invalid_batch_uv", i};
-                if (uses_graph(profile)) {
-                    // Mirror the vertex stage's reciprocal then multiply.
-                    const float uv = input[j+2] * (1.0f / float(d.texture_dimensions[j]));
-                    max_abs_uv[j] = std::max(max_abs_uv[j], std::abs(uv));
-                }
-                if (j == 1) max_v = std::max(max_v, magnitude);
-            }
-        }
-    }
+    const auto use = profile == BatchFragment::modulated ? CoordinateUse::modulated :
+                     uses_graph(profile) ? CoordinateUse::graph :
+                     profile == BatchFragment::masked ? CoordinateUse::finite_only : CoordinateUse::sampled;
+    const auto bounds = vertex_bounds(d.vertices, PrimitiveProgram::record_bytes, d.viewport,
+                                      d.texture_dimensions, d.route, use, i);
     if (profile == BatchFragment::modulated) {
         const auto [a, f, p] = d.modulation;
-        if (!std::isfinite(f) || !std::isfinite(p))
-            throw Error{"invalid_modulation_parameters", i};
-        // Leave exponent headroom for both 2*A and (u + 2*A - 1)/(2*A).
-        // Bound the full angle before range reduction, including V outside
-        // [0,1]. Double arithmetic prevents overflow in the check itself.
-        const double angle = std::abs(double(f)) * max_v + std::abs(double(p));
-        if (!(a >= 0x1p-120f && a <= 0x1p120f) || !(angle <= 256 * 2 * std::numbers::pi))
-            throw Error{"invalid_modulation_parameters", i};
+        modulation_inputs::validate_pair({a,f}, i);
+        modulation_inputs::validate_phase(p, i);
+        modulation_inputs::validate_angle(f, p, bounds.max_v, i);
     }
-    return max_abs_uv;
+    return bounds.max_abs_uv;
 } catch (Error& error) {
     error.draw_index = i;
     throw;
