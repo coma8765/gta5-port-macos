@@ -45,8 +45,8 @@ std::vector<Packet> inspect(Submission input, RegisterTables tables = RegisterTa
 // register values are required by its shader and resource layout.
 enum class CommandKind { draw, dispatch };
 
-// Packet 0x64 table offset 0x18a in the UC register bank.
-inline constexpr Word vertex_base_register = 0xc18a;
+// Packet 0x64 table offset 0x24a in the UC register bank.
+inline constexpr Word vertex_base_register = 0xc24a;
 inline constexpr Word streamed_vertices = 24;
 inline constexpr Word streamed_tail_vertices = 12;
 inline constexpr bool typed_vertex_range(Word count, Word first) {

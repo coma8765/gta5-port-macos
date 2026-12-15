@@ -210,7 +210,7 @@ void test_draw_counts() {
 void test_stream_base() {
     // The UC table at 0x80 commits the first vertex before DRAW_INDEX_AUTO.
     // A later table resets it, without changing the earlier draw event.
-    std::array<uint8_t, 16> pairs{0x8a, 1, 0, 0, 24, 0, 0, 0, 0x8a, 1};
+    std::array<uint8_t, 16> pairs{0x4a, 2, 0, 0, 24, 0, 0, 0, 0x4a, 2};
     Snapshot memory[]{{0x80, pairs}};
     Word words[]{0xc0012d00, 24, 2,
                  0xc0036400, 0x80, 0, 0x80000000, 1,
@@ -220,10 +220,10 @@ void test_stream_base() {
     CommandReducer queue;
     auto sequence = [&]{ return queue.reduce_ordered({words, memory}, 0x1000); };
     const auto events = sequence();
-    check(events.size() == 3 && !std::get<CommandEvent>(events[0]).get(0xc18a));
+    check(events.size() == 3 && !std::get<CommandEvent>(events[0]).get(0xc24a));
     const auto& tail = std::get<CommandEvent>(events[1]);
-    check(tail.offset == 8 && tail.count == 12 && tail.require(0xc18a) == 24 && tail.first_vertex() == 24);
-    check(std::get<CommandEvent>(events[2]).get(0xc18a) == 0);
+    check(tail.offset == 8 && tail.count == 12 && tail.require(0xc24a) == 24 && tail.first_vertex() == 24);
+    check(std::get<CommandEvent>(events[2]).get(0xc24a) == 0);
 
     Word draw[]{0xc0012d00, 12, 2};
     auto ordered = [&]{ return queue.reduce_ordered({draw, {}}, 0x1000); };
@@ -235,12 +235,17 @@ void test_stream_base() {
         rejects(sequence, "unsupported_draw", 8);
     }
     pairs[4] = 24;
+    pairs[0] = 0x8a;
+    pairs[1] = 1;
+    rejects(sequence, "unsupported_draw", 8); // Fixture-only offset 0x18a.
+    pairs[0] = 0x4a;
+    pairs[1] = 2;
     words[3] = 0xc0039f00; // same offset in CX must not authorize UC
     rejects(sequence, "unsupported_draw", 8);
     words[3] = 0xc0036400;
     const auto setup = std::span(words).subspan(3, 5);
     check(queue.reduce_ordered({setup, memory}, 0x1000).empty());
-    check(std::get<CommandEvent>(ordered().front()).require(0xc18a) == 24);
+    check(std::get<CommandEvent>(ordered().front()).require(0xc24a) == 24);
     for (Word count : {3, 6, 24}) {
         draw[1] = count;
         rejects(ordered, "unsupported_draw", 0);
@@ -251,7 +256,7 @@ void test_stream_base() {
     pairs[4] = 23;
     auto invalid = std::span(words).subspan(3, 8);
     rejects([&]{ queue.reduce_ordered({invalid, memory}, 0x1000); }, "unsupported_draw", 5);
-    check(std::get<CommandEvent>(ordered().front()).require(0xc18a) == 24);
+    check(std::get<CommandEvent>(ordered().front()).require(0xc24a) == 24);
 }
 
 void test_reduction_failure() {
