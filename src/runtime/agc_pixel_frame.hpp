@@ -60,4 +60,11 @@ inline bool valid_pixel_frame(cpu::Engine& engine, uint64_t sp, uint64_t bias, u
     };
     return writer(0x25ae3, 0x1d434) || writer(0x256e3, 0x1d46d) || writer(0x255e3, 0x1d4a3);
 }
+
+// These two state selections share the reservation trap but use different
+// resource writers. A valid frame from the other writer cannot authorize it.
+inline bool valid_pixel_writer(cpu::Engine& engine, uint64_t sp, uint64_t bias, uint32_t words) {
+    if ((words != 16 && words != 28) || bias > UINT64_MAX - 0x261637) return false;
+    return valid_pixel_frame(engine, sp, bias, bias + (words == 28 ? 0x1d46d : 0x1d434));
+}
 }
