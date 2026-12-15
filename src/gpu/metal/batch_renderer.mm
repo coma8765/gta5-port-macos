@@ -2,7 +2,9 @@
 #include "metal_blend.hpp"
 #include "parallel.hpp"
 #include "gpu/shader/alpha_composite_msl.hpp"
+#include "gpu/shader/filter_msl.hpp"
 #include "gpu/shader/masked_msl.hpp"
+#include "gpu/shader/procedural_msl.hpp"
 #include "gpu/shader/modulation_msl.hpp"
 
 #include <algorithm>
@@ -40,9 +42,25 @@ struct Key {
     auto operator<=>(const Key&) const = default;
 };
 
-std::string translate(const Key& key) {
+bool is_filter(BatchFragment profile) {
+    return profile == BatchFragment::horizontal_filter || profile == BatchFragment::vertical_filter;
+}
+
+std::string translate(const Key& key, std::shared_ptr<const ProceduralProgram>& procedural) {
     const auto vertex = decode_primitive(key.vertex);
     const auto stage = emit_primitive(vertex, key.route);
+    if (key.profile == BatchFragment::procedural) {
+        procedural = std::make_shared<const ProceduralProgram>(decode_procedural(key.fragment));
+        return emit_procedural(*procedural) + stage;
+    }
+    if (is_filter(key.profile)) {
+        const auto axis = key.profile == BatchFragment::horizontal_filter
+            ? FilterAxis::horizontal : FilterAxis::vertical;
+        const auto program = decode_filter(key.fragment);
+        if (program.axis() != axis)
+            throw Error{"invalid_filter_axis", 0, 0, 0, "fragment"};
+        return emit_filter(program) + stage;
+    }
     if (key.profile == BatchFragment::alpha_composite)
         return emit_alpha_composite(decode_alpha_composite(key.fragment)) + stage;
     if (key.profile == BatchFragment::interpolated) {
@@ -68,29 +86,41 @@ std::string translate(const Key& key) {
 
 // A route alone does not identify a program. Only the original two
 // profiles can be inferred for callers predating explicit selection.
-size_t fragment_words(BatchFragment profile, PrimitiveRoute route, size_t i) {
+bool valid_fragment_size(BatchFragment profile, PrimitiveRoute route, size_t count, size_t i) {
     switch (profile) {
     case BatchFragment::masked:
-        if (route == PrimitiveRoute::interpolated) return masked_words;
+        if (route == PrimitiveRoute::interpolated) return count == masked_words;
         break;
     case BatchFragment::interpolated:
-        if (route == PrimitiveRoute::interpolated) return 29;
+        if (route == PrimitiveRoute::interpolated) return count == 29;
         break;
     case BatchFragment::modulated:
         if (route == PrimitiveRoute::modulation_param0 || route == PrimitiveRoute::modulation_param1)
-            return modulation_words;
+            return count == modulation_words;
+        break;
+    case BatchFragment::horizontal_filter:
+        if (route == PrimitiveRoute::modulation_param1) return count == horizontal_filter_words;
+        break;
+    case BatchFragment::vertical_filter:
+        if (route == PrimitiveRoute::modulation_param1) return count == vertical_filter_words;
+        break;
+    case BatchFragment::procedural:
+        // Variable arithmetic graph. The decoder requires END at the
+        // exact span boundary before the program can enter the cache.
+        if (route == PrimitiveRoute::modulation_param1) return count && count <= max_procedural_words;
         break;
     case BatchFragment::alpha_composite:
-        if (route == PrimitiveRoute::modulation_param1) return alpha_composite_words;
+        if (route == PrimitiveRoute::modulation_param1) return count == alpha_composite_words;
         break;
     }
     throw Error{"invalid_batch_route", i};
 }
 
-void validate_draw(const BatchDraw& d, BatchFragment profile, const BatchImage& target, size_t i) {
+std::array<float,2> validate_draw(const BatchDraw& d, BatchFragment profile,
+                                  const BatchImage& target, size_t i) {
     validate_raster(d.raster, target.width, target.height, i);
     validate_write_mask(d.write_mask, i);
-    if (d.vertex.size() != primitive_words || d.fragment.size() != fragment_words(profile, d.route, i))
+    if (d.vertex.size() != primitive_words || !valid_fragment_size(profile, d.route, d.fragment.size(), i))
         throw Error{"invalid_batch_shader", i};
     if (d.vertices.size() != d.raster.vertex_count * PrimitiveProgram::record_bytes)
         throw Error{"invalid_batch_vertices", i};
@@ -100,6 +130,8 @@ void validate_draw(const BatchDraw& d, BatchFragment profile, const BatchImage& 
     // Conservative limits for texture coordinates passed through PARAM1.
     // Position W is one. Interpolation stays within the vertex extrema.
     // PARAM0 supplies UNORM color.xy, while PARAM1 may exceed either edge.
+    if (is_filter(profile)) validate_filter_spacing(d.filter_step, i);
+    std::array<float,2> max_abs_uv{};
     constexpr double uv_limit = 16;
     double max_v = d.route == PrimitiveRoute::modulation_param1 ? 0.0 : 1.0;
     for (size_t pos = 0; pos < d.vertices.size(); pos += PrimitiveProgram::record_bytes) {
@@ -112,6 +144,11 @@ void validate_draw(const BatchDraw& d, BatchFragment profile, const BatchImage& 
                 const auto magnitude = std::abs(double(input[j+2])) / d.texture_dimensions[j];
                 if (magnitude > uv_limit)
                     throw Error{profile == BatchFragment::modulated ? "invalid_modulation_uv" : "invalid_batch_uv", i};
+                if (profile == BatchFragment::procedural) {
+                    // Mirror the vertex stage's reciprocal then multiply.
+                    const float uv = input[j+2] * (1.0f / float(d.texture_dimensions[j]));
+                    max_abs_uv[j] = std::max(max_abs_uv[j], std::abs(uv));
+                }
                 if (j == 1) max_v = std::max(max_v, magnitude);
             }
         }
@@ -127,6 +164,7 @@ void validate_draw(const BatchDraw& d, BatchFragment profile, const BatchImage& 
         if (!(a >= 0x1p-120f && a <= 0x1p120f) || !(angle <= 256 * 2 * std::numbers::pi))
             throw Error{"invalid_modulation_parameters", i};
     }
+    return max_abs_uv;
 }
 
 // A replicated dword is invariant under tiling and row padding. No
@@ -153,6 +191,7 @@ struct Plan {
     std::map<Address, const BatchImage*> images;
     std::vector<ClearGroup> groups;
     std::vector<Key> keys;
+    std::vector<std::array<float,2>> max_abs_uv;
     std::set<Key> required;
     Plan(std::span<const BatchImage> input, std::span<const BatchDraw> draws,
          Address final_target, const FillBatch* fills) {
@@ -220,7 +259,7 @@ struct Plan {
                 if (address && initialized.at(address) > keys.size())
                     throw Error{"uninitialized_batch_image", keys.size(), address};
             }
-            validate_draw(d, profile, *images.at(d.target), keys.size());
+            max_abs_uv.push_back(validate_draw(d, profile, *images.at(d.target), keys.size()));
             written |= d.target == final_target;
             keys.push_back({d.route, profile, {d.vertex.begin(), d.vertex.end()},
                             {d.fragment.begin(), d.fragment.end()}});
@@ -239,6 +278,7 @@ struct BatchRenderer::Resources {
     FillRenderer fills;
     struct Variant {
         id<MTLLibrary> library;
+        std::shared_ptr<const ProceduralProgram> procedural;
         id<MTLRenderPipelineState> pipelines[attachment_count]{};
     };
     std::map<Key, Variant> shaders;
@@ -312,12 +352,26 @@ struct BatchRenderer::Resources {
         metal::parallel_jobs(programs.size(), [&](size_t i) {
             auto& job = programs[i];
             try {
-                job.source = translate(plan.keys[job.draw]);
+                job.source = translate(plan.keys[job.draw], job.pending->variant.procedural);
             } catch (Error& error) {
                 error.draw_index = job.draw;
                 throw;
             }
         });
+        // Constants and UVs vary independently of the shader key. Check
+        // every use against the immutable graph, including warm pipelines.
+        for (size_t i = 0; i < draws.size(); ++i) {
+            const auto& key = plan.keys[i];
+            if (key.profile != BatchFragment::procedural) continue;
+            const auto it = staged.find(key);
+            const auto& variant = it == staged.end() ? shaders.at(key) : it->second.variant;
+            try {
+                variant.procedural->validate_inputs(draws[i].modulation, plan.max_abs_uv[i]);
+            } catch (Error& error) {
+                error.draw_index = i;
+                throw;
+            }
+        }
         if (!device) device = MTLCreateSystemDefaultDevice();
         if (!device) return 77;
         if (!queue) queue = [device newCommandQueue];
@@ -451,7 +505,9 @@ struct BatchRenderer::Resources {
         if (key.profile == BatchFragment::alpha_composite) {
             [encoder setFragmentTexture:textures.at(d.extra_sources[0]) atIndex:1];
             [encoder setFragmentTexture:textures.at(d.extra_sources[1]) atIndex:2];
-        } else if (key.profile == BatchFragment::modulated) {
+        } else if (is_filter(key.profile)) {
+            [encoder setFragmentBytes:&d.filter_step length:sizeof(float) atIndex:0];
+        } else if (key.profile == BatchFragment::modulated || key.profile == BatchFragment::procedural) {
             [encoder setFragmentBytes:d.modulation.data() length:2*sizeof(float) atIndex:0];
             [encoder setFragmentBytes:&d.modulation[2] length:sizeof(float) atIndex:1];
         }
