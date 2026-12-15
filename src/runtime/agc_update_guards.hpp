@@ -32,4 +32,20 @@ struct NestedPublication {
         return true;
     }
 };
+
+// Classify by the registered stack depth before inspecting generic links.
+// A copied generic frame cannot authorize a phase-specific reservation.
+inline bool writer_site(uint64_t sp, uint64_t nested, bool pixel, uint64_t primitive,
+                        bool sampling, bool outer_sample, bool outer_writer) {
+    if (!nested) return true;
+    if (nested < 0x20 || nested > UINT64_MAX - 0x50) return false;
+    if (pixel) {
+        if (sp == nested - 0x20) return sampling && !outer_sample;
+        if (sp == nested + 0x10) return sampling && outer_sample;
+    } else {
+        if (sp == nested + 0x40) return primitive == sp && !outer_writer;
+        if (sp == nested + 0x50) return primitive == sp && outer_writer;
+    }
+    return true;
+}
 }

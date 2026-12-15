@@ -121,7 +121,8 @@ inline bool valid_direct_writer(cpu::Engine& engine, uint64_t sp, uint64_t dcb, 
 }
 
 inline bool valid_target_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t bias,
-                                  const NestedSurface& surface, uint32_t selector = 0x25) {
+                                  const NestedSurface& surface, uint32_t selector = 0x25,
+                                  DirectReturn caller = DirectReturn::topology) {
     // This caller supplies topology four directly, without the selector
     // helper frame. Read the saved outer frames as one bounded range.
     if (!sp || sp > UINT64_MAX - 0x268 || bias > UINT64_MAX - 0x2d74787 ||
@@ -134,11 +135,22 @@ inline bool valid_target_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb
         engine.memory().read(dcb + 0x41c, topology) != cpu::CopyResult::ok ||
         std::bit_cast<uint32_t>(topology) != 4) return false;
     saved = std::bit_cast<decltype(saved)>(data);
-    return saved[0] == sp + 0x1c8 && saved[1] == bias + 0x1c85f &&
+    return saved[0] == sp + 0x1c8 && saved[1] == bias + uint64_t(caller) &&
            saved[2] == surface.storage && saved[3] == dcb &&
            saved[4] == sp + 0x1f8 && saved[5] == bias + 0x261d9f &&
            (selector == 0x25 || selector == 0x17) && (saved[6] >> 32) == selector && saved[7] == surface.target &&
            saved[8] == surface.storage && saved[10] == sp + 0x268 &&
            saved[11] == surface.parent_resume;
+}
+
+inline bool valid_nested_writer(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t bias,
+                                const NestedSurface& target) {
+    if (sp <= 0x110 ||
+        !valid_target_topology(engine, sp - 0x110, dcb, bias, target, 0x17, DirectReturn::views))
+        return false;
+    std::array<uint8_t, 16> bytes{};
+    return engine.memory().read(sp + 0x68, bytes) == cpu::CopyResult::ok &&
+           std::bit_cast<std::array<uint64_t, 2>>(bytes) ==
+               std::array<uint64_t, 2>{sp + 0x98, bias + 0x24edd};
 }
 }

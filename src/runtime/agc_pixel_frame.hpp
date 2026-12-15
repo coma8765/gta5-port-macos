@@ -25,7 +25,8 @@ inline bool valid_primitive_frame(cpu::Engine& engine, uint64_t sp, uint64_t bia
 // Recheck their live headers and the published payload slot after lookup.
 inline bool valid_primitive_copy(cpu::Engine& engine, const cpu::Registers& r, uint64_t bias,
                                  uint64_t owner, uint64_t dcb, uint64_t first, uint64_t packet,
-                                 bool following = false, bool direct = false) {
+                                 bool following = false, bool direct = false,
+                                 const NestedSurface* nested = nullptr) {
     constexpr uint64_t header = (uint64_t{0x8c} << 32) | 0xc00c7600;
     auto matches = [&](uint64_t address, uint64_t value) {
         std::array<uint8_t, 8> bytes{};
@@ -35,7 +36,10 @@ inline bool valid_primitive_copy(cpu::Engine& engine, const cpu::Registers& r, u
     if (!dcb || dcb > UINT64_MAX - 23 || !owner || !first || first >= packet ||
         packet - first < 56 || packet > UINT64_MAX - 56 || ((first | packet) & 3) ||
         r.rsp < 32) return false;
-    if (direct) {
+    if (nested) {
+        if (!direct || owner != nested->storage ||
+            !valid_nested_writer(engine, r.rsp - 32, dcb, bias, *nested)) return false;
+    } else if (direct) {
         if (!valid_direct_writer(engine, r.rsp - 32, dcb, bias, owner)) return false;
     } else if (!valid_primitive_frame(engine, r.rsp - 32, bias, following) ||
                !matches(r.rsp + 0x90, following ? bias + 0x1c839 : dcb) ||

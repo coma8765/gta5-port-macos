@@ -506,4 +506,60 @@ inline void test_agc_topology() {
         if (clone()) throw std::runtime_error("changed direct copy argument accepted");
         --(copy.*field);
     }
+
+    // The next primitive clone keeps the target-setting frame. It must
+    // never qualify as a clone made directly by the update caller.
+    auto nested_writer = [&] {
+        return runtime::valid_nested_writer(*engine, writer, dcb, bias, nested_pass);
+    };
+    auto nested_copy = [&] {
+        return runtime::valid_primitive_copy(*engine, copy, bias, state, dcb, first, packet,
+                                             true, true, &nested_pass);
+    };
+    if (nested_writer() || nested_copy()) throw std::runtime_error("direct owner reused as nested");
+    store(writer + 0xa8, state);
+    store(writer + 0xb8, writer + 0xe8);
+    store(writer + 0xc0, resume);
+    store(writer + 0xcc, 0x17u);
+    store(writer + 0xd0, nested_pass.target);
+    store(writer + 0xd8, nested_pass.storage);
+    store(writer + 0xe8, writer + 0x158);
+    store(writer + 0xf0, nested_pass.parent_resume);
+    if (writing() || clone() || !nested_writer() || !nested_copy())
+        throw std::runtime_error("wrong nested primitive owner");
+    for (auto offset : {0x68, 0x70, 0x98, 0xa0, 0xa8, 0xb0, 0xb8, 0xc0, 0xcc, 0xd0, 0xd8, 0xe8, 0xf0}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(writer + offset, byte);
+        store(writer + offset, uint8_t(byte[0] ^ 1));
+        if (nested_writer() || nested_copy()) throw std::runtime_error("changed nested writer link");
+        engine->write(writer + offset, byte);
+    }
+    for (auto address : {copy.rsp + 8, copy.rsp + 16, dcb + 16, first, packet, first + 4, packet + 4}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        store(address, uint8_t(byte[0] ^ 1));
+        if (nested_copy()) throw std::runtime_error("changed nested writer payload");
+        engine->write(address, byte);
+    }
+    for (auto field : {&cpu::Registers::rdi, &cpu::Registers::rsi, &cpu::Registers::rdx,
+                       &cpu::Registers::rbp, &cpu::Registers::rsp}) {
+        ++(copy.*field);
+        if (nested_copy()) throw std::runtime_error("changed nested copy register");
+        --(copy.*field);
+    }
+    for (auto field : {&runtime::NestedSurface::sp, &runtime::NestedSurface::parent_resume,
+                       &runtime::NestedSurface::storage, &runtime::NestedSurface::target}) {
+        ++(nested_pass.*field);
+        if (nested_writer() || nested_copy()) throw std::runtime_error("wrong nested writer profile");
+        --(nested_pass.*field);
+    }
+    if (runtime::valid_nested_writer(*engine, 0x110, dcb, bias, nested_pass) ||
+        runtime::valid_nested_writer(*engine, UINT64_MAX, dcb, bias, nested_pass) ||
+        runtime::valid_nested_writer(*engine, writer, dcb + 8, bias, nested_pass) ||
+        runtime::valid_nested_writer(*engine, writer, dcb, bias + 8, nested_pass))
+        throw std::runtime_error("unbounded nested primitive writer");
+    store(writer + 0xa0, bias + 0x1c85f);
+    if (nested_writer() || nested_copy()) throw std::runtime_error("wrong nested writer return");
+    store(writer + 0xa0, bias + 0x1c87c);
+    if (!nested_writer() || !nested_copy()) throw std::runtime_error("nested copy not restored");
 }
