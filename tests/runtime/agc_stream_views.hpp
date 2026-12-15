@@ -103,6 +103,24 @@ inline void test_stream_views() {
     if (config(true)) throw std::runtime_error("replaced descriptor pair accepted");
     engine->write(r.rsi, installed);
     engine->write(dst, installed);
+    auto drawing = [&] {
+        return runtime::valid_stream_config(*engine, anchor, id, entry, true, site, dcb, base,
+                                            base + 128, bias, owner, installed, true);
+    };
+    if (drawing()) throw std::runtime_error("copy frame accepted for draw");
+    put(anchor + 0x70, bias + 0x1a27a);
+    put(anchor + 0x50, 0);
+    put(anchor + 0xc8, (2ull << 32) | 24);
+    if (!drawing() || config(true)) throw std::runtime_error("streamed draw frame rejected");
+    for (auto address : {anchor + 0x70, anchor + 0x88, anchor + 0xb0, anchor + 0xc8, anchor + 0xe0,
+                         anchor + 0x128, entry, id, dst, r.rsi, dcb + 16}) {
+        std::array<uint8_t, 1> before{};
+        engine->read(address, before);
+        engine->write(address, std::array{uint8_t(before[0] ^ 1)});
+        if (drawing()) throw std::runtime_error("changed streamed draw accepted");
+        engine->write(address, before);
+    }
+    put(anchor + 0x70, bias + 0x1a25b);
     put(entry, 0);
     put(id, 0);
     put(anchor + 0x50, 0);

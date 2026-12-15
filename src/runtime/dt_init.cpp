@@ -1685,14 +1685,22 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     surface_pass = nullptr;
             }
             break;
-        case Service::draw_auto:
-            if (!update_active || !vertex_entry || !main.vertex_copy || !staged_vertices || surface_pass ||
+        case Service::draw_auto: {
+            const bool streamed = streamed_vertices.has_value();
+            if (!update_active || !vertex_entry || surface_pass || streamed == staged_vertices.has_value() ||
+                (streamed ? !main.stream_views : !main.vertex_copy) ||
                 !run(draw_auto_binding, [&](const auto& args) {
                     if (!agc.initialized() || call.output != command_buffer || args.rdi != command_buffer ||
                         !call.callers || !call.callers->matches(args, [&](uint64_t a) { return stack_word(engine, a); }) ||
                         !config.count || config.pending || context.pending || shader_list.pending ||
-                        vertex_entry != config.table + (config.count - 1) * 8 || args.rsp < 0x50 ||
-                        !valid_vertex_config(engine, args.rsp - 0x50, main.vertex_config_template, vertex_entry,
+                        vertex_entry != config.table + (config.count - 1) * 8 || args.rsp < 0x50)
+                        throw std::runtime_error("invalid_auto_draw_owner");
+                    if (streamed) {
+                        if (!valid_stream_config(engine, args.rsp - 0x30, main.vertex_config_template, vertex_entry,
+                                                 true, *main.stream_views, command_buffer, command_base, vertex_cursor,
+                                                 main.topology_bias, main.nested_surface.storage, *streamed_vertices, true))
+                            throw std::runtime_error("invalid_stream_draw_owner");
+                    } else if (!valid_vertex_config(engine, args.rsp - 0x50, main.vertex_config_template, vertex_entry,
                                              true, *main.vertex_copy, main.nested_surface, command_buffer,
                                              command_base, *staged_vertices, true))
                         throw std::runtime_error("invalid_auto_draw_owner");
@@ -1702,18 +1710,22 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (!after_register_packets(command_base, vertex_cursor,
                                                 {config.packet, context.packet, shader_list.packet}))
                         throw std::runtime_error("invalid_draw_cursor");
-                    const auto packet = agc_draw_auto(engine, args, vertex_cursor);
+                    const auto packet = agc_draw_auto(engine, args, vertex_cursor,
+                                                      streamed ? DrawSource::streamed : DrawSource::initial);
                     // Pin the bytes at packet publication, before guest execution resumes.
-                    vertex_capture.remember(engine, direct_memory, command_base, packet,
-                                            main.vertex_copy->output, main.vertex_copy->options, *staged_vertices);
+                    if (!streamed)
+                        vertex_capture.remember(engine, direct_memory, command_base, packet,
+                                                main.vertex_copy->output, main.vertex_copy->options, *staged_vertices);
                     return packet;
                 })) return event;
             context.drawn = config.drawn = shader_list.drawn = true;
             restart_end = vertex_cursor + 12;
             vertex_entry = vertex_cursor = 0;
-            drawn_vertices = staged_vertices;
+            drawn_vertices = streamed ? streamed_vertices : staged_vertices;
             staged_vertices.reset();
+            streamed_vertices.reset();
             break;
+        }
         case Service::event_write:
             if (!update_active || !run(event_write_binding, [&](const auto& args) {
                 if (!agc.initialized() || args.rdi != command_buffer || args.rdi != call.output ||
@@ -2274,8 +2286,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (call.service == Service::cx_indirect && !frame_step)
                 surface_pass = &main.post_pass;
             if (call.service == Service::uc_add && stream_cursor) {
+                vertex_entry = config.table + (config.count - 1) * 8;
+                vertex_cursor = stream_cursor;
                 stream_cursor = 0;
-                streamed_vertices.reset();
             }
             if (call.service == Service::uc_add && main.vertex_copy && call.rsp + 64 == main.vertex_copy->rsp) {
                 vertex_entry = config.table + (config.count - 1) * 8;

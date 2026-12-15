@@ -91,4 +91,52 @@ inline void test_draw_auto() {
     committed = state[2];
     verify();
     reject(draw, "unsupported_agc_command_capacity");
+
+    // A separate caller draws from the streamed descriptor block.
+    state[2] = committed = base + 4;
+    words.fill(0xabad1dea);
+    put(base, words);
+    put(dcb, state);
+    auto streamed = draw;
+    streamed.rsi = 24;
+    reject(streamed, "unsupported_agc_auto_draw");
+    constexpr auto source = runtime::DrawSource::streamed;
+    for (uint64_t count : {0ull, 6ull, 23ull, 25ull, 0x100000018ull}) {
+        auto bad = streamed;
+        bad.rsi = count;
+        try {
+            runtime::agc_draw_auto(*engine, bad, committed, source);
+        } catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) != "unsupported_agc_auto_draw") throw;
+            verify();
+            continue;
+        }
+        throw std::runtime_error("unverified streamed draw accepted");
+    }
+    auto reject_stream = [&](const cpu::Registers& candidate, uint64_t cursor, std::string_view reason) {
+        try {
+            runtime::agc_draw_auto(*engine, candidate, cursor, source);
+        } catch (const std::runtime_error& e) {
+            if (reason != e.what()) throw;
+            verify();
+            return;
+        }
+        throw std::runtime_error("invalid streamed draw accepted");
+    };
+    reject_stream(streamed, committed + 4, "changed_draw_cursor");
+    auto altered = streamed;
+    altered.rdx = 0;
+    reject_stream(altered, committed, "unsupported_agc_auto_draw");
+    state[3] -= 4;
+    put(dcb, state);
+    reject_stream(streamed, committed, "unsupported_agc_command_capacity");
+    state[3] += 4;
+    put(dcb, state);
+    if (runtime::agc_draw_auto(*engine, streamed, committed, source) != committed)
+        throw std::runtime_error("stream draw returned wrong packet");
+    words[1] = 0xc0012d00;
+    words[2] = 24;
+    words[3] = 2;
+    state[2] += 12;
+    verify();
 }
