@@ -29,6 +29,7 @@ public:
     std::size_t dispatches() const { return steps.size(); }
     std::size_t destinations() const { return outputs.size(); }
     std::size_t bytes() const { return total; }
+    ps5::gpu::BufferExtent extent(std::size_t index) const { return outputs.at(index).extent; }
     Value expected(std::size_t index) const { return outputs.at(index).value; }
 };
 
