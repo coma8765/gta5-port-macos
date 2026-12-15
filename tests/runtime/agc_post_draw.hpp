@@ -295,7 +295,56 @@ inline void test_surface_split() {
     reject(list, args);
 }
 
+inline void test_sampler_restore() {
+    using namespace ps5::runtime;
+    constexpr uint64_t sp = 0x150000, owner = 0x160000, slot = 0x6e0;
+    constexpr uint64_t dcb = 0x170000, target = 0x180000;
+    constexpr SamplerRestore site{sp, 0x200000, 0x210000};
+    constexpr PostDrawContext lines{sp + 0x40, 0x220000, 0x230000, 0x28};
+    std::map<uint64_t, uint64_t> saved{
+        {owner + 0xe50, lines.state},
+        {owner + slot, target}, {sp + 0xa0, dcb}, {sp + 0xa8, target},
+        {sp + 0xb8, target}, {sp + 0xc8, sp + 0xf8}, {sp + 0xe0, lines.state},
+        {sp + 0xe8, target}, {sp + 0xf8, sp + 0x128}, {sp + 0x100, site.wrapper},
+        {sp + 0x110, target}, {sp + 0x128, sp + 0x198}, {sp + 0x130, site.resume}};
+    auto word = [&](uint64_t address) { return saved.at(address); };
+    auto valid = [&](const SamplerRestore& caller, const PostDrawContext& state) {
+        return caller.matches(sp, dcb, owner, slot, target, state, word);
+    };
+    if (!valid(site, lines)) throw std::runtime_error("sampler restore rejected");
+    for (auto& [_, value] : saved) {
+        ++value;
+        if (valid(site, lines)) throw std::runtime_error("changed sampler frame accepted");
+        --value;
+    }
+    auto state = lines;
+    state.sp += 8;
+    if (valid(site, state)) throw std::runtime_error("unrelated line frame accepted");
+    state = lines;
+    state.selector = 0x20;
+    if (valid(site, state)) throw std::runtime_error("premature triangle restore");
+    state = lines;
+    state.state += 8;
+    if (valid(site, state)) throw std::runtime_error("substituted sampler state accepted");
+    for (auto caller : {SamplerRestore{}, SamplerRestore{sp + 8, site.wrapper, site.resume},
+                        SamplerRestore{sp, site.wrapper, site.resume + 8},
+                        SamplerRestore{sp, site.wrapper + 8, site.resume}}) {
+        if (valid(caller, lines)) throw std::runtime_error("crossed sampler caller");
+    }
+    if (site.matches(sp, dcb, UINT64_MAX - 0xe50, slot, target, lines, word) ||
+        site.matches(sp, dcb, UINT64_MAX - slot, slot, target, lines, word) ||
+        site.matches(sp, dcb, owner, UINT64_MAX, target, lines, word) ||
+        site.matches(sp, dcb, owner, slot, 0, lines, word))
+        throw std::runtime_error("invalid sampler target accepted");
+    // Even a consistent change to all stack copies must still match
+    // the target pinned in the original surface profile.
+    for (auto& [_, value] : saved)
+        if (value == target) value += 8;
+    if (valid(site, lines)) throw std::runtime_error("substituted sampler target accepted");
+}
+
 inline void test_post_draw_list() {
+    test_sampler_restore();
     test_surface_relocation();
     test_surface_split();
     constexpr uint64_t sp = 0x100008, owner = 0x200000, caller = 0x300000, dcb = 0x400000;

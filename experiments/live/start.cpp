@@ -732,6 +732,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->later_lines = state_pass(0x28, 0x26245d, 0x2d773f8);
                                 startup.main_call->later_restore = state_pass(0x20, 0x26247d, 0x2d77338);
                                 startup.main_call->repeated_lines = state_pass(0x28, 0x2624c6, 0x2d773f8);
+                                startup.main_call->sampler_pass = state_pass(0x20, 0x262501, 0x2d77338);
+                                startup.main_call->sampler_restore = {
+                                    main_sp - 0x5c8, image.bias + 0x35ca, image.bias + 0x2624ef};
                                 const auto& first_pair = startup.main_call->context_pairs.front();
                                 updates.push_back({Service::cx_indirect, context_indirect, image.bias + 0x3229f,
                                                    post_sp, dcb, 0, first_pair.wrapper, image.bias + 0x23270});

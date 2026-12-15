@@ -63,18 +63,45 @@ struct PostDrawContext {
                original.resume && original.resume != resume && original.resume != lines.resume;
     }
 
-    bool matches(uint64_t frame, uint64_t caller, uint64_t owner, uint64_t dcb, auto word) const {
+    bool selected(uint64_t owner, auto word) const {
         if (selector != 0x20 && selector != 0x22 && selector != 0x23 &&
             selector != 0x24 && selector != 0x28) return false;
         const uint64_t slot = 0x948 + selector * 32 + 8;
+        return owner && owner <= UINT64_MAX - slot - 7 && state && state <= UINT64_MAX - 19 &&
+               word(owner + slot) == state;
+    }
+
+    bool matches(uint64_t frame, uint64_t caller, uint64_t owner, uint64_t dcb, auto word) const {
         return sp && sp == frame && sp <= UINT64_MAX - 0x1d8 && caller && resume && dcb &&
-               owner && owner <= UINT64_MAX - slot - 7 && state && state <= UINT64_MAX - 19 &&
+               selected(owner, word) &&
                word(sp + 0x68) == sp + 0xb8 && word(sp + 0x90) == dcb &&
                word(sp + 0xa0) == state && word(sp + 0xb8) == sp + 0xe8 &&
                word(sp + 0xc0) == caller && uint32_t(word(sp + 0xd4)) == selector &&
                word(sp + 0xd8) == owner && word(sp + 0xe8) == sp + 0x158 &&
                word(sp + 0xf0) == resume && word(sp + 0x138) == owner &&
-               word(sp + 0x158) == sp + 0x1d8 && word(owner + slot) == state;
+               word(sp + 0x158) == sp + 0x1d8;
+    }
+};
+
+// The sampler's final acquire shares the inner wrapper with earlier
+// updates. Follow the outer frames back to the selected line state and
+// to the target that was installed on the new register page.
+struct SamplerRestore {
+    uint64_t sp{}, wrapper{}, resume{};
+
+    bool matches(uint64_t frame, uint64_t dcb, uint64_t owner, uint64_t slot, uint64_t target,
+                 const PostDrawContext& lines, auto word) const {
+        return sp && frame == sp && sp <= UINT64_MAX - 0x198 &&
+               wrapper && resume && dcb && owner && target && slot &&
+               slot <= UINT64_MAX - 7 && owner <= UINT64_MAX - slot - 7 &&
+               lines.sp == sp + 0x40 && lines.selector == 0x28 && lines.selected(owner, word) &&
+               word(owner + slot) == target &&
+               word(sp + 0xa0) == dcb && word(sp + 0xa8) == target &&
+               word(sp + 0xb8) == target && word(sp + 0xc8) == sp + 0xf8 &&
+               word(sp + 0xe0) == lines.state && word(sp + 0xe8) == target &&
+               word(sp + 0xf8) == sp + 0x128 && word(sp + 0x100) == wrapper &&
+               word(sp + 0x110) == target && word(sp + 0x128) == sp + 0x198 &&
+               word(sp + 0x130) == resume;
     }
 };
 

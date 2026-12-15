@@ -251,6 +251,17 @@ inline void test_agc_topology() {
         if (selected(other)) throw std::runtime_error("wrong final restore caller");
     }
     store(sp + 0x210, final_restore.resume);
+    auto sampler = final_restore;
+    sampler.resume = bias + 0x262501;
+    store(sp + 0x210, sampler.resume);
+    if (!selected(sampler) || selected(final_restore) || selected(restore))
+        throw std::runtime_error("post-sampler triangle state rejected");
+    store(sp + 0x1c0, second.state);
+    if (selected(sampler)) throw std::runtime_error("post-sampler line state accepted");
+    store(sp + 0x1c0, sampler.state);
+    store(sp + 0x1f4, second.selector);
+    if (selected(sampler)) throw std::runtime_error("post-sampler selector changed");
+    store(sp + 0x1f4, sampler.selector);
     // The nested selector returns to the shorter target-setting frame.
     constexpr runtime::NestedSurface surface{sp + 0x110, bias + 0x261d85, bias + 0x262322,
                                               0x200000, state};

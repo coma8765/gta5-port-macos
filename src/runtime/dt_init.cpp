@@ -1718,6 +1718,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     call.callers->rbp != acquire_builder + (call.source ? 0 : 0x80) ||
                     !call.callers->matches(args, [&](uint64_t a) { return stack_word(engine, a); }))
                     throw std::runtime_error("invalid_acquire_caller");
+                if (surface_pass == &main.repeated_lines && !call.source) {
+                    const auto& target = main.third_draw_passes.back();
+                    if (!call.surface_sync || !main.sampler_pass.context.restores(
+                            surface_pass->context, main.later_restore.context) ||
+                        !main.sampler_restore.matches(args.rsp, command_buffer, main.nested_surface.storage,
+                            target.slot, target.target, surface_pass->context,
+                            [&](uint64_t a) { return stack_word(engine, a); }))
+                        throw std::runtime_error("invalid_sampler_restore");
+                }
                 return agc_acquire(engine, args, call.source ? acquire_label : 0, call.surface_sync);
             })) return event;
             if (call.surface_sync) surface_cursor.acquired(call.source != 0);
@@ -1727,6 +1736,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!global_pending) {
                 acquire_builder = 0;
                 if (call.surface_sync) sync_end = stack_word(engine, command_buffer + 16);
+                if (surface_pass == &main.repeated_lines) {
+                    pending_context = &main.sampler_pass;
+                    surface_pass = nullptr;
+                }
                 if (call.surface_sync && surface_pass && call.callers->parent_resume == surface_pass->surface_return) {
                     if (surface_pass == &main.restored_pass) pending_context = &main.following_pass;
                     if (surface_pass == &main.third_draw_passes.back()) {
