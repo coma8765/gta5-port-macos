@@ -524,6 +524,44 @@ inline void test_agc_topology() {
     }
     if (!clear_topology()) throw std::runtime_error("post-clear topology not restored");
 
+    // Selector 0x1f keeps the preceding target. The saved return, live
+    // selector slot and two selector indices must all advance together.
+    auto next_surface = cleared;
+    next_surface.parent_resume = bias + 0x262b4e;
+    auto next_state = clear_state;
+    next_state.selector = 0x1f;
+    next_state.state = bias + 0x2d77320;
+    auto next_topology = [&] {
+        return runtime::valid_topology(*engine, sp, dcb, bias, &next_state, &next_surface);
+    };
+    store(state + 0xd28, 0u);
+    store(state + 0xd30, next_state.state);
+    if (next_topology()) throw std::runtime_error("static draw reused the preceding frame");
+    store(sp + 0x1c0, next_state.state);
+    store(sp + 0x1f4, next_state.selector);
+    store(sp + 0x21c, next_state.selector);
+    if (next_topology() || clear_topology()) throw std::runtime_error("mixed static return");
+    store(sp + 0x240, next_surface.parent_resume);
+    if (!next_topology() || clear_topology()) throw std::runtime_error("static topology rejected");
+    reject_change(next_topology, {sp + 0x1a8, sp + 0x1b0, sp + 0x1c0, sp + 0x1c8,
+        sp + 0x1d4, sp + 0x1d8, sp + 0x1e0, sp + 0x1f4, sp + 0x1f8, sp + 0x208,
+        sp + 0x210, sp + 0x21c, sp + 0x220, sp + 0x228, sp + 0x238, sp + 0x240,
+        sp + 0x288, sp + 0x290, sp + 0x2a8, sp + 0x2b0, state + 0x6d8,
+        state + 0xd28, state + 0xd30, dcb + 0x41c});
+    next_surface.parent_resume = cleared.parent_resume;
+    store(sp + 0x240, next_surface.parent_resume);
+    if (next_topology()) throw std::runtime_error("earlier static caller accepted");
+    next_surface.parent_resume = bias + 0x262b4e;
+    store(sp + 0x240, next_surface.parent_resume);
+    next_state.state = clear_state.state;
+    store(sp + 0x1c0, next_state.state);
+    store(state + 0xd30, next_state.state);
+    if (next_topology()) throw std::runtime_error("earlier static state accepted");
+    next_state.state = bias + 0x2d77320;
+    store(sp + 0x1c0, next_state.state);
+    store(state + 0xd30, next_state.state);
+    if (!next_topology()) throw std::runtime_error("static topology not restored");
+
     // The direct target caller uses one fewer frame. Both saved storage
     // pointers and the target must agree with the nested surface.
     constexpr runtime::NestedSurface target{sp + 0xd0, bias + 0x261d85, bias + 0x262322,

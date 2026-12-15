@@ -156,6 +156,18 @@ struct NestedContext {
 
     bool config_owner(uint64_t frame, const NestedSurface& surface, uint64_t caller,
                       uint64_t dcb, auto word) const {
+        if (selector == 0x1f) {
+            // The earlier 0x1d caller uses the same target but appends
+            // without restarting. Pin the new parent and state together.
+            if (dcb <= 0x2d74368) return false;
+            const auto bias = dcb - 0x2d74368;
+            return bias <= UINT64_MAX - 0x2d77320 &&
+                   surface.parent_resume == bias + 0x262b4e && surface.resume == bias + 0x261d85 &&
+                   surface.target == bias + 0x2d76134 && state == bias + 0x2d77320 &&
+                   resume == bias + 0x261d95 && caller == bias + 0x261637 &&
+                   config_frame(frame, surface, caller, dcb, word) &&
+                   word(surface.storage + 0x6d8) == surface.target;
+        }
         return (selector == 0x17 || selector == 0x18) && config_frame(frame, surface, caller, dcb, word);
     }
 
