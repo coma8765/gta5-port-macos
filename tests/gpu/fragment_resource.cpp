@@ -1,0 +1,219 @@
+#include "gpu/shader/fragment_resource.hpp"
+
+#include <iostream>
+#include <stdexcept>
+#include <string_view>
+
+using namespace ps5::gpu;
+namespace {
+constexpr Address allocation = 0x123400010000, entry = allocation + 256;
+constexpr Address header = 0x222200010000, table = 0x333300010000;
+constexpr Word flags = 0xa5000100;
+// tests/gpu/interpolation.s assembled for GFX10.3.
+const std::vector<Word> shader{
+    0xbfa00001, 0xbefc030c, 0xbeea047e, 0xbefe0a7e,
+    0xc8200400, 0xc8240500, 0xc8300200, 0xc8280000, 0xc8250501, 0xc8210401,
+    0xf0800f08, 0x00400408, 0xc82c0100, 0xc8000300, 0xc8290001, 0xc8310201,
+    0xc82d0101, 0xc8010301, 0xbf8c3f70, 0x1008090a, 0x100a1705, 0x100c1906,
+    0x100e0f00, 0x5e120f06, 0x5e100b04, 0xbefe046a, 0xf8001c0f, 0x00000908, 0xbf810000
+};
+
+void put(Resource& r, std::size_t offset, Address value, unsigned bytes = 4) {
+    for (unsigned i = 0; i < bytes; ++i) r.bytes.at(offset + i) = uint8_t(value >> (8*i));
+}
+
+void pair(Resource& r, std::size_t pos, Address pc) {
+    put(r, pos, 8);
+    put(r, pos+4, pc >> 8);
+    put(r, pos+8, 9);
+    put(r, pos+12, flags | (pc >> 40));
+}
+
+Resource relocated(Address address, Address pc, Word size = 368) {
+    Resource r{address, std::vector<uint8_t>(size)};
+    put(r, 0, 0x34333231);
+    put(r, 4, 0x18);
+    put(r, 8, address + 96, 8);
+    put(r, 16, allocation, 8);
+    put(r, 32, address + 152, 8);
+    put(r, 64, size);
+    put(r, 68, 400);
+    r.bytes[90] = 1;
+    r.bytes[92] = 2;
+    pair(r, 152, pc);
+    return r;
+}
+
+SubmissionCapture fixture() {
+    Resource code{allocation, std::vector<uint8_t>(400, 0xcd)};
+    // Another valid entry and nonzero trailing allocation bytes must not
+    // influence the extent or program selected by the bound LO/HI.
+    for (unsigned i = 0; i < shader.size(); ++i) {
+        put(code, 4*i, shader[i]);
+        put(code, 256+4*i, shader[i]);
+    }
+    put(code, 4, 0xbefc030d);
+    Resource sh{table, std::vector<uint8_t>(16)};
+    pair(sh, 0, entry);
+    return {Origin::generated, 1, 1, 0x4000,
+            {0x10000, {0xc0036300, Word(table), Word(table >> 32), 0x80000000, 2,
+                       0xc0012d00, 24, 2}}, {}, {}, {sh, relocated(header, entry), code}};
+}
+
+void check(bool ok) {
+    if (!ok) throw std::runtime_error("wrong extracted fragment");
+}
+
+void reject(std::string_view reason, auto modify, std::size_t index = 0) {
+    auto capture = fixture();
+    modify(capture);
+    try {
+        resolve_interpolated_fragment(capture, index);
+    } catch (const Error& e) {
+        if (e.reason != reason) throw;
+        return;
+    }
+    throw std::runtime_error("invalid fragment resource accepted");
+}
+
+void bindings() {
+    auto c = decode_submission(encode_submission(fixture()));
+    c.origin = Origin::live;
+    auto& words = c.commands.words;
+    // Opaque packet payloads cannot masquerade as program writes or draws.
+    words.insert(words.end(), {0xc0021000, 0xc0012d00, 6, 2, 0xc0012d00, 12, 2});
+    const WordBuffer expected{entry, shader};
+    check(resolve_interpolated_fragment(c, 0) == expected);
+    check(resolve_interpolated_fragment(c, 1) == expected);
+    Resource replacement{table+16, std::vector<uint8_t>(32)};
+    pair(replacement, 0, entry);
+    pair(replacement, 16, allocation);
+    c.resources.push_back(replacement);
+    c.resources.push_back(relocated(header + 0x1000, allocation, 344));
+    words.insert(words.end(), {0xc0036300, Word(table+16), Word(table >> 32), 0x80000000, 4,
+                               0xc0012d00, 6, 2});
+    auto other = shader;
+    other[1] = 0xbefc030d;
+    check(resolve_interpolated_fragment(c, 2) == WordBuffer{allocation, other});
+    check(resolve_interpolated_fragment(c, 1) == expected);
+
+    reject("missing_draw", [](auto&) {}, 1);
+    reject("unsupported_draw", [](auto& f){ f.commands.words[6] = 0; });
+    reject("unsupported_draw", [](auto& f){ f.commands.words[7] = 1; });
+    reject("unsupported_draw", [](auto& f){ f.commands.words[5] |= 1; });
+    reject("unexpected_shader_fields", [](auto& f){ f.fragment = {0x8000, shader}; });
+    reject("unexpected_shader_fields", [](auto& f){ f.vertex = {0x8000, {1}}; });
+    reject("missing_fragment_binding", [](auto& f){ f.commands.words = {0xc0012d00, 6, 2}; });
+    reject("invalid_fragment_table", [](auto& f){ f.resources[0].bytes.push_back(0); });
+    reject("invalid_fragment_binding", [](auto& f){ put(f.resources[0], 0, 7); });
+    reject("invalid_fragment_binding", [](auto& f){ put(f.resources[0], 8, 10); });
+    for (Word reg : {8, 9}) {
+        reject("direct_fragment_binding", [=](auto& f){
+            auto& w = f.commands.words;
+            w.insert(w.begin()+5, {0xc0017600, reg, 0});
+        });
+    }
+    reject("invalid_fragment_binding", [](auto& f){
+        f.resources[0].bytes.resize(8);
+        Resource hi{table+8, std::vector<uint8_t>(8)};
+        put(hi, 0, 9);
+        put(hi, 4, flags | (entry >> 40));
+        f.resources.push_back(hi);
+        auto& w = f.commands.words;
+        w[4] = 1;
+        w.insert(w.begin()+5, {0xc0036300, Word(table+8), Word(table >> 32), 0x80000000, 1});
+    });
+}
+
+void resets() {
+    auto insert = [](SubmissionCapture& c, std::initializer_list<Word> packet) {
+        auto& w = c.commands.words;
+        w.insert(w.begin()+5, packet);
+    };
+    reject("missing_fragment_binding", [&](auto& c){ insert(c, {0xc0001200, 9}); });
+    reject("unsupported_frame_reset", [&](auto& c){ insert(c, {0xc0001200, 16}); });
+    reject("unsupported_frame_reset", [&](auto& c){ insert(c, {0xc0001201, 9}); });
+    reject("unsupported_frame_reset", [&](auto& c){ insert(c, {0xc0011200, 9, 0}); });
+    auto c = fixture();
+    insert(c, {0xc0001200, 9, 0xc0036300, Word(table), Word(table >> 32), 0x80000000, 2});
+    check(resolve_interpolated_fragment(c, 0) == WordBuffer{entry, shader});
+}
+
+void user_sections() {
+    for (Word size : {344, 368}) {
+        auto move_user = [size](SubmissionCapture& c, Address target, unsigned count) {
+            auto& r = c.resources[1];
+            r = relocated(header, entry, size);
+            put(r, 8, header + 192, 8);
+            put(r, 192, target, 8);
+            put(r, 236, count, 2);
+        };
+        // A backward pointer can lie in unused space without overlapping
+        // other sections, but no positive field-relative offset produces it.
+        for (unsigned count : {1, 0}) {
+            for (unsigned offset : {96, 192})
+                reject("missing_fragment_header", [&](auto& c){
+                    move_user(c, header + offset, count);
+                });
+        }
+        auto c = fixture();
+        move_user(c, 0, 0);
+        check(resolve_interpolated_fragment(c, 0) == WordBuffer{entry, shader});
+        move_user(c, header + size, 0);
+        check(resolve_interpolated_fragment(c, 0) == WordBuffer{entry, shader});
+        move_user(c, header + 248, 1);
+        check(resolve_interpolated_fragment(c, 0) == WordBuffer{entry, shader});
+    }
+}
+
+void resources() {
+    for (auto byte : {0, 4, 8, 32, 64, 68, 90, 152, 156, 160, 167})
+        reject("missing_fragment_header", [=](auto& f){ f.resources[1].bytes[byte] ^= 1; });
+    reject("missing_fragment_header", [](auto& f){ f.resources[1].bytes[92] = 1; });
+    reject("missing_fragment_header", [](auto& f){ put(f.resources[1], 32, header + 360, 8); });
+    reject("missing_fragment_header", [](auto& f){ put(f.resources[1], 80, UINT32_MAX); });
+    reject("missing_fragment_header", [](auto& f){
+        // The first user array cannot overlap the last bytes of the SH list.
+        put(f.resources[1], 96, header + 166, 8);
+        put(f.resources[1], 96 + 44, 1, 2);
+    });
+    reject("missing_fragment_header", [](auto& f){ put(f.resources[1], 32, header + 144, 8); });
+    reject("missing_fragment_header", [](auto& f){ put(f.resources[1], 32, UINT64_MAX, 8); });
+    reject("missing_fragment_header", [](auto& f){
+        auto& r = f.resources[1];
+        r.bytes[92] = 4;
+        pair(r, 168, entry);
+    });
+    reject("ambiguous_fragment_header", [](auto& f){
+        f.resources.push_back(relocated(header + 0x1000, entry));
+    });
+    reject("overlapping_submission_buffers", [](auto& f){ f.resources[0].address = header; });
+    reject("invalid_fragment_code", [](auto& f){ f.resources.pop_back(); });
+    reject("invalid_fragment_code", [](auto& f){ put(f.resources[1], 16, entry + 256, 8); });
+    reject("invalid_fragment_code", [](auto& f){ f.resources[2].bytes.pop_back(); });
+    reject("invalid_fragment_code", [](auto& f){ f.resources[2].bytes.push_back(0); });
+    reject("invalid_fragment_code", [](auto& f){ f.resources[2].address -= 256; });
+    reject("invalid_fragment_code", [](auto& f){
+        put(f.resources[1], 68, 368);
+        f.resources[2].bytes.resize(368);
+    });
+    reject("unsupported_prefetch", [](auto& f){ put(f.resources[2], 256, 0); });
+    reject("missing_interpolation_end", [](auto& f){
+        put(f.resources[2], 256 + 28*4, 0);
+        put(f.resources[2], 256 + 29*4, 0xbf810000);
+    });
+}
+}
+
+int main() try {
+    bindings();
+    resources();
+    resets();
+    user_sections();
+} catch (const Error& e) {
+    std::cerr << e.reason << " at word " << e.offset << '\n';
+    return 1;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}
