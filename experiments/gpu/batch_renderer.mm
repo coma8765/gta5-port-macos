@@ -8,6 +8,7 @@
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <numbers>
 #include <set>
 
 using namespace ps5::gpu;
@@ -55,21 +56,31 @@ void validate_draw(const BatchDraw& d, const BatchImage& target, size_t i) {
     for (unsigned j : {0u, 1u})
         if (d.texture_dimensions[j] <= 0 || !std::isnormal(d.viewport[j]) || d.viewport[j] <= 0)
             throw Error{"invalid_primitive_divisor", i};
+    // Conservative limits for the supported modulation profile.
+    // Position W is one. Interpolation stays within the vertex extrema.
+    // PARAM0 supplies UNORM color.xy, while PARAM1 may exceed either edge.
+    constexpr double uv_limit = 16;
+    double max_v = 1;
     for (size_t pos = 0; pos < d.vertices.size(); pos += PrimitiveProgram::record_bytes) {
         float input[4];
         std::memcpy(input, d.vertices.data() + pos, sizeof(input));
         for (unsigned j : {0u, 1u}) {
             if (!std::isfinite(2 * (input[j] / d.viewport[j])) || !std::isfinite(input[j+2]))
                 throw Error{"invalid_primitive_vertex", i};
-            if (d.route == PrimitiveRoute::modulation_param1 &&
-                (input[j+2] < 0 || input[j+2] > d.texture_dimensions[j]))
-                throw Error{"invalid_modulation_uv", i};
+            if (d.route == PrimitiveRoute::modulation_param1) {
+                const auto magnitude = std::abs(double(input[j+2])) / d.texture_dimensions[j];
+                if (magnitude > uv_limit) throw Error{"invalid_modulation_uv", i};
+                if (j == 1) max_v = std::max(max_v, magnitude);
+            }
         }
     }
     if (d.route != PrimitiveRoute::interpolated) {
         const auto [a, f, p] = d.modulation;
-        if (!(a > 0) || !std::isnormal(2 * a) || !std::isnormal(1 / (2 * a)) ||
-            !std::isfinite(std::abs(f) + std::abs(p)))
+        // Leave exponent headroom for both 2*A and (u + 2*A - 1)/(2*A).
+        // Bound the full angle before range reduction, including V outside
+        // [0,1]. Double arithmetic prevents overflow in the check itself.
+        const double angle = std::abs(double(f)) * max_v + std::abs(double(p));
+        if (!(a >= 0x1p-120f && a <= 0x1p120f) || !(angle <= 256 * 2 * std::numbers::pi))
             throw Error{"invalid_modulation_parameters", i};
     }
 }
@@ -150,7 +161,13 @@ struct BatchRenderer::Resources {
         if (!device) device = MTLCreateSystemDefaultDevice();
         if (!device) return 77;
         if (!queue) queue = [device newCommandQueue];
-        if (!sampler) sampler = [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
+        if (!sampler) {
+            auto sampling = [MTLSamplerDescriptor new];
+            sampling.normalizedCoordinates = YES;
+            sampling.minFilter = sampling.magFilter = MTLSamplerMinMagFilterNearest;
+            sampling.sAddressMode = sampling.tAddressMode = MTLSamplerAddressModeClampToEdge;
+            sampler = [device newSamplerStateWithDescriptor:sampling];
+        }
         if (!queue || !sampler) return fail("batch_resources");
 
         if (shaders.size() + sources.size() > max_variants)

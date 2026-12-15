@@ -8,6 +8,7 @@
 #include <limits>
 #include <numbers>
 #include <stdexcept>
+#include <string_view>
 
 using namespace ps5::gpu;
 
@@ -62,9 +63,98 @@ auto rectangle(Pixel color) {
     const Record bl{0,height,0,height,color}, br{width,height,width,height,color};
     return std::bit_cast<std::array<uint8_t, 120>>(std::array{tl,tr,bl,tr,br,bl});
 }
+
+// The source encodes each texel's XY, so early clamping in either axis
+// cannot hide behind a uniform edge color or a repeated pattern.
+int modulation_clamp() {
+    BatchRenderer renderer;
+    std::vector<uint8_t> source, target(pitch * height, 0xff), out;
+    for (Word y = 0; y < height; ++y)
+        for (Word x = 0; x < width; ++x)
+            source.insert(source.end(), {uint8_t(x), uint8_t(y), uint8_t(x + 64), uint8_t(y + 64)});
+    const BatchImage images[]{{1,width,height,pitch,source}, {2,width,height,pitch,target}};
+    const RasterState full{0,0,width,height, 0,0,width,height, BlendMode::disabled, 6};
+    auto vertices = rectangle({255,255,255,255});
+    constexpr float frequency = std::numbers::pi_v<float> / 8;
+    BatchDraw draw{1,2,vertex,modulation,vertices,full,PrimitiveRoute::modulation_param1,
+                   {width,height},{width,height},{0.125f,frequency,0}};
+    auto run = [&] { return renderer.run(images, std::span(&draw, 1), 2, out); };
+    auto coordinates = [&](float u, float v) {
+        const float uv[]{u * width, v * height};
+        for (size_t i = 0; i < vertices.size(); i += PrimitiveProgram::record_bytes)
+            std::memcpy(vertices.data() + i + 8, uv, sizeof(uv));
+    };
+    auto pixel = [&](Word x, Word y, Word column, Word row) {
+        auto expected = source.begin() + pitch * row + 4 * column;
+        check(out.size() == target.size() &&
+              std::equal(expected, expected + 4, out.begin() + pitch * y + 4 * x),
+              "incorrect modulation clamp or phase");
+    };
+    auto sample = [&](float u, float v, Word column, Word row) {
+        coordinates(u, v);
+        if (int rc = run()) return rc;
+        for (Word y = 0; y < height; ++y)
+            for (Word x = 0; x < width; ++x)
+                pixel(x, y, column, row);
+        return 0;
+    };
+
+    // A = 1/8 gives an eight-column peak displacement. At V = -12
+    // and +12 the angles are -3pi/2 and +3pi/2. Only the final texture
+    // lookup clamps V, after the wave shifts U in opposite directions.
+    constexpr float middle = 32.5f / width;
+    if (int rc = sample(middle, -12, 40, 0)) return rc;
+    if (int rc = sample(middle, 12, 24, 7)) return rc;
+    if (int rc = sample(-16, 16, 0, 7)) return rc;
+    if (int rc = sample(16, -16, 63, 0)) return rc;
+    // In range, 32.5 + 8*sin(9*pi/128) lies in column 34.
+    if (int rc = sample(middle, 0.5625f, 34, 4)) return rc;
+
+    // Interpolate across both U edges. Clamping the vertex values first
+    // would stretch the middle third to the full width of the target.
+    vertices = rectangle({255,255,255,255});
+    for (size_t i = 0; i < vertices.size(); i += PrimitiveProgram::record_bytes) {
+        float u;
+        std::memcpy(&u, vertices.data() + i + 8, sizeof(u));
+        u = 3 * u - width;
+        std::memcpy(vertices.data() + i + 8, &u, sizeof(u));
+    }
+    draw.modulation[1] = 0;
+    if (int rc = run()) return rc;
+    for (Word y = 0; y < height; ++y)
+        for (Word x = 0; x < width; ++x)
+            pixel(x, y, std::clamp(3*int(x) + 1 - int(width), 0, int(width)-1), y);
+
+    const auto before = out;
+    auto reject = [&](float u, float v, std::array<float, 3> parameters, std::string_view reason) {
+        coordinates(u, v);
+        draw.modulation = parameters;
+        try {
+            run();
+        } catch (const Error& e) {
+            check(e.reason == reason && out == before, "wrong rejection or partial output");
+            return;
+        }
+        throw std::runtime_error("accepted unsafe modulation input");
+    };
+    using F = std::numeric_limits<float>;
+    reject(-16.01f, 0, {1,1,0}, "invalid_modulation_uv");
+    reject(0, 16.01f, {1,1,0}, "invalid_modulation_uv");
+    reject(F::infinity(), 1, {1,1,0}, "invalid_primitive_vertex");
+    reject(0, F::quiet_NaN(), {1,1,0}, "invalid_primitive_vertex");
+    reject(-16, 1, {F::min(),1,0}, "invalid_modulation_parameters");
+    reject(0, -12, {1,150,0}, "invalid_modulation_parameters");
+    reject(1, 12, {1,100,500}, "invalid_modulation_parameters");
+    reject(1, 16, {1,F::max(),0}, "invalid_modulation_parameters");
+    reject(1, 0, {1,F::infinity(),0}, "invalid_modulation_parameters");
+    reject(1, 1, {1,1,F::quiet_NaN()}, "invalid_modulation_parameters");
+    check(renderer.translations() == 1 && renderer.pipelines() == 1, "UVs changed the pipeline key");
+    return 0;
+}
 }
 
 int main() try {
+    if (int rc = modulation_clamp()) return rc;
     BatchRenderer renderer;
     auto fills = clear(prior);
     auto vertices = rectangle({255,255,255,255});

@@ -6,8 +6,10 @@
 
 namespace ps5::gpu {
 // The caller resolves both scalar loads and binds the packed pair and
-// phase separately. Require normalized finite UVs, a positive amplitude,
-// bounded angular inputs and an RGBA UNORM image. Compile without fast math.
+// phase separately. The supported domain is |UV| <= 16 in normalized
+// units, 2^-120 <= amplitude <= 2^120, and at most 256 turns of phase
+// including the frequency term. Bind a normalized nearest clamp-to-edge
+// sampler and an RGBA UNORM image. Compile without fast math.
 inline std::string emit_modulation(const ModulationProgram& program) {
     std::string source = R"(#include <metal_stdlib>
 using namespace metal;
@@ -45,6 +47,8 @@ fragment float4 pixel_main(ModulationInput in [[stage_in]],
     float weight = min(right, left);
     float displacement = amplitude * wave;
     float adjusted = weight * displacement + u;
+    // Preserve the original V in the phase and U in both weights. Only
+    // the sampler clamps the final coordinates to the texture edges.
     float4 texel = image.sample(state, float2(adjusted, v));
     return float4(guest_half_rtz(texel.r), guest_half_rtz(texel.g),
                   guest_half_rtz(texel.b), guest_half_rtz(texel.a));
