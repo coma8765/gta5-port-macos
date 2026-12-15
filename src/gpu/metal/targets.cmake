@@ -14,6 +14,16 @@ if(BUILD_TESTING)
     add_test(NAME gpu.metal.caches COMMAND gpu_metal_caches_test)
     set_tests_properties(gpu.metal.caches PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 
+    add_executable(gpu_alpha_composite_test tests/gpu/alpha_composite.cpp)
+    target_link_libraries(gpu_alpha_composite_test PRIVATE ps5_gpu)
+    add_test(NAME gpu.alpha_composite COMMAND gpu_alpha_composite_test)
+
+    add_executable(gpu_alpha_composite_metal_test tests/gpu/alpha_composite.mm)
+    target_compile_options(gpu_alpha_composite_metal_test PRIVATE -fobjc-arc)
+    target_link_libraries(gpu_alpha_composite_metal_test PRIVATE ps5_gpu_metal)
+    add_test(NAME gpu.alpha_composite.metal COMMAND gpu_alpha_composite_metal_test)
+    set_tests_properties(gpu.alpha_composite.metal PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
     add_executable(gpu_platform_test tests/gpu/metal_platform.mm)
     target_compile_options(gpu_platform_test PRIVATE -fobjc-arc)
     target_link_libraries(gpu_platform_test PRIVATE ps5_gpu_metal)
