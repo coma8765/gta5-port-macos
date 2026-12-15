@@ -1159,8 +1159,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 stack_word(engine, main.nested_surface.storage + 0x680) != main.after_clear.target ||
                 !clear_surface.retained(engine, context.table, pixel_cursor.table, context.count)) return event;
             if (sampling_clear) {
-                if (context.pending || context.count != 148 || call.sync_profile != 0x1a371 ||
-                    !pixel_order.accepts(call, true) ||
+                if (context.pending || context.count != 148 ||
+                    !pixel_order.accepts_profile(call, 0x1a371, true) ||
                     !clear_surface.matches(engine, command_buffer, command_base, context.table,
                                            context.count, true, surface_cursor)) return event;
                 indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
