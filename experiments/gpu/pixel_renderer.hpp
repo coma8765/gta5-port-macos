@@ -21,8 +21,9 @@ public:
     ~PixelRenderer();
     // Omit both vertex arguments for the control. A raw fetch consumes
     // three or six 16-byte XYUV records. The typed load pair consumes
-    // six or 24 packed records of float4 position and four UNORM8 channels.
-    // The caller resolves descriptor formats and removes source padding.
+    // six or 24 records from base zero, or twelve starting at record 24.
+    // The caller selects that range and packs each record as float4
+    // position and four UNORM8 channels without stride padding.
     // On success replace out with the target readback, preserving row padding.
     int draw(std::span<const ps5::gpu::Word> pixel_code, const ps5::gpu::ImageView& texture,
              const ps5::gpu::ImageView& target, const ps5::gpu::RasterState& raster,

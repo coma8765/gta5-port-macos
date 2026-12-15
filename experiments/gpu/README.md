@@ -510,6 +510,15 @@ draws four quadrants and checks that changing UVs on the last six vertices
 affects only the last quadrant. The fixture uses the same two formats as the
 first upload. The guest shader's use of these fields remains unverified.
 
+The [next stream draw](https://github.com/coma8765/gta5-port-macos/pull/176)
+sets UC offset `0x18a` to 24 and issues `0xc0012d00, 12, 2`. In the generated
+typed replay, both descriptors still point to the original allocation.
+Resolve records 24 through 35 at byte offset 768, check their 384-byte extent
+and pack 240 bytes for Metal. The Metal vertex ID starts at zero because the
+CPU already applied the base when selecting the records. The generated
+`following.ps5s` exercises the 24-record draw followed by this 12-record draw.
+Other base and count combinations remain unsupported.
+
 For offline inspection, supply the address of a standalone 32-byte descriptor
 snapshot in a PS5S file. The diagnostic checks both views and writes six
 packed records, preserving the float bits and the original channel bytes.

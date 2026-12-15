@@ -45,10 +45,10 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
     constexpr auto pair = +[](Word reg) {
         return control(reg) || (reg >= 0x2c48 && reg <= 0x2c4f);
     };
-    // The second V# occupies four additional user SGPRs. Accept those
-    // registers only for the validated pair of typed fetches.
+    // Only the validated typed pair supports the second V# and a vertex
+    // base. The raw fetch and the fixed control remain zero-based.
     constexpr auto attributes = +[](Word reg) {
-        return pair(reg) || (reg >= 0x2c50 && reg <= 0x2c53);
+        return pair(reg) || reg == vertex_base_register || (reg >= 0x2c50 && reg <= 0x2c53);
     };
     CommandReducer reducer(vertex.empty() ? control : typed ? attributes : pair);
     // Offline replay validates a recorded flip without presenting the target.
@@ -76,9 +76,10 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
         const auto* draw = std::get_if<CommandEvent>(&event);
         if (!draw) continue;
         if (draw->kind != CommandKind::draw) throw Error{"workload_order", draw->offset};
+        const Word first = draw->first_vertex();
         if ((vertex.empty() && draw->count != 3) ||
-            (typed && draw->count != 6 && draw->count != streamed_vertices) ||
-            (!typed && draw->count == streamed_vertices))
+            (typed && !typed_vertex_range(draw->count, first)) ||
+            (!typed && (first || (draw->count != 3 && draw->count != 6))))
             throw Error{"unsupported_draw", draw->offset};
         if (draws.size() == 64) throw Error{"draw_limit", draw->offset};
 
@@ -112,7 +113,9 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
             auto descriptors = std::span(words).first(typed ? 8 : 4);
             for (Word i = 0; i < descriptors.size(); ++i)
                 descriptors[i] = draw->require(0x2c4c + i);
-            vertices = typed ? resolve_vertex_attributes(descriptors, resources, draw->count)
+            // Resolve the active subrange once. Alias checks and versioned
+            // reads must use the same shifted base as the Metal upload.
+            vertices = typed ? resolve_vertex_attributes(descriptors, resources, draw->count, first)
                              : resolve_buffer(descriptors, resources, draw->count);
             if (vertices.stride < record_size)
                 throw Error{"unsupported_vertex_stride", draw->offset, vertices.address, vertices.stride};

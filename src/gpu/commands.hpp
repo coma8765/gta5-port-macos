@@ -56,9 +56,6 @@ inline constexpr bool typed_vertex_range(Word count, Word first) {
 inline constexpr bool ordered_draw_range(Word count, Word first) {
     return (first == 0 && count == 3) || typed_vertex_range(count, first);
 }
-inline constexpr bool ordered_draw_count(Word count) {
-    return ordered_draw_range(count, 0);
-}
 struct RegisterFile;
 struct CommandEvent {
     CommandKind kind;
