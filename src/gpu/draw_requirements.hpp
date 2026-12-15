@@ -90,7 +90,8 @@ DrawRequirements collect(const SubmissionCapture& capture, OnDispatch on_dispatc
         const auto* cmd = std::get_if<CommandEvent>(&event);
         if (!cmd) continue;
         if (cmd->kind == CommandKind::dispatch) {
-            if (!result.draws.empty()) throw Error{"dispatch_after_draw", cmd->offset};
+            // A diagnostic needs the draw bindings on both sides of a
+            // dispatch. Only the staging caller interprets its writes.
             on_dispatch(*cmd);
             continue;
         }
@@ -123,7 +124,8 @@ DrawRequirements collect(const SubmissionCapture& capture, OnDispatch on_dispatc
 // Describe only the five indirect shader inputs and relative scissor
 // dependency in OBSERVED.md. No guest access or implied permission to read
 // memory. A producer must verify ownership, visibility and the observation
-// boundary separately. Never reuse a plan across submissions.
+// boundary separately. A captured range describes the original snapshot,
+// never a value produced by a dispatch. Do not reuse across submissions.
 inline DrawRequirements draw_requirements(const SubmissionCapture& capture) {
     return draw_detail::collect(capture, [](const CommandEvent&) {});
 }

@@ -211,4 +211,8 @@ with tempfile.TemporaryDirectory() as directory:
     assert all(r["captured"] == "true" for r in ranges)
     assert one["missing_window_offset"] == two["missing_window_offset"] == "false"
     audit(path, "missing_mask_end", requirements=True, corrupt=True)
-    audit(path, "dispatch_after_draw", requirements=True, late=True)
+    # Range planning describes only draw inputs. A later overwrite must
+    # neither hide earlier dependencies nor imply that their bytes exist.
+    for missing in (True, False):
+        before = audit(path, requirements=True, missing=missing)
+        assert audit(path, requirements=True, missing=missing, late=True) == before
