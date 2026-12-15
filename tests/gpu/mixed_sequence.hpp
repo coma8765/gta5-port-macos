@@ -1,5 +1,6 @@
 #pragma once
 #include "alpha_fixture.hpp"
+#include "color_fixture.hpp"
 #include "filter_fixture.hpp"
 #include "procedural_fixture.hpp"
 #include "streamed_viewports.hpp"
@@ -17,6 +18,7 @@ constexpr Address image(Word index) { return 0x200000000 + index * 0x100000; }
 constexpr Address modulation = 0x300040000, masked = 0x300060000;
 constexpr Address composite = 0x300080000, horizontal = 0x3000a0000;
 constexpr Address vertical = 0x3000c0000, procedural = 0x3000e0000;
+constexpr Address color_shader = 0x300100000;
 constexpr Word white = 4, third = 5, output = 6, layer = 11, combined = 12, scratch = 13, grid = 14;
 
 inline void program(SubmissionCapture& c, Address pc, std::span<const Word> shader) {
@@ -59,11 +61,13 @@ inline void draw(SubmissionCapture& c, Word ordinal, Address entry, Word source,
     acquire(c);
     const Word base = 0x40000 + 0x1000 * ordinal;
     constexpr Address vertex = 0x300020000;
+    const bool additive = entry == procedural || entry == color_shader;
+    const Word views = entry == color_shader ? 0x18000 : count == 6 ? 0x10000 : 0x11000;
     Words sh{0xc8, Word(vertex >> 8), 0xc9, Word(vertex >> 40),
              8, Word(entry >> 8), 9, Word(entry >> 40),
              0x8c, 0x13000, 0x8d, 0x100000, 0x8e, 1, 0x8f, 0x4dfac,
              0x90, 0x14000, 0x91, 0x100000, 0x92, 1, 0x93, 0x4dfac,
-             0x94, count == 6 ? 0x10000u : 0x11000u, 0x95, 0, 0x96, 0x12000, 0x97, 0};
+             0x94, views, 0x95, 0, 0x96, 0x12000, 0x97, 0};
     auto bind = [&](Word reg, std::initializer_list<Word> values) {
         for (Word value : values) sh.insert(sh.end(), {reg++, value});
     };
@@ -80,7 +84,7 @@ inline void draw(SubmissionCapture& c, Word ordinal, Address entry, Word source,
     bind(entry == composite ? 0x24 : 0x14, {0x92,0xfff000,0x05000000,0});
     if (entry != masked && entry != composite)
         bind(0x18, {0x15000,0x100000,91,0x4dfac});
-    if (entry == modulation || entry == procedural)
+    if (entry == modulation || additive)
         bind(0x1c, {entry == modulation ? 0x16000u : 0x17000u,0x100000,1,0x4dfac});
     table(c, 0xc0036300, base, sh);
 
@@ -90,7 +94,7 @@ inline void draw(SubmissionCapture& c, Word ordinal, Address entry, Word source,
         0x318, Word(address >> 8), 0x390, Word(address >> 40), 0x3b0, dimensions,
         0x31b, 0, 0x31c, 0x8028, 0x31d, 0, 0x31e, 0x48, 0x3b8, 0x4dc6c000,
         0x80, 0, 0x8e, entry == composite ? 14u : 15u, 0x8f, 15,
-        0x1e0, entry == procedural ? 0x61010104u : 0x21010101u,
+        0x1e0, additive ? 0x61010104u : 0x21010101u,
         0x191, entry == masked ? 0u : 1u, 0x192, 1, 0x1b6, entry == masked ? 2u : 1u});
     const Word tile = target == grid ? ordinal-7 : 0;
     streamed_viewports::viewport(c, base+0x600, (tile%4)*320, (tile/4)*180);
@@ -102,7 +106,7 @@ inline void draw(SubmissionCapture& c, Word ordinal, Address entry, Word source,
 // Return a self-contained prefix ending immediately at the requested draw.
 // Every stream slice and shader is generated, with no captured guest data.
 inline SubmissionCapture fixture(bool alternate = false, size_t draws = 18) {
-    if (draws == 0 || draws > 18) throw std::invalid_argument("bad mixed draw count");
+    if (draws == 0 || draws > 19) throw std::invalid_argument("bad mixed draw count");
     auto c = observed_fixture();
     c.commands.words.resize(8); // reset and flip request
     std::erase_if(c.resources, [](const Resource& r) {
@@ -168,6 +172,23 @@ inline SubmissionCapture fixture(bool alternate = false, size_t draws = 18) {
     acquire(c);
     clear(c, 0, alternate ? 0xc85a1905 : 0x0a463c32);
     draw(c, 18, procedural, 0, output);
+    if (draws == 18) return c;
+
+    // A dedicated quad keeps the earlier UVs and every prefix unchanged.
+    // Sample one fixed coordinate (1/4,1/4) across the additive pass.
+    program(c, color_shader, color_fixture);
+    c.resources.push_back(bytes(0x154e0, {fp(alternate ? 0.5f : 0.125f), fp(0.25f),
+                                        fp(alternate ? 0.125f : 0.5f), fp(1)}));
+    c.resources.push_back(bytes(0x18000, {0x1100000,0x200000,6,0x4dfac,
+                                         0x1100010,0x200000,6,0x38fac}));
+    Words quad;
+    streamed_viewports::quad(quad,0,0,320,180,0xffffffff);
+    for (size_t i = 0; i < quad.size(); i += 8) {
+        quad[i+2] = fp(80);
+        quad[i+3] = fp(45);
+    }
+    c.resources.push_back(bytes(0x1100000,quad));
+    draw(c, 19, color_shader, layer, output);
     return c;
 }
 }
