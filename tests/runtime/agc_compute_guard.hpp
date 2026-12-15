@@ -1,13 +1,14 @@
 #pragma once
 #include "runtime/agc_compute_guard.hpp"
 #include "runtime/agc_event.hpp"
+#include "runtime/agc_static_sample_copy.hpp"
 
 inline void test_static_dispatch() {
     using namespace ps5;
     using namespace ps5::runtime;
     constexpr uint64_t dcb = 0x20000, base = 0x100030000ull, size = 4 * 1024 * 1024;
     constexpr uint64_t top = base + size, tail = top - 0x8600;
-    constexpr uint64_t upload = base + 128, list = upload + 40, packet = list + 88, end = packet + 20;
+    constexpr uint64_t upload = base + 256, list = upload + 40, packet = list + 88, end = packet + 20;
     constexpr uint64_t surface = top + 16384 - 17 * 16;
     auto engine = cpu::unicorn();
     engine->map(dcb, 16384, 6);
@@ -91,12 +92,25 @@ inline void test_static_dispatch() {
     put(upload + 16, 17u);
     if (!matches(end)) throw std::runtime_error("restored dispatch rejected");
     using Next = StaticDispatch::Next;
-    auto advance = [&](uint64_t up) { return saved.acquired(up, 7, 2) == Next::sampler; };
+    auto advance = [&](uint64_t up) { return saved.acquired(*engine, up, 7, 2) == Next::sampler; };
     constexpr auto second = copied + 64;
+    StaticSampleCopy copy;
+    const std::array<uint32_t, 2> header{0xc0147600, 12};
+    put(base, header);
+    put(base + 8, 42u);
+    if (!copy.pin(*engine, base, base, base + 88 + 20 + 56))
+        throw std::runtime_error("missing static pixel source");
+    auto clone = [&](uint64_t destination) {
+        copy.destination = destination;
+        put(destination, header);
+        put(destination + 8, copy.data);
+        if (!copy.copied(*engine)) throw std::runtime_error("static pixel copy rejected");
+    };
+    clone(second);
     auto short_run = saved;
-    if (short_run.acquired(second, 2, 0) != Next::writer ||
-        !short_run.resume_after_copy(second + 88) ||
-        short_run.acquired(second + 88 + StaticDispatch::sampler_bytes, 2, 0) != Next::complete)
+    if (short_run.acquired(*engine, second, 2, 0) != Next::writer ||
+        !short_run.resume_after_copy(*engine, second + 88, copy) ||
+        short_run.acquired(*engine, second + 88 + StaticDispatch::sampler_bytes, 2, 0) != Next::complete)
         throw std::runtime_error("short sampler profile failed");
     cursor.acquired(false);
     put(dcb + 16, second);
@@ -125,7 +139,7 @@ inline void test_static_dispatch() {
         return saved.writer_matches(*engine, dcb, base, up, tail, at);
     };
     if (writer(third) || writer(reserve)) throw std::runtime_error("early static writer");
-    if (saved.acquired(reserve, 7, 2) != Next::writer || saved.acquired(reserve, 7, 2) != Next::invalid)
+    if (saved.acquired(*engine, reserve, 7, 2) != Next::writer || saved.acquired(*engine, reserve, 7, 2) != Next::invalid)
         throw std::runtime_error("missing or repeated writer");
     put(dcb + 16, reserve);
     if (!writer(reserve) || writer(reserve, reserve) || writer(payload, reserve))
@@ -155,22 +169,38 @@ inline void test_static_dispatch() {
         engine->write(at, byte);
     }
     if (!writer(payload, reserve)) throw std::runtime_error("restored static writer rejected");
-    if (saved.resume_after_copy(payload - 4) || saved.resume_after_copy(payload + 4) ||
-        !saved.resume_after_copy(payload) || saved.resume_after_copy(payload) || !matches(payload))
+    clone(reserve);
+    auto resume = [&](uint64_t at) { return saved.resume_after_copy(*engine, at, copy); };
+    if (resume(payload - 4) || resume(payload + 4) || !resume(payload) || resume(payload) || !matches(payload))
         throw std::runtime_error("wrong sampler continuation after payload");
+    put(reserve + 8, 99u);
+    if (!matches(payload)) throw std::runtime_error("edited clone invalidated source");
+    for (auto at : {base, base + 4, base + 8, base + 87}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(at, byte);
+        put(at, uint8_t(byte[0] ^ 1));
+        if (matches(payload) || advance(payload + StaticDispatch::sampler_bytes) || saved.sampler != 3)
+            throw std::runtime_error("changed draw source accepted before fourth sampler");
+        engine->write(at, byte);
+        if (!matches(payload)) throw std::runtime_error("restored draw source rejected");
+    }
     uint64_t up = payload;
     for (unsigned i = 3; i < 7; ++i) {
         up += StaticDispatch::sampler_bytes;
-        if (saved.sampler != i || saved.acquired(up - 4, 7, 2) != Next::invalid ||
-            saved.acquired(up + 4, 7, 2) != Next::invalid ||
-            saved.acquired(up, 7, 2) != (i == 6 ? Next::complete : Next::sampler) ||
-            saved.acquired(up, 7, 2) != Next::invalid)
+        if (saved.sampler != i || saved.acquired(*engine, up - 4, 7, 2) != Next::invalid ||
+            saved.acquired(*engine, up + 4, 7, 2) != Next::invalid ||
+            saved.acquired(*engine, up, 7, 2) != (i == 6 ? Next::complete : Next::sampler) ||
+            saved.acquired(*engine, up, 7, 2) != Next::invalid)
             throw std::runtime_error("sampler advanced without a complete acquire");
         put(dcb + 16, up);
         if (!matches(up)) throw std::runtime_error("lost post-copy sampler cursor");
     }
-    if (!saved.retained(*engine, base) || saved.acquired(up + StaticDispatch::sampler_bytes, 7, 2) != Next::invalid)
+    if (!saved.retained(*engine, base) || saved.acquired(*engine, up + StaticDispatch::sampler_bytes, 7, 2) != Next::invalid)
         throw std::runtime_error("incorrect dispatch lifetime");
+    put(base + 8, 43u);
+    if (saved.retained(*engine, base)) throw std::runtime_error("changed draw source at restart");
+    put(base + 8, 42u);
+    if (!saved.retained(*engine, base)) throw std::runtime_error("restored draw source at restart rejected");
     put(packet + 4, 16u);
     if (saved.retained(*engine, base)) throw std::runtime_error("changed dispatch after sampler completion");
 }
