@@ -1,5 +1,6 @@
 #include "gpu/draw_requirements.hpp"
 #include "alpha_submission.hpp"
+#include "procedural_submission.hpp"
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
@@ -76,6 +77,40 @@ void alpha_inputs() {
     check(!changed.draws[0].phase && changed.draws[3].parameters && changed.draws[3].phase);
 }
 
+void procedural_inputs() {
+    auto c = observed_fixture();
+    set_procedural_submission(c);
+    const auto plan = draw_requirements(decode_submission(encode_submission(c)));
+    check(plan.draws.size() == 3 && plan.ranges.size() == 5);
+    const auto& first = plan.draws.front();
+    const auto& pair = plan.ranges.at(first.parameters.value());
+    const auto& phase = plan.ranges.at(first.phase.value());
+    check(pair.address == 0x16000 && pair.size == 8 && pair.captured);
+    check(phase.address == 0x15570 && phase.size == 4 && phase.captured);
+    check(!first.filter_step && !plan.draws[1].parameters && !plan.draws[2].phase);
+
+    change(c, 0x30000, 0x1c, 0x20000);
+    change(c, 0x30000, 0x18, 0x21000);
+    const auto missing = draw_requirements(c);
+    const auto& moved_pair = missing.ranges.at(missing.draws[0].parameters.value());
+    const auto& moved_phase = missing.ranges.at(missing.draws[0].phase.value());
+    check(moved_pair.address == 0x20000 && !moved_pair.captured);
+    check(moved_phase.address == 0x21570 && !moved_phase.captured);
+    reject("buffer_bounds", [](auto& bad) {
+        set_procedural_submission(bad);
+        change(bad, 0x30000, 0x1a, 90);
+    });
+    reject("unsupported_buffer_control", [](auto& bad) {
+        set_procedural_submission(bad);
+        change(bad, 0x30000, 0x1f, 0);
+    });
+    reject("unsupported_input_control", [](auto& bad) {
+        set_procedural_submission(bad);
+        change(bad, 0x31000, 0x1b6, 2);
+        change(bad, 0x31000, 0x191, 0);
+    });
+}
+
 void shared() {
     auto c = observed_fixture();
     const auto original = c;
@@ -132,6 +167,7 @@ void intervals() {
 
 int main() try {
     alpha_inputs();
+    procedural_inputs();
     shared();
     intervals();
     reject("buffer_overflow", [](auto& c){
