@@ -213,16 +213,29 @@ struct RegisterList {
 // interpolant pairs. Neither guest return may replace the published data.
 struct InterpolantPage {
     uint64_t end{}, table{};
-    std::array<uint8_t, 32 * 8> pairs{};
+    uint64_t cx_packet{};
+    bool sampled{};
+    std::array<uint8_t, 59 * 8> pairs{};
 
-    bool publish(cpu::Engine& engine, const RegisterList& cx, uint64_t cursor, uint64_t page) {
-        if (end || !page || cursor < sizeof(indirect::Packet) || cx.packet != cursor - sizeof(indirect::Packet) ||
-            cx.drawn || cx.pending || cx.count != 32 || cx.capacity != 512 || cx.table != page ||
-            !engine.gpu_readable(page, 4096) ||
-            engine.memory().read(page, pairs) != cpu::CopyResult::ok) return false;
-        indirect::verify_list(engine, cx.packet, indirect::cx, page, 32);
+    // On the next bind the 32 pairs follow a viewport, two state
+    // entries and nine shader pairs. The SH packet now ends the DCB.
+    bool publish(cpu::Engine& engine, const RegisterList& cx, uint64_t cursor, uint64_t page,
+                 bool append = false) {
+        constexpr auto packet_size = sizeof(indirect::Packet);
+        const auto count = append ? 59u : 32u;
+        const auto prefix = append ? 35u : 0u;
+        const auto tail = append ? page - 512 : page;
+        if (end || page < 512 || page > UINT64_MAX - 4096 || cursor < packet_size ||
+            (append ? cx.packet >= cursor - packet_size : cx.packet != cursor - packet_size) ||
+            cx.drawn || cx.pending || cx.count != count || cx.capacity != 512 - prefix ||
+            cx.table != page + prefix * 8 || !engine.gpu_readable(page, 4096) ||
+            engine.memory().read(cx.table, std::span(pairs).first(count * 8)) != cpu::CopyResult::ok)
+            return false;
+        indirect::verify_list(engine, cx.packet, indirect::cx, cx.table, count);
         end = cursor;
-        table = page;
+        table = tail;
+        cx_packet = cx.packet;
+        sampled = append;
         return true;
     }
 
@@ -232,7 +245,8 @@ struct InterpolantPage {
         const auto bytes = reserved ? 18 * sizeof(uint32_t) : 0;
         return end && end <= UINT64_MAX - bytes && cursor == end + bytes &&
                valid_command_buffer(engine, dcb, base, cursor, reserved, table) &&
-               live.publish(engine, cx, end, table) && live.pairs == pairs;
+               cx.packet == cx_packet &&
+               live.publish(engine, cx, end, sampled ? table + 512 : table, sampled) && live.pairs == pairs;
     }
 };
 }

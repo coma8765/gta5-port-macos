@@ -97,7 +97,63 @@ inline void check_post_draw_list(uint32_t header) {
     reject(list, wrong);
 }
 
+inline void test_sampled_interpolants() {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    constexpr uint64_t base = 0x400000, top = base + 4 * 1024 * 1024, dcb = 0x180000;
+    constexpr uint64_t page = top - 5 * 4096 - 4 * 512, tail = page - 512;
+    constexpr uint64_t table = page + 35 * 8, cursor = base + 256;
+    auto engine = cpu::unicorn();
+    engine->map(dcb, 16384, 6);
+    engine->map(base, top - base, 6);
+    engine->protect_data(base, top - base, 6);
+    auto put = [&](uint64_t at, const auto& value) {
+        engine->write(at, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    put(dcb, std::array<uint64_t, 7>{base, top, cursor, tail, 0, 0, 0});
+    put(base, indirect::Packet{indirect::cx, uint32_t(table), 0, 0x80000000, 59});
+    put(cursor - 20, indirect::Packet{indirect::sh, uint32_t(top - 8192), 0, 0x80000000, 6});
+    RegisterList cx{base, table, 59, 0, 477};
+    InterpolantPage snapshot{};
+    if (snapshot.publish(*engine, cx, cursor, page) ||
+        snapshot.publish(*engine, cx, cursor, tail, true))
+        throw std::runtime_error("sampled bind accepted a fresh page");
+    for (auto field : {&RegisterList::pending, &RegisterList::capacity, &RegisterList::count,
+                       &RegisterList::table}) {
+        auto changed = cx;
+        ++(changed.*field);
+        if (snapshot.publish(*engine, changed, cursor, page, true))
+            throw std::runtime_error("wrong sampled bind prefix");
+    }
+    if (!snapshot.publish(*engine, cx, cursor, page, true) || snapshot.table != tail)
+        throw std::runtime_error("sampled interpolant append rejected");
+    auto valid = [&](bool reserved) {
+        return snapshot.matches(*engine, cx, dcb, base, cursor + (reserved ? 72 : 0), reserved);
+    };
+    if (!valid(false) || valid(true)) throw std::runtime_error("sampled phase mismatch");
+    for (auto address : {table, table + 27 * 8 - 1, table + 27 * 8, table + 59 * 8 - 1,
+                         dcb + 16, dcb + 24}) {
+        put(address, uint8_t{1});
+        if (valid(false)) throw std::runtime_error("changed sampled register state");
+        put(address, uint8_t{0});
+    }
+    put(table - 1, uint8_t{1});
+    put(table + 59 * 8, uint8_t{1});
+    if (!valid(false)) throw std::runtime_error("unrelated register data rejected");
+    PixelCursor writer{cursor, tail};
+    const cpu::Registers args{.rdi = dcb, .rsi = 12, .rcx = 16};
+    if (writer.reserve(*engine, args, base, 16) != cursor || !valid(true) || valid(false))
+        throw std::runtime_error("wrong sampled writer extent");
+    put(base + 32, indirect::Packet{indirect::cx, uint32_t(table), 0, 0x80000000, 59});
+    cx.packet = base + 32;
+    if (valid(true)) throw std::runtime_error("substituted sampled CX packet");
+    cx.packet = base;
+    if (!valid(true)) throw std::runtime_error("restored sampled CX rejected");
+    indirect::verify_list(*engine, cursor - 20, indirect::sh, top - 8192, 6);
+}
+
 inline void test_interpolant_relocation() {
+    test_sampled_interpolants();
     using namespace ps5;
     using namespace ps5::runtime;
     constexpr uint64_t base = 0x200000, dcb = 0x100000, top = base + 4 * 1024 * 1024;

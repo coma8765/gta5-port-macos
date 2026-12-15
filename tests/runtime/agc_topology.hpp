@@ -388,7 +388,7 @@ inline void test_agc_topology() {
         if (nested_valid()) throw std::runtime_error("nested topology substitution");
         engine->write(address, before);
     }
-    nested_state.selector = 0x18;
+    nested_state.selector = 0x19;
     if (nested_valid()) throw std::runtime_error("unknown nested selector");
     store(sp + 0x1f4, nested.selector);
     store(sp + 0x220, surface.target);

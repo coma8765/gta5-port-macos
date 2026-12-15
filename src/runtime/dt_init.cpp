@@ -494,9 +494,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                    valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end,
                                         direct_packet != 0, pixel_cursor.table);
         if (interpolants.end) {
+            if (interpolants.sampled) {
+                if (shader_list.packet + sizeof(indirect::Packet) != interpolants.end ||
+                    shader_list.pending || shader_list.drawn || !shader_list.count) return false;
+                indirect::verify_list(engine, shader_list.packet, indirect::sh, shader_list.table, shader_list.count);
+            }
+            const auto& state = interpolants.sampled ? main.sampled_context : main.direct_context;
+            const auto* target = interpolants.sampled ? &main.sampled_surface : &main.direct_surface;
             return !surface_pass && direct_words == 16 && sp <= UINT64_MAX - 0x40 &&
-                   nested_target == &main.direct_surface && pixel_cursor.table == interpolants.table &&
-                   main.direct_context.matches(sp + 0x40, *nested_target, command_buffer,
+                   nested_target == target && pixel_cursor.table == interpolants.table &&
+                   state.matches(sp + 0x40, *nested_target, command_buffer,
                        [&](uint64_t a) { return stack_word(engine, a); }) &&
                    interpolants.matches(engine, context, command_buffer, command_base,
                                         pixel_cursor.end, direct_packet != 0);
@@ -2826,10 +2833,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             if (rebind_step) {
                 rebind.advance(rebind_site);
-                if (!rebind.pending() && nested_target == &main.direct_surface) {
-                    if (!interpolants.publish(engine, context, restart_end, command_base + DirectTail::slot - 4096))
+                if (!rebind.pending() && nested_target != &main.nested_surface) {
+                    const bool sampled = nested_target == &main.sampled_surface;
+                    if (sampled && (shader_list.packet + sizeof(indirect::Packet) != restart_end ||
+                        shader_list.drawn || shader_list.pending || !shader_list.count))
+                        throw std::runtime_error("invalid_sampled_shader_list");
+                    if (!interpolants.publish(engine, context, restart_end, command_base + DirectTail::slot - 4096,
+                                               sampled))
                         throw std::runtime_error("invalid_interpolant_page");
-                    pixel_cursor = {restart_end, context.table};
+                    pixel_cursor = {restart_end, interpolants.table};
                 }
             }
             if (prim_step && ++prim_index == prim_group->size()) {
