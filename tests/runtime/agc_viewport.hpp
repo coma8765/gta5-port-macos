@@ -95,6 +95,33 @@ inline void test_surface_frame() {
     other.sp += 0x30;
     if (!valid(old_return, other) || valid(0, other) || valid(old_return + 1, other) ||
         valid(old_return, nested)) throw std::runtime_error("mixed surface callers");
+    // Replacing both storage and its selected target is self-consistent,
+    // but cannot consume the pass opened by the post-draw selector.
+    saved[sp + 0x168] = sp + 0x1e8;
+    constexpr uint64_t post_target = 0x511000;
+    saved[sp + 0xf0] = saved[state + 0x690] = post_target;
+    saved[sp + 0x150] = state;
+    auto post = [&] { return valid_surface_frame(sp, dcb, old_return, other, word, state, post_target); };
+    if (!post()) throw std::runtime_error("post-draw surface rejected");
+    if (valid_surface_frame(sp, dcb, old_return, other, word, state, 0) ||
+        valid_surface_frame(sp, dcb, old_return, other, word, 0, post_target) ||
+        valid_surface_frame(sp, dcb, old_return + 1, other, word, state, post_target) ||
+        valid_surface_frame(sp, dcb, old_return, nested, word, state, post_target))
+        throw std::runtime_error("mixed post-draw surface profile");
+    saved[sp + 0x148] = state + 8;
+    saved[state + 0x698] = post_target;
+    if (post()) throw std::runtime_error("replaced post-draw storage accepted");
+    saved[sp + 0x148] = state;
+    ++saved[sp + 0x168];
+    if (post()) throw std::runtime_error("changed post-draw parent accepted");
+    --saved[sp + 0x168];
+    ++saved[sp + 0x150];
+    if (post()) throw std::runtime_error("changed second storage pointer accepted");
+    --saved[sp + 0x150];
+    saved[sp + 0xf0] = nested.target;
+    if (post()) throw std::runtime_error("previous target accepted");
+    saved[state + 0x690] = nested.target;
+    if (post()) throw std::runtime_error("substituted post-draw target accepted");
     ++saved[state + 0x680];
     if (valid(old_return, other)) throw std::runtime_error("changed surface target");
 }

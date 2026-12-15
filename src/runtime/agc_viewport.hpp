@@ -10,19 +10,26 @@ struct NestedSurface {
 };
 
 inline bool valid_surface_frame(uint64_t sp, uint64_t dcb, uint64_t pass,
-                                const NestedSurface& nested, auto word) {
-    if (sp > UINT64_MAX - 0x198 || word(sp + 0xd8) != sp + 0xf8 || word(sp + 0xe8) != dcb)
+                                const NestedSurface& nested, auto word, uint64_t owner = 0, uint64_t target = 0) {
+    if (bool(owner) != bool(target) || sp > UINT64_MAX - 0x198 || word(sp + 0xd8) != sp + 0xf8 || word(sp + 0xe8) != dcb)
         return false;
     // The nested caller passes the target directly in two frames. It
     // cannot consume a pass opened by the state-backed caller.
     if (nested.sp && sp == nested.sp) {
-        return !pass && nested.target && nested.storage && nested.resume && nested.parent_resume &&
+        return !owner && !pass && nested.target && nested.storage && nested.resume && nested.parent_resume &&
                word(sp + 0xf0) == nested.target && word(sp + 0x110) == nested.target &&
                word(sp + 0x118) == nested.storage && word(sp + 0xf8) == sp + 0x128 &&
                word(sp + 0x100) == nested.resume && word(sp + 0x128) == sp + 0x198 &&
                word(sp + 0x130) == nested.parent_resume;
     }
     const auto state = word(sp + 0x148);
+    if (owner) {
+        // This pass selects the next target, after the nested surface.
+        return owner == state && owner <= UINT64_MAX - 0x697 && sp <= UINT64_MAX - 0x1e8 &&
+               pass && word(sp + 0x100) == pass && word(sp + 0xf8) == sp + 0x168 &&
+               word(sp + 0x150) == owner && word(sp + 0x168) == sp + 0x1e8 &&
+               word(owner + 0x690) == target && word(sp + 0xf0) == target;
+    }
     return word(sp + 0xf8) == sp + 0x168 && pass && word(sp + 0x100) == pass &&
            state && state <= UINT64_MAX - 0x687 && word(state + 0x680) == word(sp + 0xf0);
 }

@@ -125,6 +125,8 @@ struct MainCall {
     NestedSurface nested_surface{};
     NestedContext nested_context{};
     struct SurfacePass { uint64_t state_return, surface_return; };
+    SurfacePass post_pass{};
+    uint64_t post_target{};
     std::vector<SurfacePass> surface_passes{};
     std::vector<PlatformCall> embedded_shaders{};
     uint64_t worker_lock_depth{};
