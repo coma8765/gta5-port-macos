@@ -884,6 +884,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                                    streamed_sp, dcb, 0, 0, image.bias + 0x232d0});
                                 updates.back().callers = PlatformCall::Callers{
                                     streamed_sp + 0x38, streamed_sp + 0x78, image.bias + 0x1a27a, image.bias + 0x261d56};
+                                auto outer_draw = updates.back();
+                                outer_draw.rsp += 0x30;
+                                outer_draw.callers->rbp += 0x30;
+                                outer_draw.callers->parent += 0x30;
+                                outer_draw.callers->parent_resume = image.bias + 0x262935;
+                                updates.push_back(outer_draw);
                                 const auto copies = update_copy_sites(image.bias, main_sp);
                                 updates.insert(updates.end(), copies.begin(), copies.end());
                                 startup.main_call->stream_layout = {image.bias + 0x2272580, 0x8a0080};

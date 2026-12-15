@@ -387,6 +387,65 @@ inline void test_agc_vertices() {
     if (!pending.append(*engine, direct, six_result, sixth_tail, top) || six_result != six_expected ||
         decode_submission(encode_submission(six_result)) != six_expected)
         throw std::runtime_error("wrong adjacent static reuse");
+    // The next stream slice is separated from the first 36 records by
+    // a large unused range. Replay must not require those skipped bytes.
+    const auto after_sixth = pending;
+    constexpr Address outer_tail = sixth_tail - 512, outer_entry = last_reset + 8;
+    constexpr Address outer_data = stream + 1104 * 32;
+    std::array<uint8_t, 144 * 32> outer_records{};
+    for (size_t i = 0; i < outer_records.size(); ++i) outer_records[i] = uint8_t(3 * i + 9);
+    engine->write(outer_data, outer_records);
+    engine->write(outer_tail, views);
+    engine->write(scratch + 24, std::bit_cast<std::array<uint8_t, 8>>(outer_tail));
+    engine->write(outer_entry, std::bit_cast<std::array<uint8_t, 8>>(std::array<Word, 2>{0x24a, 1104}));
+    const auto outer_list = runtime::append_agc_packet(*engine, scratch,
+        std::array{0xc0036400u, Word(outer_entry), Word(outer_entry >> 32), 0x80000000u, 1u});
+    args.rsi = 144;
+    const auto seventh = runtime::agc_draw_auto(*engine, args, outer_list + 20, runtime::DrawSource::outer);
+    args.rsi = 6;
+    SubmissionCapture seven{Origin::live, 1, 1, 0x2000};
+    seven.commands = {base, std::vector<Word>(58)};
+    engine->read(base, {reinterpret_cast<uint8_t*>(seven.commands.words.data()), 232});
+    runtime::capture_agc_resources(*engine, shaders, seven, outer_tail, top);
+    auto bind_outer = [&](Address address) {
+        pending.remember_stream(*engine, direct, base, seventh, outer_tail, stream, views,
+                                runtime::DrawSource::outer, address);
+    };
+    bind_outer(outer_entry);
+    auto seven_result = seven;
+    if (!pending.append(*engine, direct, seven_result, outer_tail, top) ||
+        seven_result.resources.size() != six_result.resources.size() + 3)
+        throw std::runtime_error("outer stream capture");
+    const auto decoded_outer = decode_submission(encode_submission(seven_result));
+    std::vector<Snapshot> outer_snapshots;
+    for (const auto& resource : decoded_outer.resources)
+        outer_snapshots.push_back({resource.address, resource.bytes});
+    const auto resolved = resolve_vertex_attributes(std::bit_cast<std::array<Word, 8>>(views),
+                                                    outer_snapshots, 144, 1104);
+    if (decoded_outer != seven_result || resolved.address != outer_data ||
+        !std::ranges::equal(resolved.bytes, outer_records))
+        throw std::runtime_error("outer stream replay range");
+    reject(six, outer_tail);
+    reject(seven, sixth_tail);
+    changed = seven;
+    changed.commands.words[56] = 12;
+    reject(changed, outer_tail);
+    changed = seven;
+    changed.resources.back().bytes[4] ^= 1;
+    reject(changed, outer_tail);
+    for (auto address : {outer_entry + 4, outer_tail + 31, outer_data, outer_data + outer_records.size() - 1}) {
+        std::array<uint8_t, 1> before{};
+        engine->read(address, before);
+        engine->write(address, std::array{uint8_t(before[0] ^ 1)});
+        reject(seven, outer_tail);
+        engine->write(address, before);
+    }
+    bind_outer(outer_entry);
+    reject(seven, outer_tail);
+    pending = after_sixth;
+    bind_outer(last_reset);
+    reject(seven, outer_tail);
+    pending = after_sixth;
     reject(five, sixth_tail);
     reject(six, fifth_tail);
     changed = six;
