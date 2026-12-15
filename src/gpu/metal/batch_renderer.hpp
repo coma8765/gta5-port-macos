@@ -18,7 +18,7 @@ struct BatchImage {
 
 enum class BatchFragment {
     masked, modulated, interpolated, alpha_composite,
-    horizontal_filter, vertical_filter, procedural
+    horizontal_filter, vertical_filter, procedural, color
 };
 
 struct BatchDraw {
@@ -31,7 +31,7 @@ struct BatchDraw {
     ps5::gpu::PrimitiveRoute route;
     std::array<float, 2> viewport;
     std::array<int32_t, 2> texture_dimensions;
-    // Amplitude and angular frequency or procedural X/Y divisors, then phase.
+    // Amplitude/frequency, procedural divisors or color X/Y scales, then phase.
     std::array<float, 3> modulation{};
     ps5::gpu::Word write_mask = 15; // guest CB_TARGET_MASK, MRT0 only
     // Absent only for legacy masked and modulation draws. Alpha reads
@@ -39,6 +39,7 @@ struct BatchDraw {
     std::optional<BatchFragment> profile{};
     std::array<ps5::gpu::Address, 2> extra_sources{};
     float filter_step{}; // spacing in texels along the selected axis
+    std::array<float,4> color{}; // color profile only, s12 descriptor + 0x4e0
 };
 
 // One serial owner per renderer. Source spans are borrowed only during
