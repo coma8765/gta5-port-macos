@@ -1,5 +1,6 @@
 #import "guest_window.hpp"
 #import "guest_input.h"
+#import "metal_stream.h"
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -40,6 +41,7 @@ void events(bool wait) {
 
 struct GuestWindow::Impl {
     NSWindow *window{};
+    bool streaming{};
     PS5GuestWindowDelegate *delegate{};
     PS5GuestInputView *input{};
     CAMetalLayer *layer{};
@@ -50,7 +52,7 @@ struct GuestWindow::Impl {
         return input;
     }
 
-    void open(const LinearFrame& frame) {
+    void open(const LinearFrame& frame, NSString *title = @"Live guest") {
         if (!NSApp) {
             [NSApplication sharedApplication];
             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -74,7 +76,7 @@ struct GuestWindow::Impl {
         window.releasedWhenClosed = NO;
         window.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
                                     NSWindowCollectionBehaviorFullScreenAuxiliary;
-        window.title = @"Live guest";
+        window.title = title;
         window.contentAspectRatio = NSMakeSize(frame.width, frame.height);
         auto view = input_view();
         view.frame = rect;
@@ -122,6 +124,7 @@ double GuestWindow::present(const LinearFrame& frame, Clock::time_point deadline
     require_main();
     @autoreleasepool {
         auto& state = *impl_;
+        if (state.streaming) throw std::runtime_error("stream_window_busy");
         auto check = [&](const char* timeout = "presentation_timeout") {
             if (state.delegate.closed) throw std::runtime_error("window_closed");
             if (cancel.stop_requested()) {
@@ -189,5 +192,159 @@ double GuestWindow::present(const LinearFrame& frame, Clock::time_point deadline
             }
         }
     }
+}
+
+// Acquiring a drawable can block. Serialize blits off the AppKit thread.
+// Keep only immutable submission data and a cancellation bit on that queue.
+// Post both result events back to the originating session on the main queue.
+namespace {
+void encode(CAMetalLayer *layer, id<MTLCommandQueue> queue, id<MTLTexture> source,
+            std::shared_ptr<std::atomic<bool>> stopped, std::weak_ptr<FrameQueue> frames, FrameId id_) {
+    if (stopped->load()) return;
+    auto drawable = [layer nextDrawable];
+    if (stopped->load()) return;
+
+    void (^finish)(const char *) = ^(const char *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (auto session = frames.lock()) session->copied(id_, error);
+        });
+    };
+    if (!drawable) return finish("drawable_unavailable");
+    if (drawable.texture.width != source.width || drawable.texture.height != source.height)
+        return finish("unexpected_drawable_size");
+    auto command = [queue commandBuffer];
+    auto copy = [command blitCommandEncoder];
+    if (!copy) return finish("presentation_encoder");
+    [copy copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                sourceSize:MTLSizeMake(source.width, source.height, 1)
+                 toTexture:drawable.texture destinationSlice:0 destinationLevel:0
+         destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [copy endEncoding];
+    [command addCompletedHandler:^(id<MTLCommandBuffer> result) {
+        finish(result.status == MTLCommandBufferStatusCompleted ? nullptr : "presentation_command");
+    }];
+    [drawable addPresentedHandler:^(id<MTLDrawable> result) {
+        auto seconds = result.presentedTime;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (auto session = frames.lock()) session->presented(id_, seconds);
+        });
+    }];
+    if (stopped->load()) return;
+    [command presentDrawable:drawable];
+    [command commit];
+}
+}
+
+struct MetalStream::State {
+    struct Slot {
+        FrameId key{};
+        id<MTLTexture> texture{};
+    };
+    std::array<Slot, 2> slots{};
+    std::shared_ptr<FrameQueue> frames = std::make_shared<FrameQueue>();
+    std::shared_ptr<std::atomic<bool>> stopped = std::make_shared<std::atomic<bool>>(false);
+    dispatch_queue_t worker = dispatch_queue_create("org.ps5probes.presentation", DISPATCH_QUEUE_SERIAL);
+};
+
+MetalStream::MetalStream(uint32_t width, uint32_t height, Source source)
+    : state_(std::make_unique<State>()) {
+    frame_extent(width, height, width * 4, PixelFormat::bgra8);
+    auto& host = *window_.impl_;
+    host.streaming = true;
+    host.open({width, height, width * 4, PixelFormat::bgra8, {}},
+              source == Source::generated ? @"Generated Metal demo" : @"Live guest");
+    host.layer.drawableSize = CGSizeMake(width, height);
+}
+
+MetalStream::~MetalStream() { stop(); }
+
+id<MTLDevice> MetalStream::device() const {
+    require_main();
+    return window_.impl_->layer.device;
+}
+
+uint64_t MetalStream::session() const {
+    require_main();
+    return state_->frames ? state_->frames->session() : 0;
+}
+
+bool MetalStream::submit(FrameId key, id<MTLTexture> texture) {
+    require_main();
+    auto& host = *window_.impl_;
+    if (!state_->frames || host.delegate.closed) return false;
+    const auto extent = host.layer.drawableSize;
+    if (!texture || texture.device != device() || texture.textureType != MTLTextureType2D ||
+        texture.width != extent.width || texture.height != extent.height ||
+        texture.pixelFormat != MTLPixelFormatBGRA8Unorm || texture.framebufferOnly ||
+        texture.storageMode == MTLStorageModeMemoryless)
+        throw std::runtime_error("unsupported_presentation_texture");
+    for (auto& slot : state_->slots) {
+        if (slot.texture) continue;
+        if (!state_->frames->submit(key)) return false;
+        slot.key = key;
+        slot.texture = texture;
+        return true;
+    }
+    return false;
+}
+
+void MetalStream::complete(FrameId key) {
+    require_main();
+    if (state_->frames) state_->frames->complete(key);
+}
+
+void MetalStream::flip(FrameId key) {
+    require_main();
+    if (state_->frames) state_->frames->flip(key);
+}
+
+bool MetalStream::pump() {
+    require_main();
+    if (!state_->frames) return false;
+    auto& host = *window_.impl_;
+    if (host.delegate.closed) {
+        stop();
+        return false;
+    }
+    if (!(host.window.occlusionState & NSWindowOcclusionStateVisible)) return true;
+    if (auto ready = state_->frames->ready()) {
+        for (auto& slot : state_->slots) {
+            if (slot.key != *ready) continue;
+            auto texture = slot.texture;
+            auto layer = host.layer;
+            auto queue = host.queue;
+            auto stopped = state_->stopped;
+            std::weak_ptr<FrameQueue> frames = state_->frames;
+            dispatch_async(state_->worker, ^{
+                @autoreleasepool {
+                    encode(layer, queue, texture, stopped, frames, *ready);
+                }
+            });
+            break;
+        }
+    }
+    return true;
+}
+
+std::optional<Receipt> MetalStream::retire() {
+    require_main();
+    if (!state_->frames || window_.impl_->delegate.closed) return {};
+    auto receipt = state_->frames->retire();
+    if (receipt) {
+        for (auto& slot : state_->slots)
+            if (slot.key == receipt->id) slot = {};
+    }
+    return receipt;
+}
+
+void MetalStream::stop() {
+    require_main();
+    if (!state_->frames) return;
+    state_->stopped->store(true);
+    state_->frames.reset();
+    state_->slots = {};
+    window_.keyboard()->reset();
+    auto& host = *window_.impl_;
+    if (!host.delegate.closed) [host.window close];
 }
 }

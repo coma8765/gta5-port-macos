@@ -62,6 +62,7 @@ inline bool presented(double time) {
 // All window operations and destruction run on the AppKit main thread.
 // Only the returned keyboard may be sampled by a guest worker.
 class GuestWindow {
+    friend class MetalStream;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 

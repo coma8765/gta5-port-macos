@@ -40,3 +40,7 @@ if(BUILD_TESTING)
     add_test(NAME macos.runner COMMAND ui_runner_test "$<TARGET_FILE:ps5run>" "${FIXTURE_DIR}/A" "${FIXTURE_DIR}/C")
     set_tests_properties(macos.runner PROPERTIES TIMEOUT 30)
 endif()
+
+add_executable(generated_demo Generated.mm)
+target_compile_options(generated_demo PRIVATE -fobjc-arc)
+target_link_libraries(generated_demo PRIVATE ps5_guest_window gpu_readback)
