@@ -79,6 +79,33 @@ inline void test_nested_context() {
     if (direct_valid()) throw std::runtime_error("wrong nested state accepted");
     saved[sp + 0xa0] = next.state;
     if (!direct_valid() || valid()) throw std::runtime_error("nested context lost target identity");
+    constexpr uint64_t frame = sp - 0x140, caller = 0x400040;
+    saved[frame + 0x1a8] = frame + 0x1f8;
+    saved[frame + 0x200] = caller;
+    saved[frame + 0x170] = 4ull << 32 | 0x242;
+    auto config = [&] { return next.config_owner(frame, direct, caller, dcb, word); };
+    if (!config() || next.config_owner(frame, surface, caller, dcb, word) ||
+        next.config_owner(frame, direct, caller + 8, dcb, word) ||
+        next.config_owner(frame + 8, direct, caller, dcb, word) ||
+        next.config_owner(frame, direct, caller, dcb + 8, word) ||
+        next.config_owner(UINT64_MAX - 0x200, direct, caller, dcb, word))
+        throw std::runtime_error("nested UC owner mismatch");
+    for (auto address : {frame + 0x1a8, frame + 0x200, frame + 0x170, sp + 0x100, sp + 0x120,
+                         sp + 0xa0, sp + 0x90, sp + 0xd4, sp + 0xd8, surface.storage + 0xc30}) {
+        auto& value = saved.at(address);
+        ++value;
+        if (config()) throw std::runtime_error("changed nested UC owner");
+        --value;
+    }
+    auto unknown = next;
+    unknown.selector = 0x18;
+    if (unknown.config_owner(frame, direct, caller, dcb, word))
+        throw std::runtime_error("unsupported UC selector accepted");
+    saved[frame + 0x170] = 2ull << 32 | 0x242;
+    if (config()) throw std::runtime_error("nested UC mode changed to lines");
+    saved.erase(frame + 0x170);
+    saved.erase(frame + 0x1a8);
+    saved.erase(frame + 0x200);
     ++saved[surface.storage + 0xc30];
     if (direct_valid()) throw std::runtime_error("changed direct selector table accepted");
     saved.erase(surface.storage + 0xc30);

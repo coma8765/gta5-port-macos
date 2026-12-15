@@ -27,10 +27,12 @@ inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint6
     if (!frame(0x1a8, 0x1d8, lines ? 0x1c826 : 0x1c839) || !frame(0x1d8, 0x208, 0x26165a)) return false;
     if (nested) {
         uint64_t target{}, selected{};
+        if (nested->selector != 0x25 && nested->selector != 0x17) return false;
+        const uint64_t slot = 0x950 + nested->selector * 32;
         if (!surface || nested->sp != sp + 0x120 || surface->sp != sp + 0x110 ||
             !nested->state || !nested->resume || !surface->parent_resume ||
-            !surface->storage || surface->storage > UINT64_MAX - 0xdf7 ||
-            !read(surface->storage + 0xdf0, selected) || selected != nested->state ||
+            !surface->storage || surface->storage > UINT64_MAX - slot - 7 ||
+            !read(surface->storage + slot, selected) || selected != nested->state ||
             !read(sp + 0x220, target) || !target || target != surface->target ||
             !frame(0x208, 0x238, nested->resume - bias) ||
             !frame(0x238, 0x2a8, surface->parent_resume - bias)) return false;
@@ -71,7 +73,7 @@ inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint6
         if (!frame(0x208, 0x278, 0x2622b2) || !read(sp + 0x288, input) || input) return false;
     }
     // The streamed pass selects line lists. Earlier callers select triangles.
-    const uint32_t expected = nested ? 0x25 : post ? post->selector : 0x26;
+    const uint32_t expected = nested ? nested->selector : post ? post->selector : 0x26;
     const uint64_t selector_offset = 0x948 + expected * 32;
     uint64_t saved_dcb{}, state{}, outer_state{};
     uint32_t index{}, selector{}, saved_selector{}, topology{};
@@ -119,7 +121,7 @@ inline bool valid_direct_writer(cpu::Engine& engine, uint64_t sp, uint64_t dcb, 
 }
 
 inline bool valid_target_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t bias,
-                                  const NestedSurface& surface) {
+                                  const NestedSurface& surface, uint32_t selector = 0x25) {
     // This caller supplies topology four directly, without the selector
     // helper frame. Read the saved outer frames as one bounded range.
     if (!sp || sp > UINT64_MAX - 0x268 || bias > UINT64_MAX - 0x2d74787 ||
@@ -135,7 +137,7 @@ inline bool valid_target_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb
     return saved[0] == sp + 0x1c8 && saved[1] == bias + 0x1c85f &&
            saved[2] == surface.storage && saved[3] == dcb &&
            saved[4] == sp + 0x1f8 && saved[5] == bias + 0x261d9f &&
-           (saved[6] >> 32) == 0x25 && saved[7] == surface.target &&
+           (selector == 0x25 || selector == 0x17) && (saved[6] >> 32) == selector && saved[7] == surface.target &&
            saved[8] == surface.storage && saved[10] == sp + 0x268 &&
            saved[11] == surface.parent_resume;
 }

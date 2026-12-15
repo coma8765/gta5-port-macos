@@ -458,6 +458,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     PixelCursor pixel_cursor{};
     PixelPublication next_payload{};
     InterpolantPage interpolants{};
+    NestedPublication nested_payload{};
     RegisterSnapshot<256> generated_pairs{};
     size_t sampled_targets{};
     PixelPublication follow_payload{};
@@ -505,6 +506,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     const std::vector<PlatformCall>* prim_group{};
     size_t prim_index{};
     uint64_t prim_pair{};
+    auto nested_profile = [&]() -> const NestedContext& {
+        return nested_target == &main.direct_surface ? main.direct_context : main.nested_context;
+    };
     auto topology_group = [&](uint64_t sp) -> const std::vector<PlatformCall>* {
         for (const auto* group : {&main.topology_update, &main.nested_topology, &main.target_topology, &main.direct_topology})
             if (!group->empty() && group->front().rsp == sp) return group;
@@ -517,10 +521,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                    valid_direct_topology(engine, sp, command_buffer, main.topology_bias, main.nested_surface.storage);
         if (group == &main.target_topology)
             return !surface_pass && valid_target_topology(engine, sp, command_buffer, main.topology_bias,
-                                                           main.nested_surface);
+                                                           *nested_target, nested_profile().selector);
         if (group == &main.nested_topology)
             return !surface_pass && valid_topology(engine, sp, command_buffer, main.topology_bias,
-                                                    &main.nested_context, &main.nested_surface);
+                                                    &nested_profile(), nested_target);
         if (active_context())
             return valid_topology(engine, sp, command_buffer, main.topology_bias, nullptr, nullptr,
                                   active_context(), main.nested_surface.storage);
@@ -877,7 +881,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         command_buffer, [&](uint64_t a) { return stack_word(engine, a); })) return event;
                 if (prim_group == &main.nested_prim &&
                     (surface_pass || sp > UINT64_MAX - 0x140 ||
-                     !main.nested_context.matches(sp + 0x140, main.nested_surface, command_buffer,
+                     !nested_profile().matches(sp + 0x140, *nested_target, command_buffer,
                         [&](uint64_t a) { return stack_word(engine, a); }))) return event;
                 next = op;
                 prim_step = true;
@@ -894,7 +898,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (active_context() &&
                     !active_context()->matches(sp + 0x110, main.context_return, main.nested_surface.storage,
                         command_buffer, [&](uint64_t a) { return stack_word(engine, a); })) return event;
-                const auto& nested = nested_target == &main.direct_surface ? main.direct_context : main.nested_context;
+                const auto& nested = nested_profile();
                 if (group && (surface_pass || sp > UINT64_MAX - 0x110 ||
                     !nested.matches(sp + 0x110, *nested_target, command_buffer,
                         [&](uint64_t a) { return stack_word(engine, a); }))) return event;
@@ -2207,7 +2211,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (frame_step) previous_primitive = direct_packet;
                 else primitive_destination = direct_packet;
             }
-            if (interpolants.end) interpolants = {};
+            if (interpolants.end) {
+                nested_payload.end = pixel_cursor.end;
+                interpolants = {};
+            }
             direct_packet = 0;
             direct_offset = 0;
             direct_outer = 0;
@@ -2311,6 +2318,17 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                          surface_pass->target, surface_pass->slot) ||
                     !valid_viewport_source<16>(engine, main.surface_template, call.rsp + 72))
                     throw std::runtime_error("invalid_surface_split_caller");
+            } else if (restart_config && nested_target == &main.direct_surface) {
+                if (!nested_payload.consume(restart_end, pixel_cursor.end))
+                    throw std::runtime_error("missing_nested_payload");
+                auto word = [&](uint64_t a) { return stack_word(engine, a); };
+                if (!update_active || surface_pass || next_pass || !config.drawn ||
+                    !call.callers || !call.callers->matches(event.exit.state, word) || call.output != command_buffer ||
+                    !main.direct_context.config_owner(call.rsp, *nested_target, main.context_return, command_buffer, word) ||
+                    !valid_command_buffer(engine, command_buffer, command_base, restart_end, false, pixel_cursor.table) ||
+                    !valid_uc_pair(engine, main.uc_template, main.direct_context.state + 16, call.rsp + 0x170,
+                                   event.exit.state.rsi, false))
+                    throw std::runtime_error("invalid_nested_uc_restart");
             } else if (restart_shader && nested_target == &main.direct_surface) {
                 if (!update_active || surface_pass || next_pass || !shader_list.drawn ||
                     call.rsp > UINT64_MAX - 0x110 ||
@@ -2368,9 +2386,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                              main.nested_surface, command_buffer, command_base, *staged_vertices))
                         throw std::runtime_error("invalid_vertex_configuration");
                 } else if (config_pair) {
+                    if (nested_target == &main.direct_surface && !main.nested_prim.empty() &&
+                        sp == main.nested_prim.front().rsp &&
+                        (!main.direct_context.config_owner(sp, *nested_target, main.context_return, command_buffer,
+                            [&](uint64_t a) { return stack_word(engine, a); }) ||
+                         !valid_command_buffer(engine, command_buffer, command_base, restart_end, false,
+                                               pixel_cursor.table)))
+                        throw std::runtime_error("changed_nested_uc_restart");
                     if (!main.nested_prim.empty() && sp == main.nested_prim.front().rsp &&
                         (surface_pass || sp > UINT64_MAX - 0x140 ||
-                         !main.nested_context.matches(sp + 0x140, main.nested_surface, command_buffer,
+                         !nested_profile().matches(sp + 0x140, *nested_target, command_buffer,
                             [&](uint64_t a) { return stack_word(engine, a); })))
                         throw std::runtime_error("invalid_nested_config");
                     if (active_context() && !post_draw_owner(sp + 0x140))
@@ -2396,8 +2421,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         if (surface_pass->state_return != active_context()->resume || !post_draw_owner(sp))
                             throw std::runtime_error("invalid_post_draw_state");
                     } else if (main.nested_context.sp && sp == main.nested_context.sp) {
-                        const auto& profile = nested_target == &main.direct_surface
-                            ? main.direct_context : main.nested_context;
+                        const auto& profile = nested_profile();
                         if (surface_pass || !profile.matches(sp, *nested_target, command_buffer,
                                 [&](uint64_t a) { return stack_word(engine, a); }))
                             throw std::runtime_error("invalid_nested_context");

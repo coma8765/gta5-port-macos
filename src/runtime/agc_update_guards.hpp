@@ -23,4 +23,13 @@ struct RegisterSnapshot {
         return source && source == address && same(source) && (!destination || same(destination));
     }
 };
+
+struct NestedPublication {
+    uint64_t end{};
+    bool consume(uint64_t restart, uint64_t cursor) {
+        if (!end || restart != end || cursor != end) return false;
+        end = 0;
+        return true;
+    }
+};
 }
