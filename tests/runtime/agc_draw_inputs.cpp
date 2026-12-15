@@ -301,6 +301,7 @@ static void color_inputs(Paused& paused) {
     // only the very last byte must invalidate an existing snapshot.
     missing = paused.strip(original);
     missing.resources.push_back(*rgba);
+    save_only(paused,missing,{}); // Verify the resident vector before reading the other five ranges.
     engine.write(active+15,std::array<uint8_t,1>{0xfe});
     paused.reject(missing,"stale_draw_input",active);
     save_only(paused,missing,"stale_draw_input");
