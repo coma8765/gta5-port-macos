@@ -50,8 +50,18 @@ public:
         return resolve_vertex_attributes(words, memory, draw.count, draw.first_vertex());
     }
 
-    std::array<Word, 2> selectors() const {
+    // These lookups require only register state. A capture producer can
+    // identify the active loads before the pointed-to bytes are available.
+    Address selectors_address() const {
         const auto address = pointer(0x2c96);
+        check_resource_range(address, 2 * sizeof(Word));
+        return address;
+    }
+    Float4Buffer viewport_buffer() const { return constant(0x2c8c); }
+    Float4Buffer dimensions_buffer() const { return constant(0x2c90); }
+
+    std::array<Word, 2> selectors() const {
+        const auto address = selectors_address();
         const auto pair = read<2>(address);
         // Both records use the per-vertex index. Reject any format,
         // offset, index-source or reserved bits rather than masking them.
@@ -67,7 +77,7 @@ public:
     }
 
     std::array<float, 2> viewport() const {
-        const auto view = constant(0x2c8c);
+        const auto view = viewport_buffer();
         const auto size = std::bit_cast<std::array<float, 2>>(view.load<2>(0, memory));
         // The shader multiplies by the reciprocal. Keep both the input
         // and reciprocal positive and normal across GPU denormal modes.
@@ -80,7 +90,7 @@ public:
     std::array<int32_t, 2> dimensions() const {
         // The second scalar load uses the same V# encoding but feeds a
         // signed integer conversion. Preserve its bits through the load.
-        const auto view = constant(0x2c90);
+        const auto view = dimensions_buffer();
         const auto size = std::bit_cast<std::array<int32_t, 2>>(view.load<2>(0, memory));
         if (size[0] <= 0 || size[1] <= 0)
             throw Error{"invalid_primitive_dimensions", 0, view.address(), 8, "resource"};
