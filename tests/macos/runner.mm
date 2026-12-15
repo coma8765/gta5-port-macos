@@ -1,4 +1,5 @@
 #import "Runner.h"
+#import "GeneratedReport.h"
 #include "StartupModes.hpp"
 #include "macos/pad_channel.hpp"
 #include <fcntl.h>
@@ -224,6 +225,65 @@ int main(int argc, char **argv) {
                                                 @"callbacks_returned": @0}, nil, NO);
         if (![registration containsString:@"atexit_returns  2"] ||
             ![registration containsString:@"callbacks_returned  0"]) return 1;
+
+        // Reports are synthetic dictionaries. Never infer an interactive
+        // result from a worker exit code, submission count or live report.
+        NSDictionary *probe = @{@"source": @"generated", @"executed": @NO, @"status": @"pass",
+            @"reason": @"probe_complete", @"session": @1, @"submitted": @122, @"completed": @121,
+            @"presented": @120, @"dropped": @1, @"errors": @0, @"moved": @YES, @"action": @YES,
+            @"released": @YES, @"controller_resume": @YES, @"restarts": @0,
+            @"fps": @59.9, @"median_ms": @16.6, @"p95_ms": @17.3, @"p99_ms": @19.7};
+        if (!generatedProbePassed(probe)) return 1;
+        auto accepts = [&](NSDictionary *changes) {
+            NSMutableDictionary *candidate = probe.mutableCopy;
+            [candidate addEntriesFromDictionary:changes];
+            return generatedProbePassed(candidate);
+        };
+        if (accepts(@{@"dropped": @99})) {
+            fprintf(stderr, "accepted more retired frames than completed frames\n");
+            return 1;
+        }
+        // Two submissions may still be in flight when the probe stops.
+        if (!accepts(@{@"submitted": @123}) || accepts(@{@"submitted": @124}) ||
+            accepts(@{@"submitted": @121, @"completed": @122}) ||
+            accepts(@{@"submitted": @124, @"completed": @124})) return 1;
+        if (accepts(@{@"dropped": @(UINT64_MAX)}) ||
+            accepts(@{@"submitted": @(UINT64_MAX), @"completed": @(UINT64_MAX),
+                      @"presented": @(UINT64_MAX), @"dropped": @1})) return 1;
+        if (!accepts(@{@"submitted": @(UINT64_MAX), @"completed": @(UINT64_MAX),
+                       @"presented": @(UINT64_MAX - 1), @"dropped": @1})) return 1;
+
+        // NSNumber equality alone considers JSON true equal to 1.
+        for (NSString *key in @[@"moved", @"action", @"released", @"controller_resume"])
+            if (accepts(@{key: @1})) return 1;
+        if (accepts(@{@"executed": @0}) || accepts(@{@"submitted": @122.5}) ||
+            accepts(@{@"session": @(0x1p64)}) || accepts(@{@"session": @1.5})) return 1;
+        NSData *encoded = [NSJSONSerialization dataWithJSONObject:probe options:0 error:nil];
+        if (!encoded || !generatedProbePassed([NSJSONSerialization JSONObjectWithData:encoded
+            options:0 error:nil])) return 1;
+        for (NSString *key in @[@"submitted", @"completed", @"presented", @"dropped",
+                                @"session", @"errors", @"restarts"]) {
+            for (id value in @[@YES, @NO, @-1, @0.5, @(NAN), @(INFINITY), @"123", NSNull.null])
+                if (accepts(@{key: value})) return 1;
+        }
+        for (NSString *key in @[@"fps", @"median_ms", @"p95_ms", @"p99_ms"])
+            if (accepts(@{key: @YES}) || accepts(@{key: @(INFINITY)})) return 1;
+
+        NSDictionary *invalid = @{@"source": @"live", @"executed": @YES, @"status": @"fail",
+            @"reason": @"cancelled", @"session": @0, @"submitted": @119, @"completed": @119,
+            @"presented": @119, @"errors": @1, @"moved": @NO, @"action": @NO, @"released": @NO,
+            @"dropped": @-1, @"restarts": @-1, @"controller_resume": @NO,
+            @"fps": NSNull.null, @"median_ms": @0, @"p95_ms": @-1, @"p99_ms": NSNull.null};
+        for (NSString *field in invalid) {
+            NSMutableDictionary *bad = probe.mutableCopy;
+            bad[field] = invalid[field];
+            if (generatedProbePassed(bad)) {
+                fprintf(stderr, "accepted invalid generated probe field: %s\n", field.UTF8String);
+                return 1;
+            }
+            [bad removeObjectForKey:field];
+            if (generatedProbePassed(bad)) return 1;
+        }
 
         PS5Runner *runner = [PS5Runner new];
         NSString *worker = @(argv[1]), *source = @(argv[2]);
