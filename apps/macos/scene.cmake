@@ -2,7 +2,17 @@ add_library(ui_scene STATIC Scene.cpp)
 target_include_directories(ui_scene PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PRIVATE "${PROJECT_SOURCE_DIR}/tests/gpu")
 target_link_libraries(ui_scene PUBLIC ps5_guest_window gpu_batch_renderer)
 
+add_executable(ui_runtime_fixture RuntimeFixture.cpp)
+target_link_libraries(ui_runtime_fixture PRIVATE ui_scene)
+
 if(BUILD_TESTING)
+    add_executable(ui_runtime_fixture_test ../../tests/macos/runtime_fixture.mm)
+    target_compile_options(ui_runtime_fixture_test PRIVATE -fobjc-arc)
+    target_link_libraries(ui_runtime_fixture_test PRIVATE ui_scene "-framework Foundation")
+    add_dependencies(ui_runtime_fixture_test ui_runtime_fixture)
+    add_test(NAME macos.runtime_fixture COMMAND ui_runtime_fixture_test "$<TARGET_FILE:ui_runtime_fixture>")
+    set_tests_properties(macos.runtime_fixture PROPERTIES TIMEOUT 20)
+
     add_executable(ui_scene_test ../../tests/macos/scene.cpp)
     target_link_libraries(ui_scene_test PRIVATE ui_scene)
     add_test(NAME macos.scene COMMAND ui_scene_test)

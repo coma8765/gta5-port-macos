@@ -38,6 +38,10 @@ struct Scene::Impl {
     services::Pad pad;
     uint32_t handle{};
     uint64_t timestamp{};
+    Impl() {
+        pad.initialize();
+        handle = pad.open(1, 0, 0, 0);
+    }
     SceneState state;
     std::array<uint8_t, 10> previous{0,0,0,0,128,128,128,128};
 };
@@ -48,8 +52,6 @@ Scene::Scene(std::shared_ptr<GuestKeyboard> keyboard, EventClock clock)
     auto& s = *impl_;
     s.keyboard = std::move(keyboard);
     s.keyboard->reset();
-    s.pad.initialize();
-    s.handle = s.pad.open(1, 0, 0, 0);
     s.pad.bind([&s] { return s.channel.sample(s.cursor, s.timestamp); });
     s.keyboard->observe([&s, clock](auto input, bool reset, bool motion) {
         const auto time = clock ? clock() : clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
@@ -58,14 +60,20 @@ Scene::Scene(std::shared_ptr<GuestKeyboard> keyboard, EventClock clock)
     });
 }
 
+Scene::Scene(services::Pad::Source input) : impl_(std::make_unique<Impl>()) {
+    if (!input) throw std::invalid_argument("missing scene input");
+    impl_->pad.bind(std::move(input));
+}
+
 Scene::~Scene() {
+    if (!impl_->keyboard) return;
     impl_->keyboard->observe({});
     impl_->keyboard->reset();
 }
 
 void Scene::resetInput() {
     auto& s = *impl_;
-    s.keyboard->reset();
+    if (s.keyboard) s.keyboard->reset();
     // Pause discards queued transitions without reporting an artificial
     // input latency sample after resume.
     s.events.fill(0);
@@ -92,7 +100,7 @@ SceneState Scene::step(uint64_t timestamp_us) {
     return state;
 }
 
-std::unique_ptr<ObservedBatch> Scene::batch(SceneState state) {
+gpu::SubmissionCapture Scene::capture(SceneState state) {
     // Keep the generated shaders, descriptors, four fills and three draws
     // intact. Change the red source clear to white for vertex tinting.
     auto capture = observed_fixture();
@@ -142,6 +150,10 @@ std::unique_ptr<ObservedBatch> Scene::batch(SceneState state) {
     if (stream == capture.resources.end() || stream->bytes.size() != sizeof(vertices))
         throw std::runtime_error("unexpected fixture vertex layout");
     std::memcpy(stream->bytes.data(), vertices.data(), sizeof(vertices));
-    return std::make_unique<ObservedBatch>(capture);
+    return capture;
+}
+
+std::unique_ptr<ObservedBatch> Scene::batch(SceneState state) {
+    return std::make_unique<ObservedBatch>(capture(state));
 }
 }

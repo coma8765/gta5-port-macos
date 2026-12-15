@@ -315,7 +315,19 @@ static void check_boundary(const std::filesystem::path& directory) {
         if (scenario == 4)
             guest.engine->write(base + 284, std::array<uint8_t, 4>{0, 0xff, 1, 0xc0});
         runtime::Result result;
-        runtime::run_prepared(*guest.engine, startup, result, {}, std::chrono::steady_clock::now() + 5s);
+        runtime::Limits limits;
+        unsigned observed{};
+        bool complete{};
+        limits.observe_submission = [&](const auto& capture, auto addresses) {
+            ++observed;
+            complete = result.submission && &capture == &*result.submission &&
+                       capture.resources.size() == 2 && !result.graphics_error &&
+                       addresses == std::array<uint64_t, 2>{};
+            if (scenario == 5) throw std::runtime_error("offline host");
+        };
+        runtime::run_prepared(*guest.engine, startup, result, limits, std::chrono::steady_clock::now() + 5s);
+        const bool captured = scenario == 4 || scenario == 5;
+        check(observed == unsigned(captured) && complete == captured, "wrong submission observation");
         check(result.exit.trap_pc == base + 64 && result.exit.state.rip == base + 65,
               "submission resumed");
         if (scenario < 3) {

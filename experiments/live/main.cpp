@@ -1,5 +1,5 @@
 #include "live.hpp"
-#include "macos/pad_channel.hpp"
+#include "macos/runtime_worker.hpp"
 #include <fcntl.h>
 #include "../gpu/diagnostics.hpp"
 #include "../gpu/save.hpp"
@@ -170,11 +170,12 @@ int main(int argc, char** argv) {
     using ps5::runtime::LiveMode;
     const bool capture = argc == 5 && std::string_view(argv[3]) == "--capture-submission";
     const bool pad = argc == 4 && std::string_view(argv[3]) == "--pad-stdin";
-    const std::string_view flag = (argc == 3 || capture || pad) ? argv[2] : "";
+    const bool runtime = argc == 4 && std::string_view(argv[3]) == "--runtime-stdin";
+    const std::string_view flag = (argc == 3 || capture || pad || runtime) ? argv[2] : "";
     using ps5::runtime::live_profile::options;
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
     if (option == std::end(options)) {
-        std::cerr << "usage: ps5_live IMAGE MODE [--capture-submission NEW_FILE]\nAvailable modes\n";
+        std::cerr << "usage: ps5_live IMAGE MODE [--capture-submission NEW_FILE | --pad-stdin | --runtime-stdin]\nAvailable modes\n";
         for (const auto& item : options) std::cerr << "  " << item.flag << '\n';
         return 2;
     }
@@ -182,13 +183,15 @@ int main(int argc, char** argv) {
     bool execute = !preparation_only(mode);
     if (capture && !execute) return 2;
     ps5::services::Pad::Source input;
-    if (pad) {
+    std::shared_ptr<ps5::macos::RuntimeChannel> channel;
+    if (pad || runtime) {
         if (mode != LiveMode::launch) return 2;
-        input = ps5::macos::pad_source(STDIN_FILENO);
+        if (runtime) channel = ps5::macos::map_runtime(STDIN_FILENO, false);
+        input = runtime ? ps5::macos::runtime_pad(channel) : ps5::macos::pad_source(STDIN_FILENO);
         if (!input) return 2;
     }
     std::signal(SIGINT, interrupt);
-    if (execute && (!qualify(pad) || interrupted)) {
+    if (execute && (!qualify(pad || runtime) || interrupted)) {
         ps5::runtime::LiveReport blocked;
         blocked.result.reason = interrupted ? "cancelled" : "backend_unqualified";
         print(blocked);
@@ -196,8 +199,13 @@ int main(int argc, char** argv) {
     }
     std::stop_source cancel;
     std::jthread monitor([&](std::stop_token done) {
-        while (!done.stop_requested() && !interrupted) std::this_thread::sleep_for(1ms);
-        if (interrupted) cancel.request_stop();
+        while (!done.stop_requested()) {
+            if (interrupted || (channel && channel->cancelled())) {
+                cancel.request_stop();
+                break;
+            }
+            std::this_thread::sleep_for(1ms);
+        }
     });
     const unsigned budget = (mode == LiveMode::dt_init || mode == LiveMode::guest_main ||
                              mode == LiveMode::game_intent || mode == LiveMode::video_out ||
@@ -208,7 +216,15 @@ int main(int argc, char** argv) {
         (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
         user_initiated = qos_class_self() == QOS_CLASS_USER_INITIATED;
     }
-    auto report = ps5::runtime::live(argv[1], mode, {budget, 5s, cancel.get_token(), false, input});
+    ps5::runtime::Limits limits{budget, 5s, cancel.get_token(), false, input};
+    if (channel) {
+        limits.observe_submission = [channel](const auto& capture, auto addresses) {
+            // Bounded launch stops at its first submission. Never wait for a drawable.
+            if (capture.origin != ps5::gpu::Origin::live || !channel->publish(capture, addresses))
+                channel->cancel();
+        };
+    }
+    auto report = ps5::runtime::live(argv[1], mode, limits);
     const char* file_status = "none";
     if (capture && report.result.submission) {
         try {
