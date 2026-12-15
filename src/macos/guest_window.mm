@@ -8,11 +8,48 @@
 
 @interface PS5GuestWindowDelegate : NSObject <NSWindowDelegate>
 @property(nonatomic, readonly) BOOL closed;
+@property(nonatomic) CAMetalLayer *surface;
+@property(nonatomic) CADisplayLink *link;
+@property(nonatomic, copy) void (^tick)(void);
+@property(nonatomic, copy) void (^onClose)(void);
+- (void)layout:(NSWindow *)window;
+- (void)stopPacing;
 @end
 
 @implementation PS5GuestWindowDelegate
 - (void)windowWillClose:(NSNotification *)notification {
     _closed = YES;
+    auto callback = self.onClose;
+    [self stopPacing];
+    if (callback) callback();
+}
+- (void)stopPacing {
+    [_link invalidate];
+    _link = nil;
+    _tick = nil;
+    _onClose = nil;
+}
+- (void)refresh:(CADisplayLink *)sender {
+    auto callback = self.tick;
+    if (callback) callback();
+}
+- (void)layout:(NSWindow *)window {
+    if (!_surface) return;
+    const auto size = window.contentView.bounds.size;
+    const auto pixels = _surface.drawableSize;
+    const auto scale = window.backingScaleFactor;
+    const auto box = ps5::macos::fit(size.width, size.height, scale, pixels.width, pixels.height);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _surface.contentsScale = scale;
+    _surface.frame = CGRectMake(box.x, box.y, box.width, box.height);
+    [CATransaction commit];
+}
+- (void)windowDidResize:(NSNotification *)notification {
+    [self layout:notification.object];
+}
+- (void)windowDidChangeBackingProperties:(NSNotification *)notification {
+    [self layout:notification.object];
 }
 @end
 
@@ -75,9 +112,10 @@ struct GuestWindow::Impl {
         window.delegate = delegate;
         window.releasedWhenClosed = NO;
         window.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
-                                    NSWindowCollectionBehaviorFullScreenAuxiliary;
+                                    (streaming ? NSWindowCollectionBehaviorFullScreenPrimary
+                                               : NSWindowCollectionBehaviorFullScreenAuxiliary);
         window.title = title;
-        window.contentAspectRatio = NSMakeSize(frame.width, frame.height);
+        if (!streaming) window.contentAspectRatio = NSMakeSize(frame.width, frame.height);
         auto view = input_view();
         view.frame = rect;
         layer = [CAMetalLayer layer];
@@ -88,9 +126,20 @@ struct GuestWindow::Impl {
         layer.framebufferOnly = NO;
         layer.magnificationFilter = kCAFilterNearest;
         layer.contentsGravity = kCAGravityResizeAspect;
-        view.layer = layer;
+        if (streaming) {
+            auto background = [CALayer layer];
+            background.backgroundColor = NSColor.blackColor.CGColor;
+            layer.autoresizingMask = kCALayerNotSizable;
+            layer.drawableSize = CGSizeMake(frame.width, frame.height);
+            [background addSublayer:layer];
+            view.layer = background;
+            delegate.surface = layer;
+        } else {
+            view.layer = layer;
+        }
         view.wantsLayer = YES;
         window.contentView = view;
+        [delegate layout:window];
         [window center];
         [window makeFirstResponder:view];
         [window makeKeyAndOrderFront:nil];
@@ -241,6 +290,7 @@ struct MetalStream::State {
         id<MTLTexture> texture{};
     };
     std::array<Slot, 2> slots{};
+    Cadence cadence;
     std::shared_ptr<FrameQueue> frames = std::make_shared<FrameQueue>();
     std::shared_ptr<std::atomic<bool>> stopped = std::make_shared<std::atomic<bool>>(false);
     dispatch_queue_t worker = dispatch_queue_create("org.ps5probes.presentation", DISPATCH_QUEUE_SERIAL);
@@ -253,7 +303,7 @@ MetalStream::MetalStream(uint32_t width, uint32_t height, Source source)
     host.streaming = true;
     host.open({width, height, width * 4, PixelFormat::bgra8, {}},
               source == Source::generated ? @"Generated Metal demo" : @"Live guest");
-    host.layer.drawableSize = CGSizeMake(width, height);
+    [host.delegate layout:host.window];
 }
 
 MetalStream::~MetalStream() { stop(); }
@@ -306,7 +356,10 @@ bool MetalStream::pump() {
         stop();
         return false;
     }
-    if (!(host.window.occlusionState & NSWindowOcclusionStateVisible)) return true;
+    if (!(host.window.occlusionState & NSWindowOcclusionStateVisible)) {
+        interruptCadence();
+        return true;
+    }
     if (auto ready = state_->frames->ready()) {
         for (auto& slot : state_->slots) {
             if (slot.key != *ready) continue;
@@ -331,10 +384,38 @@ std::optional<Receipt> MetalStream::retire() {
     if (!state_->frames || window_.impl_->delegate.closed) return {};
     auto receipt = state_->frames->retire();
     if (receipt) {
+        state_->cadence.record(*receipt);
         for (auto& slot : state_->slots)
             if (slot.key == receipt->id) slot = {};
     }
     return receipt;
+}
+
+void MetalStream::pace(float hz, void (^tick)(void), void (^closed)(void)) {
+    require_main();
+    if (!std::isfinite(hz) || hz < 1 || hz > 240 || !tick || !closed || !state_->frames)
+        throw std::invalid_argument("invalid_display_cadence");
+    auto& host = *window_.impl_;
+    auto delegate = host.delegate;
+    if (delegate.closed) return closed();
+    [delegate stopPacing];
+    auto link = [host.input displayLinkWithTarget:delegate selector:@selector(refresh:)];
+    if (!link) throw std::runtime_error("display_link_unavailable");
+    delegate.link = link;
+    delegate.tick = tick;
+    delegate.onClose = closed;
+    link.preferredFrameRateRange = CAFrameRateRangeMake(1, hz, hz);
+    [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+}
+
+FrameStats MetalStream::stats() const {
+    require_main();
+    return state_->cadence.stats();
+}
+
+void MetalStream::interruptCadence() {
+    require_main();
+    state_->cadence.interrupt();
 }
 
 void MetalStream::stop() {
@@ -345,6 +426,7 @@ void MetalStream::stop() {
     state_->slots = {};
     window_.keyboard()->reset();
     auto& host = *window_.impl_;
+    [host.delegate stopPacing];
     if (!host.delegate.closed) [host.window close];
 }
 }

@@ -1,6 +1,6 @@
 #pragma once
 #import <Metal/Metal.h>
-#include "macos/frame_queue.hpp"
+#include "macos/pacing.hpp"
 #include "macos/guest_window.hpp"
 
 namespace ps5::macos {
@@ -29,6 +29,11 @@ public:
     // Call on each display tick. No nested event loop or waits for drawables.
     bool pump();
     std::optional<Receipt> retire();
+    // The view's display link follows the monitor across Spaces. Closing
+    // must be handled independently because a hidden view receives no ticks.
+    void pace(float preferredHz, void (^tick)(void), void (^closed)(void));
+    FrameStats stats() const;
+    void interruptCadence();
     void stop();
 };
 }
