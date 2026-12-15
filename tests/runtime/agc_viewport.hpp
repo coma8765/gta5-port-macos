@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_viewport.hpp"
+#include "runtime/agc_compute_guard.hpp"
 #include "services/memory.hpp"
 #include <map>
 
@@ -142,6 +143,19 @@ inline void test_surface_frame() {
     if (!split()) throw std::runtime_error("split target rejected");
     ++saved[state + 0x6e0];
     if (split()) throw std::runtime_error("split accepted a target from another slot");
+    constexpr uint64_t compute_target = 0x523000, compute_return = old_return + 32;
+    saved[sp + 0xf0] = saved[state + 0x6d0] = compute_target;
+    saved[sp + 0x100] = compute_return;
+    auto compute = [&] {
+        return valid_surface_frame(sp, dcb, compute_return, other, word, state, compute_target, 0x6d0);
+    };
+    if (!compute() || split() || restored()) throw std::runtime_error("post-compute surface rejected");
+    for (auto key : {sp + 0xf0, sp + 0x100, sp + 0x148, sp + 0x150, sp + 0x168, state + 0x6d0}) {
+        ++saved[key];
+        if (compute()) throw std::runtime_error("changed compute surface accepted");
+        --saved[key];
+    }
+    saved[sp + 0x100] = restored_return;
     saved[sp + 0xf0] = saved[state + 0x698] = post_target;
     if (restored()) throw std::runtime_error("earlier surface reused after selector restore");
     saved[sp + 0x100] = old_return;
@@ -150,7 +164,55 @@ inline void test_surface_frame() {
     if (valid(old_return, other)) throw std::runtime_error("changed surface target");
 }
 
+inline void test_dispatched_surface() {
+    using namespace ps5;
+    constexpr uint64_t dcb = 0x100000, base = 0x200000, top = base + 4 * 1024 * 1024;
+    constexpr uint64_t packet = base + 128, table = top - 4 * 4096 - 3 * 512;
+    auto engine = cpu::unicorn();
+    engine->map(dcb, 16384, 6);
+    engine->map(base, top - base, 6);
+    engine->protect_data(base, top - base, 6);
+    auto put = [&](uint64_t address, const auto& value) {
+        engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    std::array<uint32_t, 5> dispatch{0xc0031500, 32, 1, 1, 0x61};
+    put(packet, dispatch);
+    put(dcb, std::array<uint64_t, 4>{base, top, packet + 20, table});
+    runtime::DispatchedSurface saved{packet, table, 100, 32};
+    auto valid = [&](bool committed) {
+        return saved.matches(*engine, dcb, base, table, committed ? 116 : 100, committed);
+    };
+    if (!valid(false) || !valid(true) ||
+        runtime::DispatchedSurface{}.matches(*engine, dcb, base, table, 100, false) ||
+        saved.matches(*engine, dcb, base, table, 100, true) ||
+        saved.matches(*engine, dcb, base, table, 116, false) ||
+        saved.matches(*engine, dcb, base, table + 8, 100, false))
+        throw std::runtime_error("unexpected compute surface ownership");
+    for (auto& word : dispatch) {
+        word ^= 1;
+        put(packet, dispatch);
+        if (valid(false) || valid(true)) throw std::runtime_error("modified dispatch accepted");
+        word ^= 1;
+        put(packet, dispatch);
+    }
+    put(dcb + 24, table + 4096);
+    if (valid(false) || valid(true)) throw std::runtime_error("lost context page accepted");
+    put(dcb + 24, table);
+    put(dcb + 16, packet + 28);
+    if (valid(false) || !valid(true)) throw std::runtime_error("incorrect sync cursor guard");
+    put(dcb + 16, packet);
+    if (valid(false) || valid(true)) throw std::runtime_error("rewound dispatch accepted");
+    put(dcb + 16, packet + 20);
+    saved.prefix = 497;
+    if (saved.matches(*engine, dcb, base, table, 497, false))
+        throw std::runtime_error("surface exceeds remaining page");
+    saved.prefix = 496;
+    if (!saved.matches(*engine, dcb, base, table, 512, true))
+        throw std::runtime_error("last surface slot rejected");
+}
+
 inline void test_agc_viewport() {
+    test_dispatched_surface();
     test_surface_frame();
     test_viewport_pairs<10>();
     test_viewport_pairs<16>();

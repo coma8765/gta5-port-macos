@@ -22,6 +22,32 @@ inline bool valid_command_buffer(cpu::Engine& engine, uint64_t dcb, uint64_t bas
            engine.gpu_readable(base, size);
 }
 
+// The compute helper returns the dispatch packet address. Hold its
+// exact position and the current register prefix until the target upload
+// publishes its sixteen pairs. Sync packets can advance the cursor later.
+struct DispatchedSurface {
+    uint64_t packet{}, table{}, prefix{};
+    uint32_t groups{};
+
+    bool matches(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t current_table,
+                 uint64_t count, bool committed) const {
+        using Dispatch = std::array<uint32_t, 5>;
+        if (!packet || packet < base || packet > UINT64_MAX - sizeof(Dispatch) ||
+            !groups || !table || table != current_table || prefix > 512 - 16 ||
+            count != prefix + (committed ? 16 : 0) ||
+            !valid_command_buffer(engine, dcb, base, committed ? 0 : packet + sizeof(Dispatch),
+                                  false, table)) return false;
+        if (committed) {
+            std::array<uint8_t, 8> up{};
+            if (engine.memory().read(dcb + 16, up) != cpu::CopyResult::ok ||
+                std::bit_cast<uint64_t>(up) < packet + sizeof(Dispatch)) return false;
+        }
+        std::array<uint8_t, sizeof(Dispatch)> bytes{};
+        if (engine.memory().read(packet, bytes) != cpu::CopyResult::ok) return false;
+        return std::bit_cast<Dispatch>(bytes) == Dispatch{0xc0031500, groups, 1, 1, 0x61};
+    }
+};
+
 // The caller already verified the relocated compute shader. Its special
 // section has a byte length, and only a single dword at +16 is required.
 inline bool valid_compute_modifier(cpu::Engine& engine, uint64_t header, uint64_t modifier) {
