@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_queue.hpp"
+#include "runtime/agc_update_guards.hpp"
 #include "gpu/commands.hpp"
 
 namespace ps5::runtime {
@@ -47,10 +48,32 @@ struct StaticDrawSync {
     uint64_t packet{}, entry{}, tail{};
     std::array<uint8_t, 32> views{};
 
-    bool intact(cpu::Engine& engine, uint64_t base, uint64_t end) const {
+    RegisterSnapshot<35 * 8> context{};
+    RegisterSnapshot<6 * 8> shader{};
+    RegisterSnapshot<4 * 8> config{};
+
+    // Freeze the active ranges while the checked draw is still paused.
+    // Headers alone cannot detect edits to a value between two callbacks.
+    bool pin(cpu::Engine& engine, uint64_t base, const RegisterList& cx,
+             const RegisterList& sh, const RegisterList& uc) {
+        if (!base || base > UINT64_MAX - 0x400000 || context.source ||
+            cx.pending || sh.pending || uc.pending || cx.count != 35 || sh.count != 6 || uc.count != 4)
+            return false;
+        const auto top = base + 0x400000;
+        if (tail != top - 0x8600 || entry != top - 0x2d78 || cx.table != tail + 512 ||
+            uc.table != entry - 3 * 8 || sh.table < top - 8192 ||
+            sh.table > top - 4096 - shader.bytes.size() || sh.table % 8) return false;
+        return context.pin(engine, cx.table) && shader.pin(engine, sh.table) && config.pin(engine, uc.table);
+    }
+
+    bool intact(cpu::Engine& engine, uint64_t base, uint64_t end, const RegisterList& cx,
+                const RegisterList& sh, const RegisterList& uc) const {
         if (!base || base > UINT64_MAX - 0x400000 || packet < base || packet % 4 ||
             end < packet || end - packet != 12 || end > tail ||
-            tail != base + 0x400000 - 0x8600 || entry != base + 0x400000 - 0x2d78) return false;
+            tail != base + 0x400000 - 0x8600 || entry != base + 0x400000 - 0x2d78 ||
+            cx.count != 35 || sh.count != 6 || uc.count != 4 || cx.pending || sh.pending || uc.pending ||
+            !context.matches(engine, cx.table) || !shader.matches(engine, sh.table) ||
+            !config.matches(engine, uc.table)) return false;
         std::array<uint8_t, 12> draw{};
         std::array<uint8_t, 8> pair{};
         decltype(views) current{};
