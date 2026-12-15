@@ -516,6 +516,49 @@ static int masked(const ImageView& target, RasterState state) {
     return render(2, {cyan, prior, cyan, prior});
 }
 
+static int blend_modes(std::span<const Word> code, const ImageView& src, ImageView dst,
+                       RasterState state) {
+    // At these pixels the source has RGBA 110,20,30,128. Alternate target
+    // alpha on either side of 128 to distinguish MAX, ADD and replacement.
+    std::vector<uint8_t> prior(dst.bytes.begin(), dst.bytes.end()), out;
+    for (unsigned y = 0; y < dst.height; ++y)
+        for (unsigned x = 0; x < dst.width; ++x)
+            prior[y*dst.row_bytes + 4*x + 3] = x % 2 ? 64 : 192;
+    dst.bytes = prior;
+    state.scissor_width = state.scissor_height = 5;
+
+    PixelRenderer renderer;
+    auto draw = [&](BlendMode blend, unsigned pipelines, Pixel even, Pixel odd) {
+        state.blend = blend;
+        if (int rc = renderer.draw(code, src, dst, state, out)) return rc;
+        auto expected = prior;
+        for (unsigned y = 0; y < state.scissor_height; ++y)
+            for (unsigned x = 0; x < state.scissor_width; ++x)
+                std::ranges::copy(x % 2 ? odd : even, expected.begin() + dst.row_bytes*y + 4*x);
+        check(out == expected, "blend mode changed RGB, alpha or untouched bytes");
+        check(renderer.translations() == 1 && renderer.pipelines() == pipelines,
+              "blend pipeline cache mismatch");
+        return 0;
+    };
+    using enum BlendMode;
+    if (int rc = draw(max_alpha, 1, {65,30,45,192}, {65,30,45,128})) return rc;
+    if (int rc = draw(source_over, 2, {65,30,45,224}, {65,30,45,160})) return rc;
+    if (int rc = draw(disabled, 3, {110,20,30,128}, {110,20,30,128})) return rc;
+    if (int rc = draw(max_alpha, 3, {65,30,45,192}, {65,30,45,128})) return rc;
+    if (int rc = draw(source_over, 3, {65,30,45,224}, {65,30,45,160})) return rc;
+
+    const auto before = out;
+    state.blend = static_cast<BlendMode>(blend_mode_count);
+    try {
+        renderer.draw(code, src, dst, state, out);
+        throw std::runtime_error("accepted invalid pipeline index");
+    } catch (const Error& e) {
+        check(std::string_view(e.reason) == "unsupported_blend" && out == before &&
+              renderer.pipelines() == 3, "invalid blend changed cache or published pixels");
+    }
+    return 0;
+}
+
 int main() try {
     PixelRenderer renderer;
     Word code[]{0xf0800f08, 0x00400200, 0xbf8c3f70,
@@ -534,7 +577,7 @@ int main() try {
     for (Word y = 0; y < 16; ++y)
         for (Word x = 0; x < 16; ++x) set(prior, pitch * y + x * 4, clear);
     ImageView src{0x1000, 2, 2, pitch, pixels}, dst{0x2000, 16, 16, pitch, prior};
-    RasterState raster{0,0,16,16, 0,0,16,16, false};
+    RasterState raster{0,0,16,16, 0,0,16,16, BlendMode::disabled};
     auto at = [&](Word x, Word y, Pixel expected) {
         check(out.size() == prior.size() &&
               std::equal(expected.begin(), expected.end(), out.begin() + pitch * y + x * 4),
@@ -559,17 +602,18 @@ int main() try {
     if (int rc = guest_triangle(code, src, dst, raster, out)) return rc;
     if (int rc = interpolated(code, src, dst, raster)) return rc;
     if (int rc = masked(dst, raster)) return rc;
-    raster.source_over = true;
+    if (int rc = blend_modes(code, src, dst, raster)) return rc;
+    raster.blend = BlendMode::source_over;
     if (int rc = draw(1, 2)) return rc;
     at(1, 1, {65,30,45,255});
-    raster = {2,2,8,8, 3,2,2,2, false};
+    raster = {2,2,8,8, 3,2,2,2, BlendMode::disabled};
     set(pixels, 0, {100,40,60,128});
     src.address = 0x4000;
     if (int rc = draw(1, 2)) return rc;
     at(2, 2, clear);
     at(3, 2, {50,20,30,128});
     at(5, 2, clear);
-    raster = {4,4,8,8, 0,0,16,16, false};
+    raster = {4,4,8,8, 0,0,16,16, BlendMode::disabled};
     code[3] = 0x100404f2; // red * 1.0
     if (int rc = draw(2, 3)) return rc;
     at(3, 2, clear);

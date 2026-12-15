@@ -38,7 +38,7 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
     constexpr auto control = +[](Word reg) {
         return (reg >= 0x2c08 && reg <= 0x2c17) || // PS program, resources, user data
                (reg >= 0xa10f && reg <= 0xa114) || // viewport
-               reg == 0xa094 || reg == 0xa095 || reg == 0xa1e0 || reg == 0xc242 ||
+               reg == 0xa080 || reg == 0xa094 || reg == 0xa095 || reg == 0xa1e0 || reg == 0xc242 ||
                reg == 0xa318 || reg == 0xa390 || reg == 0xa3b0 || reg == 0xa3b8 ||
                (reg >= 0xa31b && reg <= 0xa31d);
     };

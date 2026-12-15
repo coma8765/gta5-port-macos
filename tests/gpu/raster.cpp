@@ -30,6 +30,22 @@ static auto reduce(Word change = 0x94, Word value = 0x80040002, Word topology = 
     return reducer.reduce({draws, ranges});
 }
 
+static CommandEvent observed(std::optional<Word> window, Word tl = 0) {
+    std::vector<Word> cx{
+        0x10f, fp(160), 0x110, fp(160), 0x111, fp(-90), 0x112, fp(90),
+        0x113, fp(1), 0x114, 0, 0x94, tl, 0x95, 0x00b40140, 0x1e0, 0x61610504
+    };
+    if (window) cx.insert(cx.end(), {0x80, *window});
+    const Word uc[]{0x242, 4};
+    Snapshot ranges[]{
+        {0x1000, {reinterpret_cast<const uint8_t*>(cx.data()), cx.size()*sizeof(Word)}},
+        {0x2000, {reinterpret_cast<const uint8_t*>(uc), sizeof(uc)}}
+    };
+    Word words[]{0xc0039f00, 0x1000, 0, 0x80000000, Word(cx.size()/2),
+                 0xc0036400, 0x2000, 0, 0x80000000, 1, 0xc0012d00, 3, 2};
+    return CommandReducer{}.reduce({words, ranges}).front();
+}
+
 static void rejects(const CommandEvent& event, std::string_view reason) {
     try {
         resolve_raster(event, 32, 16);
@@ -41,23 +57,44 @@ static void rejects(const CommandEvent& event, std::string_view reason) {
 }
 
 int main() try {
+    const auto full = resolve_raster(observed(0), 320, 180);
+    require(full.scissor_width == 320 && full.scissor_height == 180, "incorrect window scissor");
     auto draws = reduce();
     const auto b = resolve_raster(draws.at(1), 32, 16);
     const auto a = resolve_raster(draws.at(0), 32, 16);
     require(a.x == 2 && a.y == 2 && a.width == 16 && a.height == 8, "wrong viewport");
-    require(a.source_over && b.source_over && b.y == a.y, "lost inherited state");
+    require(a.blend == BlendMode::source_over && b.blend == BlendMode::source_over && b.y == a.y, "lost inherited state");
     require(a.left == 0 && a.top == 0 && a.scissor_width == 32 && a.scissor_height == 16,
             "earlier scissor overwritten");
     require(b.left == 2 && b.top == 4 && b.scissor_width == 30 && b.scissor_height == 12,
             "incorrect exclusive scissor");
-    require(!resolve_raster(reduce(0x1e0, 0).back(), 32, 16).source_over, "blend stayed on");
+    require(resolve_raster(reduce(0x1e0, 0).back(), 32, 16).blend == BlendMode::disabled, "blend stayed on");
     const auto disabled = reduce(0x1e0, 0x25010504);
-    require(resolve_raster(disabled.front(), 32, 16).source_over &&
-            !resolve_raster(disabled.back(), 32, 16).source_over,
+    require(resolve_raster(disabled.front(), 32, 16).blend == BlendMode::source_over &&
+            resolve_raster(disabled.back(), 32, 16).blend == BlendMode::disabled,
             "clearing ENABLE changed the earlier draw or kept blending enabled");
     for (Word reserved : {0x2000u, 0x4000u, 0x8000u})
         rejects(reduce(0x1e0, 0x25010504 | reserved).back(), "unsupported_blend");
-    rejects(reduce(0x94, 0).back(), "unsupported_scissor");
+    require(full.blend == BlendMode::max_alpha, "wrong alpha operation");
+    const auto off = resolve_raster(reduce(0x1e0, 0x21010101).back(), 32, 16);
+    require(off.blend == BlendMode::disabled, "disabled blend factors activated blending");
+    for (Word changed : {0x61610505u, 0x61410504u, 0x65610504u, 0x61600504u})
+        rejects(reduce(0x1e0, changed).back(), "unsupported_blend");
+    rejects(reduce(0x94, 0).back(), "unknown_window_offset");
+    rejects(observed(std::nullopt), "unknown_window_offset");
+    rejects(observed(1), "unsupported_window_offset");
+    const auto reset = resolve_raster(observed(std::nullopt), 320, 180,
+                                      WindowOffset::verified_reset_zero);
+    require(reset.scissor_width == 320 && reset.scissor_height == 180,
+            "verified window reset lost the scissor");
+    const auto ignored = resolve_raster(observed(42, 0x80000000), 320, 180);
+    require(ignored.left == 0 && ignored.top == 0, "disabled window offset applied");
+    try {
+        resolve_raster(observed(0x10000), 320, 180, WindowOffset::verified_reset_zero);
+        throw std::runtime_error("reset took precedence over an explicit offset");
+    } catch (const Error& e) {
+        require(std::string_view(e.reason) == "unsupported_window_offset", "wrong window diagnostic");
+    }
     rejects(reduce(0x94, 0x80008000).back(), "unsupported_scissor");
     rejects(reduce(0x95, 0x80100020).back(), "unsupported_scissor");
     rejects(reduce(0x95, 0x00100021).back(), "unsupported_scissor");
@@ -78,7 +115,7 @@ int main() try {
     auto rectangle = draws.front();
     rectangle.count = 6;
     const auto six = resolve_raster(rectangle, 32, 16);
-    require(six.source_over && six.vertex_count == 6 && a.vertex_count == 3,
+    require(six.blend == BlendMode::source_over && six.vertex_count == 6 && a.vertex_count == 3,
             "rectangle lost blend or count");
     rectangle.count = 24;
     require(resolve_raster(rectangle, 32, 16).vertex_count == 24, "lost streamed count");
