@@ -47,6 +47,10 @@ struct PixelPublication {
     bool can_sample() const { return ready; }
 };
 
+inline bool direct_config_ready(uint64_t sp, uint64_t views, uint64_t writer, uint64_t pending) {
+    return views >= 16 && (sp != views - 16 || (writer && pending));
+}
+
 // The register lists stay on the same page after the compute target.
 // Only successful direct writes advance the end pinned by global acquire.
 struct PixelCursor {

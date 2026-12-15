@@ -798,6 +798,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     site.callers = PlatformCall::Callers{config_sp + 0x38, config_sp + 0x68,
                                                                          site.length, image.bias + 0x1c887};
                                     updates.push_back(site);
+                                    auto direct = site;
+                                    direct.rsp += 0x30;
+                                    direct.source += 0x30;
+                                    direct.callers->rbp += 0x30;
+                                    direct.callers->parent += 0x30;
+                                    updates.push_back(direct);
                                     const auto stream_sp = startup.main_call->stream_views->rsp - 64;
                                     site.rsp = stream_sp;
                                     site.source = stream_sp + 0x50;
@@ -811,6 +817,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     image.bias + 0x2677be, draw_sp, dcb, 0, 0, image.bias + 0x232d0});
                                 updates.back().callers = PlatformCall::Callers{
                                     draw_sp + 24, draw_sp + 56, image.bias + 0x1c895, image.bias + 0x261d9f};
+                                auto direct_draw = updates.back();
+                                direct_draw.rsp += 0x30;
+                                direct_draw.callers->rbp += 0x30;
+                                direct_draw.callers->parent += 0x30;
+                                direct_draw.callers->parent_resume = image.bias + 0x26273c;
+                                updates.push_back(direct_draw);
                                 const auto streamed_sp = startup.main_call->stream_views->rsp - 16;
                                 const auto draw_trap = updates.back().trap_pc;
                                 updates.push_back({Service::draw_auto, draw_trap, image.bias + 0x26785d,

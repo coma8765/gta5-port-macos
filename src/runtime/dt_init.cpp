@@ -731,6 +731,24 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (direct_writer_sp) next->rsp = direct_writer_sp + 32;
                 next->source = previous_primitive + 8;
                 next->output = primitive_destination + 8;
+            } else if (const auto& first = main.vertex_copy; first && direct_tail.writer && views_cursor &&
+                       ret == first->return_pc) {
+                const auto& args = event.exit.state;
+                if (!update_active || surface_pass || joined_workers != parked.size() ||
+                    lookup != main.launch_calls.end() || !drawn_vertices || staged_vertices ||
+                    !direct_memory.mapped(first->options, 65536) || args.rbp != args.rsp + 40 ||
+                    args.rsi != first->source || args.rdi != command_base + DirectTail::slot || args.rdx != 32 ||
+                    stack_word(engine, args.rbp) != args.rsp + 72 ||
+                    stack_word(engine, args.rbp + 8) != main.topology_bias + 0x1c87c ||
+                    engine.memory().read(first->source, staged_vertices.emplace()) != cpu::CopyResult::ok ||
+                    !direct_tail.views(engine, args.rsp, command_buffer, command_base, views_cursor,
+                                       main.topology_bias, main.nested_surface.storage, *first, *staged_vertices,
+                                       DirectReturn::views)) return event;
+                next = *first;
+                next->rsp = args.rsp;
+                next->output = args.rdi;
+                next->callers = PlatformCall::Callers{args.rbp, args.rsp + 72, main.topology_bias + 0x1c87c,
+                                                      main.topology_bias + 0x26273c};
             } else if (const auto& views = main.stream_views; views && views_cursor && ret == views->return_pc) {
                 next = *views;
                 if (following_primitive) {
@@ -1014,10 +1032,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (pending_context && (call.service != Service::cx_copy || call.output != 1 ||
             main.context_pairs.empty() || call.length != main.context_pairs.front().wrapper))
             return event;
-        if (stream_cursor && (!main.stream_views || call.rsp + 64 != main.stream_views->rsp ||
+        if (stream_cursor && (!main.stream_views ||
+            call.rsp + 64 != (direct_tail.writer ? direct_tail.writer + 0x70 : main.stream_views->rsp) ||
             call.service != (config.pending ? Service::uc_add : Service::uc_copy))) return event;
         if (views_cursor && (!main.stream_views || call.service != Service::copy ||
-            call.return_pc != main.stream_views->return_pc || call.rsp != main.stream_views->rsp)) return event;
+            call.return_pc != main.stream_views->return_pc ||
+            call.rsp != (direct_tail.writer ? direct_tail.writer + 0x70 : main.stream_views->rsp))) return event;
         if (tail_cursor && (!main.tail_copy || call.service != Service::copy ||
             call.return_pc != main.tail_copy->return_pc)) return event;
         if (primitive_destination && (!main.primitive_copy || call.service != Service::copy ||
@@ -1882,6 +1902,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                                  true, *installed_stream, command_buffer, command_base, vertex_cursor,
                                                  main.topology_bias, main.nested_surface.storage, *streamed_vertices, true, following_primitive))
                             throw std::runtime_error("invalid_stream_draw_owner");
+                    } else if (direct_tail.writer) {
+                        if (!direct_tail.config(engine, args.rsp - 0x50, command_buffer, command_base,
+                                vertex_cursor, main.topology_bias, main.nested_surface.storage, *main.vertex_copy,
+                                *staged_vertices, main.vertex_config_template, vertex_entry, true, true))
+                            throw std::runtime_error("invalid_direct_draw");
                     } else if (!valid_vertex_config(engine, args.rsp - 0x50, main.vertex_config_template, vertex_entry,
                                              true, *main.vertex_copy, main.nested_surface, command_buffer,
                                              command_base, *staged_vertices, true))
@@ -1901,13 +1926,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                             installed_stream->output, installed_stream->options, *streamed_vertices, source, vertex_entry);
                     } else {
                         vertex_capture.remember(engine, direct_memory, command_base, packet,
-                            main.vertex_copy->output, main.vertex_copy->options, *staged_vertices);
+                            direct_tail.writer ? command_base + DirectTail::slot : main.vertex_copy->output,
+                            main.vertex_copy->options, *staged_vertices);
                     }
                     return packet;
                 })) return event;
-            next_pass = !streamed ? &main.post_pass :
+            next_pass = direct_tail.writer ? nullptr : !streamed ? &main.post_pass :
                         following_primitive ? &main.third_draw_passes.front() : &main.stream_pass;
             context.drawn = config.drawn = shader_list.drawn = true;
+            direct_tail = {};
             restart_end = vertex_cursor + 12;
             vertex_entry = vertex_cursor = 0;
             drawn_vertices = streamed ? streamed_vertices : staged_vertices;
@@ -2218,6 +2245,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (call.output != 1 || !topology_owner(sp, group) ||
                         !valid_uc_pair(engine, main.uc_template, command_buffer + 0x41c, call.source, dst, add))
                         throw std::runtime_error("invalid_topology_pair");
+                } else if (config_pair && main.vertex_copy && !direct_config_ready(
+                               sp, main.vertex_copy->rsp, direct_tail.writer, stream_cursor)) {
+                    throw std::runtime_error("missing_direct_upload");
+                } else if (config_pair && direct_tail.writer && stream_cursor) {
+                    if (surface_pass || !main.vertex_copy || !staged_vertices || call.output != 1 ||
+                        call.source != sp + 0x50 || !direct_tail.config(engine, sp, command_buffer, command_base,
+                            stream_cursor, main.topology_bias, main.nested_surface.storage, *main.vertex_copy,
+                            *staged_vertices, main.vertex_config_template, dst, add))
+                        throw std::runtime_error("invalid_direct_config");
                 } else if (config_pair && main.stream_views && sp + 64 == main.stream_views->rsp) {
                     if (!streamed_vertices || !installed_stream || surface_pass || call.output != 1 || call.source != sp + 0x50 ||
                         !valid_stream_config(engine, sp, main.vertex_config_template, dst, add, *installed_stream,
