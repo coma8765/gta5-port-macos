@@ -21,6 +21,31 @@ inline void test_sixteen_word_pixel() {
     words.fill(0xabcdef00);
     put(packet, words);
     const cpu::Registers args{.rdi = dcb, .rsi = 12, .rcx = 16};
+    auto reject = [&](const cpu::Registers& input, std::string_view reason) {
+        try {
+            runtime::agc_pixel_reserve<16>(*engine, input);
+            throw std::runtime_error("accepted invalid sixteen-word reservation");
+        } catch (const std::runtime_error& e) {
+            if (e.what() != reason) throw;
+        }
+        std::array<uint8_t, sizeof(words)> data{};
+        std::array<uint8_t, 8> cursor{};
+        engine->read(packet, data);
+        engine->read(dcb + 16, cursor);
+        if (data != std::bit_cast<decltype(data)>(words) || std::bit_cast<uint64_t>(cursor) != packet)
+            throw std::runtime_error("failed pixel reservation modified DCB");
+    };
+    for (auto field : {&cpu::Registers::rdx, &cpu::Registers::rcx, &cpu::Registers::rsi}) {
+        auto bad = args;
+        ++(bad.*field);
+        reject(bad, "unsupported_agc_sh_direct");
+    }
+    put(dcb + 24, end - 4);
+    reject(args, "unsupported_agc_command_capacity");
+    put(dcb + 24, end);
+    engine->protect_data(dcb, page, 4);
+    reject(args, "agc_cursor_unwritable");
+    engine->protect_data(dcb, page, 6);
     if (runtime::agc_pixel_reserve<16>(*engine, args) != packet)
         throw std::runtime_error("wrong sixteen-word packet address");
     words[0] = 0xc0107600;
