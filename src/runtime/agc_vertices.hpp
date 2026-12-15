@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu/submission.hpp"
+#include "runtime/agc_draw_auto.hpp"
 #include "services/direct_memory.hpp"
 
 #include <algorithm>
@@ -7,13 +8,14 @@
 #include <bit>
 
 namespace ps5::runtime {
-// One initial draw and optionally one streamed draw in a different slot.
+// One initial draw and up to two streamed draws in separate slots.
 // PS5S v1 cannot describe successive versions of a reused slot. Reject the
 // whole vertex stage on ambiguity, preserving earlier diagnostic stages.
 class AgcVertices {
     static constexpr uint64_t capacity = 4 * 1024 * 1024;
     static constexpr uint64_t slot = capacity - 3 * 4096 - 512;
     static constexpr uint64_t stream_slot = slot - 512, stream_mapping = 38 * 65536;
+    static constexpr uint64_t following_slot = stream_slot - 512;
     using Descriptors = std::array<uint8_t, 32>;
     using Records = std::array<uint8_t, 192>;
     bool seen{};
@@ -23,6 +25,10 @@ class AgcVertices {
     uint64_t stream_draw{}, stream{};
     Descriptors stream_descriptors{};
     std::array<uint8_t, 24 * 32> stream_records{};
+    uint64_t following_draw{}, following_entry{};
+    uint32_t following_index{};
+    Descriptors following_descriptors{};
+    std::array<uint8_t, 12 * 32> following_records{};
 
     static bool stream_readable(cpu::Engine& engine, const services::DirectMemory& memory,
                                 uint64_t data) {
@@ -61,25 +67,48 @@ public:
     }
 
     // valid_stream_views checks the whole mapping and the pair's capacity.
-    // Only the 24 records consumed by this packet belong in the capture.
+    // The following draw starts at record 24 in that same mapping. Its
+    // installed slot and UC entry come from the verified callback frame.
     void remember_stream(cpu::Engine& engine, const services::DirectMemory& memory, uint64_t base,
-                         uint64_t packet, uint64_t tail, uint64_t data, const Descriptors& staged) {
-        const bool eligible = command && command == base && !stream_draw;
+                         uint64_t packet, uint64_t tail, uint64_t data, const Descriptors& staged,
+                         DrawSource source = DrawSource::streamed, uint64_t entry = 0) {
+        const bool eligible = command && command == base && !following_draw;
         seen = true;
-        command = 0; // Never fall back to the first draw on a failed publication.
-        if (!eligible || tail != base + stream_slot || packet < draw + 12 || packet > tail - 12 ||
+        command = 0; // Never fall back to a prefix on a failed publication.
+        const bool following = source == DrawSource::following;
+        if (!eligible || (!following && source != DrawSource::streamed) ||
+            following != bool(stream_draw) || (following && data != stream) ||
+            tail != base + (following ? following_slot : stream_slot) ||
+            packet < (following ? stream_draw : draw) + 12 || packet > tail - 12 ||
             packet % 4 || !readable(engine, memory, base, vertices) ||
             !stream_readable(engine, memory, data)) return;
         const auto views = std::bit_cast<std::array<uint64_t, 4>>(staged);
         for (unsigned i : {0u, 2u})
             if (views[i] != ((32ull << 48) | (data + i * 8)) || uint32_t(views[i+1]) != 76800)
                 return;
-        if (engine.memory().read(tail, stream_descriptors) != cpu::CopyResult::ok ||
-            stream_descriptors != staged ||
-            engine.memory().read(data, stream_records) != cpu::CopyResult::ok) return;
+
+        auto& installed = following ? following_descriptors : stream_descriptors;
+        if (engine.memory().read(tail, installed) != cpu::CopyResult::ok || installed != staged) return;
+        if (following) {
+            // Retain the actual template index. Only the checked last pair
+            // of the restarted UC table authorizes the nonzero record base.
+            constexpr auto uc = capacity - 3 * 4096;
+            std::array<uint8_t, 8> bytes{};
+            if (entry < base + uc || entry > base + uc + 4088 || entry % 8 ||
+                engine.memory().read(entry, bytes) != cpu::CopyResult::ok) return;
+            const auto pair = std::bit_cast<std::array<uint32_t, 2>>(bytes);
+            if (!pair[0] || pair[1] != 24 ||
+                engine.memory().read(stream + stream_records.size(), following_records) != cpu::CopyResult::ok)
+                return;
+            following_index = pair[0];
+            following_entry = entry;
+            following_draw = packet;
+        } else {
+            if (engine.memory().read(data, stream_records) != cpu::CopyResult::ok) return;
+            stream_draw = packet;
+            stream = data;
+        }
         command = base;
-        stream_draw = packet;
-        stream = data;
     }
 
     // Called on the paused submission. A later downward allocation may
@@ -87,10 +116,11 @@ public:
     bool append(cpu::Engine& engine, const services::DirectMemory& memory,
                 gpu::SubmissionCapture& capture, uint64_t down, uint64_t top) const try {
         const auto& words = capture.commands.words;
-        const size_t draws = stream_draw ? 2 : 1;
+        const size_t draws = following_draw ? 3 : stream_draw ? 2 : 1;
+        const auto lowest = following_draw ? following_slot : stream_draw ? stream_slot : slot;
         if (!command || capture.origin != gpu::Origin::live || capture.commands.address != command ||
             top != command + capacity || down < command ||
-            down > command + (stream_draw ? stream_slot : slot) || down % 4 ||
+            down > command + lowest || down % 4 ||
             words.size() > (down - command) / 4 ||
             capture.resources.size() > gpu::max_submission_resources - draws * 2 ||
             (stream_draw && !stream_readable(engine, memory, stream)) ||
@@ -103,20 +133,38 @@ public:
             snapshots.push_back({r.address, r.bytes});
             ranges.push_back({r.address, r.bytes.size()});
         }
+        const uint64_t packets[]{draw, stream_draw, following_draw};
+        constexpr uint32_t counts[]{6, 24, 12};
         size_t found = 0;
+        bool matched_base = false;
         for (const auto& p : gpu::inspect({words, snapshots})) {
+            if (following_draw && found == 2 && p.opcode == 0x64) {
+                const auto n = p.pairs.size();
+                matched_base = words[p.offset] == 0xc0036400 && n >= 2 &&
+                    p.address == following_entry - (n - 2) * 4 &&
+                    p.pairs[n - 2] == following_index && p.pairs[n - 1] == 24;
+            }
             if (p.opcode != 0x2d) continue;
-            if (found == draws || command + p.offset * 4 != (found ? stream_draw : draw) ||
-                words[p.offset] != 0xc0012d00 || p.payload[0] != (found ? 24 : 6) ||
-                p.payload[1] != 2) return false;
+            if (found == draws || command + p.offset * 4 != packets[found] ||
+                words[p.offset] != 0xc0012d00 || p.payload[0] != counts[found] ||
+                p.payload[1] != 2 || (found == 2 && !matched_base)) return false;
             ++found;
         }
         if (found != draws) return false;
+        if (following_draw) {
+            std::array<uint8_t, 8> bytes{};
+            if (engine.memory().read(following_entry, bytes) != cpu::CopyResult::ok ||
+                std::bit_cast<uint64_t>(bytes) != ((24ull << 32) | following_index)) return false;
+        }
         ranges.push_back({command + slot, descriptors.size()});
         ranges.push_back({vertices, records.size()});
         if (stream_draw) {
             ranges.push_back({command + stream_slot, stream_descriptors.size()});
             ranges.push_back({stream, stream_records.size()});
+        }
+        if (following_draw) {
+            ranges.push_back({command + following_slot, following_descriptors.size()});
+            ranges.push_back({stream + stream_records.size(), following_records.size()});
         }
         auto extent = [](const gpu::WordBuffer& b) -> gpu::BufferRange {
             return {b.address, b.words.size() * 4};
@@ -132,6 +180,8 @@ public:
         if (!stage(command + slot, descriptors) || !stage(vertices, records)) return false;
         if (stream_draw && (!stage(command + stream_slot, stream_descriptors) ||
                             !stage(stream, stream_records))) return false;
+        if (following_draw && (!stage(command + following_slot, following_descriptors) ||
+                               !stage(stream + stream_records.size(), following_records))) return false;
         capture.resources.reserve(ranges.size());
         for (auto& r : pending) capture.resources.push_back(std::move(r));
         return true;
