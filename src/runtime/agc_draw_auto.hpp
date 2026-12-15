@@ -52,6 +52,26 @@ struct StaticDrawSync {
     RegisterSnapshot<6 * 8> shader{};
     RegisterSnapshot<4 * 8> config{};
 
+    // Global acquire advances the write cursor, but the draw still references
+    // its original indirect packets even after new lists become active.
+    uint64_t draw_end{};
+    RegisterList published_cx{}, published_sh{}, published_uc{};
+
+    void finish_flush(uint64_t end, const RegisterList& cx, const RegisterList& sh, const RegisterList& uc) {
+        draw_end = end;
+        published_cx = cx;
+        published_sh = sh;
+        published_uc = uc;
+    }
+
+    bool retained(cpu::Engine& engine, uint64_t base) const {
+        if (!intact(engine, base, draw_end, published_cx, published_sh, published_uc)) return false;
+        indirect::verify_list(engine, published_cx.packet, indirect::cx, published_cx.table, published_cx.count);
+        indirect::verify_list(engine, published_sh.packet, indirect::sh, published_sh.table, published_sh.count);
+        indirect::verify_list(engine, published_uc.packet, indirect::uc, published_uc.table, published_uc.count);
+        return true;
+    }
+
     // Freeze the active ranges while the checked draw is still paused.
     // Headers alone cannot detect edits to a value between two callbacks.
     bool pin(cpu::Engine& engine, uint64_t base, const RegisterList& cx,
