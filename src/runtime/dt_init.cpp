@@ -453,6 +453,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     Service compute_next = Service::sh_upload;
     uint32_t compute_records{};
     DispatchedSurface dispatched_surface{};
+    PixelCursor pixel_cursor{};
     uint64_t compute_parent{}, compute_cursor{};
     uint64_t previous_primitive{}, primitive_destination{}, sync_end{};
     uint64_t direct_packet{}, direct_outer{}, direct_sp{};
@@ -1755,6 +1756,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (surface_pass == &main.sampler_pass) {
                         if (!main.compute_lines.context.repeats_lines(main.repeated_lines.context,
                                                                      surface_pass->context)) return event;
+                        pixel_cursor = {sync_end, context.table};
                         pending_context = &main.compute_lines;
                     }
                     if (surface_pass == &main.restored_pass) pending_context = &main.following_pass;
@@ -1957,9 +1959,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!frame_step && !ps) {
                     direct_packet = agc_primitive_reserve(engine, args, sync_end);
                     sync_end = 0;
+                } else if (sixteen || (ps && !frame_step && pixel_cursor.end)) {
+                    direct_packet = pixel_cursor.reserve(engine, args, command_base, sixteen);
                 } else {
-                    direct_packet = sixteen ? agc_pixel_reserve<16>(engine, args) :
-                                    wide_pixel ? agc_pixel_reserve(engine, args) : agc_sh_direct(engine, args);
+                    direct_packet = wide_pixel ? agc_pixel_reserve(engine, args) : agc_sh_direct(engine, args);
                 }
                 if (track_restart) restart_end = direct_packet + (direct_words + 2) * 4;
                 direct_offset = uint32_t(args.rsi);
@@ -1976,6 +1979,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         !valid_pixel_frame(engine, direct_sp, call.length, direct_outer)) ||
                     !valid_command_buffer(engine, command_buffer, command_base, direct_packet + (direct_words + 2) * 4, true)))
                     throw std::runtime_error("invalid_pixel_payload");
+                if (!frame_step && direct_offset == 12 && pixel_cursor.end &&
+                    !pixel_cursor.owns_payload(engine, command_buffer, command_base, direct_packet, direct_words))
+                    throw std::runtime_error("changed_pixel_cursor");
                 if (!direct_packet || args.rsi != direct_packet || args.rdi != call.output ||
                     args.rbp != args.rsp + 72 || stack_word(engine, args.rsp + 8) != direct_packet)
                     throw std::runtime_error("invalid_payload_caller");

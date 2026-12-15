@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_queue.hpp"
+#include "runtime/agc_compute_guard.hpp"
 #include <cstring>
 
 namespace ps5::runtime {
@@ -37,6 +38,28 @@ inline uint64_t agc_pixel_reserve(cpu::Engine& engine, const cpu::Registers& arg
         throw std::runtime_error("unsupported_agc_sh_direct");
     return append_agc_packet<2, Count>(engine, args.rdi, std::array{0xc0007600u | (Count << 16), 12u});
 }
+
+// The register lists stay on the same page after the compute target.
+// Only successful direct writes advance the end pinned by global acquire.
+struct PixelCursor {
+    bool owns_payload(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t packet,
+                      uint32_t words) const {
+        const uint64_t bytes = (uint64_t(words) + 2) * 4;
+        return table && packet && end >= bytes && packet == end - bytes &&
+               valid_command_buffer(engine, dcb, base, end, true, table);
+    }
+
+    uint64_t end{}, table{};
+
+    uint64_t reserve(cpu::Engine& engine, const cpu::Registers& args, uint64_t base, bool sixteen) {
+        if (!end || !table || !valid_command_buffer(engine, args.rdi, base, end, false, table))
+            throw std::runtime_error("changed_pixel_cursor");
+        if (args.rsi != 12) throw std::runtime_error("unsupported_agc_sh_direct");
+        const auto packet = sixteen ? agc_pixel_reserve<16>(engine, args) : agc_sh_direct(engine, args);
+        end += (sixteen ? 18 : 14) * sizeof(uint32_t);
+        return packet;
+    }
+};
 
 // The non-null form snapshots eight guest words before changing the DCB.
 // Same WriteRegisterRange ABI as above, with no reserved payload.
