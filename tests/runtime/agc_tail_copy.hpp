@@ -210,6 +210,43 @@ inline void test_direct_tail_copy() {
     engine->read(copy.rdi, result);
     engine->read(base + outer.register_page(), saved);
     if (result != source || saved != page) throw std::runtime_error("outer clone changed CX page");
+
+    auto second = outer;
+    second.second = true;
+    if (second.register_table() != outer.register_table() + 71 * 8 ||
+        second.register_page() != outer.register_page() ||
+        second.source_slot() != outer.destination_slot() ||
+        second.destination_slot() != 0x3fa000)
+        throw std::runtime_error("second viewport allocation");
+    auto second_copy = [&] { return second.matches(*engine, copy, bias, dcb, base, cursor, owner, views); };
+    if (second_copy()) throw std::runtime_error("first viewport accepted on second allocation");
+    copy.rsi = copy.rdi;
+    copy.rdi -= 512;
+    put(dcb + 24, copy.rdi);
+    put(writer + 0xc0, 144ull << 32);
+    put(writer + 0xc8, 0x3f800000000004e0ull);
+    put(writer + 0x100, 144ull << 32);
+    put(writer + 0x108, (1ull << 32) | 1248);
+    if (!second_copy() || outer_copy()) throw std::runtime_error("second viewport clone");
+    for (auto address : {writer + 0xc0, writer + 0xc4, writer + 0xc8, writer + 0x100,
+                         writer + 0x104, writer + 0x108, writer + 0x10c, copy.rsi,
+                         copy.rsi + 31, dcb + 16, dcb + 24}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        put(address, uint8_t(byte[0] ^ 1));
+        if (second_copy()) throw std::runtime_error("stale second viewport copy");
+        engine->write(address, byte);
+    }
+    put(writer + 0x108, uint64_t{1104});
+    put(writer + 0xc8, uint64_t{1104});
+    if (second_copy()) throw std::runtime_error("earlier stream base accepted");
+    put(writer + 0x108, (1ull << 32) | 1248);
+    put(writer + 0xc8, uint64_t{1248});
+    if (!second_copy() || services::guest_memcpy(engine->memory(), copy.rdi, copy.rsi, 512) != copy.rdi)
+        throw std::runtime_error("second clone rejected");
+    engine->read(copy.rdi, result);
+    engine->read(base + second.register_page(), saved);
+    if (result != source || saved != page) throw std::runtime_error("second clone changed CX page");
 }
 
 inline void test_tail_copy() {

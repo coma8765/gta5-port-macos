@@ -259,4 +259,32 @@ inline void test_stream_views() {
     put(anchor + 0x50, (24ull << 32) | 0x24a);
     put(entry, (24ull << 32) | 0x24a);
     if (selected(true)) throw std::runtime_error("earlier vertex base reused");
+
+    outer.second = true;
+    if (selected(false)) throw std::runtime_error("second viewport used earlier descriptors");
+    outer_site.output -= 512;
+    put(dcb + 24, outer_site.output);
+    engine->write(outer_site.output, installed);
+    put(anchor + 0x80, 1248ull << 32);
+    put(anchor + 0x98, 1248);
+    put(anchor + 0xd8, (1ull << 32) | 1248);
+    constexpr auto second_pair = (1248ull << 32) | 0x24a;
+    put(anchor + 0x50, second_pair);
+    put(entry - 8, outer_pair ^ (1ull << 32));
+    if (selected(false)) throw std::runtime_error("changed preceding base before copy");
+    put(entry - 8, outer_pair);
+    if (!selected(false) || selected(true)) throw std::runtime_error("second base before publication");
+    put(entry, second_pair);
+    put(entry - 8, outer_pair ^ (1ull << 32));
+    if (selected(true)) throw std::runtime_error("changed preceding base before add");
+    put(entry - 8, outer_pair);
+    if (!selected(true)) throw std::runtime_error("second base publication");
+    put(anchor + 0xd8, 1248);
+    if (selected(true)) throw std::runtime_error("missing viewport iteration");
+    put(anchor + 0xd8, (1ull << 32) | 1248);
+    put(anchor + 0x98, 1104);
+    if (selected(true)) throw std::runtime_error("earlier saved vertex base");
+    put(anchor + 0x98, 1248);
+    put(entry, outer_pair);
+    if (selected(true)) throw std::runtime_error("earlier base register reused");
 }

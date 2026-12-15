@@ -217,7 +217,7 @@ struct MainCall {
     std::vector<PlatformCall> embedded_shaders{};
     uint64_t worker_lock_depth{};
     std::optional<std::array<SampleDecoder, 7>> decoder{};
-    PlatformCall viewport_restart{};
+    PlatformCall viewport_restart{}, outer_config_restart{};
     std::array<PlatformCall, 2> outer_viewport{}, outer_config{};
     std::vector<PlatformCall> outer_sync{};
     std::vector<PlatformCall> frame_calls{}, update_gains{}, update_upload{}, update_calls{};
