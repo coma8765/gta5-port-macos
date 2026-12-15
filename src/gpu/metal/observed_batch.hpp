@@ -63,10 +63,7 @@ class ObservedBatch {
                 ps5::gpu::SurfaceHistory& history) {
         using namespace ps5::gpu;
         if (draws.size() >= 128) throw Error{"batch_draw_limit", cmd.offset};
-        // The only cached attachment writes all four channels of MRT0.
-        // Require both CB_TARGET_MASK and CB_SHADER_MASK explicitly.
-        if (cmd.require(0xa08e) != 15 || cmd.require(0xa08f) != 15)
-            throw Error{"unsupported_color_mask", cmd.offset};
+        const Word write_mask = resolve_write_mask(cmd);
         const auto target = tiled_target(cmd);
         std::array<std::optional<TiledSurface>,3> sampled{};
         const auto image = registers<8>(cmd, 0x2c0c);
@@ -100,7 +97,7 @@ class ObservedBatch {
 
         draws.push_back({bind(sampled[0]), bind(target),
                          owned.vertex.words, owned.fragment.words, owned.packed, raster,
-                         route, inputs.viewport(), inputs.dimensions(), modulation});
+                         route, inputs.viewport(), inputs.dimensions(), modulation, write_mask});
     }
 
     static bool touches(const ps5::gpu::SurfaceDependencies& previous, Address address) {

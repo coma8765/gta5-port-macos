@@ -21,6 +21,12 @@ namespace {
 constexpr size_t max_images = 64, max_draws = 128, max_variants = 16;
 constexpr size_t budget = 128 * 1024 * 1024;
 
+// Validated attachment state is part of the pipeline, not the shader.
+constexpr unsigned attachment_count = 2 * blend_mode_count;
+unsigned attachment_index(const BatchDraw& draw) {
+    return 2 * static_cast<unsigned>(draw.raster.blend) + (draw.write_mask == 14);
+}
+
 int fail(const char* message, NSError* error = nil) {
     std::cerr << message << (error ? error.localizedDescription.UTF8String : "") << '\n';
     return 1;
@@ -52,6 +58,7 @@ std::string translate(const Key& key) {
 
 void validate_draw(const BatchDraw& d, const BatchImage& target, size_t i) {
     validate_raster(d.raster, target.width, target.height, i);
+    validate_write_mask(d.write_mask, i);
     if (d.vertex.size() != primitive_words ||
         d.fragment.size() != (d.route == PrimitiveRoute::interpolated ? masked_words : modulation_words))
         throw Error{"invalid_batch_shader", i};
@@ -192,7 +199,7 @@ struct BatchRenderer::Resources {
     FillRenderer fills;
     struct Variant {
         id<MTLLibrary> library;
-        id<MTLRenderPipelineState> pipelines[blend_mode_count]{};
+        id<MTLRenderPipelineState> pipelines[attachment_count]{};
     };
     std::map<Key, Variant> shaders;
     std::map<Address, id<MTLTexture>> textures;
@@ -229,7 +236,7 @@ struct BatchRenderer::Resources {
         // Copy only missing variants. No worker touches a published entry.
         struct Pending {
             Variant variant{};
-            bool requested[blend_mode_count]{};
+            bool requested[attachment_count]{};
             NSError* library_error = nil;
         };
         struct Program {
@@ -247,16 +254,16 @@ struct BatchRenderer::Resources {
         std::vector<Pipeline> states;
         for (size_t i = 0; i < draws.size(); ++i) {
             const auto& key = plan.keys[i];
-            const auto blend = static_cast<unsigned>(draws[i].raster.blend);
+            const auto index = attachment_index(draws[i]);
             const auto cached = shaders.find(key);
-            if (cached != shaders.end() && cached->second.pipelines[blend]) continue;
+            if (cached != shaders.end() && cached->second.pipelines[index]) continue;
             auto [it, first] = staged.try_emplace(key);
             auto& pending = it->second;
             if (first) {
                 if (cached == shaders.end()) programs.push_back({i, &pending, {}});
                 else pending.variant = cached->second;
             }
-            if (!std::exchange(pending.requested[blend], true))
+            if (!std::exchange(pending.requested[index], true))
                 states.push_back({i, &pending});
         }
 
@@ -302,14 +309,18 @@ struct BatchRenderer::Resources {
                 auto& job = states[i];
                 auto& variant = job.pending->variant;
                 if (!variant.library) return;
-                const auto blend = draws[job.draw].raster.blend;
+                const auto& draw = draws[job.draw];
                 auto desc = [MTLRenderPipelineDescriptor new];
                 desc.vertexFunction = [variant.library newFunctionWithName:@"triangle"];
                 desc.fragmentFunction = [variant.library newFunctionWithName:@"pixel_main"];
-                desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-                configure_blend(desc.colorAttachments[0], blend);
+                auto color = desc.colorAttachments[0];
+                color.pixelFormat = MTLPixelFormatRGBA8Unorm;
+                configure_blend(color, draw.raster.blend);
+                // Metal and CB_TARGET_MASK assign opposite bits to red.
+                if (draw.write_mask == 14)
+                    color.writeMask = MTLColorWriteMaskGreen | MTLColorWriteMaskBlue | MTLColorWriteMaskAlpha;
                 NSError* error = nil;
-                variant.pipelines[static_cast<unsigned>(blend)] =
+                variant.pipelines[attachment_index(draw)] =
                     [device newRenderPipelineStateWithDescriptor:desc error:&error];
                 job.error = error;
             }
@@ -318,8 +329,8 @@ struct BatchRenderer::Resources {
         // failures. Do not evict usable programs for an unsuccessful batch.
         for (const auto& job : states) {
             const auto& variant = job.pending->variant;
-            const auto blend = static_cast<unsigned>(draws[job.draw].raster.blend);
-            if (variant.pipelines[blend]) continue;
+            const auto index = attachment_index(draws[job.draw]);
+            if (variant.pipelines[index]) continue;
             std::cerr << "draw=" << job.draw << ' ';
             if (!variant.library) return fail("batch_compile ", job.pending->library_error);
             return fail("batch_pipeline ", job.error);
@@ -385,7 +396,7 @@ struct BatchRenderer::Resources {
         auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
         if (!encoder) return fail("batch_encoder");
         const auto& r = d.raster;
-        [encoder setRenderPipelineState:shaders.at(key).pipelines[static_cast<unsigned>(r.blend)]];
+        [encoder setRenderPipelineState:shaders.at(key).pipelines[attachment_index(d)]];
         [encoder setViewport:MTLViewport{r.x,r.y,r.width,r.height,0,1}];
         [encoder setScissorRect:MTLScissorRect{r.left,r.top,r.scissor_width,r.scissor_height}];
         [encoder setVertexBytes:d.vertices.data() length:d.vertices.size() atIndex:0];

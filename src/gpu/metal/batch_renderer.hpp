@@ -25,6 +25,7 @@ struct BatchDraw {
     std::array<float, 2> viewport;
     std::array<int32_t, 2> texture_dimensions;
     std::array<float, 3> modulation{}; // amplitude, angular frequency, phase
+    ps5::gpu::Word write_mask = 15; // guest CB_TARGET_MASK, MRT0 only
 };
 
 // One serial owner per renderer. Source spans are borrowed only during
