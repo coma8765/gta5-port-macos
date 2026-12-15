@@ -98,11 +98,25 @@ inline void test_nested_context() {
         --value;
     }
     auto unknown = next;
-    unknown.selector = 0x18;
+    unknown.selector = 0x19;
     if (unknown.config_owner(frame, direct, caller, dcb, word))
         throw std::runtime_error("unsupported UC selector accepted");
     saved[frame + 0x170] = 2ull << 32 | 0x242;
     if (config()) throw std::runtime_error("nested UC mode changed to lines");
+    auto sampled = next;
+    sampled.selector = 0x18;
+    sampled.state += 24;
+    saved[frame + 0x170] = 4ull << 32 | 0x242;
+    saved[surface.storage + 0xc50] = sampled.state;
+    saved[sp + 0xd4] = sampled.selector;
+    saved[sp + 0xa0] = sampled.state;
+    if (config() || !sampled.config_owner(frame, direct, caller, dcb, word))
+        throw std::runtime_error("wrong sampled UC selector");
+    saved[surface.storage + 0xc50] = next.state;
+    if (sampled.matches(sp, direct, dcb, word)) throw std::runtime_error("stale sampled state");
+    saved.erase(surface.storage + 0xc50);
+    saved[sp + 0xd4] = next.selector;
+    saved[sp + 0xa0] = next.state;
     saved.erase(frame + 0x170);
     saved.erase(frame + 0x1a8);
     saved.erase(frame + 0x200);
