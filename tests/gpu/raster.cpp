@@ -76,6 +76,12 @@ int main() try {
     for (Word reserved : {0x2000u, 0x4000u, 0x8000u})
         rejects(reduce(0x1e0, 0x25010504 | reserved).back(), "unsupported_blend");
     require(full.blend == BlendMode::max_alpha, "wrong alpha operation");
+    const auto additive = reduce(0x1e0, 0x61010104);
+    require(resolve_raster(additive.back(), 32, 16).blend == BlendMode::additive &&
+            resolve_raster(additive.front(), 32, 16).blend == BlendMode::source_over,
+            "wrong additive state transition");
+    for (Word changed : {0x61010105u, 0x61010504u, 0x61000104u, 0x61010100u})
+        rejects(reduce(0x1e0, changed).back(), "unsupported_blend");
     const auto off = resolve_raster(reduce(0x1e0, 0x21010101).back(), 32, 16);
     require(off.blend == BlendMode::disabled, "disabled blend factors activated blending");
     for (Word changed : {0x61610505u, 0x61410504u, 0x65610504u, 0x61600504u})
