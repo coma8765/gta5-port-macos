@@ -4,6 +4,8 @@
 #include "gpu/raster.hpp"
 #include "gpu/shader/primitive.hpp"
 
+#include <optional>
+
 // Each opaque, nonzero ID names one RGBA8Unorm texture for the entire
 // batch. Initialize once from rows or a uniform full overwrite. The caller
 // verifies the original allocation size and ownership before assigning IDs.
@@ -13,6 +15,8 @@ struct BatchImage {
     std::span<const uint8_t> bytes;
     ps5::gpu::Address fill = 0;
 };
+
+enum class BatchFragment { masked, modulated, interpolated, alpha_composite };
 
 struct BatchDraw {
     ps5::gpu::Address source, target;
@@ -26,6 +30,10 @@ struct BatchDraw {
     std::array<int32_t, 2> texture_dimensions;
     std::array<float, 3> modulation{}; // amplitude, angular frequency, phase
     ps5::gpu::Word write_mask = 15; // guest CB_TARGET_MASK, MRT0 only
+    // Absent only for legacy masked and modulation draws. Alpha reads
+    // descriptors at s0, s8, s16 through source and these two extra IDs.
+    std::optional<BatchFragment> profile{};
+    std::array<ps5::gpu::Address, 2> extra_sources{};
 };
 
 // One serial owner per renderer. Source spans are borrowed only during
