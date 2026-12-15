@@ -46,6 +46,18 @@ struct SurfaceUpload {
         return true;
     }
 
+    // A later surface may append to the same page. Its sync starts at
+    // a new cursor, but must not replace any previously committed pairs.
+    bool retained(cpu::Engine& engine, uint64_t current_table, uint64_t current_tail,
+                  uint64_t count) const {
+        if (!published || table != current_table || descriptor_tail != current_tail ||
+            !current_tail || current_tail > table || count > 512 || count < prefix + 16 ||
+            prefix > 512 - 16 || table > UINT64_MAX - 4096) return false;
+        Pairs bytes{};
+        return engine.memory().read(table + prefix * 8, bytes) == cpu::CopyResult::ok &&
+               bytes == *published;
+    }
+
     bool matches(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t current_table,
                  uint64_t count, bool committed, const auto& cursor) const {
         if (!end || !table || table != current_table || prefix > 512 - 16 ||
