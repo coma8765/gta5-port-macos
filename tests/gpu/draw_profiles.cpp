@@ -4,7 +4,9 @@
 #include "filter_submission.hpp"
 #include "procedural_submission.hpp"
 
+#include <cmath>
 #include <iostream>
+#include <numbers>
 #include <string_view>
 
 using namespace ps5::gpu;
@@ -93,7 +95,43 @@ int main(int argc, char** argv) {
             }
         }
     } else if (mode == "bad_parameters") std::ranges::fill(bytes(0x16000), 0);
-    else if (mode == "replay" || mode == "second_mask" || mode == "second_shader") {
+    else if (mode.starts_with("mod_")) {
+        auto scalar = [&](Address base, size_t offset, float value) {
+            auto& data = bytes(base);
+            if (offset + sizeof(value) > data.size()) throw std::runtime_error("fixture scalar");
+            std::memcpy(data.data()+offset, &value, sizeof(value));
+        };
+        auto drop = [&](Address base) {
+            std::erase_if(c.resources, [&](const auto& r){ return r.address == base; });
+        };
+        if (mode == "mod_nan") scalar(0x16000, 0, NAN);
+        else if (mode == "mod_tiny") scalar(0x16000, 0, 0x1p-121f);
+        else if (mode == "mod_huge") scalar(0x16000, 0, 0x1p121f);
+        else if (mode == "mod_frequency") scalar(0x16000, 4, INFINITY);
+        else if (mode == "mod_phase") scalar(0x15570, 0, NAN);
+        else if (mode == "mod_no_vertices") {
+            drop(0x1000000);
+            drop(0x15570);
+            scalar(0x16000, 0, -1);
+        } else if (mode == "mod_no_dimensions") {
+            drop(0x14000);
+            drop(0x16000);
+            scalar(0x15570, 0, -2000);
+        } else if (mode == "mod_uv") scalar(0x1000000, 5*32+12, -16.5f*180);
+        else if (mode == "mod_edge" || mode == "mod_angle") {
+            // Only the last active record reaches |V|=1/4. A 20-byte
+            // stride would miss it. Ignore the nonfinite padding lane.
+            for (size_t i = 0; i < 6; ++i) {
+                scalar(0x1000000, i*32+12, i == 5 ? -45 : 0);
+                scalar(0x1000000, i*32+20, NAN);
+            }
+            scalar(0x16000, 4, -6000);
+            // Consecutive binary32 phases straddle 512*pi - 1500.
+            constexpr float edge = float(512*std::numbers::pi - 1500);
+            static_assert(edge < 512*std::numbers::pi - 1500);
+            scalar(0x15570, 0, mode == "mod_edge" ? -edge : std::nextafter(-edge, -INFINITY));
+        } else return 1;
+    } else if (mode == "replay" || mode == "second_mask" || mode == "second_shader") {
         c.queue_id = 17;
         c.sequence = 93;
         if (mode == "second_mask") set(0x34000, 0x8f, 14);

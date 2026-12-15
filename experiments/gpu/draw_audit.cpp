@@ -2,6 +2,7 @@
 #include "gpu/draw_requirements.hpp"
 #include "gpu/draw_surfaces.hpp"
 #include "gpu/raster.hpp"
+#include "gpu/shader/modulation_inputs.hpp"
 #include "gpu/surface_history.hpp"
 
 #include <bit>
@@ -183,29 +184,50 @@ class Audit {
         // be interpreted as descriptors or pointers into captured memory.
         if (vertex && profile) {
             auto primitive = [&] { return PrimitiveViews(draw, memory); };
-            check("vertices", [&] { primitive().vertices(); });
-            check("selectors", [&] { primitive().selectors(); });
-            check("viewport", [&] { primitive().viewport(); });
-            check("dimensions", [&] { primitive().dimensions(); });
+            std::optional<BufferView> vertices;
+            std::optional<std::array<float,2>> viewport;
+            std::optional<std::array<int32_t,2>> dimensions;
+            bool selectors = false;
+            check("vertices", [&] { vertices = primitive().vertices(); });
+            check("selectors", [&] { primitive().selectors(); selectors = true; });
+            check("viewport", [&] { viewport = primitive().viewport(); });
+            check("dimensions", [&] { dimensions = primitive().dimensions(); });
             if (fragment_resource::uses_parameters(*profile)) {
+                std::optional<float> frequency, phase;
                 check("parameters", [&] {
-                    const auto pair = parameter_buffer(draw).load<2>(0, memory);
-                    if (*profile == Profile::procedural)
-                        for (auto word : pair) ProceduralProgram::validate_divisor(std::bit_cast<float>(word));
-                    if (*profile == Profile::color)
-                        for (auto word : pair) ColorProgram::validate_scale(std::bit_cast<float>(word));
+                    const auto pair = std::bit_cast<std::array<float,2>>(parameter_buffer(draw).load<2>(0, memory));
+                    if (*profile == Profile::procedural) {
+                        for (float value : pair) ProceduralProgram::validate_divisor(value);
+                    } else if (*profile == Profile::color) {
+                        for (float value : pair) ColorProgram::validate_scale(value);
+                    } else {
+                        modulation_inputs::validate_pair(pair, draw.offset);
+                        frequency = pair[1];
+                    }
                 });
                 check("phase", [&] {
-                    const auto phase = phase_buffer(draw).load<1>(0x570, memory);
-                    if (*profile == Profile::procedural)
-                        ProceduralProgram::validate_phase(std::bit_cast<float>(phase[0]));
-                    if (*profile == Profile::color)
-                        ColorProgram::validate_phase(std::bit_cast<float>(phase[0]), 0);
+                    const float value = std::bit_cast<float>(phase_buffer(draw).load<1>(0x570, memory)[0]);
+                    if (*profile == Profile::procedural) {
+                        ProceduralProgram::validate_phase(value);
+                    } else if (*profile == Profile::color) {
+                        ColorProgram::validate_phase(value, 0);
+                    } else {
+                        modulation_inputs::validate_phase(value, draw.offset);
+                        phase = value;
+                    }
                 });
                 if (*profile == Profile::color) check("color", [&] {
                     const auto rgba = phase_buffer(draw).load<4>(ColorProgram::color_offset, memory);
                     ColorProgram::validate_color(std::bit_cast<std::array<float,4>>(rgba), 0);
                 });
+                // Only PARAM1 is accepted for registered modulation in PS5S.
+                if (frequency && phase && vertices && selectors && viewport && dimensions) {
+                    check("modulation", [&] {
+                        const auto bounds = vertex_bounds(vertices->bytes, vertices->stride, *viewport,
+                            *dimensions, PrimitiveRoute::modulation_param1, CoordinateUse::modulated, draw.offset);
+                        modulation_inputs::validate_angle(*frequency, *phase, bounds.max_v, draw.offset);
+                    });
+                }
             } else if (fragment_resource::is_filter(*profile)) {
                 check("filter_step", [&] {
                     const auto step = phase_buffer(draw).load<1>(FilterProgram::step().byte_offset, memory);

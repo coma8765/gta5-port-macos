@@ -71,3 +71,12 @@ for options, passes, verified in (((), "1", "false"), (("--verify",), "2", "true
     assert dict(field.split("=", 1) for field in fields) == dict(
         draws="3", images="4", bytes=str(len(expected)), presented="false",
         passes=passes, verified=verified, origin="generated", queue="17", sequence="93")
+
+for mode in ("mod_nan", "mod_tiny", "mod_huge", "mod_frequency", "mod_phase", "mod_angle", "mod_uv"):
+    error = reject(fixture(mode), "--verify")
+    assert error["reason"] == ("invalid_modulation_uv" if mode == "mod_uv"
+                               else "invalid_modulation_parameters"), (mode, error)
+    assert error["draw_index_zero_based"] == "0" and error["packet_word_offset"] == "192"
+
+edge = replay(fixture("mod_edge"), "--verify")
+assert edge.returncode == 0 and edge.stdout == expected, edge.stderr
