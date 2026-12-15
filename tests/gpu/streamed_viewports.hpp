@@ -7,7 +7,7 @@
 namespace streamed_viewports {
 using namespace ps5::gpu;
 using Words = std::vector<Word>;
-constexpr Word width = 1280, height = 540;
+constexpr Word width = 1280, height = 720;
 constexpr Address stream = 0x2000000;
 
 inline Resource& resource(SubmissionCapture& capture, Address address) {
@@ -77,8 +77,8 @@ inline SubmissionCapture fixture(bool warm = false) {
         words.at(last+23) != 0xc0031500 || words.at(words.size()-3) != 0xc0012d00)
         throw std::runtime_error("unexpected generated draw layout");
     std::fill_n(words.begin()+first+19, 4, 0xffffffff);
-    // Resize the blue final clear to ten by five 128x128 padded tiles.
-    words[last+17] = words[last+24] = 10 * 5 * 65536 / 16;
+    // Resize the blue final clear to ten by six 128x128 padded tiles.
+    words[last+17] = words[last+24] = 10 * 6 * 65536 / 16;
     words.resize(words.size()-3);
     table(c, 0xc0039f00, 0x40000, {0x3b0, ((width-1) << 14) | (height-1)});
 

@@ -18,7 +18,7 @@ Pixel expected(Word x, Word y, bool warm, bool rebound) {
     if (x >= 312 && x < 320 && y >= 172 && y < 180) return {255,0,0,255};
     Word tile = (y/180)*4 + x/320;
     if (rebound && (tile == 3 || tile == 8)) tile = 11 - tile;
-    if (tile == 11) return {0,0,255,255};
+    if (tile >= 11) return {0,0,255,255};
     return {uint8_t(16+tile), uint8_t(32 + (y%180)/60*8 + (x%320)/40),
             uint8_t(warm ? 192 : 64), 255};
 }
