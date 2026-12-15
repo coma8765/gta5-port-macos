@@ -251,7 +251,7 @@ inline void test_agc_vertices() {
     engine->write(start, following);
     engine->write(third_tail, views);
     engine->write(scratch + 24, std::bit_cast<std::array<uint8_t, 8>>(third_tail));
-    const auto offset = std::bit_cast<std::array<uint8_t, 8>>(std::array<Word, 2>{0x18a, 24});
+    const auto offset = std::bit_cast<std::array<uint8_t, 8>>(std::array<Word, 2>{0x24a, 24});
     engine->write(entry, offset);
     const auto restart = runtime::append_agc_packet(*engine, scratch,
         std::array{0xc0036400u, Word(entry), Word(entry >> 32), 0x80000000u, 1u});
