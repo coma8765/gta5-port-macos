@@ -1,8 +1,10 @@
 #import "guest_input.h"
+#import "controller.h"
 
 @implementation PS5GuestInputView {
     std::shared_ptr<ps5::macos::GuestKeyboard> _keyboard;
     id _releaseMonitor;
+    PS5ControllerInput *_controller;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -40,17 +42,48 @@
 }
 
 - (void)clearKeys:(NSNotification *)notification {
+    _controller = nil;
     _keyboard->reset();
+}
+
+- (void)refreshController:(NSNotification *)notification {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self refreshController:nil]; });
+        return;
+    }
+    if (!NSApp.active || !self.window.isKeyWindow || self.window.firstResponder != self ||
+        self.isHiddenOrHasHiddenAncestor) {
+        _controller = nil;
+        return;
+    }
+    if (!_controller) _controller = [[PS5ControllerInput alloc] initWithKeyboard:_keyboard];
+    [_controller selectFrom:GCController.controllers];
+}
+
+- (BOOL)becomeFirstResponder {
+    if (![super becomeFirstResponder]) return NO;
+    // AppKit has not necessarily installed the new responder until return.
+    dispatch_async(dispatch_get_main_queue(), ^{ [self refreshController:nil]; });
+    return YES;
+}
+
+- (void)viewDidUnhide {
+    [super viewDidUnhide];
+    [self refreshController:nil];
 }
 
 - (void)viewWillMoveToWindow:(NSWindow *)window {
     auto center = NSNotificationCenter.defaultCenter;
     [self stopMonitoringReleases];
     if (self.window) {
+        [center removeObserver:self name:GCControllerDidConnectNotification object:nil];
+        [center removeObserver:self name:GCControllerDidDisconnectNotification object:nil];
+        [center removeObserver:self name:NSApplicationDidBecomeActiveNotification object:nil];
+        [center removeObserver:self name:NSWindowDidBecomeKeyNotification object:self.window];
         [center removeObserver:self name:NSApplicationDidResignActiveNotification object:nil];
         [center removeObserver:self name:NSWindowDidResignKeyNotification object:self.window];
         [center removeObserver:self name:NSWindowWillCloseNotification object:self.window];
-        _keyboard->reset();
+        [self clearKeys:nil];
     }
     [super viewWillMoveToWindow:window];
     if (window) {
@@ -66,6 +99,12 @@
                     view->_keyboard->key(event.keyCode, false);
                 return event;
             }];
+        for (NSNotificationName name in @[GCControllerDidConnectNotification,
+                                          GCControllerDidDisconnectNotification,
+                                          NSApplicationDidBecomeActiveNotification])
+            [center addObserver:self selector:@selector(refreshController:) name:name object:nil];
+        [center addObserver:self selector:@selector(refreshController:)
+                       name:NSWindowDidBecomeKeyNotification object:window];
         [center addObserver:self selector:@selector(clearKeys:)
                        name:NSApplicationDidResignActiveNotification object:nil];
         [center addObserver:self selector:@selector(clearKeys:)
@@ -77,12 +116,12 @@
 
 - (void)viewDidHide {
     [super viewDidHide];
-    _keyboard->reset();
+    [self clearKeys:nil];
 }
 
 - (BOOL)resignFirstResponder {
     if (![super resignFirstResponder]) return NO;
-    _keyboard->reset();
+    [self clearKeys:nil];
     return YES;
 }
 

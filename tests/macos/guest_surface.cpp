@@ -27,7 +27,7 @@ static void input_to_surface(cpu::Engine& engine) {
     PadChannel channel;
     uint64_t timestamp = 0;
     PadChannel::Cursor consumed;
-    keyboard.observe([&](auto sample, bool reset) { channel.publish(sample, reset); });
+    keyboard.observe([&](auto sample, bool reset, bool motion) { channel.publish(sample, reset, motion); });
     pad.bind([&] { return channel.sample(consumed, ++timestamp); });
     auto step = [&](uint8_t green) {
         if (pad.read(engine.memory(), handle, input, 1) != 1)

@@ -31,14 +31,24 @@ class PadChannel {
     std::array<Slot, history + 2> slots_{};
     // High 56 bits count events, low 8 count retained edges since reset.
     std::atomic<uint64_t> published_{};
+    bool motion_{}; // writer only
 
 public:
-    void publish(Input state, bool reset) {
+    void publish(Input state, bool reset, bool motion = false) {
         auto previous = published_.load();
+        const Axes axes{state.left_x, state.left_y, state.right_x, state.right_y, state.l2, state.r2};
+        // Consecutive stick/trigger updates share one slot. Only its
+        // atomic axes change, so no button edge or keyboard tap is lost.
+        auto& last = slots_[(previous >> 8) % slots_.size()];
+        if (!reset && motion && motion_ && last.buttons.load() == state.buttons) {
+            last.axes.store(axes);
+            return;
+        }
+        motion_ = motion && !reset;
         auto sequence = (previous >> 8) + 1;
         auto& slot = slots_[sequence % slots_.size()];
         slot.buttons.store(state.buttons);
-        slot.axes.store({state.left_x, state.left_y, state.right_x, state.right_y, state.l2, state.r2});
+        slot.axes.store(axes);
         auto retained = reset ? 0u : std::min(history + 1, unsigned(previous & 255) + 1);
         published_.store(sequence << 8 | retained);
     }
