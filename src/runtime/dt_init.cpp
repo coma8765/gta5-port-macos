@@ -469,7 +469,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     enum class SampleStep { inactive, sync, writer, copy };
     auto nested_sample = SampleStep::inactive;
     bool direct_flush{};
-    bool direct_restart{};
+    const NestedSurface* restarting{};
     SurfaceUpload restarted_target{};
     const NestedSurface* nested_target = &main.nested_surface;
     uint64_t compute_parent{}, compute_cursor{};
@@ -516,6 +516,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     size_t prim_index{};
     uint64_t prim_pair{};
     auto nested_profile = [&]() -> const NestedContext& {
+        if (nested_target == &main.sampled_surface) return main.sampled_context;
         return nested_target == &main.direct_surface ? main.direct_context : main.nested_context;
     };
     auto topology_group = [&](uint64_t sp) -> const std::vector<PlatformCall>* {
@@ -1072,7 +1073,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (call.service != Service::cx_indirect) return event;
                     restart_end = pixel_cursor.end;
                     direct_flush = false;
-                    direct_restart = true;
+                    restarting = &main.direct_surface;
                 } else {
                     pending_context = main.after_pixel(&main.next_state);
                     if (!pending_context) return event;
@@ -1097,8 +1098,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         }
         if (interpolants.end && call.service != (direct_packet ? Service::payload : Service::pixel_direct))
             return event;
+        if (restarting == &main.sampled_surface &&
+            !main.sampled_owner(nested_target == restarting ? &main.direct_surface : nested_target, [&](uint64_t a) { return stack_word(engine, a); })) return event;
         if (restarted_target.published) {
-            if (nested_target == &main.direct_surface) {
+            if (nested_target == restarting) {
                 // The guest runs between the global acquire and the state
                 // copy. Keep the viewport snapshot until that pair commits.
                 if (main.context_pairs.empty() || call.rsp != main.nested_context.sp ||
@@ -1110,7 +1113,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                           context.count, true, surface_cursor)) return event;
             indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
         }
-        if (direct_restart && !context.drawn && (call.output != 16 ||
+        if (restarting && context.drawn && call.service != Service::cx_indirect) return event;
+        if (restarting && !restarted_target.published && !context.drawn && (call.output != 16 ||
             call.service != (context.pending ? Service::cx_add : Service::cx_copy))) return event;
         if (pending_context && (call.service != Service::cx_copy || call.output != 1 ||
             main.context_pairs.empty() || call.length != main.context_pairs.front().wrapper))
@@ -1218,7 +1222,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
-            if (nested_sample == SampleStep::copy) nested_sample = SampleStep::inactive;
+            if (nested_sample == SampleStep::copy) {
+                nested_sample = SampleStep::inactive;
+                restarting = &main.sampled_surface;
+            }
             if (views_cursor) {
                 stream_cursor = views_cursor;
                 drawn_vertices.reset();
@@ -1956,7 +1963,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     restart_end = pixel_cursor.end = sync_end;
                 }
                 if (restarted_target.published) {
-                    nested_target = &main.direct_surface;
+                    nested_target = restarting;
                     restart_end = sync_end;
                     restarted_target.end = sync_end;
                 }
@@ -2359,12 +2366,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         command_base + DirectTail::slot - (relocate ? 4096 : 0)))
                     throw std::runtime_error("invalid_interpolant_split");
                 pixel_bind.select(engine.memory(), shaders, rebind.pixel_source(main.rebind_calls));
-            } else if (direct_restart && restart) {
+            } else if (restarting && restart) {
                 auto word = [&](uint64_t a) { return stack_word(engine, a); };
                 if (!update_active || next_pass || surface_pass || call.service != Service::cx_indirect ||
                     !call.callers || call.output != command_buffer || !call.callers->matches(event.exit.state, word) ||
-                    call.rsp != main.direct_surface.sp || !context.drawn ||
-                    !valid_surface_frame(call.rsp, command_buffer, 0, main.direct_surface, word) ||
+                    call.rsp != restarting->sp || !context.drawn ||
+                    !valid_command_buffer(engine, command_buffer, command_base, restart_end, false, pixel_cursor.table) ||
+                    !valid_surface_frame(call.rsp, command_buffer, 0, *restarting, word) ||
                     !valid_viewport_source<16>(engine, main.surface_template, call.rsp + 72))
                     throw std::runtime_error("invalid_direct_restart");
             } else if (split) {
@@ -2377,25 +2385,25 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                          surface_pass->target, surface_pass->slot) ||
                     !valid_viewport_source<16>(engine, main.surface_template, call.rsp + 72))
                     throw std::runtime_error("invalid_surface_split_caller");
-            } else if (restart_config && nested_target == &main.direct_surface) {
+            } else if (restart_config && nested_target != &main.nested_surface) {
                 if (!nested_payload.consume(restart_end, pixel_cursor.end))
                     throw std::runtime_error("missing_nested_payload");
                 auto word = [&](uint64_t a) { return stack_word(engine, a); };
                 if (!update_active || surface_pass || next_pass || !config.drawn ||
                     !call.callers || !call.callers->matches(event.exit.state, word) || call.output != command_buffer ||
-                    !main.direct_context.config_owner(call.rsp, *nested_target, main.context_return, command_buffer, word) ||
+                    !nested_profile().config_owner(call.rsp, *nested_target, main.context_return, command_buffer, word) ||
                     !valid_command_buffer(engine, command_buffer, command_base, restart_end, false, pixel_cursor.table) ||
-                    !valid_uc_pair(engine, main.uc_template, main.direct_context.state + 16, call.rsp + 0x170,
+                    !valid_uc_pair(engine, main.uc_template, nested_profile().state + 16, call.rsp + 0x170,
                                    event.exit.state.rsi, false))
                     throw std::runtime_error("invalid_nested_uc_restart");
-            } else if (restart_shader && nested_target == &main.direct_surface) {
+            } else if (restart_shader && nested_target != &main.nested_surface) {
                 if (!update_active || surface_pass || next_pass || !shader_list.drawn ||
                     call.rsp > UINT64_MAX - 0x110 ||
-                    !main.direct_context.matches(call.rsp + 0x110, *nested_target, command_buffer,
+                    !nested_profile().matches(call.rsp + 0x110, *nested_target, command_buffer,
                         [&](uint64_t a) { return stack_word(engine, a); }) ||
                     stack_word(engine, call.rsp + 0x1d0) != main.context_return ||
                     !valid_command_buffer(engine, command_buffer, command_base, restart_end, false,
-                                          command_base + DirectTail::slot))
+                                          pixel_cursor.table))
                     throw std::runtime_error("invalid_nested_shader_restart");
                 pixel_bind.select(engine.memory(), shaders, rebind.pixel_source(main.rebind_calls));
             } else if (restart) {
@@ -2445,9 +2453,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                              main.nested_surface, command_buffer, command_base, *staged_vertices))
                         throw std::runtime_error("invalid_vertex_configuration");
                 } else if (config_pair) {
-                    if (nested_target == &main.direct_surface && !main.nested_prim.empty() &&
+                    if (nested_target != &main.nested_surface && !main.nested_prim.empty() &&
                         sp == main.nested_prim.front().rsp &&
-                        (!main.direct_context.config_owner(sp, *nested_target, main.context_return, command_buffer,
+                        (!nested_profile().config_owner(sp, *nested_target, main.context_return, command_buffer,
                             [&](uint64_t a) { return stack_word(engine, a); }) ||
                          !valid_command_buffer(engine, command_buffer, command_base, restart_end, false,
                                                pixel_cursor.table)))
@@ -2518,13 +2526,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                          !valid_command_buffer(engine, command_buffer, command_base, restart_end,
                                                false, context.table)))
                         throw std::runtime_error("changed_surface_allocation");
-                    if (direct_restart && (surface_pass || sp != main.direct_surface.sp || context.count ||
+                    if (restarting && (surface_pass || sp != restarting->sp || context.count ||
                         context.packet + sizeof(indirect::Packet) != restart_end ||
                         !valid_command_buffer(engine, command_buffer, command_base, restart_end,
-                                              false, command_base + DirectTail::slot)))
+                                              false, pixel_cursor.table)))
                         throw std::runtime_error("invalid_direct_target");
                     if (!valid_surface_frame(sp, command_buffer, surface_pass ? surface_pass->surface_return : 0,
-                                             direct_restart ? main.direct_surface : main.nested_surface,
+                                             restarting ? *restarting : main.nested_surface,
                                              [&](uint64_t a) { return stack_word(engine, a); },
                                              active_context() ? main.nested_surface.storage : 0,
                                              surface_pass ? surface_pass->target : 0,
@@ -2618,12 +2626,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     ? uc_pair.add(engine, args, call.source, stack_word(engine, call.source))
                     : (cx ? agc_cx_add : uc ? agc_uc_add : agc_sh_add)(engine, args);
                 count += pending;
-                if (restarted_target.published && context_pair) restarted_target = {};
-                if (direct_restart && call.service == Service::cx_add) {
+                if (restarted_target.published && context_pair) {
+                    restarted_target = {};
+                    restarting = nullptr;
+                } else if (restarting && call.service == Service::cx_add) {
                     restarted_target = {restart_end, context.table, 0};
-                    restarted_target.descriptor_tail = command_base + DirectTail::slot;
+                    restarted_target.descriptor_tail = pixel_cursor.table;
                     publication = &restarted_target;
-                    direct_restart = false;
                 }
                 if (publication && !publication->commit(engine, table, count))
                     throw std::runtime_error("invalid_surface_commit");

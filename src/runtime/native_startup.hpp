@@ -140,8 +140,24 @@ struct MainCall {
 
     std::array<SamplerRestore, 3> direct_samplers{};
     uint64_t direct_sample_return{};
-    NestedSurface direct_surface{};
-    NestedContext direct_context{};
+    NestedSurface direct_surface{}, sampled_surface{};
+    NestedContext direct_context{}, sampled_context{};
+
+    // Only the caller after draw five restores the earlier pixel target.
+    // The two nested sites share the inner helper and storage object.
+    bool sampled_owner(const NestedSurface* previous, auto word) const {
+        const auto& next = sampled_surface;
+        const auto& prior = direct_surface;
+        return previous == &prior && prior.sp && prior.sp == next.sp &&
+               prior.storage && prior.storage == next.storage &&
+               prior.resume && prior.resume == next.resume &&
+               prior.parent_resume && next.parent_resume && prior.parent_resume != next.parent_resume &&
+               next.parent_resume != nested_surface.parent_resume &&
+               prior.target && next.target && next.target != prior.target &&
+               next.target == next_state.target && next_state.slot == 0x6e8 &&
+               next.storage <= UINT64_MAX - next_state.slot - 7 &&
+               word(next.storage + next_state.slot) == next.target;
+    }
 
     // The fourth draw samples the last pixel target after a compute
     // dispatch. Its caller no longer keeps the earlier state in +0xe0.

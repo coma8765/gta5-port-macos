@@ -492,7 +492,50 @@ inline void test_sampler_restore() {
     if (valid(site, lines)) throw std::runtime_error("substituted sampler target accepted");
 }
 
+inline void test_sampled_owner() {
+    using namespace ps5::runtime;
+    MainCall main{};
+    constexpr uint64_t owner = 0x180000, slot = owner + 0x6e8, original = 0x400000;
+    main.next_state.slot = 0x6e8;
+    main.next_state.target = original;
+    main.direct_surface = {0x100008, 0x200010, 0x200020, 0x300000, owner};
+    main.sampled_surface = {0x100008, 0x200010, 0x200030, original, owner};
+    main.nested_surface.parent_resume = 0x200040;
+    uint64_t live_target = original;
+    auto word = [&](uint64_t a) { return a == slot ? live_target : uint64_t{}; };
+    auto valid = [&] { return main.sampled_owner(&main.direct_surface, word); };
+    if (!valid()) throw std::runtime_error("sampled owner missing at acquire");
+    live_target += 8;
+    if (valid()) throw std::runtime_error("changed target before CX copy");
+    live_target = original;
+    if (!valid()) throw std::runtime_error("sampled owner missing at copy");
+    live_target += 8;
+    if (valid()) throw std::runtime_error("changed target before CX add");
+    live_target = original;
+    auto copy = main.direct_surface;
+    if (!valid() || main.sampled_owner(&copy, word) || main.sampled_owner(nullptr, word) ||
+        main.sampled_owner(&main.sampled_surface, word) || main.sampled_owner(&main.nested_surface, word))
+        throw std::runtime_error("wrong sampled target predecessor");
+    auto& next = main.sampled_surface;
+    for (auto field : {&next.sp, &next.resume, &next.storage, &next.target, &main.next_state.target,
+                       &main.next_state.slot, &main.direct_surface.storage, &main.direct_surface.sp}) {
+        ++*field;
+        if (valid()) throw std::runtime_error("changed sampled target profile");
+        --*field;
+    }
+    for (auto resume : {main.nested_surface.parent_resume, main.direct_surface.parent_resume, uint64_t{0}}) {
+        next.parent_resume = resume;
+        if (valid()) throw std::runtime_error("stale sampled target caller");
+    }
+    next.parent_resume = 0x200030;
+    next.storage = main.direct_surface.storage = UINT64_MAX - 0x6e8;
+    if (main.sampled_owner(&main.direct_surface, [](uint64_t) -> uint64_t {
+            throw std::runtime_error("wrapped sampled target slot");
+        })) throw std::runtime_error("unbounded sampled target owner");
+}
+
 inline void test_direct_sample() {
+    test_sampled_owner();
     using namespace ps5::runtime;
     MainCall main{};
     constexpr uint64_t sp = 0x100000, dcb = 0x300000, owner = 0x400000, target = 0x500000;
