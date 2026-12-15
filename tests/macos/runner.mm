@@ -1,7 +1,7 @@
 #import "Runner.h"
 #import "GeneratedReport.h"
 #include "StartupModes.hpp"
-#include "macos/pad_channel.hpp"
+#include "macos/runtime_channel.hpp"
 #include <fcntl.h>
 #include <thread>
 #include <spawn.h>
@@ -43,6 +43,21 @@ static bool awaitMarker(int fd, char expected) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && std::string_view(argv[2]) == "--runtime-stdin") {
+        using namespace std::chrono;
+        auto channel = ps5::macos::map_runtime(STDIN_FILENO, false);
+        if (!channel || channel->submitted()) return 1;
+        ps5::macos::PadChannel::Cursor cursor;
+        auto end = steady_clock::now() + seconds(2);
+        while (channel->pad.sample(cursor, 1).buttons != 0x4000) {
+            if (steady_clock::now() >= end) return 1;
+            std::this_thread::yield();
+        }
+        if (!channel->publish({ps5::gpu::Origin::generated, 1, 1, 0x4000, {0x100, {42}}},
+                              {0x2000, 0x3000})) return 1;
+        puts(R"({"runtime":"pass"})");
+        return 0;
+    }
     if (argc == 4 && std::string_view(argv[1]) == "held" && std::string_view(argv[3]) == "--pad-stdin") {
         auto sample = ps5::macos::pad_source(STDIN_FILENO);
         if (!sample) return 1;
@@ -308,6 +323,41 @@ int main(int argc, char **argv) {
 
         auto keyboard = std::make_shared<ps5::macos::GuestKeyboard>();
         if (runner.paused || [runner pause] || [runner resume]) return 1;
+        using Channel = ps5::macos::RuntimeChannel;
+        __block std::shared_ptr<Channel> runtime;
+        auto attach = ^(std::shared_ptr<Channel> channel) {
+            if (!NSThread.isMainThread || runtime || !channel) abort();
+            runtime = channel;
+        };
+        [runner run:[source stringByAppendingPathComponent:@"absent"] arguments:@[]
+               keyboard:keyboard runtime:attach completion:complete];
+        wait();
+        if (runtime || ![error isEqual:@"launch_failed"]) return 1;
+        for (int launch = 0; launch < 2; ++launch) {
+            [runner run:@(argv[0]) arguments:@[@"runtime"] keyboard:keyboard runtime:attach completion:complete];
+            if (!runtime) {
+                fprintf(stderr, "missing synchronous channel after launch\n");
+                return 1;
+            }
+            keyboard->key(49, true);
+            wait();
+            if (error || stopped || ![report[@"runtime"] isEqual:@"pass"] || keyboard->sample(0).buttons)
+                return 1;
+            Channel::Addresses targets{};
+            auto capture = runtime->take(targets);
+            if (!capture || capture->commands.words != std::vector<uint32_t>{42} ||
+                targets != Channel::Addresses{0x2000, 0x3000} || !runtime->retire(1, true)) return 1;
+            runtime.reset();
+        }
+
+        [runner run:@(argv[0]) arguments:@[@"runtime"] keyboard:nullptr runtime:attach completion:complete];
+        if (!runtime) return 1;
+        [runner stop];
+        if (!runtime->cancelled()) return 1;
+        wait();
+        if (!stopped) return 1;
+        runtime.reset();
+
         char path[] = "/tmp/ps5-runner-XXXXXX";
         int fd = mkstemp(path);
         if (fd < 0) return 1;

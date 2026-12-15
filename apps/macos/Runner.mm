@@ -1,5 +1,5 @@
 #import "Runner.h"
-#include "macos/pad_channel.hpp"
+#include "macos/runtime_channel.hpp"
 #include <cerrno>
 #include <cstdio>
 #include <unistd.h>
@@ -8,6 +8,7 @@ using namespace ps5::macos;
 
 @implementation PS5Runner {
     std::shared_ptr<GuestKeyboard> _keyboard;
+    std::shared_ptr<RuntimeChannel> _runtime;
     NSTask *_active;
     BOOL _stopRequested;
 }
@@ -27,6 +28,13 @@ using namespace ps5::macos;
 - (void)run:(NSString *)executable arguments:(NSArray<NSString *> *)arguments
    keyboard:(std::shared_ptr<GuestKeyboard>)keyboard
  completion:(void (^)(NSDictionary *, NSString *, BOOL))completion {
+    [self run:executable arguments:arguments keyboard:keyboard runtime:nil completion:completion];
+}
+
+- (void)run:(NSString *)executable arguments:(NSArray<NSString *> *)arguments
+   keyboard:(std::shared_ptr<GuestKeyboard>)keyboard
+    runtime:(void (^)(std::shared_ptr<RuntimeChannel>))runtime
+ completion:(void (^)(NSDictionary *, NSString *, BOOL))completion {
     if (_active) {
         dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, @"busy", NO); });
         return;
@@ -43,20 +51,32 @@ using namespace ps5::macos;
     NSPipe *output = [NSPipe pipe];
     task.standardOutput = output;
     task.standardInput = NSFileHandle.fileHandleWithNullDevice;
-    if (keyboard) {
+    std::shared_ptr<RuntimeChannel> session;
+    if (keyboard || runtime) {
         std::unique_ptr<FILE, decltype(&fclose)> file(tmpfile(), fclose);
         int fd = file ? fileno(file.get()) : -1;
-        auto channel = ftruncate(fd, sizeof(PadChannel)) ? nullptr : map_pad(fd, true);
+        std::shared_ptr<PadChannel> channel;
+        if (runtime) {
+            if (!ftruncate(fd, sizeof(RuntimeChannel))) session = map_runtime(fd, true);
+            if (session) channel = std::shared_ptr<PadChannel>(session, &session->pad);
+        } else if (!ftruncate(fd, sizeof(PadChannel))) {
+            channel = map_pad(fd, true);
+        }
         int input = channel ? dup(fd) : -1;
         if (input < 0) {
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, @"pad_channel_failed", NO); });
+            NSString *reason = runtime ? @"runtime_channel_failed" : @"pad_channel_failed";
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, reason, NO); });
             return;
         }
         task.standardInput = [[NSFileHandle alloc] initWithFileDescriptor:input closeOnDealloc:YES];
-        task.arguments = [arguments arrayByAddingObject:@"--pad-stdin"];
-        _keyboard = keyboard;
-        _keyboard->reset();
-        _keyboard->observe([channel](auto state, bool reset, bool motion) { channel->publish(state, reset, motion); });
+        task.arguments = [arguments arrayByAddingObject:runtime ? @"--runtime-stdin" : @"--pad-stdin"];
+        if (keyboard) {
+            _keyboard = keyboard;
+            _keyboard->reset();
+            _keyboard->observe([channel](auto state, bool reset, bool motion) {
+                channel->publish(state, reset, motion);
+            });
+        }
     }
     // ps5_live writes qualification logs to stderr. Only stdout is a report.
     task.standardError = NSFileHandle.fileHandleWithNullDevice;
@@ -67,6 +87,8 @@ using namespace ps5::macos;
     }
     _active = task;
     _stopRequested = NO;
+    _runtime = session;
+    if (runtime) runtime(session);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSMutableData *data = [NSMutableData data];
         NSString *error = nil;
@@ -97,6 +119,7 @@ using namespace ps5::macos;
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             [self detachKeyboard];
+            self->_runtime.reset();
             self->_paused = NO;
             self->_active = nil;
             // Stop can race delivery of a completed report, including integrity failures.
@@ -127,6 +150,7 @@ using namespace ps5::macos;
 - (void)stop {
     if (!_active || _stopRequested) return;
     _stopRequested = YES;
+    if (_runtime) _runtime->cancel();
     [self detachKeyboard];
     // Interrupt the task group so qualification and its children stop as well.
     // Keep the slot occupied until the worker has exited.
