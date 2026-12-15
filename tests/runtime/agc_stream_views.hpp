@@ -210,4 +210,52 @@ inline void test_stream_views() {
     }
     outer.writer += 8;
     if (outer_views()) throw std::runtime_error("unrelated writer installed outer views");
+
+    outer.writer -= 8;
+    engine->write(outer_site.output, installed);
+    put(anchor + 0x70, bias + 0x1a25b);
+    put(anchor + 0x80, 0x450ull << 32);
+    put(anchor + 0x98, 0x3f80000000000450ull);
+    put(anchor + 0xd8, 0x450);
+    put(id, 0x24a);
+    constexpr auto outer_pair = (0x450ull << 32) | 0x24a;
+    put(anchor + 0x50, outer_pair);
+    auto selected = [&](bool copied) {
+        return runtime::valid_outer_config(*engine, anchor, id, entry, copied, outer_site, dcb, base,
+                                           base + 128, bias, owner, installed, outer);
+    };
+    if (!selected(false) || selected(true)) throw std::runtime_error("outer base copy order");
+    put(entry, outer_pair);
+    if (!selected(true)) throw std::runtime_error("outer base register rejected");
+    for (auto address : {anchor + 0x50, anchor + 0x54, anchor + 0x68, anchor + 0x70,
+                         anchor + 0x80, anchor + 0x84, anchor + 0x88, anchor + 0x98,
+                         anchor + 0xa8, anchor + 0xb0, anchor + 0xd8, anchor + 0xf8,
+                         anchor + 0x100, anchor + 0x118, anchor + 0x120, outer_site.output,
+                         outer_site.output + 31, outer_site.source, id, entry, entry + 4,
+                         dcb + 16, dcb + 24}) {
+        std::array<uint8_t, 1> before{};
+        engine->read(address, before);
+        engine->write(address, std::array{uint8_t(before[0] ^ 1)});
+        if (selected(true)) throw std::runtime_error("changed outer config accepted");
+        engine->write(address, before);
+    }
+    for (auto bad : {base + 0x3fcff8, entry + 4, base + 0x3fe000})
+        if (runtime::valid_outer_config(*engine, anchor, id, bad, false, outer_site, dcb, base,
+                                        base + 128, bias, owner, installed, outer))
+            throw std::runtime_error("outer base outside UC page");
+    outer.outer = false;
+    if (selected(true)) throw std::runtime_error("wrong config owner");
+    outer.outer = true;
+    outer_site.rsp += 8;
+    if (selected(true)) throw std::runtime_error("moved outer config frame");
+    outer_site.rsp -= 8;
+    outer_site.source += 8;
+    if (selected(true)) throw std::runtime_error("shifted outer descriptor source");
+    outer_site.source -= 8;
+    put(anchor + 0x80, 24ull << 32);
+    put(anchor + 0x98, 24);
+    put(anchor + 0xd8, 24);
+    put(anchor + 0x50, (24ull << 32) | 0x24a);
+    put(entry, (24ull << 32) | 0x24a);
+    if (selected(true)) throw std::runtime_error("earlier vertex base reused");
 }

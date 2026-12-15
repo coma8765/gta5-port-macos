@@ -859,6 +859,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     site.callers = PlatformCall::Callers{stream_sp + 0x38, stream_sp + 0x68,
                                                                          site.length, image.bias + 0x1a25b};
                                     updates.push_back(site);
+                                    // The short outer writer installs the same stream without the nested target frame.
+                                    site.rsp += 0x30;
+                                    site.source += 0x30;
+                                    site.callers->rbp += 0x30;
+                                    site.callers->parent += 0x30;
+                                    startup.main_call->outer_config[add] = site;
                                 }
                                 const auto draw_sp = config_sp + 0x50;
                                 updates.push_back({Service::draw_auto,

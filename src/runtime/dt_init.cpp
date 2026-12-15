@@ -962,6 +962,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (rebind.pending()) pixel_bind.select(engine.memory(), shaders, pixel);
                 next = *bind;
                 rebind_step = true;
+            } else if (direct_tail.outer && stream_cursor) {
+                const auto& site = main.outer_config[config.pending != 0];
+                if (!update_active || site.return_pc != ret || site.rsp != event.exit.state.rsp)
+                    return event;
+                next = site;
             } else if (viewport_pending) {
                 const auto& viewport = main.outer_viewport[context.pending != 0];
                 if (!update_active || viewport.return_pc != ret || viewport.rsp != event.exit.state.rsp)
@@ -2563,6 +2568,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (call.output != 1 || !topology_owner(sp, group) ||
                         !valid_uc_pair(engine, main.uc_template, command_buffer + 0x41c, call.source, dst, add))
                         throw std::runtime_error("invalid_topology_pair");
+                } else if (config_pair && direct_tail.outer && stream_cursor) {
+                    if (surface_pass || !installed_stream || !streamed_vertices ||
+                        call.output != 1 || call.source != sp + 0x50 ||
+                        !valid_outer_config(engine, sp, main.vertex_config_template, dst, add, *installed_stream,
+                                            command_buffer, command_base, stream_cursor, main.topology_bias,
+                                            main.nested_surface.storage, *streamed_vertices, direct_tail))
+                        throw std::runtime_error("invalid_outer_config");
                 } else if (config_pair && main.vertex_copy && !direct_config_ready(
                                sp, main.vertex_copy->rsp, direct_tail.writer, stream_cursor)) {
                     throw std::runtime_error("missing_direct_upload");
