@@ -613,3 +613,6 @@ No queue submission or original frame is established by this comparison.
 
 See [registered shader replay](OBSERVED.md) for the PS5S dependency audit,
 offscreen Metal controls and the remaining live capture requirements.
+
+See [continuous execution](CONTINUOUS.md) for native texture ownership,
+consumer retirement and the generated 120-frame benchmark.

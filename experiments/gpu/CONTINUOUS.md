@@ -1,0 +1,120 @@
+# Continuous generated Metal execution
+
+The [executor](../../src/gpu/metal/executor.hpp) produces native textures.
+It does not accept guest submissions on behalf of a guest queue, issue
+flips, signal a guest fence or determine whether a drawable was displayed.
+The control below exercises generated work. A live frame still requires
+an actual submission and independently correlated presentation evidence.
+
+## Link the producer
+
+On Apple platforms, link the Objective-C++ consumer to `ps5_gpu_metal`
+and include `gpu/metal/executor.hpp`. The portable decoder remains in
+`ps5_gpu`. Existing offscreen probes retain their synchronous `run`
+entry point for byte comparisons. Use `Executor::submit` for presentation.
+
+1. Get the device and a fresh nonzero session ID from the consumer.
+   Construct one executor per session. The default capacity is two.
+   The standalone benchmark also supports one and three slots.
+2. Construct an `ObservedBatch` from a complete, validated PS5S snapshot.
+   The plan owns the selected shader words and vertex records. Reuse it
+   only while the input and resource versions are unchanged.
+3. Submit a strictly increasing sequence. A busy result transfers no
+   ownership. Resume after a retirement and retry that sequence. Neither
+   a rejected admission nor an encoding exception schedules a callback.
+4. Keep the returned ticket with the frame. Its session, sequence, slot
+   and generation must all match. Completion can race the return from
+   submit. Queue delivery to the consumer owner before inspecting any
+   caller-side state that is published after submission.
+5. A successful completion supplies a same-device, shader-readable
+   RGBA8Unorm texture. A failed command supplies an error and no texture.
+   Both results require explicit retirement. The callback runs outside
+   the executor lock and can outlive the wrapper.
+6. Never write to the delivered texture. Release the lease with
+   `executor.retire(ticket)` only after the last GPU consumer finishes.
+   A retained Objective-C reference alone cannot protect the contents
+   after a slot has been retired.
+
+## Handoff to MetalStream
+
+[MetalStream](../../src/macos/metal_stream.h) is confined to the main
+thread. Its queue holds two frames. Use its session ID for the producer
+and keep at most two outstanding leases. Deliver in sequence order even
+if a later producer callback arrives first.
+
+| Producer field | Consumer field |
+| --- | --- |
+| ticket.session | FrameId.session |
+| ticket.sequence | FrameId.sequence |
+| ticket.slot | FrameId.slot |
+| ticket.generation | FrameId.generation |
+
+The aggregate field order differs between Ticket and FrameId. Map by name.
+Pass the texture to `MetalStream::submit` and signal `complete` only for
+successful GPU work. Record a requested flip independently. Either event
+can arrive first. Stream 3 converts RGBA into the BGRA drawable on the GPU.
+A matching receipt allows retirement after the consumer has finished.
+Only a successful receipt with a positive presented time earns display
+credit. Never turn a dropped drawable into a successful presentation.
+
+On stop, close admission and drain committed callbacks. A stopped session
+cannot restart. Ignore late output for presentation in the next session.
+If the consumer abandons outstanding textures, discard the stopped owner
+instead of recycling those textures into a new session.
+
+## Reproduce the generated run
+
+Use a Release build on Apple Silicon. The verification consumer checks
+all 57,600 pixels per frame for 120 consecutive frames. Red and green
+alternate. The last target starts blue in both cases, so a skipped final
+draw fails. The timing consumer leaves all pixels on the GPU.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPS5_CPU=OFF
+cmake --build build --target gpu_continuous --parallel 8
+ctest --test-dir build -R '^gpu\.continuous\.' --output-on-failure
+build/experiments/gpu/gpu_continuous --slots 2 --verify
+for slots in 1 2 3 3 2 1 2 1 3 3 1 2 1 3 2
+do
+    build/experiments/gpu/gpu_continuous --slots "$slots"
+done
+```
+
+## Measurements
+
+Apple M3 Pro, macOS 26.7.3, Apple Clang 21, Release CPU off, revision
+1d292ac. Each column reports the median of five separate processes per
+slot count in the order above. No display pacing or CPU readback was
+enabled. Application caches start empty. The driver cache state is unknown.
+
+| Metric | One slot | Two slots | Three slots |
+| --- | ---: | ---: | ---: |
+| Wall time for 120 frames, ms | 50.90 | 35.77 | 37.33 |
+| First CPU submit, ms | 3.00 | 2.99 | 3.29 |
+| Warm CPU submit p50 / p95, µs | 33 / 55 | 33 / 56 | 36 / 58 |
+| Warm GPU p50 / p95, µs | 70 / 236 | 40 / 273 | 80 / 383 |
+| Warm submit to callback p50 / p95, µs | 317 / 611 | 369 / 788 | 590 / 992 |
+| Busy admissions | 119 | 115 | 109 |
+| Time blocked on capacity, ms | 43.26 | 27.61 | 26.27 |
+| Texture / buffer creations | 4 / 4 | 8 / 8 | 12 / 12 |
+| Shader pair hits | 238 | 236 | 234 |
+| Render / compute pipeline hits | 357 / 479 | 354 / 478 | 351 / 477 |
+| Texture / buffer hits | 476 / 476 | 472 / 472 | 468 / 468 |
+| Cached texture and buffer storage, MiB | 2.5 | 5 | 7.5 |
+| Sampled peak process footprint, MiB | 191.0 | 198.7 | 206.3 |
+
+CPU submit includes validation, encoding and command buffer commit.
+The first use of each slot includes compilation and allocation. Warm
+percentiles exclude those calls. GPU duration comes from command buffer
+timestamps. Missing timestamps are counted and excluded. No GPU samples
+were missing in these runs. Callback latency includes queueing. Intervals
+overlap and cannot be added to compute wall time.
+
+The producer offers work as fast as possible. A busy admission yields
+until a consumer release, without polling. A stall measures that interval.
+The process footprint is sampled after slot initialization and every ten
+retirements. It includes runtime and compiler memory. Cached storage sums
+Metal allocation sizes for live textures and buffers only. Each slot had
+two translations, three render pipelines and one compute pipeline with
+no additional creations after warmup. These results describe the generated
+workload on this machine and do not predict interactive frame rate.
