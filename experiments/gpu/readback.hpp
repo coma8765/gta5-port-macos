@@ -9,6 +9,7 @@ using Readback = std::array<uint8_t, readback_side * readback_side * 4>;
 
 // One synchronous Metal session. Every draw finishes before any resource is reused.
 class MetalRenderer {
+    friend struct MixedEncoder;
     struct Resources;
     std::unique_ptr<Resources> resources;
 

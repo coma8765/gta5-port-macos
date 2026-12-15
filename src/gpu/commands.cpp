@@ -1,4 +1,5 @@
 #include "gpu/commands.hpp"
+#include "gpu/sync.hpp"
 
 #include <algorithm>
 #include <bitset>
@@ -180,12 +181,120 @@ Word CommandEvent::require(Word absolute) const {
     throw Error{"missing_register", offset, absolute};
 }
 
-std::vector<CommandEvent> CommandReducer::reduce(Submission input) try {
+namespace {
+// Decode only the forms emitted by runtime/agc_{event,scratch,patch,acquire}.hpp.
+// Compare the entire header, including the special 0x04 flags on both DCB tags.
+SyncEvent decode_sync(const Packet& p, Word header, Address commands) {
+    const auto w = p.payload;
+    const auto at = p.offset;
+    switch (header) {
+    case 0xc0004600:
+        if (w[0] == 0x410 || w[0] == 46 || w[0] == 44)
+            return {SyncOp::event_write, at, 0, 0, w[0]};
+        break;
+    case 0xc0081000:
+        if (std::ranges::all_of(w, [](Word v){ return !v; })) {
+            const auto label = (commands + at * 4 + 11) & ~Address{7};
+            return {SyncOp::nop, at, label, 32};
+        }
+        break;
+    case 0xc0033700:
+        if (w[0] == 0x100200 && !w[3])
+            return {SyncOp::write_data, at, pointer(w.subspan(1)), 4, w[3]};
+        break;
+    case 0xc0064900:
+        if ((w[0] == 0x514 || w[0] == 0x52d) && w[1] == 0x20010000 && w[4] == 1 && !w[5] && !w[6])
+            return {SyncOp::release_mem, at, pointer(w.subspan(2)), 4, w[4], 0, w[0]};
+        break;
+    case 0xc0027904:
+        if (w[0] == 0x342 && (w[1] >> 16) == 0xc801)
+            return {SyncOp::wait_begin, at, (Address(w[1] & 0xffff) << 32) | w[2], 4};
+        break;
+    case 0xc0053c00:
+        if (w[0] == 0x13 && w[3] == 1 && w[4] == UINT32_MAX && w[5] == 0x19)
+            return {SyncOp::wait_reg_mem, at, pointer(w.subspan(1)), 4, w[3], w[4]};
+        break;
+    case 0xc0017904:
+        if (w[0] == 0x342 && w[1] == 0xc8000000) return {SyncOp::wait_end, at};
+        break;
+    case 0xc0065800:
+        if (w[0] == 0x80000000 && (w[1] == 1 || w[1] == 2) && !w[2] && w[4] <= 0xff &&
+            w[5] == 0x19 && w[6] == 0x9000)
+            return {SyncOp::acquire_range, at, pointer(w.subspan(3)) << 8, w[1] * 256, 0, w[6]};
+        if (w[0] == 0x7fc0 && w[1] == 0xfffffffe && w[2] == 0xff && w[3] == 1 && !w[4] &&
+            w[5] == 0x19 && (w[6] == 0x320 || w[6] == 0xc3a1))
+            return {SyncOp::acquire_global, at, 256, pointer(w.subspan(1)) << 8, 0, w[6]};
+        break;
+    default:
+        throw Error{"unsupported_operation", at};
+    }
+    throw Error{"unsupported_sync", at};
+}
+}
+
+std::vector<CommandEvent> CommandReducer::reduce(Submission input) {
+    return reduce_impl(input, 0, nullptr);
+}
+
+std::vector<OrderedEvent> CommandReducer::reduce_ordered(Submission input, Address commands) {
+    std::vector<OrderedEvent> ordered;
+    reduce_impl(input, commands, &ordered);
+    return ordered;
+}
+
+FrameCommands CommandReducer::reduce_frame(Submission input, Address commands) {
+    FrameCommands frame{};
+    reduce_impl(input, commands, &frame.events, &frame);
+    return frame;
+}
+
+std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address commands,
+                                                       std::vector<OrderedEvent>* ordered,
+                                                       FrameCommands* frame) try {
     auto current = state;
     std::shared_ptr<RegisterFile> pending;
     std::vector<CommandEvent> events;
-    for (const auto& p : inspect(input)) {
-        if (input.words[p.offset] & 0xff) throw Error{"unsupported_operation", p.offset};
+    SyncState sync;
+    if (ordered && (commands % 4 || commands >= (Address{1} << 48) ||
+                    input.words.size_bytes() > (Address{1} << 48) - commands))
+        throw Error{"invalid_command_range", 0, commands, input.words.size_bytes(), "metadata"};
+    auto emit = [&](CommandEvent event) {
+        if (ordered) ordered->emplace_back(event);
+        else events.push_back(event);
+        pending.reset();
+    };
+    const auto packets = inspect(input);
+    std::span<const Packet> body = packets;
+    if (frame) {
+        // runtime/agc_queue.hpp and agc_flip.hpp. Limit the request to the
+        // primary port and two-buffer group used by the live startup profile.
+        if (body.empty() || input.words[0] != 0xc0001200 || body[0].payload[0] > 15)
+            throw Error{"unsupported_frame_reset", 0};
+        if (body.size() < 2 || input.words[2] != 0xc004105c)
+            throw Error{"unsupported_frame_flip", 2};
+        const auto w = body[1].payload;
+        const auto argument = pointer(w.subspan(3));
+        if (w[0] != 1 || w[1] > 1 || w[2] != 1 || argument)
+            throw Error{"unsupported_frame_flip", 2};
+        if (body.size() == 2) throw Error{"missing_frame_body", input.words.size()};
+        frame->reset_state = body[0].payload[0];
+        frame->flip = {body[1].offset, w[0], w[1], w[2], argument};
+        current.reset(); // Commit the reset only if the entire body is valid.
+        // Retain the original command base and extent for label and alias checks.
+        body = body.subspan(2);
+    }
+    for (const auto& p : body) {
+        const auto header = input.words[p.offset];
+        if ((header & 0xff) && !(ordered && p.opcode == 0x79))
+            throw Error{"unsupported_operation", p.offset};
+        // Indirect tables are read from the pre-execution snapshots. A table
+        // aliasing the mutable command buffer could see a stale scratch label.
+        if (ordered && !p.pairs.empty() &&
+            (p.address < commands ? commands - p.address < p.pairs.size() * sizeof(Word)
+                                  : p.address - commands < input.words.size_bytes()))
+            throw Error{"sync_table_alias", p.offset, p.address, p.pairs.size() * sizeof(Word)};
+        if (sync.active() && (p.opcode == 0x76 || !p.pairs.empty() || p.opcode == 0x2d || p.opcode == 0x15))
+            throw Error{"sync_order", p.offset};
         auto write = [&](Word bank, Word index, Word value) {
             if (index >= bank_size || (allowed && !allowed(bank + index)))
                 throw Error{"unsupported_register", p.offset};
@@ -212,21 +321,27 @@ std::vector<CommandEvent> CommandReducer::reduce(Submission input) try {
             break;
         }
         case 0x2d:
-            if (w[0] != 3 || w[1] != 2) throw Error{"unsupported_draw", p.offset};
-            events.push_back({CommandKind::draw, p.offset, w[0], current});
-            pending.reset();
+            // Only ordered replay binds variable-length vertex buffers.
+            // The synthetic reducer's consumers rely on exactly one triangle.
+            if ((ordered ? !ordered_draw_count(w[0]) : w[0] != 3) || w[1] != 2)
+                throw Error{"unsupported_draw", p.offset};
+            emit({CommandKind::draw, p.offset, w[0], current});
             break;
         case 0x15:
-            // Only the one-dimensional, unmodified agc_compute_dispatch form.
-            if (w.size() != 4 || !w[0] || w[1] != 1 || w[2] != 1 || w[3] != 0x41)
+            // agc_compute_dispatch may also set USE_THREAD_DIMENSIONS.
+            if (w.size() != 4 || !w[0] || w[1] != 1 || w[2] != 1 ||
+                (w[3] != 0x41 && w[3] != 0x61))
                 throw Error{"unsupported_dispatch", p.offset};
-            events.push_back({CommandKind::dispatch, p.offset, w[0], current});
-            pending.reset();
+            emit({CommandKind::dispatch, p.offset, w[0], current, w[3] == 0x61});
             break;
         default:
-            throw Error{"unsupported_operation", p.offset};
+            if (!ordered) throw Error{"unsupported_operation", p.offset};
+            const auto event = decode_sync(p, header, commands);
+            sync.advance(event, SyncState::Mode::validate);
+            ordered->emplace_back(event);
         }
     }
+    sync.finish();
     state = current;
     return events;
 } catch (Error& e) {

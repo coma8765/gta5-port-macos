@@ -1,8 +1,7 @@
 #include "runtime/bounded.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/session.hpp"
-#include "runtime/agc_tables.hpp"
-#include "runtime/agc_shaders.hpp"
+#include "runtime/agc_buffers.hpp"
 #include "runtime/startup.hpp"
 
 #include <algorithm>
@@ -24,9 +23,8 @@ void Session::capture_register_resources(gpu::SubmissionCapture& capture) const 
     if (bottom != command_base || bottom >= top || top - bottom != 4 * 1024 * 1024 ||
         up < bottom || up > down || down > top || top - down < 3 * 4096 ||
         up - bottom != capture.commands.words.size() * sizeof(gpu::Word)) return;
-    std::vector<gpu::BufferRange> sh;
-    if (capture_agc_tables(engine, capture, down, top, &sh))
-        capture_agc_shaders(engine, shaders, capture, sh);
+    capture_agc_resources(engine, shaders, capture, down, top);
+    vertex_capture.append(engine, direct_memory, capture, down, top);
 }
 
 namespace {
