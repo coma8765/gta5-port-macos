@@ -660,7 +660,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 }
                                 startup.main_call->viewport_template = image.bias + 0x226f210;
                                 const auto primitive_sp = main_sp - 0x5a8;
-                                for (auto writer_sp : {primitive_sp, main_sp - 0x558}) {
+                                for (auto writer_sp : {primitive_sp, main_sp - 0x558, main_sp - 0x588}) {
                                     updates.push_back({Service::sh_direct, user_trap + 180, image.bias + 0x22db2,
                                                        writer_sp, dcb, image.bias + 0x24793, image.bias, image.bias + 0x23010});
                                     updates.push_back({Service::payload, user_trap + 182, image.bias + 0x247a0,

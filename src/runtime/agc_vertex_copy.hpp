@@ -81,12 +81,25 @@ struct DirectTail {
     static constexpr uint64_t page = 0x3fba00;
     static constexpr uint64_t slot = page - 512;
     uint64_t writer{};
+    const NestedSurface* nested{};
+
+    uint64_t source_slot() const { return nested ? slot : previous; }
+    uint64_t register_page() const { return source_slot() - 4096; }
+    uint64_t destination_slot() const { return register_page() - 512; }
+
+    bool owner_matches(cpu::Engine& engine, uint64_t dcb, uint64_t bias, uint64_t owner,
+                       DirectReturn caller) const {
+        if (writer <= 0x110) return false;
+        if (nested) return nested->storage == owner &&
+            valid_target_topology(engine, writer - 0x110, dcb, bias, *nested, 0x17, caller);
+        return valid_direct_topology(engine, writer - 0x110, dcb, bias, owner, caller);
+    }
 
     bool views(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t base, uint64_t cursor,
                uint64_t bias, uint64_t owner, const PlatformCall& first, const VertexDescriptors& staged,
                DirectReturn caller) const {
-        if (writer <= 0x110 || !cursor || !valid_direct_topology(engine, writer - 0x110, dcb, bias, owner, caller) ||
-            sp != writer + 0x70 || !valid_command_buffer(engine, dcb, base, cursor, true, base + slot) ||
+        if (writer <= 0x110 || !cursor || !owner_matches(engine, dcb, bias, owner, caller) ||
+            sp != writer + 0x70 || !valid_command_buffer(engine, dcb, base, cursor, true, base + destination_slot()) ||
             first.source != dcb - 36 || first.length != staged.size() || !first.options ||
             first.options > (1ull << 48) - 192 || !engine.gpu_readable(first.options, 192)) return false;
         const auto words = std::bit_cast<std::array<uint64_t, 4>>(staged);
@@ -96,7 +109,7 @@ struct DirectTail {
         VertexDescriptors bytes{};
         return engine.memory().read(first.source, bytes) == cpu::CopyResult::ok && bytes == staged &&
                (caller == DirectReturn::views ||
-                (engine.memory().read(base + slot, bytes) == cpu::CopyResult::ok && bytes == staged));
+                (engine.memory().read(base + destination_slot(), bytes) == cpu::CopyResult::ok && bytes == staged));
     }
 
     bool config(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t base, uint64_t cursor,
@@ -122,9 +135,9 @@ struct DirectTail {
                  uint64_t base, uint64_t cursor, uint64_t owner, const VertexDescriptors& staged) const {
         if (writer <= 0x110 || writer > UINT64_MAX - 0x1a8 || args.rsp != writer + 64 ||
             args.rbp != args.rsp + 0x28 || !cursor || args.rdx != 512 ||
-            !valid_command_buffer(engine, dcb, base, cursor, true, base + slot) ||
-            args.rsi != base + previous || args.rdi != base + slot ||
-            !valid_direct_topology(engine, writer - 0x110, dcb, bias, owner, DirectReturn::views)) return false;
+            !valid_command_buffer(engine, dcb, base, cursor, true, base + destination_slot()) ||
+            args.rsi != base + source_slot() || args.rdi != base + destination_slot() ||
+            !owner_matches(engine, dcb, bias, owner, DirectReturn::views)) return false;
         std::array<uint8_t, 16> frame{};
         VertexDescriptors live{};
         return engine.memory().read(args.rbp, frame) == cpu::CopyResult::ok &&

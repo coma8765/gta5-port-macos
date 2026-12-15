@@ -97,6 +97,40 @@ inline void test_direct_tail_copy() {
         if (config(true, true)) throw std::runtime_error("changed direct draw state");
         engine->write(address, byte);
     }
+
+    // The next nested update clones this block across another CX page.
+    runtime::NestedSurface nested{writer - 0x40, bias + 0x261d85, bias + 0x262786,
+                                  bias + 0x2d75d9c, owner};
+    runtime::DirectTail next{writer, &nested};
+    put(writer + 0xa0, bias + 0x1c87c);
+    put(writer + 0xa8, owner);
+    put(writer + 0xb8, writer + 0xe8);
+    put(writer + 0xc0, bias + 0x261d9f);
+    put(writer + 0xcc, 0x17u);
+    put(writer + 0xd0, nested.target);
+    put(writer + 0xd8, owner);
+    put(writer + 0xe8, writer + 0x158);
+    put(writer + 0xf0, nested.parent_resume);
+    copy.rsi = copy.rdi;
+    copy.rdi -= 4096 + 512;
+    put(dcb + 24, copy.rdi);
+    engine->write(copy.rdi + 512, page);
+    auto owned = [&] { return next.matches(*engine, copy, bias, dcb, base, cursor, owner, views); };
+    if (!owned() || valid()) throw std::runtime_error("wrong nested descriptor slot");
+    for (auto address : {copy.rsi, copy.rsi + 31, writer + 0xcc, writer + 0xd0, writer + 0xf0,
+                         dcb + 16, dcb + 24}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        put(address, uint8_t(byte[0] ^ 4));
+        if (owned()) throw std::runtime_error("changed nested descriptor owner");
+        engine->write(address, byte);
+    }
+    if (services::guest_memcpy(engine->memory(), copy.rdi, copy.rsi, copy.rdx) != copy.rdi)
+        throw std::runtime_error("nested descriptor clone failed");
+    engine->read(copy.rdi, result);
+    engine->read(copy.rdi + 512, saved);
+    std::copy(views.begin(), views.end(), source.begin());
+    if (saved != page || result != source) throw std::runtime_error("nested clone changed CX page");
 }
 
 inline void test_tail_copy() {

@@ -44,6 +44,17 @@ inline void test_register_snapshots() {
         engine->write(dst, std::array<uint8_t, 1>{0});
     };
     check(runtime::RegisterSnapshot<256>{});
+    for (bool outer : {false, true}) {
+        const auto primitive = src + (outer ? 0x50 : 0x40);
+        const auto pixel = outer ? src + 0x10 : src - 0x20;
+        if (runtime::writer_site(primitive, src, false, 0, false, false, outer) ||
+            runtime::writer_site(primitive, src, false, primitive, false, false, !outer) ||
+            !runtime::writer_site(primitive, src, false, primitive, false, false, outer) ||
+            runtime::writer_site(pixel, src, true, 0, false, outer, false) ||
+            runtime::writer_site(pixel, src, true, 0, true, !outer, false) ||
+            !runtime::writer_site(pixel, src, true, 0, true, outer, false))
+            throw std::runtime_error("special writer fell through to generic reservation");
+    }
     runtime::NestedPublication payload;
     if (payload.consume(dst, dst)) throw std::runtime_error("UC restart before pixel payload");
     payload.end = dst;
