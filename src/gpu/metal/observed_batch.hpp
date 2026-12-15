@@ -35,6 +35,7 @@ class ObservedBatch {
         case horizontal_filter: return BatchFragment::horizontal_filter;
         case vertical_filter: return BatchFragment::vertical_filter;
         case procedural: return BatchFragment::procedural;
+        case color: return BatchFragment::color;
         case primitive: break;
         }
         throw ps5::gpu::Error{"unsupported_fragment_profile", 0};
@@ -114,9 +115,14 @@ class ObservedBatch {
         // slots stay empty even when their SGPRs retain older descriptors.
         for (size_t slot = 1; slot < draw_surface_count(profile); ++slot)
             draw.extra_sources[slot-1] = bind(sampled[slot]);
-        using enum fragment_resource::Profile;
-        if (profile == modulated || profile == procedural)
+        if (fragment_resource::uses_parameters(profile))
             draw.modulation = parameters(cmd, memory);
+        if (profile == fragment_resource::Profile::color) {
+            // The same s12 descriptor supplies two disjoint snapshots.
+            // Keep all four lanes for per-draw validation on cache hits.
+            const auto rgba = phase_buffer(cmd).load<4>(ColorProgram::color_offset, memory);
+            draw.color = std::bit_cast<std::array<float,4>>(rgba);
+        }
         if (fragment_resource::is_filter(profile))
             draw.filter_step = filter_step(cmd, memory, owned.fragment);
         draws.push_back(draw);

@@ -1,5 +1,6 @@
 // Supply generated PS5S inputs to the audit process. No guest or GPU access.
 #include "alpha_submission.hpp"
+#include "color_submission.hpp"
 #include "filter_submission.hpp"
 #include "procedural_submission.hpp"
 
@@ -28,7 +29,19 @@ int main(int argc, char** argv) {
         }
         throw std::runtime_error("fixture register");
     };
-    if (mode == "procedural" || mode == "procedural_zero" ||
+    if (mode.starts_with("color")) {
+        set_color_submission(c);
+        if (mode == "color_zero") std::fill_n(bytes(0x16000).begin()+4, 4, 0);
+        if (mode == "color_phase") std::ranges::fill(bytes(0x15570), 0xff);
+        if (mode == "color_alpha") std::fill_n(bytes(0x154e0).begin()+12, 4, 0xff);
+        if (mode == "color_corrupt") bytes(0x300040000)[10*4] ^= 4;
+        if (mode == "color_short") bytes(0x154e0).resize(12);
+        if (mode == "color_missing") {
+            std::erase_if(c.resources, [](const auto& r) {
+                return r.address == 0x154e0 || r.address == 0x15570 || r.address == 0x16000;
+            });
+        }
+    } else if (mode == "procedural" || mode == "procedural_zero" ||
         mode == "procedural_bad_y" || mode == "procedural_nonfinite_phase") {
         set_procedural_submission(c);
         if (mode == "procedural_zero") std::fill_n(bytes(0x16000).begin(), 4, 0);

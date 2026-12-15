@@ -20,10 +20,43 @@ def audit(mode, requirements=False):
 
 
 def no_scalars(draw):
-    assert {"parameters", "phase", "filter_step"}.isdisjoint(draw)
+    assert {"parameters", "phase", "filter_step", "color"}.isdisjoint(draw)
 
+
+def color_inputs(mode, errors):
+    first, second, third, summary = audit(mode)
+    assert first["profile"] == "color" and first["image"] == "ok"
+    assert {"image1", "image2", "filter_step"}.isdisjoint(first)
+    assert summary["status"] == ("incomplete" if errors else "checked")
+    no_scalars(second)
+    no_scalars(third)
+    *ranges, ids, second, third, summary = audit(mode, True)
+    assert len(ranges) == 6 and "filter_step" not in ids
+    no_scalars(second)
+    no_scalars(third)
+    for field, address, size in (("parameters", "0x16000", "8"), ("phase", "0x15570", "4"),
+                                 ("color", "0x154e0", "16")):
+        status = errors.get(field, "ok")
+        assert first[field] == status, first
+        # --requirements describes byte coverage even when values are invalid.
+        r = ranges[int(ids[field])]
+        assert r["address"] == address and r["bytes"] == size
+        assert r["captured"] == ("false" if status == "missing_range" else "true")
+
+
+color_inputs("color", {})
+color_inputs("color_zero", {"parameters": "invalid_color_scale"})
+color_inputs("color_phase", {"phase": "invalid_color_phase"})
+color_inputs("color_alpha", {"color": "invalid_color_vector"})
+color_inputs("color_short", {"color": "missing_range"})
+color_inputs("color_missing", dict.fromkeys(("parameters", "phase", "color"), "missing_range"))
+first, _, _, summary = audit("color_corrupt")
+assert first["fragment_shader"] == "invalid_color_load" and first["profile"] == "unresolved"
+assert "image" not in first and summary["status"] == "incomplete"
+no_scalars(first)
 
 first, second, third, summary = audit("procedural")
+assert "color" not in first
 assert summary["status"] == "checked" and first["profile"] == "procedural"
 assert first["parameters"] == first["phase"] == "ok" and "filter_step" not in first
 assert second["profile"] == "masked" and second["image_source"] == "prior_target"

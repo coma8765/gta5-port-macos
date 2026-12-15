@@ -1,5 +1,6 @@
 #include "gpu/capture_draw_inputs.hpp"
 #include "alpha_submission.hpp"
+#include "color_submission.hpp"
 #include "filter_submission.hpp"
 
 #include <iostream>
@@ -285,6 +286,41 @@ void fill_aliases() {
     }
 }
 
+void color_inputs() {
+    Source source;
+    set_color_submission(source.original);
+    auto c = source.original;
+    check(std::erase_if(c.resources, [](const auto& r) { return r.address == 0x154e0; }) == 1);
+    const auto plan = draw_requirements(c);
+    const auto& first = plan.draws.front();
+    check(first.parameters && first.phase && !first.filter_step);
+    check(!plan.draws[1].color && !plan.draws[2].color);
+    const auto& rgba = plan.ranges.at(first.color.value());
+    check(!rgba.captured && rgba.address == 0x154e0 && rgba.size == 16);
+    const auto staged = decode_submission(encode_submission(capture_draw_inputs(c, source)));
+    check(staged == source.original && source.calls == std::vector<Address>{0x154e0});
+    check(capture_draw_inputs(staged, source) == staged && source.calls.size() == 1);
+
+    auto reject = [&](const char* reason, auto mutate) {
+        auto bad = c;
+        mutate(bad);
+        try {
+            capture_draw_inputs(bad, source);
+        } catch (const Error& e) {
+            if (std::string_view(e.reason) != reason) throw;
+            check(source.calls.size() == 1);
+            return;
+        }
+        throw std::runtime_error("invalid color input accepted");
+    };
+    reject("buffer_bounds", [](auto& bad) { change(bad, 0x30000, 0x1a, 90); });
+    reject("overlapping_draw_inputs", [](auto& bad) { change(bad, 0x30000, 0x1c, 0x154ec); });
+    reject("unsupported_input_control", [](auto& bad) {
+        change(bad, 0x31000, 0x1b6, 2);
+        change(bad, 0x31000, 0x191, 0);
+    });
+}
+
 void filter_inputs() {
     using fragment_resource::Profile;
     constexpr Address scalar = 0x15584;
@@ -395,6 +431,7 @@ int main() try {
     interleaved();
     partial();
     fill_aliases();
+    color_inputs();
     filter_inputs();
     auto unchanged = [](auto&){};
     reject("missing_draw_input", 5, unchanged, [](auto& r){ r.reset(); });

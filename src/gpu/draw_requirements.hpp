@@ -17,7 +17,7 @@ struct DrawRange {
 // determines whether an SH slot contains a scalar or image descriptor.
 struct DrawInputs {
     std::size_t offset, selectors, viewport, dimensions;
-    std::optional<std::size_t> parameters, phase, filter_step;
+    std::optional<std::size_t> parameters, phase, filter_step, color;
     bool missing_window_offset;
 };
 
@@ -54,7 +54,7 @@ DrawRequirements collect(const SubmissionCapture& capture, OnDispatch on_dispatc
     const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, memory},
                                                       capture.commands.address);
     DrawRequirements result;
-    // At most five intervals per draw. Only exact matches can share an ID.
+    // At most six intervals per draw. Only exact matches can share an ID.
     auto add = [&](Address address, std::size_t size) {
         for (std::size_t i = 0; i < result.ranges.size(); ++i) {
             const auto& range = result.ranges[i];
@@ -92,11 +92,13 @@ DrawRequirements collect(const SubmissionCapture& capture, OnDispatch on_dispatc
         draw.selectors = add(views.selectors_address(), 8);
         draw.viewport = add(views.viewport_buffer().load_address<2>(0), 8);
         draw.dimensions = add(views.dimensions_buffer().load_address<2>(0), 8);
-        if (fragment.profile == fragment_resource::Profile::modulated ||
-            fragment.profile == fragment_resource::Profile::procedural) {
+        if (fragment_resource::uses_parameters(fragment.profile)) {
             draw.parameters = add(parameter_buffer(*cmd).load_address<2>(0), 8);
             draw.phase = add(phase_buffer(*cmd).load_address<1>(0x570), 4);
         }
+        if (fragment.profile == fragment_resource::Profile::color)
+            draw.color = add(phase_buffer(*cmd).load_address<4>(ColorProgram::color_offset),
+                             4 * sizeof(Word));
         if (fragment_resource::is_filter(fragment.profile))
             draw.filter_step = add(phase_buffer(*cmd).load_address<1>(FilterProgram::step().byte_offset),
                                    sizeof(Word));
@@ -108,7 +110,7 @@ DrawRequirements collect(const SubmissionCapture& capture, OnDispatch on_dispatc
 }
 }
 
-// Describe up to five indirect shader inputs per draw and the relative scissor
+// Describe up to six indirect shader inputs per draw and the relative scissor
 // dependency in OBSERVED.md. No guest access or implied permission to read
 // memory. A producer must verify ownership, visibility and the observation
 // boundary separately. A captured range describes the original snapshot,

@@ -37,6 +37,11 @@ public:
     static constexpr ModulationLoad parameters() { return {16,0,2,2}; }
     static constexpr ModulationLoad phase() { return {12,0x570,1,4}; }
 
+    static constexpr bool pair_load(Word load) {
+        const Word pair = (load >> 6) & 127;
+        return (load & ~0x1fc0u) == 0xf4240008 && pair >= 16 && pair <= 104 && pair%2 == 0;
+    }
+
     static void validate_divisor(float value) {
         if (!std::isnormal(value) || value <= 0 || !std::isnormal(1.0f / value))
             throw Error{"invalid_procedural_divisor", parameters().offset, 0, 0, "fragment"};
@@ -81,7 +86,7 @@ inline ProceduralProgram procedural_detail::decode(std::span<const Word> code,
     expect(0xbfa00003, "unsupported_prefetch");
     expect(0xbefc0314, "invalid_procedural_m0");
     const Word load = take(), pair = (load >> 6) & 127;
-    if ((load & ~0x1fc0u) != 0xf4240008 || pair < 16 || pair > 104 || pair%2)
+    if (!ProceduralProgram::pair_load(load))
         throw Error{"invalid_procedural_pair", 2};
     expect(0xfa000000, "invalid_procedural_pair");
     expect(0xf4201a86, "invalid_procedural_phase");

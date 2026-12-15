@@ -10,7 +10,7 @@ inline std::size_t draw_surface_count(fragment_resource::Profile profile) {
     using enum fragment_resource::Profile;
     switch (profile) {
     case alpha_composite: return 3;
-    case interpolated: case masked: case modulated: case procedural:
+    case interpolated: case masked: case modulated: case procedural: case color:
     case horizontal_filter: case vertical_filter: return 1;
     default: throw Error{"unsupported_fragment_profile", 0};
     }

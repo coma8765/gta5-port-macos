@@ -72,7 +72,7 @@ SubmissionCapture capture_draw_inputs(const SubmissionCapture& capture, Provider
         if (!r) throw Error{"missing_draw_input", i, input.address, input.size, "resource"};
         if (r->address != input.address || r->bytes.size() != input.size)
             throw Error{"wrong_draw_input", i, input.address, input.size, "resource"};
-        // Retain only the four or eight active bytes, even if the provider
+        // Retain only the active bytes, even if the provider
         // reserved a much larger backing allocation for its result.
         staged.resources.push_back(*r);
     }
