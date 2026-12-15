@@ -727,12 +727,17 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->third_draw_passes = {
                                     state_pass(0x22, 0x2623e8, 0x2d77368),
                                     state_pass(0x23, 0x262408, 0x2d77380),
-                                    state_pass(0x20, 0x262428, 0x2d77338)};
+                                    state_pass(0x20, 0x262428, 0x2d77338, 0x26243d, 0x2d766f4, 0x6e0)};
                                 const auto& first_pair = startup.main_call->context_pairs.front();
                                 updates.push_back({Service::cx_indirect, context_indirect, image.bias + 0x3229f,
                                                    post_sp, dcb, 0, first_pair.wrapper, image.bias + 0x23270});
                                 updates.back().callers = PlatformCall::Callers{
                                     post_sp + 0x38, post_sp + 0x68, first_pair.wrapper, first_pair.caller};
+                                const auto split_sp = main_sp - 0x598;
+                                updates.push_back({Service::cx_indirect, context_indirect, image.bias + 0x3229f,
+                                                   split_sp, dcb, 0, image.bias + 0x267403, image.bias + 0x23270});
+                                updates.back().callers = PlatformCall::Callers{
+                                    split_sp + 0x38, split_sp + 0xd8, image.bias + 0x267403, image.bias + 0x1c928};
                                 // The first rebind and primitive setup after the draw
                                 // restart their own lists at the first unused pair.
                                 const auto rebind_sp = main_sp - 0x698;
