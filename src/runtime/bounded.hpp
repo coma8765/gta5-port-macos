@@ -76,6 +76,9 @@ struct Result {
     std::optional<gpu::Error> graphics_error;
     std::optional<DrawInputRecording> draw_inputs;
 
+    // Observers borrow the same original snapshot passed to submit_snapshot.
+    void notify_submission(const Limits&, std::array<uint64_t, 2> addresses) const noexcept;
+
     // Execution, diagnostics and verification always use submission.
     const auto& submission_for_file() const {
         return draw_inputs && draw_inputs->enriched ? draw_inputs->enriched : submission;

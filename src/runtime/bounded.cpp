@@ -11,6 +11,15 @@
 #include <stdexcept>
 
 namespace ps5::runtime {
+void Result::notify_submission(const Limits& limits, std::array<uint64_t, 2> addresses) const noexcept {
+    if (!submission || !limits.observe_submission) return;
+    try {
+        limits.observe_submission(*submission, addresses);
+    } catch (...) {
+        // Host output failure cannot replace the guest decode result.
+    }
+}
+
 void DrawInputRecording::stage(cpu::Engine& engine, const services::DirectMemory& memory,
                                const gpu::SubmissionCapture& source, uint64_t dcb_top, bool registered) noexcept {
     enriched.reset();
@@ -177,12 +186,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             session.capture_register_resources(*result.submission, recording);
             if (limits.observe_submission) {
                 const auto* registration = session.video_registration();
-                try {
-                    limits.observe_submission(*result.submission,
-                        registration ? registration->addresses : std::array<uint64_t, 2>{});
-                } catch (...) {
-                    // Host output failure cannot replace the guest decode result.
-                }
+                result.notify_submission(limits, registration ? registration->addresses : std::array<uint64_t, 2>{});
             }
             gpu::FrameQueue queue;
             gpu::submit_snapshot(queue, *result.submission);

@@ -1,6 +1,7 @@
 #include "runtime/agc_draw_inputs.hpp"
 #include "runtime/bounded.hpp"
 #include "runtime/generated_startup.hpp"
+#include "../gpu/color_submission.hpp"
 #include "../gpu/filter_submission.hpp"
 #include "../gpu/ordered_fixture.hpp"
 
@@ -23,8 +24,9 @@ void check(bool ok, const char* why) {
 
 // Relocate active scalar loads, including inherited bindings after each
 // restart. Rebuild the synchronization labels at the mapped DCB base.
-SubmissionCapture fixture(bool filter, Address pair = parameters) {
+SubmissionCapture fixture(bool filter, Address pair = parameters, bool color = false) {
     auto c = observed_fixture();
+    if (color) set_color_submission(c);
     if (filter) set_filter_submission(c,FilterAxis::horizontal);
     c.origin = Origin::live;
     c.queue_id = 4;
@@ -50,7 +52,7 @@ SubmissionCapture fixture(bool filter, Address pair = parameters) {
         if (r.address == 0x12000) r.address = base;
         if (r.address == 0x13000) r.address = base+8;
         if (r.address == 0x14000) r.address = base+16;
-        if (r.address == 0x15570 || r.address == 0x15584) r.address += constants-0x15000;
+        if (r.address == 0x154e0 || r.address == 0x15570 || r.address == 0x15584) r.address += constants-0x15000;
         if (r.address == 0x16000) r.address = pair;
         if (r.address == 0x31000) r.address = cx;
         if (r.address != 0x30000 && r.address != 0x33000 && r.address != 0x36000) continue;
@@ -80,7 +82,7 @@ struct Paused {
     DirectMemory direct;
     Paused() {
         engine->map(scratch,page,6);
-        for (Address physical : {0u,16384u,32768u,49152u}) {
+        for (Address physical : {Address{0},page,2*page,3*page,top-base,top-base+page}) {
             const auto size = physical == 3*page ? capacity : page;
             auto& memory = engine->memory();
             direct.allocate(memory,size,page,12,scratch);
@@ -92,6 +94,7 @@ struct Paused {
                 [&](Address address, auto data) { engine->map(address,data.size(),6); },cpu_only);
         }
         engine->protect_data(dcb,capacity,6);
+        engine->protect_data(top+page,page,6);
         check(direct.mapped(base,page) && !direct.mapped(base+4,8) && !direct.mapped(base,2*page),
               "whole mapping check changed");
         check(direct.gpu_contains(base,page) && direct.gpu_contains(parameters,8) &&
@@ -146,15 +149,26 @@ static void boundary(Origin origin, bool opt_in, bool match) {
     startup.entry = {.rip = trap, .rsp = stack};
     startup.targets.emplace(trap,&binding);
     startup.graphics = runtime::GraphicsSite{trap,match ? ret : ret+1,&binding,[](const auto&){
-        return runtime::SubmissionRanges{1,{commands,8},{},{},{}};
+        return runtime::SubmissionRanges{23,{commands,8},{},{},{{stack,8}}};
     }};
     runtime::Result result;
     // A reused report must never retain a save-only copy from an older run.
     result.draw_inputs.emplace().enriched = fixture(false);
     runtime::Limits limits;
     if (opt_in) limits.record_draw_inputs = true;
+    unsigned calls{};
+    bool observed{};
+    limits.observe_submission = [&](const SubmissionCapture& c, auto addresses) {
+        ++calls;
+        observed = result.submission && &c == &*result.submission &&
+                   c.queue_id == 23 && c.sequence == 1 && !result.graphics_error &&
+                   c.resources.size() == 1 && c.resources.front().address == stack &&
+                   addresses == std::array<uint64_t,2>{};
+        if (opt_in) throw std::runtime_error("observer offline");
+    };
     runtime::run_prepared(*engine,startup,result,limits,
                           std::chrono::steady_clock::now()+std::chrono::seconds(5));
+    check(calls == unsigned(match) && observed == match,"wrong observer delivery");
     check(result.exit.state.rip == trap+1 && result.exit.reason == cpu::Reason::service,
           "capture resumed service");
     check(bool(result.draw_inputs) == (opt_in && match && origin == Origin::live),
@@ -163,7 +177,7 @@ static void boundary(Origin origin, bool opt_in, bool match) {
         check(!result.submission && !result.graphics_error,"mismatched submit site captured");
         return;
     }
-    check(result.submission && result.submission->resources.empty() &&
+    check(result.submission && result.submission->resources.size() == 1 &&
           result.graphics_error && result.reason == "unsupported_operation" &&
           std::string_view(result.graphics_error->reason) == result.reason,
           "diagnostic changed submit outcome");
@@ -194,6 +208,102 @@ static void save_only(Paused& paused, const SubmissionCapture& input, std::strin
               "failure leaked partial file capture");
         check(encode_submission(*file) == encode_submission(input),"fallback bytes changed");
     }
+}
+
+// The phase and color addresses share a V#. Move it so the 16-byte
+// load crosses a boundary while the phase remains readable separately.
+static void move_constants(SubmissionCapture& c, Address rgba) {
+    auto it = std::ranges::find(c.resources,sh,&Resource::address);
+    check(it != c.resources.end(),"missing SH table");
+    for (size_t pos = 0; pos+8 <= it->bytes.size(); pos += 8) {
+        Word reg;
+        std::memcpy(&reg,it->bytes.data()+pos,4);
+        if (reg != 0x18) continue;
+        Word start = Word(rgba-ColorProgram::color_offset);
+        std::memcpy(it->bytes.data()+pos+4,&start,4);
+        return;
+    }
+    throw std::runtime_error("missing phase descriptor");
+}
+
+static void color_inputs(Paused& paused) {
+    const auto original = fixture(false,parameters,true);
+    auto missing = paused.strip(original);
+    const auto saved = missing;
+    constexpr auto active = constants + ColorProgram::color_offset;
+    const auto rgba = std::ranges::find(original.resources,active,&Resource::address);
+    check(rgba != original.resources.end() && rgba->bytes.size() == 16,"bad RGBA fixture");
+    auto& engine = *paused.engine;
+
+    // Five other active intervals must remain unchanged. No bytes between
+    // the independent RGBA and phase snapshots may enter the saved PS5S.
+    runtime::Result result;
+    result.submission = missing;
+    auto& record = result.draw_inputs.emplace();
+    record.stage(engine,paused.direct,*result.submission,top,true);
+    check(record.enriched && !record.reason && result.submission == saved,"color capture failed");
+    // Exercise the same observer delivery as the service boundary while
+    // a successful enriched copy is present. The two resource sets differ.
+    runtime::Limits limits;
+    limits.record_draw_inputs = true;
+    constexpr std::array<uint64_t,2> targets{0x200000000,0x200100000};
+    unsigned calls{};
+    bool observed{};
+    limits.observe_submission = [&](const SubmissionCapture& c, auto addresses) {
+        ++calls;
+        observed = &c == &*result.submission && c == saved && c.queue_id == 4 &&
+                   c.sequence == 17 && addresses == targets;
+        throw std::runtime_error("offline observer");
+    };
+    result.notify_submission(limits,targets);
+    check(calls == 1 && observed && !result.graphics_error && result.reason.empty() &&
+          &result.submission_for_file() == &record.enriched,"observer altered file capture");
+    const auto output = decode_submission(encode_submission(*result.submission_for_file()));
+    check(output.resources.size() == saved.resources.size()+6 &&
+          output.resources.size() == original.resources.size(),"wrong active range count");
+    for (const auto& r : original.resources)
+        check(std::ranges::find(output.resources,r) != output.resources.end(),"incorrect color data");
+
+    auto partial = missing;
+    partial.resources.push_back({active,{rgba->bytes.begin(),rgba->bytes.end()-1}});
+    save_only(paused,partial,"overlapping_submission_buffers");
+    auto overlap = missing;
+    move_constants(overlap,parameters-12);
+    save_only(paused,overlap,"overlapping_draw_inputs");
+
+    auto moved = missing;
+    const auto edge = top+page-16;
+    move_constants(moved,edge);
+    paused.reject(moved,"draw_input_not_visible",edge);
+    save_only(paused,moved,"draw_input_not_visible");
+    auto supplied = moved;
+    supplied.resources.push_back({edge,rgba->bytes});
+    paused.reject(supplied,"draw_input_not_visible",edge);
+    auto inactive = paused.strip(fixture(false));
+    move_constants(inactive,edge);
+    save_only(paused,inactive,{}); // Same inaccessible bytes, no active RGBA instruction.
+    engine.protect_data(top,page,6);
+    engine.write(edge,rgba->bytes);
+    const auto exact = runtime::capture_agc_draw_inputs(engine,paused.direct,moved,top);
+    check(std::ranges::find(exact.resources,Resource{edge,rgba->bytes}) != exact.resources.end(),
+          "exact RGBA at mapping end rejected");
+    move_constants(moved,edge+4);
+    paused.reject(moved,"unowned_draw_input",edge+4);
+
+    // A four-byte overlap of the last DCB bytes is still forbidden.
+    // Both the phase and the second part of RGBA are now GPU-readable.
+    for (Address address : {top-4,sh,cx,top-3*4096-256}) {
+        move_constants(moved,address);
+        save_only(paused,moved,"draw_input_dcb_alias");
+    }
+
+    // Reload the color fixture after the modulation control. Mutating
+    // only the very last byte must invalidate an existing snapshot.
+    missing = paused.strip(original);
+    missing.resources.push_back(*rgba);
+    engine.write(active+15,std::array<uint8_t,1>{0xfe});
+    paused.reject(missing,"stale_draw_input",active);
+    save_only(paused,missing,"stale_draw_input");
 }
 
 int main() try {
@@ -283,6 +393,7 @@ int main() try {
         paused.reject(missing,"stale_draw_input",active);
         paused.reject(result,"stale_draw_input",active);
     }
+    color_inputs(paused);
     check(!engine.began_execution(),"capture ran guest code");
 } catch (const Error& e) {
     std::cerr << e.reason << " at " << e.offset << '\n';

@@ -27,7 +27,9 @@ namespace ps5::runtime {
         // existing register snapshot cannot double as scalar provenance.
         if (address < dcb_top && (address >= bottom || bottom - address < size))
             throw Error{"draw_input_dcb_alias", i, address, size, "resource"};
-        if ((size != 4 && size != 8) || !direct.gpu_contains(address, size))
+        // Only complete planned DWORD, DWORDX2 and color DWORDX4 loads.
+        // The phase and color may share a descriptor but are separate reads.
+        if ((size != 4 && size != 8 && size != 16) || !direct.gpu_contains(address, size))
             throw Error{"unowned_draw_input", i, address, size, "resource"};
         if (!engine.gpu_readable(address, size))
             throw Error{"draw_input_not_visible", i, address, size, "resource"};
