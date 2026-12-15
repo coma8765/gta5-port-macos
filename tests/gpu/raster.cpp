@@ -56,7 +56,57 @@ static void rejects(const CommandEvent& event, std::string_view reason) {
     throw std::runtime_error("unsupported raster state accepted");
 }
 
+static void topology_changes() {
+    // Establish the CX registers once. UC writes then change only the
+    // primitive type or first vertex. Draw three inherits the line list.
+    const Word pairs[]{
+        0x10f, fp(16), 0x110, fp(16), 0x111, fp(-8), 0x112, fp(8),
+        0x113, fp(1), 0x114, fp(0), 0x94, 0x80000000, 0x95, 0x00100020, 0x1e0, 0,
+        0x242, 4, 0x242, 2, 0x24a, 24, 0x242, 4, 0x24a, 0
+    };
+    Snapshot ranges[]{{0x1000, {reinterpret_cast<const uint8_t*>(pairs), sizeof(pairs)}}};
+    const Word words[]{
+        0xc0039f00, 0x1000, 0, 0x80000000, 9,
+        0xc0036400, 0x1048, 0, 0x80000000, 1, 0xc0012d00, 6, 2,
+        0xc0036400, 0x1050, 0, 0x80000000, 1, 0xc0012d00, 24, 2,
+        0xc0036400, 0x1058, 0, 0x80000000, 1, 0xc0012d00, 12, 2,
+        0xc0036400, 0x1060, 0, 0x80000000, 2, 0xc0012d00, 6, 2
+    };
+    const auto events = CommandReducer{}.reduce_ordered({words, ranges}, 0x2000);
+    auto raster = [&](size_t i) {
+        return resolve_raster(std::get<CommandEvent>(events.at(i)), 32, 16);
+    };
+    const auto last = raster(3), tail = raster(2), stream = raster(1), first = raster(0);
+    require(last.topology == PrimitiveTopology::triangle_list && first.topology == last.topology &&
+            last.first_vertex == 0, "triangle state not restored");
+    require(tail.topology == PrimitiveTopology::line_list && stream.topology == tail.topology &&
+            tail.first_vertex == 24 && stream.vertex_count == 24 && tail.vertex_count == 12,
+            "line state not inherited");
+
+    rejects(reduce(0x94, 0x80000000, 2).back(), "unsupported_draw"); // three vertices
+    for (Word type : {0u, 1u, 3u, 6u, 0x10002u})
+        rejects(reduce(0x94, 0x80000000, type).back(), "unsupported_topology");
+    auto invalid = [&](RasterState state, std::string_view reason) {
+        try {
+            validate_raster(state, 32, 16, 17);
+        } catch (const Error& e) {
+            require(e.reason == reason && e.offset == 17, "wrong list diagnostic");
+            return;
+        }
+        throw std::runtime_error("invalid primitive list accepted");
+    };
+    auto bad = stream;
+    for (Word count : {0u, 2u, 3u, 4u, 12u, 26u}) {
+        bad.vertex_count = count;
+        invalid(bad, "unsupported_draw");
+    }
+    bad = first;
+    bad.topology = static_cast<PrimitiveTopology>(5);
+    invalid(bad, "unsupported_topology");
+}
+
 int main() try {
+    topology_changes();
     const auto full = resolve_raster(observed(0), 320, 180);
     require(full.scissor_width == 320 && full.scissor_height == 180, "incorrect window scissor");
     auto draws = reduce();

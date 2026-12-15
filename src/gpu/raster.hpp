@@ -15,14 +15,22 @@ struct RasterState {
     BlendMode blend = BlendMode::disabled;
     Word vertex_count = 3;
     Word first_vertex = 0;
+    PrimitiveTopology topology = PrimitiveTopology::triangle_list;
 };
+
+inline void validate_primitive_list(PrimitiveTopology topology, Word count, Word first, std::size_t offset) {
+    if (topology != PrimitiveTopology::line_list && topology != PrimitiveTopology::triangle_list)
+        throw Error{"unsupported_topology", offset};
+    const Word vertices = topology == PrimitiveTopology::line_list ? 2 : 3;
+    if (!ordered_draw_range(count, first) || count % vertices)
+        throw Error{"unsupported_draw", offset};
+}
 
 // Reject invalid encoder arguments even when called with a hand-built state.
 inline void validate_raster(const RasterState& r, Word width, Word height, std::size_t offset) {
     if (static_cast<unsigned>(r.blend) >= blend_mode_count)
         throw Error{"unsupported_blend", offset};
-    if (!ordered_draw_range(r.vertex_count, r.first_vertex))
-        throw Error{"unsupported_draw", offset};
+    validate_primitive_list(r.topology, r.vertex_count, r.first_vertex, offset);
     if (!width || !height || width > 16384 || height > 16384 ||
         !std::isfinite(r.x) || !std::isfinite(r.y) ||
         !std::isfinite(r.width) || !std::isfinite(r.height) ||
@@ -36,12 +44,12 @@ inline void validate_raster(const RasterState& r, Word width, Word height, std::
 
 // GFX10.3 PA_CL_VPORT_*, PA_SC_VPORT_SCISSOR_0_*, CB_BLEND0_CONTROL
 // and VGT_PRIMITIVE_TYPE. Register offsets are absolute dword indices.
-// One viewport, one scissor, fixed depth range [0,1], triangle list, MRT0.
+// One viewport, one scissor, fixed depth range [0,1], line or triangle list, MRT0.
 inline RasterState resolve_raster(const CommandEvent& draw, Word width, Word height,
                                   WindowOffset initial = WindowOffset::unknown) {
-    if (draw.kind != CommandKind::draw || !ordered_draw_range(draw.count, draw.first_vertex()))
-        throw Error{"unsupported_draw", draw.offset};
-    if (draw.require(0xc242) != 4) throw Error{"unsupported_topology", draw.offset};
+    if (draw.kind != CommandKind::draw) throw Error{"unsupported_draw", draw.offset};
+    const auto topology = static_cast<PrimitiveTopology>(draw.require(0xc242));
+    validate_primitive_list(topology, draw.count, draw.first_vertex(), draw.offset);
 
     auto fp = [&](Word reg) -> double { return std::bit_cast<float>(draw.require(reg)); };
     const double sx = fp(0xa10f), ox = fp(0xa110);
@@ -79,7 +87,7 @@ inline RasterState resolve_raster(const CommandEvent& draw, Word width, Word hei
     else if (control & 0xc000e000) throw Error{"unsupported_blend", draw.offset};
 
     RasterState result{ox - sx, oy + sy, 2 * sx, -2 * sy,
-                       left, top, right - left, bottom - top, blend, draw.count, draw.first_vertex()};
+                       left, top, right - left, bottom - top, blend, draw.count, draw.first_vertex(), topology};
     validate_raster(result, width, height, draw.offset);
     return result;
 }
