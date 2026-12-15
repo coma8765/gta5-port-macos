@@ -72,4 +72,30 @@ inline bool valid_vertex_config(cpu::Engine& engine, uint64_t sp, uint64_t id, u
     // committed table entry remains live and must still match the template.
     return pair && (drawing || word(sp + 0x50) == pair) && (!(copied || drawing) || word(dst) == pair);
 }
+
+// The next primitive writer clones the previous 512-byte block into
+// the adjacent downward allocation. Neither block may touch commands.
+inline bool valid_tail_copy(cpu::Engine& engine, const cpu::Registers& r, uint64_t bias,
+                            uint64_t dcb, uint64_t base, uint64_t cursor, const VertexDescriptors& staged) {
+    constexpr uint64_t tail = 4 * 1024 * 1024 - 3 * 4096;
+    const auto sp = r.rsp;
+    if (!sp || sp > UINT64_MAX - 0x1b8 || !bias || bias > UINT64_MAX - 0x263b32 ||
+        !cursor || !valid_command_buffer(engine, dcb, base, cursor, true) ||
+        r.rbp != sp + 0x28 || r.rdx != 512 ||
+        r.rsi != base + tail - 512 || r.rdi != base + tail - 1024) return false;
+    auto frame = [&](uint64_t offset, uint64_t parent, uint64_t resume) {
+        std::array<uint8_t, 16> data{};
+        return engine.memory().read(sp + offset, data) == cpu::CopyResult::ok &&
+               std::bit_cast<std::array<uint64_t, 2>>(data) ==
+                   std::array<uint64_t, 2>{sp + parent, bias + resume};
+    };
+    std::array<uint8_t, 8> down{};
+    VertexDescriptors source{};
+    return frame(0x28, 0x58, 0x24ee9) && frame(0x58, 0x98, 0x1a242) &&
+           frame(0x98, 0xc8, 0x261d56) && frame(0xc8, 0x138, 0x26236f) &&
+           frame(0x138, 0x1b8, 0x263b32) &&
+           engine.memory().read(dcb + 24, down) == cpu::CopyResult::ok &&
+           std::bit_cast<uint64_t>(down) == r.rdi &&
+           engine.memory().read(r.rsi, source) == cpu::CopyResult::ok && source == staged;
+}
 }

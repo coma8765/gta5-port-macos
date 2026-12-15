@@ -665,6 +665,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                                    primitive_sp + 32, primitive_sp + 48, dcb, image.bias, image.bias + 0x27e00});
                                 startup.main_call->primitive_copy = PlatformCall{
                                     Service::copy, user_trap + 10, image.bias + 0x247f4, primitive_sp + 32, 0, 0, 48};
+                                startup.main_call->tail_copy = PlatformCall{
+                                    Service::copy, user_trap + 10, image.bias + 0x24958, primitive_sp + 64,
+                                    services::DirectMemory::base + 0x3fcc00, services::DirectMemory::base + 0x3fce00, 512};
                                 for (const auto reserve_sp : {main_sp - 0x5c8, main_sp - 0x5f8}) {
                                     updates.push_back({Service::pixel_direct, user_trap + 180, image.bias + 0x22db2,
                                                        reserve_sp, dcb, image.bias + 0x24793, image.bias, image.bias + 0x23010});
