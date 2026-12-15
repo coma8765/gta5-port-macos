@@ -142,6 +142,8 @@ inline uint64_t agc_uc_add(cpu::Engine& engine, const cpu::Registers& args) {
     return indirect::add(engine, args, indirect::uc);
 }
 
+enum class ListSplit { none, surface, interpolants };
+
 struct RegisterList {
     uint64_t packet{}, table{}, count{}, pending{}, capacity{512};
     bool drawn{};
@@ -149,10 +151,15 @@ struct RegisterList {
     // A new page follows the three original tables and the three
     // 512-byte descriptor blocks. Only the empty split packet may move.
     uint64_t relocate_surface(cpu::Engine& engine, const cpu::Registers& args,
-                              uint64_t top, uint64_t tail, uint64_t cursor) {
-        constexpr uint64_t page = 4096, allocated = 4 * page + 3 * 512;
-        if (drawn || count || pending || capacity != 6 || top < allocated ||
-            table != top - 6 * 8 || tail != top - allocated || args.rsi != tail ||
+                              uint64_t top, uint64_t tail, uint64_t cursor,
+                              ListSplit split = ListSplit::surface) {
+        constexpr uint64_t page = 4096;
+        const bool mapped = split == ListSplit::interpolants;
+        const auto allocated = mapped ? 5 * page + 4 * 512 : 4 * page + 3 * 512;
+        const auto remaining = mapped ? 27u : 6u;
+        const auto previous_end = mapped ? top - (3 * page + 3 * 512) : top;
+        if (drawn || count || pending || split == ListSplit::none || capacity != remaining || top < allocated ||
+            table != previous_end - remaining * 8 || tail != top - allocated || args.rsi != tail ||
             packet != args.rdi || cursor < sizeof(indirect::Packet) ||
             packet != cursor - sizeof(indirect::Packet) || tail < cursor ||
             !engine.gpu_readable(tail, page))
@@ -175,17 +182,19 @@ struct RegisterList {
     }
 
     uint64_t restart(cpu::Engine& engine, const cpu::Registers& args, uint32_t header,
-                     uint64_t committed_end, bool surface_split = false) {
+                     uint64_t committed_end, ListSplit split = ListSplit::none) {
         std::array<uint8_t, 8> cursor{};
         if (!committed_end || args.rdi > UINT64_MAX - 23 ||
             engine.memory().read(args.rdi + 16, cursor) != cpu::CopyResult::ok ||
             std::bit_cast<uint64_t>(cursor) != committed_end)
             throw std::runtime_error("changed_restart_cursor");
-        // The target wrapper also closes a live prefix when its sixteen
-        // pairs cannot fit. Never apply that exception to SH or UC.
-        if (surface_split && (header != indirect::cx || capacity != 100 || count != 94))
+        // Only these two CX callers can close a live prefix before drawing.
+        const bool closing = split != ListSplit::none;
+        if (closing && (header != indirect::cx ||
+            (split == ListSplit::surface ? capacity != 100 || count != 94 :
+             split != ListSplit::interpolants || capacity != 54 || count != 27)))
             throw std::runtime_error("invalid_surface_split");
-        if (drawn == surface_split || pending || !count || count >= capacity || capacity > 512 ||
+        if (drawn == closing || pending || !count || count >= capacity || capacity > 512 ||
             !table || table > UINT64_MAX - 8 * capacity || args.rsi != table + 8 * count ||
             args.rdx || !engine.gpu_readable(table, capacity * 8))
             throw std::runtime_error("invalid_register_restart");
