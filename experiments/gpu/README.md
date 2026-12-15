@@ -569,3 +569,20 @@ cmp "$run/control.rgba" "$run/fragment.rgba"
 The optional output path must be new. Successful comparison establishes
 fragment behavior for these inputs. It gives no evidence of driver submission,
 the original draw's vertex processing, texture contents or presentation.
+
+To select a program from a resource-backed PS5S capture, give the zero-based
+automatic draw index as a decimal integer. Use a fresh output path.
+
+```sh
+run=$(mktemp -d)
+build/experiments/gpu/gpu_interpolation_metal --submission "$capture" 0 "$run/fragment.rgba"
+```
+
+The probe follows consecutive program LO/HI pairs from indirect SH tables
+through the selected draw. It matches a relocated pixel header and selects
+the supported 29-word entry within the corresponding code allocation.
+It rejects direct overrides, split pairs, ambiguous headers and incomplete
+code. A registration earlier in the table cannot substitute for the last
+binding. Other packets are inspected for structure only. The input must
+have empty dedicated shader fields. Only the shader comes from the capture.
+The same controlled vertices, texture and numeric check apply.
