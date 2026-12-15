@@ -1,6 +1,7 @@
 #pragma once
 #include "gpu/shader/interpolation.hpp"
 #include "gpu/shader/masked.hpp"
+#include "gpu/shader/modulation.hpp"
 #include "gpu/submission.hpp"
 
 #include <bitset>
@@ -133,7 +134,7 @@ inline std::optional<Allocation> match(const Resource& r, const Binding& program
     return Allocation{code, length};
 }
 
-enum class Profile { interpolated, masked };
+enum class Profile { interpolated, masked, modulated };
 
 // The profile determines both the extent and decoder. The masked program
 // has two exits, so stopping at the first S_ENDPGM would lose a branch.
@@ -152,24 +153,30 @@ inline WordBuffer resolve(const SubmissionCapture& capture, std::size_t draw_ind
     }
     if (!allocation) throw Error{"missing_fragment_header", program.offset, entry};
 
-    const std::size_t words = profile == Profile::masked ? masked_words : 29;
-    const std::size_t bytes = words * sizeof(Word);
     const auto [base, size] = *allocation;
     const auto it = std::ranges::find(capture.resources, base, &Resource::address);
-    if (it == capture.resources.end() || it->bytes.size() != size ||
-        entry < base || size < bytes || entry - base > size - bytes)
-        throw Error{"invalid_fragment_code", program.offset, base, size, "resource"};
-    WordBuffer result{entry, std::vector<Word>(words)};
-    for (std::size_t i = 0; i < words; ++i)
-        result.words[i] = Word(read(*it, entry - base + i * sizeof(Word), sizeof(Word)));
-    try {
-        if (profile == Profile::masked) decode_masked(result.words);
-        else decode_interpolation(result.words);
-    } catch (Error& e) {
-        e.locate(0, 0, entry);
-        throw;
+    auto extract = [&](std::size_t words, auto decode) {
+        const std::size_t bytes = words * sizeof(Word);
+        if (it == capture.resources.end() || it->bytes.size() != size ||
+            entry < base || size < bytes || entry - base > size - bytes)
+            throw Error{"invalid_fragment_code", program.offset, base, size, "resource"};
+        WordBuffer result{entry, std::vector<Word>(words)};
+        for (std::size_t i = 0; i < words; ++i)
+            result.words[i] = Word(read(*it, entry - base + i * sizeof(Word), sizeof(Word)));
+        try {
+            decode(result.words);
+        } catch (Error& e) {
+            e.locate(0, 0, entry);
+            throw;
+        }
+        return result;
+    };
+    switch (profile) {
+    case Profile::interpolated: return extract(29, decode_interpolation);
+    case Profile::masked: return extract(masked_words, decode_masked);
+    case Profile::modulated: return extract(modulation_words, decode_modulation);
     }
-    return result;
+    throw Error{"unsupported_fragment_profile", program.offset, entry};
 }
 }
 
@@ -181,5 +188,9 @@ inline WordBuffer resolve_interpolated_fragment(const SubmissionCapture& capture
 
 inline WordBuffer resolve_masked_fragment(const SubmissionCapture& capture, std::size_t draw_index) {
     return fragment_resource::resolve(capture, draw_index, fragment_resource::Profile::masked);
+}
+
+inline WordBuffer resolve_modulated_fragment(const SubmissionCapture& capture, std::size_t draw_index) {
+    return fragment_resource::resolve(capture, draw_index, fragment_resource::Profile::modulated);
 }
 }

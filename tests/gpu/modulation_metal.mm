@@ -1,5 +1,6 @@
 #import <Metal/Metal.h>
 #include "gpu/shader/modulation_msl.hpp"
+#include "probe_input.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -164,12 +165,16 @@ vertex ModulationInput cover(uint id [[vertex_id]], constant uint& mirror [[buff
 }
 
 int main(int argc, char** argv) try {
-    if (argc > 3) return fail("expected [entry.bin [out.rgba]]");
-    auto code = generated;
-    if (argc > 1) {
+    ProbeInput probe;
+    if (auto error = probe.read(argc, argv, resolve_modulated_fragment)) return fail(error);
+    auto storage = generated;
+    std::span<const Word> code = storage;
+    if (probe.submission) {
+        code = probe.selected.words;
+    } else if (argc > 1) {
         std::ifstream file(argv[1], std::ios::binary);
         if (!file) return fail("fragment unavailable");
-        file.read(reinterpret_cast<char*>(code.data()), sizeof(code));
+        file.read(reinterpret_cast<char*>(storage.data()), sizeof(storage));
         if (!file || file.peek() != std::char_traits<char>::eof() || file.bad())
             return fail("invalid modulation fragment extent");
     }
@@ -187,14 +192,15 @@ int main(int argc, char** argv) try {
         if (!device) return 77;
         Image out{};
         if (int rc = render(device, program, out)) return rc;
-        if (argc == 3) {
-            auto file = std::fopen(argv[2], "wbx");
+        if (probe.output) {
+            auto file = std::fopen(probe.output, "wbx");
             if (!file) return fail("cannot create new output");
             const auto written = std::fwrite(out.data(), 1, sizeof(out), file);
             if (std::fclose(file) || written != sizeof(out)) return fail("output write failed");
         }
-        std::cout << "Verified modulated fragment with synthetic UVs, uniforms and texture, "
-                     "32x32 RGBA8. No presentation.\n";
+        std::cout << "Verified modulated fragment";
+        if (probe.submission) std::cout << " for draw " << probe.draw_index;
+        std::cout << " with synthetic UVs, uniforms and texture, 32x32 RGBA8. No presentation.\n";
     }
     return 0;
 } catch (const Error& e) {
