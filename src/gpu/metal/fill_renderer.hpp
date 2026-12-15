@@ -6,15 +6,18 @@
 #import <Metal/Metal.h>
 #endif
 
-// An isolated, immutable plan for the dispatch sequence before the first
-// draw. No guest memory, synchronization or presentation is executed.
+enum class FillScope { initial, all };
+
+// The default probe stops at the first draw. Ordered consumers explicitly
+// select all dispatches and supply intervening graphics and synchronization.
 class FillBatch {
     using Word = ps5::gpu::Word;
     using Value = std::array<Word, 4>;
     struct Step {
         std::array<Word, ps5::gpu::fill_words> code;
         Value payload;
-        std::size_t slot;
+        Value expected;
+        std::size_t slot, offset, prior_draws;
     };
     struct Output {
         ps5::gpu::BufferExtent extent;
@@ -26,7 +29,16 @@ class FillBatch {
     friend class FillRenderer;
     friend struct FillEncoder;
 public:
-    explicit FillBatch(const ps5::gpu::SubmissionCapture&);
+    struct StepInfo {
+        ps5::gpu::BufferExtent extent;
+        Value expected;
+        std::size_t offset, prior_draws, slot;
+    };
+    explicit FillBatch(const ps5::gpu::SubmissionCapture&, FillScope = FillScope::initial);
+    StepInfo step(std::size_t index) const {
+        const auto& s = steps.at(index);
+        return {extent(s.slot), s.expected, s.offset, s.prior_draws, s.slot};
+    }
     std::size_t dispatches() const { return steps.size(); }
     std::size_t destinations() const { return outputs.size(); }
     std::size_t bytes() const { return total; }
@@ -56,7 +68,27 @@ struct FillEncoder {
         ps5::gpu::Address address;
         id<MTLBuffer> buffer;
     };
+    // One preparation per command buffer. Append nonempty consecutive
+    // groups in order. A group may never cross an intervening draw.
+    FillEncoder() = default;
+    FillEncoder(const FillEncoder&) = delete;
+    FillEncoder& operator=(const FillEncoder&) = delete;
+    int prepare(FillRenderer&, id<MTLCommandBuffer>, const FillBatch&);
+    int group(std::size_t first, std::size_t count);
+    const std::vector<Destination>& destinations() const { return buffers; }
+
+    // Compatibility path for a prefix without intervening graphics.
     static int encode(FillRenderer&, id<MTLCommandBuffer>, const FillBatch&,
                       std::vector<Destination>&);
+private:
+    struct Dispatch {
+        id<MTLComputePipelineState> pipeline;
+        std::array<ps5::gpu::Word, 4> payload;
+        std::size_t slot, prior_draws, groups;
+    };
+    id<MTLCommandBuffer> commands = nil;
+    std::vector<Destination> buffers;
+    std::vector<Dispatch> work;
+    std::size_t next{};
 };
 #endif
