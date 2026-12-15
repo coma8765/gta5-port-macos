@@ -1,0 +1,64 @@
+"""Exercise the raw RGBA stdout contract with generated PS5S submissions."""
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def fixture(mode):
+    return subprocess.check_output([sys.argv[2], mode], timeout=5)
+
+
+def replay(data, *options):
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "capture.ps5s"
+        path.write_bytes(data)
+        result = subprocess.run([sys.argv[1], "--submission", path, *options],
+                                capture_output=True, timeout=20)
+        assert path.read_bytes() == data
+        return result
+
+
+def reject(data, *options):
+    result = replay(data, *options)
+    assert result.returncode == 1 and result.stdout == b"", result.stderr
+    line = result.stderr.decode().strip()
+    assert "0x" not in line and "address" not in line and "operation" not in line, line
+    return dict(field.split("=", 1) for field in line.split())
+
+
+capture = fixture("replay")
+assert reject(capture, "--verify", "--verify")["reason"] == "invalid_arguments"
+assert reject(b"PS5S", "--verify") == {
+    "reason": "truncated_submission", "stage": "submission", "byte_offset": "4"}
+for options in ((), ("--verify",)):
+    second = reject(fixture("second_mask"), *options)
+    assert second == dict(reason="unsupported_color_mask", origin="generated", queue="17",
+                          sequence="93", draw_index_zero_based="1", stage="packet",
+                          packet_word_offset="267"), second
+    shader = reject(fixture("second_shader"), *options)
+    assert shader == dict(reason="missing_mask_end", origin="generated", queue="17",
+                          sequence="93", draw_index_zero_based="1", stage="fragment",
+                          shader_word_offset="42"), shader
+parameters = reject(fixture("bad_parameters"), "--verify")
+assert parameters["reason"] == "invalid_modulation_parameters"
+assert parameters["draw_index_zero_based"] == "0" and parameters["packet_word_offset"] == "192"
+missing = reject(fixture("filter_missing"), "--verify")
+assert missing["reason"] == "missing_range" and missing["stage"] == "resource", missing
+assert missing["draw_index_zero_based"] == "0" and missing["range_bytes"] == "4"
+assert "packet_word_offset" in missing
+
+# Every pixel is red after four fills and three dependent draws, including
+# the final draw into a blue target. Neither pass may leak a second image.
+expected = bytes((255, 0, 0, 255)) * (320 * 180)
+for options, passes, verified in (((), "1", "false"), (("--verify",), "2", "true")):
+    result = replay(capture, *options)
+    if result.returncode == 77 and passes == "1":
+        assert not result.stdout
+        sys.exit(77)
+    assert result.returncode == 0 and result.stdout == expected, result.stderr
+    tag, *fields = result.stderr.decode().split()
+    assert tag == "offscreen"
+    assert dict(field.split("=", 1) for field in fields) == dict(
+        draws="3", images="4", bytes=str(len(expected)), presented="false",
+        passes=passes, verified=verified, origin="generated", queue="17", sequence="93")

@@ -79,6 +79,12 @@ int main(int argc, char** argv) {
                 words.insert(words.end(), overwrite.begin(), overwrite.end());
             }
         }
+    } else if (mode == "bad_parameters") std::ranges::fill(bytes(0x16000), 0);
+    else if (mode == "replay" || mode == "second_mask" || mode == "second_shader") {
+        c.queue_id = 17;
+        c.sequence = 93;
+        if (mode == "second_mask") set(0x34000, 0x8f, 14);
+        if (mode == "second_shader") bytes(0x300060000)[42 * sizeof(Word)] ^= 1;
     } else if (mode == "invalid_vertex") bytes(0x300020000)[0] ^= 1;
     else if (mode == "partial_mask") c = observed_fixture(false,14);
     else if (mode == "invalid_mask") c = observed_fixture(false,15,14);
