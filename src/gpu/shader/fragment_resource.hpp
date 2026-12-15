@@ -68,18 +68,23 @@ inline Address read(const Resource& r, std::size_t pos, unsigned bytes) {
     return value;
 }
 
-// Mirror the pixel profiles and section layout of services::Shader without
-// linking a CPU engine. These pointers are already relocated guest addresses.
-inline std::optional<Allocation> match(const Resource& r, const Binding& program) {
+// Mirror services::Shader without linking a CPU engine. The stage fixes
+// both the registration profile and the consecutive LO/HI register pair.
+enum class Stage : uint8_t { compute = 0, pixel = 1 };
+
+inline std::optional<Allocation> match(const Resource& r, const Binding& program,
+                                       Stage stage = Stage::pixel) {
     constexpr Address limit = Address{1} << 48;
     const auto size = r.bytes.size();
-    const bool embedded = size == 344;
-    if (!embedded && (size < 360 || size > 392 || size % 8)) return {};
+    const bool compute = stage == Stage::compute;
+    const bool embedded = compute ? (size == 304 || size == 328) : size == 344;
+    if (!embedded && (compute || size < 360 || size > 392 || size % 8)) return {};
+    const Word lo = compute ? 0x20c : 8;
     auto word = [&](std::size_t pos) { return Word(read(r, pos, 4)); };
     const auto code = read(r, 16, 8);
     const auto length = word(68);
     if (!r.address || r.address % 8 || r.address > limit - size ||
-        word(0) != 0x34333231 || word(4) != 0x18 || word(64) != size || r.bytes[90] != 1 ||
+        word(0) != 0x34333231 || word(4) != 0x18 || word(64) != size || r.bytes[90] != uint8_t(stage) ||
         !code || code % 256 || !length || length % 16 || code > limit - length)
         return {};
     if (embedded) {
@@ -116,15 +121,15 @@ inline std::optional<Allocation> match(const Resource& r, const Binding& program
     for (unsigned i = 0; i < 5; ++i)
         if (!section(user + 8*i, 2 * read(r, user + 44 + 2*i, 2), 2)) return {};
 
-    // A relocated pixel header contains exactly one consecutive pair.
+    // A relocated shader header contains exactly one consecutive pair.
     // Check all HI flag bits before extracting the address bits.
     const auto sh = read(r, 32, 8) - r.address;
     bool found = false;
     for (unsigned i = 0; i < count; ++i) {
         const auto pos = sh + 8*i;
-        if (word(pos) == 9) return {};
-        if (word(pos) != 8) continue;
-        if (found || i+1 >= count || word(pos+8) != 9 ||
+        if (word(pos) == lo + 1) return {};
+        if (word(pos) != lo) continue;
+        if (found || i+1 >= count || word(pos+8) != lo + 1 ||
             word(pos+4) != program.lo || word(pos+12) != program.hi) return {};
         found = true;
         ++i;
