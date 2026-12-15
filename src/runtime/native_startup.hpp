@@ -132,6 +132,19 @@ struct MainCall {
     std::array<SurfacePass, 3> third_draw_passes{};
     SurfacePass later_lines{}, later_restore{}, repeated_lines{}, sampler_pass{};
     SamplerRestore sampler_restore{};
+    SurfacePass compute_lines{}, compute_restore{}, repeated_triangles{};
+
+    const SurfacePass* triangle_restore(const SurfacePass* active) const {
+        const auto checked = [&](const SurfacePass& prior, const SurfacePass& next) {
+            return next.state_return == next.context.resume &&
+                   next.context.restores(active->context, prior.context) ? &next : nullptr;
+        };
+        if (active == &stream_pass) return checked(post_pass, restored_pass);
+        if (active == &later_lines) return checked(third_draw_passes.back(), later_restore);
+        if (active == &compute_lines) return checked(sampler_pass, compute_restore);
+        return nullptr;
+    }
+
     std::vector<SurfacePass> surface_passes{};
     std::vector<PlatformCall> embedded_shaders{};
     uint64_t worker_lock_depth{};

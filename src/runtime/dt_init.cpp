@@ -467,7 +467,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     };
     auto line_list = [&] {
         return surface_pass == &main.stream_pass || surface_pass == &main.later_lines ||
-               surface_pass == &main.repeated_lines;
+               surface_pass == &main.repeated_lines || surface_pass == &main.compute_lines;
     };
     // A primitive bind spans four verified returns. Select its caller
     // once, since the second service runs at a different stack depth.
@@ -1747,6 +1747,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     surface_pass = nullptr;
                 }
                 if (call.surface_sync && surface_pass && call.callers->parent_resume == surface_pass->surface_return) {
+                    if (surface_pass == &main.sampler_pass) {
+                        if (!main.compute_lines.context.repeats_lines(main.repeated_lines.context,
+                                                                     surface_pass->context)) return event;
+                        pending_context = &main.compute_lines;
+                    }
                     if (surface_pass == &main.restored_pass) pending_context = &main.following_pass;
                     if (surface_pass == &main.third_draw_passes.back()) {
                         if (!main.later_lines.context.repeats_lines(main.stream_pass.context, surface_pass->context))
@@ -2435,15 +2440,17 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                             surface_pass->context, main.third_draw_passes.back().context)) return event;
                     pending_context = &main.repeated_lines;
                 }
-                if ((surface_pass == &main.stream_pass || surface_pass == &main.later_lines) &&
-                    prim_group == &main.topology_update) {
-                    const bool later = surface_pass == &main.later_lines;
-                    const auto& restore = later ? main.later_restore : main.restored_pass;
-                    const auto& previous = later ? main.third_draw_passes.back() : main.post_pass;
-                    if (!restore.context.restores(surface_pass->context, previous.context)) return event;
-                    pending_context = &restore;
+                if (line_list() && surface_pass != &main.repeated_lines && prim_group == &main.topology_update) {
+                    pending_context = main.triangle_restore(surface_pass);
+                    if (!pending_context) return event;
                 }
                 if (prim_group == &main.topology_update) {
+                    if (surface_pass == &main.compute_restore) {
+                        const auto& repeated = main.repeated_triangles.context;
+                        if (!repeated.restores(main.compute_lines.context, surface_pass->context) ||
+                            repeated.resume == main.sampler_pass.context.resume) return event;
+                        pending_context = &main.repeated_triangles;
+                    }
                     const auto& passes = main.third_draw_passes;
                     for (size_t i = 1; i < passes.size(); ++i)
                         if (surface_pass == &passes[i - 1]) pending_context = &passes[i];
