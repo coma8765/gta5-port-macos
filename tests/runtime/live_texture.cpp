@@ -1826,6 +1826,37 @@ int main(int argc, char** argv) try {
     test_agc_direct();
     test_draw_auto();
     test_pixel_reservation();
+    {
+        using namespace ps5::runtime;
+        live_profile::SyncSites sites(0x800000, 0x900000, [](auto, uint64_t address, const char*) { return address; });
+        std::vector<PlatformCall> calls;
+        sites.append_sampler(calls, 0x100000);
+        sites.append_surfaces(calls, 0x100000, NestedSurface{0x100000 - 0x5c8, 0xa61d85});
+        sites.append(calls, 0x100000 - 0x558, 0x100000 - 0x460, 0x1cffe, 0x261efd);
+        sites.append(calls, 0x100000 - 0x5f8, 0x100000 - 0x4c0, 0x1d527, 0x1c8c4);
+        size_t index{};
+        for (auto profile : {0x35fa, 0x1a371, 0x2621f6, 0x261d85, 0x261efd, 0x1c8c4}) {
+            const auto first = index;
+            const bool sampler = profile != 0x261efd && profile != 0x1c8c4;
+            PixelSyncOrder order;
+            while (index < calls.size() && calls[index].sync_profile == uint64_t(profile)) {
+                const auto& expected = calls[index];
+                for (auto other : {0x35fa, 0x1a371, 0x2621f6, 0x261d85, 0x261efd, 0x1c8c4}) {
+                    if (other != profile && order.accepts_profile(expected, other, sampler))
+                        throw std::runtime_error("crossed synchronization callers");
+                }
+                if (!order.accepts_profile(expected, profile, sampler))
+                    throw std::runtime_error("unexpected synchronization order");
+                order.returned(expected);
+                ++index;
+            }
+            if (index - first != (profile == 0x261efd || profile == 0x1c8c4 ? 14u : 13u) ||
+                calls[first].source != 16 || calls[index - 1].service != Service::acquire ||
+                calls[index - 1].source)
+                throw std::runtime_error("lost synchronization profile through global acquire");
+        }
+        if (index != calls.size()) throw std::runtime_error("unexpected sync services");
+    }
     test_agc_payload();
     test_agc_event();
     test_agc_compute();

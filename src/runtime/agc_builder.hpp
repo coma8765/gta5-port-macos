@@ -2,6 +2,30 @@
 #include "runtime/native_startup.hpp"
 
 namespace ps5::runtime {
+// The normal flush emits three events. The sampler omits the last one.
+// SyncBuilder independently checks the copy, patch and acquire frames.
+class PixelSyncOrder {
+    unsigned events{};
+public:
+    bool accepts_profile(const PlatformCall& call, uint64_t profile, bool sampler) const {
+        return profile && call.sync_profile == profile && accepts(call, sampler);
+    }
+
+    bool accepts(const PlatformCall& call, bool sampler) const {
+        if (call.surface_sync != sampler) return false;
+        constexpr uint64_t kinds[]{16, 46, 44};
+        if (events < (sampler ? 2u : 3u))
+            return call.service == Service::event_write && call.source == kinds[events];
+        return call.service == Service::scratch || call.service == Service::scratch_copy ||
+               call.service == Service::scratch_patch || call.service == Service::acquire;
+    }
+
+    void returned(const PlatformCall& call) {
+        if (call.service == Service::event_write) ++events;
+        if (call.service == Service::acquire && !call.source) events = 0;
+    }
+};
+
 // The copy wrapper's parent is the patch and range-acquire frame. The
 // global acquire runs in its caller, 0x80 bytes above that builder.
 class SyncBuilder {

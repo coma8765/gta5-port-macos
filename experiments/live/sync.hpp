@@ -81,7 +81,10 @@ public:
         calls.back().callers = inner;
         calls.push_back({Service::acquire, acquire, bias + 0x32aa9, builder - 8, dcb, 0, 0, bias + 0x23190});
         calls.back().callers = outer;
-        for (auto i = first; i < calls.size(); ++i) calls[i].surface_sync = surface;
+        for (auto i = first; i < calls.size(); ++i) {
+            calls[i].surface_sync = surface;
+            calls[i].sync_profile = parent_resume;
+        }
     }
 };
 }

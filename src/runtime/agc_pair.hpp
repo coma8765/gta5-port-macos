@@ -65,7 +65,7 @@ struct PostDrawContext {
 
     bool selected(uint64_t owner, auto word) const {
         if (selector != 0x20 && selector != 0x22 && selector != 0x23 &&
-            selector != 0x24 && selector != 0x28 && selector != 0x31) return false;
+            selector != 0x24 && selector != 0x28 && selector != 0x31 && selector != 0x32) return false;
         const uint64_t slot = 0x948 + selector * 32 + 8;
         return owner && owner <= UINT64_MAX - slot - 7 && state && state <= UINT64_MAX - 19 &&
                word(owner + slot) == state;
