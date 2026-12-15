@@ -129,10 +129,12 @@ class StaticDispatch {
 public:
     uint64_t packet{};
     unsigned sampler{};
+    static constexpr uint64_t sampler_bytes = 16 + 148 + 64;
 
     // Two event packets, a scratch copy and two acquire packets.
     bool next_sampler(uint64_t up) {
-        if (stage != Stage::dispatch || sampler || up < end || up - end != 16 + 148 + 64)
+        if (stage != Stage::dispatch || sampler >= 2 || up < end || up >= tail ||
+            up - end != (sampler + 1) * sampler_bytes)
             return false;
         ++sampler;
         return true;
@@ -182,7 +184,7 @@ public:
 
     bool matches(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t up, uint64_t down,
                  const auto& cursor) const {
-        return packet && buffer == dcb && up == end + sampler * (16 + 148 + 64) && tail == down &&
+        return packet && buffer == dcb && up >= end && up - end == sampler * sampler_bytes && tail == down &&
                base <= UINT64_MAX - 0x400000 && tail == base + 0x400000 - 0x8600 &&
                cursor.matches(engine, dcb, base, up, tail) &&
                (stage == Stage::dispatch || valid_command_buffer(engine, dcb, base, end, false, tail)) &&

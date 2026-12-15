@@ -101,6 +101,16 @@ inline void test_static_dispatch() {
     put(dcb + 16, second);
     put(packet + 4, 16u);
     if (matches(second)) throw std::runtime_error("changed dispatch at second sampler");
+    put(packet + 4, 17u);
+    constexpr auto third = second + 16 + sizeof(scratch_words) + 64;
+    if (saved.next_sampler(third - 4) || saved.next_sampler(third + 4) ||
+        !saved.next_sampler(third) || matches(third))
+        throw std::runtime_error("incorrect third sampler transition");
+    put(dcb + 16, third);
+    if (!matches(third) || saved.next_sampler(third + (third - second)))
+        throw std::runtime_error("incorrect final sampler count");
+    put(upload + 16, 18u);
+    if (matches(third)) throw std::runtime_error("changed upload at third sampler");
 }
 
 inline void test_agc_compute_guard() {

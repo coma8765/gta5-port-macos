@@ -94,10 +94,76 @@ inline void test_static_sampler() {
     if (next()) throw std::runtime_error("first sampler slot changed after acquire");
     saved[owner + 0x690] = input;
     if (!next()) throw std::runtime_error("failed checks consumed the second sampler");
+    auto third_sampler = [&] { return static_sampler(bias, dcb, surface, word, 2); };
+    auto prior_only = [&](uint64_t address) {
+        if (address == owner + 0x6d0)
+            throw std::runtime_error("second sampler read future input");
+        return word(address);
+    };
+    if (third_sampler() || !static_sampler(bias, dcb, surface, prior_only, 1))
+        throw std::runtime_error("incorrect input prefix at second sampler");
+
+    constexpr uint64_t third = bias + 0x2d762a4;
+    const auto second_frame = saved;
+    saved[owner + 0x6d0] = third;
+    saved[sp + 0x98] = second + 4;
+    for (auto offset : {0xa8, 0xb8, 0xe8, 0x110}) saved[sp + offset] = third;
+    saved[sp + 0x130] = bias + 0x262bb1;
+    if (valid() || next() || third_sampler())
+        throw std::runtime_error("third input accepted before index advance");
+    saved[sp + 0xc0] = 2ull << 32;
+    saved[sp + 0xf0] = (2ull << 32) | (bias + 0x2d74300);
+    saved[sp + 0x118] = (2ull << 32) | owner;
+    if (valid() || next() || !third_sampler())
+        throw std::runtime_error("incorrect third static sampler frame");
+    const auto third_frame = saved;
+    for (auto& [address, value] : saved) {
+        ++value;
+        if (third_sampler()) throw std::runtime_error("changed third sampler caller accepted");
+        --value;
+    }
+    for (const auto& prior : {first_frame, second_frame}) {
+        // Even a single stale packed index is enough to reject the frame.
+        for (auto offset : {0xc0, 0xf0, 0x118, 0x130, 0xa8, 0xb8, 0xe8, 0x110}) {
+            saved[sp + offset] = prior.at(sp + offset);
+            if (third_sampler()) throw std::runtime_error("stale third sampler argument");
+            saved[sp + offset] = third_frame.at(sp + offset);
+        }
+    }
+    for (auto previous : {input + 4, second, third + 4, surface.target + 4}) {
+        saved[sp + 0x98] = previous;
+        if (third_sampler()) throw std::runtime_error("wrong prior sampler view");
+    }
+    saved[sp + 0x98] = second + 4;
+    for (auto offset : {0x690, 0x6a0, 0x6d8}) {
+        std::swap(saved[owner + offset], saved[owner + 0x6d0]);
+        if (third_sampler()) throw std::runtime_error("crossed sampler binding slots");
+        std::swap(saved[owner + offset], saved[owner + 0x6d0]);
+    }
+    // A coherent replacement of the current input cannot stand in for
+    // the expected target, even if the owner and all frame copies agree.
+    for (auto replacement : {input, second, surface.target}) {
+        saved[owner + 0x6d0] = replacement;
+        for (auto offset : {0xa8, 0xb8, 0xe8, 0x110}) saved[sp + offset] = replacement;
+        if (third_sampler()) throw std::runtime_error("substituted third sampler input");
+    }
+    // Once all slots are populated, older inputs remain readable. The
+    // live frame must still identify exactly one step of the sequence.
+    const std::array frames{&first_frame, &second_frame, &third_frame};
+    for (unsigned current = 0; current < frames.size(); ++current) {
+        saved = *frames[current];
+        saved[owner + 0x6a0] = second;
+        saved[owner + 0x6d0] = third;
+        for (unsigned expected = 0; expected < frames.size(); ++expected) {
+            if (static_sampler(bias, dcb, surface, word, expected) != (current == expected))
+                throw std::runtime_error("static sampler progression lost caller identity");
+        }
+    }
+
     auto no_read = [](uint64_t) -> uint64_t {
         throw std::runtime_error("unsupported static sampler read");
     };
-    for (unsigned invalid : {2u, 3u, UINT32_MAX}) {
+    for (unsigned invalid : {3u, 4u, UINT32_MAX}) {
         if (static_sampler(bias, dcb, surface, no_read, invalid))
             throw std::runtime_error("unsupported static sampler index");
     }
@@ -115,7 +181,7 @@ inline void test_static_sampler() {
     saved = first_frame;
     // Neither index zero nor its validator should consume the next input.
     auto only_first = [&](uint64_t address) {
-        if (address == owner + 0x6a0 || address == sp + 0x98)
+        if (address == owner + 0x6a0 || address == owner + 0x6d0 || address == sp + 0x98)
             throw std::runtime_error("first sampler read second-only input");
         return word(address);
     };
