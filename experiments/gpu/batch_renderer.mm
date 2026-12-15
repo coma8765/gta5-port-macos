@@ -4,12 +4,15 @@
 #include "gpu/shader/modulation_msl.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <map>
 #include <numbers>
 #include <set>
+#include <stdexcept>
 
 using namespace ps5::gpu;
 
@@ -154,6 +157,22 @@ struct BatchRenderer::Resources {
     std::map<Address, id<MTLTexture>> textures;
     unsigned translations{}, pipelines{}, allocations{};
     uint64_t completion_us{};
+    uint64_t last_token{}, leased{};
+    std::atomic<uint64_t> completed{};
+
+    int encode(std::span<const BatchImage> images, std::span<const BatchDraw> draws,
+               Address final_target, const FillBatch* batch, id<MTLCommandBuffer> __strong& commands) {
+        if (leased) return fail("batch_busy");
+        const Plan plan(images, draws, final_target, batch);
+        if (int rc = prepare(plan, draws)) return rc;
+        commands = [queue commandBuffer];
+        if (!commands) return fail("batch_commands");
+        if (batch)
+            if (int rc = clear(commands, plan, *batch)) return rc;
+        for (size_t i = 0; i < draws.size(); ++i)
+            if (int rc = draw(commands, plan.keys[i], draws[i])) return rc;
+        return 0;
+    }
 
     int prepare(const Plan& plan, std::span<const BatchDraw> draws) {
         // Validate every missing program before creating or evicting objects.
@@ -276,7 +295,11 @@ struct BatchRenderer::Resources {
     }
 };
 
-BatchRenderer::BatchRenderer() : resources(std::make_unique<Resources>()) {}
+BatchRenderer::BatchRenderer() : resources(std::make_shared<Resources>()) {}
+BatchRenderer::BatchRenderer(id<MTLDevice> device) : BatchRenderer() {
+    if (!device) throw std::invalid_argument("missing_batch_device");
+    resources->device = device;
+}
 BatchRenderer::~BatchRenderer() = default;
 unsigned BatchRenderer::translations() const { return resources->translations; }
 unsigned BatchRenderer::pipelines() const { return resources->pipelines; }
@@ -288,15 +311,9 @@ int BatchRenderer::run(std::span<const BatchImage> images, std::span<const Batch
     using namespace std::chrono;
     @autoreleasepool {
         const auto start = steady_clock::now();
-        const Plan plan(images, draws, final_target, fills);
         auto& r = *resources;
-        if (int rc = r.prepare(plan, draws)) return rc;
-        auto commands = [r.queue commandBuffer];
-        if (!commands) return fail("batch_commands");
-        if (fills)
-            if (int rc = r.clear(commands, plan, *fills)) return rc;
-        for (size_t i = 0; i < draws.size(); ++i)
-            if (int rc = r.draw(commands, plan.keys[i], draws[i])) return rc;
+        id<MTLCommandBuffer> commands = nil;
+        if (int rc = r.encode(images, draws, final_target, fills, commands)) return rc;
         [commands commit];
         [commands waitUntilCompleted];
         const auto done = steady_clock::now();
@@ -309,4 +326,37 @@ int BatchRenderer::run(std::span<const BatchImage> images, std::span<const Batch
         r.completion_us = duration_cast<microseconds>(done-start).count();
         return 0;
     }
+}
+
+int BatchRenderer::submit(std::span<const BatchImage> images, std::span<const BatchDraw> draws,
+                          Address final_target, const FillBatch* fills, uint64_t token,
+                          Completion completion) {
+    @autoreleasepool {
+        // The block retains the complete resource set through completion.
+        // It never dereferences the renderer or borrowed batch afterwards.
+        auto owner = resources;
+        if (!completion || token <= owner->last_token) return fail("invalid_batch_request");
+        id<MTLCommandBuffer> commands = nil;
+        if (int rc = owner->encode(images, draws, final_target, fills, commands)) return rc;
+        auto texture = owner->textures.at(final_target);
+        owner->leased = owner->last_token = token;
+        [commands addCompletedHandler:^(id<MTLCommandBuffer> result) {
+            const auto start = result.GPUStartTime;
+            const auto seconds = start > 0 ? result.GPUEndTime - start : 0;
+            NSError *error = nil;
+            if (result.status != MTLCommandBufferStatusCompleted)
+                error = result.error ?: [NSError errorWithDomain:@"BatchRenderer" code:1 userInfo:nil];
+            owner->completed.store(token);
+            completion(token, error ? nil : texture,
+                       std::isfinite(seconds) && seconds > 0 ? seconds : 0, error);
+        }];
+        [commands commit];
+        return 0;
+    }
+}
+
+bool BatchRenderer::retire(uint64_t token) {
+    if (!token || token != resources->leased || token != resources->completed.load()) return false;
+    resources->leased = 0;
+    return true;
 }
