@@ -10,12 +10,7 @@
 using namespace ps5::gpu;
 
 namespace {
-constexpr std::size_t max_steps = 64;
 constexpr std::size_t max_storage = 64 * 1024 * 1024;
-
-bool overlaps(const BufferExtent& dst, Address base, std::size_t bytes) {
-    return dst.address <= base ? base - dst.address < dst.size : dst.address - base < bytes;
-}
 
 // Require one fresh direct LO/HI run per dispatch, as captured by
 // capture_agc_shaders. Do not inherit an entry from a previous list.
@@ -37,7 +32,7 @@ void check_bindings(Submission input) {
                     throw Error{"indirect_fill_binding", packet.offset};
         } else if (packet.opcode == 0x15) {
             if (!bound) throw Error{"missing_fill_binding", packet.offset};
-            if (++count > max_steps) throw Error{"fill_batch_limit", packet.offset};
+            if (++count > max_fill_steps) throw Error{"fill_batch_limit", packet.offset};
             bound = false;
         }
     }
@@ -95,16 +90,14 @@ FillBatch::FillBatch(const SubmissionCapture& capture) {
         // This profile needs no previous destination. Treat commands and
         // every captured snapshot (including other kernels) as immutable.
         const auto dst = dispatch.destination();
-        if (overlaps(dst, capture.commands.address, input.words.size_bytes()))
-            throw Error{"fill_resource_alias", cmd->offset};
+        check_fill_input(dst, capture.commands.address, input.words.size_bytes(), cmd->offset);
         for (const auto& r : resources)
-            if (overlaps(dst, r.address, r.data.size()))
-                throw Error{"fill_resource_alias", cmd->offset};
+            check_fill_input(dst, r.address, r.data.size(), cmd->offset);
         std::size_t slot = 0;
         for (; slot < outputs.size(); ++slot) {
             const auto other = outputs[slot].extent;
             if (dst.address == other.address && dst.size == other.size) break;
-            if (overlaps(dst, other.address, other.size))
+            if (fill_overlaps(dst, other.address, other.size))
                 throw Error{"partial_fill_alias", cmd->offset};
         }
         if (slot == outputs.size()) {
