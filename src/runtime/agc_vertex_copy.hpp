@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime/agc_compute_guard.hpp"
 #include "runtime/native_startup.hpp"
+#include "runtime/agc_topology.hpp"
 
 namespace ps5::runtime {
 inline bool valid_vertex_copy(cpu::Engine& engine, const cpu::Registers& r, const PlatformCall& site,
@@ -72,6 +73,30 @@ inline bool valid_vertex_config(cpu::Engine& engine, uint64_t sp, uint64_t id, u
     // committed table entry remains live and must still match the template.
     return pair && (drawing || word(sp + 0x50) == pair) && (!(copied || drawing) || word(dst) == pair);
 }
+
+// A new register page separates the last stream descriptor block from
+// the direct draw. Never derive the destination by subtracting one block.
+struct DirectTail {
+    static constexpr uint64_t previous = 0x3fca00;
+    static constexpr uint64_t page = 0x3fba00;
+    static constexpr uint64_t slot = page - 512;
+    uint64_t writer{};
+
+    bool matches(cpu::Engine& engine, const cpu::Registers& args, uint64_t bias, uint64_t dcb,
+                 uint64_t base, uint64_t cursor, uint64_t owner, const VertexDescriptors& staged) const {
+        if (writer <= 0x110 || writer > UINT64_MAX - 0x1a8 || args.rsp != writer + 64 ||
+            args.rbp != args.rsp + 0x28 || !cursor || args.rdx != 512 ||
+            !valid_command_buffer(engine, dcb, base, cursor, true, base + slot) ||
+            args.rsi != base + previous || args.rdi != base + slot ||
+            !valid_direct_topology(engine, writer - 0x110, dcb, bias, owner, true)) return false;
+        std::array<uint8_t, 16> frame{};
+        VertexDescriptors live{};
+        return engine.memory().read(args.rbp, frame) == cpu::CopyResult::ok &&
+               std::bit_cast<std::array<uint64_t, 2>>(frame) ==
+                   std::array<uint64_t, 2>{writer + 0x98, bias + 0x24ee9} &&
+               engine.memory().read(args.rsi, live) == cpu::CopyResult::ok && live == staged;
+    }
+};
 
 // The next primitive writer clones the previous 512-byte block into
 // the adjacent downward allocation. Neither block may touch commands.

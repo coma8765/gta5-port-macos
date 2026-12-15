@@ -2,7 +2,77 @@
 #include "runtime/agc_vertex_copy.hpp"
 #include "services/memory.hpp"
 
+inline void test_direct_tail_copy() {
+    using namespace ps5;
+    constexpr uint64_t base = 0x100020000, top = base + 4 * 1024 * 1024;
+    constexpr uint64_t bias = 0x800000, dcb = bias + 0x2d74368, owner = 0x123000;
+    constexpr uint64_t writer = 0x100408, cursor = base + 1024;
+    auto engine = cpu::unicorn();
+    engine->map(0x100000, 16384, 6);
+    engine->map(dcb & ~uint64_t{16383}, 16384, 6);
+    engine->map(base, top - base, 6);
+    engine->protect_data(base, top - base, 6);
+    auto put = [&](uint64_t address, const auto& value) {
+        engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    cpu::Registers copy{};
+    copy.rsp = writer + 64;
+    copy.rbp = copy.rsp + 0x28;
+    copy.rsi = top - 3 * 4096 - 3 * 512;
+    copy.rdi = copy.rsi - 4096 - 512;
+    copy.rdx = 512;
+    put(dcb, std::array<uint64_t, 4>{base, top, cursor, copy.rdi});
+    put(dcb + 0x41c, 4u);
+    put(copy.rbp, writer + 0x98);
+    put(copy.rbp + 8, bias + 0x24ee9);
+    put(writer + 0x98, writer + 0xb8);
+    put(writer + 0xa0, bias + 0x1c87c);
+    put(writer + 0xa8, uint64_t(owner | (5ull << 32)));
+    put(writer + 0xb0, dcb);
+    put(writer + 0xb8, writer + 0x128);
+    put(writer + 0xc0, bias + 0x26273c);
+    put(writer + 0x108, owner);
+    put(writer + 0x110, owner);
+    put(writer + 0x128, writer + 0x1a8);
+    put(writer + 0x130, bias + 0x263b32);
+    runtime::VertexDescriptors views{};
+    std::array<uint8_t, 512> source{}, result{};
+    std::array<uint8_t, 4096> page{}, saved{};
+    page.fill(0xa3);
+    for (size_t i = 0; i < source.size(); ++i) source[i] = uint8_t(i);
+    std::copy_n(source.begin(), views.size(), views.begin());
+    engine->write(copy.rsi, source);
+    engine->write(copy.rdi + 512, page);
+    runtime::DirectTail tail{writer};
+    auto valid = [&] { return tail.matches(*engine, copy, bias, dcb, base, cursor, owner, views); };
+    if (!valid()) throw std::runtime_error("direct tail copy rejected");
+    for (auto field : {&cpu::Registers::rdi, &cpu::Registers::rsi, &cpu::Registers::rdx,
+                       &cpu::Registers::rsp, &cpu::Registers::rbp}) {
+        ++(copy.*field);
+        if (valid()) throw std::runtime_error("changed direct tail argument");
+        --(copy.*field);
+    }
+    for (auto address : {copy.rsi, copy.rsi + 31, copy.rbp, copy.rbp + 8, writer + 0x110, dcb + 16, dcb + 24}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        put(address, uint8_t(byte[0] ^ 1));
+        if (valid()) throw std::runtime_error("changed direct tail state");
+        engine->write(address, byte);
+    }
+    copy.rdi += 4096;
+    put(dcb + 24, copy.rdi);
+    if (valid()) throw std::runtime_error("adjacent copy overlaps register page");
+    copy.rdi -= 4096;
+    put(dcb + 24, copy.rdi);
+    if (!valid() || services::guest_memcpy(engine->memory(), copy.rdi, copy.rsi, copy.rdx) != copy.rdi)
+        throw std::runtime_error("direct tail copy failed");
+    engine->read(copy.rdi, result);
+    engine->read(copy.rdi + 512, saved);
+    if (result != source || saved != page) throw std::runtime_error("direct tail extent changed");
+}
+
 inline void test_tail_copy() {
+    test_direct_tail_copy();
     using namespace ps5;
     constexpr uint64_t base = 0x100020000, top = base + 4 * 1024 * 1024, source = top - 12288 - 512;
     constexpr uint64_t frame = 0x100008, dcb = 0x101000, bias = 0x800000;
