@@ -7,7 +7,7 @@
 #include <initializer_list>
 #include <stdexcept>
 
-inline void test_agc_scratch_variant(bool surface) {
+inline auto test_agc_scratch_variant(bool surface) {
     using namespace ps5;
     using runtime::ScratchOp;
     constexpr uint64_t bias = 0x800000, callback = bias + 0x22bb0;
@@ -93,6 +93,9 @@ inline void test_agc_scratch_variant(bool surface) {
     reject(ScratchOp::wait, wait, true);
     emit(ScratchOp::wait, wait, {0xc0027904, 0x342, 0xc8010000, 0, 0xc0053c00, 0x13, 0, 0,
                                  1, 0xffffffff, 0x19, 0xc0017904, 0x342, 0xc8000000});
+    std::array<uint8_t, sizeof(runtime::scratch_words)> actual{};
+    engine->read(bottom, actual);
+    return std::bit_cast<std::array<uint32_t, runtime::scratch_words.size()>>(actual);
 }
 
 inline void test_agc_scratch() {
