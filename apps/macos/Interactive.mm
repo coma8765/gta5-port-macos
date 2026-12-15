@@ -583,7 +583,9 @@ int runGenerated(NSArray<NSString *> *arguments) {
     if ((!probe && ![arguments[1] isEqual:@"--generated-interactive"]) ||
         arguments.count != 2u + audio + hud) return 2;
     [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    // A regular activation can leave the probe behind a fullscreen Space.
+    [NSApp setActivationPolicy:probe ? NSApplicationActivationPolicyAccessory
+                                     : NSApplicationActivationPolicyRegular];
     [NSApp finishLaunching];
     if (!NSScreen.mainScreen || !MTLCreateSystemDefaultDevice())
         return report(@{@"source":@"generated", @"executed":@NO, @"status":@"skip",
