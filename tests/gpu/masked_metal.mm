@@ -1,5 +1,6 @@
 #import <Metal/Metal.h>
 #include "gpu/shader/masked_msl.hpp"
+#include "probe_input.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -134,26 +135,21 @@ vertex Interpolated cover(uint id [[vertex_id]], constant float4& color [[buffer
 }
 
 int main(int argc, char** argv) try {
-    if (argc > 3) return fail("expected [entry.bin [out.rgba]]");
-    auto code = generated;
-    if (argc > 1) {
+    ProbeInput probe;
+    if (auto error = probe.read(argc, argv, resolve_masked_fragment)) return fail(error);
+    auto storage = generated;
+    std::span<const Word> code = storage;
+    if (probe.submission) {
+        code = probe.selected.words;
+    } else if (argc > 1) {
         std::ifstream file(argv[1], std::ios::binary);
         if (!file) return fail("fragment unavailable");
-        file.read(reinterpret_cast<char*>(code.data()), sizeof(code));
+        file.read(reinterpret_cast<char*>(storage.data()), sizeof(storage));
         if (!file || file.peek() != std::char_traits<char>::eof() || file.bad())
             return fail("invalid masked fragment extent");
     }
     const auto program = decode_masked(code);
-    const auto& products = program.products();
-    if (products.resource_sgpr() != 0 || products.sampler_sgpr() != 8 || products.m0_sgpr() != 12)
-        return fail("unsupported fragment bindings");
-    const auto uv = products.uv();
-    for (Word i = 0; i < uv.size(); ++i)
-        if (uv[i].attribute != 1 || uv[i].channel != i) return fail("unexpected UV routing");
-    const auto rgba = products.rgba();
-    for (Word i = 0; i < rgba.size(); ++i)
-        if (rgba[i].sampled != i || rgba[i].input.attribute != 0 || rgba[i].input.channel != i)
-            return fail("unexpected RGBA routing");
+    if (auto error = check_probe_interface(program.products())) return fail(error);
 
     @autoreleasepool {
         auto device = MTLCreateSystemDefaultDevice();
@@ -174,14 +170,15 @@ int main(int argc, char** argv) try {
             }
         }
         if (int rc = check(device, program, program.key(), out)) return rc;
-        if (argc == 3) {
-            auto file = std::fopen(argv[2], "wbx");
+        if (probe.output) {
+            auto file = std::fopen(probe.output, "wbx");
             if (!file) return fail("cannot create new output");
             const auto written = std::fwrite(out.data(), 1, sizeof(out), file);
             if (std::fclose(file) || written != sizeof(out)) return fail("output write failed");
         }
-        std::cout << "Verified masked fragment with synthetic vertices and texture, 16x16 RGBA8. "
-                     "No presentation.\n";
+        std::cout << "Verified masked fragment";
+        if (probe.submission) std::cout << " for draw " << probe.draw_index;
+        std::cout << " with synthetic vertices and texture, 16x16 RGBA8. No presentation.\n";
     }
     return 0;
 } catch (const Error& e) {

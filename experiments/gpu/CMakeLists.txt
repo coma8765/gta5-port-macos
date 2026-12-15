@@ -49,6 +49,9 @@ if(BUILD_TESTING)
         target_link_libraries(gpu_masked_metal PRIVATE ps5_gpu "-framework Metal" "-framework Foundation")
         add_test(NAME gpu.masked.metal COMMAND gpu_masked_metal)
         set_tests_properties(gpu.masked.metal PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+        add_test(NAME gpu.masked.submission COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/gpu/fragment_probe.py" "$<TARGET_FILE:gpu_masked_metal>" --masked)
+        set_tests_properties(gpu.masked.submission PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
         add_executable(gpu_interpolation_metal ../../tests/gpu/interpolation_metal.mm)
         target_compile_options(gpu_interpolation_metal PRIVATE -fobjc-arc)

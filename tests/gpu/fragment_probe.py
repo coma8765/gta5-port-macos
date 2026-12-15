@@ -12,7 +12,7 @@ def words(*values):
 
 
 # GFX10.3 tests/gpu/interpolation.s
-program = words(
+straight = words(
     0xbfa00001, 0xbefc030c, 0xbeea047e, 0xbefe0a7e, 0xc8200400,
     0xc8240500, 0xc8300200, 0xc8280000, 0xc8250501, 0xc8210401,
     0xf0800f08, 0x00400408, 0xc82c0100, 0xc8000300, 0xc8290001,
@@ -22,7 +22,25 @@ program = words(
 )
 
 
-def submission(*, magic=0x34333231, missing=False, trim=0, fragment=program):
+# GFX10.3 tests/gpu/masked.s, including the all-discard exit.
+masked = words(
+    0xbfa00002, 0xbefc030c, 0xbe90047e, 0xbefe0a7e,
+    0xc8200400, 0xc8240500, 0xc8210401, 0xc8250501,
+    0xf0800f08, 0x00400408, 0xbf8c3f70, 0x7c0408f9,
+    0x06869280, 0x7c040cf2, 0x7c040af9, 0x068694f2,
+    0x87ea126a, 0x87ea6a14, 0x8a906a10, 0xbf840013,
+    0xbefe0a10, 0xc8280000, 0xc82c0100, 0xc8300200,
+    0xc8340300, 0xc8290001, 0xc82d0101, 0xc8310201,
+    0xc8350301, 0x10081504, 0x100a1705, 0x100c1906,
+    0x100e1b07, 0x5e100b04, 0x5e120f06, 0xbefe0410,
+    0xf8001c0f, 0x00000908, 0xbf810000, 0xbefe0480,
+    0xf8001c00, 0x00000000, 0xbf810000
+)
+use_mask = sys.argv[2:] == ["--masked"]
+program = masked if use_mask else straight
+
+
+def submission(*, magic=0x34333231, missing=False, trim=0, fragment=program, prior=None):
     header, code = 0x123400010000, 0x123400020000
     first, second = 0x100003000, 0x100004000
 
@@ -33,20 +51,28 @@ def submission(*, magic=0x34333231, missing=False, trim=0, fragment=program):
     def registers(entry):
         return words(8, (entry >> 8) & 0xffffffff, 9, entry >> 40)
 
-    # Only draw 1 has a matching registration. Neither the first draw nor
-    # the start of the registered allocation holds the fragment under test.
+    # Leave nonzero padding after the entry, including after the second
+    # S_ENDPGM in the masked case. Neither decoder should consume padding.
+    size = 448
+
+    def registration(address, pc):
+        metadata = bytearray(368)
+        struct.pack_into("<IIQQ", metadata, 0, magic, 0x18, address + 96, code)
+        struct.pack_into("<Q", metadata, 32, address + 152)
+        struct.pack_into("<II", metadata, 64, len(metadata), size)
+        metadata[90], metadata[92] = 1, 2
+        metadata[152:168] = registers(pc)
+        return address, metadata
+
     commands = draw(first) + draw(second)
-    entry = registers(code + 256)
-    metadata = bytearray(368)
-    struct.pack_into("<IIQQ", metadata, 0, magic, 0x18, header + 96, code)
-    struct.pack_into("<Q", metadata, 32, header + 152)
-    struct.pack_into("<II", metadata, 64, len(metadata), 400)
-    metadata[90], metadata[92] = 1, 2
-    metadata[152:168] = entry
-    resources = [(first, registers(code)), (second, entry), (header, metadata)]
+    resources = [(first, registers(code)), (second, registers(code + 256)),
+                 registration(header, code + 256)]
+    if prior is not None:
+        resources.append(registration(header + 4096, code))
     if not missing:
-        allocation = (bytes([0xca]) * 256 + fragment).ljust(400, b"\xfe")
-        resources.append((code, allocation[:400-trim]))
+        prefix = (prior or b"").ljust(256, b"\xca")
+        allocation = (prefix + fragment).ljust(size, b"\xfe")
+        resources.append((code, allocation[:size-trim]))
 
     data = bytearray(struct.pack("<4s4IQI", b"PS5S", 1, 1, 2, 1, 0x4000, len(resources)))
     data += struct.pack("<QI", 0x100000000, len(commands)//4) + commands
@@ -107,6 +133,20 @@ with tempfile.TemporaryDirectory() as directory:
            b"unexpected RGBA routing")
     reject(submission(fragment=program.replace(words(0xbefc030c), words(0xbefc030d))),
            b"unsupported fragment bindings")
+    # The straight-line shader saves EXEC in VCC, reserved for compares
+    # in the masked profile. In the other direction the prefetch differs.
+    reject(submission(fragment=straight if use_mask else masked),
+           b"invalid_mask_sgpr" if use_mask else b"unsupported_prefetch")
+    if use_mask:
+        def mutate(index, value):
+            changed = bytearray(masked)
+            struct.pack_into("<I", changed, 4*index, value)
+            return submission(fragment=changed)
+
+        reject(mutate(19, 0xbf840012), b"invalid_mask_branch")
+        reject(mutate(38, 0), b"missing_interpolation_end")
+        reject(mutate(40, 0xf8001c0f), b"invalid_empty_export")
+        reject(mutate(42, 0), b"missing_mask_end")
     run(*args, error=b"expected")
     run(*args, "1", output, "extra", error=b"expected")
 
@@ -120,6 +160,21 @@ with tempfile.TemporaryDirectory() as directory:
         raise RuntimeError("probe omitted the controlled input qualification")
     if len(output.read_bytes()) != 16 * 16 * 4 or output.read_bytes() != control.read_bytes():
         raise RuntimeError("captured fragment differs from raw entry control")
+    if use_mask:
+        # A second registration shares this code allocation. Draw zero
+        # discards black, then the replacement LO/HI selects cyan.
+        black = bytearray(masked)
+        black[13*4] = black[15*4] = 0x80
+        source.write_bytes(submission(prior=black))
+        binary.write_bytes(black)
+        run(binary, root / "black.rgba")
+        first, second = root / "first.rgba", root / "second.rgba"
+        run(*args, "0", first)
+        run(*args, "1", second)
+        if (first.read_bytes() != (root / "black.rgba").read_bytes() or
+                second.read_bytes() != control.read_bytes() or first.read_bytes() == second.read_bytes()):
+            raise RuntimeError("masked draw did not use the selected binding")
+
     output.write_bytes(b"preserve")
     run(*args, "1", output, error=b"cannot create new output")
     if output.read_bytes() != b"preserve":

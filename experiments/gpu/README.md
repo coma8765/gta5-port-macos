@@ -586,3 +586,27 @@ code. A registration earlier in the table cannot substitute for the last
 binding. Other packets are inspected for structure only. The input must
 have empty dedicated shader fields. Only the shader comes from the capture.
 The same controlled vertices, texture and numeric check apply.
+
+### Masked fragment probe
+
+`gpu_masked_metal` checks the supported wave64 color-key program. Its
+normal export ends at word 39. An empty execution mask branches over that
+terminator to a disabled export and a second terminator. Supply the complete
+43-word entry or let the probe select it from the recorded SH binding.
+
+```sh
+cmake --build build --target gpu_masked_metal --parallel 6
+llvm-mc -triple=amdgcn -mcpu=gfx1030 -mattr=+wavefrontsize64 -filetype=obj tests/gpu/masked.s -o build/masked.o
+llvm-objcopy -O binary --only-section=.text build/masked.o build/masked.bin
+run=$(mktemp -d)
+probe=build/experiments/gpu/gpu_masked_metal
+"$probe" build/masked.bin "$run/control.rgba"
+"$probe" --submission "$capture" "$draw_index" "$run/selected.rgba"
+```
+
+Draw indices start at zero. The control uses a cyan key. Compare outputs
+only for equivalent keys and channel routing. Each run checks the original
+target bytes at discarded pixels and numeric products at surviving pixels.
+RGB equality is tested before modulation and ignores alpha. The saved
+16×16 RGBA8 image is the mixed case with generated vertices and texture.
+No queue submission or original frame is established by this comparison.
