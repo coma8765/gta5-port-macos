@@ -82,16 +82,22 @@ struct DirectTail {
     static constexpr uint64_t slot = page - 512;
     uint64_t writer{};
     const NestedSurface* nested{};
+    uint32_t selector{0x17};
 
-    uint64_t source_slot() const { return nested ? slot : previous; }
-    uint64_t register_page() const { return source_slot() - 4096; }
-    uint64_t destination_slot() const { return register_page() - 512; }
+    bool adjacent() const { return nested && selector == 0x18; }
+    uint64_t source_slot() const {
+        if (adjacent()) return slot - 4096 - 512;
+        return nested ? slot : previous;
+    }
+    uint64_t register_page() const { return nested ? slot - 4096 : page; }
+    uint64_t register_table() const { return register_page() + (adjacent() ? 35 * 8 : 0); }
+    uint64_t destination_slot() const { return source_slot() - (adjacent() ? 512 : 4096 + 512); }
 
     bool owner_matches(cpu::Engine& engine, uint64_t dcb, uint64_t bias, uint64_t owner,
                        DirectReturn caller) const {
         if (writer <= 0x110) return false;
-        if (nested) return nested->storage == owner &&
-            valid_target_topology(engine, writer - 0x110, dcb, bias, *nested, 0x17, caller);
+        if (nested) return (selector == 0x17 || selector == 0x18) && nested->storage == owner &&
+            valid_target_topology(engine, writer - 0x110, dcb, bias, *nested, selector, caller);
         return valid_direct_topology(engine, writer - 0x110, dcb, bias, owner, caller);
     }
 

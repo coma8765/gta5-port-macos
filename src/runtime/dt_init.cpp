@@ -460,6 +460,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     InterpolantPage interpolants{};
     NestedPublication nested_payload{};
     RegisterSnapshot<256> generated_pairs{};
+    RegisterSnapshot<48> prior_primitive{};
     size_t sampled_targets{};
     PixelPublication follow_payload{};
     SurfaceUpload pixel_surface{};
@@ -741,7 +742,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     lookup != main.launch_calls.end() || !drawn_vertices || tail->length != 512) return event;
                 next = *tail;
                 if (direct_tail.writer) {
-                    if (!following_primitive || context.table != command_base + direct_tail.register_page() ||
+                    if (!following_primitive || context.table != command_base + direct_tail.register_table() ||
                         !direct_tail.matches(engine, event.exit.state, main.topology_bias, command_buffer,
                                              command_base, tail_cursor, main.nested_surface.storage, *drawn_vertices))
                         return event;
@@ -773,10 +774,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     lookup != main.launch_calls.end() ||
                     (direct_writer_sp ? direct_writer_sp + 32 : copy->rsp) != event.exit.state.rsp ||
                     !valid_command_buffer(engine, command_buffer, command_base, primitive_destination + 56, true) ||
+                    (nested_target == &main.sampled_surface &&
+                     !prior_primitive.matches(engine, previous_primitive + 8)) ||
                     !valid_primitive_copy(engine, event.exit.state, main.topology_bias, main.nested_surface.storage,
                                           command_buffer, previous_primitive, primitive_destination, following_primitive,
-                                          direct_writer_sp != 0, nested_target == &main.direct_surface
-                                              ? nested_target : nullptr)) return event;
+                                          direct_writer_sp != 0, nested_target != &main.nested_surface
+                                              ? nested_target : nullptr, nested_profile().selector)) return event;
                 next = *copy;
                 if (direct_writer_sp) next->rsp = direct_writer_sp + 32;
                 next->source = previous_primitive + 8;
@@ -1096,8 +1099,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             const auto expected = primitive_destination ? Service::copy :
                                   direct_packet ? Service::payload : Service::sh_direct;
             if (call.service != expected || call.rsp != direct_writer_sp + (expected == Service::sh_direct ? 0 : 32) ||
-                !(nested_target == &main.direct_surface
-                    ? valid_nested_writer(engine, direct_writer_sp, command_buffer, main.topology_bias, *nested_target)
+                !(nested_target != &main.nested_surface
+                    ? valid_nested_writer(engine, direct_writer_sp, command_buffer, main.topology_bias,
+                                          *nested_target, nested_profile().selector)
                     : valid_direct_writer(engine, direct_writer_sp, command_buffer, main.topology_bias,
                                           main.nested_surface.storage)) ||
                 !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end,
@@ -1248,8 +1252,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 previous_primitive = primitive_destination;
                 tail_cursor = primitive_destination + 56;
                 direct_tail.writer = direct_writer_sp;
-                if (direct_writer_sp && nested_target == &main.direct_surface)
+                if (direct_writer_sp && nested_target != &main.nested_surface) {
                     direct_tail.nested = nested_target;
+                    direct_tail.selector = nested_profile().selector;
+                }
                 direct_writer_sp = 0;
             }
             primitive_destination = 0;
@@ -2058,11 +2064,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             next_pass = direct_tail.writer ? nullptr : !streamed ? &main.post_pass :
                         following_primitive ? &main.third_draw_passes.front() : &main.stream_pass;
             context.drawn = config.drawn = shader_list.drawn = true;
-            if (direct_tail.nested) {
-                if (!sample_copy.pin(engine, command_base, vertex_cursor)) return event;
+            if (direct_tail.nested == &main.direct_surface) {
+                if (!prior_primitive.pin(engine, previous_primitive + 8) ||
+                    !sample_copy.pin(engine, command_base, vertex_cursor)) return event;
                 nested_sample = SampleStep::sync;
                 pixel_cursor = {vertex_cursor + 12, command_base + direct_tail.destination_slot()};
-            } else if (direct_tail.writer) {
+            } else if (direct_tail.writer && !direct_tail.nested) {
                 direct_flush = true;
                 pixel_cursor = {vertex_cursor + 12, command_base + direct_tail.destination_slot()};
                 pixel_step = PixelStep::flush;
@@ -2854,7 +2861,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     pending_context = main.triangle_restore(surface_pass);
                     if (!pending_context) return event;
                 }
-                if (prim_group == &main.target_topology && nested_target == &main.direct_surface) {
+                if (prim_group == &main.target_topology && nested_target != &main.nested_surface) {
                     if (surface_pass || !restart_end || config.pending || context.pending ||
                         !valid_command_buffer(engine, command_buffer, command_base, restart_end, false,
                                               pixel_cursor.table)) return event;

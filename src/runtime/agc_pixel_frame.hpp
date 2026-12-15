@@ -26,7 +26,7 @@ inline bool valid_primitive_frame(cpu::Engine& engine, uint64_t sp, uint64_t bia
 inline bool valid_primitive_copy(cpu::Engine& engine, const cpu::Registers& r, uint64_t bias,
                                  uint64_t owner, uint64_t dcb, uint64_t first, uint64_t packet,
                                  bool following = false, bool direct = false,
-                                 const NestedSurface* nested = nullptr) {
+                                 const NestedSurface* nested = nullptr, uint32_t selector = 0x17) {
     constexpr uint64_t header = (uint64_t{0x8c} << 32) | 0xc00c7600;
     auto matches = [&](uint64_t address, uint64_t value) {
         std::array<uint8_t, 8> bytes{};
@@ -38,7 +38,7 @@ inline bool valid_primitive_copy(cpu::Engine& engine, const cpu::Registers& r, u
         r.rsp < 32) return false;
     if (nested) {
         if (!direct || owner != nested->storage ||
-            !valid_nested_writer(engine, r.rsp - 32, dcb, bias, *nested)) return false;
+            !valid_nested_writer(engine, r.rsp - 32, dcb, bias, *nested, selector)) return false;
     } else if (direct) {
         if (!valid_direct_writer(engine, r.rsp - 32, dcb, bias, owner)) return false;
     } else if (!valid_primitive_frame(engine, r.rsp - 32, bias, following) ||

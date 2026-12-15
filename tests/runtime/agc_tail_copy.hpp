@@ -146,6 +146,35 @@ inline void test_direct_tail_copy() {
     engine->write(copy.rdi, views);
     put(writer + 0xf0, bias + 0x262322);
     if (fifth()) throw std::runtime_error("prior nested return accepted");
+
+    auto sampled = nested;
+    sampled.target = bias + 0x2d7663c;
+    sampled.parent_resume = bias + 0x2627bb;
+    runtime::DirectTail adjacent{writer, &sampled, 0x18};
+    put(writer + 0xa0, bias + 0x1c87c);
+    put(writer + 0xd0, sampled.target);
+    put(writer + 0xf0, sampled.parent_resume);
+    copy.rsi = copy.rdi;
+    copy.rdi -= 512;
+    put(dcb + 24, copy.rdi);
+    auto adjacent_copy = [&] {
+        return adjacent.matches(*engine, copy, bias, dcb, base, cursor, owner, views);
+    };
+    if (adjacent_copy()) throw std::runtime_error("wrong selector accepted on sampled copy");
+    put(writer + 0xcc, 0x18u);
+    if (!adjacent_copy() || owned() || adjacent.register_page() != next.register_page() ||
+        adjacent.register_table() != next.register_page() + 35 * 8)
+        throw std::runtime_error("incorrect sampled allocation");
+    copy.rdi -= 4096;
+    put(dcb + 24, copy.rdi);
+    if (adjacent_copy()) throw std::runtime_error("spurious register page");
+    copy.rdi += 4096;
+    put(dcb + 24, copy.rdi);
+    if (!adjacent_copy() || services::guest_memcpy(engine->memory(), copy.rdi, copy.rsi, 512) != copy.rdi)
+        throw std::runtime_error("sampled descriptor clone rejected");
+    engine->read(copy.rdi, result);
+    engine->read(copy.rsi + 512, saved);
+    if (result != source || saved != page) throw std::runtime_error("sampled clone changed CX registers");
 }
 
 inline void test_tail_copy() {

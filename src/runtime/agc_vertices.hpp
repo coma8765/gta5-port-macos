@@ -8,7 +8,7 @@
 #include <bit>
 
 namespace ps5::runtime {
-// An initial static draw, two streamed draws and two static reuses.
+// An initial static draw, two streamed draws and three static reuses.
 // PS5S v1 cannot describe successive versions of a reused slot. Reject the
 // whole vertex stage on ambiguity, preserving earlier diagnostic stages.
 class AgcVertices {
@@ -17,7 +17,8 @@ class AgcVertices {
     static constexpr uint64_t stream_slot = slot - 512, stream_mapping = 38 * 65536;
     static constexpr uint64_t following_slot = stream_slot - 512;
     static constexpr uint64_t direct_slot = following_slot - 4096 - 512;
-    static constexpr std::array reuse_slots{direct_slot, direct_slot - 4096 - 512};
+    static constexpr uint64_t nested_slot = direct_slot - 4096 - 512;
+    static constexpr std::array reuse_slots{direct_slot, nested_slot, nested_slot - 512};
     struct Reuse { uint64_t packet{}, entry{}; };
     std::array<Reuse, reuse_slots.size()> reused{};
     size_t reuses{};
@@ -163,8 +164,8 @@ public:
             snapshots.push_back({r.address, r.bytes});
             ranges.push_back({r.address, r.bytes.size()});
         }
-        const uint64_t packets[]{draw, stream_draw, following_draw, reused[0].packet, reused[1].packet};
-        constexpr uint32_t counts[]{6, 24, 12, 6, 6};
+        const uint64_t packets[]{draw, stream_draw, following_draw};
+        constexpr uint32_t counts[]{6, 24, 12};
         size_t found = 0;
         bool matched_base = false;
         uint32_t first_vertex = 0;
@@ -183,9 +184,12 @@ public:
                     p.pairs[n - 2] == vertex_base_offset && p.pairs[n - 1] == (found == 2 ? 24 : 0);
             }
             if (p.opcode != 0x2d) continue;
-            if (found == draws || command + p.offset * 4 != packets[found] ||
-                words[p.offset] != 0xc0012d00 || p.payload[0] != counts[found] ||
-                !gpu::typed_vertex_range(counts[found], first_vertex) ||
+            if (found == draws) return false;
+            const auto packet = found < 3 ? packets[found] : reused[found - 3].packet;
+            const auto count = found < 3 ? counts[found] : counts[0];
+            if (command + p.offset * 4 != packet ||
+                words[p.offset] != 0xc0012d00 || p.payload[0] != count ||
+                !gpu::typed_vertex_range(count, first_vertex) ||
                 p.payload[1] != 2 || (found >= 2 && !matched_base)) return false;
             matched_base = false;
             ++found;

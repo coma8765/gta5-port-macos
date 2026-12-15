@@ -562,4 +562,26 @@ inline void test_agc_topology() {
     if (nested_writer() || nested_copy()) throw std::runtime_error("wrong nested writer return");
     store(writer + 0xa0, bias + 0x1c87c);
     if (!nested_writer() || !nested_copy()) throw std::runtime_error("nested copy not restored");
+
+    auto sampled_pass = nested_pass;
+    sampled_pass.target = bias + 0x2d7663c;
+    sampled_pass.parent_resume = bias + 0x2627bb;
+    auto sampled_copy = [&] {
+        return runtime::valid_primitive_copy(*engine, copy, bias, state, dcb, first, packet,
+                                             true, true, &sampled_pass, 0x18);
+    };
+    if (sampled_copy()) throw std::runtime_error("earlier primitive frame accepted");
+    store(writer + 0xd0, sampled_pass.target);
+    store(writer + 0xf0, sampled_pass.parent_resume);
+    if (nested_copy() || sampled_copy()) throw std::runtime_error("mixed primitive profile");
+    store(writer + 0xcc, 0x18u);
+    if (!sampled_copy() || nested_copy())
+        throw std::runtime_error("sampled primitive clone rejected");
+    for (auto offset : {0x68, 0x70, 0x98, 0xa0, 0xb0, 0xcc, 0xd0, 0xd8, 0xf0}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(writer + offset, byte);
+        store(writer + offset, uint8_t(byte[0] ^ 1));
+        if (sampled_copy()) throw std::runtime_error("stale sampled primitive owner");
+        engine->write(writer + offset, byte);
+    }
 }
