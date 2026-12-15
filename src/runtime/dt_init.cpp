@@ -507,6 +507,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         return surface_pass && surface_pass->context.sp ? &surface_pass->context : nullptr;
     };
     const auto pixel_owner = [&](uint64_t sp) {
+        if (nested_sample == SampleStep::writer && static_dispatch.packet)
+            return direct_words == 20 && !surface_pass && !outer_sample &&
+                   nested_target == &main.after_static && sp == nested_target->sp - 32 &&
+                   static_sampler(main.topology_bias, command_buffer, *nested_target,
+                       [&](uint64_t a) { return stack_word(engine, a); }, 2, true) &&
+                   static_dispatch.writer_matches(engine, command_buffer, command_base,
+                                                  pixel_cursor.end, pixel_cursor.table, direct_packet);
         if (nested_sample == SampleStep::writer)
             return direct_words == 16 && !surface_pass &&
                    nested_target == (outer_sample ? &main.sampled_surface : &main.direct_surface) &&
@@ -1262,7 +1269,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             (nested_target != &main.after_static ||
              !static_sampler(main.topology_bias, command_buffer, main.after_static,
                              [&](uint64_t a) { return stack_word(engine, a); }, static_dispatch.sampler))) return event;
-        if (static_dispatch.packet &&
+        if (static_dispatch.packet && nested_sample != SampleStep::writer &&
             !static_dispatch.matches(engine, command_buffer, command_base, pixel_cursor.end,
                                      pixel_cursor.table, surface_cursor)) return event;
         if (static_sync.packet) {
@@ -2290,7 +2297,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                             pixel_cursor.end = sync_end;
                             break;
                         }
-                        static_dispatch = {};
+                        if (surface_pass || outer_sample || nested_sample != SampleStep::inactive) return event;
+                        nested_sample = SampleStep::writer;
+                        pixel_step = PixelStep::inactive;
+                        restart_end = pixel_cursor.end = sync_end;
+                        break;
                     }
                     static_sync = {};
                     pixel_cursor.end = stack_word(engine, command_buffer + 16);
@@ -2615,6 +2626,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     (interpolants.layout == InterpolantPage::Layout::post_clear ||
                      interpolants.layout == InterpolantPage::Layout::after_static);
                 direct_words = interpolants.end ? InterpolantPage::extent(interpolants.layout).payload_words :
+                               nested_sample == SampleStep::writer && static_dispatch.packet ? 20 :
                                selected_pixel ? (surface_pass == &main.pixel_follow ? 28 : 16) :
                                wide_pixel ? 20 : 12;
                 direct_sp = args.rsp;
@@ -2679,7 +2691,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!direct_packet || args.rsi != direct_packet || args.rdi != call.output ||
                     args.rbp != args.rsp + 72 || stack_word(engine, args.rsp + 8) != direct_packet)
                     throw std::runtime_error("invalid_payload_caller");
-                if (interpolants.end || direct_words == 16 || direct_words == 28) {
+                if (interpolants.end || direct_words == 16 || direct_words == 28 || static_dispatch.packet) {
                     if (!pixel_owner(direct_sp)) throw std::runtime_error("changed_pixel_owner");
                     if (direct_words == 20) return agc_payload<20>(engine, args, direct_offset);
                     if (direct_words == 28) return agc_payload<28>(engine, args, direct_offset);
@@ -2707,7 +2719,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 sample_copy.source = direct_packet;
                 interpolants = {};
             }
-            if (nested_sample == SampleStep::writer) {
+            if (nested_sample == SampleStep::writer && static_dispatch.packet) {
+                nested_sample = SampleStep::inactive;
+                static_dispatch = {};
+            } else if (nested_sample == SampleStep::writer) {
                 sample_copy.destination = direct_packet;
                 nested_sample = SampleStep::copy;
             }

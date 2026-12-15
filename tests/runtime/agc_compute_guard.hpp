@@ -111,6 +111,41 @@ inline void test_static_dispatch() {
         throw std::runtime_error("incorrect final sampler count");
     put(upload + 16, 18u);
     if (matches(third)) throw std::runtime_error("changed upload at third sampler");
+    put(upload + 16, 17u);
+    constexpr auto reserve = third + 16 + sizeof(scratch_words) + 64;
+    constexpr auto payload = reserve + 22 * sizeof(uint32_t);
+    auto writer = [&](uint64_t up, uint64_t at = 0) {
+        return saved.writer_matches(*engine, dcb, base, up, tail, at);
+    };
+    if (writer(third) || writer(reserve)) throw std::runtime_error("early static writer");
+    put(dcb + 16, reserve);
+    if (!writer(reserve) || writer(reserve, reserve) || writer(payload, reserve))
+        throw std::runtime_error("incorrect reservation boundary");
+    if (saved.writer_matches(*engine, dcb + 8, base, reserve, tail, 0) ||
+        saved.writer_matches(*engine, dcb, base, reserve, tail - 512, 0))
+        throw std::runtime_error("substituted writer buffer");
+    put(dcb + 16, reserve - 4);
+    if (writer(reserve - 4)) throw std::runtime_error("rewound acquire accepted");
+    for (auto words : {12u, 16u, 20u, 28u}) {
+        const auto up = reserve + (words + 2) * sizeof(uint32_t);
+        put(dcb + 16, up);
+        if (writer(up, reserve) != (words == 20))
+            throw std::runtime_error("wrong static writer extent");
+    }
+    put(dcb + 16, payload);
+    if (writer(payload, reserve + 4) || writer(payload, reserve - 4) || writer(payload))
+        throw std::runtime_error("substituted static writer packet");
+    put(dcb + 24, tail + 512);
+    if (writer(payload, reserve)) throw std::runtime_error("stale static writer tail");
+    put(dcb + 24, tail);
+    for (auto at : {upload, list, packet}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(at, byte);
+        put(at, uint8_t(byte[0] ^ 1));
+        if (writer(payload, reserve)) throw std::runtime_error("stale compute packet at lookup");
+        engine->write(at, byte);
+    }
+    if (!writer(payload, reserve)) throw std::runtime_error("restored static writer rejected");
 }
 
 inline void test_agc_compute_guard() {

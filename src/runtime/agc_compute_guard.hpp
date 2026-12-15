@@ -132,6 +132,17 @@ public:
     static constexpr uint64_t sampler_bytes = 16 + 148 + 64;
 
     // Two event packets, a scratch copy and two acquire packets.
+    bool writer_matches(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t up,
+                        uint64_t down, uint64_t reservation) const {
+        if (stage != Stage::dispatch || sampler != 2 || buffer != dcb || down != tail ||
+            up < end || base > UINT64_MAX - 0x400000 || tail != base + 0x400000 - 0x8600)
+            return false;
+        constexpr auto completed = 3 * sampler_bytes;
+        if (reservation && (reservation < end || reservation - end != completed)) return false;
+        return up - end == completed + (reservation ? 22 * sizeof(uint32_t) : 0) &&
+               valid_command_buffer(engine, dcb, base, up, reservation != 0, tail) && intact(engine, base);
+    }
+
     bool next_sampler(uint64_t up) {
         if (stage != Stage::dispatch || sampler >= 2 || up < end || up >= tail ||
             up - end != (sampler + 1) * sampler_bytes)

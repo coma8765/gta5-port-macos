@@ -117,6 +117,34 @@ inline void test_static_sampler() {
     if (valid() || next() || !third_sampler())
         throw std::runtime_error("incorrect third static sampler frame");
     const auto third_frame = saved;
+    auto writer = [&] { return static_sampler(bias, dcb, surface, word, 2, true); };
+    if (writer()) throw std::runtime_error("sampler acquire reused for pixel writer");
+    saved[sp + 0x48] = sp + 0x88;
+    saved[sp + 0x50] = bias + 0x256e3;
+    saved[sp + 0x90] = bias + 0x1a33c;
+    if (writer() || third_sampler()) throw std::runtime_error("stale second input in writer");
+    saved[sp + 0x98] = third + 4;
+    if (!writer() || third_sampler()) throw std::runtime_error("wrong third input writer");
+    for (auto& [address, value] : saved) {
+        ++value;
+        if (writer()) throw std::runtime_error("changed third input writer frame");
+        --value;
+    }
+    for (auto previous : {input + 4, second + 4, third, surface.target + 4}) {
+        saved[sp + 0x98] = previous;
+        if (writer()) throw std::runtime_error("changed writer descriptor");
+    }
+    saved[sp + 0x98] = third + 4;
+    for (unsigned index : {0u, 1u, 3u}) {
+        if (static_sampler(bias, dcb, surface, word, index, true))
+            throw std::runtime_error("unexpected writer index");
+    }
+    // The payload lookup repurposes the innermost reserve frame.
+    // The writer and the outer callers must still be intact.
+    saved[sp] = bias + 0x247a0;
+    saved[sp + 8] = 0x12345678;
+    if (!writer()) throw std::runtime_error("payload lookup rejected");
+    saved = third_frame;
     for (auto& [address, value] : saved) {
         ++value;
         if (third_sampler()) throw std::runtime_error("changed third sampler caller accepted");
