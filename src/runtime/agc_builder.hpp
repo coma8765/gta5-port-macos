@@ -47,6 +47,10 @@ inline bool outer_sync_frame(uint64_t sp, uint64_t bias, uint64_t dcb, uint64_t 
 class PixelSyncOrder {
     unsigned events{};
 public:
+    bool accepts_target(const PlatformCall& call, uint64_t expected, uint64_t live) const {
+        return expected && expected == live && accepts_profile(call, 0x2621f6, true);
+    }
+
     bool accepts_profile(const PlatformCall& call, uint64_t profile, bool sampler) const {
         return profile && call.sync_profile == profile && accepts(call, sampler);
     }

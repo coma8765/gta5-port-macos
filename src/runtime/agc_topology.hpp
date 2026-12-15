@@ -50,6 +50,13 @@ inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint6
         case 0x22: if (resume != 0x2623e8) return false; break;
         case 0x23: if (resume != 0x262408) return false; break;
         case 0x24: if (resume != 0x2623c8 && resume != 0x262830) return false; break;
+        case 0x27: {
+            uint64_t exit{}, count{}, range{};
+            if (resume != 0x26299d || !read(sp + 0x228, exit) || uint32_t(exit) != 11 ||
+                !read(sp + 0x230, count) || count != (144ull << 32) ||
+                !read(sp + 0x238, range) || range != ((11ull << 32) | 2544)) return false;
+            break;
+        }
         case 0x32: if (resume != 0x2626e1) return false; break;
         case 0x31: if (resume != 0x262633) return false; break;
         case 0x28:

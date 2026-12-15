@@ -224,6 +224,31 @@ inline void test_agc_topology() {
     store(sp + 0x210, crossed.resume);
     if (selected(crossed)) throw std::runtime_error("wrong following topology profile accepted");
 
+    constexpr runtime::PostDrawContext tiled{sp + 0x120, bias + 0x26299d, state + 0x830, 0x27};
+    store(sp + 0x1c0, tiled.state);
+    store(sp + 0x1f4, tiled.selector);
+    store(sp + 0x210, tiled.resume);
+    store(state + 0xe28, 0u);
+    store(state + 0xe30, tiled.state);
+    store(sp + 0x228, 0x42b400000000000bull);
+    store(sp + 0x230, 144ull << 32);
+    store(sp + 0x238, (11ull << 32) | 2544);
+    if (!selected(tiled) || selected(outer) || selected(following))
+        throw std::runtime_error("post-loop triangle topology rejected");
+    for (auto address : {sp + 0x1b0, sp + 0x1c0, sp + 0x1f4, sp + 0x210, sp + 0x228,
+                         sp + 0x230, sp + 0x234, sp + 0x238, sp + 0x23c, sp + 0x258,
+                         state + 0xe28, state + 0xe30, dcb + 0x41c}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        store(address, uint8_t(byte[0] ^ 1));
+        if (selected(tiled)) throw std::runtime_error("changed post-loop triangle owner");
+        engine->write(address, byte);
+    }
+    auto early = tiled;
+    early.resume = outer.resume;
+    store(sp + 0x210, early.resume);
+    if (selected(early)) throw std::runtime_error("early triangle return at loop exit");
+
     // Three consecutive triangle states share the same list after the
     // third draw. The third selection restores the original state.
     constexpr std::array chain{
