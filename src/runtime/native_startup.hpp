@@ -147,7 +147,7 @@ struct MainCall {
     NestedSurface after_static{}, after_inputs{};
     uint32_t inputs_selector{};
     SamplerProfile samplers{};
-    NestedContext static_context{};
+    NestedContext static_context{}, inputs_context{};
 
     // The next selector reuses the same target without the sampler sync
     // used by earlier static draws. It has a distinct update return.

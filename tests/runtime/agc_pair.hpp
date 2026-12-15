@@ -393,6 +393,32 @@ inline void test_nested_context() {
     auto word = [&](uint64_t address) { return saved.at(address); };
     auto valid = [&] { return site.matches(sp, surface, dcb, word); };
     if (!valid()) throw std::runtime_error("nested context owner rejected");
+    // A profiled selector must identify the same slot through both
+    // the stack and the state table. A CX bind alone cannot restart UC.
+    auto profiled = site;
+    profiled.selector = 3;
+    profiled.state += 48;
+    saved[sp + 0xd4] = profiled.selector;
+    saved[sp + 0xa0] = saved[surface.storage + 0x9b0] = profiled.state;
+    auto bound = [&] { return profiled.matches(sp, surface, dcb, word); };
+    if (bound()) throw std::runtime_error("unprofiled state accepted");
+    profiled.selector_slot = 0x9b0;
+    if (!bound() || profiled.config_owner(sp - 0x140, surface, 0x400040, dcb, word))
+        throw std::runtime_error("profiled context binding rejected or granted UC");
+    for (auto address : {surface.storage + 0x9b0, sp + 0xd4, sp + 0xa0, sp + 0x100, sp + 0x120}) {
+        ++saved.at(address);
+        if (bound()) throw std::runtime_error("changed profiled state accepted");
+        --saved.at(address);
+    }
+    profiled.selector_slot += 32;
+    if (bound()) throw std::runtime_error("crossed profile slot");
+    profiled.selector += 1u << 27;
+    profiled.selector_slot -= 32;
+    saved[sp + 0xd4] = profiled.selector;
+    if (bound()) throw std::runtime_error("wrapped profile slot");
+    saved.erase(surface.storage + 0x9b0);
+    saved[sp + 0xd4] = site.selector;
+    saved[sp + 0xa0] = site.state;
     auto direct = surface;
     direct.target += 0x200;
     direct.parent_resume += 0x400;

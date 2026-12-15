@@ -568,6 +568,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         return command_base + 4 * 1024 * 1024 - SplitLayout::for_call(mapping_split()).new_page;
     };
     auto nested_profile = [&]() -> const NestedContext& {
+        if (nested_target == &main.after_inputs) return main.inputs_context;
         if (nested_target == &main.after_static) return main.static_context;
         if (nested_target == &main.post_clear_surface) return main.post_clear_context;
         if (nested_target == &main.sampled_surface) return main.sampled_context;
