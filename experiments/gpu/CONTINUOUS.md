@@ -149,6 +149,57 @@ Each slot reused its allocations after its first frame. The producer
 offers work without display pacing, so it often has to wait for a free
 slot. These measurements cover offscreen execution of prepared batches.
 
+## Mixed sequence with an additive color pass
+
+Use `--mixed-color` to run 19 generated draws and 19 compute dispatches
+per frame. Choose either `--mixed` or `--mixed-color`. The default
+three-draw control and the 18-draw `--mixed` sequence remain available.
+
+```sh
+build/experiments/gpu/gpu_continuous --mixed-color --slots 2 --verify
+build/experiments/gpu/gpu_continuous --mixed-color --slots 2
+```
+
+Draw 19 samples the earlier layer and adds its RGB contribution to draw
+18's output. A final acquire precedes a full clear of 24,576 uint4 records
+in a separate allocation. The clear leaves the output texture intact.
+The offscreen consumer checks all 6,912,000 pixels with `--verify`.
+Odd frames produce RGBA8 (94,147,234,255) and even frames produce
+(149,112,154,255). Without `--verify`, the consumer retires native
+textures without reading pixels and reports `checked_pixels=0`.
+
+For 120 frames with two slots, the expected cache counts are as follows.
+
+| Resource | Creations | Hits |
+| --- | ---: | ---: |
+| Textures | 22 | 1,298 |
+| Fill buffers | 32 | 1,888 |
+| Shader pairs | 14 | 826 |
+| Render pipelines | 14 | 2,266 |
+| Compute pipelines | 2 | 2,278 |
+
+The probe also checks that retained texture and buffer bytes stay
+constant after both slots have been used. It performs no presentation.
+
+### Two-slot results with the color pass
+
+Five separate processes at revision `25cd7e6` each verified all 6,912,000
+pixels. Five more processes retired native textures without readback.
+The table reports medians from those readback-free runs on Apple M3 Pro,
+macOS 26.7.3, Apple Clang 21, Release CPU off. Warm percentiles exclude
+the first use of each slot. Every command buffer supplied GPU timestamps.
+
+| Metric | Two slots |
+| --- | ---: |
+| Wall time for 120 frames | 107.97 ms |
+| First CPU submit | 3.83 ms |
+| Warm CPU submit p50 / p95 | 162 / 196 µs |
+| Warm GPU duration p50 / p95 | 466 / 1,578 µs |
+| Warm submit to callback p50 / p95 | 1,419 / 2,196 µs |
+| Capacity stalls / total blocked time | 114 / 82.74 ms |
+| Retained texture and buffer storage | 31.375 MiB |
+| Sampled peak process footprint | 232.9 MiB |
+
 ## Measurements for the default three-draw control
 
 Apple M3 Pro, macOS 26.7.3, Apple Clang 21, Release CPU off, revision
