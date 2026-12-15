@@ -125,6 +125,20 @@ inline void test_post_draw_list() {
         if (streamed()) throw std::runtime_error("changed second selector accepted");
         --slots[key];
     }
+    auto restored = post;
+    restored.resume = caller + 48;
+    if (!restored.restores(second, post) || restored.restores(post, second) ||
+        post.restores(second, post) || second.restores(second, post))
+        throw std::runtime_error("crossed selector restore");
+    auto wrong = restored;
+    wrong.state = second.state;
+    if (wrong.restores(second, post)) throw std::runtime_error("line state reused for restore");
+    wrong = restored;
+    wrong.sp += 16;
+    if (wrong.restores(second, post)) throw std::runtime_error("wrong restore frame accepted");
+    wrong = restored;
+    wrong.resume = second.resume;
+    if (wrong.restores(second, post)) throw std::runtime_error("line return reused for restore");
     using namespace ps5::runtime::indirect;
     for (auto header : {cx, sh, uc}) check_post_draw_list(header);
 }

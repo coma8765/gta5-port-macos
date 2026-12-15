@@ -457,9 +457,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint32_t direct_offset{};
     const MainCall::SurfacePass* surface_pass{};
     const MainCall::SurfacePass* next_pass{};
+    bool line_setup_complete{};
     auto active_context = [&]() -> const PostDrawContext* {
         if (surface_pass == &main.post_pass) return &main.post_draw;
         if (surface_pass == &main.stream_pass) return &main.after_stream;
+        if (surface_pass == &main.restored_pass) return &main.restored_context;
         return nullptr;
     };
     // A primitive bind spans four verified returns. Select its caller
@@ -909,6 +911,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             pending_boundary = true;
         }
         const auto& call = next ? *next : *site++;
+        if (line_setup_complete && (call.service != Service::cx_copy || call.output != 1 ||
+            main.context_pairs.empty() || call.length != main.context_pairs.front().wrapper))
+            return event;
         if (stream_cursor && (!main.stream_views || call.rsp + 64 != main.stream_views->rsp ||
             call.service != (config.pending ? Service::uc_add : Service::uc_copy))) return event;
         if (views_cursor && (!main.stream_views || call.service != Service::copy ||
@@ -2033,7 +2038,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         stack_word(engine, sp + 0xc0) != main.context_return)
                         throw std::runtime_error("invalid_pair_caller");
                     const auto state = stack_word(engine, sp + 0xa0);
-                    if (active_context()) {
+                    if (line_setup_complete) {
+                        if (surface_pass != &main.stream_pass || !main.restored_context.restores(
+                                main.after_stream, main.post_draw) ||
+                            !main.restored_context.matches(sp, main.context_return, main.nested_surface.storage,
+                                command_buffer, [&](uint64_t a) { return stack_word(engine, a); }))
+                            throw std::runtime_error("invalid_triangle_restore");
+                    } else if (active_context()) {
                         if (surface_pass->state_return != active_context()->resume || !post_draw_owner(sp))
                             throw std::runtime_error("invalid_post_draw_state");
                     } else if (main.nested_context.sp && sp == main.nested_context.sp) {
@@ -2064,8 +2075,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 } else if (call.output == 16) {
                     if (!valid_surface_frame(sp, command_buffer, surface_pass ? surface_pass->surface_return : 0,
                                              main.nested_surface, [&](uint64_t a) { return stack_word(engine, a); },
-                                             surface_pass == &main.post_pass ? main.nested_surface.storage : 0,
-                                             surface_pass == &main.post_pass ? main.post_target : 0) ||
+                                             active_context() ? main.nested_surface.storage : 0,
+                                             surface_pass ? surface_pass->target : 0,
+                                             surface_pass ? surface_pass->slot : 0) ||
                         !valid_viewport<16>(engine, main.surface_template, call.source, dst, add))
                         throw std::runtime_error("invalid_surface_registers");
                 } else if (call.output != 10 || stack_word(engine, sp + 184) != sp + 312 ||
@@ -2321,8 +2333,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 vertex_entry = config.table + (config.count - 1) * 8;
                 vertex_cursor = stack_word(engine, command_buffer + 16);
             }
+            if (line_setup_complete) {
+                surface_pass = &main.restored_pass;
+                line_setup_complete = false;
+            }
             if (rebind_step) rebind.advance(rebind_site);
             if (prim_step && ++prim_index == prim_group->size()) {
+                if (surface_pass == &main.stream_pass && prim_group == &main.topology_update)
+                    line_setup_complete = true;
                 prim_group = nullptr;
                 prim_index = 0;
                 prim_pair = 0;

@@ -122,6 +122,23 @@ inline void test_surface_frame() {
     if (post()) throw std::runtime_error("previous target accepted");
     saved[state + 0x690] = nested.target;
     if (post()) throw std::runtime_error("substituted post-draw target accepted");
+    constexpr uint64_t restored_target = 0x522000, restored_return = old_return + 16;
+    saved[sp + 0x100] = restored_return;
+    saved[sp + 0xf0] = saved[state + 0x698] = restored_target;
+    saved[state + 0x690] = post_target;
+    auto restored = [&] {
+        return valid_surface_frame(sp, dcb, restored_return, other, word, state, restored_target, 0x698);
+    };
+    if (!restored() || post()) throw std::runtime_error("restored target rejected");
+    for (auto key : {sp + 0x100, sp + 0xf0, sp + 0x148, sp + 0x150, sp + 0x168, state + 0x698}) {
+        ++saved[key];
+        if (restored()) throw std::runtime_error("changed restored target accepted");
+        --saved[key];
+    }
+    saved[sp + 0xf0] = saved[state + 0x698] = post_target;
+    if (restored()) throw std::runtime_error("earlier surface reused after selector restore");
+    saved[sp + 0x100] = old_return;
+    saved[sp + 0xf0] = nested.target;
     ++saved[state + 0x680];
     if (valid(old_return, other)) throw std::runtime_error("changed surface target");
 }

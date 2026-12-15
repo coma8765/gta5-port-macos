@@ -712,11 +712,17 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 }
                                 const auto post_sp = main_sp - 0x588;
                                 startup.main_call->post_draw = {post_sp, image.bias + 0x262334, image.bias + 0x2d77338};
-                                startup.main_call->post_pass = {startup.main_call->post_draw.resume, image.bias + 0x262349};
+                                startup.main_call->post_pass = {
+                                    startup.main_call->post_draw.resume, image.bias + 0x262349,
+                                    image.bias + 0x2d75c2c, 0x690};
                                 startup.main_call->after_stream = {
                                     post_sp, image.bias + 0x262381, image.bias + 0x2d773f8, 0x28};
                                 startup.main_call->stream_pass.state_return = startup.main_call->after_stream.resume;
-                                startup.main_call->post_target = image.bias + 0x2d75c2c;
+                                startup.main_call->restored_context = startup.main_call->post_draw;
+                                startup.main_call->restored_context.resume = image.bias + 0x2623a1;
+                                startup.main_call->restored_pass = {
+                                    startup.main_call->restored_context.resume, image.bias + 0x2623b6,
+                                    image.bias + 0x2d75ce4, 0x698};
                                 const auto& first_pair = startup.main_call->context_pairs.front();
                                 updates.push_back({Service::cx_indirect, context_indirect, image.bias + 0x3229f,
                                                    post_sp, dcb, 0, first_pair.wrapper, image.bias + 0x23270});
