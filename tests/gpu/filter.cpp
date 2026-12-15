@@ -2,6 +2,7 @@
 #include "filter_fixture.hpp"
 
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
 
@@ -52,6 +53,23 @@ void valid() {
     std::rotate(scheduled.begin()+69, scheduled.begin()+72, scheduled.begin()+96);
     std::swap_ranges(scheduled.begin()+50, scheduled.begin()+52, scheduled.begin()+56);
     check(decode_filter(scheduled).weights() == decode_filter(horizontal).weights());
+}
+
+void spacing() {
+    for (float value : {0.f, 0x1p-96f, 1.375f, 0x1p96f}) {
+        validate_filter_spacing(value);
+        validate_filter_spacing(-value);
+    }
+    using F = std::numeric_limits<float>;
+    for (float value : {F::quiet_NaN(), F::infinity(), -F::infinity(), F::denorm_min(),
+                        std::nextafter(0x1p-96f, 0.f), std::nextafter(-0x1p96f, -F::infinity())}) {
+        try {
+            validate_filter_spacing(value, 23);
+            throw std::runtime_error("accepted unsafe filter spacing");
+        } catch (const Error& e) {
+            check(std::string_view(e.reason) == "invalid_filter_spacing" && e.offset == 23);
+        }
+    }
 }
 
 void invalid() {
@@ -108,6 +126,7 @@ void invalid() {
 
 int main() try {
     valid();
+    spacing();
     invalid();
 } catch (const ps5::gpu::Error& e) {
     std::cerr << e.reason << " at " << e.offset << '\n';
