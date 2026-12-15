@@ -1,7 +1,7 @@
 #include "fill_renderer.hpp"
 #include "gpu/draw_requirements.hpp"
 #include "gpu/raster.hpp"
-#include "gpu/tiled.hpp"
+#include "gpu/surface_history.hpp"
 
 #include <fstream>
 #include <iostream>
@@ -21,9 +21,10 @@ std::array<Word,N> registers(const CommandEvent& draw, Word first) {
 // Track references and observed acquire packets only. A dependency does
 // not establish successful execution, cache visibility or presentation.
 class Audit {
-    struct Write { TiledSurface surface; unsigned acquires; };
-    std::vector<Write> writes;
+    std::optional<SurfaceHistory> history{std::in_place};
+    std::optional<SurfaceDependencies> unreleased;
     std::optional<FillBatch> fills;
+    const char* fill_status = "ok";
     unsigned global{}, ranges{}, draws{}, dispatches{};
     bool complete = true;
     unsigned previous_acquires{};
@@ -43,61 +44,90 @@ class Audit {
         field(name, [&] { probe(); return "ok"; });
     }
 
+    // Validate the last clear at this boundary independently of the
+    // other descriptor. A future overwrite cannot initialize this draw.
     void clear(TiledSurface surface) const {
-        if (fills) {
-            for (std::size_t i = 0; i < fills->destinations(); ++i) {
-                auto extent = fills->extent(i);
-                if (extent.address == surface.address) {
-                    surface.check_clear(extent, fills->expected(i));
-                    return;
-                }
+        if (!fills) throw Error{fill_status, 0};
+        for (size_t i = dispatches; i > 0; --i) {
+            const auto step = fills->step(i-1);
+            if (step.extent.address == surface.address) {
+                surface.check_clear(step.extent, step.expected);
+                return;
             }
         }
         throw Error{"missing_clear", 0};
     }
 
-    static bool overlaps(TiledSurface a, TiledSurface b) {
-        return a.address < b.address + b.size && b.address < a.address + a.size;
+    void dispatch(const CommandEvent& cmd) try {
+        const auto index = dispatches++;
+        if (!fills) return;
+        if (index >= fills->dispatches()) throw Error{"invalid_batch_fill_order", cmd.offset};
+        const auto step = fills->step(index);
+        if (step.offset != cmd.offset || step.prior_draws != draws)
+            throw Error{"invalid_batch_fill_order", cmd.offset};
+        if (!history) return;
+        if (unreleased) {
+            const auto address = step.extent.address;
+            const auto sampled = [&](const auto& read) { return read && read->address == address; };
+            if (unreleased->after.address == address ||
+                std::ranges::any_of(unreleased->sampled, sampled))
+                throw Error{"missing_batch_release", cmd.offset};
+        }
+        history->clear(step.extent, step.expected, cmd.offset);
+    } catch (const Error& e) {
+        fill_status = e.reason;
+        history.reset();
+        complete = false;
     }
 
-    const char* source(TiledSurface surface, bool writing) const {
-        const Write* prior = nullptr;
-        for (const auto& write : writes) {
-            if (!overlaps(surface, write.surface)) continue;
-            if (writing || prior) throw Error{"repeated_target", 0};
-            if (surface != write.surface) throw Error{"surface_alias", 0};
-            prior = &write;
-        }
-        if (!prior) {
-            clear(surface);
-            return "clear";
-        }
-        if (prior->acquires == global) throw Error{"missing_acquire", 0};
-        return "prior_target";
+    static const char* writer(const SurfaceState& state) {
+        return state.writer == SurfaceWriter::clear ? "clear" : "prior_target";
     }
 
     void surfaces(const CommandEvent& draw) {
         std::optional<TiledSurface> image, target;
+        bool unbound = false;
         field("image", [&] {
             auto t = registers<8>(draw, 0x2c0c);
             auto s = registers<4>(draw, 0x2c14);
-            if (unbound_image(t, s)) return "unbound_zero";
+            unbound = unbound_image(t, s);
+            if (unbound) return "unbound_zero";
             image = tiled_image(t, s);
             return "ok";
         });
         check("target", [&] { target = tiled_target(draw); });
-        if (image) {
-            check("image_clear", [&] { clear(*image); });
-            field("image_source", [&] {
-                if (target && overlaps(*image, *target)) throw Error{"texture_target_alias", 0};
-                return source(*image, false);
-            });
-        }
+        if (image) check("image_clear", [&] { clear(*image); });
         if (target) {
             check("target_clear", [&] { clear(*target); });
-            field("target_source", [&] { return source(*target, true); });
             check("raster", [&] { resolve_raster(draw, target->width, target->height); });
-            writes.push_back({*target, global});
+        }
+
+        // Publish a version only after validating all reads, including
+        // the attachment load. Missing registers are not unbound textures.
+        // Keep reporting independent fields after a gap in the history.
+        if (global == previous_acquires) {
+            if (image) report << " image_source=missing_acquire";
+            if (target) report << " target_source=missing_acquire";
+            history.reset();
+            return;
+        }
+        if (!history || !target || (!image && !unbound)) {
+            history.reset();
+            return;
+        }
+        try {
+            const auto versions = history->draw({image, {}, {}}, *target, draw.offset);
+            if (const auto& read = versions.sampled[0])
+                report << " image_source=" << writer(*read) << " image_version=" << read->version;
+            report << " target_source=" << writer(versions.before)
+                   << " target_load_version=" << versions.before.version
+                   << " target_store_version=" << versions.after.version;
+            unreleased.emplace(versions);
+        } catch (const Error& e) {
+            const bool source = image && image->address == e.address;
+            report << (source ? " image_source=" : " target_source=") << e.reason;
+            history.reset();
+            complete = false;
         }
     }
 
@@ -141,22 +171,29 @@ public:
         for (auto& r : capture.resources) resources.push_back({r.address, r.bytes});
         const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, resources},
                                                          capture.commands.address);
-        const char* fill_status = "ok";
-        try { fills.emplace(capture); }
-        catch (const Error& e) { complete = false; fill_status = e.reason; }
+        try { fills.emplace(capture, FillScope::all); }
+        catch (const Error& e) {
+            complete = false;
+            fill_status = e.reason;
+            history.reset();
+        }
         for (const auto& event : frame.events) {
             if (auto sync = std::get_if<SyncEvent>(&event)) {
-                global += sync->kind == SyncOp::acquire_global;
+                if (sync->kind == SyncOp::acquire_global) {
+                    ++global;
+                    if (history) history->acquire(*sync);
+                    unreleased.reset();
+                }
                 ranges += sync->kind == SyncOp::acquire_range;
                 continue;
             }
             const auto& cmd = std::get<CommandEvent>(event);
-            if (cmd.kind == CommandKind::dispatch) {
-                if (draws) throw Error{"dispatch_after_draw", cmd.offset};
-                ++dispatches;
-            } else audit_draw(capture, resources, cmd);
+            if (cmd.kind == CommandKind::dispatch) dispatch(cmd);
+            else audit_draw(capture, resources, cmd);
             previous_acquires = global;
         }
+        if (fills && fills->dispatches() != dispatches)
+            throw Error{"invalid_batch_fill_order", capture.commands.words.size()};
         report << "audit=draw_dependencies status=" << (complete && draws ? "checked" : "incomplete")
                << " draws=" << draws << " dispatches=" << dispatches << " fills=" << fill_status
                << " global_acquires=" << global << " range_acquires=" << ranges
