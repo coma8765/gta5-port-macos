@@ -21,14 +21,6 @@ static void identity(const SubmissionCapture& capture) {
               << " queue=" << capture.queue_id << " sequence=" << capture.sequence;
 }
 
-// These renderer input checks store a draw ordinal in Error::offset.
-// Never interpret arbitrary renderer errors (e.g. allocation indices) as draws.
-static bool draw_input_error(std::string_view reason) {
-    return reason == "invalid_primitive_vertex" || reason == "invalid_primitive_divisor" ||
-           reason == "invalid_batch_uv" || reason == "invalid_modulation_uv" ||
-           reason == "invalid_modulation_parameters";
-}
-
 static int replay(const SubmissionCapture& capture, bool verify) {
     // Renderer validation can use draw ordinals or other local indices.
     // Only report packet offsets from the adapter and shader PCs from decoders.
@@ -43,8 +35,7 @@ static int replay(const SubmissionCapture& capture, bool verify) {
             try {
                 rc = input.run(renderer, pixels);
             } catch (Error& e) {
-                if (!e.stage && !e.draw_index && e.offset < input.draw_count() && draw_input_error(e.reason)) {
-                    e.draw_index = e.offset;
+                if (!e.stage && e.draw_index && *e.draw_index < input.draw_count()) {
                     e.offset = input.dependencies(*e.draw_index).after.offset;
                     stage = "packet";
                 }
