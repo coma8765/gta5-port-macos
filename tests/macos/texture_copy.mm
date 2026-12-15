@@ -67,6 +67,36 @@ void verify(id<MTLDevice> device) {
     verifyCopy(rgbaSource, bgra);
 }
 
+// AppKit can retain a closed window past stream destruction. Its input
+// adapter must still be released in both window- and stream-initiated stops.
+void retainedWindow(bool closeFirst) {
+    NSWindow *host = nil;
+    std::weak_ptr<GuestKeyboard> keyboard;
+    @autoreleasepool {
+        MetalStream stream(width, height, MetalStream::Source::generated);
+        host = stream.hostWindow();
+        auto keys = stream.window().keyboard();
+        keyboard = keys;
+        keys->key(0x31, true);
+        require(keys->sample(1).buttons != 0, "missing key before close");
+        if (closeFirst) [host close];
+        stream.stop();
+        stream.stop();
+        require(stream.window().keyboard() == keys && !keys->sample(2).buttons,
+                "stop replaced the keyboard or left keys pressed");
+    }
+
+    // Allow deferred focus callbacks to finish without releasing the host.
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!keyboard.expired() && std::chrono::steady_clock::now() < deadline) {
+        @autoreleasepool {
+            [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
+        }
+    }
+    require(keyboard.expired(), "closed window retained keyboard");
+    require(host && !host.visible && !host.contentView, "closed window kept input view");
+}
+
 // Explicit display probe only. Headless CTest never opens a window.
 void present() {
     MetalStream stream(width, height, MetalStream::Source::generated);
@@ -107,7 +137,11 @@ int main(int argc, char** argv) try {
     @autoreleasepool {
         auto device = MTLCreateSystemDefaultDevice();
         if (!device || !MPSSupportsMTLDevice(device)) return 77;
-        if (argc == 2 && std::string_view(argv[1]) == "--window") present();
+        if (argc == 2 && std::string_view(argv[1]) == "--window") {
+            present();
+            retainedWindow(false);
+            retainedWindow(true);
+        }
         else if (argc == 1) verify(device);
         else return 2;
     }

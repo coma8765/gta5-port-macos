@@ -18,6 +18,7 @@ struct Stress {
     double seconds{};
     unsigned resets{}, rejected{};
     bool closing{}, closed{};
+    NSWindow *closedWindow{};
     FrameStats finalStats{};
     uint64_t session{}, submitted{}, completed{};
 

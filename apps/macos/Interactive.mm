@@ -364,13 +364,11 @@ int report(NSDictionary *fields, int code) {
     test.submitted = _session->submitted;
     test.completed = _session->completed;
     test.closing = true;
-    NSWindow *window = _session->stream.hostWindow();
-    [window close];
+    // Keep the host alive through the release check even if AppKit
+    // would normally drop it. The stream owns the view teardown.
+    test.closedWindow = _session->stream.hostWindow();
+    [test.closedWindow close];
     if (!test.closed) return [self finish:@"no_close_callback" code:1];
-    // Detach the key view on the main thread while the session still
-    // owns its window. AppKit may keep a closed window alive until exit.
-    [window makeFirstResponder:nil];
-    [window setContentView:nil];
     _session.reset();
     __weak PS5Interactive *worker = self;
     // AppKit and the GPU may retain a window or a resource past close.

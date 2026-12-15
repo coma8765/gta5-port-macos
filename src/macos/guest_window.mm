@@ -447,6 +447,9 @@ void MetalStream::stop() {
     auto& host = *window_.impl_;
     [host.delegate stopPacing];
     if (!host.delegate.closed) [host.window close];
+    // A retained NSWindow must not keep the input adapter alive after the stream.
+    [host.window makeFirstResponder:nil];
+    host.window.contentView = nil;
 }
 
 NSWindow *MetalStream::hostWindow() const {
