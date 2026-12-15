@@ -41,9 +41,10 @@ def launch(executable, *flags, timeout=25):
         counts = ("errors", "submitted", "completed", "presented", "dropped", "restarts")
         if any(type(report[k]) is not int or report[k] < 0 for k in counts):
             raise ValueError("invalid counter")
-        if report["errors"] or not report["submitted"] >= report["completed"] >= report["presented"]:
+        retired = report["presented"] + report["dropped"]
+        if report["errors"] or not report["submitted"] >= report["completed"] >= retired:
             raise ValueError("invalid completion counts")
-        outstanding = report["submitted"] - report["presented"] - report["dropped"]
+        outstanding = report["submitted"] - retired
         if not 0 <= outstanding <= 2:
             raise ValueError("invalid in-flight count")
         times = [report[name] for name in ("median_ms", "p95_ms", "p99_ms")]
@@ -63,7 +64,7 @@ def probe(executable, *flags):
     launcher = "--smoke-interactive" in flags
     report = launch(executable, *flags, timeout=60 if launcher else 25)
     if (report["reason"] != "probe_complete" or report["presented"] != 120 or
-            report["restarts"] or not all(report[k] is True for k in ("moved", "action", "released"))):
+            report["restarts"] or not all(report[k] is True for k in ("moved", "action", "released", "controller_resume"))):
         raise RuntimeError(f"missing generated presentation or input transition: {report}")
 
 
