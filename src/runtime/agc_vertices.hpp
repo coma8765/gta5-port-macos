@@ -136,7 +136,14 @@ public:
         constexpr uint32_t counts[]{6, 24, 12};
         size_t found = 0;
         bool matched_base = false;
+        uint32_t first_vertex = 0;
         for (const auto& p : gpu::inspect({words, snapshots})) {
+            // Use the same last UC write as replay. The first two snapshots
+            // start at record zero even when a later draw uses the same stream.
+            if (p.opcode == 0x64) {
+                for (size_t i = 0; i < p.pairs.size(); i += 2)
+                    if (p.pairs[i] == vertex_base_offset) first_vertex = p.pairs[i + 1];
+            }
             if (following_draw && found == 2 && p.opcode == 0x64) {
                 const auto n = p.pairs.size();
                 matched_base = words[p.offset] == 0xc0036400 && n >= 2 &&
@@ -146,6 +153,7 @@ public:
             if (p.opcode != 0x2d) continue;
             if (found == draws || command + p.offset * 4 != packets[found] ||
                 words[p.offset] != 0xc0012d00 || p.payload[0] != counts[found] ||
+                !gpu::typed_vertex_range(counts[found], first_vertex) ||
                 p.payload[1] != 2 || (found == 2 && !matched_base)) return false;
             ++found;
         }

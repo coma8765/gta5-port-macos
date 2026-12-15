@@ -190,6 +190,15 @@ inline void test_agc_vertices() {
     if (both != complete || decode_submission(encode_submission(both)) != complete)
         throw std::runtime_error("wrong active stream extent");
 
+    // The 24-record snapshot starts at zero. A UC pair selecting record
+    // 24 would point beyond the staged extent even with valid descriptors.
+    const auto shifted = std::bit_cast<std::array<uint8_t, 8>>(std::array<Word, 2>{0x24a, 24});
+    engine->write(uc + 8, shifted);
+    changed = two;
+    changed.resources.back().bytes.assign(shifted.begin(), shifted.end());
+    reject(changed, second_tail);
+    engine->write(uc + 8, two.resources.back().bytes);
+
     reject(two, tail);
     reject(original, second_tail);
     changed = two;
