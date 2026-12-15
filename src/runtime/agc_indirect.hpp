@@ -145,6 +145,24 @@ struct RegisterList {
     uint64_t packet{}, table{}, count{}, pending{}, capacity{512};
     bool drawn{};
 
+    // A new page follows the three original tables and the three
+    // 512-byte descriptor blocks. Only the empty split packet may move.
+    uint64_t relocate_surface(cpu::Engine& engine, const cpu::Registers& args,
+                              uint64_t top, uint64_t tail, uint64_t cursor) {
+        constexpr uint64_t page = 4096, allocated = 4 * page + 3 * 512;
+        if (drawn || count || pending || capacity != 6 || top < allocated ||
+            table != top - 6 * 8 || tail != top - allocated || args.rsi != tail ||
+            packet != args.rdi || cursor < sizeof(indirect::Packet) ||
+            packet != cursor - sizeof(indirect::Packet) || tail < cursor ||
+            !engine.gpu_readable(tail, page))
+            throw std::runtime_error("invalid_surface_relocation");
+        indirect::verify_list(engine, packet, indirect::cx, table, 0);
+        const auto result = agc_cx_address(engine, args);
+        table = tail;
+        capacity = page / 8;
+        return result;
+    }
+
     uint64_t restart(cpu::Engine& engine, const cpu::Registers& args, uint32_t header,
                      uint64_t committed_end, bool surface_split = false) {
         std::array<uint8_t, 8> cursor{};

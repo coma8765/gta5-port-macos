@@ -1996,7 +1996,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return profile && profile->matches(sp, main.context_return, main.nested_surface.storage,
                     command_buffer, [&](uint64_t a) { return stack_word(engine, a); });
             };
-            const bool split = !frame_step && call.service == Service::cx_indirect &&
+            const bool relocate = !frame_step && call.service == Service::cx_address;
+            const bool split = !frame_step && (call.service == Service::cx_indirect || relocate) &&
                                surface_pass == &main.third_draw_passes.back();
             if (split) {
                 auto word = [&](uint64_t a) { return stack_word(engine, a); };
@@ -2135,6 +2136,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (call.service == Service::cx_address || call.service == Service::sh_address ||
                        call.service == Service::uc_address) {
                 if (!run(cx ? cx_address_binding : uc ? uc_address_binding : sh_address_binding, [&](const auto& args) {
+                    if (relocate) {
+                        if (!split) throw std::runtime_error("unexpected_surface_relocation");
+                        return context.relocate_surface(engine, args, stack_word(engine, dcb + 8),
+                                                        stack_word(engine, dcb + 24), restart_end);
+                    }
                     table = stack_word(engine, dcb + 24);
                     const auto end = stack_word(engine, dcb + 8);
                     if (args.rdi != packet || args.rsi != table || table < packet + 20 ||
