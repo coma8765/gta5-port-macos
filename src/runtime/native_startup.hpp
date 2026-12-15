@@ -136,7 +136,7 @@ struct MainCall {
     SurfacePass later_lines{}, later_restore{}, repeated_lines{}, sampler_pass{};
     SamplerRestore sampler_restore{}, pixel_sampler{};
     SurfacePass compute_lines{}, compute_restore{}, repeated_triangles{};
-    SurfacePass next_state{}, pixel_restore{}, pixel_follow{}, after_six{}, after_tiles{}, after_sample{};
+    SurfacePass next_state{}, pixel_restore{}, pixel_follow{}, after_six{}, after_tiles{}, after_sample{}, after_clear{};
 
     std::array<SamplerRestore, 3> direct_samplers{};
     uint64_t direct_sample_return{};

@@ -375,6 +375,28 @@ inline void test_surface_frame() {
         if (exit_frame()) throw std::runtime_error("changed post-loop surface accepted");
         --saved[key];
     }
+    constexpr uint64_t sampled_target = 0x526000, sampled_return = old_return + 80;
+    saved[sp + 0x100] = sampled_return;
+    saved[sp + 0xf0] = saved[state + 0x6b0] = sampled_target;
+    auto sampled = [&] {
+        return valid_surface_frame(sp, dcb, sampled_return, other, word, state, sampled_target, 0x6b0);
+    };
+    if (!sampled() || exit_frame() || pixel()) throw std::runtime_error("sampled surface rejected");
+    for (auto key : {sp + 0xf0, sp + 0x100, sp + 0x148, sp + 0x150, sp + 0x168, state + 0x6b0}) {
+        ++saved[key];
+        if (sampled()) throw std::runtime_error("changed sampled surface accepted");
+        --saved[key];
+    }
+    constexpr uint64_t clear_target = 0x527000, clear_return = old_return + 96;
+    saved[sp + 0x100] = clear_return;
+    saved[sp + 0xf0] = saved[state + 0x680] = clear_target;
+    auto cleared = [&] {
+        return valid_surface_frame(sp, dcb, clear_return, other, word, state, clear_target, 0x680);
+    };
+    if (!cleared() || sampled() || exit_frame()) throw std::runtime_error("post-clear surface rejected");
+    ++saved[state + 0x680];
+    if (cleared()) throw std::runtime_error("changed post-clear target accepted");
+    --saved[state + 0x680];
     saved[sp + 0x100] = restored_return;
     saved[sp + 0xf0] = saved[state + 0x698] = post_target;
     if (restored()) throw std::runtime_error("earlier surface reused after selector restore");
@@ -529,6 +551,33 @@ inline void test_dispatched_surface() {
     if (current()) throw std::runtime_error("changed restored surface pair accepted");
     put(table + 70 * 8 + 4, 0u);
     if (!current()) throw std::runtime_error("restored pair snapshot rejected");
+    runtime::SurfaceUpload sampled{end, table, 116};
+    sampled.descriptor_tail = restored.descriptor_tail;
+    auto retained = [&](const runtime::SurfaceUpload& surface, uint64_t count) {
+        return surface.retained(*engine, table, sampled.descriptor_tail, count);
+    };
+    if (!retained(restored, 71) || !retained(restored, 116) || retained(restored, 70) ||
+        retained(restored, 513) || retained(sampled, 132) ||
+        restored.retained(*engine, table + 8, sampled.descriptor_tail, 116) ||
+        restored.retained(*engine, table, sampled.descriptor_tail + 512, 116) ||
+        restored.retained(*engine, table, 0, 116))
+        throw std::runtime_error("changed surface prefix ownership");
+    if (!sampled.matches(*engine, dcb, base, table, 116, false, restored_cursor) ||
+        !sampled.commit(*engine, table, 132) || !retained(sampled, 132) ||
+        !retained(restored, 132))
+        throw std::runtime_error("post-sample target publication");
+    // The two snapshots are disjoint. A change in one may not be masked
+    // by the newer publication, even when the table count is unchanged.
+    for (auto index : {55, 70, 116, 131}) {
+        const auto address = table + index * 8 + 4;
+        put(address, 0x12345678u);
+        if (retained(restored, 132) != (index >= 116) ||
+            retained(sampled, 132) != (index < 116))
+            throw std::runtime_error("surface snapshot alias");
+        put(address, 0u);
+    }
+    if (!retained(restored, 132) || !retained(sampled, 132))
+        throw std::runtime_error("restored snapshots rejected");
     put(dcb + 24, table);
     runtime::DispatchedSurface saved{packet, table, 100, 32};
     runtime::SurfaceSyncCursor cursor;

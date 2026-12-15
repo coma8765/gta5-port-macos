@@ -469,8 +469,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     SampleCopy sample_copy{};
     bool outer_sample{}, outer_flush{};
     DispatchRestart outer_dispatch{};
-    SurfaceUpload outer_surface{}, restored_surface{};
-    bool sampling_restored{};
+    SurfaceUpload outer_surface{}, restored_surface{}, sampled_target{};
+    bool sampling_restored{}, clearing_target{};
+    SurfaceUpload clear_surface{};
+    DispatchRestart clear_dispatch{};
     bool target_upload{};
     DispatchRestart target_dispatch{};
     OuterDrawSync draw_sync{};
@@ -1147,11 +1149,23 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                           context.table, context.count, true, surface_cursor)) return event;
             indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
         }
-        if (surface_pass == &main.after_tiles) {
-            if (restored_surface.end && !restored_surface.published) {
+        auto* post_loop = surface_pass == &main.after_tiles ? &restored_surface :
+                          surface_pass == &main.after_sample ? &sampled_target :
+                          surface_pass == &main.after_clear ? &clear_surface : nullptr;
+        if (clearing_target || post_loop == &clear_surface) {
+            if (!restored_surface.retained(engine, context.table, pixel_cursor.table, context.count) ||
+                !sampled_target.retained(engine, context.table, pixel_cursor.table, context.count)) return event;
+            if (post_loop == &clear_surface &&
+                !clear_dispatch.intact(engine, command_base, clear_surface.end)) return event;
+        }
+        if (post_loop == &sampled_target &&
+            !restored_surface.retained(engine, context.table, pixel_cursor.table, context.count))
+            return event;
+        if (post_loop) {
+            if (post_loop->end && !post_loop->published) {
                 const auto expected = context.pending ? Service::cx_add : Service::cx_copy;
                 if (call.service != expected || call.output != 16) return event;
-            } else if (restored_surface.published || call.surface_sync) {
+            } else if (post_loop->published || call.surface_sync) {
                 // The target wrapper is reused by multiple callers. The saved
                 // return above the builder identifies the active target even
                 // during the inner scratch and patch callbacks.
@@ -1159,7 +1173,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                      stack_word(engine, main.nested_surface.sp + 0x130))))
                     return event;
                 if (!pixel_order.accepts(call, true) || context.pending ||
-                    !restored_surface.matches(engine, command_buffer, command_base,
+                    !post_loop->matches(engine, command_buffer, command_base,
                                               context.table, context.count, true, surface_cursor)) return event;
                 indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
             }
@@ -2129,7 +2143,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (sampling_restored || target_sync || nested_sample == SampleStep::sync || restarted_target.published ||
                 pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
                 ((surface_pass == &main.pixel_follow || surface_pass == &main.after_six ||
-                  surface_pass == &main.after_tiles) && call.surface_sync))
+                  post_loop) && call.surface_sync))
                 pixel_order.returned(call);
             if (call.surface_sync || pixel_step == PixelStep::flush || target_sync)
                 surface_cursor.acquired(call.source != 0);
@@ -2189,6 +2203,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         sampling_restored = true;
                         restored_surface.end = pixel_cursor.end = restart_end = sync_end;
                     }
+                    if (surface_pass == &main.after_sample) {
+                        sampled_target.end = pixel_cursor.end = restart_end = sync_end;
+                        clearing_target = true;
+                        pixel_step = PixelStep::flush;
+                    }
+                    if (surface_pass == &main.after_clear)
+                        pixel_cursor.end = restart_end = sync_end;
                     if (surface_pass == &main.restored_pass) pending_context = &main.following_pass;
                     if (surface_pass == &main.third_draw_passes.back()) {
                         if (!main.later_lines.context.repeats_lines(main.stream_pass.context, surface_pass->context))
@@ -2295,7 +2316,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (sampling_restored || target_sync || nested_sample == SampleStep::sync || restarted_target.published ||
                 pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
                 ((surface_pass == &main.pixel_follow || surface_pass == &main.after_six ||
-                  surface_pass == &main.after_tiles) && call.surface_sync))
+                  post_loop) && call.surface_sync))
                 pixel_order.returned(call);
             if (call.surface_sync || pixel_step == PixelStep::flush || target_sync)
                 surface_cursor.event_written();
@@ -2394,7 +2415,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (pixel_step == PixelStep::upload) {
                 pixel_cursor.end = compute_cursor ? compute_cursor : event.exit.state.rax + 20;
                 if (call.service == Service::compute_dispatch) {
-                    if (target_upload) {
+                    if (clearing_target) {
+                        if (surface_pass || context.pending || context.count != 132 ||
+                            main.after_clear.context.state != main.after_sample.context.state ||
+                            main.after_clear.surface_return == main.after_sample.surface_return)
+                            throw std::runtime_error("invalid_restored_clear");
+                        clear_dispatch = {event.exit.state.rax, pixel_cursor.table, compute_records};
+                        clear_surface = {pixel_cursor.end, context.table, context.count};
+                        clear_surface.descriptor_tail = pixel_cursor.table;
+                        surface_pass = &main.after_clear;
+                        pixel_step = PixelStep::inactive;
+                        clearing_target = false;
+                    } else if (target_upload) {
                         if (target_site != main.outer_sync.begin() || target_site == main.outer_sync.end())
                             throw std::runtime_error("invalid_outer_sync");
                         target_dispatch = {event.exit.state.rax, pixel_cursor.table, compute_records};
@@ -2456,7 +2488,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     (frame_step && stack_word(engine, args.rsp + (ps ? 176 : 144)) != call.length))
                     throw std::runtime_error("invalid_direct_register_caller");
                 const bool track_restart = restart_end && (config.drawn ||
-                    (ps && surface_pass == &main.third_draw_passes.back()));
+                    (ps && (surface_pass == &main.third_draw_passes.back() || surface_pass == &main.after_sample)));
                 if (track_restart &&
                     !valid_command_buffer(engine, command_buffer, command_base, restart_end))
                     throw std::runtime_error("changed_restart_cursor");
@@ -2806,11 +2838,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                              surface_pass ? surface_pass->slot : 0) ||
                         !valid_viewport<16>(engine, main.surface_template, call.source, dst, add))
                         throw std::runtime_error("invalid_surface_registers");
-                    if (surface_pass == &main.after_tiles) {
-                        if (!restored_surface.matches(engine, command_buffer, command_base,
+                    if (post_loop) {
+                        if (!post_loop->matches(engine, command_buffer, command_base,
                                                        context.table, context.count, false, surface_cursor))
                             throw std::runtime_error("changed_restored_surface");
-                        if (add) publication = &restored_surface;
+                        if (add) publication = post_loop;
                     }
                     if (surface_pass == &main.after_six) {
                         if (!outer_surface.matches(engine, command_buffer, command_base,
@@ -2841,7 +2873,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!run(cx ? cx_indirect_binding : uc ? uc_indirect_binding : sh_indirect_binding, [&](const auto& args) {
                     if (restart && args.rdi == dcb) {
                         const bool outer = next_pass == &main.after_six || surface_pass == &main.after_six ||
-                                           surface_pass == &main.after_tiles;
+                                           post_loop;
                         if (outer && (pixel_cursor.end != restart_end ||
                             !valid_command_buffer(engine, dcb, command_base, restart_end, false, pixel_cursor.table)))
                             throw std::runtime_error("changed_outer_cursor");
@@ -3191,13 +3223,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     for (size_t i = 1; i < passes.size(); ++i)
                         if (surface_pass == &passes[i - 1]) pending_context = &passes[i];
                 }
-                if (surface_pass == &main.after_tiles && prim_group == &main.topology_update) {
-                    if (context.count != 55 || context.pending || restored_surface.end ||
+                if (post_loop && prim_group == &main.topology_update) {
+                    const bool sampled = post_loop == &sampled_target;
+                    if (context.count != (sampled ? 116 : 55) || context.pending || post_loop->end ||
                         pixel_cursor.end != restart_end ||
                         !valid_command_buffer(engine, command_buffer, command_base, restart_end,
                                               false, pixel_cursor.table)) return event;
-                    restored_surface = {restart_end, context.table, context.count};
-                    restored_surface.descriptor_tail = pixel_cursor.table;
+                    *post_loop = {restart_end, context.table, context.count};
+                    post_loop->descriptor_tail = pixel_cursor.table;
                 }
                 if (surface_pass == &main.following_pass && prim_group == &main.topology_update) {
                     following_primitive = true;

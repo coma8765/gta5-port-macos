@@ -52,6 +52,8 @@ inline void test_sync_event_owner(uint64_t expected, uint64_t foreign, bool targ
 
 inline void test_agc_event() {
     test_sync_event_owner(0x35fa, 0x1a371);
+    test_sync_event_owner(0x262a47, 0x262a7f, true);
+    test_sync_event_owner(0x262a7f, 0x262a47, true);
     using namespace ps5;
     constexpr uint64_t desc = 0x20000, buffer = 0x100030000ull, page = 16384;
     auto engine = cpu::unicorn();
