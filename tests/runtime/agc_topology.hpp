@@ -363,6 +363,38 @@ inline void test_agc_topology() {
         engine->write(address, byte);
     }
 
+    // The new nested state uses the same wrapper but another selector,
+    // target and continuation. Keep both profiles mutually exclusive.
+    auto nested_pass = surface;
+    nested_pass.parent_resume = bias + 0x262786;
+    nested_pass.target += 0x228;
+    auto nested_state = nested;
+    nested_state.selector = 0x17;
+    nested_state.state += 0x100;
+    auto nested_valid = [&] {
+        return runtime::valid_topology(*engine, sp, dcb, bias, &nested_state, &nested_pass);
+    };
+    if (nested_valid()) throw std::runtime_error("earlier nested target reused");
+    store(sp + 0x1f4, nested_state.selector);
+    store(sp + 0x220, nested_pass.target);
+    store(sp + 0x240, nested_pass.parent_resume);
+    store(state + 0xc28, 0u);
+    store(state + 0xc30, nested_state.state);
+    if (!nested_valid() || inner()) throw std::runtime_error("wrong nested topology selector");
+    for (auto address : {sp + 0x1f4, sp + 0x220, sp + 0x240, state + 0xc28, state + 0xc30}) {
+        std::array<uint8_t, 1> before{};
+        engine->read(address, before);
+        store(address, uint8_t(before[0] ^ 1));
+        if (nested_valid()) throw std::runtime_error("nested topology substitution");
+        engine->write(address, before);
+    }
+    nested_state.selector = 0x18;
+    if (nested_valid()) throw std::runtime_error("unknown nested selector");
+    store(sp + 0x1f4, nested.selector);
+    store(sp + 0x220, surface.target);
+    store(sp + 0x240, surface.parent_resume);
+    if (!inner()) throw std::runtime_error("earlier nested topology not restored");
+
     // The direct target caller uses one fewer frame. Both saved storage
     // pointers and the target must agree with the nested surface.
     constexpr runtime::NestedSurface target{sp + 0xd0, bias + 0x261d85, bias + 0x262322,
@@ -394,6 +426,18 @@ inline void test_agc_topology() {
         runtime::valid_target_topology(*engine, UINT64_MAX - 0x267, dcb, bias, target))
         throw std::runtime_error("invalid direct target profile");
 
+    nested_pass.sp = target.sp;
+    store(sp + 0x1e0, nested_pass.target);
+    store(sp + 0x200, nested_pass.parent_resume);
+    auto new_target = [&] {
+        return runtime::valid_target_topology(*engine, sp, dcb, bias, nested_pass, 0x17);
+    };
+    if (new_target() || direct()) throw std::runtime_error("stale target selector accepted");
+    store(sp + 0x1dc, 0x17u);
+    if (!new_target() || direct()) throw std::runtime_error("new target selector rejected");
+    store(sp + 0x1dc, 0x25u);
+    store(sp + 0x1e0, target.target);
+    store(sp + 0x200, target.parent_resume);
     store(sp + 0x1b8, state | (5ull << 32));
     store(sp + 0x1c8, sp + 0x238);
     store(sp + 0x1d0, bias + 0x26273c);

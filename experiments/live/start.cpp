@@ -804,6 +804,11 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                                    prim_sp, dcb, 0, image.bias + 0x2676ae, image.bias + 0x23280});
                                 updates.back().callers = PlatformCall::Callers{
                                     prim_sp + 0x38, prim_sp + 0x1a8, image.bias + 0x2676ae, image.bias + 0x1d4b3};
+                                auto nested_config = updates.back();
+                                nested_config.rsp = main_sp - 0x6f8;
+                                nested_config.callers->rbp = nested_config.rsp + 0x38;
+                                nested_config.callers->parent = nested_config.rsp + 0x1a8;
+                                updates.push_back(nested_config);
                                 startup.main_call->stream_views = PlatformCall{
                                     Service::copy, user_trap + 10, image.bias + 0x24f1f, main_sp - 0x538,
                                     services::DirectMemory::base + 0x3fcc00, dcb - 68, 32,

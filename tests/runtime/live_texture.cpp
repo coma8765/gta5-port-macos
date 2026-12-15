@@ -44,6 +44,12 @@ inline void test_register_snapshots() {
         engine->write(dst, std::array<uint8_t, 1>{0});
     };
     check(runtime::RegisterSnapshot<256>{});
+    runtime::NestedPublication payload;
+    if (payload.consume(dst, dst)) throw std::runtime_error("UC restart before pixel payload");
+    payload.end = dst;
+    if (payload.consume(dst - 8, dst) || payload.consume(dst, dst - 8) ||
+        !payload.consume(dst, dst) || payload.consume(dst, dst))
+        throw std::runtime_error("stale or repeated nested UC restart");
 }
 #include "agc_payload.hpp"
 #include "agc_event.hpp"
