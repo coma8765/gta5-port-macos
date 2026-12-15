@@ -248,6 +248,16 @@ void masked_resources() {
         }
         throw std::runtime_error("invalid masked fragment resource accepted");
     };
+    fail("missing_fragment_binding", [](auto& c){
+        auto& w = c.commands.words;
+        w.insert(w.begin()+5, {0xc0001200, 9});
+    });
+    fail("missing_fragment_header", [](auto& c){
+        auto& r = c.resources[1];
+        put(r, 8, header + 192, 8);
+        put(r, 192, header + 96, 8);
+        put(r, 236, 1, 2);
+    });
     fail("invalid_fragment_code", [](auto& c){ c.resources[2].bytes.pop_back(); });
     // 160 bytes include the first S_ENDPGM but truncate the branch target.
     fail("invalid_fragment_code", [](auto& c){
