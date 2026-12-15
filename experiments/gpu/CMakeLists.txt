@@ -265,6 +265,12 @@ if(APPLE)
         add_test(NAME gpu.draw.audit COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/gpu/draw_audit.py" "$<TARGET_FILE:gpu_draw_audit>")
         set_tests_properties(gpu.draw.audit PROPERTIES TIMEOUT 30)
+        add_executable(gpu_draw_profiles_fixture ../../tests/gpu/draw_profiles.cpp)
+        target_link_libraries(gpu_draw_profiles_fixture PRIVATE ps5_gpu)
+        add_test(NAME gpu.draw.profiles COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/gpu/draw_profiles.py" "$<TARGET_FILE:gpu_draw_audit>"
+            "$<TARGET_FILE:gpu_draw_profiles_fixture>")
+        set_tests_properties(gpu.draw.profiles PROPERTIES TIMEOUT 30)
     endif()
     add_executable(gpu_fill_metal fill_probe.cpp)
     target_link_libraries(gpu_fill_metal PRIVATE gpu_fill_renderer)
