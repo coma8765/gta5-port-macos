@@ -791,6 +791,15 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 nested_restart.callers->rbp = prim_sp + 0x38;
                                 nested_restart.callers->parent = prim_sp + 0x178;
                                 updates.push_back(nested_restart);
+                                for (bool address : {false, true}) {
+                                    PlatformCall site{address ? Service::cx_address : Service::cx_indirect,
+                                        address ? context_address : context_indirect,
+                                        image.bias + (address ? 0x3234d : 0x3229f), prim_sp, dcb, 0,
+                                        image.bias + 0x268802, image.bias + (address ? 0x27ce0 : 0x23270)};
+                                    site.callers = PlatformCall::Callers{prim_sp + 0x38, prim_sp + 0x178,
+                                                                        site.length, image.bias + 0x1d3ea};
+                                    updates.push_back(site);
+                                }
                                 updates.push_back({Service::uc_indirect, config_indirect, image.bias + 0x3253f,
                                                    prim_sp, dcb, 0, image.bias + 0x2676ae, image.bias + 0x23280});
                                 updates.back().callers = PlatformCall::Callers{

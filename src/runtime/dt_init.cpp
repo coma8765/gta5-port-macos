@@ -892,6 +892,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     stack_word(engine, sp + 0x1d0) != main.context_return ||
                     (bind->service != Service::cx_copy && bind->service != Service::sh_copy &&
                      bind->output != command_buffer)) return event;
+                if (nested_target == &main.direct_surface && group && rebind_site - group >= 5 &&
+                    (context.drawn || context.count || context.capacity != 512 ||
+                     context.table != command_base + DirectTail::slot - 4096 ||
+                     context.packet + sizeof(indirect::Packet) != restart_end ||
+                     !valid_command_buffer(engine, command_buffer, command_base, restart_end, false,
+                                           context.table))) return event;
                 if (rebind.pending()) pixel_bind.select(engine.memory(), shaders, pixel);
                 next = *bind;
                 rebind_step = true;
@@ -1074,7 +1080,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         const bool restart_shader = !frame_step && call.service == Service::sh_indirect;
         if (restart_shader && !rebind.shader_restart(call, main.rebind_calls, event.exit.state, command_buffer,
                 [&](uint64_t a) { return stack_word(engine, a); })) return event;
-        if (rebind.pending() && !rebind_step && !restart_shader) return event;
+        const bool mapped_split = nested_target == &main.direct_surface &&
+            (call.service == Service::cx_indirect || call.service == Service::cx_address) &&
+            rebind.accepts(12, Service::cx_copy, 32);
+        if (rebind.pending() && !rebind_step && !restart_shader && !mapped_split) return event;
         if (prim_index && !prim_step) return event;
         if (update_active && config.pending && call.service != Service::uc_add) return event;
         if (acquire_builder && call.service != Service::acquire) return event;
@@ -2253,7 +2262,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             const bool relocate = !frame_step && call.service == Service::cx_address;
             const bool split = !frame_step && (call.service == Service::cx_indirect || relocate) &&
                                surface_pass == &main.third_draw_passes.back();
-            if (direct_restart && restart) {
+            const auto split_kind = mapped_split ? ListSplit::interpolants :
+                                    split ? ListSplit::surface : ListSplit::none;
+            if (mapped_split) {
+                auto word = [&](uint64_t a) { return stack_word(engine, a); };
+                const auto sp = call.rsp;
+                if (!update_active || surface_pass || next_pass || !call.callers || call.output != command_buffer ||
+                    !call.callers->matches(event.exit.state, word) || sp > UINT64_MAX - 0x1d7 ||
+                    word(sp + 0x178) != sp + 0x1c8 || word(sp + 0x1d0) != main.context_return ||
+                    word(sp + 0x1a8) != word(rebind.pixel_source(main.rebind_calls)) ||
+                    !main.direct_context.matches(sp + 0x110, *nested_target, command_buffer, word) ||
+                    !valid_command_buffer(engine, command_buffer, command_base, restart_end, false,
+                        command_base + DirectTail::slot - (relocate ? 4096 : 0)))
+                    throw std::runtime_error("invalid_interpolant_split");
+                pixel_bind.select(engine.memory(), shaders, rebind.pixel_source(main.rebind_calls));
+            } else if (direct_restart && restart) {
                 auto word = [&](uint64_t a) { return stack_word(engine, a); };
                 if (!update_active || next_pass || surface_pass || call.service != Service::cx_indirect ||
                     !call.callers || call.output != command_buffer || !call.callers->matches(event.exit.state, word) ||
@@ -2430,7 +2453,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!run(cx ? cx_indirect_binding : uc ? uc_indirect_binding : sh_indirect_binding, [&](const auto& args) {
                     if (restart && args.rdi == dcb) {
                         const auto start = (cx ? context : uc ? config : shader_list).restart(
-                            engine, args, header, restart_end, split);
+                            engine, args, header, restart_end, split_kind);
                         restart_end = start + sizeof(indirect::Packet);
                         return start;
                     }
@@ -2446,9 +2469,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                        call.service == Service::uc_address) {
                 if (!run(cx ? cx_address_binding : uc ? uc_address_binding : sh_address_binding, [&](const auto& args) {
                     if (relocate) {
-                        if (!split) throw std::runtime_error("unexpected_surface_relocation");
+                        if (split_kind == ListSplit::none) throw std::runtime_error("unexpected_surface_relocation");
                         return context.relocate_surface(engine, args, stack_word(engine, dcb + 8),
-                                                        stack_word(engine, dcb + 24), restart_end);
+                                                        stack_word(engine, dcb + 24), restart_end, split_kind);
                     }
                     table = stack_word(engine, dcb + 24);
                     const auto end = stack_word(engine, dcb + 8);

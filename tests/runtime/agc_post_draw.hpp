@@ -96,7 +96,58 @@ inline void check_post_draw_list(uint32_t header) {
     reject(list, wrong);
 }
 
+inline void test_interpolant_relocation() {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    constexpr uint64_t base = 0x200000, dcb = 0x100000, top = base + 4 * 1024 * 1024;
+    constexpr uint64_t table = top - 3 * 4096 - 3 * 512 - 54 * 8, end = base + 64;
+    constexpr uint64_t slot = top - 4 * 4096 - 4 * 512, page = slot - 4096;
+    auto engine = cpu::unicorn();
+    engine->map(dcb, 16384, 6);
+    engine->map(base, top - base, 6);
+    engine->protect_data(base, top - base, 6);
+    auto put = [&](uint64_t at, const auto& value) {
+        engine->write(at, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    put(dcb, std::array<uint64_t, 7>{base, top, end, slot, 0, 0, 0});
+    put(base, indirect::Packet{indirect::cx, uint32_t(table), 0, 0x80000000, 27});
+    RegisterList list{base, table, 27, 0, 54};
+    const cpu::Registers args{.rdi = dcb, .rsi = table + 27 * 8};
+    const auto kind = ListSplit::interpolants;
+    for (auto wrong : {ListSplit::none, ListSplit::surface}) {
+        try {
+            list.restart(*engine, args, indirect::cx, end, wrong);
+            throw std::logic_error("wrong list split caller");
+        } catch (const std::runtime_error&) {}
+    }
+    for (auto field : {&RegisterList::capacity, &RegisterList::count, &RegisterList::pending}) {
+        auto bad = list;
+        ++(bad.*field);
+        try {
+            bad.restart(*engine, args, indirect::cx, end, kind);
+            throw std::logic_error("changed interpolant list accepted");
+        } catch (const std::runtime_error&) {}
+    }
+    if (list.restart(*engine, args, indirect::cx, end, kind) != end ||
+        list.count || list.capacity != 27 || list.table != args.rsi)
+        throw std::runtime_error("wrong remaining interpolant range");
+    const cpu::Registers patch{.rdi = end, .rsi = page};
+    put(dcb + 24, page);
+    for (auto tail : {page - 8, page + 8, slot}) {
+        try {
+            list.relocate_surface(*engine, patch, top, tail, end + 20, kind);
+            throw std::logic_error("wrong interpolant page accepted");
+        } catch (const std::runtime_error&) {}
+        indirect::verify_list(*engine, end, indirect::cx, args.rsi, 0);
+    }
+    list.relocate_surface(*engine, patch, top, page, end + 20, kind);
+    if (list.capacity != 512 || list.table != page) throw std::runtime_error("wrong new CX page");
+    indirect::verify_list(*engine, base, indirect::cx, table, 27);
+    indirect::verify_list(*engine, end, indirect::cx, page, 0);
+}
+
 inline void test_surface_relocation() {
+    test_interpolant_relocation();
     using namespace ps5;
     using namespace ps5::runtime;
     constexpr uint64_t base = 0x120000, top = base + 4 * 1024 * 1024;
@@ -253,7 +304,7 @@ inline void test_surface_split() {
     RegisterList list{base, table, 94, 0, 100};
     const cpu::Registers args{.rdi = dcb, .rsi = table + 94 * 8};
     auto split = [&](RegisterList& target, const cpu::Registers& r) {
-        return target.restart(*engine, r, indirect::cx, end, true);
+        return target.restart(*engine, r, indirect::cx, end, ListSplit::surface);
     };
     auto reject = [&](RegisterList candidate, cpu::Registers r) {
         std::array<uint8_t, 96> before{}, after{};
