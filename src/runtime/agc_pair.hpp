@@ -55,6 +55,14 @@ struct PostDrawContext {
                resume && resume != triangles.resume && resume != lines.resume;
     }
 
+    // The second line selection on the new page must follow the
+    // triangle restore, with a different return from all three callers.
+    bool after_restore(const PostDrawContext& lines, const PostDrawContext& restore,
+                       const PostDrawContext& original) const {
+        return restore.restores(lines, original) && repeats_lines(lines, restore) &&
+               original.resume && original.resume != resume && original.resume != lines.resume;
+    }
+
     bool matches(uint64_t frame, uint64_t caller, uint64_t owner, uint64_t dcb, auto word) const {
         if (selector != 0x20 && selector != 0x22 && selector != 0x23 &&
             selector != 0x24 && selector != 0x28) return false;

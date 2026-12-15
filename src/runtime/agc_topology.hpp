@@ -39,11 +39,16 @@ inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint6
         const uint64_t slot = 0x948 + uint64_t(post->selector) * 32 + 8;
         const uint64_t resume = post->resume - bias;
         switch (post->selector) {
-        case 0x20: if (resume != 0x262334 && resume != 0x2623a1 && resume != 0x262428) return false; break;
+        case 0x20:
+            if (resume != 0x262334 && resume != 0x2623a1 &&
+                resume != 0x262428 && resume != 0x26247d) return false;
+            break;
         case 0x22: if (resume != 0x2623e8) return false; break;
         case 0x23: if (resume != 0x262408) return false; break;
         case 0x24: if (resume != 0x2623c8) return false; break;
-        case 0x28: if (resume != 0x262381 && resume != 0x26245d) return false; break;
+        case 0x28:
+            if (resume != 0x262381 && resume != 0x26245d && resume != 0x2624c6) return false;
+            break;
         default: return false;
         }
         if (!owner || owner > UINT64_MAX - slot - 7 || sp > UINT64_MAX - 0x2f8 ||

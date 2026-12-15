@@ -387,6 +387,39 @@ inline void test_post_draw_list() {
     if (!restored.restores(second, post) || restored.restores(post, second) ||
         post.restores(second, post) || second.restores(second, post))
         throw std::runtime_error("crossed selector restore");
+    auto repeated = later;
+    repeated.resume = caller + 144;
+    if (!repeated.after_restore(later, restored, post) ||
+        repeated.after_restore(restored, later, post) ||
+        repeated.after_restore(later, post, post) ||
+        later.after_restore(later, restored, post))
+        throw std::runtime_error("invalid repeated line-list sequence");
+    auto stale = repeated;
+    for (auto resume : {post.resume, later.resume, restored.resume, uint64_t{0}}) {
+        stale.resume = resume;
+        if (stale.after_restore(later, restored, post))
+            throw std::runtime_error("repeated lines reused earlier caller");
+    }
+    stale = repeated;
+    stale.state += 8;
+    if (stale.after_restore(later, restored, post))
+        throw std::runtime_error("substituted repeated line state");
+    stale = repeated;
+    stale.selector = 0x20;
+    if (stale.after_restore(later, restored, post))
+        throw std::runtime_error("repeated triangle state in place of lines");
+    auto changed_restore = restored;
+    changed_restore.state += 8;
+    if (repeated.after_restore(later, changed_restore, post))
+        throw std::runtime_error("restore changed original state");
+    changed_restore = restored;
+    changed_restore.sp += 8;
+    if (repeated.after_restore(later, changed_restore, post))
+        throw std::runtime_error("restore changed stack frame");
+    changed_restore = restored;
+    changed_restore.selector = 0x22;
+    if (repeated.after_restore(later, changed_restore, post))
+        throw std::runtime_error("restore changed selector");
     auto wrong = restored;
     wrong.state = second.state;
     if (wrong.restores(second, post)) throw std::runtime_error("line state reused for restore");
