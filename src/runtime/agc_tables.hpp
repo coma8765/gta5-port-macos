@@ -34,7 +34,10 @@ inline bool capture_agc_tables(cpu::Engine& engine, gpu::SubmissionCapture& capt
     // 512-byte descriptor blocks. It leaves six unused pairs at top.
     constexpr uint64_t relocated = 4 * slot + 3 * 512;
     constexpr uint64_t prefix = slot - 6 * 8;
-    std::array<Slot, 4> ranges{};
+    // A fourth descriptor block separates the relocated surface page
+    // from the page opened for the 32 interpolant pairs.
+    constexpr uint64_t interpolants = relocated + 512 + slot;
+    std::array<Slot, 5> ranges{};
     size_t unique{};
     for (size_t i = 0; i < words.size();) {
         const auto header = words[i];
@@ -56,14 +59,23 @@ inline bool capture_agc_tables(cpu::Engine& engine, gpu::SubmissionCapture& capt
         if (!count || count > slot / 8 || offset > tail_end - tail_begin) return false;
         if (index == 0) {
             if (address < tail_end - slot) {
-                if (relocated > tail_end - tail_begin || ranges[0].used != prefix ||
-                    (!ranges[3].used && count < 16)) return false;
+                if (relocated > tail_end - tail_begin || ranges[0].used != prefix) return false;
                 offset = relocated;
                 index = 3;
-            } else if (ranges[3].used && !ranges[0].extents.contains(address)) {
-                // Old packets may be referenced again, but cannot grow.
-                return false;
+                if (address < tail_end - relocated) {
+                    // A total of 485 pairs alone does not establish the
+                    // split. The last packet must start at pair 458.
+                    if (interpolants > tail_end - tail_begin || ranges[3].used != (458 + 27) * 8 ||
+                        ranges[3].extents.empty() || ranges[3].extents.rbegin()->second != 27 * 8 ||
+                        (!ranges[4].used && count < 32)) return false;
+                    offset = interpolants;
+                    index = 4;
+                } else if (!ranges[3].used && count < 16) return false;
             }
+            // Earlier pages can be referenced again at exactly the same
+            // packet boundaries, but cannot grow after relocation.
+            if (((index == 0 && ranges[3].used) || (index == 3 && ranges[4].used)) &&
+                !ranges[index].extents.contains(address)) return false;
         }
         auto& range = ranges[index];
         const uint64_t size = count * 8;
