@@ -8,6 +8,7 @@
 #include "samples.hpp"
 
 #include <cmath>
+#import "GeneratedReport.h"
 
 static NSString *draw(NSInteger index, DisplayFrame& frame) try {
     int rc;
@@ -43,7 +44,8 @@ struct ReplaySession {
     NSPopUpButton *_mode, *_sample;
     PS5Runner *_runner;
     NSURL *_source;
-    BOOL _busy, _quitting;
+    BOOL _busy, _quitting, _smokeInteractive;
+    NSMenuItem *_startScene, *_sceneAudio;
     NSObject *_activeSample;
     unsigned _submitted, _presented;
     NSButton *_openCapture, *_previous, *_next;
@@ -63,6 +65,14 @@ struct ReplaySession {
     [menu addItemWithTitle:@"" action:NULL keyEquivalent:@""].submenu = app;
     [app addItemWithTitle:@"Show Window" action:@selector(showWindow:) keyEquivalent:@"1"].target = self;
     [app addItemWithTitle:@"Quit PS5 Live" action:@selector(terminate:) keyEquivalent:@"q"];
+    NSMenu *diagnosticMenu = [[NSMenu alloc] initWithTitle:@"Diagnostics"];
+    diagnosticMenu.autoenablesItems = NO;
+    [menu addItemWithTitle:@"Diagnostics" action:NULL keyEquivalent:@""].submenu = diagnosticMenu;
+    _startScene = [diagnosticMenu addItemWithTitle:@"Start Interactive Scene"
+        action:@selector(startScene:) keyEquivalent:@""];
+    _sceneAudio = [diagnosticMenu addItemWithTitle:@"Generated Action Sound"
+        action:@selector(toggleSceneAudio:) keyEquivalent:@""];
+    _startScene.target = _sceneAudio.target = self;
     NSApp.mainMenu = menu;
 
     _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 980, 618)
@@ -168,6 +178,8 @@ struct ReplaySession {
     [self windowDidResize:notification];
     [self setBusy:NO];
     NSArray *args = NSProcessInfo.processInfo.arguments;
+    _smokeInteractive = [args containsObject:@"--smoke-interactive"];
+    if (_smokeInteractive && args.count != 2) exit(2);
     NSUInteger flag = [args indexOfObject:@"--smoke-replay"];
     if (flag != NSNotFound) {
         if (flag + 1 >= args.count) exit(2);
@@ -192,7 +204,10 @@ struct ReplaySession {
     [_window center];
     [self showWindow:nil];
     [NSApp activate];
-    if (smoke) {
+    if (_smokeInteractive) {
+        if (!_viewport.device || !NSScreen.mainScreen) exit(77);
+        dispatch_async(dispatch_get_main_queue(), ^{ [self smokeInteractive]; });
+    } else if (smoke) {
         _visibilityDeadline = presentation::Clock::now() + std::chrono::seconds(5);
         [self waitForDisplay];
     }
@@ -344,6 +359,7 @@ struct ReplaySession {
 
 - (void)setBusy:(BOOL)busy {
     _busy = busy;
+    _startScene.enabled = _sceneAudio.enabled = !busy && !_quitting;
     _open.enabled = !busy;
     _openCapture.enabled = !busy && _viewport.device;
     NSInteger count = _replay ? _replay->data.frames.size() : 0;
@@ -364,6 +380,98 @@ struct ReplaySession {
     _pause.title = @"Pause";
     _stop.enabled = busy;
     if (!busy && _quitting) [NSApp replyToApplicationShouldTerminate:YES];
+}
+
+- (void)toggleSceneAudio:(NSMenuItem *)sender {
+    if (!_busy) sender.state = sender.state == NSControlStateValueOn ? NSControlStateValueOff : NSControlStateValueOn;
+}
+
+- (void)startScene:(id)sender {
+    if (_busy || _quitting || _window.attachedSheet) return;
+    if (!_window.visible) [self showWindow:nil];
+
+    // No image path, capture, Pad transport or guest startup mode crosses
+    // into this child. Its own window owns input and display callbacks.
+    BOOL probe = _smokeInteractive && _smokeStep == 1;
+    NSArray *args = probe ? @[@"--generated-probe"] :
+        _sceneAudio.state == NSControlStateValueOn ? @[@"--generated-interactive", @"--audio"] :
+                                                     @[@"--generated-interactive"];
+    _replay.reset();
+    _captureURL = nil;
+    [_viewport reset];
+    [self setBusy:YES];
+    _caption.stringValue = @"Generated scene in a separate window";
+    _status.stringValue = @"Running interactive diagnostic…";
+    _details.string = @"Generated scene · No guest execution\n\n"
+        @"Move with WASD, arrows, left stick or D-pad. Hold Space or a face button to change the marker.\n\n"
+        @"In the scene window\n⌘P   Pause or resume\n⌘R   Restart\n⌘I   Toggle performance overlay\n⌘.   Stop\n⌘Q   Quit scene";
+    [_runner run:NSBundle.mainBundle.executablePath arguments:args
+       completion:^(NSDictionary *report, NSString *error, BOOL stopped) {
+        BOOL generated = generatedReport(report);
+        NSString *summary = error ?: @"invalid_generated_report";
+        if (generated) {
+            NSData *json = [NSJSONSerialization dataWithJSONObject:report
+                options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil];
+            summary = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+            if (error) summary = [NSString stringWithFormat:@"%@\n%@", error, summary];
+        }
+        self->_caption.stringValue = @"Generated diagnostic · No guest execution";
+        self->_status.stringValue = generated && !error && [report[@"status"] isEqual:@"pass"] ?
+            @"Generated scene finished" : stopped && !report ? @"Generated scene interrupted" :
+            generated && [report[@"status"] isEqual:@"skip"] ? @"Generated scene unavailable" :
+            @"Generated scene failed";
+        self->_details.string = summary;
+        [self->_details scrollRangeToVisible:NSMakeRange(0, 0)];
+        [self setBusy:NO];
+        if (self->_smokeInteractive && !self->_quitting)
+            [self smokeInteractiveCompleted:report error:error stopped:stopped];
+    }];
+}
+
+// Use the actual menu and Stop button. A second child starts only after
+// PS5Runner has drained the first report and released its single worker slot.
+- (void)smokeInteractive {
+    if (!_startScene.enabled || !_sceneAudio.enabled || _source || _replay || _busy) exit(1);
+    [_startScene.menu performActionForItemAtIndex:[_startScene.menu indexOfItem:_startScene]];
+    if (!_busy || !_stop.enabled || _startScene.enabled || _sceneAudio.enabled || _pause.enabled) exit(1);
+    if (_smokeStep) return;
+    // Give slow launches extra time to bring the scene to the front.
+    // Only a cooperative cancellation report can authorize the restart.
+    _visibilityDeadline = presentation::Clock::now() + std::chrono::seconds(10);
+    [self performSelector:@selector(smokeStopScene) withObject:nil afterDelay:2];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        fprintf(stderr, "interactive_smoke_timeout\n");
+        self->_smokeStep = 2;
+        [self stop:nil];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            exit(1);
+        });
+    });
+}
+
+- (void)smokeStopScene {
+    if (_smokeStep || !_stop.enabled) return;
+    if (NSApp.active && presentation::Clock::now() < _visibilityDeadline)
+        [self performSelector:@selector(smokeStopScene) withObject:nil afterDelay:0.1];
+    else [_stop performClick:nil];
+}
+
+- (void)smokeInteractiveCompleted:(NSDictionary *)report error:(NSString *)error stopped:(BOOL)stopped {
+    if (_busy || !_startScene.enabled || !_sceneAudio.enabled || _stop.enabled) exit(1);
+    if (generatedReport(report) && [report[@"status"] isEqual:@"skip"]) exit(77);
+    if (_smokeStep == 0 && stopped && !error && generatedReport(report) &&
+        [report[@"status"] isEqual:@"pass"] && [report[@"reason"] isEqual:@"cancelled"]) {
+        fprintf(stderr, "generated_scene_cancelled_restarting\n");
+        ++_smokeStep;
+        [self smokeInteractive];
+        return;
+    }
+    if (_smokeStep == 1 && !stopped && !error && generatedProbePassed(report)) {
+        puts(_details.string.UTF8String);
+        exit(0);
+    }
+    fprintf(stderr, "interactive_smoke_failed %s\n", _details.string.UTF8String);
+    exit(1);
 }
 
 - (void)open:(id)sender {

@@ -1,4 +1,5 @@
 #import "Runner.h"
+#import "GeneratedReport.h"
 #include "StartupModes.hpp"
 #include "macos/pad_channel.hpp"
 #include <fcntl.h>
@@ -224,6 +225,28 @@ int main(int argc, char **argv) {
                                                 @"callbacks_returned": @0}, nil, NO);
         if (![registration containsString:@"atexit_returns  2"] ||
             ![registration containsString:@"callbacks_returned  0"]) return 1;
+
+        // Reports are synthetic dictionaries. Never infer an interactive
+        // result from a worker exit code, submission count or live report.
+        NSDictionary *probe = @{@"source": @"generated", @"executed": @NO, @"status": @"pass",
+            @"reason": @"probe_complete", @"session": @1, @"submitted": @122, @"completed": @121,
+            @"presented": @120, @"dropped": @1, @"errors": @0, @"moved": @YES, @"action": @YES,
+            @"released": @YES, @"fps": @59.9, @"median_ms": @16.6, @"p95_ms": @17.3};
+        if (!generatedProbePassed(probe)) return 1;
+        NSDictionary *invalid = @{@"source": @"live", @"executed": @YES, @"status": @"fail",
+            @"reason": @"cancelled", @"session": @0, @"submitted": @119, @"completed": @119,
+            @"presented": @119, @"errors": @1, @"moved": @NO, @"action": @NO, @"released": @NO,
+            @"fps": NSNull.null, @"median_ms": @0, @"p95_ms": @-1};
+        for (NSString *field in invalid) {
+            NSMutableDictionary *bad = probe.mutableCopy;
+            bad[field] = invalid[field];
+            if (generatedProbePassed(bad)) {
+                fprintf(stderr, "accepted invalid generated probe field: %s\n", field.UTF8String);
+                return 1;
+            }
+            [bad removeObjectForKey:field];
+            if (generatedProbePassed(bad)) return 1;
+        }
 
         PS5Runner *runner = [PS5Runner new];
         NSString *worker = @(argv[1]), *source = @(argv[2]);
