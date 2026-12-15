@@ -625,6 +625,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 const SyncSites sync_sites(image.bias, dcb, activate);
                                 const auto event_sp = main_sp - 0x558;
                                 sync_sites.append(updates, event_sp, event_sp + 0xf8, 0x1cffe, 0x261efd);
+                                const auto outer_sp = main_sp - 0x598;
+                                sync_sites.append(startup.main_call->outer_sync, outer_sp, outer_sp + 0xf8,
+                                                  0x1cffe, 0x2628fb);
                                 const auto target_sp = main_sp - 0x5f8;
                                 sync_sites.append(updates, target_sp, target_sp + 0x138, 0x1d527, 0x1c8c4);
                                 startup.main_call->surface_passes = {
