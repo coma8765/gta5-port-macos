@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/agc_static_sample_copy.hpp"
 #include "runtime/agc_direct.hpp"
 #include "runtime/agc_pixel_frame.hpp"
 #include "runtime/agc_payload.hpp"
@@ -390,7 +391,82 @@ inline void test_pixel_follow_reservation() {
     verify(packet - 4, words);
 }
 
+inline void test_static_sample_copy() {
+    using namespace ps5;
+    constexpr uint64_t base = 0x100040000, src = base + 0x100, draw = src + 88 + 20 + 56;
+    constexpr uint64_t dst = base + 0x500, sp = 0x800008, end = dst + 88;
+    auto engine = cpu::unicorn();
+    engine->map(base, 16384, 6);
+    auto put = [&](uint64_t address, const auto& value) {
+        engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    std::array<uint8_t, 80> data{};
+    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i + 1);
+    for (auto address : {src, dst, base})
+        put(address, std::array<uint32_t, 2>{0xc0147600, 12});
+    put(src + 8, data);
+    put(base + 8, data);
+    runtime::StaticSampleCopy copy;
+    if (copy.pin(*engine, base, src, draw)) throw std::runtime_error("CPU-only sampler accepted");
+    engine->protect_data(base, 16384, 6);
+    if (copy.pin(*engine, base, base, draw) || copy.pin(*engine, base, src, draw - 4) ||
+        copy.pin(*engine, src + 4, src, draw) || !copy.pin(*engine, base, src, draw))
+        throw std::runtime_error("wrong static pixel source extent");
+    std::map<uint64_t, uint64_t> stack{{sp + 8, dst}, {sp + 16, dst + 8}};
+    cpu::Registers args{.rsp = sp, .rdi = dst + 8, .rsi = src + 8, .rdx = 80, .rbp = sp + 0x48};
+    auto matches = [&](uint64_t cursor = end) {
+        return copy.matches(*engine, args, cursor, [&](uint64_t a) { return stack.at(a); });
+    };
+    if (matches()) throw std::runtime_error("unreserved static sampler");
+    copy.destination = dst;
+    if (!matches() || matches(end - 4) || matches(end + 4) || copy.copied(*engine))
+        throw std::runtime_error("wrong static sampler publication");
+    for (auto field : {&cpu::Registers::rdi, &cpu::Registers::rsi, &cpu::Registers::rdx,
+                       &cpu::Registers::rbp, &cpu::Registers::rsp}) {
+        ++(args.*field);
+        if (matches()) throw std::runtime_error("changed static copy argument");
+        --(args.*field);
+    }
+    for (auto& [address, value] : stack) {
+        value += 8;
+        if (matches()) throw std::runtime_error("wrong static copy pointer");
+        value -= 8;
+    }
+    copy.source = base;
+    args.rsi = base + 8;
+    if (matches()) throw std::runtime_error("substituted static source");
+    copy.source = src;
+    args.rsi = src + 8;
+    put(dst + 8, data);
+    if (!copy.copied(*engine)) throw std::runtime_error("complete static payload rejected");
+    for (auto at : {src, src + 4, src + 8, src + 72, src + 87, dst, dst + 4, dst + 8, dst + 87}) {
+        std::array<uint8_t, 1> old{};
+        engine->read(at, old);
+        put(at, uint8_t(old[0] ^ 1));
+        if (copy.copied(*engine) || (at < dst + 8 && matches()))
+            throw std::runtime_error("mutated static sampler");
+        put(at, old);
+    }
+    for (auto bad : {src, dst + 2, UINT64_MAX - 3}) {
+        copy.destination = bad;
+        stack[sp + 8] = bad;
+        stack[sp + 16] = args.rdi = bad + 8;
+        if (matches(bad + 88) || copy.copied(*engine))
+            throw std::runtime_error("invalid static destination extent");
+    }
+    stack[sp + 8] = copy.destination = dst;
+    stack[sp + 16] = args.rdi = dst + 8;
+    put(dst + 88, uint8_t{1});
+    if (!matches() || !copy.copied(*engine)) throw std::runtime_error("read past static sampler");
+    put(src, 0xc0107600u);
+    if (copy.pin(*engine, base, src, draw)) throw std::runtime_error("accepted sixteen-word sampler");
+    put(src, 0xc0147600u);
+    copy.destination = dst;
+    if (matches() || copy.copied(*engine)) throw std::runtime_error("reused stale static sampler");
+}
+
 inline void test_pixel_reservation() {
+    test_static_sample_copy();
     test_pixel_follow_reservation();
     test_pixel_cursor();
     test_sixteen_word_pixel();
