@@ -28,6 +28,14 @@ assert summary["status"] == "checked" and first["profile"] == "procedural"
 assert first["parameters"] == first["phase"] == "ok" and "filter_step" not in first
 assert second["profile"] == "masked" and second["image_source"] == "prior_target"
 no_scalars(second)
+for mode in ("procedural_zero", "procedural_bad_y"):
+    first, _, _, summary = audit(mode)
+    assert first["parameters"] == "invalid_procedural_divisor" and first["phase"] == "ok", first
+    assert summary["status"] == "incomplete"
+first, _, _, summary = audit("procedural_nonfinite_phase")
+assert first["phase"] == "invalid_procedural_phase" and first["parameters"] == "ok", first
+assert summary["status"] == "incomplete"
+
 first, second, third, summary = audit("interpolated")
 assert summary["status"] == "checked" and first["profile"] == "modulated"
 assert second["profile"] == third["profile"] == "interpolated"

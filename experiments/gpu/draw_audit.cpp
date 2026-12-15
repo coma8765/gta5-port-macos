@@ -187,8 +187,16 @@ class Audit {
             check("viewport", [&] { primitive().viewport(); });
             check("dimensions", [&] { primitive().dimensions(); });
             if (*profile == Profile::modulated || *profile == Profile::procedural) {
-                check("parameters", [&] { parameter_buffer(draw).load<2>(0, memory); });
-                check("phase", [&] { phase_buffer(draw).load<1>(0x570, memory); });
+                check("parameters", [&] {
+                    const auto pair = parameter_buffer(draw).load<2>(0, memory);
+                    if (*profile == Profile::procedural)
+                        for (auto word : pair) ProceduralProgram::validate_divisor(std::bit_cast<float>(word));
+                });
+                check("phase", [&] {
+                    const auto phase = phase_buffer(draw).load<1>(0x570, memory);
+                    if (*profile == Profile::procedural)
+                        ProceduralProgram::validate_phase(std::bit_cast<float>(phase[0]));
+                });
             } else if (fragment_resource::is_filter(*profile)) {
                 check("filter_step", [&] {
                     const auto step = phase_buffer(draw).load<1>(FilterProgram::step().byte_offset, memory);

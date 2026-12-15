@@ -47,6 +47,16 @@ public:
     static constexpr ModulationLoad parameters() { return {16,0,2,2}; }
     static constexpr ModulationLoad phase() { return {12,0x570,1,4}; }
 
+    static void validate_divisor(float value) {
+        if (!std::isnormal(value) || value <= 0 || !std::isnormal(1.0f / value))
+            throw Error{"invalid_procedural_divisor", parameters().offset, 0, 0, "fragment"};
+    }
+
+    static void validate_phase(float value) {
+        if (!std::isfinite(value))
+            throw Error{"invalid_procedural_phase", phase().offset, 0, 0, "fragment"};
+    }
+
     // Preflight the actual constants and per-axis absolute varying bounds.
     // Reciprocal operands are restricted to the loaded divisors. Propagate
     // magnitude bounds through the graph, including both conditional paths,
@@ -54,14 +64,11 @@ public:
     void validate_inputs(std::array<float,3> parameters, std::array<float,2> max_abs_uv) const {
         using enum ProceduralOp;
         for (unsigned i = 0; i < 2; ++i) {
-            if (!std::isnormal(parameters[i]) || parameters[i] <= 0 ||
-                !std::isnormal(1.0f / parameters[i]))
-                throw Error{"invalid_procedural_divisor", 2, 0, 0, "fragment"};
+            validate_divisor(parameters[i]);
             if (!(max_abs_uv[i] >= 0 && max_abs_uv[i] <= 16))
                 throw Error{"invalid_procedural_uv", sample, 0, 0, "fragment"};
         }
-        if (!std::isfinite(parameters[2]))
-            throw Error{"invalid_procedural_phase", 4, 0, 0, "fragment"};
+        validate_phase(parameters[2]);
         struct Range { double lo, hi; };
         auto exact = [](double x) { return Range{x,x}; };
         auto negate = [](Range x) { return Range{-x.hi,-x.lo}; };

@@ -28,8 +28,13 @@ int main(int argc, char** argv) {
         }
         throw std::runtime_error("fixture register");
     };
-    if (mode == "procedural") set_procedural_submission(c);
-    else if (mode == "interpolated") {
+    if (mode == "procedural" || mode == "procedural_zero" ||
+        mode == "procedural_bad_y" || mode == "procedural_nonfinite_phase") {
+        set_procedural_submission(c);
+        if (mode == "procedural_zero") std::fill_n(bytes(0x16000).begin(), 4, 0);
+        if (mode == "procedural_bad_y") std::fill_n(bytes(0x16000).begin()+4, 4, 0xff);
+        if (mode == "procedural_nonfinite_phase") std::ranges::fill(bytes(0x15570), 0xff);
+    } else if (mode == "interpolated") {
         // LLVM 19 gfx1030, tests/gpu/interpolation.s
         constexpr Word entry[]{
             0xbfa00001, 0xbefc030c, 0xbeea047e, 0xbefe0a7e,
