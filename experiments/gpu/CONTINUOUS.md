@@ -121,6 +121,34 @@ buffer bytes must stay constant after warmup. Process footprint may vary
 with compiler and runtime allocations. CPU encoding and GPU intervals
 overlap across slots, and a missing GPU timestamp contributes no sample.
 
+### Two-slot mixed results
+
+The table reports the median of three readback-free runs on Apple M3 Pro,
+macOS 26.7.3, Apple Clang 21, Release CPU off, revision `f443886`. Each
+process submitted and retired 120 generated frames. Percentiles exclude
+the first use of each slot. All command buffers supplied timestamps.
+
+| Metric | Two slots |
+| --- | ---: |
+| Total wall time | 95.01 ms |
+| First CPU submit | 4.24 ms |
+| Warm CPU submit p50 / p95 | 157 / 200 µs |
+| Warm GPU duration p50 / p95 | 423 / 1,296 µs |
+| Warm submit to callback p50 / p95 | 1,271 / 1,958 µs |
+| Capacity stalls / total blocked time | 115 / 69.58 ms |
+| Texture / buffer allocations | 22 / 30 |
+| Texture / buffer hits | 1,298 / 1,770 |
+| Shader translations / hits | 12 / 708 |
+| Render pipeline creations / hits | 12 / 2,148 |
+| Compute pipeline creations / hits | 2 / 2,158 |
+| Retained texture and buffer storage | 30.625 MiB |
+| Sampled peak process footprint | 231.6 MiB |
+
+Three separate runs with verification each checked 6,912,000 pixels.
+Each slot reused its allocations after its first frame. The producer
+offers work without display pacing, so it often has to wait for a free
+slot. These measurements cover offscreen execution of prepared batches.
+
 ## Measurements for the default three-draw control
 
 Apple M3 Pro, macOS 26.7.3, Apple Clang 21, Release CPU off, revision
