@@ -107,6 +107,42 @@ int main() try {
     split(24, prior, blended);
     std::cout << "cold_us=" << cold << " warm_us=" << renderer.completion_us() << '\n';
 
+    // Two independent passes write disjoint regions of the same cleared
+    // target. The third samples it into a different texture. Neither the
+    // second load nor the transition to shader read may lose earlier writes.
+    auto patch = first;
+    patch.target = 3;
+    patch.modulation[2] = 0;
+    patch.raster.scissor_width = 12;
+    patch.raster.scissor_height = 4;
+    auto copy = patch;
+    copy.source = 3;
+    copy.target = 2;
+    copy.raster = full;
+    std::array passes{patch, patch, copy};
+    for (Word shift : {0u, 6u}) {
+        // Move both rectangles and change the clear on the warm run.
+        // Pixels vacated by either pass must show the new clear.
+        const Pixel background = shift ? Pixel{11,22,33,44} : prior;
+        const auto initial = clear(background);
+        passes[0].raster.left = 4 + shift;
+        passes[0].raster.top = 1;
+        passes[1].raster.left = 46 - shift;
+        passes[1].raster.top = 3;
+        if (int rc = renderer.run(images, passes, 2, out, &initial)) return rc;
+        check(renderer.translations() == 2 && renderer.pipelines() == 2 &&
+              renderer.allocations() == 3, "scissor change rebuilt batch resources");
+        check(out.size() == pitch*height, "invalid sampled target extent");
+        for (Word y = 0; y < height; ++y)
+            for (Word x = 0; x < width; ++x) {
+                const bool left = x >= 4 + shift && x < 16 + shift && y >= 1 && y < 5;
+                const bool right = x >= 46 - shift && x < 58 - shift && y >= 3 && y < 7;
+                const auto expected = left ? cyan : right ? red : background;
+                check(std::equal(expected.begin(), expected.end(), out.begin() + pitch*y + 4*x),
+                      "lost prior pass or untouched clear during target transition");
+            }
+    }
+
     first.modulation[2] = -std::numbers::pi_v<float>/2;
     last.raster.blend = BlendMode::source_over;
     if (int rc = render(2,3)) return rc;
