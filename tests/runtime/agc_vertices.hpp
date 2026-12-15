@@ -484,6 +484,66 @@ inline void test_agc_vertices() {
     if (decoded_outer != seven_result || resolved.address != outer_data ||
         !std::ranges::equal(resolved.bytes, outer_records))
         throw std::runtime_error("outer stream replay range");
+    const auto after_seventh = pending;
+    constexpr Address second_slot = outer_tail - 512, second_entry = outer_entry + 8;
+    constexpr Address second_data = stream + 1248 * 32;
+    std::array<uint8_t, 144 * 32> second_records{};
+    for (size_t i = 0; i < second_records.size(); ++i) second_records[i] = uint8_t(7 * i + 5);
+    engine->write(second_data, second_records);
+    engine->write(second_slot, views);
+    engine->write(scratch + 24, std::bit_cast<std::array<uint8_t, 8>>(second_slot));
+    engine->write(second_entry, std::bit_cast<std::array<uint8_t, 8>>(std::array<Word, 2>{0x24a, 1248}));
+    const auto second_list = runtime::append_agc_packet(*engine, scratch,
+        std::array{0xc0036400u, Word(second_entry), Word(second_entry >> 32), 0x80000000u, 1u});
+    args.rsi = 144;
+    const auto eighth = runtime::agc_draw_auto(*engine, args, second_list + 20, runtime::DrawSource::outer);
+    args.rsi = 6;
+    SubmissionCapture eight{Origin::live, 1, 1, 0x2000};
+    eight.commands = {base, std::vector<Word>(66)};
+    engine->read(base, {reinterpret_cast<uint8_t*>(eight.commands.words.data()), 264});
+    runtime::capture_agc_resources(*engine, shaders, eight, second_slot, top);
+    auto bind_eighth = [&](Address slot_address, Address register_address) {
+        pending.remember_stream(*engine, direct, base, eighth, slot_address, stream, views,
+                                runtime::DrawSource::outer, register_address);
+    };
+    bind_eighth(second_slot, second_entry);
+    auto eight_result = eight;
+    if (!pending.append(*engine, direct, eight_result, second_slot, top) ||
+        eight_result.resources.size() != seven_result.resources.size() + 3)
+        throw std::runtime_error("second stream slice missing");
+    const auto decoded_eight = decode_submission(encode_submission(eight_result));
+    std::vector<Snapshot> slice_snapshots;
+    for (const auto& resource : decoded_eight.resources)
+        slice_snapshots.push_back({resource.address, resource.bytes});
+    const auto descriptors8 = std::bit_cast<std::array<Word, 8>>(views);
+    auto slice = [&](Word first) { return resolve_vertex_attributes(descriptors8, slice_snapshots, 144, first); };
+    if (decoded_eight != eight_result || slice(1248).address != second_data ||
+        !std::ranges::equal(slice(1104).bytes, outer_records) ||
+        !std::ranges::equal(slice(1248).bytes, second_records))
+        throw std::runtime_error("stream slices confused");
+    reject(seven, second_slot);
+    reject(eight, outer_tail);
+    changed = eight;
+    changed.commands.words[64] = 12;
+    reject(changed, second_slot);
+    changed = eight;
+    changed.resources.back().bytes[4] ^= 1;
+    reject(changed, second_slot);
+    for (auto address : {outer_entry + 4, second_entry + 4, second_slot + 31, outer_data,
+                         second_data - 1, second_data, second_data + second_records.size() - 1}) {
+        std::array<uint8_t, 1> before{};
+        engine->read(address, before);
+        engine->write(address, std::array{uint8_t(before[0] ^ 1)});
+        reject(eight, second_slot);
+        engine->write(address, before);
+    }
+    pending = after_seventh;
+    bind_eighth(outer_tail, second_entry);
+    reject(eight, second_slot);
+    pending = after_seventh;
+    bind_eighth(second_slot, outer_entry);
+    reject(eight, second_slot);
+    pending = after_seventh;
     reject(six, outer_tail);
     reject(seven, sixth_tail);
     changed = seven;

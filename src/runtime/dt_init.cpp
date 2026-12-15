@@ -2141,7 +2141,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         case Service::draw_auto: {
             const bool streamed = streamed_vertices.has_value();
-            if (direct_tail.second || !update_active || !vertex_entry || surface_pass || streamed == staged_vertices.has_value() ||
+            if (!update_active || !vertex_entry || surface_pass || streamed == staged_vertices.has_value() ||
                 (streamed ? !installed_stream : !main.vertex_copy) ||
                 !run(draw_auto_binding, [&](const auto& args) {
                     if (!agc.initialized() || call.output != command_buffer || args.rdi != command_buffer ||
@@ -2196,8 +2196,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (direct_tail.outer) {
                 if (target_site != main.outer_sync.end() || main.outer_sync.empty()) return event;
                 pixel_cursor = {vertex_cursor + 12, command_base + direct_tail.destination_slot()};
-                draw_sync = {vertex_cursor, vertex_entry, pixel_cursor.table};
-                target_site = main.outer_sync.begin();
+                if (!direct_tail.second) {
+                    draw_sync = {vertex_cursor, vertex_entry, pixel_cursor.table};
+                    target_site = main.outer_sync.begin();
+                }
             } else if (direct_tail.nested) {
                 if (!prior_primitive.pin(engine, previous_primitive + 8) ||
                     !sample_copy.pin(engine, command_base, vertex_cursor)) return event;
