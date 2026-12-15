@@ -50,6 +50,7 @@ fragment float4 pixel_main(ModulationInput in [[stage_in]],
         case fraction: rhs = a + " - floor(" + a + ")"; break;
         case greater: rhs = a + " > " + b; break;
         case select: rhs = a + " ? " + c + " : " + b; break;
+        default: throw Error{"invalid_procedural_node", n.offset};
         }
         source += n.op == greater ? "    bool " : "    float ";
         source += name(next++) + " = " + rhs + ";\n";
