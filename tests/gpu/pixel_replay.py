@@ -134,7 +134,7 @@ def capture(sync=True, frame_prefix=(), sampler=0x92, origin=1, source=texture, 
         if bases[index] is None:
             return []
         address = 0x2100 + 8*index
-        base_tables.append((address, pack(0x18a, bases[index])))
+        base_tables.append((address, pack(0x24a, bases[index])))
         return [0xc0036400, address, 0, 0x80000000, 1]
 
     words.extend([*set_base(0), 0xc0012d00, counts[0], 2])
