@@ -107,6 +107,29 @@ inline void test_agc_topology() {
         if (selected(second)) throw std::runtime_error("changed streamed topology accepted");
         engine->write(address, byte);
     }
+    // The next surface update returns to the same line-list state
+    // through a different call site on the same stack.
+    auto later = second;
+    later.resume = bias + 0x26245d;
+    if (selected(later)) throw std::runtime_error("early line-list return accepted");
+    store(sp + 0x210, later.resume);
+    if (!selected(later) || selected(second))
+        throw std::runtime_error("later line-list caller rejected");
+    for (auto key : {sp + 0x1b0, sp + 0x1c0, sp + 0x1c4, sp + 0x1d4,
+                     sp + 0x1f4, sp + 0x210, state + 0xe48, state + 0xe50, dcb + 0x41c}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(key, byte);
+        store(key, uint8_t(byte[0] ^ 1));
+        if (selected(later)) throw std::runtime_error("changed later line-list frame accepted");
+        engine->write(key, byte);
+    }
+    for (auto resume : {0x262428, 0x26243d, 0x26245c, 0x26245e}) {
+        auto other = later;
+        other.resume = bias + resume;
+        store(sp + 0x210, other.resume);
+        if (selected(other)) throw std::runtime_error("crossed later line-list return");
+    }
+    store(sp + 0x210, second.resume);
     auto mixed = second;
     mixed.resume = post.resume;
     store(sp + 0x210, mixed.resume);

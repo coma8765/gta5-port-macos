@@ -284,6 +284,59 @@ inline void test_post_draw_list() {
         if (streamed()) throw std::runtime_error("changed second selector accepted");
         --slots[key];
     }
+    auto later = second;
+    later.resume = caller + 112;
+    auto repeats = [&](const auto& profile) {
+        return profile.repeats_lines(second, post) &&
+               profile.matches(sp, caller, owner, dcb, [&](auto address) { return slots.at(address); });
+    };
+    if (repeats(later)) throw std::runtime_error("line-list caller reused too early");
+    slots[sp + 0xf0] = later.resume;
+    if (!repeats(later) || streamed() || repeats(second)) throw std::runtime_error("later lines rejected");
+    for (auto key : {sp + 0xd4, sp + 0xf0, sp + 0xa0, sp + 0xd8, sp + 0x138, owner + 0xe50}) {
+        ++slots[key];
+        if (repeats(later)) throw std::runtime_error("changed later line-list slot accepted");
+        --slots[key];
+    }
+    // The relation is checked before looking at the next stack frame.
+    // A valid line frame alone cannot establish its predecessor.
+    auto first_lines = second;
+    auto prior_surface = post;
+    auto expect_rejected = [&] {
+        if (later.repeats_lines(first_lines, prior_surface))
+            throw std::runtime_error("unrelated line-list predecessor accepted");
+    };
+    first_lines.sp += 8;
+    expect_rejected();
+    first_lines = second;
+    first_lines.state += 8;
+    expect_rejected();
+    first_lines = second;
+    first_lines.selector = 0x24;
+    expect_rejected();
+    first_lines = second;
+    prior_surface.sp += 8;
+    expect_rejected();
+    prior_surface = post;
+    prior_surface.selector = 0x28;
+    expect_rejected();
+    prior_surface = post;
+    prior_surface.state = second.state;
+    expect_rejected();
+    prior_surface = post;
+    prior_surface.resume = second.resume;
+    expect_rejected();
+    auto changed = later;
+    changed.state = post.state;
+    slots[sp + 0xa0] = slots[owner + 0xe50] = changed.state;
+    if (repeats(changed)) throw std::runtime_error("triangle state used for lines");
+    slots[sp + 0xa0] = slots[owner + 0xe50] = second.state;
+    for (auto resume : {uint64_t{0}, post.resume, second.resume}) {
+        changed = later;
+        slots[sp + 0xf0] = changed.resume = resume;
+        if (repeats(changed)) throw std::runtime_error("crossed line-list return");
+    }
+    slots[sp + 0xf0] = second.resume;
     auto restored = post;
     restored.resume = caller + 48;
     if (!restored.restores(second, post) || restored.restores(post, second) ||
