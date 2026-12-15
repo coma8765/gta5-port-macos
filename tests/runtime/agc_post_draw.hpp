@@ -220,7 +220,78 @@ inline void test_static_interpolants() {
     if (matches(end, true)) throw std::runtime_error("changed static allocation accepted");
 }
 
+inline void test_continued_interpolants() {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    constexpr uint64_t base = 0x100400000, top = base + 4 * 1024 * 1024, dcb = 0x180000;
+    constexpr auto page = top - 0x8400, tail = page - 512, cursor = base + 0x1000;
+    auto engine = cpu::unicorn();
+    engine->map(dcb, 16384, 6);
+    engine->map(base, top - base, 6);
+    engine->protect_data(base, top - base, 6);
+    auto put = [&](uint64_t at, const auto& value) {
+        engine->write(at, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    RegisterList prior_cx{base + 20, page, 35, 0, 512, true};
+    RegisterList prior_sh{base, top - 8192 + 144 * 8, 6, 0, 368, true};
+    RegisterList cx{base + 0x100, page + 35 * 8, 59, 0, 477};
+    RegisterList sh{cursor - 20, prior_sh.table + 6 * 8, 6, 0, 362};
+    auto install = [&](const RegisterList& list, uint32_t type) {
+        put(list.packet, indirect::Packet{type, uint32_t(list.table), uint32_t(list.table >> 32),
+                                          0x80000000, uint32_t(list.count)});
+    };
+    install(cx, indirect::cx);
+    install(sh, indirect::sh);
+    put(dcb, std::array<uint64_t, 7>{base, top, cursor, tail});
+    InterpolantPage saved;
+    auto publish = [&] {
+        return saved.publish_continuation(*engine, cx, sh, cursor, page, tail, prior_cx, prior_sh);
+    };
+    for (auto* list : {&prior_cx, &prior_sh, &cx, &sh}) {
+        for (auto field : {&RegisterList::table, &RegisterList::pending, &RegisterList::capacity}) {
+            ++(list->*field);
+            if (publish()) throw std::runtime_error("shifted register continuation");
+            --(list->*field);
+        }
+        list->drawn = !list->drawn;
+        if (publish()) throw std::runtime_error("wrong register publication phase");
+        list->drawn = !list->drawn;
+    }
+    if (!publish() || publish() || saved.accepts_payload(12) || saved.accepts_payload(0x100000014ull))
+        throw std::runtime_error("wrong continuation publication");
+    auto matches = [&](uint64_t at, bool reserved) {
+        return saved.matches(*engine, cx, dcb, base, at, reserved, &sh);
+    };
+    for (auto words : {16u, 20u, 28u}) {
+        put(dcb + 16, cursor);
+        if (!matches(cursor, false) || matches(cursor, true) || !saved.accepts_payload(words))
+            throw std::runtime_error("invalid continuation before reservation");
+        PixelCursor writer{cursor, tail};
+        writer.reserve(*engine, {.rdi=dcb, .rsi=12, .rcx=words}, base, words);
+        if (!matches(writer.end, true)) throw std::runtime_error("rejected continued writer");
+        for (auto at : {cursor, cursor + 4, cx.table, cx.table + cx.count * 8 - 1,
+                        sh.table, sh.table + sh.count * 8 - 1, dcb + 16, dcb + 24}) {
+            std::array<uint8_t, 1> old{};
+            engine->read(at, old);
+            put(at, uint8_t(old[0] ^ 1));
+            if (matches(writer.end, true)) throw std::runtime_error("changed continued writer");
+            put(at, old);
+        }
+        for (auto* list : {&cx, &sh}) {
+            for (auto field : {&RegisterList::packet, &RegisterList::table, &RegisterList::count,
+                               &RegisterList::capacity, &RegisterList::pending}) {
+                ++(list->*field);
+                if (matches(writer.end, true)) throw std::runtime_error("substituted continued list");
+                --(list->*field);
+            }
+            put(list->table + list->count * 8, uint8_t{1});
+        }
+        if (!matches(writer.end, true)) throw std::runtime_error("continued range exceeds active pairs");
+    }
+}
+
 inline void test_post_clear_interpolants() {
+    test_continued_interpolants();
     test_static_interpolants();
     using namespace ps5;
     using namespace ps5::runtime;
