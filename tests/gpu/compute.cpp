@@ -20,6 +20,65 @@ static void rejects(ComputeRenderer& renderer, std::span<const Word> code,
     throw std::runtime_error("accepted malformed compute shader");
 }
 
+static int rdna_test(ComputeRenderer& renderer) {
+    // One indexed load, wait, literal XOR, indexed store, end.
+    Word code[]{0xe0302000, 0x80000100, 0xbf8c3f70, 0x3a0202ff,
+                0xffffffff, 0xe0702000, 0x80010100, 0xbf810000};
+    constexpr Word fixture[]{0x7e0002ff, 0xffffffff, 0x05000001};
+    auto reject = [&](std::span<const Word> shader, std::size_t in, std::size_t out,
+                      std::string_view stage) {
+        const auto before = renderer.compilations();
+        std::vector<Word> input(in), output(out, 42);
+        try {
+            renderer.run_rdna(shader, input, output);
+        } catch (const Error& e) {
+            if (e.stage && e.stage == stage && renderer.compilations() == before &&
+                output == std::vector<Word>(out, 42)) return;
+            throw std::runtime_error("RDNA rejection changed output, cache or stage");
+        }
+        throw std::runtime_error("unexpected RDNA acceptance");
+    };
+    reject(fixture, 1, 1, "compute");
+    reject(code, 0, 0, "resource");
+    reject(code, 1, 2, "resource");
+    reject(code, 1025, 1025, "resource");
+
+    const auto base = renderer.compilations();
+    auto check = [&](Word mask, std::size_t lanes, unsigned expected) {
+        code[4] = mask;
+        std::vector<Word> data(lanes);
+        for (Word i = 0; i < lanes; ++i) data[i] = i * 0x12345678u + lanes;
+        const auto input = data;
+        if (int rc = renderer.run_rdna(code, data, data)) return rc;
+        if (renderer.compilations() != base + expected)
+            throw std::runtime_error("wrong RDNA cache behavior");
+        for (std::size_t i = 0; i < lanes; ++i)
+            if (data[i] != (input[i] ^ mask)) throw std::runtime_error("wrong RDNA readback");
+        return 0;
+    };
+    // The generated fixture with this same mask is already cached.
+    if (int rc = check(0xffffffff, 1, 1)) return rc;
+    if (int rc = check(0xffffffff, 65, 1)) return rc;
+    reject(std::span(code).first(7), 1, 1, "compute");
+    if (int rc = check(0xbadf00d, 1024, 2)) return rc;
+    if (int rc = check(0xffffffff, 63, 2)) return rc;
+    Word single[]{0x55555555};
+    if (int rc = renderer.run(fixture, single, single)) return rc;
+    if (single[0] != 0xaaaaaaaa || renderer.compilations() != base + 2)
+        throw std::runtime_error("lost generated kernel");
+    // The same literal with V_AND_B32 instead of V_XOR_B32 must compile
+    // independently, even if all other instructions are identical.
+    code[3] = 0x360202ff;
+    if (int rc = renderer.run_rdna(code, single, single)) return rc;
+    if (single[0] != 0xaaaaaaaa || renderer.compilations() != base + 3)
+        throw std::runtime_error("ignored opcode in RDNA cache");
+    code[3] = 0x3a0202ff;
+    // Insert enough programs to evict the first RDNA entry.
+    if (int rc = check(2, 4, 4)) return rc;
+    if (int rc = check(3, 5, 5)) return rc;
+    return check(0xffffffff, 32, 6);
+}
+
 int main() try {
     ComputeRenderer renderer;
     Word words[]{0x7e0002ff, 0xffffffff, 0x05000001, 0};
@@ -79,6 +138,7 @@ int main() try {
     if (int rc = check(1, 4)) return rc;
     if (int rc = check(2, 5)) return rc;
     if (int rc = check(0xffffffff, 6)) return rc;
+    return rdna_test(renderer);
 } catch (const Error& e) {
     std::cerr << e.reason << " offset=" << e.offset << '\n';
     return 1;

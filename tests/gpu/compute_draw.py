@@ -12,12 +12,12 @@ def words(*values):
 
 
 def capture(*, origin=1, count=4, mask=0xff, output=0x5000, target_size=4096,
-            shader=0x05000001, tail=(), source=220, extra=()):
+            shader=0x05000001, tail=(), source=220, extra=(), flags=0x41):
     # High words are significant for both program and resource bindings.
     base = 1 << 32
     commands = words(
         0xc0067600, 14, 0x3000, 1, 0x4000, 1, 0x5000, 1,
-        0xc0031500, count, 1, 1, 0x41,
+        0xc0031500, count, 1, 1, flags,
         0xc0057600, 0, 0xff3c2814, 1, output, 1, 1,
         0xc0067600, 8, 0x1000, 1, 0x2000, 1, 0x6000, 1,
         *extra, 0xc0012d00, 3, 2, *tail)
@@ -72,6 +72,7 @@ with tempfile.TemporaryDirectory() as directory:
         raise RuntimeError("compute mask ignored")
     run(path, capture(origin=2), b"generated_only")
     run(path, capture(count=5), b"dispatch_size")
+    run(path, capture(flags=0x61), b"unsupported_dispatch")
     run(path, capture(output=0x4000), b"texture_dependency")
     run(path, capture(target_size=4095), b"resource_size")
     run(path, capture(shader=0), b"unsupported_compute_store offset=2")

@@ -3,6 +3,7 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <variant>
 #include <vector>
 
 namespace ps5::gpu {
@@ -43,15 +44,51 @@ std::vector<Packet> inspect(Submission input, RegisterTables tables = RegisterTa
 // Generated draw and 1D dispatch boundaries. The consumer decides which
 // register values are required by its shader and resource layout.
 enum class CommandKind { draw, dispatch };
+
+inline constexpr Word streamed_vertices = 24;
+inline constexpr bool ordered_draw_count(Word count) {
+    return count == 3 || count == 6 || count == streamed_vertices;
+}
 struct RegisterFile;
 struct CommandEvent {
     CommandKind kind;
     std::size_t offset;
     Word count; // vertices or dispatch X
     std::shared_ptr<const RegisterFile> state;
+    bool thread_dimensions{}; // DISPATCH_DIRECT counts threads instead of groups.
 
     std::optional<Word> get(Word absolute) const;
     Word require(Word absolute) const;
+};
+
+// Owned synchronization events for the two observed AGC scratch sequences.
+// value is the event code or label data. mask holds cache or comparison bits.
+enum class SyncOp {
+    event_write, nop, write_data, release_mem, wait_begin, wait_reg_mem,
+    wait_end, acquire_range, acquire_global
+};
+struct SyncEvent {
+    SyncOp kind;
+    std::size_t offset;
+    Address address{};
+    std::size_t bytes{};
+    Word value{};
+    Word mask{};
+    Word action{}; // RELEASE_MEM event and index
+};
+using OrderedEvent = std::variant<CommandEvent, SyncEvent>;
+
+// Recorded requests only. Neither reduction nor a valid buffer index
+// establishes registration, GPU completion, or display presentation.
+struct FlipRequest {
+    std::size_t offset;
+    Word handle, buffer, mode;
+    uint64_t argument;
+};
+struct FrameCommands {
+    Word reset_state;
+    FlipRequest flip;
+    std::vector<OrderedEvent> events;
 };
 
 // One instance per ordered queue. Accept only writes in the consumer's
@@ -59,9 +96,15 @@ struct CommandEvent {
 class CommandReducer {
     bool (*allowed)(Word);
     std::shared_ptr<const RegisterFile> state;
+    std::vector<CommandEvent> reduce_impl(Submission, Address, std::vector<OrderedEvent>*,
+                                          FrameCommands* frame = nullptr);
 public:
     explicit CommandReducer(bool (*filter)(Word) = nullptr) : allowed(filter) {}
     std::vector<CommandEvent> reduce(Submission input);
+    std::vector<OrderedEvent> reduce_ordered(Submission input, Address commands);
+    // Consume the checked reset + flip prefix and reduce the body from
+    // unknown registers. Packet offsets refer to the complete submission.
+    FrameCommands reduce_frame(Submission input, Address commands);
     void reset() { state.reset(); }
 };
 
