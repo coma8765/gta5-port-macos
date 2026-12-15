@@ -29,3 +29,10 @@ if(BUILD_TESTING)
     add_test(NAME gpu.metal.executor COMMAND gpu_executor_test)
     set_tests_properties(gpu.metal.executor PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 endif()
+
+if(BUILD_TESTING)
+    # Explicit display probe only. Keep the default build and CTest headless.
+    add_executable(gpu_executor_window EXCLUDE_FROM_ALL tests/gpu/executor_window.mm)
+    target_compile_options(gpu_executor_window PRIVATE -fobjc-arc)
+    target_link_libraries(gpu_executor_window PRIVATE ps5_guest_window ps5_gpu_metal)
+endif()
