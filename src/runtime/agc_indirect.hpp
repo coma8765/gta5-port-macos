@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_queue.hpp"
+#include "runtime/agc_event.hpp"
 
 #include <stdexcept>
 
@@ -161,6 +162,16 @@ struct RegisterList {
         table = tail;
         capacity = page / 8;
         return result;
+    }
+
+    bool surface_committed(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t cursor,
+                           const SurfaceSyncCursor& sync) const {
+        if (drawn || count != 16 || pending || capacity != 512 ||
+            cursor < sizeof(indirect::Packet) || packet != cursor - sizeof(indirect::Packet) ||
+            !sync.matches(engine, dcb, base, cursor, table) ||
+            table != base + 4 * 1024 * 1024 - (4 * 4096 + 3 * 512)) return false;
+        indirect::verify_list(engine, packet, indirect::cx, table, count);
+        return true;
     }
 
     uint64_t restart(cpu::Engine& engine, const cpu::Registers& args, uint32_t header,

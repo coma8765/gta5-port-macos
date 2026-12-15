@@ -36,6 +36,16 @@ struct PostDrawContext {
     uint64_t sp{}, resume{}, state{};
     uint32_t selector{0x20};
 
+    // After the new surface is synchronized, the same line state is
+    // selected on this stack through a distinct return.
+    bool repeats_lines(const PostDrawContext& first, const PostDrawContext& surface) const {
+        return selector == 0x28 && first.selector == selector && surface.selector == 0x20 &&
+               sp && sp == first.sp && sp == surface.sp &&
+               state && state == first.state && surface.state && state != surface.state &&
+               resume && first.resume && surface.resume && resume != first.resume &&
+               resume != surface.resume && first.resume != surface.resume;
+    }
+
     // The restore reuses the triangle state, but enters through a
     // different return. It never starts a fresh register list.
     bool restores(const PostDrawContext& lines, const PostDrawContext& triangles) const {

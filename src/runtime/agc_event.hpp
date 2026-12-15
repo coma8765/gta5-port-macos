@@ -1,7 +1,28 @@
 #pragma once
 #include "runtime/agc_queue.hpp"
+#include "runtime/agc_compute_guard.hpp"
+#include "runtime/agc_scratch.hpp"
 
 namespace ps5::runtime {
+// Count only successful appends relative to the committed packet. Scratch
+// construction uses a separate descriptor until the guest copies it back.
+class SurfaceSyncCursor {
+    uint64_t bytes{};
+
+public:
+    bool matches(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t start, uint64_t table) const {
+        return start && table && start <= UINT64_MAX - bytes &&
+               valid_command_buffer(engine, dcb, base, start + bytes, false, table);
+    }
+
+    void event_written() { bytes += 2 * sizeof(uint32_t); }
+    void scratch_copied() { bytes += sizeof(scratch_words); }
+    void acquired(bool range) {
+        if (range) bytes += 8 * sizeof(uint32_t);
+        else bytes = 0;
+    }
+};
+
 // https://github.com/StonedModder/ps5-3.20_libs/blob/main/libSceAgc.c#L1485
 inline constexpr auto event_write_nid = "aJf+j5yntiU";
 inline bool event_write_binding(const loader::Binding& binding, uint64_t trap) {

@@ -443,6 +443,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     PendingContextPair cx_pair;
     RegisterList context{}, shader_list{}, config{};
     SyncBuilder sync_builder;
+    SurfaceSyncCursor surface_cursor;
     uint64_t scratch_ready{}, relocated{}, acquire_label{};
     uint64_t acquire_builder{};
     bool global_pending = false;
@@ -462,6 +463,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     bool following_primitive{};
     auto active_context = [&]() -> const PostDrawContext* {
         return surface_pass && surface_pass->context.sp ? &surface_pass->context : nullptr;
+    };
+    auto line_list = [&] {
+        return surface_pass == &main.stream_pass || surface_pass == &main.later_lines;
     };
     // A primitive bind spans four verified returns. Select its caller
     // once, since the second service runs at a different stack depth.
@@ -786,7 +790,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!prim_index) prim_group = select_primitive_group(main, event.exit.state.rsp);
                 if (!prim_group) return event;
                 auto op = (*prim_group)[prim_index];
-                if (surface_pass == &main.stream_pass && prim_group == &main.topology_update && op.callers) {
+                if (line_list() && prim_group == &main.topology_update && op.callers) {
                     auto& caller = *op.callers;
                     (op.service == Service::prim ? caller.resume : caller.parent_resume) =
                         main.topology_bias + 0x1c826;
@@ -853,7 +857,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     next = *callback;
                     next->callers->parent_resume = surface_pass->surface_return;
                 } else next = *callback;
-                if (surface_pass == &main.stream_pass && next->callers &&
+                if (line_list() && next->callers &&
                     (next->service == Service::uc_copy || next->service == Service::uc_add) &&
                     topology_group(next->rsp) == &main.topology_update)
                     next->callers->parent_resume = main.topology_bias + 0x1c826;
@@ -920,6 +924,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             pending_boundary = true;
         }
         const auto& call = next ? *next : *site++;
+        // No surface sync service, including the global acquire that
+        // enables the line state, may bypass relocation or the upload.
+        if (call.surface_sync && surface_pass == &main.third_draw_passes.back() &&
+            !context.surface_committed(engine, command_buffer, command_base, restart_end, surface_cursor))
+            return event;
         if (pending_context && (call.service != Service::cx_copy || call.output != 1 ||
             main.context_pairs.empty() || call.length != main.context_pairs.front().wrapper))
             return event;
@@ -1674,6 +1683,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 acquire_buffer.pin(engine, command_buffer);
                 return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
+            if (call.surface_sync) surface_cursor.scratch_copied();
             scratch_ready = 0;
             relocated = event.exit.state.rax;
             next_patch = PatchOp::payload;
@@ -1709,6 +1719,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_acquire_caller");
                 return agc_acquire(engine, args, call.source ? acquire_label : 0, call.surface_sync);
             })) return event;
+            if (call.surface_sync) surface_cursor.acquired(call.source != 0);
             acquire_buffer.appended(call.source != 0);
             acquire_label = 0;
             global_pending = call.source != 0;
@@ -1717,6 +1728,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (call.surface_sync) sync_end = stack_word(engine, command_buffer + 16);
                 if (call.surface_sync && surface_pass && call.callers->parent_resume == surface_pass->surface_return) {
                     if (surface_pass == &main.restored_pass) pending_context = &main.following_pass;
+                    if (surface_pass == &main.third_draw_passes.back()) {
+                        if (!main.later_lines.context.repeats_lines(main.stream_pass.context, surface_pass->context))
+                            return event;
+                        pending_context = &main.later_lines;
+                    }
                     surface_pass = nullptr;
                 }
             }
@@ -1778,6 +1794,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_event_caller");
                 return agc_event_write(engine, args);
             })) return event;
+            if (call.surface_sync) surface_cursor.event_written();
             break;
         case Service::pad_vibration:
             if (!update_active || !run(services::pad_set_vibration_binding, [&](const auto& args) {
@@ -1948,11 +1965,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if ((!frame_step && !rebind_step && !prim_step) || !run(prim ? prim_binding : interpolant_binding, [&](const auto& args) {
                 const auto shader = primitive_bind.select(engine.memory(), shaders, call.source);
                 const bool pixel = !prim && call.length;
-                const bool lines = surface_pass == &main.stream_pass;
+                const bool lines = line_list();
                 const uint64_t topology = lines ? 2 : 4;
                 if (prim_step && (call.output != command_buffer ||
                     (prim ? args.r8 != topology : (args.rcx != shader || args.r8 != args.rdx || args.r9 != topology)) ||
-                    (lines && uint32_t(stack_word(engine, main.stream_pass.context.state + 16)) != topology) ||
+                    (lines && uint32_t(stack_word(engine, surface_pass->context.state + 16)) != topology) ||
                     stack_word(engine, command_buffer + 0x418) != (topology << 32)))
                     throw std::runtime_error("invalid_update_topology");
                 if (!agc.initialized() || args.rbp != args.rsp + (pixel ? (prim_step ? 0x38 : 0x138) : (prim_step ? 0x168 : 0x148)))
@@ -2063,7 +2080,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         stack_word(engine, sp + 0x200) != main.context_return ||
                         !state || state > UINT64_MAX - 19 ||
                         !valid_uc_pair(engine, main.uc_template, state + 16, call.source, dst, add,
-                                       surface_pass == &main.stream_pass))
+                                       line_list()))
                         throw std::runtime_error("invalid_config_pair");
                 } else if (call.output == 1) {
                     const auto pair = std::ranges::find(main.context_pairs, call.length, &MainCall::ContextPair::wrapper);
