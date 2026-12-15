@@ -117,7 +117,7 @@ bool valid_fragment_size(BatchFragment profile, PrimitiveRoute route, size_t cou
 }
 
 std::array<float,2> validate_draw(const BatchDraw& d, BatchFragment profile,
-                                  const BatchImage& target, size_t i) {
+                                  const BatchImage& target, size_t i) try {
     validate_raster(d.raster, target.width, target.height, i);
     validate_write_mask(d.write_mask, i);
     if (d.vertex.size() != primitive_words || !valid_fragment_size(profile, d.route, d.fragment.size(), i))
@@ -165,6 +165,9 @@ std::array<float,2> validate_draw(const BatchDraw& d, BatchFragment profile,
             throw Error{"invalid_modulation_parameters", i};
     }
     return max_abs_uv;
+} catch (Error& error) {
+    error.draw_index = i;
+    throw;
 }
 
 // A replicated dword is invariant under tiling and row padding. No

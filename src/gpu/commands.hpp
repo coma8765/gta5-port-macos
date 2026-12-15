@@ -21,6 +21,9 @@ struct Error {
     Address submit_pc = 0;
     Word queue_id = 0;
     std::optional<Address> word_address{};
+    // A dispatch can follow the final draw. Its position is a count,
+    // never the index of a subsequent (possibly nonexistent) draw.
+    std::optional<std::size_t> prior_draws{};
 
     // Keep the faulting resource range separate from the instruction location.
     void at_word(const char* where, std::span<const Word> words);

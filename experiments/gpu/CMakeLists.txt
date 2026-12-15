@@ -299,7 +299,10 @@ if(APPLE)
         add_executable(gpu_observed_test ../../tests/gpu/observed_batch.cpp)
         target_link_libraries(gpu_observed_test PRIVATE gpu_batch_renderer)
         add_test(NAME gpu.observed.batch COMMAND gpu_observed_test)
-        set_tests_properties(gpu.observed.batch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+        add_test(NAME gpu.observed.replay COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/gpu/observed_replay.py" "$<TARGET_FILE:gpu_observed_metal>"
+            "$<TARGET_FILE:gpu_draw_profiles_fixture>")
+        set_tests_properties(gpu.observed.batch gpu.observed.replay PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     endif()
 endif()
 

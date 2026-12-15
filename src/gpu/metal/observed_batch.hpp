@@ -130,8 +130,9 @@ class ObservedBatch {
     }
 
     static void identify(ps5::gpu::Error& e, const ps5::gpu::WordBuffer& commands,
-                         size_t packet, size_t prior_draws) {
-        e.draw_index = prior_draws;
+                         size_t packet, size_t prior_draws, bool at_draw) {
+        if (at_draw) e.draw_index = prior_draws;
+        else e.prior_draws = prior_draws;
         // Keep the established adapter diagnostic for unsupported SPI routes.
         if (std::string_view(e.reason) == "unsupported_input_control")
             e.reason = "unsupported_interpolators";
@@ -147,17 +148,17 @@ class ObservedBatch {
     static FillBatch ordered_fills(const ps5::gpu::SubmissionCapture& capture) try {
         return FillBatch(capture, FillScope::all);
     } catch (ps5::gpu::Error& e) {
-        // Fill registration and alias checks run before this adapter walks
-        // the frame. Recover the boundary for packet errors on this path.
+        // Dispatch validation retains its location directly. Earlier
+        // packet binding checks can fail before the frame is reduced.
         using namespace ps5::gpu;
-        if (e.offset && (!e.stage || std::string_view(e.stage) == "packet")) {
+        if (!e.prior_draws && e.offset && (!e.stage || std::string_view(e.stage) == "packet")) {
             std::vector<Snapshot> memory;
             for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
             try {
                 size_t prior = 0;
                 for (const auto& p : inspect({capture.commands.words, memory})) {
                     if (p.offset == e.offset) {
-                        identify(e, capture.commands, p.offset, prior);
+                        identify(e, capture.commands, p.offset, prior, p.opcode == 0x2d);
                         break;
                     }
                     if (p.opcode == 0x2d) ++prior;
@@ -208,7 +209,7 @@ public:
                 }
                 acquired = false;
             } catch (Error& e) {
-                identify(e, capture.commands, cmd.offset, draws.size());
+                identify(e, capture.commands, cmd.offset, draws.size(), cmd.kind == CommandKind::draw);
                 throw;
             }
         }

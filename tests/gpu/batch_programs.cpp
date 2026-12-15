@@ -100,8 +100,7 @@ int main() try {
             renderer.run(images,pair,2,out);
         } catch (const Error& e) {
             if (reason != e.reason) throw;
-            if (reason.starts_with("invalid_procedural") || reason == "procedural_range")
-                check(e.draw_index == 1, "wrong procedural draw");
+            check(e.draw_index == 1, "rejection lost the failing draw");
             check(out == before && renderer.translations() == count && renderer.pipelines() == pipelines,
                   "rejected batch changed cache or output");
             return;
