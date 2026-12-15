@@ -47,11 +47,12 @@ inline void test_agc_buffers() {
         0xc0027600, 0x212, 0, 16,
         0xc0087600, 0x240, Word(src), 0x100001, 4, 0x01014fac, Word(dst), 0x80002, 4, 0x01014fac,
         0xc0031500, 1, 1, 1, 0x41};
-    auto capture = [&](const std::vector<Word>& words) {
+    auto capture = [&](const std::vector<Word>& words, bool registered = true) {
         SubmissionCapture result{Origin::live, 1, 1, 0x2000};
         result.commands = {dcb, words};
         engine->write(dcb, {reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4});
-        runtime::capture_agc_resources(*engine, shaders, result, tail, top);
+        if (runtime::capture_agc_resources(*engine, shaders, result, tail, top) != registered)
+            throw std::runtime_error("incorrect AGC shader capture status");
         if (result.commands.words != words || decode_submission(encode_submission(result)) != result)
             throw std::runtime_error("changed AGC command capture");
         return result.resources;
@@ -100,5 +101,7 @@ inline void test_agc_buffers() {
         unsupported[2].address != program || unsupported[2].bytes == full[2].bytes)
         throw std::runtime_error("lost shader or captured unproven user data");
     engine->write(header + 303, std::array<uint8_t, 1>{1});
-    if (!capture(direct).empty()) throw std::runtime_error("accepted changed registration");
+    if (capture(indirect, false) != std::vector<Resource>{full.front()})
+        throw std::runtime_error("unregistered shader lost existing table");
+    if (!capture(direct, false).empty()) throw std::runtime_error("accepted changed registration");
 }

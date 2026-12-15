@@ -12,10 +12,14 @@
 
 namespace ps5::runtime {
 void DrawInputRecording::stage(cpu::Engine& engine, const services::DirectMemory& memory,
-                               const gpu::SubmissionCapture& source) noexcept {
+                               const gpu::SubmissionCapture& source, uint64_t dcb_top, bool registered) noexcept {
     enriched.reset();
+    if (!registered) {
+        reason = "missing_registered_resources";
+        return;
+    }
     try {
-        enriched = capture_agc_draw_inputs(engine, memory, source);
+        enriched = capture_agc_draw_inputs(engine, memory, source, dcb_top);
         reason = nullptr;
     } catch (const gpu::Error& error) {
         // Only retain the static error code, never fault addresses or data.
@@ -41,21 +45,9 @@ void Session::capture_register_resources(gpu::SubmissionCapture& capture,
     if (bottom != command_base || bottom >= top || top - bottom != 4 * 1024 * 1024 ||
         up < bottom || up > down || down > top || top - down < 3 * 4096 ||
         up - bottom != capture.commands.words.size() * sizeof(gpu::Word)) return;
-    const bool command_only = capture.resources.empty() && capture.vertex.words.empty() &&
-                              capture.fragment.words.empty();
-    capture_agc_resources(engine, shaders, capture, down, top);
-    // Register tables alone live in the DCB tail. Only the verified shader
-    // stage can introduce external resources before vertex capture. The
-    // draw planner still validates both active registrations on every draw.
-    bool registered = false;
-    if (recording && command_only && direct_memory.mapped(bottom, top - bottom)) {
-        registered = std::ranges::any_of(capture.resources, [&](const auto& r) {
-            return r.address < bottom || r.address >= top;
-        });
-        if (!registered) recording->reason = "missing_registered_resources";
-    }
+    const bool registered = capture_agc_resources(engine, shaders, capture, down, top);
     vertex_capture.append(engine, direct_memory, capture, down, top);
-    if (registered) recording->stage(engine, direct_memory, capture);
+    if (recording) recording->stage(engine, direct_memory, capture, top, registered);
 }
 
 namespace {

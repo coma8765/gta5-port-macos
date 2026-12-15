@@ -2,6 +2,7 @@
 #include "runtime/bounded.hpp"
 #include "runtime/generated_startup.hpp"
 #include "../gpu/filter_submission.hpp"
+#include "../gpu/ordered_fixture.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -12,27 +13,48 @@ using namespace ps5;
 using namespace gpu;
 using services::DirectMemory;
 constexpr Address base = DirectMemory::base, page = 16384, scratch = 0x80000;
+constexpr Address dcb = base + 3*page, capacity = 4*1024*1024, top = dcb + capacity;
+constexpr Address sh = top - 8192, cx = top - 4096;
 constexpr Address parameters = base + page - 8, constants = base + 0x1000;
 
 void check(bool ok, const char* why) {
     if (!ok) throw std::runtime_error(why);
 }
 
-// Generate registered shader records in memory. Relocate only the indirect
-// scalar loads, including inherited bindings after each draw restart.
+// Relocate active scalar loads, including inherited bindings after each
+// restart. Rebuild the synchronization labels at the mapped DCB base.
 SubmissionCapture fixture(bool filter, Address pair = parameters) {
     auto c = observed_fixture();
     if (filter) set_filter_submission(c,FilterAxis::horizontal);
     c.origin = Origin::live;
     c.queue_id = 4;
     c.sequence = 17;
+    auto& commands = c.commands;
+    commands.address = dcb;
+    const auto source = commands.words;
+    commands.words.resize(8 + 4*28); // leading state and four fills
+    auto cursor = source.begin()+commands.words.size();
+    for (unsigned i = 0; i < 3; ++i) {
+        ordered_fixture::barrier(commands);
+        const auto start = std::find(cursor,source.end(),0xc0036300u);
+        check(source.end()-start >= 18,"short draw fixture");
+        cursor = start+18;
+        const auto offset = commands.words.size();
+        commands.words.insert(commands.words.end(),start,cursor);
+        if (!i) {
+            commands.words[offset+1] = sh;
+            commands.words[offset+6] = cx;
+        }
+    }
     for (auto& r : c.resources) {
         if (r.address == 0x12000) r.address = base;
         if (r.address == 0x13000) r.address = base+8;
         if (r.address == 0x14000) r.address = base+16;
         if (r.address == 0x15570 || r.address == 0x15584) r.address += constants-0x15000;
         if (r.address == 0x16000) r.address = pair;
+        if (r.address == 0x31000) r.address = cx;
         if (r.address != 0x30000 && r.address != 0x33000 && r.address != 0x36000) continue;
+        if (r.address == 0x30000) r.address = sh;
         for (size_t pos = 0; pos+8 <= r.bytes.size(); pos += 8) {
             Word reg, value;
             std::memcpy(&reg,r.bytes.data()+pos,4);
@@ -58,16 +80,18 @@ struct Paused {
     DirectMemory direct;
     Paused() {
         engine->map(scratch,page,6);
-        for (Address physical : {0u,16384u,32768u}) {
+        for (Address physical : {0u,16384u,32768u,49152u}) {
+            const auto size = physical == 3*page ? capacity : page;
             auto& memory = engine->memory();
-            direct.allocate(memory,page,page,12,scratch);
+            direct.allocate(memory,size,page,12,scratch);
             check(!direct.gpu_contains(base+physical,4) && !direct.gpu_contains(8,4),
                   "unmapped allocation authorized");
             engine->write(scratch+8,std::array<uint8_t,8>{});
             const bool cpu_only = physical == 2*page;
-            direct.map_named(memory,scratch+8,page,cpu_only ? 2 : 0x32,0,physical,page,scratch+16,
+            direct.map_named(memory,scratch+8,size,cpu_only ? 2 : 0x32,0,physical,page,scratch+16,
                 [&](Address address, auto data) { engine->map(address,data.size(),6); },cpu_only);
         }
+        engine->protect_data(dcb,capacity,6);
         check(direct.mapped(base,page) && !direct.mapped(base+4,8) && !direct.mapped(base,2*page),
               "whole mapping check changed");
         check(direct.gpu_contains(base,page) && direct.gpu_contains(parameters,8) &&
@@ -93,7 +117,7 @@ struct Paused {
     void reject(const SubmissionCapture& c, std::string_view reason, Address address = 0) {
         const auto saved = c;
         try {
-            (void)runtime::capture_agc_draw_inputs(*engine,direct,c);
+            (void)runtime::capture_agc_draw_inputs(*engine,direct,c,top);
         } catch (const Error& e) {
             if (e.reason != reason || (address && address != e.address)) throw;
             check(c == saved,"failed staging modified input");
@@ -148,13 +172,14 @@ static void boundary(Origin origin, bool opt_in, bool match) {
         check(std::string_view(result.draw_inputs->reason) == "unverified_dcb","missing fallback reason");
 }
 
-static void save_only(Paused& paused, const SubmissionCapture& input, std::string_view failure) {
+static void save_only(Paused& paused, const SubmissionCapture& input, std::string_view failure,
+                      bool registered = true, Address end = top) {
     runtime::Result result;
     result.submission = input;
     result.graphics_error = Error{"unsupported_operation",5};
     result.reason = "unsupported_operation";
     auto& record = result.draw_inputs.emplace();
-    record.stage(*paused.engine,paused.direct,*result.submission);
+    record.stage(*paused.engine,paused.direct,*result.submission,end,registered);
     check(result.submission == input && result.reason == "unsupported_operation" &&
           result.graphics_error && result.graphics_error->offset == 5,
           "recording changed runtime state");
@@ -194,6 +219,17 @@ int main() try {
         paused.reject(misplaced,"unowned_draw_input",address);
     }
     save_only(paused,missing,{});
+    save_only(paused,missing,"missing_registered_resources",false);
+    save_only(paused,missing,"unverified_dcb",true,top-4);
+    // No scalar may consume the command allocation. Include both edges,
+    // unused space, a descriptor gap and bytes already present as SH or CX.
+    for (Address pair : {dcb-4, dcb, dcb+page, top-3*4096-256, sh-512, sh, cx, top-8, top-4}) {
+        auto alias = fixture(false,pair);
+        std::erase_if(alias.resources,[&](const auto& r){ return r.address == pair && r.bytes.size() == 8; });
+        save_only(paused,alias,"draw_input_dcb_alias");
+    }
+    auto present = fixture(false,dcb+page);
+    save_only(paused,present,"draw_input_dcb_alias");
     auto partial = missing;
     partial.resources.push_back({parameters,std::vector<uint8_t>(4)});
     save_only(paused,partial,"overlapping_submission_buffers");
@@ -206,21 +242,21 @@ int main() try {
 
     // GPU-visible pages cannot authorize a read for a different session.
     try {
-        (void)runtime::capture_agc_draw_inputs(engine,DirectMemory{},original);
+        (void)runtime::capture_agc_draw_inputs(engine,DirectMemory{},original,top);
         throw std::runtime_error("non-owned present scalars accepted");
     } catch (const Error& e) {
-        if (std::string_view(e.reason) != "unowned_draw_input") throw;
+        if (std::string_view(e.reason) != "unverified_dcb") throw;
     }
     for (bool filter : {false,true}) {
         original = fixture(filter);
         missing = paused.strip(original);
         const auto saved = missing;
-        const auto result = runtime::capture_agc_draw_inputs(engine,paused.direct,missing);
+        const auto result = runtime::capture_agc_draw_inputs(engine,paused.direct,missing,top);
         check(missing == saved && result.resources.size() == original.resources.size(),"incorrect staging");
         for (const auto& r : original.resources)
             check(std::ranges::find(result.resources,r) != result.resources.end(),"wrong captured range");
         check(decode_submission(encode_submission(result)) == result,"roundtrip failed");
-        check(runtime::capture_agc_draw_inputs(engine,paused.direct,result) == result,
+        check(runtime::capture_agc_draw_inputs(engine,paused.direct,result,top) == result,
               "existing active ranges duplicated");
         auto normalized = result;
         normalized.resources = original.resources;
@@ -240,7 +276,7 @@ int main() try {
         Resource padded{active-4,std::vector<uint8_t>(12,0xcd)};
         std::memcpy(padded.bytes.data()+4,it->bytes.data(),4);
         missing.resources.push_back(padded);
-        auto restored = runtime::capture_agc_draw_inputs(engine,paused.direct,missing);
+        auto restored = runtime::capture_agc_draw_inputs(engine,paused.direct,missing,top);
         check(std::ranges::find(restored.resources,padded) != restored.resources.end(),"padding changed");
         engine.write(active+3,std::array<uint8_t,1>{0xff});
         save_only(paused,missing,"stale_draw_input");
