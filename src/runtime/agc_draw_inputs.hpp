@@ -9,16 +9,27 @@ namespace ps5::runtime {
 // Never call on imported PS5S data or after guest execution has resumed.
 [[nodiscard]] inline gpu::SubmissionCapture capture_agc_draw_inputs(
         cpu::Engine& engine, const services::DirectMemory& direct,
-        const gpu::SubmissionCapture& capture) {
+        const gpu::SubmissionCapture& capture, uint64_t dcb_top) {
     using namespace gpu;
     if (capture.origin != Origin::live) throw Error{"expected_live_submission", 8};
+
+    // Use the paused session descriptor, never the submitted packet length.
+    const auto bottom = capture.commands.address;
+    if (dcb_top <= bottom || !direct.mapped(bottom, dcb_top - bottom))
+        throw Error{"unverified_dcb", 0};
 
     // Resolve registered programs and exact scalar intervals before
     // authorizing any reads. This includes already captured inputs.
     const auto plan = draw_requirements(capture);
     for (std::size_t i = 0; i < plan.ranges.size(); ++i) {
         const auto& [address, size, captured] = plan.ranges[i];
-        if ((size != 4 && size != 8) || !direct.gpu_contains(address, size))
+        // The DCB includes its inactive gap and every tail slot. An
+        // existing register snapshot cannot double as scalar provenance.
+        if (address < dcb_top && (address >= bottom || bottom - address < size))
+            throw Error{"draw_input_dcb_alias", i, address, size, "resource"};
+        // Only complete planned DWORD, DWORDX2 and color DWORDX4 loads.
+        // The phase and color may share a descriptor but are separate reads.
+        if ((size != 4 && size != 8 && size != 16) || !direct.gpu_contains(address, size))
             throw Error{"unowned_draw_input", i, address, size, "resource"};
         if (!engine.gpu_readable(address, size))
             throw Error{"draw_input_not_visible", i, address, size, "resource"};

@@ -4,24 +4,12 @@
 #include "runtime/agc_tables.hpp"
 
 namespace ps5::runtime {
-// Called with the guest paused and the active DCB checked. The command,
-// table, program and data stages commit separately so an unsupported shader
-// or inaccessible buffer never discards earlier diagnostic evidence.
-inline void capture_agc_resources(cpu::Engine& engine, const services::Shader& shaders,
-                                  gpu::SubmissionCapture& capture, uint64_t down, uint64_t top) try {
+namespace agc_detail {
+// Optional data stage, only after verified shader capture.
+inline void capture_indexed_buffers(cpu::Engine& engine, const services::Shader& shaders,
+                                    gpu::SubmissionCapture& capture, uint64_t top) try {
     using namespace gpu;
     const auto& commands = capture.commands;
-    const auto size = commands.words.size() * sizeof(Word);
-    if (!capture.resources.empty() || !commands.address || commands.address > down || down >= top ||
-        ((down | top) & 3) || size > down - commands.address ||
-        !engine.gpu_readable(commands.address, size)) return;
-    std::vector<BufferRange> sh;
-    const bool tables = capture_agc_tables(engine, capture, down, top, &sh);
-    // Table-free capture still requires a verified direct program. A malformed
-    // indirect packet cannot pass the direct decoder with empty snapshots.
-    if (tables && sh.empty()) return;
-    if (!capture_agc_shaders(engine, shaders, capture, sh)) return;
-
     std::vector<Snapshot> snapshots;
     for (const auto& r : capture.resources) snapshots.push_back({r.address, r.bytes});
     const auto dispatch = indexed_dispatch({commands.words, snapshots}, commands.address);
@@ -49,5 +37,31 @@ inline void capture_agc_resources(cpu::Engine& engine, const services::Shader& s
     append_agc_resources(engine, capture, ranges);
 } catch (const gpu::Error&) {
     // Unsupported layouts are retained for diagnosis, never marked executed.
+}
+}
+
+// Called with the guest paused and the active DCB checked. The command,
+// table, program and data stages commit separately so an unsupported shader
+// or inaccessible buffer never discards earlier diagnostic evidence.
+// Return only whether the registered shader snapshots committed.
+inline bool capture_agc_resources(cpu::Engine& engine, const services::Shader& shaders,
+                                  gpu::SubmissionCapture& capture, uint64_t down, uint64_t top) try {
+    using namespace gpu;
+    const auto& commands = capture.commands;
+    const auto size = commands.words.size() * sizeof(Word);
+    if (!capture.resources.empty() || !commands.address || commands.address > down || down >= top ||
+        ((down | top) & 3) || size > down - commands.address ||
+        !engine.gpu_readable(commands.address, size)) return false;
+    std::vector<BufferRange> sh;
+    const bool tables = capture_agc_tables(engine, capture, down, top, &sh);
+    // Table-free capture still requires a verified direct program. A malformed
+    // indirect packet cannot pass the direct decoder with empty snapshots.
+    if (tables && sh.empty()) return false;
+    if (!capture_agc_shaders(engine, shaders, capture, sh)) return false;
+
+    agc_detail::capture_indexed_buffers(engine, shaders, capture, top);
+    return true;
+} catch (const gpu::Error&) {
+    return false;
 }
 }
