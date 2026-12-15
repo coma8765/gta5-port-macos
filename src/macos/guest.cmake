@@ -6,7 +6,7 @@ target_compile_options(ps5_guest_window PRIVATE -fobjc-arc)
 target_link_libraries(ps5_guest_window PUBLIC "-framework AppKit" "-framework Metal" "-framework QuartzCore")
 
 if(BUILD_TESTING)
-    foreach(name IN ITEMS guest_keyboard guest_window guest_tiles)
+    foreach(name IN ITEMS guest_keyboard guest_window guest_tiles guest_frames)
         add_executable(${name}_test tests/macos/${name}.cpp)
         target_link_libraries(${name}_test PRIVATE ps5_guest_window)
         add_test(NAME macos.${name} COMMAND ${name}_test)
