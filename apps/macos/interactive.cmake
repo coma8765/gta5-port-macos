@@ -9,4 +9,10 @@ if(BUILD_TESTING)
     add_custom_target(generated_interactive_probe
         COMMAND "${Python3_EXECUTABLE}" "${interactive_test}" "$<TARGET_FILE:ps5_ui>"
         DEPENDS ps5_ui VERBATIM)
+    # Keep all desktop launches serial even when the build is parallel.
+    add_custom_target(generated_interactive_desktop
+        COMMAND "${Python3_EXECUTABLE}" -B "${interactive_test}" "$<TARGET_FILE:ps5_ui>" --desktop
+        COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/macos/interactive_stress.py"
+            "$<TARGET_FILE:ps5_ui>"
+        DEPENDS ps5_ui USES_TERMINAL VERBATIM)
 endif()

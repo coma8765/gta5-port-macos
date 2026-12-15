@@ -426,6 +426,9 @@ int report(NSDictionary *fields, int code) {
         if (_probe) {
             _controllerResume = [self probeControllerResume];
             if (!_controllerResume) return [self finish:@"controller_resume_failed" code:1];
+            auto window = _session->stream.hostWindow();
+            window.level = NSFloatingWindowLevel;
+            [window orderFrontRegardless];
         }
         __weak PS5Interactive *worker = self;
         const auto session = _session->id;

@@ -36,6 +36,32 @@ open build/apps/macos/ps5_ui.app
 build/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui --smoke
 ```
 
+### Generated interactive desktop checks
+
+On an active macOS 14 or newer desktop with Metal, use the Release build
+above with testing enabled. Run this target alone, leave the display awake
+and avoid switching Spaces or interacting with the probe windows.
+
+```sh
+cmake --build build --target generated_interactive_desktop
+```
+
+The target opens three fresh generated workers with the overlay off, on
+and off. Each must confirm 120 presentations, movement, action and release.
+The launcher smoke test then starts a child, stops it through the UI and
+waits for cancellation before relaunching. Two stress runs each restart
+12 times and verify input reset, delayed completion rejection and cleanup.
+Only bounded probes float above ordinary windows to avoid losing display
+ticks when covered. These checks are opt-in and run outside default CTest.
+
+Check the printed reports for dropped frames, measured FPS and median, p95
+and p99 frame times in milliseconds. The checks require valid measurements
+without imposing a throughput threshold. A skipped display run leaves
+verification incomplete. No image is needed. These generated measurements
+provide no evidence of live guest presentation or gameplay.
+
+### Offline capture replay
+
 **Open Capture…** below the viewport loads a [PS5G capture](experiments/gpu/README.md#generated-submission-capture-and-offline-replay)
 for offline replay. Use **Previous**, **Next** or the slider to select a frame.
 The caption tracks the last confirmed display. The details panel shows the
@@ -67,6 +93,8 @@ The display check interrupts a pending load, reopens the window, visits
 frames 1 → 2 → 3 → 2 → 1 and verifies that a rejected replacement leaves
 frame 1 visible. The headless `macos.replay` test checks decoding and
 diagnostics without a display.
+
+### Inspect and launch
 
 **Open** selects a local directory or image and runs read-only inspection.
 Try `build/fixtures/A` and press **Check** to see the static launch blockers.
