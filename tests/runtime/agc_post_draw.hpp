@@ -629,7 +629,8 @@ inline void test_outer_sync_frame() {
         {sp + 0x78, sp + 0xf8}, {sp + 0x80, bias + 0x1cffe},
         {sp + 0xc0, dcb}, {sp + 0xe8, dcb},
         {sp + 0xf8, sp + 0x168}, {sp + 0x100, bias + 0x2628fb},
-        {sp + 0x148, owner}, {sp + 0x150, owner}, {sp + 0x168, sp + 0x1e8}};
+        {sp + 0x148, owner}, {sp + 0x150, owner}, {sp + 0x168, sp + 0x1e8},
+        {sp + 0x170, bias + 0x263b32}};
     auto word = [&](uint64_t a) { return saved.at(a); };
     auto active = [&] { return outer_sync_frame(sp, bias, dcb, owner, word); };
     if (!active()) throw std::runtime_error("outer sync frame rejected");
@@ -638,6 +639,18 @@ inline void test_outer_sync_frame() {
         if (active()) throw std::runtime_error("changed outer sync frame accepted");
         --entry.second;
     }
+    saved[sp + 0xd8] = dcb;
+    saved[sp + 0xe0] = 144ull << 32;
+    saved[sp + 0xe8] = 1104;
+    auto drawn = [&] { return outer_sync_frame(sp, bias, dcb, owner, word, true); };
+    if (!drawn() || active()) throw std::runtime_error("post-draw sync confused with compute");
+    for (auto& entry : saved) {
+        ++entry.second;
+        if (drawn()) throw std::runtime_error("changed post-draw sync frame accepted");
+        --entry.second;
+    }
+    saved[sp + 0xe8] = dcb;
+    if (drawn() || !active()) throw std::runtime_error("compute frame accepted after draw");
     saved[sp + 0x100] = bias + 0x261efd;
     if (active()) throw std::runtime_error("early flush accepted at outer return");
     saved[sp + 0x100] = bias + 0x2628fb;

@@ -403,6 +403,65 @@ inline void test_agc_vertices() {
     args.rsi = 144;
     const auto seventh = runtime::agc_draw_auto(*engine, args, outer_list + 20, runtime::DrawSource::outer);
     args.rsi = 6;
+    // The flush uses the earlier compute wrapper, but its input is
+    // the newly published draw and its last vertex base register.
+    const runtime::OuterDrawSync sync{seventh, outer_entry, outer_tail};
+    // The entry is still in memory when a shortened list excludes it.
+    // Reject the packet before appending event 16 or opening another CX list.
+    std::array<uint8_t, 16> before_sync{}, after_sync{};
+    engine->read(scratch + 16, before_sync);
+    engine->write(outer_list + 16, std::bit_cast<std::array<uint8_t, 4>>(Word{0}));
+    try {
+        runtime::indirect::verify_list(*engine, outer_list, runtime::indirect::uc, outer_entry, 1);
+        throw std::runtime_error("short UC packet admitted after draw");
+    } catch (const std::runtime_error& e) {
+        if (std::string_view(e.what()) != "changed_register_list") throw;
+    }
+    engine->read(scratch + 16, after_sync);
+    if (before_sync != after_sync) throw std::runtime_error("changed draw sync cursor");
+    engine->write(outer_list + 16, std::bit_cast<std::array<uint8_t, 4>>(Word{1}));
+    runtime::indirect::verify_list(*engine, outer_list, runtime::indirect::uc, outer_entry, 1);
+    auto intact = [&](const runtime::OuterDrawSync& candidate) {
+        return candidate.intact(*engine, base, seventh + 12);
+    };
+    if (!intact(sync) || intact({}) || intact({seventh - 4, outer_entry, outer_tail}) ||
+        intact({seventh, last_reset, outer_tail}) ||
+        intact({seventh, outer_entry + 4, outer_tail}) ||
+        intact({seventh, outer_entry, sixth_tail}) ||
+        intact({seventh, base + 0x3fcff8, outer_tail}) ||
+        intact({seventh, base + 0x3fe000, outer_tail}) ||
+        sync.intact(*engine, base, seventh + 8) ||
+        sync.intact(*engine, base, seventh + 16) ||
+        sync.intact(*engine, UINT64_MAX - 1024, seventh + 12))
+        throw std::runtime_error("post-draw sync bounds");
+    for (auto address : {seventh, seventh + 4, seventh + 8, outer_entry, outer_entry + 4}) {
+        std::array<uint8_t, 4> before{};
+        engine->read(address, before);
+        for (size_t i = 0; i < before.size(); ++i) {
+            auto modified = before;
+            modified[i] ^= 1;
+            engine->write(address, modified);
+            if (intact(sync)) throw std::runtime_error("modified post-draw input accepted");
+            engine->write(address, before);
+        }
+    }
+    if (!intact(sync)) throw std::runtime_error("restored post-draw input rejected");
+    const auto unaligned = runtime::OuterDrawSync{seventh + 1, outer_entry, outer_tail};
+    if (unaligned.intact(*engine, base, seventh + 13))
+        throw std::runtime_error("unaligned post-draw packet");
+    const auto changed_slot = runtime::OuterDrawSync{seventh, outer_entry, outer_tail - 512};
+    if (intact(changed_slot))
+        throw std::runtime_error("unrelated post-draw descriptor");
+    if (sync.intact(*engine, base + 4, seventh + 12))
+        throw std::runtime_error("shifted post-draw allocation");
+    auto relocated = sync;
+    relocated.packet = outer_tail - 8;
+    if (relocated.intact(*engine, base, outer_tail + 4))
+        throw std::runtime_error("post-draw command overlaps descriptor");
+    relocated.packet = base - 4;
+    if (relocated.intact(*engine, base, base + 8))
+        throw std::runtime_error("post-draw command before allocation");
+
     SubmissionCapture seven{Origin::live, 1, 1, 0x2000};
     seven.commands = {base, std::vector<Word>(58)};
     engine->read(base, {reinterpret_cast<uint8_t*>(seven.commands.words.data()), 232});
