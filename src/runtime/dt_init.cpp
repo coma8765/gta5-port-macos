@@ -1752,7 +1752,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     // Pin the bytes at packet publication, before guest execution resumes.
                     if (streamed) {
                         vertex_capture.remember_stream(engine, direct_memory, command_base, packet,
-                            main.stream_views->output, main.stream_views->options, *streamed_vertices);
+                            installed_stream->output, installed_stream->options, *streamed_vertices, source, vertex_entry);
                     } else {
                         vertex_capture.remember(engine, direct_memory, command_base, packet,
                             main.vertex_copy->output, main.vertex_copy->options, *staged_vertices);

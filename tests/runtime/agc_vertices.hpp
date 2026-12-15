@@ -190,6 +190,15 @@ inline void test_agc_vertices() {
     if (both != complete || decode_submission(encode_submission(both)) != complete)
         throw std::runtime_error("wrong active stream extent");
 
+    // The 24-record snapshot starts at zero. A UC pair selecting record
+    // 24 would point beyond the staged extent even with valid descriptors.
+    const auto shifted = std::bit_cast<std::array<uint8_t, 8>>(std::array<Word, 2>{0x24a, 24});
+    engine->write(uc + 8, shifted);
+    changed = two;
+    changed.resources.back().bytes.assign(shifted.begin(), shifted.end());
+    reject(changed, second_tail);
+    engine->write(uc + 8, two.resources.back().bytes);
+
     reject(two, tail);
     reject(original, second_tail);
     changed = two;
@@ -241,5 +250,145 @@ inline void test_agc_vertices() {
     reject(two, second_tail);
     pending = initial;
     pending.remember_stream(*engine, direct, base, next, second_tail, vertices, views);
+    reject(two, second_tail);
+
+    // The third draw installs a fresh copy below the first two and uses
+    // the next twelve records of the same stream via the restarted UC list.
+    constexpr Address third_tail = second_tail - 512, start = stream + 768, entry = uc + 16;
+    std::array<uint8_t, 12 * 32> following{};
+    for (size_t i = 0; i < following.size(); ++i) following[i] = uint8_t(31 * i + 7);
+    engine->write(start, following);
+    engine->write(third_tail, views);
+    engine->write(scratch + 24, std::bit_cast<std::array<uint8_t, 8>>(third_tail));
+    const auto offset = std::bit_cast<std::array<uint8_t, 8>>(std::array<Word, 2>{0x24a, 24});
+    engine->write(entry, offset);
+    const auto restart = runtime::append_agc_packet(*engine, scratch,
+        std::array{0xc0036400u, Word(entry), Word(entry >> 32), 0x80000000u, 1u});
+    args.rsi = 12;
+    const auto third = runtime::agc_draw_auto(*engine, args, restart + 20, runtime::DrawSource::following);
+    SubmissionCapture three{Origin::live, 1, 1, 0x2000};
+    three.commands = {base, std::vector<Word>(26)};
+    engine->read(base, {reinterpret_cast<uint8_t*>(three.commands.words.data()), 104});
+    runtime::capture_agc_resources(*engine, shaders, three, third_tail, top);
+    if (three.resources.size() != 3 || three.resources.back().address != entry)
+        throw std::runtime_error("missing following UC table");
+
+    stage();
+    const auto second = pending;
+    auto publish = [&](Address installed = third_tail) {
+        pending.remember_stream(*engine, direct, base, third, installed, stream, views,
+                                runtime::DrawSource::following, entry);
+    };
+    publish();
+    auto all = three;
+    engine->write(start + following.size(), std::array<uint8_t, 1>{0xdd});
+    if (!pending.append(*engine, direct, all, third_tail, top))
+        throw std::runtime_error("following streamed draw rejected");
+    auto full = three;
+    full.resources.insert(full.resources.end(), complete.resources.begin() + 2, complete.resources.end());
+    full.resources.push_back({third_tail, {views.begin(), views.end()}});
+    full.resources.push_back({start, {following.begin(), following.end()}});
+    if (all != full || decode_submission(encode_submission(all)) != full)
+        throw std::runtime_error("wrong following stream capture");
+
+    reject(two, third_tail);
+    reject(three, second_tail);
+    reject(all, third_tail);
+    changed = three;
+    changed.commands.words[24] = 24;
+    reject(changed, third_tail);
+    changed = three;
+    changed.commands.words[18] = 0xc0031000; // Drop the UC packet but retain its table.
+    reject(changed, third_tail);
+    changed = three;
+    changed.commands.words[19] = Word(uc + 8);
+    reject(changed, third_tail);
+    changed = three;
+    changed.resources.pop_back();
+    reject(changed, third_tail);
+    for (auto byte : {0, 4}) {
+        changed = three;
+        changed.resources.back().bytes[byte] ^= 1;
+        reject(changed, third_tail);
+    }
+    changed = three;
+    changed.resources.push_back({start + following.size() - 1, {1}});
+    reject(changed, third_tail);
+    changed = three;
+    while (changed.resources.size() <= max_submission_resources - 6)
+        changed.resources.push_back({0x20000 + changed.resources.size(), {0}});
+    reject(changed, third_tail);
+
+    // Recheck each pinned range after the guest has resumed. Failure in
+    // the last record must leave the three UC tables and no vertices.
+    for (const auto address : {tail, second_tail, third_tail, vertices, stream,
+                               start, start + following.size() - 1, entry + 4}) {
+        std::array<uint8_t, 1> saved_byte{};
+        engine->read(address, saved_byte);
+        engine->write(address, std::array<uint8_t, 1>{uint8_t(saved_byte[0] ^ 1)});
+        reject(three, third_tail);
+        engine->write(address, saved_byte);
+    }
+    auto recovered = three;
+    if (!pending.append(*engine, direct, recovered, third_tail - 512, top) ||
+        recovered != full || all != full)
+        throw std::runtime_error("three-draw capture changed after rollback");
+
+    // A missing, repeated or out-of-order installation poisons publication.
+    publish();
+    reject(three, third_tail);
+    pending = initial;
+    publish();
+    reject(three, third_tail);
+    reject(original, third_tail);
+    pending = second;
+    publish(second_tail);
+    reject(three, third_tail);
+    reject(two, third_tail);
+    pending = second;
+    engine->write(third_tail, std::array<uint8_t, 32>{});
+    publish();
+    engine->write(third_tail, views);
+    reject(three, third_tail); // Restoring a missing descriptor after staging is too late.
+    pending = second;
+    engine->write(entry, std::array<uint8_t, 8>{});
+    publish();
+    engine->write(entry, offset);
+    reject(three, third_tail);
+    // A different UC register holding 24 cannot authorize a base vertex.
+    // Keep the live pair and captured table identical during this attempt.
+    pending = second;
+    const auto unrelated = std::bit_cast<std::array<uint8_t, 8>>(std::array<Word, 2>{0x18a, 24});
+    engine->write(entry, unrelated);
+    publish();
+    changed = three;
+    changed.resources.back().bytes.assign(unrelated.begin(), unrelated.end());
+    reject(changed, third_tail);
+    reject(two, second_tail);
+    engine->write(entry, offset);
+    reject(three, third_tail); // Correcting the pair afterward cannot recover the draw.
+    pending = second;
+    pending.remember_stream(*engine, foreign, base, third, third_tail, stream, views,
+                            runtime::DrawSource::following, entry);
+    reject(three, third_tail);
+    pending = second;
+    pending.remember_stream(*engine, direct, base, third, third_tail, stream, views,
+                            runtime::DrawSource::streamed, entry);
+    reject(three, third_tail);
+    reject(two, second_tail);
+
+    // A distinct readable allocation with valid V#s is not a continuation.
+    constexpr Address other = stream + mapping;
+    engine->write(scratch + 16, std::array<uint8_t, 1>{0});
+    map(size + 2 * 65536 + mapping, mapping);
+    engine->protect_data(other, mapping, 6);
+    const auto replacement = std::bit_cast<std::array<uint8_t, 32>>(std::array<uint64_t, 4>{
+        (32ull << 48) | other, (0x4dfacull << 32) | 76800,
+        (32ull << 48) | (other + 16), (0x38facull << 32) | 76800});
+    engine->write(third_tail, replacement);
+    pending = second;
+    pending.remember_stream(*engine, direct, base, third, third_tail, other, replacement,
+                            runtime::DrawSource::following, entry);
+    reject(three, third_tail);
     reject(two, second_tail);
 }
