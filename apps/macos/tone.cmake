@@ -1,0 +1,10 @@
+add_library(ui_tone STATIC Tone.cpp)
+target_include_directories(ui_tone PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(ui_tone PUBLIC ps5_audio)
+
+if(BUILD_TESTING)
+    add_executable(ui_tone_test ../../tests/macos/tone.cpp)
+    target_link_libraries(ui_tone_test PRIVATE ui_tone)
+    add_test(NAME macos.tone COMMAND ui_tone_test)
+    set_tests_properties(macos.tone PROPERTIES TIMEOUT 10)
+endif()

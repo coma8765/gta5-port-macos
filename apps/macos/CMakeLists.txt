@@ -1,5 +1,6 @@
 add_library(ui_runner STATIC Runner.mm Diagnostics.mm)
 target_include_directories(ui_runner PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+include(tone.cmake)
 target_compile_options(ui_runner PRIVATE -fobjc-arc)
 get_filename_component(ctest_dir "${CMAKE_CTEST_COMMAND}" DIRECTORY)
 target_compile_definitions(ui_runner PRIVATE CTEST_DIRECTORY="${ctest_dir}")
