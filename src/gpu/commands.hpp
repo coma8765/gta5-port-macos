@@ -3,6 +3,7 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -64,9 +65,28 @@ struct CommandEvent {
     std::shared_ptr<const RegisterFile> state;
     bool thread_dimensions{}; // DISPATCH_DIRECT counts threads instead of groups.
 
+    CommandEvent() = default;
+    CommandEvent(CommandKind k, std::size_t at, Word n, std::shared_ptr<const RegisterFile> file,
+                 bool threads = false)
+        : kind(k), offset(at), count(n), state(std::move(file)), thread_dimensions(threads) {}
+
     std::optional<Word> get(Word absolute) const;
     Word require(Word absolute) const;
     Word first_vertex() const { return get(vertex_base_register).value_or(0); }
+
+    // Checks the event against its own reduction, not the identity of the input.
+    bool is_reduced_draw() const {
+        return kind == CommandKind::draw && !thread_dimensions && count &&
+               count == reduced_count && offset == reduced_offset && state == reduced_state;
+    }
+
+private:
+    // Stamp the event, not the register file. Consecutive draws with no
+    // register changes intentionally share one immutable register snapshot.
+    friend class CommandReducer;
+    std::size_t reduced_offset{};
+    Word reduced_count{};
+    std::shared_ptr<const RegisterFile> reduced_state;
 };
 
 // Owned synchronization events for the two observed AGC scratch sequences.

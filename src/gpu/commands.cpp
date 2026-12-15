@@ -327,6 +327,9 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             if (!ordered_draw_range(draw.count, draw.first_vertex()) ||
                 (!ordered && draw.count != 3) || w[1] != 2)
                 throw Error{"unsupported_draw", p.offset};
+            draw.reduced_offset = draw.offset;
+            draw.reduced_count = draw.count;
+            draw.reduced_state = current;
             emit(draw);
             break;
         }
