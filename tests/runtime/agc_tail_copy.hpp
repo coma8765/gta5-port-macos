@@ -94,6 +94,100 @@ inline void test_post_clear_tail_copy() {
     std::array<uint8_t, 1> canary{};
     engine->read(destination - 1, canary);
     if (canary.front() != 0x79) throw std::runtime_error("post-clear clone escaped its allocation");
+
+    // The next target uses the same surface through a different parent.
+    // Its newly allocated CX page separates the two static descriptors.
+    auto next_target = target;
+    next_target.parent_resume = bias + 0x262b4e;
+    DirectTail next{writer, &next_target, 0x1f};
+    constexpr auto new_page = top - 0x8400, new_slot = top - 0x8600;
+    if (base + next.register_page() != new_page || next.register_table() != next.register_page() ||
+        next.source_slot() != clear.destination_slot() || base + next.destination_slot() != new_slot ||
+        next.adjacent() || next.post_clear())
+        throw std::runtime_error("wrong static successor allocation");
+    args.rsi = destination;
+    args.rdi = new_slot;
+    put(dcb + 24, new_slot);
+    put(owner + 0xd30, bias + 0x2d77320);
+    constexpr uint64_t vertices = base + 0x8000;
+    const PlatformCall first{Service::copy, 1, 2, 3, base + 0x3fce00, dcb - 36, 32, vertices};
+    staged = std::bit_cast<VertexDescriptors>(std::array<uint64_t, 4>{
+        vertices | (32ull << 48), 6, (vertices + 16) | (32ull << 48), 6});
+    std::copy(staged.begin(), staged.end(), block.begin());
+    engine->write(destination, block);
+    engine->write(first.source, staged);
+    std::array<uint8_t, 4096> registers{}, checked{};
+    registers.fill(0x62);
+    engine->write(new_page, registers);
+    auto clone = [&] { return next.matches(*engine, args, bias, dcb, base, cursor, owner, staged); };
+    if (clone()) throw std::runtime_error("previous static target cloned another descriptor");
+    put(writer + 0xcc, 0x1fu);
+    if (clone()) throw std::runtime_error("stale static parent authorized copy");
+    put(writer + 0xf0, next_target.parent_resume);
+    if (!clone() || valid()) throw std::runtime_error("wrong selector on static successor");
+    for (auto address : {writer + 0xa0, writer + 0xd0, writer + 0x138, writer + 0x160,
+                         dcb + 16, dcb + 24, owner + 0x6d8, owner + 0xd30, destination, destination + 31}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        put(address, uint8_t(byte[0] ^ 1));
+        if (clone()) throw std::runtime_error("static successor lost source or owner");
+        engine->write(address, byte);
+    }
+    // Reusing the adjacent address would overwrite the last CX entries,
+    // even when both the helper argument and DCB cursor name that slot.
+    for (auto rejected : {destination - 512, new_page, new_slot - 512}) {
+        args.rdi = rejected;
+        put(dcb + 24, rejected);
+        if (clone()) throw std::runtime_error("incorrect static clone slot");
+    }
+    args.rdi = new_slot;
+    put(dcb + 24, new_slot);
+    engine->write(source, block);
+    args.rsi = source;
+    if (clone()) throw std::runtime_error("stale streamed source with identical bytes");
+    args.rsi = destination;
+    put(dcb + 16, new_slot + 4);
+    if (next.matches(*engine, args, bias, dcb, base, new_slot + 4, owner, staged))
+        throw std::runtime_error("static clone overlaps command cursor");
+    put(dcb + 16, cursor);
+    put(new_slot - 1, uint8_t{0x81});
+    if (!clone() || services::guest_memcpy(engine->memory(), new_slot, destination, 512) != new_slot)
+        throw std::runtime_error("static descriptor clone rejected");
+    engine->read(new_page, checked);
+    engine->read(new_slot, actual);
+    engine->read(new_slot - 1, canary);
+    if (actual != block || checked != registers || canary.front() != 0x81)
+        throw std::runtime_error("static descriptor clone escaped its slot");
+
+    // Configuration and drawing must use the newly installed views.
+    if (!next.views(*engine, writer + 0x70, dcb, base, cursor, bias, owner,
+                    first, staged, DirectReturn::views))
+        throw std::runtime_error("static view upload rejected");
+    put(dcb + 24, destination);
+    if (next.views(*engine, writer + 0x70, dcb, base, cursor, bias, owner,
+                   first, staged, DirectReturn::views))
+        throw std::runtime_error("stale descriptor tail reused for view upload");
+    put(dcb + 24, new_slot);
+    constexpr auto config_sp = writer + 0x30, id = dcb + 0x80, dst = top - 0x3000;
+    put(id, 0x24au);
+    put(config_sp + 0x50, uint64_t{0x24a});
+    put(dst, uint64_t{0x24a});
+    auto configured = [&](bool draw) {
+        return next.config(*engine, config_sp, dcb, base, cursor, bias, owner,
+                           first, staged, id, dst, true, draw);
+    };
+    if (configured(false) || configured(true)) throw std::runtime_error("clone frame reused for config");
+    put(writer + 0xa0, bias + 0x1c887);
+    if (!configured(false) || configured(true)) throw std::runtime_error("static config return crossed");
+    put(writer + 0xa0, bias + 0x1c895);
+    if (configured(false) || !configured(true)) throw std::runtime_error("static draw return crossed");
+    for (auto address : {new_slot, new_slot + 31, first.source, dst, id, writer + 0xcc, dcb + 24}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        put(address, uint8_t(byte[0] ^ 1));
+        if (configured(true)) throw std::runtime_error("changed static successor accepted for draw");
+        engine->write(address, byte);
+    }
 }
 
 inline void test_direct_tail_copy() {
