@@ -44,6 +44,13 @@ int main() {
     reject(sample, "unsupported_sampler");
     sampler[0] = 0x92;
     image = {};
+    check(unbound_image(image, sampler));
+    for (auto& x : image) {
+        x = 1;
+        check(!unbound_image(image, sampler));
+        x = 0;
+    }
+    reject([&]{ unbound_image(image, {}); }, "unsupported_sampler");
     reject(sample, "null_image");
 
     std::array<Word, 16> regs{0x318,Word(base >> 8),0x390,0x12,0x31b,0,0x31c,0x8028,

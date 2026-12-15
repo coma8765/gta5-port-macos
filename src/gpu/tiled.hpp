@@ -32,11 +32,16 @@ inline TiledSurface rgba_tiles(Address base, Word width, Word height) {
 }
 
 // GFX10.1 T# with PERF_MOD=7, identity selectors and nearest clamp S#.
-// There is no evidence here for the value returned by a null descriptor.
-inline TiledSurface tiled_image(std::array<Word,8> image, std::array<Word,4> sampler) {
+// AMD RDNA 2 ISA §8.1, p.73. An all-zero resource is unbound and
+// returns (0,0,0,0). Missing SH words are never equivalent to zero.
+inline bool unbound_image(std::array<Word,8> image, std::array<Word,4> sampler) {
     if (sampler != std::array<Word,4>{0x92,0xfff000,0x05000000,0})
         throw Error{"unsupported_sampler", 0, 0, 0, "resource"};
-    if (image == std::array<Word,8>{}) throw Error{"null_image", 0, 0, 0, "resource"};
+    return image == std::array<Word,8>{};
+}
+
+inline TiledSurface tiled_image(std::array<Word,8> image, std::array<Word,4> sampler) {
+    if (unbound_image(image, sampler)) throw Error{"null_image", 0, 0, 0, "resource"};
     if ((image[1] & ~0xc00000ffu) != (56u << 20) || (image[2] & ~0x0fffcfffu) ||
         image[3] != 0x91b00fac || image[4] || image[5] != 0x700000 || image[6] || image[7])
         throw Error{"unsupported_tiled_image", 0, 0, 0, "resource"};
