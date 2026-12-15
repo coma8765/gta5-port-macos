@@ -7,7 +7,60 @@
 #include <bit>
 #include <stdexcept>
 
+inline void test_static_draw_sync() {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    constexpr uint64_t base = 0x400000, top = base + 0x400000;
+    constexpr uint64_t packet = base + 0x200, entry = top - 0x2d78;
+    constexpr uint64_t tail = top - 0x8600, source = top - 0x7400;
+    auto engine = cpu::unicorn();
+    engine->map(base, top - base, 6);
+    auto put = [&](uint64_t at, const auto& value) {
+        engine->write(at, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    StaticDrawSync frozen{packet, entry, tail};
+    frozen.views.fill(0x31);
+    put(packet, std::array<uint32_t, 3>{0xc0012d00, 6, 2});
+    put(entry, uint64_t{0x24a});
+    put(tail, frozen.views);
+    put(source, frozen.views);
+    auto valid = [&] { return frozen.intact(*engine, base, packet + 12); };
+    if (!valid()) throw std::runtime_error("static draw flush rejected");
+    for (auto address : {packet, packet + 4, packet + 8, entry, entry + 4,
+                         tail, tail + 31, source, source + 31}) {
+        std::array<uint8_t, 1> old{};
+        engine->read(address, old);
+        put(address, uint8_t(old[0] ^ 1));
+        if (valid()) throw std::runtime_error("changed static draw accepted");
+        put(address, old);
+    }
+    for (auto field : {&StaticDrawSync::packet, &StaticDrawSync::entry, &StaticDrawSync::tail}) {
+        ++(frozen.*field);
+        if (valid()) throw std::runtime_error("shifted static draw accepted");
+        --(frozen.*field);
+    }
+    // Neither a valid pair in the previous UC slot nor an older draw
+    // with the same opcode is sufficient for this transition.
+    put(entry - 8, uint64_t{0x24a});
+    frozen.entry -= 8;
+    if (valid()) throw std::runtime_error("earlier UC slot accepted");
+    frozen.entry += 8;
+    put(packet - 12, std::array<uint32_t, 3>{0xc0012d00, 6, 2});
+    frozen.packet -= 12;
+    if (valid()) throw std::runtime_error("earlier draw accepted");
+    frozen.packet += 12;
+    put(packet + 4, uint32_t{144});
+    if (valid()) throw std::runtime_error("viewport draw accepted as static");
+    put(packet + 4, uint32_t{6});
+    put(source + 32, uint8_t{1});
+    put(tail + 32, uint8_t{1});
+    if (!valid() || frozen.intact(*engine, base, packet + 16) ||
+        frozen.intact(*engine, UINT64_MAX - 4095, packet + 12))
+        throw std::runtime_error("wrong static draw bounds");
+}
+
 inline void test_agc_vertices() {
+    test_static_draw_sync();
     using namespace ps5;
     using namespace ps5::gpu;
     constexpr Address scratch = 0x80000, base = services::DirectMemory::base;

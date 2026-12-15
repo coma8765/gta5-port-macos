@@ -41,6 +41,30 @@ struct OuterDrawSync {
     }
 };
 
+// The descriptor below the relocated CX page and its clone source
+// above the page must stay identical while the guest flushes draw 19.
+struct StaticDrawSync {
+    uint64_t packet{}, entry{}, tail{};
+    std::array<uint8_t, 32> views{};
+
+    bool intact(cpu::Engine& engine, uint64_t base, uint64_t end) const {
+        if (!base || base > UINT64_MAX - 0x400000 || packet < base || packet % 4 ||
+            end < packet || end - packet != 12 || end > tail ||
+            tail != base + 0x400000 - 0x8600 || entry != base + 0x400000 - 0x2d78) return false;
+        std::array<uint8_t, 12> draw{};
+        std::array<uint8_t, 8> pair{};
+        decltype(views) current{};
+        auto& memory = engine.memory();
+        return memory.read(packet, draw) == cpu::CopyResult::ok &&
+               std::bit_cast<std::array<uint32_t, 3>>(draw) ==
+                   std::array<uint32_t, 3>{0xc0012d00, 6, 2} &&
+               memory.read(entry, pair) == cpu::CopyResult::ok &&
+               std::bit_cast<uint64_t>(pair) == 0x24a &&
+               memory.read(tail, current) == cpu::CopyResult::ok && current == views &&
+               memory.read(tail + 512 + 4096, current) == cpu::CopyResult::ok && current == views;
+    }
+};
+
 enum class DrawSource { initial, streamed, following, outer };
 
 inline uint64_t agc_draw_auto(cpu::Engine& engine, const cpu::Registers& args, uint64_t committed_cursor,
