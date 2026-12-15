@@ -67,4 +67,35 @@ inline void test_tail_copy() {
     put(dcb + 16, copy.rdi + 4);
     if (runtime::valid_tail_copy(*engine, copy, bias, dcb, base, copy.rdi + 4, staged))
         throw std::runtime_error("tail copy overlaps commands");
+
+    // The next primitive update starts from the streamed views. A
+    // still-valid original allocation must not be accepted in their place.
+    put(dcb + 16, base + 1024);
+    put(frame + 0xd0, bias + 0x2623d6);
+    copy.rsi = source - 512;
+    copy.rdi = source - 1024;
+    put(dcb + 24, copy.rdi);
+    auto streamed = staged;
+    streamed.front() ^= 1;
+    engine->write(copy.rsi, streamed);
+    auto following = [&] {
+        return runtime::valid_tail_copy(*engine, copy, bias, dcb, base, base + 1024, streamed, true);
+    };
+    if (!following() || valid()) throw std::runtime_error("streamed tail copy rejected");
+    for (auto address : {copy.rsi, copy.rsi + 31, frame + 0xd0, dcb + 16, dcb + 24}) {
+        std::array<uint8_t, 1> before{};
+        engine->read(address, before);
+        engine->write(address, std::array{uint8_t(before[0] ^ 1)});
+        if (following()) throw std::runtime_error("changed streamed block accepted");
+        engine->write(address, before);
+    }
+    if (services::guest_memcpy(engine->memory(), copy.rdi, copy.rsi, copy.rdx) != copy.rdi)
+        throw std::runtime_error("wrong streamed tail return");
+    engine->read(source, after);
+    if (after != block) throw std::runtime_error("original block modified by streamed copy");
+    std::copy(streamed.begin(), streamed.end(), block.begin());
+    for (auto address : {copy.rdi, copy.rsi}) {
+        engine->read(address, after);
+        if (after != block) throw std::runtime_error("wrong streamed tail contents");
+    }
 }

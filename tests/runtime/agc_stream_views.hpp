@@ -125,4 +125,56 @@ inline void test_stream_views() {
     put(id, 0);
     put(anchor + 0x50, 0);
     if (config(true)) throw std::runtime_error("empty stream configuration accepted");
+
+    // A later primitive update installs the same stream in the next
+    // block. The first copy site and its saved frame must not match.
+    auto next = site;
+    next.output -= 512;
+    r.rdi = next.output;
+    engine->write(r.rdi, installed);
+    put(dcb + 24, r.rdi);
+    put(sp + 0x30, bias + 0x1a242);
+    put(sp + 0x40, bias + 0x1c839);
+    put(sp + 0xa0, bias + 0x2623d6);
+    auto following = [&] {
+        return runtime::valid_stream_views(*engine, r, next, upload, dcb, base,
+                                           base + 128, bias, owner, installed, true);
+    };
+    if (!following() || valid()) throw std::runtime_error("following stream view rejected");
+    for (auto address : {sp + 0x40, sp + 0x48, sp + 0xa0, r.rdi, r.rdi + 31, dcb + 24}) {
+        std::array<uint8_t, 1> before{};
+        engine->read(address, before);
+        engine->write(address, std::array{uint8_t(before[0] ^ 1)});
+        if (following()) throw std::runtime_error("changed following view accepted");
+        engine->write(address, before);
+    }
+    put(sp + 0xa0, bias + 0x26236f);
+    if (following()) throw std::runtime_error("first caller reused for following view");
+
+    put(anchor + 0xe0, bias + 0x2623d6);
+    put(anchor + 0x70, bias + 0x1a25b);
+    put(anchor + 0x80, 24ull << 32);
+    put(anchor + 0x98, 24);
+    put(anchor + 0xc8, (4ull << 32) | 12);
+    put(id, 0x18a);
+    constexpr auto pair = (24ull << 32) | 0x18a;
+    put(anchor + 0x50, pair);
+    auto check_next = [&](bool copied, bool draw) {
+        return runtime::valid_stream_config(*engine, anchor, id, entry, copied, next, dcb, base,
+                                            base + 128, bias, owner, installed, draw, true);
+    };
+    if (!check_next(false, false) || check_next(true, false))
+        throw std::runtime_error("nonzero stream base rejected");
+    put(entry, pair);
+    if (!check_next(true, false)) throw std::runtime_error("stream base publication rejected");
+    put(anchor + 0x70, bias + 0x1a27a);
+    put(anchor + 0x50, 0);
+    if (!check_next(true, true)) throw std::runtime_error("stream base draw rejected");
+    for (auto address : {anchor + 0x98, anchor + 0xc8, anchor + 0xe0, entry + 4, next.output}) {
+        std::array<uint8_t, 1> before{};
+        engine->read(address, before);
+        engine->write(address, std::array{uint8_t(before[0] ^ 1)});
+        if (check_next(true, true)) throw std::runtime_error("changed stream range accepted");
+        engine->write(address, before);
+    }
 }

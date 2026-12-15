@@ -139,4 +139,16 @@ inline void test_draw_auto() {
     words[3] = 2;
     state[2] += 12;
     verify();
+
+    // The second stream draw starts after 24 records, and emits 12.
+    streamed.rsi = 12;
+    state[2] = committed = base + 4;
+    put(dcb, state);
+    reject(streamed, "unsupported_agc_auto_draw");
+    reject_stream(streamed, committed, "unsupported_agc_auto_draw");
+    if (runtime::agc_draw_auto(*engine, streamed, committed, runtime::DrawSource::following) != committed)
+        throw std::runtime_error("wrong following draw return");
+    words[2] = 12;
+    state[2] += 12;
+    verify();
 }
