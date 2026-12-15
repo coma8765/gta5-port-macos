@@ -302,6 +302,7 @@ inline void test_sampler_restore() {
     constexpr SamplerRestore site{sp, 0x200000, 0x210000};
     constexpr PostDrawContext lines{sp + 0x40, 0x220000, 0x230000, 0x28};
     std::map<uint64_t, uint64_t> saved{
+        {owner + 0xe50, lines.state},
         {owner + slot, target}, {sp + 0xa0, dcb}, {sp + 0xa8, target},
         {sp + 0xb8, target}, {sp + 0xc8, sp + 0xf8}, {sp + 0xe0, lines.state},
         {sp + 0xe8, target}, {sp + 0xf8, sp + 0x128}, {sp + 0x100, site.wrapper},
@@ -330,7 +331,8 @@ inline void test_sampler_restore() {
                         SamplerRestore{sp, site.wrapper + 8, site.resume}}) {
         if (valid(caller, lines)) throw std::runtime_error("crossed sampler caller");
     }
-    if (site.matches(sp, dcb, UINT64_MAX - slot, slot, target, lines, word) ||
+    if (site.matches(sp, dcb, UINT64_MAX - 0xe50, slot, target, lines, word) ||
+        site.matches(sp, dcb, UINT64_MAX - slot, slot, target, lines, word) ||
         site.matches(sp, dcb, owner, UINT64_MAX, target, lines, word) ||
         site.matches(sp, dcb, owner, slot, 0, lines, word))
         throw std::runtime_error("invalid sampler target accepted");
