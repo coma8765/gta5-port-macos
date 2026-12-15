@@ -1,0 +1,162 @@
+#pragma once
+#include "gpu/shader/interpolation.hpp"
+#include "gpu/submission.hpp"
+
+#include <bitset>
+
+namespace ps5::gpu {
+namespace fragment_resource {
+struct Binding {
+    Word lo, hi;
+    std::size_t offset;
+    Address entry() const { return (Address(hi & 255) << 40) | (Address(lo) << 8); }
+};
+
+// Observe the SH writes leading to the selected automatic draw. Opaque
+// packets stay opaque. This is not submission reduction or frame execution.
+inline Binding binding(const SubmissionCapture& capture, std::size_t draw_index) {
+    std::vector<Snapshot> memory;
+    for (const auto& resource : capture.resources)
+        memory.push_back({resource.address, resource.bytes});
+    const auto& words = capture.commands.words;
+    std::optional<Binding> current;
+    std::size_t index = 0;
+    for (const auto& p : inspect({words, memory})) {
+        if (p.opcode == 0x63) {
+            // capture_agc_shaders preserves one exact snapshot per SH list.
+            const auto it = std::ranges::find(memory, p.address, &Snapshot::address);
+            if (!p.address || it == memory.end() || it->data.size() > 4096 ||
+                it->data.size() != p.pairs.size() * sizeof(Word))
+                throw Error{"invalid_fragment_table", p.offset, p.address};
+            for (std::size_t i = 0; i < p.pairs.size(); i += 2) {
+                const auto reg = p.pairs[i];
+                if (reg == 9 || (reg == 8 && (i+2 >= p.pairs.size() || p.pairs[i+2] != 9)))
+                    throw Error{"invalid_fragment_binding", p.offset, p.address + i * sizeof(Word)};
+                if (reg != 8) continue;
+                current = Binding{p.pairs[i+1], p.pairs[i+3], p.offset};
+                i += 2;
+            }
+        } else if (p.opcode == 0x76) {
+            const auto first = p.payload[0];
+            if (first <= 9 && first + p.payload.size() - 1 > 8)
+                throw Error{"direct_fragment_binding", p.offset};
+        } else if (p.opcode == 0x2d) {
+            if (words[p.offset] != 0xc0012d00 || !p.payload[0] || p.payload[1] != 2)
+                throw Error{"unsupported_draw", p.offset};
+            if (index++ != draw_index) continue;
+            if (!current) throw Error{"missing_fragment_binding", p.offset};
+            return *current;
+        }
+    }
+    throw Error{"missing_draw", words.size()};
+}
+
+struct Allocation {
+    Address address;
+    Word size;
+};
+
+inline Address read(const Resource& r, std::size_t pos, unsigned bytes) {
+    Address value = 0;
+    for (unsigned i = 0; i < bytes; ++i) value |= Address(r.bytes[pos+i]) << (8*i);
+    return value;
+}
+
+// Mirror the pixel profiles and section layout of services::Shader without
+// linking a CPU engine. These pointers are already relocated guest addresses.
+inline std::optional<Allocation> match(const Resource& r, const Binding& program) {
+    constexpr Address limit = Address{1} << 48;
+    const auto size = r.bytes.size();
+    const bool embedded = size == 344;
+    if (!embedded && (size < 360 || size > 392 || size % 8)) return {};
+    auto word = [&](std::size_t pos) { return Word(read(r, pos, 4)); };
+    const auto code = read(r, 16, 8);
+    const auto length = word(68);
+    if (!r.address || r.address % 8 || r.address > limit - size ||
+        word(0) != 0x34333231 || word(4) != 0x18 || word(64) != size || r.bytes[90] != 1 ||
+        !code || code % 256 || !length || length % 16 || code > limit - length)
+        return {};
+    if (embedded) {
+        if (length < 160 || length > 1232) return {};
+    } else if (length > 65536 || (r.address & 0xffff) + size > 65536 ||
+               (code & 0xffff) + length > 65536 || (code >> 16) == (r.address >> 16)) {
+        return {};
+    }
+
+    // Empty sections can point one past the header. Nonempty sections
+    // must stay after the fixed fields and must never overlap each other.
+    std::bitset<392> used;
+    auto section = [&](std::size_t field, Address bytes, unsigned alignment) {
+        const auto pointer = read(r, field, 8);
+        if (!pointer && !bytes) return true;
+        if (pointer < r.address + 96 || pointer % alignment) return false;
+        const auto start = pointer - r.address;
+        if (start > size || bytes > size - start) return false;
+        for (auto i = start; i < start + bytes; ++i) {
+            if (used[i]) return false;
+            used.set(i);
+        }
+        return true;
+    };
+    const unsigned count = r.bytes[92];
+    if (count < 2 || !section(8, 56, 8) || !section(24, 8 * r.bytes[91], 4) ||
+        !section(32, 8 * count, 4) || !section(40, read(r, 88, 2), 4) ||
+        !section(48, 4ull * word(80), 4) || !section(56, 4 * read(r, 86, 2), 4))
+        return {};
+    const auto user = read(r, 8, 8) - r.address;
+    for (unsigned i = 0; i < 5; ++i)
+        if (!section(user + 8*i, 2 * read(r, user + 44 + 2*i, 2), 2)) return {};
+
+    // A relocated pixel header contains exactly one consecutive pair.
+    // Check all HI flag bits before extracting the address bits.
+    const auto sh = read(r, 32, 8) - r.address;
+    bool found = false;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto pos = sh + 8*i;
+        if (word(pos) == 9) return {};
+        if (word(pos) != 8) continue;
+        if (found || i+1 >= count || word(pos+8) != 9 ||
+            word(pos+4) != program.lo || word(pos+12) != program.hi) return {};
+        found = true;
+        ++i;
+    }
+    if (!found) return {};
+    return Allocation{code, length};
+}
+}
+
+// Extract only the checked fragment slice. This does not establish descriptor
+// bindings, vertex inputs, draw completion or presentation.
+inline WordBuffer resolve_interpolated_fragment(const SubmissionCapture& capture, std::size_t draw_index) {
+    validate_submission(capture);
+    if (!capture.vertex.words.empty() || !capture.fragment.words.empty())
+        throw Error{"unexpected_shader_fields", 0};
+    const auto program = fragment_resource::binding(capture, draw_index);
+    const auto entry = program.entry();
+    std::optional<fragment_resource::Allocation> allocation;
+    for (const auto& resource : capture.resources) {
+        auto candidate = fragment_resource::match(resource, program);
+        if (!candidate) continue;
+        if (allocation) throw Error{"ambiguous_fragment_header", program.offset, entry};
+        allocation = candidate;
+    }
+    if (!allocation) throw Error{"missing_fragment_header", program.offset, entry};
+
+    constexpr std::size_t words = 29, bytes = words * sizeof(Word);
+    const auto [base, size] = *allocation;
+    const auto it = std::ranges::find(capture.resources, base, &Resource::address);
+    if (it == capture.resources.end() || it->bytes.size() != size ||
+        entry < base || size < bytes || entry - base > size - bytes)
+        throw Error{"invalid_fragment_code", program.offset, base, size, "resource"};
+    WordBuffer result{entry, std::vector<Word>(words)};
+    for (std::size_t i = 0; i < words; ++i)
+        result.words[i] = Word(fragment_resource::read(*it, entry - base + i * sizeof(Word), sizeof(Word)));
+    try {
+        decode_interpolation(result.words);
+    } catch (Error& e) {
+        e.locate(0, 0, entry);
+        throw;
+    }
+    return result;
+}
+}
