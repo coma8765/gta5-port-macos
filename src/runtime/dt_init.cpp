@@ -757,7 +757,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
                     lookup != main.launch_calls.end() || !drawn_vertices || staged_vertices ||
                     !direct_memory.mapped(first->options, 65536) || args.rbp != args.rsp + 40 ||
-                    args.rsi != first->source || args.rdi != command_base + DirectTail::slot || args.rdx != 32 ||
+                    args.rsi != first->source || args.rdi != command_base + direct_tail.destination_slot() || args.rdx != 32 ||
                     stack_word(engine, args.rbp) != args.rsp + 72 ||
                     stack_word(engine, args.rbp + 8) != main.topology_bias + 0x1c87c ||
                     engine.memory().read(first->source, staged_vertices.emplace()) != cpu::CopyResult::ok ||
@@ -768,7 +768,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 next->rsp = args.rsp;
                 next->output = args.rdi;
                 next->callers = PlatformCall::Callers{args.rbp, args.rsp + 72, main.topology_bias + 0x1c87c,
-                                                      main.topology_bias + 0x26273c};
+                                                      main.topology_bias + (direct_tail.nested ? 0x261d9f : 0x26273c)};
             } else if (const auto& views = main.stream_views; views && views_cursor && ret == views->return_pc) {
                 next = *views;
                 if (following_primitive) {
@@ -1994,7 +1994,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                             installed_stream->output, installed_stream->options, *streamed_vertices, source, vertex_entry);
                     } else if (direct_tail.writer) {
                         vertex_capture.remember_direct(engine, direct_memory, command_base, packet,
-                            command_base + DirectTail::slot, main.vertex_copy->options, *staged_vertices, vertex_entry);
+                            command_base + direct_tail.destination_slot(), main.vertex_copy->options, *staged_vertices, vertex_entry);
                     } else {
                         vertex_capture.remember(engine, direct_memory, command_base, packet,
                             main.vertex_copy->output, main.vertex_copy->options, *staged_vertices);
@@ -2004,9 +2004,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             next_pass = direct_tail.writer ? nullptr : !streamed ? &main.post_pass :
                         following_primitive ? &main.third_draw_passes.front() : &main.stream_pass;
             context.drawn = config.drawn = shader_list.drawn = true;
-            if (direct_tail.writer) {
+            if (direct_tail.writer && !direct_tail.nested) {
                 direct_flush = true;
-                pixel_cursor = {vertex_cursor + 12, command_base + DirectTail::slot};
+                pixel_cursor = {vertex_cursor + 12, command_base + direct_tail.destination_slot()};
                 pixel_step = PixelStep::flush;
             }
             direct_tail = {};
