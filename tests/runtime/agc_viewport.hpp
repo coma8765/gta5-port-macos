@@ -60,6 +60,19 @@ inline void test_surface_frame() {
         return valid_surface_frame(sp, dcb, pass, site, word);
     };
     if (!valid(0, nested)) throw std::runtime_error("nested surface frame rejected");
+    // The direct restart reuses this stack and inner resume, with a
+    // different outer caller and two references to a different target.
+    auto direct = nested;
+    direct.parent_resume += 0x100;
+    direct.target += 0x200;
+    saved[sp + 0x130] = direct.parent_resume;
+    if (valid(0, direct) || valid(0, nested)) throw std::runtime_error("mixed target owners");
+    saved[sp + 0xf0] = direct.target;
+    if (valid(0, direct)) throw std::runtime_error("partial target switch");
+    saved[sp + 0x110] = direct.target;
+    if (!valid(0, direct) || valid(0, nested)) throw std::runtime_error("wrong direct target");
+    saved[sp + 0xf0] = saved[sp + 0x110] = nested.target;
+    saved[sp + 0x130] = nested.parent_resume;
     if (valid(old_return, nested) || valid(0, {}))
         throw std::runtime_error("unowned nested surface");
     for (auto& [address, value] : saved) {

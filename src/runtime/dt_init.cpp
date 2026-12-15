@@ -461,6 +461,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     SurfaceUpload pixel_surface{};
     enum class PixelStep { inactive, flush, upload, sampler, restore };
     auto pixel_step = PixelStep::inactive;
+    bool direct_flush{};
+    bool direct_restart{};
     uint64_t compute_parent{}, compute_cursor{};
     DirectTail direct_tail{};
     uint64_t direct_writer_sp{};
@@ -1011,13 +1013,20 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!surface_cursor.matches(engine, command_buffer, command_base, pixel_cursor.end, pixel_cursor.table))
                 return event;
             if (pixel_step == PixelStep::restore) {
-                pending_context = main.after_pixel(&main.next_state);
-                if (!pending_context) return event;
+                if (direct_flush) {
+                    if (call.service != Service::cx_indirect) return event;
+                    restart_end = pixel_cursor.end;
+                    direct_flush = false;
+                    direct_restart = true;
+                } else {
+                    pending_context = main.after_pixel(&main.next_state);
+                    if (!pending_context) return event;
+                }
                 pixel_step = PixelStep::inactive;
             } else if (pixel_step == PixelStep::upload) {
                 if (call.service != compute_next && call.service != Service::fill) return event;
             } else if (!pixel_order.accepts_profile(call,
-                           pixel_step == PixelStep::sampler ? 0x35fau : 0x1c8c4u,
+                           pixel_step == PixelStep::sampler ? (direct_flush ? 0x1a371u : 0x35fau) : 0x1c8c4u,
                            pixel_step == PixelStep::sampler)) return event;
         }
         if (direct_writer_sp) {
@@ -1029,6 +1038,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end,
                                       expected != Service::sh_direct, pixel_cursor.table)) return event;
         }
+        if (direct_restart && !context.drawn && (call.output != 16 ||
+            call.service != (context.pending ? Service::cx_add : Service::cx_copy))) return event;
         if (pending_context && (call.service != Service::cx_copy || call.output != 1 ||
             main.context_pairs.empty() || call.length != main.context_pairs.front().wrapper))
             return event;
@@ -1841,6 +1852,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     (!call.surface_sync || !main.direct_sampler(sampled_targets, args.rsp, command_buffer,
                         [&](uint64_t address) { return stack_word(engine, address); })))
                     throw std::runtime_error("invalid_direct_sampler");
+                if (direct_flush && pixel_step == PixelStep::sampler && !call.source &&
+                    !main.after_direct_sample(args.rsp, command_buffer,
+                        [&](uint64_t address) { return stack_word(engine, address); }))
+                    throw std::runtime_error("invalid_direct_sample");
                 return agc_acquire(engine, args, call.source ? acquire_label : 0, call.surface_sync);
             })) return event;
             if (pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
@@ -1936,6 +1951,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             next_pass = direct_tail.writer ? nullptr : !streamed ? &main.post_pass :
                         following_primitive ? &main.third_draw_passes.front() : &main.stream_pass;
             context.drawn = config.drawn = shader_list.drawn = true;
+            if (direct_tail.writer) {
+                direct_flush = true;
+                pixel_cursor = {vertex_cursor + 12, command_base + DirectTail::slot};
+                pixel_step = PixelStep::flush;
+            }
             direct_tail = {};
             restart_end = vertex_cursor + 12;
             vertex_entry = vertex_cursor = 0;
@@ -2211,7 +2231,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             const bool relocate = !frame_step && call.service == Service::cx_address;
             const bool split = !frame_step && (call.service == Service::cx_indirect || relocate) &&
                                surface_pass == &main.third_draw_passes.back();
-            if (split) {
+            if (direct_restart && restart) {
+                auto word = [&](uint64_t a) { return stack_word(engine, a); };
+                if (!update_active || next_pass || surface_pass || call.service != Service::cx_indirect ||
+                    !call.callers || call.output != command_buffer || !call.callers->matches(event.exit.state, word) ||
+                    call.rsp != main.direct_surface.sp || !context.drawn ||
+                    !valid_surface_frame(call.rsp, command_buffer, 0, main.direct_surface, word) ||
+                    !valid_viewport_source<16>(engine, main.surface_template, call.rsp + 72))
+                    throw std::runtime_error("invalid_direct_restart");
+            } else if (split) {
                 auto word = [&](uint64_t a) { return stack_word(engine, a); };
                 if (!update_active || next_pass || !call.callers || call.output != command_buffer ||
                     !call.callers->matches(event.exit.state, word) ||
@@ -2333,8 +2361,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                          !valid_command_buffer(engine, command_buffer, command_base, restart_end,
                                                false, context.table)))
                         throw std::runtime_error("changed_surface_allocation");
+                    if (direct_restart && (surface_pass || sp != main.direct_surface.sp || context.count ||
+                        context.packet + sizeof(indirect::Packet) != restart_end ||
+                        !valid_command_buffer(engine, command_buffer, command_base, restart_end,
+                                              false, command_base + DirectTail::slot)))
+                        throw std::runtime_error("invalid_direct_target");
                     if (!valid_surface_frame(sp, command_buffer, surface_pass ? surface_pass->surface_return : 0,
-                                             main.nested_surface, [&](uint64_t a) { return stack_word(engine, a); },
+                                             direct_restart ? main.direct_surface : main.nested_surface,
+                                             [&](uint64_t a) { return stack_word(engine, a); },
                                              active_context() ? main.nested_surface.storage : 0,
                                              surface_pass ? surface_pass->target : 0,
                                              surface_pass ? surface_pass->slot : 0) ||
@@ -2422,6 +2456,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     ? uc_pair.add(engine, args, call.source, stack_word(engine, call.source))
                     : (cx ? agc_cx_add : uc ? agc_uc_add : agc_sh_add)(engine, args);
                 count += pending;
+                if (direct_restart && call.service == Service::cx_add) direct_restart = false;
                 if (publication && !publication->commit(engine, table, count))
                     throw std::runtime_error("invalid_surface_commit");
                 pending = 0;

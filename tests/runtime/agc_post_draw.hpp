@@ -391,7 +391,39 @@ inline void test_sampler_restore() {
     if (valid(site, lines)) throw std::runtime_error("substituted sampler target accepted");
 }
 
+inline void test_direct_sample() {
+    using namespace ps5::runtime;
+    MainCall main{};
+    constexpr uint64_t sp = 0x100000, dcb = 0x300000, owner = 0x400000, target = 0x500000;
+    main.pixel_sampler = {sp, 0x123400, 0x161000, 0x31};
+    main.nested_surface.storage = owner;
+    main.next_state.target = target;
+    main.next_state.slot = 0x6e8;
+    main.direct_sample_return = 0x162000;
+    std::map<uint64_t, uint64_t> words{
+        {owner + main.next_state.slot, target}, {sp + 0xa0, dcb}, {sp + 0xa8, target},
+        {sp + 0xb8, target}, {sp + 0xc8, sp + 0xf8}, {sp + 0xe8, target},
+        {sp + 0xf8, sp + 0x128}, {sp + 0x100, main.pixel_sampler.wrapper},
+        {sp + 0x110, target}, {sp + 0x128, sp + 0x198},
+        {sp + 0x130, main.direct_sample_return}, {sp + 0x178, owner}};
+    auto word = [&](uint64_t address) {
+        return words.contains(address) ? words.at(address) : uint64_t{};
+    };
+    auto valid = [&] { return main.after_direct_sample(sp, dcb, word); };
+    if (!valid() || main.after_direct_sample(sp + 8, dcb, word) ||
+        main.after_direct_sample(sp, dcb + 8, word))
+        throw std::runtime_error("wrong direct sampler frame");
+    for (auto& [address, value] : words) {
+        value ^= 8;
+        if (valid()) throw std::runtime_error("changed direct sampler link");
+        value ^= 8;
+    }
+    main.direct_sample_return = words[sp + 0x130] = main.pixel_sampler.resume;
+    if (valid()) throw std::runtime_error("prior sampler resume accepted");
+}
+
 inline void test_pixel_successors() {
+    test_direct_sample();
     using namespace ps5::runtime;
     MainCall main{};
     PixelSyncOrder order;
