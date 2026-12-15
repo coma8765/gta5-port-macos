@@ -119,7 +119,68 @@ inline void test_clear_config() {
     if (config.verify(*engine, dst, true)) throw std::runtime_error("changed writer data accepted");
 }
 
+inline void test_static_restart() {
+    using namespace ps5::runtime;
+    constexpr uint64_t sp = 0x100008, bias = 0x800000, owner = 0x200000;
+    constexpr uint64_t dcb = bias + 0x2d74368;
+    MainCall main{};
+    main.topology_bias = bias;
+    main.post_clear_surface = {sp, bias + 0x261d85, bias + 0x262ac2, bias + 0x2d76134, owner};
+    main.after_static = main.post_clear_surface;
+    auto& next = main.after_static;
+    next.parent_resume = bias + 0x262b4e;
+    std::map<uint64_t, uint64_t> saved{
+        {owner + 0x6d8, next.target},
+        {sp + 0xd8, sp + 0xf8},
+        {sp + 0xe8, dcb},
+        {sp + 0xf0, next.target},
+        {sp + 0xf8, sp + 0x128},
+        {sp + 0x100, next.resume},
+        {sp + 0x108, (0x1full << 32) | uint32_t(sp + 0x128)},
+        {sp + 0x110, next.target},
+        {sp + 0x118, owner},
+        {sp + 0x128, sp + 0x198},
+        {sp + 0x130, next.parent_resume},
+        {sp + 0x178, owner},
+        {sp + 0x180, owner},
+        {sp + 0x198, sp + 0x218},
+        {sp + 0x1a0, bias + 0x263b32}};
+    auto word = [&](uint64_t address) { return saved.at(address); };
+    auto matches = [&] { return main.static_restart(sp, dcb, word); };
+    if (!matches()) throw std::runtime_error("post-draw target rejected");
+    for (auto& [address, value] : saved) {
+        const auto mask = address == sp + 0x108 ? 1ull << 32 : 1ull;
+        value ^= mask;
+        if (matches()) throw std::runtime_error("changed post-draw frame accepted");
+        const bool retired = address == sp + 0xd8 || address == sp + 0xe8 || address == sp + 0xf0;
+        if (main.static_restart(sp, dcb, word, true) != retired)
+            throw std::runtime_error("wrong owner during post-draw synchronization");
+        value ^= mask;
+    }
+    for (auto field : {&NestedSurface::sp, &NestedSurface::storage, &NestedSurface::target,
+                       &NestedSurface::resume, &NestedSurface::parent_resume}) {
+        for (auto profile : {&main.post_clear_surface, &next}) {
+            ++(profile->*field);
+            if (matches()) throw std::runtime_error("changed restart owner accepted");
+            --(profile->*field);
+        }
+    }
+    saved[sp + 0x130] = next.parent_resume = main.post_clear_surface.parent_resume;
+    if (matches()) throw std::runtime_error("previous target return accepted");
+    saved[sp + 0x130] = next.parent_resume = bias + 0x262b4e;
+    main.topology_bias = UINT64_MAX;
+    if (matches()) throw std::runtime_error("overflowing post-draw image accepted");
+    main.topology_bias = bias;
+    saved[sp + 0x108] = 0x1dull << 32;
+    if (matches()) throw std::runtime_error("previous selector accepted");
+    saved[sp + 0x108] = 0x1full << 32;
+    if (!matches() || main.static_restart(sp + 8, dcb, word) ||
+        main.static_restart(sp, dcb + 8, word) || main.static_restart(UINT64_MAX - 8, dcb, word))
+        throw std::runtime_error("wrong post-draw restart bounds");
+}
+
 inline void test_post_clear_context() {
+    test_static_restart();
     test_clear_config();
     test_clear_pair_publication();
     using namespace ps5::runtime;

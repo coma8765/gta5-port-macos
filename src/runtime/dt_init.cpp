@@ -1286,6 +1286,23 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
              !clear_config.accepts(call, main.nested_prim.front().rsp, config.pending))) return event;
         if (interpolants.end && call.service != (direct_packet ? Service::payload : Service::pixel_direct))
             return event;
+        if (restarting == &main.after_static) {
+            // Only the 34 remaining pairs on the current CX page are
+            // available after the 210-pair draw. SH and UC stay frozen.
+            const auto page = command_base + 4 * 1024 * 1024 - 0x5800;
+            const bool syncing = restarted_target.published.has_value();
+            if (!shader_list.drawn || !config.drawn || shader_list.pending || config.pending ||
+                pixel_cursor.table != page - (gpu::outer_stream_limit + 3) * 512 ||
+                (context.drawn ? (context.table != page + 268 * 8 || context.capacity != 244 ||
+                                  context.count != 210 || pixel_cursor.end != restart_end) :
+                                 (context.table != page + 478 * 8 || context.capacity != 34 ||
+                                  context.count != (syncing ? 16u : 0u) ||
+                                  restart_end != pixel_cursor.end + sizeof(indirect::Packet))) ||
+                nested_target != &main.post_clear_surface ||
+                !main.static_restart(syncing ? restarting->sp : call.rsp, command_buffer,
+                                     [&](uint64_t a) { return stack_word(engine, a); }, syncing))
+                return event;
+        }
         if (restarting == &main.sampled_surface &&
             !main.sampled_owner(nested_target == restarting ? &main.direct_surface : nested_target, [&](uint64_t a) { return stack_word(engine, a); })) return event;
         if (restarted_target.published) {
@@ -2348,6 +2365,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (final_tile(tile) && !prior_primitive.pin(engine, previous_primitive + 8)) return event;
                 draw_sync = {vertex_cursor, vertex_entry, pixel_cursor.table, tile};
                 target_site = main.outer_sync.begin();
+            } else if (direct_tail.post_clear()) {
+                if (nested_target != &main.post_clear_surface || restarting || restarted_target.published ||
+                    tile != gpu::outer_stream_limit || context.capacity != 244 || context.count != 210 ||
+                    shader_list.count != 18 || config.count != 8) return event;
+                pixel_cursor = {vertex_cursor + 12, command_base + direct_tail.destination_slot()};
+                restarting = &main.after_static;
             } else if (direct_tail.nested) {
                 if (!prior_primitive.pin(engine, previous_primitive + 8) ||
                     !sample_copy.pin(engine, command_base, vertex_cursor)) return event;
