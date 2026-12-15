@@ -548,6 +548,80 @@ inline void test_agc_vertices() {
     engine->write(third_data, std::array{uint8_t(outer_records.front() ^ 1)});
     reject(nine, third_slot);
     engine->write(third_data, outer_records);
+    // Finish all eleven tiles, then return to the original six vertices.
+    // The final UC pair resets the stream base. Only the descriptor is new.
+    auto emit_base = [&](Address installed, Address address, Word first_vertex) {
+        engine->write(scratch + 24, std::bit_cast<std::array<uint8_t, 8>>(installed));
+        engine->write(address, std::bit_cast<std::array<uint8_t, 8>>(
+            std::array<Word, 2>{0x24a, first_vertex}));
+        return runtime::append_agc_packet(*engine, scratch,
+            std::array{0xc0036400u, Word(address), Word(address >> 32), 0x80000000u, 1u});
+    };
+    for (Word tile = 3; tile < 11; ++tile) {
+        const auto installed = outer_tail - tile * 512;
+        const auto address = outer_entry + tile * 8;
+        const auto first_vertex = 1104 + 144 * tile;
+        engine->write(installed, views);
+        engine->write(stream + first_vertex * 32, second_records);
+        const auto uc_packet = emit_base(installed, address, first_vertex);
+        args.rsi = 144;
+        const auto tile_draw = runtime::agc_draw_auto(*engine, args, uc_packet + 20, runtime::DrawSource::outer);
+        pending.remember_stream(*engine, direct, base, tile_draw, installed, stream, views,
+                                runtime::DrawSource::outer, address);
+    }
+    const auto after_tiles = pending;
+    constexpr Address static_tail = top - 0x7400, static_entry = outer_entry + 11 * 8;
+    static_assert(static_tail == outer_tail - 11 * 512);
+    engine->write(static_tail, typed);
+    const auto final_list = emit_base(static_tail, static_entry, 0);
+    args.rsi = 6;
+    const auto static_draw = runtime::agc_draw_auto(*engine, args, final_list + 20);
+    SubmissionCapture eighteen{Origin::live, 1, 1, 0x2000};
+    eighteen.commands = {base, std::vector<Word>((static_draw + 12 - base) / 4)};
+    engine->read(base, {reinterpret_cast<uint8_t*>(eighteen.commands.words.data()), static_draw + 12 - base});
+    runtime::capture_agc_resources(*engine, shaders, eighteen, static_tail, top);
+    auto bind_static = [&](Address installed, Address address) {
+        pending.remember_direct(*engine, direct, base, static_draw, installed, vertices, typed, address);
+    };
+    reject(eighteen, static_tail);
+    bind_static(static_tail, static_entry);
+    auto returned = eighteen;
+    if (!pending.append(*engine, direct, returned, static_tail, top) ||
+        returned.resources.size() != nine_result.resources.size() + 8 * 3 + 2 ||
+        returned.resources.back().address != static_tail ||
+        decode_submission(encode_submission(returned)) != returned)
+        throw std::runtime_error("post-tile static capture");
+    std::vector<Snapshot> replay;
+    for (const auto& resource : returned.resources) replay.push_back({resource.address, resource.bytes});
+    if (resolve_vertex_views(static_tail, replay).attributes() != packed)
+        throw std::runtime_error("static vertex attributes changed after tiles");
+    reject(eighteen, static_tail + 4);
+    for (auto address : {static_tail + 31, static_entry + 4, vertices + 191, outer_tail - 10 * 512}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        engine->write(address, std::array{uint8_t(byte[0] ^ 1)});
+        reject(eighteen, static_tail);
+        engine->write(address, byte);
+    }
+    changed = eighteen;
+    changed.commands.words[changed.commands.words.size() - 2] = 144;
+    reject(changed, static_tail);
+    changed = eighteen;
+    changed.resources.back().bytes[4] = 1;
+    reject(changed, static_tail);
+    bind_static(static_tail, static_entry);
+    reject(eighteen, static_tail);
+    pending = after_tiles;
+    bind_static(static_tail + 512, static_entry);
+    reject(eighteen, static_tail);
+    pending = after_tiles;
+    bind_static(static_tail, static_entry - 8);
+    reject(eighteen, static_tail);
+    pending = after_tiles;
+    engine->write(vertices, std::array{uint8_t(records.front() ^ 1)});
+    bind_static(static_tail, static_entry);
+    engine->write(vertices, records);
+    reject(eighteen, static_tail);
     pending = after_eighth;
     reject(seven, second_slot);
     reject(eight, outer_tail);

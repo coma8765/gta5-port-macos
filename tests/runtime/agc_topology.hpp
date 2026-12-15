@@ -756,6 +756,17 @@ inline void test_agc_topology() {
     if (clear_target() || clear_writer() || clear_copy())
         throw std::runtime_error("configuration return accepted during post-clear clone");
 
+    for (auto stage : {runtime::DirectReturn::config, runtime::DirectReturn::draw}) {
+        store(writer + 0xa0, bias + uint64_t(stage));
+        auto valid_stage = [&] {
+            return runtime::valid_target_topology(*engine, sp, dcb, bias, cleared, 0x1d, stage);
+        };
+        if (!valid_stage() || clear_copy() || clear_target() || clear_writer())
+            throw std::runtime_error("wrong post-clear descriptor stage");
+        check_target(valid_stage);
+    }
+    store(writer + 0xa0, bias + 0x1c887);
+
     // The viewport writer takes the short path back to the update.
     // A nested frame cannot authorize it, even with a valid packet pair.
     auto outer_frame = [&] {
