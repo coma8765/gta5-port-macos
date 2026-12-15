@@ -2285,7 +2285,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 if (pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler) {
                     if (static_dispatch.packet && pixel_step == PixelStep::sampler) {
-                        if (!static_dispatch.sampler) {
+                        if (static_dispatch.sampler < 2) {
                             if (!static_dispatch.next_sampler(sync_end)) return event;
                             pixel_cursor.end = sync_end;
                             break;
