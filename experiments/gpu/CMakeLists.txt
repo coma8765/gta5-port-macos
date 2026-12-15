@@ -259,3 +259,13 @@ if(APPLE)
         set_tests_properties(gpu.fill.metal PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     endif()
 endif()
+
+if(APPLE)
+    add_executable(gpu_draw_audit draw_audit.cpp)
+    target_link_libraries(gpu_draw_audit PRIVATE gpu_fill_renderer)
+    if(BUILD_TESTING)
+        add_test(NAME gpu.draw.audit COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/gpu/draw_audit.py" "$<TARGET_FILE:gpu_draw_audit>")
+        set_tests_properties(gpu.draw.audit PROPERTIES TIMEOUT 30)
+    endif()
+endif()
