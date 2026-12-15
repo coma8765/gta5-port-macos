@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -110,6 +111,27 @@ int modulation_clamp() {
     // In range, 32.5 + 8*sin(9*pi/128) lies in column 34.
     if (int rc = sample(middle, 0.5625f, 34, 4)) return rc;
 
+    // Frequency alone exceeds the angle budget, but the active vertices
+    // only reach 500 radians. 32.5 + 8*sin(500) lies in column 28.
+    draw.modulation = {0.125f, 2000, 0};
+    if (int rc = sample(middle, 0.25f, 28, 2)) return rc;
+    if (int rc = sample(middle, -0.25f, 36, 0)) return rc;
+    if (int rc = sample(middle, 0, 32, 0)) return rc;
+
+    // The top edge has V=1/8 and the bottom edge V=1/4. All row
+    // centers stay in texture row one, with distinct wave displacements.
+    coordinates(middle, 0.125f);
+    const float bottom = 0.25f * height;
+    for (unsigned index : {2u, 4u, 5u})
+        std::memcpy(vertices.data() + index * PrimitiveProgram::record_bytes + 12,
+                    &bottom, sizeof(bottom));
+    if (int rc = run()) return rc;
+    for (Word y = 0; y < height; ++y) {
+        const auto v = (1 + (y + 0.5) / height) / 8;
+        const auto column = Word(32.5 + 8 * std::sin(2000 * v));
+        for (Word x = 0; x < width; ++x) pixel(x, y, column, 1);
+    }
+
     // Interpolate across both U edges. Clamping the vertex values first
     // would stretch the middle third to the full width of the target.
     vertices = rectangle({255,255,255,255});
@@ -126,9 +148,7 @@ int modulation_clamp() {
             pixel(x, y, std::clamp(3*int(x) + 1 - int(width), 0, int(width)-1), y);
 
     const auto before = out;
-    auto reject = [&](float u, float v, std::array<float, 3> parameters, std::string_view reason) {
-        coordinates(u, v);
-        draw.modulation = parameters;
+    auto reject_current = [&](std::string_view reason) {
         try {
             run();
         } catch (const Error& e) {
@@ -136,6 +156,11 @@ int modulation_clamp() {
             return;
         }
         throw std::runtime_error("accepted unsafe modulation input");
+    };
+    auto reject = [&](float u, float v, std::array<float, 3> parameters, std::string_view reason) {
+        coordinates(u, v);
+        draw.modulation = parameters;
+        reject_current(reason);
     };
     using F = std::numeric_limits<float>;
     reject(-16.01f, 0, {1,1,0}, "invalid_modulation_uv");
@@ -147,7 +172,20 @@ int modulation_clamp() {
     reject(1, 12, {1,100,500}, "invalid_modulation_parameters");
     reject(1, 16, {1,F::max(),0}, "invalid_modulation_parameters");
     reject(1, 0, {1,F::infinity(),0}, "invalid_modulation_parameters");
+    reject(1, 0, {1,F::quiet_NaN(),0}, "invalid_modulation_parameters");
+    reject(1, 0, {1,0,F::infinity()}, "invalid_modulation_parameters");
     reject(1, 1, {1,1,F::quiet_NaN()}, "invalid_modulation_parameters");
+    // The final vertex alone exceeds the angle budget. A negative
+    // frequency and negative V still contribute their full magnitude.
+    coordinates(middle, 0.25f);
+    const float extreme = -0.875f * height;
+    std::memcpy(vertices.data() + 5 * PrimitiveProgram::record_bytes + 12,
+                &extreme, sizeof(extreme));
+    draw.modulation = {0.125f, -2000, 0};
+    reject_current("invalid_modulation_parameters");
+    // PARAM0 comes from color.xy. The UV field cannot narrow that range.
+    draw.route = PrimitiveRoute::modulation_param0;
+    reject(middle, 0, {0.125f,2000,0}, "invalid_modulation_parameters");
     check(renderer.translations() == 1 && renderer.pipelines() == 1, "UVs changed the pipeline key");
     return 0;
 }

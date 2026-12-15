@@ -60,7 +60,7 @@ void validate_draw(const BatchDraw& d, const BatchImage& target, size_t i) {
     // Position W is one. Interpolation stays within the vertex extrema.
     // PARAM0 supplies UNORM color.xy, while PARAM1 may exceed either edge.
     constexpr double uv_limit = 16;
-    double max_v = 1;
+    double max_v = d.route == PrimitiveRoute::modulation_param1 ? 0.0 : 1.0;
     for (size_t pos = 0; pos < d.vertices.size(); pos += PrimitiveProgram::record_bytes) {
         float input[4];
         std::memcpy(input, d.vertices.data() + pos, sizeof(input));
@@ -76,6 +76,8 @@ void validate_draw(const BatchDraw& d, const BatchImage& target, size_t i) {
     }
     if (d.route != PrimitiveRoute::interpolated) {
         const auto [a, f, p] = d.modulation;
+        if (!std::isfinite(f) || !std::isfinite(p))
+            throw Error{"invalid_modulation_parameters", i};
         // Leave exponent headroom for both 2*A and (u + 2*A - 1)/(2*A).
         // Bound the full angle before range reduction, including V outside
         // [0,1]. Double arithmetic prevents overflow in the check itself.
