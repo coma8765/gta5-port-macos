@@ -2,6 +2,7 @@
 #include "metal_blend.hpp"
 #include "parallel.hpp"
 #include "gpu/shader/alpha_composite_msl.hpp"
+#include "gpu/shader/color_program_msl.hpp"
 #include "gpu/shader/filter_msl.hpp"
 #include "gpu/shader/masked_msl.hpp"
 #include "gpu/shader/procedural_msl.hpp"
@@ -17,6 +18,7 @@
 #include <numbers>
 #include <set>
 #include <stdexcept>
+#include <variant>
 
 using namespace ps5::gpu;
 
@@ -46,12 +48,22 @@ bool is_filter(BatchFragment profile) {
     return profile == BatchFragment::horizontal_filter || profile == BatchFragment::vertical_filter;
 }
 
-std::string translate(const Key& key, std::shared_ptr<const ProceduralProgram>& procedural) {
+bool uses_graph(BatchFragment profile) {
+    return profile == BatchFragment::procedural || profile == BatchFragment::color;
+}
+
+using Graph = std::variant<ProceduralProgram, ColorProgram>;
+
+std::string translate(const Key& key, std::shared_ptr<const Graph>& graph) {
     const auto vertex = decode_primitive(key.vertex);
     const auto stage = emit_primitive(vertex, key.route);
     if (key.profile == BatchFragment::procedural) {
-        procedural = std::make_shared<const ProceduralProgram>(decode_procedural(key.fragment));
-        return emit_procedural(*procedural) + stage;
+        graph = std::make_shared<const Graph>(decode_procedural(key.fragment));
+        return emit_procedural(std::get<ProceduralProgram>(*graph)) + stage;
+    }
+    if (key.profile == BatchFragment::color) {
+        graph = std::make_shared<const Graph>(decode_color_program(key.fragment));
+        return emit_color_program(std::get<ColorProgram>(*graph)) + stage;
     }
     if (is_filter(key.profile)) {
         const auto axis = key.profile == BatchFragment::horizontal_filter
@@ -109,6 +121,9 @@ bool valid_fragment_size(BatchFragment profile, PrimitiveRoute route, size_t cou
         // exact span boundary before the program can enter the cache.
         if (route == PrimitiveRoute::modulation_param1) return count && count <= max_procedural_words;
         break;
+    case BatchFragment::color:
+        if (route == PrimitiveRoute::modulation_param1) return count && count <= max_color_words;
+        break;
     case BatchFragment::alpha_composite:
         if (route == PrimitiveRoute::modulation_param1) return count == alpha_composite_words;
         break;
@@ -144,7 +159,7 @@ std::array<float,2> validate_draw(const BatchDraw& d, BatchFragment profile,
                 const auto magnitude = std::abs(double(input[j+2])) / d.texture_dimensions[j];
                 if (magnitude > uv_limit)
                     throw Error{profile == BatchFragment::modulated ? "invalid_modulation_uv" : "invalid_batch_uv", i};
-                if (profile == BatchFragment::procedural) {
+                if (uses_graph(profile)) {
                     // Mirror the vertex stage's reciprocal then multiply.
                     const float uv = input[j+2] * (1.0f / float(d.texture_dimensions[j]));
                     max_abs_uv[j] = std::max(max_abs_uv[j], std::abs(uv));
@@ -281,7 +296,7 @@ struct BatchRenderer::Resources {
     FillRenderer fills;
     struct Variant {
         id<MTLLibrary> library;
-        std::shared_ptr<const ProceduralProgram> procedural;
+        std::shared_ptr<const Graph> graph;
         id<MTLRenderPipelineState> pipelines[attachment_count]{};
     };
     std::map<Key, Variant> shaders;
@@ -355,7 +370,7 @@ struct BatchRenderer::Resources {
         metal::parallel_jobs(programs.size(), [&](size_t i) {
             auto& job = programs[i];
             try {
-                job.source = translate(plan.keys[job.draw], job.pending->variant.procedural);
+                job.source = translate(plan.keys[job.draw], job.pending->variant.graph);
             } catch (Error& error) {
                 error.draw_index = job.draw;
                 throw;
@@ -365,11 +380,17 @@ struct BatchRenderer::Resources {
         // every use against the immutable graph, including warm pipelines.
         for (size_t i = 0; i < draws.size(); ++i) {
             const auto& key = plan.keys[i];
-            if (key.profile != BatchFragment::procedural) continue;
+            if (!uses_graph(key.profile)) continue;
             const auto it = staged.find(key);
             const auto& variant = it == staged.end() ? shaders.at(key) : it->second.variant;
             try {
-                variant.procedural->validate_inputs(draws[i].modulation, plan.max_abs_uv[i]);
+                const auto& draw = draws[i];
+                if (key.profile == BatchFragment::color)
+                    std::get<ColorProgram>(*variant.graph).validate_inputs(
+                        draw.modulation, draw.color, plan.max_abs_uv[i]);
+                else
+                    std::get<ProceduralProgram>(*variant.graph).validate_inputs(
+                        draw.modulation, plan.max_abs_uv[i]);
             } catch (Error& error) {
                 error.draw_index = i;
                 throw;
@@ -510,9 +531,11 @@ struct BatchRenderer::Resources {
             [encoder setFragmentTexture:textures.at(d.extra_sources[1]) atIndex:2];
         } else if (is_filter(key.profile)) {
             [encoder setFragmentBytes:&d.filter_step length:sizeof(float) atIndex:0];
-        } else if (key.profile == BatchFragment::modulated || key.profile == BatchFragment::procedural) {
+        } else if (key.profile == BatchFragment::modulated || uses_graph(key.profile)) {
             [encoder setFragmentBytes:d.modulation.data() length:2*sizeof(float) atIndex:0];
             [encoder setFragmentBytes:&d.modulation[2] length:sizeof(float) atIndex:1];
+            if (key.profile == BatchFragment::color)
+                [encoder setFragmentBytes:d.color.data() length:4*sizeof(float) atIndex:2];
         }
         const auto primitive = r.topology == PrimitiveTopology::line_list
             ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle;
