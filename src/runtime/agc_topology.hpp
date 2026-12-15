@@ -6,6 +6,21 @@
 #include <bit>
 
 namespace ps5::runtime {
+// The clear leaves the render target installed while the guest selects
+// triangle state. Recheck both slots against the pinned profile.
+inline bool valid_post_clear_selection(cpu::Engine& engine, uint64_t bias, const NestedSurface& surface) {
+    if (bias > UINT64_MAX - 0x2d772f0 || !surface.storage ||
+        surface.storage > UINT64_MAX - 0xcf7 || surface.resume != bias + 0x261d85 ||
+        surface.parent_resume != bias + 0x262ac2 || surface.target != bias + 0x2d76134)
+        return false;
+    auto matches = [&](uint64_t offset, auto value) {
+        std::array<uint8_t, sizeof(value)> bytes{};
+        return engine.memory().read(surface.storage + offset, bytes) == cpu::CopyResult::ok &&
+               std::bit_cast<decltype(value)>(bytes) == value;
+    };
+    return matches(0x6d8, surface.target) && matches(0xce8, 0u) && matches(0xcf0, bias + 0x2d772f0);
+}
+
 // Use the UC copy's stack pointer as the common anchor. The inner frames
 // change during interpolation and primitive setup, but these callers remain.
 inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t bias,
@@ -27,7 +42,17 @@ inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint6
     if (!frame(0x1a8, 0x1d8, lines ? 0x1c826 : 0x1c839) || !frame(0x1d8, 0x208, 0x26165a)) return false;
     if (nested) {
         uint64_t target{}, selected{};
-        if (nested->selector != 0x25 && nested->selector != 0x17 && nested->selector != 0x18) return false;
+        if (nested->selector == 0x1d) {
+            uint32_t index{};
+            uint64_t saved{}, owner_a{}, owner_b{};
+            if (!valid_post_clear_selection(engine, bias, *surface) ||
+                nested->state != bias + 0x2d772f0 || nested->resume != bias + 0x261d95 ||
+                sp > UINT64_MAX - 0x328 || !frame(0x2a8, 0x328, 0x263b32) ||
+                !read(sp + 0x1c0, saved) || saved != nested->state ||
+                !read(sp + 0x21c, index) || index != nested->selector ||
+                !read(sp + 0x288, owner_a) || owner_a != surface->storage ||
+                !read(sp + 0x290, owner_b) || owner_b != surface->storage) return false;
+        } else if (nested->selector != 0x25 && nested->selector != 0x17 && nested->selector != 0x18) return false;
         const uint64_t slot = 0x950 + nested->selector * 32;
         if (!surface || nested->sp != sp + 0x120 || surface->sp != sp + 0x110 ||
             !nested->state || !nested->resume || !surface->parent_resume ||

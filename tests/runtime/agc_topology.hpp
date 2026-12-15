@@ -449,6 +449,81 @@ inline void test_agc_topology() {
     store(sp + 0x240, surface.parent_resume);
     if (!inner()) throw std::runtime_error("earlier nested topology not restored");
 
+    // After the clear the same helper returns through a different caller.
+    // Both live slots must still identify this state and its render target.
+    auto cleared = surface;
+    cleared.parent_resume = bias + 0x262ac2;
+    cleared.target = bias + 0x2d76134;
+    auto clear_state = nested;
+    clear_state.selector = 0x1d;
+    clear_state.state = bias + 0x2d772f0;
+    auto clear_topology = [&] {
+        return runtime::valid_topology(*engine, sp, dcb, bias, &clear_state, &cleared);
+    };
+    store(state + 0x6d8, cleared.target);
+    store(state + 0xce8, 0u);
+    store(state + 0xcf0, clear_state.state);
+    if (clear_topology()) throw std::runtime_error("post-clear topology reused initial frame");
+    store(sp + 0x1c0, clear_state.state);
+    store(sp + 0x1f4, clear_state.selector);
+    store(sp + 0x21c, clear_state.selector);
+    store(sp + 0x288, state);
+    store(sp + 0x290, state);
+    store(sp + 0x2a8, sp + 0x328);
+    store(sp + 0x2b0, bias + 0x263b32);
+    store(sp + 0x220, cleared.target);
+    store(sp + 0x240, cleared.parent_resume);
+    if (!clear_topology() || inner()) throw std::runtime_error("post-clear topology rejected");
+    auto reject_change = [&](auto check, std::initializer_list<uint64_t> addresses) {
+        for (auto address : addresses) {
+            std::array<uint8_t, 1> before{};
+            engine->read(address, before);
+            store(address, uint8_t(before[0] ^ 1));
+            if (check()) throw std::runtime_error("changed post-clear caller or selection accepted");
+            engine->write(address, before);
+        }
+        if (!check()) throw std::runtime_error("restored post-clear frame rejected");
+    };
+    reject_change(clear_topology, {sp + 0x1a8, sp + 0x1b0, sp + 0x1c8, sp + 0x1d4,
+        sp + 0x1d8, sp + 0x1e0, sp + 0x1f4, sp + 0x1f8, sp + 0x208, sp + 0x210,
+        sp + 0x220, sp + 0x228, sp + 0x238, sp + 0x240, state + 0x6d8, state + 0xce8,
+        sp + 0x1c0, sp + 0x21c, sp + 0x288, sp + 0x290, sp + 0x2a8, sp + 0x2b0,
+        state + 0xcf0, dcb + 0x41c});
+    clear_state.state = nested.state;
+    store(sp + 0x1c0, nested.state);
+    store(state + 0xcf0, nested.state);
+    if (clear_topology()) throw std::runtime_error("substituted post-clear state accepted");
+    clear_state.state = bias + 0x2d772f0;
+    store(sp + 0x1c0, clear_state.state);
+    store(state + 0xcf0, clear_state.state);
+    clear_state.resume += 8;
+    store(sp + 0x210, clear_state.resume);
+    if (clear_topology()) throw std::runtime_error("unrelated nested return accepted");
+    clear_state.resume -= 8;
+    store(sp + 0x210, clear_state.resume);
+
+    // Matching stack and profile substitutions must not turn the previous
+    // surface into the post-clear target or redirect the update return.
+    cleared.target = surface.target;
+    store(state + 0x6d8, cleared.target);
+    store(sp + 0x220, cleared.target);
+    if (clear_topology()) throw std::runtime_error("unrelated post-clear target accepted");
+    cleared.target = bias + 0x2d76134;
+    store(state + 0x6d8, cleared.target);
+    store(sp + 0x220, cleared.target);
+    cleared.parent_resume = nested_pass.parent_resume;
+    store(sp + 0x240, cleared.parent_resume);
+    if (clear_topology()) throw std::runtime_error("earlier target continuation accepted");
+    cleared.parent_resume = bias + 0x262ac2;
+    store(sp + 0x240, cleared.parent_resume);
+    for (auto field : {&runtime::NestedSurface::resume, &runtime::NestedSurface::storage,
+                       &runtime::NestedSurface::sp}) {
+        ++(cleared.*field);
+        if (clear_topology()) throw std::runtime_error("unrelated post-clear surface accepted");
+        --(cleared.*field);
+    }
+    if (!clear_topology()) throw std::runtime_error("post-clear topology not restored");
+
     // The direct target caller uses one fewer frame. Both saved storage
     // pointers and the target must agree with the nested surface.
     constexpr runtime::NestedSurface target{sp + 0xd0, bias + 0x261d85, bias + 0x262322,
