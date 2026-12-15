@@ -31,6 +31,10 @@ struct SurfaceUpload {
     using Pairs = std::array<uint8_t, 16 * 8>;
     std::optional<Pairs> published{};
 
+    // A restarted list can start partway through a page above the
+    // newest descriptor slot. Keep the DCB tail distinct from that list.
+    uint64_t descriptor_tail{};
+
     // Only the checked surface CX add can publish this snapshot. Increasing
     // the list count by the same amount in another wrapper does not qualify.
     bool commit(cpu::Engine& engine, uint64_t current_table, uint64_t count) {
@@ -47,12 +51,14 @@ struct SurfaceUpload {
         if (!end || !table || table != current_table || prefix > 512 - 16 ||
             committed != published.has_value() || count != prefix + (committed ? 16 : 0))
             return false;
+        const auto tail = descriptor_tail ? descriptor_tail : table;
+        if (tail > table || tail < base) return false;
         if (published) {
             Pairs pairs{};
-            if (!cursor.matches(engine, dcb, base, end, table) ||
+            if (!cursor.matches(engine, dcb, base, end, tail) ||
                 engine.memory().read(table + prefix * 8, pairs) != cpu::CopyResult::ok ||
                 pairs != *published) return false;
-        } else if (!valid_command_buffer(engine, dcb, base, end, false, table)) return false;
+        } else if (!valid_command_buffer(engine, dcb, base, end, false, tail)) return false;
         return true;
     }
 };

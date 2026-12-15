@@ -64,6 +64,28 @@ inline void test_nested_context() {
     auto word = [&](uint64_t address) { return saved.at(address); };
     auto valid = [&] { return site.matches(sp, surface, dcb, word); };
     if (!valid()) throw std::runtime_error("nested context owner rejected");
+    auto direct = surface;
+    direct.target += 0x200;
+    direct.parent_resume += 0x400;
+    constexpr NestedContext next{sp, site.resume, site.state + 0x100, 0x17};
+    saved[surface.storage + 0xc30] = next.state;
+    auto direct_valid = [&] { return next.matches(sp, direct, dcb, word); };
+    if (direct_valid()) throw std::runtime_error("crossed nested surface accepted");
+    saved[sp + 0x100] = direct.target;
+    if (direct_valid() || valid()) throw std::runtime_error("partial nested context switch");
+    saved[sp + 0x120] = direct.parent_resume;
+    if (direct_valid()) throw std::runtime_error("previous nested selector accepted");
+    saved[sp + 0xd4] = next.selector;
+    if (direct_valid()) throw std::runtime_error("wrong nested state accepted");
+    saved[sp + 0xa0] = next.state;
+    if (!direct_valid() || valid()) throw std::runtime_error("nested context lost target identity");
+    ++saved[surface.storage + 0xc30];
+    if (direct_valid()) throw std::runtime_error("changed direct selector table accepted");
+    saved.erase(surface.storage + 0xc30);
+    saved[sp + 0xd4] = site.selector;
+    saved[sp + 0xa0] = site.state;
+    saved[sp + 0x100] = surface.target;
+    saved[sp + 0x120] = surface.parent_resume;
     // Rebind enters through the selector without the pair wrapper.
     // Leave its return and every other saved field intact.
     saved[sp + 0xb8] += 8;

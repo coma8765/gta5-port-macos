@@ -141,6 +141,7 @@ struct MainCall {
     std::array<SamplerRestore, 3> direct_samplers{};
     uint64_t direct_sample_return{};
     NestedSurface direct_surface{};
+    NestedContext direct_context{};
 
     // The fourth draw samples the last pixel target after a compute
     // dispatch. Its caller no longer keeps the earlier state in +0xe0.

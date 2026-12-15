@@ -109,18 +109,20 @@ struct SamplerRestore {
 
 struct NestedContext {
     uint64_t sp{}, resume{}, state{};
+    uint32_t selector{0x25};
 
     bool matches(uint64_t frame, const NestedSurface& surface, uint64_t dcb, auto word) const {
         // The nested selector uses a fixed state record, after the
         // surface upload. Both callers retain the same storage and target.
-        constexpr uint64_t slot = 0x948 + 0x25 * 32 + 8;
+        if (selector != 0x25 && selector != 0x17) return false;
+        const uint64_t slot = 0x948 + selector * 32 + 8;
         return sp >= 16 && frame == sp && sp <= UINT64_MAX - 0x188 &&
                surface.sp && surface.sp == sp - 16 && surface.storage && surface.target &&
                surface.storage <= UINT64_MAX - slot - 7 && word(surface.storage + slot) == state &&
                surface.parent_resume && resume && state && state <= UINT64_MAX - 15 && dcb &&
                word(sp + 0x90) == dcb && word(sp + 0xa0) == state &&
                word(sp + 0xb8) == sp + 0xe8 &&
-               uint32_t(word(sp + 0xd4)) == 0x25 && word(sp + 0xd8) == surface.storage &&
+               uint32_t(word(sp + 0xd4)) == selector && word(sp + 0xd8) == surface.storage &&
                word(sp + 0xe8) == sp + 0x118 && word(sp + 0xf0) == resume &&
                word(sp + 0x100) == surface.target && word(sp + 0x108) == surface.storage &&
                word(sp + 0x118) == sp + 0x188 && word(sp + 0x120) == surface.parent_resume;
