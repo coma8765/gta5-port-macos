@@ -2,6 +2,7 @@
 #include "runtime/agc_queue.hpp"
 #include "runtime/agc_event.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace ps5::runtime {
@@ -236,7 +237,7 @@ struct RegisterList {
 // Hold each nested bind's active register pairs through the direct pixel
 // reservation and the guest's subsequent payload lookup.
 struct InterpolantPage {
-    enum class Layout { fresh, sampled, post_clear, after_static };
+    enum class Layout { fresh, sampled, post_clear, after_static, continuation };
     struct Extent {
         uint32_t prefix, count, descriptors, payload_words;
     };
@@ -245,6 +246,7 @@ struct InterpolantPage {
         // The last 32 entries are interpolants. After clear, 164 surface
         // entries, two state pairs and nine shader pairs precede them.
         switch (kind) {
+        case Layout::continuation: break; // The preceding lists determine both extents.
         case Layout::after_static: return {0, 32, 0, 20};
         case Layout::fresh: return {0, 32, 0, 16};
         case Layout::sampled: return {35, 59, 1, 16};
@@ -258,9 +260,50 @@ struct InterpolantPage {
     std::array<uint8_t, 207 * 8> pairs{};
     std::array<uint8_t, 18 * 8> shader_pairs{};
 
+    bool accepts_payload(uint64_t words) const {
+        if (layout == Layout::continuation) return words == 16 || words == 20 || words == 28;
+        return words == extent(layout).payload_words;
+    }
+
+    // A same-page restart appends to both published lists. Unlike a split,
+    // the new CX header precedes the surface synchronization and the SH
+    // header closes the sequence. The caller retains the original draw.
+    bool publish_continuation(cpu::Engine& engine, const RegisterList& cx, const RegisterList& sh,
+                              uint64_t cursor, uint64_t page, uint64_t tail,
+                              const RegisterList& prior_cx, const RegisterList& prior_sh) {
+        constexpr auto header = sizeof(indirect::Packet);
+        auto follows = [&](const RegisterList& list, const RegisterList& prior, size_t limit) {
+            return prior.drawn && !prior.pending && prior.count && prior.count < prior.capacity &&
+                   prior.capacity <= 512 && prior.table && prior.table <= UINT64_MAX - prior.capacity * 8 &&
+                   prior.packet && prior.packet < cx.packet && cx.packet - prior.packet >= header &&
+                   !list.drawn && !list.pending && list.count && list.count <= limit &&
+                   list.table == prior.table + prior.count * 8 && list.capacity == prior.capacity - prior.count &&
+                   list.count <= list.capacity && engine.gpu_readable(list.table, list.count * 8);
+        };
+        if (end || !tail || tail > page || cursor > tail || cursor < header || sh.packet != cursor - header ||
+            cx.packet >= sh.packet || sh.packet - cx.packet < header ||
+            !follows(cx, prior_cx, pairs.size() / 8) || !follows(sh, prior_sh, shader_pairs.size() / 8) ||
+            page > UINT64_MAX - 4096 || prior_cx.table != page + (512 - prior_cx.capacity) * 8 ||
+            prior_sh.table < page + 4096 || cx.count < extent(Layout::fresh).count) return false;
+        indirect::verify_list(engine, cx.packet, indirect::cx, cx.table, cx.count);
+        indirect::verify_list(engine, sh.packet, indirect::sh, sh.table, sh.count);
+        if (engine.memory().read(cx.table, std::span(pairs).first(cx.count * 8)) != cpu::CopyResult::ok ||
+            engine.memory().read(sh.table, std::span(shader_pairs).first(sh.count * 8)) != cpu::CopyResult::ok)
+            return false;
+        end = cursor;
+        table = tail;
+        cx_packet = cx.packet;
+        sh_table = sh.table;
+        layout = Layout::continuation;
+        active_cx = cx;
+        active_sh = sh;
+        return true;
+    }
+
     bool publish(cpu::Engine& engine, const RegisterList& cx, uint64_t cursor, uint64_t page,
                  Layout kind = Layout::fresh, const RegisterList* sh = nullptr) {
         constexpr auto packet_size = sizeof(indirect::Packet);
+        if (kind == Layout::continuation) return false;
         const auto [prefix, count, descriptors, words] = extent(kind);
         const auto reserved = descriptors * 512;
         if (end || page <= reserved || page > UINT64_MAX - 4096 || cursor < packet_size ||
@@ -302,6 +345,29 @@ struct InterpolantPage {
 
     bool matches(cpu::Engine& engine, const RegisterList& cx, uint64_t dcb, uint64_t base,
                  uint64_t cursor, bool reserved, const RegisterList* sh = nullptr) const {
+        if (layout == Layout::continuation) {
+            if (!sh || !end || cx_packet < base || cursor < end ||
+                !valid_command_buffer(engine, dcb, base, cursor, reserved, table)) return false;
+            if (reserved) {
+                const auto bytes = cursor - end;
+                if (bytes < 8 || bytes % 4 || !accepts_payload(bytes / 4 - 2)) return false;
+                std::array<uint8_t, 8> raw{};
+                const auto header = 0xc0007600u | (uint32_t(bytes / 4 - 2) << 16);
+                if (engine.memory().read(end, raw) != cpu::CopyResult::ok ||
+                    std::bit_cast<std::array<uint32_t, 2>>(raw) != std::array{header, 12u}) return false;
+            } else if (cursor != end) return false;
+            auto unchanged = [&](const RegisterList& list, const RegisterList& saved, uint32_t type,
+                                 const auto& original) {
+                if (list.drawn || list.pending || list.packet != saved.packet || list.table != saved.table ||
+                    list.count != saved.count || list.capacity != saved.capacity ||
+                    !engine.gpu_readable(list.table, list.count * 8)) return false;
+                indirect::verify_list(engine, list.packet, type, list.table, list.count);
+                std::array<uint8_t, sizeof(original)> live;
+                return engine.memory().read(list.table, std::span(live).first(list.count * 8)) == cpu::CopyResult::ok &&
+                       std::equal(live.begin(), live.begin() + list.count * 8, original.begin());
+            };
+            return unchanged(cx, active_cx, indirect::cx, pairs) && unchanged(*sh, active_sh, indirect::sh, shader_pairs);
+        }
         auto live = InterpolantPage{};
         const auto spec = extent(layout);
         const auto bytes = reserved ? (spec.payload_words + 2) * sizeof(uint32_t) : 0;
@@ -312,5 +378,8 @@ struct InterpolantPage {
                live.publish(engine, cx, end, table + offset, layout, sh) &&
                live.pairs == pairs && live.sh_table == sh_table && live.shader_pairs == shader_pairs;
     }
+
+private:
+    RegisterList active_cx{}, active_sh{};
 };
 }
