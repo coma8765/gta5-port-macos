@@ -90,11 +90,18 @@ inline void test_static_dispatch() {
     if (matches(end)) throw std::runtime_error("changed record count at global acquire");
     put(upload + 16, 17u);
     if (!matches(end)) throw std::runtime_error("restored dispatch rejected");
+    using Next = StaticDispatch::Next;
+    auto advance = [&](uint64_t up) { return saved.acquired(up, 7, 2) == Next::sampler; };
     constexpr auto second = copied + 64;
+    auto short_run = saved;
+    if (short_run.acquired(second, 2, 0) != Next::writer ||
+        !short_run.resume_after_copy(second + 88) ||
+        short_run.acquired(second + 88 + StaticDispatch::sampler_bytes, 2, 0) != Next::complete)
+        throw std::runtime_error("short sampler profile failed");
     cursor.acquired(false);
     put(dcb + 16, second);
-    if (saved.next_sampler(second - 4) || saved.next_sampler(second + 4) ||
-        !saved.next_sampler(second) || !matches(second) || saved.next_sampler(second))
+    if (advance(second - 4) || advance(second + 4) ||
+        !advance(second) || !matches(second) || advance(second))
         throw std::runtime_error("incorrect second sampler transition");
     put(dcb + 16, end);
     if (matches(end) || matches(second)) throw std::runtime_error("rewound first sampler");
@@ -103,11 +110,11 @@ inline void test_static_dispatch() {
     if (matches(second)) throw std::runtime_error("changed dispatch at second sampler");
     put(packet + 4, 17u);
     constexpr auto third = second + 16 + sizeof(scratch_words) + 64;
-    if (saved.next_sampler(third - 4) || saved.next_sampler(third + 4) ||
-        !saved.next_sampler(third) || matches(third))
+    if (advance(third - 4) || advance(third + 4) ||
+        !advance(third) || matches(third))
         throw std::runtime_error("incorrect third sampler transition");
     put(dcb + 16, third);
-    if (!matches(third) || saved.next_sampler(third + (third - second)))
+    if (!matches(third) || advance(third + (third - second) - 4))
         throw std::runtime_error("incorrect final sampler count");
     put(upload + 16, 18u);
     if (matches(third)) throw std::runtime_error("changed upload at third sampler");
@@ -118,6 +125,8 @@ inline void test_static_dispatch() {
         return saved.writer_matches(*engine, dcb, base, up, tail, at);
     };
     if (writer(third) || writer(reserve)) throw std::runtime_error("early static writer");
+    if (saved.acquired(reserve, 7, 2) != Next::writer || saved.acquired(reserve, 7, 2) != Next::invalid)
+        throw std::runtime_error("missing or repeated writer");
     put(dcb + 16, reserve);
     if (!writer(reserve) || writer(reserve, reserve) || writer(payload, reserve))
         throw std::runtime_error("incorrect reservation boundary");
@@ -146,6 +155,24 @@ inline void test_static_dispatch() {
         engine->write(at, byte);
     }
     if (!writer(payload, reserve)) throw std::runtime_error("restored static writer rejected");
+    if (saved.resume_after_copy(payload - 4) || saved.resume_after_copy(payload + 4) ||
+        !saved.resume_after_copy(payload) || saved.resume_after_copy(payload) || !matches(payload))
+        throw std::runtime_error("wrong sampler continuation after payload");
+    uint64_t up = payload;
+    for (unsigned i = 3; i < 7; ++i) {
+        up += StaticDispatch::sampler_bytes;
+        if (saved.sampler != i || saved.acquired(up - 4, 7, 2) != Next::invalid ||
+            saved.acquired(up + 4, 7, 2) != Next::invalid ||
+            saved.acquired(up, 7, 2) != (i == 6 ? Next::complete : Next::sampler) ||
+            saved.acquired(up, 7, 2) != Next::invalid)
+            throw std::runtime_error("sampler advanced without a complete acquire");
+        put(dcb + 16, up);
+        if (!matches(up)) throw std::runtime_error("lost post-copy sampler cursor");
+    }
+    if (!saved.retained(*engine, base) || saved.acquired(up + StaticDispatch::sampler_bytes, 7, 2) != Next::invalid)
+        throw std::runtime_error("incorrect dispatch lifetime");
+    put(packet + 4, 16u);
+    if (saved.retained(*engine, base)) throw std::runtime_error("changed dispatch after sampler completion");
 }
 
 inline void test_agc_compute_guard() {

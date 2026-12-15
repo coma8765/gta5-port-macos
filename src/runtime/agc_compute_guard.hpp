@@ -100,6 +100,8 @@ struct DispatchRestart {
 // a dispatch. Freeze each append before the guest resumes. The sampler
 // may advance the DCB, but cannot replace any of these commands.
 class StaticDispatch {
+    bool writing{}, copied{};
+    static constexpr uint64_t reservation_bytes = 22 * sizeof(uint32_t);
     using Upload = std::array<uint32_t, 10>;
     using List = std::array<uint32_t, 22>;
     enum class Stage { empty, upload, list, dispatch };
@@ -134,21 +136,42 @@ public:
     // Two event packets, a scratch copy and two acquire packets.
     bool writer_matches(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t up,
                         uint64_t down, uint64_t reservation) const {
-        if (stage != Stage::dispatch || sampler != 2 || buffer != dcb || down != tail ||
+        if (stage != Stage::dispatch || !writing || buffer != dcb || down != tail ||
             up < end || base > UINT64_MAX - 0x400000 || tail != base + 0x400000 - 0x8600)
             return false;
-        constexpr auto completed = 3 * sampler_bytes;
+        const auto completed = (sampler + 1) * sampler_bytes;
         if (reservation && (reservation < end || reservation - end != completed)) return false;
-        return up - end == completed + (reservation ? 22 * sizeof(uint32_t) : 0) &&
+        return up - end == completed + (reservation ? reservation_bytes : 0) &&
                valid_command_buffer(engine, dcb, base, up, reservation != 0, tail) && intact(engine, base);
     }
 
-    bool next_sampler(uint64_t up) {
-        if (stage != Stage::dispatch || sampler >= 2 || up < end || up >= tail ||
-            up - end != (sampler + 1) * sampler_bytes)
+    enum class Next { invalid, sampler, writer, complete };
+
+    // Advance only on a completed global acquire. The packed binding number
+    // belongs to the caller and need not equal the ordinal in this sequence.
+    Next acquired(uint64_t up, size_t count, unsigned copy_index) {
+        if (stage != Stage::dispatch || writing || sampler >= count || copy_index + 1ull >= count ||
+            copied != (sampler > copy_index) || up < end || up > tail ||
+            up - end != (sampler + 1) * sampler_bytes + (copied ? reservation_bytes : 0))
+            return Next::invalid;
+        if (sampler == copy_index) {
+            writing = true;
+            return Next::writer;
+        }
+        return ++sampler == count ? Next::complete : Next::sampler;
+    }
+
+    bool resume_after_copy(uint64_t up) {
+        if (!writing || up < end || up > tail || up - end != (sampler + 1) * sampler_bytes + reservation_bytes)
             return false;
+        writing = false;
+        copied = true;
         ++sampler;
         return true;
+    }
+
+    bool retained(cpu::Engine& engine, uint64_t base) const {
+        return stage == Stage::dispatch && intact(engine, base);
     }
 
     bool pin(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t at, uint64_t down, uint32_t count) {
@@ -195,7 +218,8 @@ public:
 
     bool matches(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t up, uint64_t down,
                  const auto& cursor) const {
-        return packet && buffer == dcb && up >= end && up - end == sampler * sampler_bytes && tail == down &&
+        return packet && buffer == dcb && up >= end && !writing && tail == down &&
+               up - end == sampler * sampler_bytes + (copied ? reservation_bytes : 0) &&
                base <= UINT64_MAX - 0x400000 && tail == base + 0x400000 - 0x8600 &&
                cursor.matches(engine, dcb, base, up, tail) &&
                (stage == Stage::dispatch || valid_command_buffer(engine, dcb, base, end, false, tail)) &&
