@@ -1,0 +1,87 @@
+#include "observed_batch.hpp"
+#include "observed_fixture.hpp"
+
+#include <chrono>
+#include <iostream>
+#include <stdexcept>
+
+using namespace ps5::gpu;
+
+static void check(bool ok) {
+    if (!ok) throw std::runtime_error("unexpected observed batch result");
+}
+
+static void reject(SubmissionCapture c, std::string_view reason) {
+    try { ObservedBatch batch(c); }
+    catch (const Error& e) { if (e.reason != reason) throw; return; }
+    throw std::runtime_error("accepted malformed submission");
+}
+
+static void pixels(const std::vector<uint8_t>& rgba, Word expected) {
+    check(rgba.size() == 320 * 180 * 4);
+    for (size_t i = 0; i < rgba.size(); i += 4) {
+        Word pixel;
+        std::memcpy(&pixel, rgba.data() + i, 4);
+        check(pixel == expected);
+    }
+}
+
+int main(int argc, char** argv) try {
+    using namespace std::chrono;
+    const auto encoded = encode_submission(observed_fixture());
+    if (argc == 2 && std::string_view(argv[1]) == "--fixture") {
+        std::cout.write(reinterpret_cast<const char*>(encoded.data()), encoded.size());
+        return std::cout.flush() ? 0 : 1;
+    }
+    for (Address address : {0x12000,0x13000,0x14000,0x15570,0x16000}) {
+        auto c = observed_fixture();
+        std::erase_if(c.resources, [&](const auto& r){ return r.address == address; });
+        reject(std::move(c), "missing_range");
+    }
+    // The last target starts blue. An unsupported mask must never allow
+    // a full-channel red write, even after two valid draws.
+    for (Word mask : {0u, 7u, 0x1fu}) {
+        reject(observed_fixture(false, mask), "unsupported_color_mask");
+        reject(observed_fixture(false, 15, mask), "unsupported_color_mask");
+    }
+    auto c = observed_fixture();
+    auto& words = c.commands.words;
+    const auto start = std::ranges::find(words, 0xc0004600u);
+    const auto end = std::ranges::find(words, 0xc0036300u);
+    check(start < end && end != words.end());
+    words.erase(start,end);
+    words.erase(std::ranges::find(words, 0xc0012d00u) + 3, words.end());
+    reject(std::move(c), "missing_batch_acquire");
+    c = observed_fixture();
+    c.commands.words.insert(c.commands.words.end(), {0xc0031500,24576,1,1,0x61});
+    reject(std::move(c), "late_batch_dispatch");
+
+    // Source storage dies before the first encoder reads the batch.
+    const ObservedBatch batch(decode_submission(encoded));
+    check(batch.image_count() == 4 && batch.draw_count() == 3);
+    BatchRenderer renderer;
+    std::vector<uint8_t> rgba;
+    std::vector<int64_t> warm;
+    for (unsigned i = 0; i <= 20; ++i) {
+        const auto begin = steady_clock::now();
+        if (int rc = batch.run(renderer, rgba)) return rc;
+        const auto us = duration_cast<microseconds>(steady_clock::now()-begin).count();
+        if (!i) std::cout << "cold_us=" << us;
+        else warm.push_back(us);
+        pixels(rgba, 0xff0000ff);
+        check(renderer.translations() == 2 && renderer.allocations() == 4 && renderer.pipelines() == 3);
+    }
+    std::ranges::sort(warm);
+    std::cout << " warm_median_us=" << (warm[9]+warm[10])/2
+              << " warm_p95_us=" << warm[18] << " pipelines=" << renderer.pipelines() << '\n';
+
+    const ObservedBatch unbound(observed_fixture(true));
+    if (int rc = unbound.run(renderer, rgba)) return rc;
+    pixels(rgba, 0);
+    if (int rc = batch.run(renderer, rgba)) return rc;
+    pixels(rgba, 0xff0000ff);
+    check(renderer.translations() == 2);
+} catch (const Error& e) {
+    std::cerr << e.reason << " at offset " << e.offset << '\n';
+    return 1;
+}
