@@ -1,9 +1,12 @@
 #include "gpu/metal/batch_renderer.hpp"
 #include "observed_fixture.hpp"
+#include "gpu/metal/parallel.hpp"
 
 #include <algorithm>
 #include <bit>
+#include <future>
 #include <iostream>
+#include <string_view>
 #include <stdexcept>
 
 using namespace ps5::gpu;
@@ -39,6 +42,96 @@ auto rectangle(float w, float h) {
     const Vertex tl{0,0,0,0,white}, tr{w,0,w,0,white};
     const Vertex bl{0,h,0,h,white}, br{w,h,w,h,white};
     return std::bit_cast<std::array<uint8_t, 120>>(std::array{tl,tr,bl,tr,br,bl});
+}
+
+// Make the first job fail only after a later failure has already been
+// captured. There is no timing assumption about Metal driver compilation.
+void reversed_errors() {
+    std::promise<void> later;
+    auto done = later.get_future();
+    try {
+        metal::parallel_jobs(3, [&](size_t i) {
+            if (i == 0) {
+                check(done.wait_for(std::chrono::seconds(3)) == std::future_status::ready,
+                      "second worker never ran");
+                throw Error{"first", 37};
+            }
+            if (i == 1) throw Error{"second", 0};
+            later.set_value();
+        });
+    } catch (const Error& e) {
+        check(e.offset == 37 && std::string_view(e.reason) == "first", "unordered errors");
+        return;
+    }
+    throw std::runtime_error("lost worker exception");
+}
+
+int distinct_misses() {
+    BatchRenderer renderer;
+    constexpr Word w = 64, h = 8;
+    const auto vertices = rectangle(w,h);
+    const RasterState full{0,0,w,h, 0,0,w,h, BlendMode::disabled,6};
+    BatchDraw base{1,3,batch_shaders::vertex,batch_shaders::modulation,vertices,full,
+                   PrimitiveRoute::modulation_param1,{w,h},{w,h},{0.125f,0,0}};
+    BatchDraw overlay{2,3,batch_shaders::vertex,batch_shaders::mask,vertices,full,
+                      PrimitiveRoute::interpolated,{w,h},{w,h}};
+    overlay.raster.left = overlay.raster.scissor_width = w/2;
+    auto blended = overlay;
+    blended.raster.blend = BlendMode::max_alpha;
+    // Two program pairs, three pipelines. Each pair has a duplicate draw.
+    const std::array draws{base, base, overlay, blended, overlay};
+    std::vector<uint8_t> red, green, initial(w*h*4), out{0xcd};
+    for (unsigned i = 0; i < w*h; ++i) {
+        red.insert(red.end(), {255,0,0,255});
+        green.insert(green.end(), {0,255,0,255});
+    }
+    const BatchImage images[]{{1,w,h,4*w,red},{2,w,h,4*w,green},{3,w,h,4*w,initial}};
+    auto reject = [&] {
+        auto invalid = draws;
+        auto early = std::to_array(batch_shaders::modulation);
+        auto late = early;
+        early.back() ^= 1;
+        late.front() = 0; // Sorts before the earlier failing key.
+        invalid[1].fragment = early;
+        invalid[2] = invalid[1]; // Report the first request for this program.
+        invalid[3] = base;
+        invalid[3].fragment = late;
+        invalid[4] = base;
+        invalid[4].route = PrimitiveRoute::modulation_param0; // valid miss
+        const auto before = renderer.stats();
+        const auto prior = out;
+        try {
+            renderer.run(images, invalid, 3, out);
+        } catch (const Error& e) {
+            check(e.draw_index == 1 && e.offset == 39 && e.operation == early.back() &&
+                  e.stage && std::string_view(e.stage) == "fragment" &&
+                  std::string_view(e.reason) == "missing_modulation_end", "wrong shader failure");
+            const auto after = renderer.stats();
+            check(out == prior && before.translations == after.translations &&
+                  before.render_pipelines == after.render_pipelines &&
+                  before.shader_hits == after.shader_hits && before.render_hits == after.render_hits &&
+                  before.textures == after.textures && before.texture_hits == after.texture_hits,
+                  "failed translation mutated cache or output");
+            return;
+        }
+        throw std::runtime_error("invalid program accepted");
+    };
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        reject();
+        if (int rc = renderer.run(images, draws, 3, out)) return rc;
+        check(out.size() == initial.size(), "ordered output size");
+        for (Word y = 0; y < h; ++y)
+            for (Word x = 0; x < w; ++x) {
+                const auto& expected = x < w/2 ? red : green;
+                check(std::equal(expected.begin(), expected.begin()+4, out.begin()+4*(y*w+x)),
+                      "parallel preparation changed draw order");
+            }
+        const auto stats = renderer.stats();
+        check(stats.translations == 2 && stats.render_pipelines == 3 &&
+              stats.shader_hits == pass*2 && stats.render_hits == 2 + pass*5,
+              "duplicate shader or blend pipeline compilation");
+    }
+    return 0;
 }
 
 struct CacheCase {
@@ -94,6 +187,8 @@ int render(BatchRenderer& renderer, CacheCase frame, uint8_t index) {
 }
 
 int main() try {
+    reversed_errors();
+    if (int rc = distinct_misses()) return rc;
     constexpr CacheCase frames[]{
         // target, width, height, fill records, cumulative textures and buffers
         {2, 64,16,256, 2,1},
