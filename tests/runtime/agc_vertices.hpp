@@ -1,4 +1,6 @@
 #pragma once
+#include "runtime/agc_indirect.hpp"
+#include "agc_static_fill.hpp"
 #include "runtime/agc_vertices.hpp"
 #include "runtime/agc_buffers.hpp"
 #include "runtime/agc_draw_auto.hpp"
@@ -714,6 +716,7 @@ inline void test_agc_vertices() {
     constexpr Address relocated_tail = top - 0x8600, relocated_entry = static_entry + 8;
     static_assert(relocated_tail + 512 + 4096 == static_tail);
     engine->write(relocated_tail, typed);
+    test_static_fill(*engine, direct, pending, eighteen, top, relocated_tail, relocated_entry, vertices, typed);
     const auto relocated_list = emit_base(relocated_tail, relocated_entry, 0);
     const auto relocated_draw = runtime::agc_draw_auto(*engine, args, relocated_list + 20);
     SubmissionCapture nineteen{Origin::live, 1, 1, 0x2000};
