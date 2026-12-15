@@ -1,5 +1,6 @@
 #include "gpu/capture_draw_inputs.hpp"
 #include "alpha_submission.hpp"
+#include "filter_submission.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -283,6 +284,109 @@ void fill_aliases() {
         }
     }
 }
+
+void filter_inputs() {
+    using fragment_resource::Profile;
+    constexpr Address scalar = 0x15584;
+    constexpr Address entry = 0x300040000;
+    for (const auto axis : {FilterAxis::horizontal, FilterAxis::vertical}) {
+        auto c = stripped();
+        set_filter_submission(c, axis);
+        // A stale modulation pair must not become a dependency of either filter.
+        change(c, 0x30000, 0x1e, 0);
+        Source source;
+        set_filter_submission(source.original, axis);
+        check(std::erase_if(c.resources, [](const auto& r) { return r.address == scalar; }) == 1);
+        const auto before = c;
+        const auto plan = draw_requirements(c);
+        check(plan.draws.size() == 3 && plan.ranges.size() == 4);
+        const auto index = plan.draws.front().filter_step.value();
+        const auto& step = plan.ranges.at(index);
+        check(!step.captured && step.address == scalar && step.size == sizeof(Word));
+        for (const auto& draw : plan.draws) check(!draw.parameters && !draw.phase);
+        check(!plan.draws[1].filter_step && !plan.draws[2].filter_step);
+        const auto staged = decode_submission(encode_submission(capture_draw_inputs(c, source)));
+        check(before == c && source.calls.size() == 4 && std::ranges::count(source.calls, scalar) == 1);
+        check(draw_requirements(staged).ranges.at(index).captured);
+        check(capture_draw_inputs(staged, source) == staged && source.calls.size() == 4);
+
+        std::vector<Snapshot> memory;
+        for (const auto& r : staged.resources) memory.push_back({r.address, r.bytes});
+        const auto frame = CommandReducer{}.reduce_frame({staged.commands.words, memory}, staged.commands.address);
+        const auto& first = plan.draws.front();
+        auto event = std::ranges::find_if(frame.events, [&](const auto& e) {
+            auto* draw = std::get_if<CommandEvent>(&e);
+            return draw && draw->offset == first.offset;
+        });
+        check(event != frame.events.end());
+        const auto& draw = std::get<CommandEvent>(*event);
+        const auto routed = resolve_draw_fragment(staged, draw, 1);
+        const bool horizontal = axis == FilterAxis::horizontal;
+        check(routed.profile == (horizontal ? Profile::horizontal_filter : Profile::vertical_filter));
+        check(routed.code.address == entry && routed.code.words.size() ==
+              (horizontal ? horizontal_filter_words : vertical_filter_words));
+        check(decode_filter(routed.code.words).axis() == axis);
+        check(std::bit_cast<float>(phase_buffer(draw).load<1>(0x584, memory)[0]) == 1.375f);
+
+        // A missing final scalar cannot publish the earlier vertex ranges.
+        Source unavailable;
+        try {
+            capture_draw_inputs(c, [&](Address address, size_t bytes) -> std::optional<Resource> {
+                if (address == scalar) return {};
+                return unavailable(address, bytes);
+            });
+            throw std::runtime_error("accepted missing filter scalar");
+        } catch (const Error& e) {
+            check(std::string_view(e.reason) == "missing_draw_input" && e.address == scalar &&
+                  e.bytes == sizeof(Word) && unavailable.calls.size() == 3 && c == before);
+        }
+
+        // Invalid route, ISA or descriptor must fail before even the shared
+        // vertex ranges can reach a provider.
+        auto bad = [&](std::string_view reason, auto mutate) {
+            reject(reason, 0, [&](auto& invalid) {
+                set_filter_submission(invalid, axis);
+                mutate(invalid);
+            }, [](auto&){});
+        };
+        bad("buffer_bounds", [](auto& invalid) { change(invalid, 0x30000, 0x1a, 90); });
+        bad("unsupported_input_control", [](auto& invalid) {
+            change(invalid, 0x31000, 0x1b6, 2);
+            change(invalid, 0x31000, 0x191, 0);
+        });
+        bad("fill_resource_alias", [](auto& invalid) {
+            constexpr Address base = 0x200000000 - 0x584;
+            change(invalid, 0x30000, 0x18, Word(base));
+            change(invalid, 0x30000, 0x19, 0x100000 | Word(base >> 32));
+        });
+        auto corrupt = [&](size_t pc, std::string_view reason) {
+            auto code = std::ranges::find(c.resources, entry, &Resource::address);
+            check(code != c.resources.end());
+            code->bytes.at(4*pc) ^= 1;
+            try {
+                capture_draw_inputs(c, source);
+                throw std::runtime_error("accepted corrupted filter");
+            } catch (const Error& e) {
+                if (e.reason != reason) throw;
+                check(e.offset == pc && e.word_address == entry + 4*pc && source.calls.size() == 4);
+            }
+            code->bytes.at(4*pc) ^= 1;
+        };
+        corrupt(1, "unsupported_fragment_profile");
+        corrupt(3, "invalid_filter_load");
+        corrupt(horizontal ? 11 : 9, "invalid_filter_dimension");
+        corrupt(routed.code.words.size()-1, "missing_filter_end");
+    }
+    for (const Word length : {16u,432u}) {
+        reject("invalid_fragment_code", 0, [&](auto& c) {
+            set_filter_submission(c, FilterAxis::vertical);
+            for (auto& r : c.resources) {
+                if (r.address == entry) r.bytes.resize(length);
+                if (r.address == entry+65536) std::memcpy(r.bytes.data()+68, &length, sizeof(length));
+            }
+        }, [](auto&){});
+    }
+}
 }
 
 int main() try {
@@ -291,6 +395,7 @@ int main() try {
     interleaved();
     partial();
     fill_aliases();
+    filter_inputs();
     auto unchanged = [](auto&){};
     reject("missing_draw_input", 5, unchanged, [](auto& r){ r.reset(); });
     reject("provider_failure", 4, unchanged, [](auto&){ throw Error{"provider_failure", 0}; });

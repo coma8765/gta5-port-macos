@@ -13,11 +13,11 @@ struct DrawRange {
     bool captured; // contained in one snapshot, without validating its values
 };
 
-// Each binding indexes DrawRequirements::ranges. Only modulation consumes
-// scalar inputs. Alpha uses those same SH slots for image descriptors.
+// Each binding indexes DrawRequirements::ranges. Only the active shader
+// determines whether an SH slot contains a scalar or image descriptor.
 struct DrawInputs {
     std::size_t offset, selectors, viewport, dimensions;
-    std::optional<std::size_t> parameters, phase;
+    std::optional<std::size_t> parameters, phase, filter_step;
     bool missing_window_offset;
 };
 
@@ -96,6 +96,9 @@ DrawRequirements collect(const SubmissionCapture& capture, OnDispatch on_dispatc
             draw.parameters = add(parameter_buffer(*cmd).load_address<2>(0), 8);
             draw.phase = add(phase_buffer(*cmd).load_address<1>(0x570), 4);
         }
+        if (fragment_resource::is_filter(fragment.profile))
+            draw.filter_step = add(phase_buffer(*cmd).load_address<1>(FilterProgram::step().byte_offset),
+                                   sizeof(Word));
         draw.missing_window_offset = !(cmd->require(0xa094) & 0x80000000) && !cmd->get(0xa080);
         result.draws.push_back(draw);
     }
@@ -104,7 +107,7 @@ DrawRequirements collect(const SubmissionCapture& capture, OnDispatch on_dispatc
 }
 }
 
-// Describe only the five indirect shader inputs and relative scissor
+// Describe up to five indirect shader inputs per draw and the relative scissor
 // dependency in OBSERVED.md. No guest access or implied permission to read
 // memory. A producer must verify ownership, visibility and the observation
 // boundary separately. A captured range describes the original snapshot,
