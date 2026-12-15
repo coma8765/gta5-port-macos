@@ -27,7 +27,7 @@ inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint6
     if (!frame(0x1a8, 0x1d8, lines ? 0x1c826 : 0x1c839) || !frame(0x1d8, 0x208, 0x26165a)) return false;
     if (nested) {
         uint64_t target{}, selected{};
-        if (nested->selector != 0x25 && nested->selector != 0x17) return false;
+        if (nested->selector != 0x25 && nested->selector != 0x17 && nested->selector != 0x18) return false;
         const uint64_t slot = 0x950 + nested->selector * 32;
         if (!surface || nested->sp != sp + 0x120 || surface->sp != sp + 0x110 ||
             !nested->state || !nested->resume || !surface->parent_resume ||
@@ -138,7 +138,7 @@ inline bool valid_target_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb
     return saved[0] == sp + 0x1c8 && saved[1] == bias + uint64_t(caller) &&
            saved[2] == surface.storage && saved[3] == dcb &&
            saved[4] == sp + 0x1f8 && saved[5] == bias + 0x261d9f &&
-           (selector == 0x25 || selector == 0x17) && (saved[6] >> 32) == selector && saved[7] == surface.target &&
+           (selector == 0x25 || selector == 0x17 || selector == 0x18) && (saved[6] >> 32) == selector && saved[7] == surface.target &&
            saved[8] == surface.storage && saved[10] == sp + 0x268 &&
            saved[11] == surface.parent_resume;
 }
