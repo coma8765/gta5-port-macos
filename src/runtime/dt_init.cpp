@@ -434,9 +434,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     services::StaticGuard update_guard;
     services::Random random;
     uint64_t update_voice{}, update_gain_sp{};
-    struct RegisterList { uint64_t packet{}, table{}, count{}, pending{}; };
     std::optional<VertexDescriptors> staged_vertices;
-    uint64_t vertex_entry{}, vertex_cursor{};
+    uint64_t vertex_entry{}, vertex_cursor{}, restart_end{};
     PendingUcPair uc_pair;
     PendingContextPair cx_pair;
     RegisterList context{}, shader_list{}, config{};
@@ -859,7 +858,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         const auto& call = next ? *next : *site++;
         if (vertex_entry && call.service != Service::draw_auto) return event;
         if (compute_next != Service::sh_upload && compute_next != call.service) return event;
-        if (rebind.pending() && !rebind_step) return event;
+        const bool restart_shader = !frame_step && call.service == Service::sh_indirect;
+        if (restart_shader && !rebind.accepts(2, Service::sh_copy, 0)) return event;
+        if (rebind.pending() && !rebind_step && !restart_shader) return event;
         if (prim_index && !prim_step) return event;
         if (update_active && config.pending && call.service != Service::uc_add) return event;
         if (acquire_builder && call.service != Service::acquire) return event;
@@ -1649,6 +1650,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                             main.vertex_copy->output, main.vertex_copy->options, *staged_vertices);
                     return packet;
                 })) return event;
+            context.drawn = config.drawn = shader_list.drawn = true;
+            restart_end = vertex_cursor + 12;
             vertex_entry = vertex_cursor = 0;
             staged_vertices.reset();
             break;
@@ -1777,7 +1780,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     stack_word(engine, args.rsp + 32) != call.source ||
                     (frame_step && stack_word(engine, args.rsp + (ps ? 176 : 144)) != call.length))
                     throw std::runtime_error("invalid_direct_register_caller");
+                if (restart_end && config.drawn &&
+                    !valid_command_buffer(engine, command_buffer, command_base, restart_end))
+                    throw std::runtime_error("changed_restart_cursor");
                 direct_packet = wide_pixel ? agc_pixel_reserve(engine, args) : agc_sh_direct(engine, args);
+                if (restart_end && config.drawn) restart_end = direct_packet + (wide_pixel ? 88 : 56);
                 direct_offset = uint32_t(args.rsi);
                 return direct_packet;
             })) return event;
@@ -1851,13 +1858,26 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 throw std::runtime_error("invalid_register_caller");
             const bool context_pair = !frame_step && !rebind_step && !prim_step && call.output == 1 &&
                                       (call.service == Service::cx_copy || call.service == Service::cx_add);
-            if (!frame_step && !rebind_step) {
+            const bool restart_config = !frame_step && call.service == Service::uc_indirect;
+            const bool restart = (!frame_step && call.service == Service::cx_indirect) ||
+                                 restart_shader || restart_config;
+            const auto post_draw_owner = [&](uint64_t sp) {
+                return !surface_pass && main.post_draw.matches(sp, main.context_return, main.nested_surface.storage,
+                    command_buffer, [&](uint64_t a) { return stack_word(engine, a); });
+            };
+            if (restart) {
+                const auto depth = restart_shader ? 0x110u : restart_config ? 0x140u : 0u;
+                if (!update_active || !call.callers || call.output != command_buffer ||
+                    !call.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
+                    !post_draw_owner(call.rsp + depth) || !valid_command_buffer(engine, command_buffer, command_base, 0))
+                    throw std::runtime_error("invalid_context_restart");
+            } else if (!frame_step && !rebind_step) {
                 const bool config_pair = call.service == Service::uc_copy || call.service == Service::uc_add;
                 const auto& list = config_pair ? config : context;
                 const bool add = call.service == Service::cx_add || call.service == Service::uc_add;
                 if (!update_active || (!config_pair && !add && call.service != Service::cx_copy) ||
                     !call.callers || !call.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
-                    !list.table || list.count > 512 || call.output > 512 - list.count ||
+                    !list.table || list.drawn || list.count > list.capacity || call.output > list.capacity - list.count ||
                     list.pending != (add ? call.output : 0))
                     throw std::runtime_error("invalid_context_caller");
                 const auto dst = list.table + list.count * 8;
@@ -1881,6 +1901,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                          !main.nested_context.matches(sp + 0x140, main.nested_surface, command_buffer,
                             [&](uint64_t a) { return stack_word(engine, a); })))
                         throw std::runtime_error("invalid_nested_config");
+                    if (config.capacity < 512 && !main.prim_update.empty() && sp == main.prim_update.front().rsp && !post_draw_owner(sp + 0x140))
+                        throw std::runtime_error("invalid_post_draw_config");
                     const auto state = stack_word(engine, sp + 0x1e0);
                     if (call.output != 1 || stack_word(engine, sp + 0x1a8) != sp + 0x1f8 ||
                         stack_word(engine, sp + 0x200) != main.context_return ||
@@ -1893,7 +1915,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         stack_word(engine, sp + 0xc0) != main.context_return)
                         throw std::runtime_error("invalid_pair_caller");
                     const auto state = stack_word(engine, sp + 0xa0);
-                    if (main.nested_context.sp && sp == main.nested_context.sp) {
+                    if (main.post_draw.resume && stack_word(engine, sp + 0xf0) == main.post_draw.resume) {
+                        if (!post_draw_owner(sp) || context.capacity == 512)
+                            throw std::runtime_error("invalid_post_draw_state");
+                    } else if (main.nested_context.sp && sp == main.nested_context.sp) {
                         if (surface_pass || !main.nested_context.matches(sp, main.nested_surface, command_buffer,
                                 [&](uint64_t a) { return stack_word(engine, a); }))
                             throw std::runtime_error("invalid_nested_context");
@@ -1929,15 +1954,23 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_viewport_caller");
             }
             const bool cx = call.service <= Service::cx_add, uc = call.service >= Service::uc_indirect;
-            auto& [packet, table, count, pending] = cx ? context : uc ? config : shader_list;
+            auto& [packet, table, count, pending, capacity, drawn] = cx ? context : uc ? config : shader_list;
             const auto header = cx ? indirect::cx : uc ? indirect::uc : indirect::sh;
             const auto dcb = call.output;
             if (call.service == Service::cx_indirect || call.service == Service::sh_indirect ||
                 call.service == Service::uc_indirect) {
                 if (!run(cx ? cx_indirect_binding : uc ? uc_indirect_binding : sh_indirect_binding, [&](const auto& args) {
-                    if (args.rdi != dcb || args.rsi != 8 || args.rdx)
+                    if (restart && args.rdi == dcb) {
+                        const auto start = (cx ? context : uc ? config : shader_list).restart(
+                            engine, args, header, restart_end);
+                        restart_end = start + sizeof(indirect::Packet);
+                        return start;
+                    }
+                    if (restart || args.rdi != dcb || args.rsi != 8 || args.rdx)
                         throw std::runtime_error("invalid_register_placeholder");
                     table = count = pending = 0;
+                    capacity = 512;
+                    drawn = false;
                     packet = (cx ? agc_cx_indirect : uc ? agc_uc_indirect : agc_sh_indirect)(engine, args);
                     return packet;
                 })) return event;
@@ -1961,12 +1994,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         source = call.source;
                     } else {
                         // The first bind initializes both lists. The pixel shader appends to each.
-                        auto& bind = count ? pixel_bind : primitive_bind;
+                        auto& bind = (rebind_step || count) ? pixel_bind : primitive_bind;
                         const auto shader = bind.select(engine.memory(), shaders, call.source, cx);
                         pending = (stack_word(engine, shader + 0x58) >> (cx ? 24 : 32)) & 255;
                         source = stack_word(engine, shader + (cx ? 0x18 : 0x20));
                     }
-                    if (!pending || !table || count > 512 || pending > 512 - count || args.rdi != table + count * 8 ||
+                    if (!pending || !table || drawn || count > capacity || pending > capacity - count || args.rdi != table + count * 8 ||
                         args.rdx != pending * 8 || args.rsi != source)
                         throw std::runtime_error("invalid_register_copy");
                     const auto result = services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);

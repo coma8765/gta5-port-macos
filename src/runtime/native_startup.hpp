@@ -119,6 +119,7 @@ struct MainCall {
     struct ContextPair { uint64_t id, wrapper, caller; bool byte; };
     std::vector<ContextPair> context_pairs{};
     uint64_t context_return{};
+    PostDrawContext post_draw{};
     // Matched state callback and the following surface bind.
     uint64_t vertex_config_template{};
     NestedSurface nested_surface{};
