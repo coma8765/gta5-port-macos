@@ -124,6 +124,7 @@ struct FillRenderer::Resources {
     std::map<std::array<Word, fill_words>, id<MTLComputePipelineState>> pipelines;
     std::map<Address, id<MTLBuffer>> buffers;
     unsigned compilations{}, allocations{};
+    uint64_t buffer_hits{}, compute_hits{};
     uint64_t completion_us{};
 };
 
@@ -132,6 +133,17 @@ FillRenderer::~FillRenderer() = default;
 unsigned FillRenderer::compilations() const { return resources->compilations; }
 unsigned FillRenderer::allocations() const { return resources->allocations; }
 uint64_t FillRenderer::completion_us() const { return resources->completion_us; }
+
+metal::CacheStats FillRenderer::stats() const {
+    metal::CacheStats result;
+    result.buffers = resources->allocations;
+    result.compute_pipelines = resources->compilations;
+    result.compute_hits = resources->compute_hits;
+    result.buffer_hits = resources->buffer_hits;
+    for (const auto& [address, buffer] : resources->buffers)
+        result.retained_bytes += buffer.allocatedSize;
+    return result;
+}
 
 int FillEncoder::encode(FillRenderer& renderer, id<MTLCommandBuffer> commands,
                         const FillBatch& batch, std::vector<Destination>& outputs) {
@@ -150,7 +162,10 @@ int FillEncoder::encode(FillRenderer& renderer, id<MTLCommandBuffer> commands,
         return !std::ranges::any_of(batch.steps, [&](const auto& step) { return step.code == item.first; });
     });
     for (const auto& step : batch.steps) {
-        if (r.pipelines.contains(step.code)) continue;
+        if (r.pipelines.contains(step.code)) {
+            ++r.compute_hits;
+            continue;
+        }
         const auto source = emit_fill(decode_fill(step.code));
         NSError* error = nil;
         auto library = [r.device newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()]
@@ -173,6 +188,7 @@ int FillEncoder::encode(FillRenderer& renderer, id<MTLCommandBuffer> commands,
             if (!buffer) return fail("fill_buffer");
             ++r.allocations;
         }
+        else ++r.buffer_hits;
         destinations.push_back({extent.address, buffer});
     }
     // Serial dispatches preserve exact overwrite order. Each lane stores a

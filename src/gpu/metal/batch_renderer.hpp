@@ -1,4 +1,5 @@
 #pragma once
+#include "cache_stats.hpp"
 #include "fill_renderer.hpp"
 #include "gpu/raster.hpp"
 #include "gpu/shader/primitive.hpp"
@@ -56,4 +57,5 @@ public:
     unsigned pipelines() const;
     unsigned allocations() const;
     uint64_t completion_us() const;
+    ps5::gpu::metal::CacheStats stats() const;
 };
