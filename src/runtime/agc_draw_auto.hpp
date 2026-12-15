@@ -18,6 +18,27 @@ inline bool after_register_packets(uint64_t base, uint64_t cursor, std::array<ui
     return true;
 }
 
+// The post-draw flush reuses the earlier compute wrapper. Keep both
+// the recorded vertex range and the draw packet pinned during the sync.
+struct OuterDrawSync {
+    uint64_t packet{}, entry{}, tail{};
+
+    bool intact(cpu::Engine& engine, uint64_t base, uint64_t end) const {
+        if (!base || base > UINT64_MAX - 0x400000 || !packet || packet < base ||
+            packet % 4 || end < packet || end - packet != 12 || end > tail ||
+            tail != base + 0x3fa200 || entry < base + 0x3fd000 ||
+            entry > base + 0x3fdff8 || entry % 8) return false;
+        std::array<uint8_t, 12> bytes{};
+        std::array<uint8_t, 8> pair{};
+        return engine.memory().read(packet, bytes) == cpu::CopyResult::ok &&
+               std::bit_cast<std::array<uint32_t, 3>>(bytes) ==
+                   std::array<uint32_t, 3>{0xc0012d00, 144, 2} &&
+               engine.memory().read(entry, pair) == cpu::CopyResult::ok &&
+               std::bit_cast<std::array<uint32_t, 2>>(pair) ==
+                   std::array<uint32_t, 2>{0x24a, 1104};
+    }
+};
+
 enum class DrawSource { initial, streamed, following, outer };
 
 inline uint64_t agc_draw_auto(cpu::Engine& engine, const cpu::Registers& args, uint64_t committed_cursor,

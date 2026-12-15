@@ -472,6 +472,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     SurfaceUpload outer_surface{};
     bool target_upload{};
     DispatchRestart target_dispatch{};
+    OuterDrawSync draw_sync{};
     auto target_site = main.outer_sync.begin();
     bool viewport_pending{}, outer_writer{};
     OuterViewport outer_viewport{};
@@ -972,7 +973,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!update_active || viewport.return_pc != ret || viewport.rsp != event.exit.state.rsp)
                     return event;
                 next = viewport;
-            } else if (target_dispatch.packet) {
+            } else if (target_dispatch.packet || draw_sync.packet) {
                 if (!update_active || target_site == main.outer_sync.end() ||
                     target_site->return_pc != ret || target_site->rsp != event.exit.state.rsp)
                     return event;
@@ -1105,16 +1106,22 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 !outer_viewport.frame(call.rsp, main.topology_bias, command_buffer, main.nested_surface.storage,
                                       [&](uint64_t a) { return stack_word(engine, a); })) return event;
         }
-        const bool target_sync = target_dispatch.packet != 0;
+        const bool target_sync = target_dispatch.packet || draw_sync.packet;
         if (target_sync) {
+            if (draw_sync.packet)
+                indirect::verify_list(engine, config.packet, indirect::uc, config.table, config.count);
             if (target_site == main.outer_sync.end() || call.return_pc != target_site->return_pc ||
                 call.rsp != target_site->rsp || call.service != target_site->service ||
                 call.output != target_site->output || call.source != target_site->source ||
                 !pixel_order.accepts(call, false) ||
-                !target_dispatch.intact(engine, command_base, pixel_cursor.end) ||
-                !surface_cursor.matches(engine, command_buffer, command_base, pixel_cursor.end, target_dispatch.tail) ||
+                (draw_sync.packet ? (target_dispatch.packet || draw_sync.tail != pixel_cursor.table ||
+                    !draw_sync.intact(engine, command_base, pixel_cursor.end)) :
+                    (target_dispatch.tail != pixel_cursor.table ||
+                    !target_dispatch.intact(engine, command_base, pixel_cursor.end))) ||
+                !surface_cursor.matches(engine, command_buffer, command_base, pixel_cursor.end, pixel_cursor.table) ||
                 !outer_sync_frame(main.outer_sync.front().rsp, main.topology_bias, command_buffer,
-                                  main.nested_surface.storage, [&](uint64_t a) { return stack_word(engine, a); }))
+                                  main.nested_surface.storage, [&](uint64_t a) { return stack_word(engine, a); },
+                                  draw_sync.packet != 0))
                 return event;
         }
         if (surface_pass == &main.after_six && outer_surface.end && !outer_surface.published) {
@@ -2172,7 +2179,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         following_primitive ? &main.third_draw_passes.front() : &main.stream_pass;
             context.drawn = config.drawn = shader_list.drawn = true;
             if (direct_tail.outer) {
+                if (target_site != main.outer_sync.end() || main.outer_sync.empty()) return event;
                 pixel_cursor = {vertex_cursor + 12, command_base + direct_tail.destination_slot()};
+                draw_sync = {vertex_cursor, vertex_entry, pixel_cursor.table};
+                target_site = main.outer_sync.begin();
             } else if (direct_tail.nested) {
                 if (!prior_primitive.pin(engine, previous_primitive + 8) ||
                     !sample_copy.pin(engine, command_base, vertex_cursor)) return event;
@@ -2976,8 +2986,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (target_sync && ++target_site == main.outer_sync.end()) {
                 if (call.service != Service::acquire || call.source) return event;
                 pixel_cursor.end = stack_word(engine, command_buffer + 16);
-                target_dispatch = {};
-                viewport_pending = true;
+                if (draw_sync.packet) {
+                    draw_sync = {};
+                } else {
+                    target_dispatch = {};
+                    viewport_pending = true;
+                }
             }
             if (gain_step) {
                 update_voice = stack_word(engine, call.rsp + 24);
