@@ -14,7 +14,58 @@ static void reject(auto operation, std::string_view reason) {
     throw std::runtime_error("invalid image accepted");
 }
 
+static void test_single_level_samplers() {
+    constexpr Address base = 0x820000;
+    std::array<uint8_t, 64*64*4> rgba{};
+    Snapshot resources[]{{base, rgba}};
+    std::array<Word, 8> image{Word(base >> 8), 0xc3800000, 0x800fc00f, 0x90000fac};
+    constexpr std::array<Word, 4> fixed{0x92, 0, 0, 0};
+    constexpr std::array<Word, 4> ranged{0x92, 0x00fff000, 0x05000000, 0};
+    for (auto sampler : {fixed, ranged}) {
+        auto read = [&]{ return resolve_image(image, sampler, resources); };
+        const auto view = read();
+        check(view.address == base && view.width == 64 && view.height == 64 &&
+              view.row_bytes == 256 && view.bytes.data() == rgba.data() &&
+              view.bytes.size() == rgba.size());
+
+        // Reject every single-bit change, including CLAMP_X/Y/Z, LOD
+        // bounds and bias, both XY filters, Z, mip and border options.
+        for (auto& word : sampler) {
+            for (Word bit = 1; bit; bit <<= 1) {
+                word ^= bit;
+                reject(read, "unsupported_sampler");
+                word ^= bit;
+            }
+        }
+        reject([&]{ resolve_image(image, std::span(sampler).first(3), resources); },
+               "unsupported_sampler");
+        std::array<Word, 5> extended{};
+        std::ranges::copy(sampler, extended.begin());
+        reject([&]{ resolve_image(image, extended, resources); }, "unsupported_sampler");
+
+        // The sampler is never evidence of a valid texture. Keep linear,
+        // single-level, 2D constraints even with the wider sampler LOD range.
+        reject([&]{ resolve_image({}, sampler, resources); }, "invalid_image_descriptor");
+        reject([&]{ resolve_image(std::array<Word, 8>{}, sampler, resources); }, "unsupported_image");
+        reject([&]{ resolve_image(image, sampler, {}); }, "missing_range");
+        for (auto bit : {12, 16, 20, 24, 28}) { // base, last, tiling, dimensionality
+            image[3] ^= 1u << bit;
+            reject(read, "unsupported_image");
+            image[3] ^= 1u << bit;
+        }
+        image[5] = 1u << 4; // MAX_MIP
+        reject(read, "unsupported_image");
+        image[5] = 0;
+    }
+    // Do not mix the LOD and filter words from different profiles.
+    for (auto hybrid : {fixed, ranged}) {
+        hybrid[1] ^= ranged[1];
+        reject([&]{ resolve_image(image, hybrid, resources); }, "unsupported_sampler");
+    }
+}
+
 int main() {
+    test_single_level_samplers();
     constexpr Address base = 0x123456789000;
     std::array<uint8_t, 1024> storage{};
     Snapshot snapshots[]{{base, storage}};

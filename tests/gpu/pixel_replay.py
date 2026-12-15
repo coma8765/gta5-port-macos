@@ -224,6 +224,50 @@ def verify_rebound_pixels(data, old_uv, record, written_uv):
         raise RuntimeError(("vertex dependency was not observable", record, changed))
 
 
+def test_single_level_samplers(path):
+    # Both draws sample the same untouched 64x64 texture. Rebind only S#
+    # before the second draw, which covers every pixel of the final target.
+    image = b"".join(bytes(gradient(x, y)) for y in range(64) for x in range(64))
+    standard = (0x92, 0, 0, 0)
+    ranged = (0x92, 0x00fff000, 0x05000000, 0)
+
+    def sample(sampler, payload, error=None):
+        return run(path, error, image=image, second_source=texture,
+                   vertex=vertex_program, counts=(6, 6), records=6, payload=payload,
+                   rebind=(0xc0047600, 0x14, *sampler))
+
+    # Derivatives are two texels per pixel for minification and half a
+    # texel per pixel for magnification. Keep pixel centers off texel ties.
+    # The first case spans both borders, exercising clamp on X and Y.
+    for scale, origin in ((2, -31.5), (0.5, 16)):
+        payload = bytearray(vertices(rectangle=True))
+        for i in range(6):
+            offset = 24*i + 8
+            u, v = struct.unpack_from("<2f", payload, offset)
+            struct.pack_into("<2f", payload, offset,
+                             origin/64 + u*scale, origin/64 + v*scale)
+        coords = [min(63, max(0, int(origin + (p + 0.5)*scale))) for p in range(64)]
+        expected = b"".join(shade(x, y) for y in coords for x in coords)
+        reference = sample(standard, payload)
+        if reference != expected or sample(ranged, payload) != reference:
+            raise RuntimeError(("nearest clamp mismatch", scale))
+
+    # The ranged sampler cannot authorize an absent, tiled or mipmapped
+    # texture. Rebind all eight T# words and all four S# words together.
+    missing = (0,)*8
+    tiled = (texture >> 8, 0xc3800000, 0x800fc00f, 0x90100fac, 0, 0, 0, 0)
+    mipmapped = (texture >> 8, 0xc3800000, 0x800fc00f, 0x90010fac, 0, 0, 0, 0)
+    for descriptor in (missing, tiled, mipmapped):
+        run(path, b"unsupported_image", image=image, second_source=texture,
+            rebind=(0xc00c7600, 0x0c, *descriptor, *ranged))
+
+    # Reject the whole replay on an invalid second sampler.
+    for index, bit in ((0, 0), (1, 0), (2, 20), (2, 22), (2, 26)):
+        unsupported = list(ranged)
+        unsupported[index] ^= 1 << bit
+        sample(unsupported, vertices(rectangle=True), b"unsupported_sampler")
+
+
 def test_attribute_rebind(path, typed):
     image = b"".join(bytes(gradient(x, y)) for y in range(64) for x in range(64))
     old_uv = (200, 180)
@@ -274,6 +318,7 @@ with tempfile.TemporaryDirectory() as directory:
     run(path, b"unsupported_sync", corrupted=True)
     run(path, b"generated_only", origin=2)
     run(path, b"unsupported_sampler", sampler=0)
+    test_single_level_samplers(path)
     run(path, b"texture_target_alias", source=first)
     run(path, b"invalid_pixel_entry", entry=shader+256)
     run(path, b"missing_pixel_end", pixel=program[:-4]+pack(0))

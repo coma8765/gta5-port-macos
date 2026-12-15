@@ -15,9 +15,14 @@ struct ImageView {
 inline ImageView resolve_image(std::span<const Word> image, std::span<const Word> sampler,
                                std::span<const Snapshot> resources) {
     if (image.size() != 8) throw Error{"invalid_image_descriptor", 0, 0, 0, "resource"};
-    // Normalized nearest, clamp to last texel on all axes, LOD zero.
+    // Mesa src/amd/registers/gfx10-rsrc.json, SQ_IMG_SAMP_WORD0..2.
+    // Both profiles clamp normalized coordinates to the edge and select
+    // nearest XY minification and magnification (word 2 bits 20..23).
+    // The second sets MAX_LOD=0xfff, Z_FILTER=1 and MIP_FILTER=1.
+    // These are equivalent only for the single-level 2D views checked below.
     constexpr Word nearest[]{0x92, 0, 0, 0};
-    if (!std::ranges::equal(sampler, nearest))
+    constexpr Word nearest_ranged[]{0x92, 0x00fff000, 0x05000000, 0};
+    if (!std::ranges::equal(sampler, nearest) && !std::ranges::equal(sampler, nearest_ranged))
         throw Error{"unsupported_sampler", 0, 0, 0, "resource"};
     // 2D, identity XYZW, resource level one, no compression or tiling.
     constexpr Word fixed[]{0, 56u << 20, 1u << 31, 0x90000fac, 0, 0, 0, 0};
