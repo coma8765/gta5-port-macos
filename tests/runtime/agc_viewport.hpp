@@ -81,14 +81,52 @@ inline void test_outer_viewport() {
     services::guest_memcpy(engine->memory(), table, source, bytes.size());
     if (!viewport.check(*engine, source, table, true))
         throw std::runtime_error("outer viewport snapshot rejected");
+    constexpr auto old_table = table - 61 * 8;
+    constexpr auto next = table + 80;
+    auto closes = [&] { return viewport.closes(*engine, old_table, 71, next); };
+    if (!closes() || viewport.closes(*engine, old_table, 70, next - 8) ||
+        viewport.closes(*engine, old_table, 72, next + 8) ||
+        viewport.closes(*engine, old_table + 8, 71, next + 8) ||
+        viewport.closes(*engine, old_table, 71, next - 8) ||
+        viewport.closes(*engine, UINT64_MAX - 7, 71, 560) ||
+        runtime::OuterViewport{}.closes(*engine, old_table, 71, next))
+        throw std::runtime_error("incorrect viewport restart allocation");
     for (auto& byte : bytes) {
         byte ^= 1;
         engine->write(source, bytes);
         engine->write(table, bytes);
-        if (viewport.check(*engine, source, table, true))
+        if (closes() || viewport.check(*engine, source, table, true))
             throw std::runtime_error("rewritten outer viewport accepted");
         byte ^= 1;
     }
+}
+
+inline void test_second_viewport() {
+    using namespace ps5::runtime;
+    constexpr uint64_t sp = 0x100008;
+    std::map<uint64_t, uint64_t> saved{
+        {sp + 0xc8, 640}, {sp + 0xd0, 180}, {sp + 0xe8, 640},
+        {sp + 0xf0, (0x3f800000ull << 32) | 320},
+        {sp + 0x160, 144ull << 32}, {sp + 0x168, (1ull << 32) | 1104}};
+    OuterViewport viewport{};
+    auto word = [&](uint64_t address) { return saved.at(address); };
+    auto valid = [&] { return viewport.next_tile(sp, word); };
+    if (!valid() || viewport.next_tile(0, word) || viewport.next_tile(UINT64_MAX - 0x168, word))
+        throw std::runtime_error("second viewport bounds");
+    for (auto& slot : saved) {
+        ++slot.second;
+        if (valid()) throw std::runtime_error("changed second viewport caller");
+        --slot.second;
+    }
+    saved[sp + 0xf0] = 0;
+    if (valid()) throw std::runtime_error("first viewport origin accepted");
+    saved[sp + 0xf0] = 320;
+    if (!valid()) throw std::runtime_error("unrelated packed value rejected");
+    saved[sp + 0x168] = 1104;
+    if (valid()) throw std::runtime_error("first viewport iteration reused");
+    saved[sp + 0x168] = (1ull << 32) | 1104;
+    saved[sp + 0x160] = 12ull << 32;
+    if (valid()) throw std::runtime_error("stale streamed draw count");
 }
 
 inline void test_surface_frame() {
@@ -434,6 +472,7 @@ inline void test_agc_viewport() {
     test_outer_sampler();
     test_dispatched_surface();
     test_outer_viewport();
+    test_second_viewport();
     test_surface_frame();
     test_viewport_pairs<10>();
     test_viewport_pairs<16>();

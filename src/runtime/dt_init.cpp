@@ -474,7 +474,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     DispatchRestart target_dispatch{};
     OuterDrawSync draw_sync{};
     auto target_site = main.outer_sync.begin();
-    bool viewport_pending{}, outer_writer{};
+    bool viewport_pending{}, outer_writer{}, viewport_restart{}, second_viewport{};
     OuterViewport outer_viewport{};
     enum class SampleStep { inactive, sync, writer, copy };
     auto nested_sample = SampleStep::inactive;
@@ -968,6 +968,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!update_active || site.return_pc != ret || site.rsp != event.exit.state.rsp)
                     return event;
                 next = site;
+            } else if (viewport_restart) {
+                const auto& site = main.viewport_restart;
+                if (!update_active || ret != site.return_pc || event.exit.state.rsp != site.rsp)
+                    return event;
+                next = site;
             } else if (viewport_pending) {
                 const auto& viewport = main.outer_viewport[context.pending != 0];
                 if (!update_active || viewport.return_pc != ret || viewport.rsp != event.exit.state.rsp)
@@ -1097,7 +1102,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             return event;
         // A later callback can share the same trap and stack depth.
         // Match the exact sequence selected for this dispatch.
+        if (viewport_restart && call.service != Service::cx_indirect) return event;
         if (viewport_pending) {
+            if (second_viewport && (!outer_viewport.next_tile(call.rsp,
+                    [&](uint64_t a) { return stack_word(engine, a); }) || context.count ||
+                    context.packet + sizeof(indirect::Packet) != pixel_cursor.end)) return event;
             const auto& viewport = main.outer_viewport[context.pending != 0];
             if (call.return_pc != viewport.return_pc || call.rsp != viewport.rsp ||
                 call.service != (context.pending ? Service::cx_add : Service::cx_copy) ||
@@ -2519,6 +2528,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         command_base + DirectTail::slot - (relocate ? 4096 : 0)))
                     throw std::runtime_error("invalid_interpolant_split");
                 pixel_bind.select(engine.memory(), shaders, rebind.pixel_source(main.rebind_calls));
+            } else if (viewport_restart && restart) {
+                auto word = [&](uint64_t a) { return stack_word(engine, a); };
+                if (!context.drawn || !shader_list.drawn || !config.drawn || surface_pass || next_pass ||
+                    !call.callers || !call.callers->matches(event.exit.state, word) || call.output != command_buffer ||
+                    !outer_viewport.closes(engine, context.table, context.count, event.exit.state.rsi) ||
+                    !outer_viewport.frame(call.rsp, main.topology_bias, command_buffer,
+                                          main.nested_surface.storage, word) ||
+                    !outer_viewport.next_tile(call.rsp, word) ||
+                    !valid_viewport_source(engine, main.viewport_template, call.rsp + 72) ||
+                    !valid_command_buffer(engine, command_buffer, command_base,
+                                          pixel_cursor.end, false, pixel_cursor.table))
+                    throw std::runtime_error("invalid_viewport_restart");
             } else if (restarting && restart) {
                 auto word = [&](uint64_t a) { return stack_word(engine, a); };
                 if (!update_active || next_pass || surface_pass || call.service != Service::cx_indirect ||
@@ -2975,19 +2996,29 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             ++platform_calls;
         } else {
+            if (viewport_restart && call.service == Service::cx_indirect) {
+                viewport_restart = false;
+                second_viewport = viewport_pending = true;
+                pixel_cursor.end = restart_end;
+                outer_viewport = {};
+            }
             if (viewport_pending && call.service == Service::cx_add) {
                 if (context.pending || !outer_viewport.destination || direct_writer_sp ||
                     call.rsp > UINT64_MAX - 0x60 || nested_target != &main.nested_surface) return event;
                 viewport_pending = false;
-                outer_writer = true;
-                direct_writer_sp = call.rsp + 0x60;
-                sync_end = pixel_cursor.end;
+                if (!second_viewport) {
+                    outer_writer = true;
+                    direct_writer_sp = call.rsp + 0x60;
+                    sync_end = pixel_cursor.end;
+                }
             }
             if (target_sync && ++target_site == main.outer_sync.end()) {
                 if (call.service != Service::acquire || call.source) return event;
                 pixel_cursor.end = stack_word(engine, command_buffer + 16);
                 if (draw_sync.packet) {
                     draw_sync = {};
+                    restart_end = pixel_cursor.end;
+                    viewport_restart = true;
                 } else {
                     target_dispatch = {};
                     viewport_pending = true;
