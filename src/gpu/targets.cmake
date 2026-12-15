@@ -3,3 +3,9 @@ add_library(ps5_gpu STATIC src/gpu/commands.cpp src/gpu/shader/literal.cpp
     src/gpu/submission.cpp src/gpu/bridge.cpp)
 target_include_directories(ps5_gpu PUBLIC include src)
 target_link_libraries(ps5_gpu PRIVATE ZLIB::ZLIB)
+
+if(BUILD_TESTING)
+    add_executable(gpu_metal_slots_test tests/gpu/metal_slots.cpp)
+    target_link_libraries(gpu_metal_slots_test PRIVATE ps5_gpu)
+    add_test(NAME gpu.metal.slots COMMAND gpu_metal_slots_test)
+endif()
