@@ -3,6 +3,8 @@
 #include "services/pad.hpp"
 
 #include <atomic>
+#include <functional>
+#include <utility>
 
 namespace ps5::macos {
 // One main-thread writer publishes a complete key state to the guest thread.
@@ -21,21 +23,32 @@ class GuestKeyboard {
     static_assert(count <= 32);
     std::atomic<uint32_t> held_{};
 
+    using Observer = std::function<void(services::Pad::Input, bool)>;
+    Observer observer_;
+
 public:
+    // Main thread only. Reset invalidates queued edges from the old focus.
+    void observe(Observer observer) { observer_ = std::move(observer); }
+
     // Ignore repeats, including those delivered after refocusing the window.
     // Keep aliases distinct so releasing Space while holding Z retains Cross.
     bool key(uint16_t code, bool pressed, bool repeat = false) {
         for (unsigned index = 0; index < count; ++index) {
             if (codes[index] != code) continue;
             const uint32_t mask = 1u << index;
+            const auto before = held_.load();
             if (!pressed) held_.fetch_and(~mask);
             else if (!repeat) held_.fetch_or(mask);
+            if (observer_ && held_.load() != before) observer_(sample(0), false);
             return true;
         }
         return false;
     }
 
-    void reset() { held_.store(0); }
+    void reset() {
+        held_.store(0);
+        if (observer_) observer_(sample(0), true);
+    }
 
     services::Pad::Input sample(uint64_t timestamp_us) const {
         // Button bits, stick center, Y direction and trigger ranges:

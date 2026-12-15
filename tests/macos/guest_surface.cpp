@@ -1,4 +1,5 @@
 #include "macos/guest_surface.hpp"
+#include "macos/pad_channel.hpp"
 #include "services/video_attribute.hpp"
 
 using namespace ps5;
@@ -23,9 +24,11 @@ static void input_to_surface(cpu::Engine& engine) {
     pad.initialize();
     const auto handle = pad.open(1, 0, 0, 0);
     GuestKeyboard keyboard;
-    uint64_t timestamp = 0;
+    PadChannel channel;
+    uint64_t timestamp = 0, consumed = 0;
+    keyboard.observe([&](auto sample, bool reset) { channel.publish(sample, reset); });
+    pad.bind([&] { return channel.sample(consumed, ++timestamp); });
     auto step = [&](uint8_t green) {
-        pad.set_input(handle, keyboard.sample(++timestamp));
         if (pad.read(engine.memory(), handle, input, 1) != 1)
             throw std::runtime_error("missing controller sample");
         auto result = engine.run(thread, 8, std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -39,9 +42,22 @@ static void input_to_surface(cpu::Engine& engine) {
     };
     step(0);
     keyboard.key(49, true);
+    keyboard.key(49, false); // A complete tap between guest reads.
     step(0x40);
+    step(0);
+    keyboard.key(49, true);
     keyboard.reset();
     step(0);
+    keyboard.key(49, true);
+    keyboard.key(49, false);
+    keyboard.reset();
+    keyboard.key(49, true);
+    keyboard.key(49, false);
+    step(0x40);
+    step(0);
+    step(0); // No replay of the pre-reset tap.
+    for (int i = 0; i < 40; ++i) keyboard.key(49, !(i % 2));
+    step(0); // Overrun converges on released, not a stuck key.
 }
 
 static void capture_pair(cpu::Engine& engine) {

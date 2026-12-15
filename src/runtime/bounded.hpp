@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps5/cpu.hpp"
+#include "services/pad.hpp"
 #include "gpu/submission.hpp"
 #include "ps5/loader.hpp"
 
@@ -12,6 +13,7 @@ struct Limits {
     std::chrono::milliseconds timeout{5000};
     std::stop_token cancel{};
     bool upload_slices{};
+    services::Pad::Source pad_input{};
 };
 
 struct Result {

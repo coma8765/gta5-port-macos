@@ -61,6 +61,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
     auto dispatch = [&](unsigned thread, uint64_t stop) {
         Session session(engine, std::array{thread}, 4, limits.max_dispatches - result.dispatches,
                         deadline);
+        session.bind_pad(limits.pad_input);
         if (!result.in_initializer && limits.upload_slices)
             session.enable_upload_slices(limits.max_dispatches, limits.timeout);
         try {

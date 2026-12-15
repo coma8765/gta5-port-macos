@@ -3,7 +3,7 @@ target_include_directories(ui_runner PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_options(ui_runner PRIVATE -fobjc-arc)
 get_filename_component(ctest_dir "${CMAKE_CTEST_COMMAND}" DIRECTORY)
 target_compile_definitions(ui_runner PRIVATE CTEST_DIRECTORY="${ctest_dir}")
-target_link_libraries(ui_runner PUBLIC "-framework Foundation")
+target_link_libraries(ui_runner PUBLIC "-framework Foundation" ps5_guest_window)
 
 add_library(ui_replay STATIC Replay.cpp)
 target_include_directories(ui_replay PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")

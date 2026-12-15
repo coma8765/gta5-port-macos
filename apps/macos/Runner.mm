@@ -1,13 +1,31 @@
 #import "Runner.h"
+#include "macos/pad_channel.hpp"
 #include <cerrno>
+#include <cstdio>
 #include <unistd.h>
 
+using namespace ps5::macos;
+
 @implementation PS5Runner {
+    std::shared_ptr<GuestKeyboard> _keyboard;
     NSTask *_active;
     BOOL _stopRequested;
 }
 
 - (void)run:(NSString *)executable arguments:(NSArray<NSString *> *)arguments
+ completion:(void (^)(NSDictionary *, NSString *, BOOL))completion {
+    [self run:executable arguments:arguments keyboard:nullptr completion:completion];
+}
+
+- (void)detachKeyboard {
+    if (!_keyboard) return;
+    _keyboard->reset();
+    _keyboard->observe({});
+    _keyboard.reset();
+}
+
+- (void)run:(NSString *)executable arguments:(NSArray<NSString *> *)arguments
+   keyboard:(std::shared_ptr<GuestKeyboard>)keyboard
  completion:(void (^)(NSDictionary *, NSString *, BOOL))completion {
     if (_active) {
         dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, @"busy", NO); });
@@ -25,9 +43,25 @@
     NSPipe *output = [NSPipe pipe];
     task.standardOutput = output;
     task.standardInput = NSFileHandle.fileHandleWithNullDevice;
+    if (keyboard) {
+        std::unique_ptr<FILE, decltype(&fclose)> file(tmpfile(), fclose);
+        int fd = file ? fileno(file.get()) : -1;
+        auto channel = ftruncate(fd, sizeof(PadChannel)) ? nullptr : map_pad(fd, true);
+        int input = channel ? dup(fd) : -1;
+        if (input < 0) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, @"pad_channel_failed", NO); });
+            return;
+        }
+        task.standardInput = [[NSFileHandle alloc] initWithFileDescriptor:input closeOnDealloc:YES];
+        task.arguments = [arguments arrayByAddingObject:@"--pad-stdin"];
+        _keyboard = keyboard;
+        _keyboard->reset();
+        _keyboard->observe([channel](auto state, bool reset) { channel->publish(state, reset); });
+    }
     // ps5_live writes qualification logs to stderr. Only stdout is a report.
     task.standardError = NSFileHandle.fileHandleWithNullDevice;
     if (![task launchAndReturnError:nil]) {
+        [self detachKeyboard];
         dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, @"launch_failed", NO); });
         return;
     }
@@ -62,6 +96,7 @@
             else if (!report) error = @"invalid_report";
         }
         dispatch_async(dispatch_get_main_queue(), ^{
+            [self detachKeyboard];
             self->_active = nil;
             // Stop can race delivery of a completed report, including integrity failures.
             BOOL stopped = self->_stopRequested;
@@ -73,6 +108,7 @@
 - (void)stop {
     if (!_active || _stopRequested) return;
     _stopRequested = YES;
+    [self detachKeyboard];
     // Interrupt the task group so qualification and its children stop as well.
     // Keep the slot occupied until the worker has exited.
     NSTask *task = _active;
