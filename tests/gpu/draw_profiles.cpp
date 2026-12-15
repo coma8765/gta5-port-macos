@@ -31,25 +31,46 @@ int main(int argc, char** argv) {
         }
         throw std::runtime_error("fixture register");
     };
+    auto scalar = [&](Address base, size_t offset, float value) {
+        auto& data = bytes(base);
+        if (offset + sizeof(value) > data.size()) throw std::runtime_error("fixture scalar");
+        std::memcpy(data.data()+offset, &value, sizeof(value));
+    };
+    auto drop = [&](Address base) {
+        std::erase_if(c.resources, [&](const auto& r){ return r.address == base; });
+    };
     if (mode.starts_with("color")) {
         set_color_submission(c);
         if (mode == "color_zero") std::fill_n(bytes(0x16000).begin()+4, 4, 0);
         if (mode == "color_phase") std::ranges::fill(bytes(0x15570), 0xff);
         if (mode == "color_alpha") std::fill_n(bytes(0x154e0).begin()+12, 4, 0xff);
         if (mode == "color_corrupt") bytes(0x300040000)[10*4] ^= 4;
+        if (mode == "color_range") scalar(0x154e0, 0, 0x1p121f);
+        if (mode == "color_product" || mode == "color_no_viewport") {
+            // The scale is in range until multiplied by the final active U.
+            scalar(0x16000, 0, 0x1p120f);
+            scalar(0x1000000, 5*32+8, -640);
+            if (mode == "color_no_viewport") drop(0x13000);
+        }
+        if (mode == "color_partial") {
+            drop(0x154e0);
+            scalar(0x15570, 0, NAN);
+        }
         if (mode == "color_short") bytes(0x154e0).resize(12);
         if (mode == "color_missing") {
             std::erase_if(c.resources, [](const auto& r) {
                 return r.address == 0x154e0 || r.address == 0x15570 || r.address == 0x16000;
             });
         }
-    } else if (mode == "procedural" || mode == "procedural_zero" ||
-        mode == "procedural_bad_y" || mode == "procedural_nonfinite_phase") {
+    } else if (mode == "procedural" || mode.starts_with("procedural_")) {
         set_procedural_submission(c);
         if (mode == "procedural_zero") std::fill_n(bytes(0x16000).begin(), 4, 0);
         if (mode == "procedural_bad_y") std::fill_n(bytes(0x16000).begin()+4, 4, 0xff);
         if (mode == "procedural_nonfinite_phase") std::ranges::fill(bytes(0x15570), 0xff);
-    } else if (mode == "interpolated") {
+        if (mode == "procedural_range") scalar(0x15570, 0, 0x1p121f);
+        if (mode == "procedural_reciprocal") scalar(0x16000, 0, 0x1p-121f);
+        if (mode == "procedural_no_vertices") drop(0x1000000);
+    } else if (mode == "interpolated" || mode == "interpolated_uv") {
         // LLVM 19 gfx1030, tests/gpu/interpolation.s
         constexpr Word entry[]{
             0xbfa00001, 0xbefc030c, 0xbeea047e, 0xbefe0a7e,
@@ -96,14 +117,6 @@ int main(int argc, char** argv) {
         }
     } else if (mode == "bad_parameters") std::ranges::fill(bytes(0x16000), 0);
     else if (mode.starts_with("mod_")) {
-        auto scalar = [&](Address base, size_t offset, float value) {
-            auto& data = bytes(base);
-            if (offset + sizeof(value) > data.size()) throw std::runtime_error("fixture scalar");
-            std::memcpy(data.data()+offset, &value, sizeof(value));
-        };
-        auto drop = [&](Address base) {
-            std::erase_if(c.resources, [&](const auto& r){ return r.address == base; });
-        };
         if (mode == "mod_nan") scalar(0x16000, 0, NAN);
         else if (mode == "mod_tiny") scalar(0x16000, 0, 0x1p-121f);
         else if (mode == "mod_huge") scalar(0x16000, 0, 0x1p121f);
@@ -140,10 +153,19 @@ int main(int argc, char** argv) {
         // First destination ends above the 48-bit address limit.
         c.commands.words.at(23) = 0xfffffffc;
         c.commands.words.at(24) = 0x0010ffff;
+    } else if (mode == "masked_uv" || mode == "masked_nan" || mode == "masked_padding") {
+        // Only draw 3 fetches this record (12 at base 24). Its twelve
+        // padding bytes are outside both vertex attributes.
+        scalar(0x2000000, 35*32 + (mode == "masked_padding" ? 20 : 12),
+               mode == "masked_uv" ? 17*180 : NAN);
     } else if (mode == "invalid_vertex") bytes(0x300020000)[0] ^= 1;
     else if (mode == "partial_mask") c = observed_fixture(false,14);
     else if (mode == "invalid_mask") c = observed_fixture(false,15,14);
     else return 1;
+    if (mode == "color_uv" || mode == "procedural_uv" || mode == "filter_uv" || mode == "alpha_uv")
+        scalar(0x1000000, 5*32+12, 17*180);
+    if (mode == "interpolated_uv") scalar(0x2000000, 23*32+12, -17*180);
+    if (mode == "color_vertex") scalar(0x1000000, 5*32, INFINITY);
     const auto packed = encode_submission(c);
     std::cout.write(reinterpret_cast<const char*>(packed.data()), packed.size());
     return std::cout.flush() ? 0 : 1;

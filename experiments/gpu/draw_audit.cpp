@@ -174,10 +174,11 @@ class Audit {
             resolve_primitive_vertex(capture, draw);
             vertex = true;
         });
-        std::optional<Profile> profile;
+        std::optional<DrawFragment> fragment;
         check("fragment_shader", [&] {
-            profile = resolve_draw_fragment(capture, draw, draw.require(0xa1b6)).profile;
+            fragment = resolve_draw_fragment(capture, draw, draw.require(0xa1b6));
         });
+        const auto profile = fragment ? std::optional(fragment->profile) : std::nullopt;
         report << " profile=" << (profile ? profile_name(*profile) : "unresolved");
 
         // Only the checked shader pair establishes which SH words may
@@ -192,8 +193,10 @@ class Audit {
             check("selectors", [&] { primitive().selectors(); selectors = true; });
             check("viewport", [&] { viewport = primitive().viewport(); });
             check("dimensions", [&] { dimensions = primitive().dimensions(); });
+            std::optional<std::array<float,2>> parameters;
+            std::optional<float> phase;
+            std::optional<std::array<float,4>> color;
             if (fragment_resource::uses_parameters(*profile)) {
-                std::optional<float> frequency, phase;
                 check("parameters", [&] {
                     const auto pair = std::bit_cast<std::array<float,2>>(parameter_buffer(draw).load<2>(0, memory));
                     if (*profile == Profile::procedural) {
@@ -202,8 +205,8 @@ class Audit {
                         for (float value : pair) ColorProgram::validate_scale(value);
                     } else {
                         modulation_inputs::validate_pair(pair, draw.offset);
-                        frequency = pair[1];
                     }
+                    parameters = pair;
                 });
                 check("phase", [&] {
                     const float value = std::bit_cast<float>(phase_buffer(draw).load<1>(0x570, memory)[0]);
@@ -213,26 +216,50 @@ class Audit {
                         ColorProgram::validate_phase(value, 0);
                     } else {
                         modulation_inputs::validate_phase(value, draw.offset);
-                        phase = value;
                     }
+                    phase = value;
                 });
                 if (*profile == Profile::color) check("color", [&] {
                     const auto rgba = phase_buffer(draw).load<4>(ColorProgram::color_offset, memory);
-                    ColorProgram::validate_color(std::bit_cast<std::array<float,4>>(rgba), 0);
+                    const auto value = std::bit_cast<std::array<float,4>>(rgba);
+                    ColorProgram::validate_color(value, 0);
+                    color = value;
                 });
-                // Only PARAM1 is accepted for registered modulation in PS5S.
-                if (frequency && phase && vertices && selectors && viewport && dimensions) {
-                    check("modulation", [&] {
-                        const auto bounds = vertex_bounds(vertices->bytes, vertices->stride, *viewport,
-                            *dimensions, PrimitiveRoute::modulation_param1, CoordinateUse::modulated, draw.offset);
-                        modulation_inputs::validate_angle(*frequency, *phase, bounds.max_v, draw.offset);
-                    });
-                }
             } else if (fragment_resource::is_filter(*profile)) {
                 check("filter_step", [&] {
                     const auto step = phase_buffer(draw).load<1>(FilterProgram::step().byte_offset, memory);
                     validate_filter_spacing(std::bit_cast<float>(step[0]), draw.offset);
                 });
+            }
+
+            if (vertices && selectors && viewport && dimensions) {
+                const auto route = draw.require(0xa1b6) == 1 ?
+                    PrimitiveRoute::modulation_param1 : PrimitiveRoute::interpolated;
+                const bool graph = *profile == Profile::color || *profile == Profile::procedural;
+                const auto use = *profile == Profile::modulated ? CoordinateUse::modulated :
+                                 graph ? CoordinateUse::graph :
+                                 *profile == Profile::masked ? CoordinateUse::finite_only : CoordinateUse::sampled;
+                // Keep the existing combined diagnostic for modulation.
+                const bool modulation = *profile == Profile::modulated && parameters && phase;
+                std::optional<VertexBounds> bounds;
+                check(modulation ? "modulation" : "vertex_bounds", [&] {
+                    bounds = vertex_bounds(vertices->bytes, vertices->stride, *viewport,
+                                           *dimensions, route, use, draw.offset);
+                    if (modulation)
+                        modulation_inputs::validate_angle((*parameters)[1], *phase, bounds->max_v, draw.offset);
+                });
+
+                // A missing or invalid load has its own diagnostic. Never
+                // validate arithmetic against placeholder constants.
+                if (graph && bounds && parameters && phase && (*profile != Profile::color || color)) {
+                    check("graph", [&] {
+                        const std::array args{(*parameters)[0], (*parameters)[1], *phase};
+                        if (*profile == Profile::procedural)
+                            std::get<ProceduralProgram>(fragment->graph).validate_inputs(args, bounds->max_abs_uv);
+                        else
+                            std::get<ColorProgram>(fragment->graph).validate_inputs(args, *color, bounds->max_abs_uv);
+                    });
+                }
             }
         }
         surfaces(draw, vertex ? profile : std::nullopt);

@@ -10,6 +10,7 @@
 #include "gpu/submission.hpp"
 
 #include <bitset>
+#include <variant>
 
 namespace ps5::gpu {
 namespace fragment_resource {
@@ -254,9 +255,14 @@ inline Profile identify(const RegisteredEntry& entry) {
     throw e;
 }
 
+// Retain the graph built while checking the registered extent. Offline
+// validation needs this exact graph once the draw's inputs are available.
+using FragmentGraph = std::variant<std::monostate, ProceduralProgram, ColorProgram>;
+
 // Explicit decoder probes allow arbitrary supported SGPR allocations.
 // A routed draw must additionally match the concrete resource layout.
-inline WordBuffer extract_program(const RegisteredEntry& program, Profile profile, bool routed = false) {
+inline WordBuffer extract_program(const RegisteredEntry& program, Profile profile, bool routed = false,
+                                  FragmentGraph* graph = nullptr) {
     const auto entry = program.binding.entry();
     const auto offset = program.binding.offset;
     auto extract = [&](std::size_t words, auto decode) {
@@ -300,8 +306,16 @@ inline WordBuffer extract_program(const RegisteredEntry& program, Profile profil
         const auto& r = program.resource;
         const std::size_t available = (r.bytes.size() - (entry - r.address)) / sizeof(Word);
         const auto limit = profile == Profile::color ? max_color_words : max_procedural_words;
-        return extract(std::min(available, limit), [profile](auto& words) {
-            words.resize(profile == Profile::color ? color_extent(words) : procedural_extent(words));
+        return extract(std::min(available, limit), [profile, graph](auto& words) {
+            std::size_t consumed{};
+            if (profile == Profile::color) {
+                auto program = color_detail::decode(words, &consumed);
+                if (graph) *graph = std::move(program);
+            } else {
+                auto program = procedural_detail::decode(words, &consumed);
+                if (graph) *graph = std::move(program);
+            }
+            words.resize(consumed);
         });
     }
     case Profile::alpha_composite:
@@ -374,6 +388,7 @@ inline WordBuffer resolve_bound_modulation(const SubmissionCapture& capture, con
 struct DrawFragment {
     fragment_resource::Profile profile;
     WordBuffer code;
+    fragment_resource::FragmentGraph graph;
 };
 
 inline void validate_draw_inputs(const CommandEvent& draw, Word inputs) {
@@ -394,6 +409,8 @@ inline DrawFragment resolve_draw_fragment(const SubmissionCapture& capture, cons
         : profile == Profile::interpolated || profile == Profile::masked;
     if (draw.require(0xa1b6) != inputs || !compatible)
         throw Error{"unsupported_input_control", draw.offset};
-    return {profile, extract_program(entry, profile, true)};
+    DrawFragment result{profile, {}, {}};
+    result.code = extract_program(entry, profile, true, &result.graph);
+    return result;
 }
 }
