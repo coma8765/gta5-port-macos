@@ -1,6 +1,7 @@
 #import <Metal/Metal.h>
 #include "pixel_renderer.hpp"
 #include "gpu/shader/pixel.hpp"
+#include "gpu/shader/interpolation_msl.hpp"
 #include "gpu/shader/vertex.hpp"
 #include "gpu/shader/attribute.hpp"
 
@@ -17,6 +18,27 @@ vertex PixelInput triangle(uint id [[vertex_id]]) {
     return {float4(uv * float2(2, -2) + float2(-1, 1), 0, 1), uv};
 }
 )";
+
+std::string interpolated_source(std::span<const Word> code) {
+    const auto program = decode_interpolation(code);
+    if (program.m0_sgpr() != 12 || program.resource_sgpr() != 0 || program.sampler_sgpr() != 8) {
+        Error e{"unsupported_interpolation_bindings",
+                program.m0_sgpr() != 12 ? 1 : program.sample_offset()};
+        e.at_word("fragment", code);
+        throw e;
+    }
+    // Address words individually. A struct containing float4 would pad
+    // the stride to 32 bytes, reading past the final packed record.
+    return emit_interpolation(program) + R"(
+vertex Interpolated triangle(uint id [[vertex_id]], device const uint* records [[buffer(0)]]) {
+    device const uint* p = records + id * 7;
+    float4 clip = as_type<float4>(uint4(p[0], p[1], p[2], p[3]));
+    float2 uv = as_type<float2>(uint2(p[4], p[5]));
+    float4 color = float4(as_type<uchar4>(p[6])) / 255.0f;
+    return {clip, color, float4(uv, 0, 0)};
+}
+)";
+}
 
 int fail(const char* stage, NSError* error = nil) {
     std::cerr << stage << (error ? error.localizedDescription.UTF8String : "") << '\n';
@@ -47,9 +69,11 @@ struct PixelRenderer::Resources {
     id<MTLCommandQueue> queue;
     id<MTLSamplerState> sampler;
 
-    // Match both stages exactly. An empty vertex key denotes the control.
+    // An empty guest vertex key denotes one of two generated stages.
+    // Match the mode as well as both guest programs exactly.
     // Invocation data and addresses never become compilation inputs.
     struct Variant {
+        Mode mode;
         std::vector<Word> code, vertex;
         id<MTLLibrary> library;
         id<MTLRenderPipelineState> pipeline[2]{};
@@ -57,10 +81,10 @@ struct PixelRenderer::Resources {
     std::array<Variant, 4> variants{};
     unsigned translations{}, pipelines{};
 
-    int prepare(std::span<const Word> code, std::span<const Word> vertex,
+    int prepare(Mode mode, std::span<const Word> code, std::span<const Word> vertex,
                 bool blend, Variant*& result) {
         for (auto& v : variants) {
-            if (v.library && std::ranges::equal(v.code, code) &&
+            if (v.library && v.mode == mode && std::ranges::equal(v.code, code) &&
                 std::ranges::equal(v.vertex, vertex)) {
                 result = &v;
                 break;
@@ -69,9 +93,14 @@ struct PixelRenderer::Resources {
         Variant candidate{};
         if (!result) {
             // Decode before touching Metal, and retain owned code on success.
-            auto source = emit_pixel(decode_pixel(code));
-            if (vertex.empty()) source += control_vertex;
-            else {
+            candidate.mode = mode;
+            std::string source;
+            if (mode == Mode::interpolated) {
+                source = interpolated_source(code);
+            } else if (vertex.empty()) {
+                source = emit_pixel(decode_pixel(code)) + control_vertex;
+            } else {
+                source = emit_pixel(decode_pixel(code));
                 // The first opcode selects the decoder. Validate the full
                 // program even when its data extent matches another ABI.
                 if (is_attribute(vertex)) source += emit_attribute(decode_attribute(vertex));
@@ -138,12 +167,29 @@ int PixelRenderer::draw(std::span<const Word> code, const ImageView& texture,
                                    : state.vertex_count == 3 || state.vertex_count == 6;
     if (!valid_count || vertices.size() != bytes)
         throw Error{"invalid_vertex_buffer", 0, 0, vertices.size(), "resource"};
+    return encode(Mode::pixel, code, texture, target, state, out, vertex, vertices);
+}
+
+int PixelRenderer::draw_interpolated(std::span<const Word> code, const ImageView& texture,
+                                     const ImageView& target, const RasterState& state,
+                                     std::vector<uint8_t>& out, std::span<const uint8_t> vertices) {
+    validate_raster(state, target.width, target.height, 0);
+    if (state.vertex_count != 3 && state.vertex_count != 6)
+        throw Error{"unsupported_draw", 0};
+    if (vertices.size() != state.vertex_count * 28)
+        throw Error{"invalid_vertex_buffer", 0, 0, vertices.size(), "resource"};
+    return encode(Mode::interpolated, code, texture, target, state, out, {}, vertices);
+}
+
+int PixelRenderer::encode(Mode mode, std::span<const Word> code, const ImageView& texture,
+                          const ImageView& target, const RasterState& state, std::vector<uint8_t>& out,
+                          std::span<const Word> vertex, std::span<const uint8_t> vertices) {
     validate(texture);
     validate(target);
     @autoreleasepool {
         auto& r = *resources;
         Resources::Variant* variant = nullptr;
-        if (int rc = r.prepare(code, vertex, state.source_over, variant)) return rc;
+        if (int rc = r.prepare(mode, code, vertex, state.source_over, variant)) return rc;
         auto src = upload(r.device, texture, MTLTextureUsageShaderRead);
         auto dst = upload(r.device, target, MTLTextureUsageRenderTarget);
         if (!src || !dst) return fail("pixel_textures");
@@ -158,7 +204,7 @@ int PixelRenderer::draw(std::span<const Word> code, const ImageView& texture,
         [encoder setRenderPipelineState:variant->pipeline[state.source_over]];
         [encoder setViewport:MTLViewport{state.x, state.y, state.width, state.height, 0, 1}];
         [encoder setScissorRect:MTLScissorRect{state.left, state.top, state.scissor_width, state.scissor_height}];
-        if (!vertex.empty())
+        if (!vertices.empty())
             [encoder setVertexBytes:vertices.data() length:vertices.size() atIndex:VertexFetch::buffer_slot];
         [encoder setFragmentTexture:src atIndex:PixelSample::texture_slot];
         [encoder setFragmentSamplerState:r.sampler atIndex:PixelSample::sampler_slot];

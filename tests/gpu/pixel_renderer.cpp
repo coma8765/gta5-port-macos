@@ -227,6 +227,107 @@ static int guest_triangle(std::span<const Word> pixel, const ImageView& texture,
     return 0;
 }
 
+static int interpolated(std::span<const Word> control, const ImageView& texture,
+                        const ImageView& target, RasterState state) {
+    // gfx1030 tests/gpu/interpolation.s, including the two RTZ packs.
+    Word code[]{
+        0xbfa00001, 0xbefc030c, 0xbeea047e, 0xbefe0a7e,
+        0xc8200400, 0xc8240500, 0xc8300200, 0xc8280000, 0xc8250501, 0xc8210401,
+        0xf0800f08, 0x00400408,
+        0xc82c0100, 0xc8000300, 0xc8290001, 0xc8310201, 0xc82d0101, 0xc8010301,
+        0xbf8c3f70, 0x1008090a, 0x100a1705, 0x100c1906, 0x100e0f00,
+        0x5e120f06, 0x5e100b04, 0xbefe046a, 0xf8001c0f, 0x00000908, 0xbf810000
+    };
+    struct Record {
+        std::array<float, 4> position;
+        std::array<float, 2> uv;
+        Pixel rgba;
+    };
+    static_assert(sizeof(Record) == 28);
+    constexpr Pixel magenta{255,0,255,255};
+    const Record tl{{-2, 2,0,2}, {0,0}, magenta}, tr{{2, 2,0,2}, {1,0}, magenta};
+    const Record bl{{-2,-2,0,2}, {0,1}, magenta}, br{{2,-2,0,2}, {1,1}, magenta};
+    std::array records{tl, tr, bl, tr, br, bl};
+    PixelRenderer renderer;
+    std::vector<uint8_t> out;
+    auto render = [&](unsigned variants) {
+        auto data = std::bit_cast<std::array<uint8_t, 168>>(records);
+        if (int rc = renderer.draw_interpolated(code, texture, target, state, out,
+                                                std::span(data).first(state.vertex_count * 28)))
+            return rc;
+        check(renderer.translations() == variants && renderer.pipelines() == variants,
+              "incorrect interpolation cache key");
+        return 0;
+    };
+    auto at = [&](Word x, Word y, Pixel color) {
+        check(out.size() == target.bytes.size() &&
+              std::equal(color.begin(), color.end(), out.begin() + y * target.row_bytes + 4 * x),
+              "incorrect interpolated color");
+    };
+    if (int rc = render(1)) return rc;
+    at(1, 1, {220,0,60,128});
+    at(1, 10, {20,0,220,128});
+    at(14, 14, {20,40,60,255}); // outside the first triangle
+    // Change only the vertex colors. At pixel center (1.5,1.5), the
+    // top-left weight is 13/16. The other two corners supply no red.
+    records[1].rgba = records[2].rgba = {0,0,255,255};
+    if (int rc = render(1)) return rc;
+    at(1, 1, {179,0,60,128});
+    state.vertex_count = 6;
+    for (auto& record : records) record.rgba = {128,255,0,128};
+    if (int rc = render(1)) return rc;
+    at(1, 1, {110,40,0,64});
+    at(10, 1, {10,240,0,64});
+    at(14, 14, {127,254,0,64});
+    code[24] = 0x5e100905; // pack v5,v4 into v8
+    if (int rc = render(2)) return rc;
+    at(1, 1, {40,110,0,64});
+    at(10, 1, {240,10,0,64});
+    code[24] = 0x5e100b04;
+    if (int rc = render(2)) return rc;
+    at(1, 1, {110,40,0,64});
+
+    // Cache both modes before attempting to use either program with the
+    // other mode. Both would otherwise have an empty guest vertex key.
+    state.vertex_count = 3;
+    if (int rc = renderer.draw(control, texture, target, state, out)) return rc;
+    const auto before = out;
+    auto reject = [&](auto draw) {
+        try {
+            draw();
+        } catch (const Error&) {
+            check(renderer.translations() == 3 && renderer.pipelines() == 3 && out == before,
+                  "failed interpolation changed cache or output");
+            return;
+        }
+        throw std::runtime_error("invalid interpolation accepted");
+    };
+    auto data = std::bit_cast<std::array<uint8_t, 168>>(records);
+    auto invalid = [&](std::span<const Word> shader, size_t size) {
+        reject([&] {
+            renderer.draw_interpolated(shader, texture, target, state, out, std::span(data).first(size));
+        });
+    };
+    reject([&] { renderer.draw(code, texture, target, state, out); });
+    reject([&] {
+        auto streamed = state;
+        streamed.vertex_count = 24;
+        std::array<uint8_t, 24 * 28> full{};
+        renderer.draw_interpolated(code, texture, target, streamed, out, full);
+    });
+    invalid(control, 84);
+    for (auto size : {0, 83, 85, 168}) invalid(code, size);
+    invalid(std::span(code).first(28), 84);
+    code[1] = 0xbefc030d; // m0 from s13
+    invalid(code, 84);
+    code[1] = 0xbefc030c;
+    code[11] = 0x00440408; // image s[16:23]
+    invalid(code, 84);
+    code[11] = 0x00800408; // sampler s[16:19]
+    invalid(code, 84);
+    return 0;
+}
+
 int main() try {
     PixelRenderer renderer;
     Word code[]{0xf0800f08, 0x00400200, 0xbf8c3f70,
@@ -268,6 +369,7 @@ int main() try {
     at(1, 10, {10,20,110,128});
     at(15, 15, clear);
     if (int rc = guest_triangle(code, src, dst, raster, out)) return rc;
+    if (int rc = interpolated(code, src, dst, raster)) return rc;
     raster.source_over = true;
     if (int rc = draw(1, 2)) return rc;
     at(1, 1, {65,30,45,255});
