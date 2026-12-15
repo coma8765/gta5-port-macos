@@ -97,12 +97,31 @@ using namespace ps5::macos;
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             [self detachKeyboard];
+            self->_paused = NO;
             self->_active = nil;
             // Stop can race delivery of a completed report, including integrity failures.
             BOOL stopped = self->_stopRequested;
             completion(report, stopped && !report ? @"cancelled" : error, stopped);
         });
     });
+}
+
+- (BOOL)pause {
+    // NSTask counts nested suspensions. Accept exactly one per resume.
+    if (_paused || _stopRequested || !_active.running || ![_active suspend]) return NO;
+    _paused = YES;
+    if (_keyboard) _keyboard->reset();
+    return YES;
+}
+
+- (BOOL)resume {
+    if (!_paused || _stopRequested || !_active.running) return NO;
+    // Discard input queued between suspension and AppKit losing focus before
+    // letting the worker sample again, including on a failed resume attempt.
+    if (_keyboard) _keyboard->reset();
+    if (![_active resume]) return NO;
+    _paused = NO;
+    return YES;
 }
 
 - (void)stop {
@@ -112,11 +131,15 @@ using namespace ps5::macos;
     // Interrupt the task group so qualification and its children stop as well.
     // Keep the slot occupied until the worker has exited.
     NSTask *task = _active;
+    // A suspended worker cannot run its cooperative cancellation handler.
+    if (_paused && task.running && [task resume]) _paused = NO;
     if (task.running) [task interrupt];
     // A stop can race the creation of a qualification child. Give the
     // cooperative handler time to finish before terminating that same group.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (self->_active == task && task.running) [task terminate];
+        if (self->_active != task || !task.running) return;
+        if (self->_paused && [task resume]) self->_paused = NO;
+        [task terminate];
     });
 }
 @end
