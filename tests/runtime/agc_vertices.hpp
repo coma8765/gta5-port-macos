@@ -7,7 +7,120 @@
 #include <bit>
 #include <stdexcept>
 
+inline void test_static_draw_sync() {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    constexpr uint64_t base = 0x400000, top = base + 0x400000;
+    constexpr uint64_t packet = base + 0x200, entry = top - 0x2d78;
+    constexpr uint64_t tail = top - 0x8600, source = top - 0x7400;
+    auto engine = cpu::unicorn();
+    engine->map(base, top - base, 6);
+    engine->protect_data(base, top - base, 6);
+    constexpr uint64_t dcb = 0x20000;
+    engine->map(dcb, 16384, 6);
+    auto put = [&](uint64_t at, const auto& value) {
+        engine->write(at, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    StaticDrawSync frozen{packet, entry, tail};
+    frozen.views.fill(0x31);
+    put(packet, std::array<uint32_t, 3>{0xc0012d00, 6, 2});
+    put(entry, uint64_t{0x24a});
+    put(tail, frozen.views);
+    put(source, frozen.views);
+    RegisterList cx{base, tail + 512, 35}, sh{base + 20, top - 8192 + 64, 6}, uc{base + 40, entry - 24, 4};
+    auto install = [&](RegisterList list, uint32_t header) {
+        put(list.packet, indirect::Packet{header, uint32_t(list.table), 0, 0x80000000, uint32_t(list.count)});
+        for (uint64_t i = 0; i < list.count; ++i)
+            if (list.table + 8 * i != entry) put(list.table + 8 * i, (i << 32) | (0x240 + i));
+    };
+    install(cx, indirect::cx);
+    install(sh, indirect::sh);
+    install(uc, indirect::uc);
+    auto valid = [&] { return frozen.intact(*engine, base, packet + 12, cx, sh, uc); };
+    if (valid()) throw std::runtime_error("unpublished register lists accepted");
+    for (auto* list : {&cx, &sh, &uc}) {
+        ++list->count;
+        if (frozen.pin(*engine, base, cx, sh, uc)) throw std::runtime_error("wrong register count accepted");
+        --list->count;
+        list->pending = 1;
+        if (frozen.pin(*engine, base, cx, sh, uc)) throw std::runtime_error("pending register copy accepted");
+        list->pending = 0;
+    }
+    if (!frozen.pin(*engine, base, cx, sh, uc) || !valid())
+        throw std::runtime_error("static draw flush rejected");
+    // Model guest execution between the draw, EVENT_WRITE(16) and
+    // EVENT_WRITE(46). Header counts and addresses remain unchanged.
+    put(dcb, std::array<uint64_t, 7>{base, top, packet + 12, tail, 0, 0, 0});
+    auto event = [&](uint32_t type) {
+        indirect::verify_list(*engine, cx.packet, indirect::cx, cx.table, cx.count);
+        indirect::verify_list(*engine, sh.packet, indirect::sh, sh.table, sh.count);
+        indirect::verify_list(*engine, uc.packet, indirect::uc, uc.table, uc.count);
+        if (!valid()) return false;
+        agc_event_write(*engine, {.rdi = dcb, .rsi = type});
+        return true;
+    };
+    for (auto type : {16u, 46u}) {
+        for (auto* list : {&cx, &sh, &uc}) {
+            for (auto at : {list->table + 4, list->table + list->count * 8 - 1}) {
+                std::array<uint8_t, 1> prior{};
+                std::array<uint8_t, 8> up{}, after{};
+                std::array<uint8_t, 16> events{}, checked{};
+                engine->read(at, prior);
+                engine->read(dcb + 16, up);
+                engine->read(packet + 12, events);
+                put(at, uint8_t(prior[0] ^ 1));
+                if (event(type) || frozen.pin(*engine, base, cx, sh, uc))
+                    throw std::runtime_error("changed live pairs authorized a flush");
+                engine->read(dcb + 16, after);
+                engine->read(packet + 12, checked);
+                if (after != up || checked != events) throw std::runtime_error("rejected flush advanced DCB");
+                put(at, prior);
+            }
+        }
+        if (!event(type)) throw std::runtime_error("restored register lists rejected");
+    }
+    put(cx.table + cx.count * 8, uint8_t{1});
+    put(sh.table + sh.count * 8, uint8_t{1});
+    put(uc.table + uc.count * 8, uint8_t{1});
+    if (!valid()) throw std::runtime_error("unreferenced register bytes pinned");
+    for (auto address : {packet, packet + 4, packet + 8, entry, entry + 4,
+                         tail, tail + 31, source, source + 31}) {
+        std::array<uint8_t, 1> old{};
+        engine->read(address, old);
+        put(address, uint8_t(old[0] ^ 1));
+        if (valid()) throw std::runtime_error("changed static draw accepted");
+        put(address, old);
+    }
+    for (auto field : {&StaticDrawSync::packet, &StaticDrawSync::entry, &StaticDrawSync::tail}) {
+        ++(frozen.*field);
+        if (valid()) throw std::runtime_error("shifted static draw accepted");
+        --(frozen.*field);
+    }
+    // Neither a valid pair in the previous UC slot nor an older draw
+    // with the same opcode is sufficient for this transition.
+    std::array<uint8_t, 8> old_pair{};
+    engine->read(entry - 8, old_pair);
+    put(entry - 8, uint64_t{0x24a});
+    frozen.entry -= 8;
+    if (valid()) throw std::runtime_error("earlier UC slot accepted");
+    frozen.entry += 8;
+    put(entry - 8, old_pair);
+    put(packet - 12, std::array<uint32_t, 3>{0xc0012d00, 6, 2});
+    frozen.packet -= 12;
+    if (valid()) throw std::runtime_error("earlier draw accepted");
+    frozen.packet += 12;
+    put(packet + 4, uint32_t{144});
+    if (valid()) throw std::runtime_error("viewport draw accepted as static");
+    put(packet + 4, uint32_t{6});
+    put(source + 32, uint8_t{1});
+    put(tail + 32, uint8_t{1});
+    if (!valid() || frozen.intact(*engine, base, packet + 16, cx, sh, uc) ||
+        frozen.intact(*engine, UINT64_MAX - 4095, packet + 12, cx, sh, uc))
+        throw std::runtime_error("wrong static draw bounds");
+}
+
 inline void test_agc_vertices() {
+    test_static_draw_sync();
     using namespace ps5;
     using namespace ps5::gpu;
     constexpr Address scratch = 0x80000, base = services::DirectMemory::base;

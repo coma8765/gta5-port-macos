@@ -480,6 +480,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     bool target_upload{};
     DispatchRestart target_dispatch{};
     OuterDrawSync draw_sync{};
+    StaticDrawSync static_sync{};
     auto target_site = main.outer_sync.begin();
     bool viewport_pending{}, outer_writer{}, viewport_restart{};
     uint32_t tile{};
@@ -1256,6 +1257,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             !main.primitive_copy || call.return_pc != main.primitive_copy->return_pc)) return event;
         if (nested_sample == SampleStep::writer &&
             call.service != (direct_packet ? Service::payload : Service::pixel_direct)) return event;
+        if (static_sync.packet) {
+            if (pixel_step != PixelStep::flush || nested_target != &main.after_static ||
+                static_sync.tail != pixel_cursor.table ||
+                !static_sync.intact(engine, command_base, pixel_cursor.end, context, shader_list, config) ||
+                !valid_post_clear_selection(engine, main.topology_bias, *nested_target, 0x1f))
+                return event;
+            indirect::verify_list(engine, config.packet, indirect::uc, config.table, config.count);
+            indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
+            indirect::verify_list(engine, shader_list.packet, indirect::sh, shader_list.table, shader_list.count);
+        }
         if (pixel_step != PixelStep::inactive) {
             if (!surface_cursor.matches(engine, command_buffer, command_base, pixel_cursor.end, pixel_cursor.table))
                 return event;
@@ -2265,6 +2276,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     restarted_target.end = sync_end;
                 }
                 if (pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler) {
+                    static_sync = {};
                     pixel_cursor.end = stack_word(engine, command_buffer + 16);
                     pixel_step = pixel_step == PixelStep::flush ? PixelStep::upload : PixelStep::restore;
                 }
@@ -2362,6 +2374,17 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         throw std::runtime_error("invalid_draw_cursor");
                     const auto source = direct_tail.outer ? DrawSource::outer : !streamed ? DrawSource::initial :
                                         following_primitive ? DrawSource::following : DrawSource::streamed;
+                    if (direct_tail.after_static()) {
+                        if (nested_target != &main.after_static || !staged_vertices || static_sync.packet ||
+                            direct_flush || outer_flush || clearing_target || target_upload ||
+                            pixel_step != PixelStep::inactive)
+                            throw std::runtime_error("invalid_static_draw_state");
+                        StaticDrawSync pending{vertex_cursor, vertex_entry, command_base + direct_tail.destination_slot(),
+                                               *staged_vertices};
+                        if (!pending.pin(engine, command_base, context, shader_list, config))
+                            throw std::runtime_error("invalid_static_draw_registers");
+                        static_sync = pending;
+                    }
                     const auto packet = agc_draw_auto(engine, args, vertex_cursor, source);
                     // Pin the bytes at packet publication, before guest execution resumes.
                     if (streamed) {
@@ -2392,6 +2415,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     !prior_primitive.pin(engine, previous_primitive + 8)) return event;
                 pixel_cursor = {vertex_cursor + 12, command_base + direct_tail.destination_slot()};
                 restarting = &main.after_static;
+            } else if (direct_tail.after_static()) {
+                pixel_cursor = {vertex_cursor + 12, static_sync.tail};
+                pixel_step = PixelStep::flush;
             } else if (direct_tail.nested) {
                 if (!prior_primitive.pin(engine, previous_primitive + 8) ||
                     !sample_copy.pin(engine, command_base, vertex_cursor)) return event;
