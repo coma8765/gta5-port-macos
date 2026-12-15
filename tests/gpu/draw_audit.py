@@ -62,8 +62,9 @@ fill = pack(0xd7460001, 0x04010c08, 0x7e0c0206, 0x7e080204, 0x7e0e0207,
     0x7e0a0205, 0xe01c2000, 0x80000401, 0xbf810000)
 
 
-def frame(*, missing=False, corrupt=False, late=False, repeat=False, bad_clear=False, sync=True,
-          omit_clear=False, bad_sampler=False, omit_image=False):
+def frame(*, missing=False, corrupt=False, late=None, repeat=False, bad_clear=False, sync=True,
+          omit_clear=False, bad_sampler=False, omit_image=False, interleave=None, acquire_next=True,
+          release=True, late_release=True, feedback=False, second_width=64):
     cmd = [0xc0001200, 9, 0xc004105c, 1, 0, 1, 0, 0]
     resources = {}
 
@@ -87,10 +88,10 @@ def frame(*, missing=False, corrupt=False, late=False, repeat=False, bad_clear=F
     shader(ps, 1, modulation)
     shader(alt, 1, (mask[:-4]+pack(0)) if corrupt else mask)
 
-    def clear(dst, count=4096):
+    def clear(dst, count=4096, uniform=True):
         cmd.extend([0xc0037600, 0x207, 64, 1, 1, 0xc0027600, 0x20c, kernel >> 8, 0,
                     0xc0027600, 0x212, 0x402c0041, 0x90,
-                    0xc0087600, 0x240, dst, 0x100000, count, 0x4bfac, 1, 1, 1, 1,
+                    0xc0087600, 0x240, dst, 0x100000, count, 0x4bfac, 1, 1, 1, 1 if uniform else 2,
                     0xc0031500, count, 1, 1, 0x61])
 
     def table(op, addr, *pairs):
@@ -138,14 +139,40 @@ def frame(*, missing=False, corrupt=False, late=False, repeat=False, bad_clear=F
     if not missing:
         resources.update({0x8000: pack(0x42800000, 0x42800000), 0x8100: pack(64, 64),
                           0x8300: pack(0, 1), 0x8970: pack(0), 0x8500: pack(0x3e000000, 0)})
-    if sync:
+    if sync and release:
         acquire()
+    if interleave:
+        if interleave == "sample":
+            clear(first)
+        elif interleave == "unrelated":
+            clear(0x320000)
+        elif interleave == "deferred":
+            clear(source)
+        elif interleave == "both":
+            clear(first)
+            clear(second)
+        elif interleave == "alias":
+            clear(first + 16)
+        elif interleave == "bad":
+            clear(first, uniform=False)
+        else:
+            raise ValueError(interleave)
+        if acquire_next:
+            acquire()
     table(0xc0036300, 0x4100, 8, alt >> 8, 9, 0)
     table(0xc0039f00, 0x6100, 0x318, (first if repeat else second) >> 8,
-          0x1b6, 2, 0x191, 0, 0x192, 1)
-    cmd.extend([0xc0087600, 0x0c, *image(source if repeat else first), 0xc0012d00, 6, 2])
+          0x1b6, 2, 0x191, 0, 0x192, 1, 0x3b0, ((second_width-1) << 14) | 63)
+    sample = second if feedback else source if repeat else first
+    cmd.extend([0xc0087600, 0x0c, *image(sample), 0xc0012d00, 6, 2])
     if late:
-        clear(first)
+        if late_release:
+            acquire()
+        if late in ("unrelated", "unrelated_then_sample"):
+            clear(0x320000)
+        if late is True or late in ("sample", "unrelated_then_sample"):
+            clear(first)
+        if late in ("target", "bad"):
+            clear(second, uniform=late != "bad")
     data = bytearray(struct.pack("<4s4IQI", b"PS5S", 1, 1, 2, 1, 0x4000, len(resources)))
     data += struct.pack("<QI", 0x10000, len(cmd)) + pack(*cmd) + bytes(24)
     for addr, body in resources.items():
@@ -190,13 +217,64 @@ with tempfile.TemporaryDirectory() as directory:
     assert audit(path, bad_clear=True)[1]["target_clear"] == "tiled_extent"
     assert audit(path, sync=False)[0]["ordering"] == "missing_acquire"
     assert audit(path, sync=False)[1]["image_source"] == "missing_acquire"
-    assert audit(path, repeat=True)[1]["target_source"] == "repeated_target"
+    one, two, summary = audit(path, repeat=True)
+    assert summary["status"] == "checked"
+    assert one["image_version"] == one["target_load_version"] == "1"
+    assert one["target_store_version"] == two["target_load_version"] == "2"
+    assert two["target_source"] == "prior_target" and two["target_store_version"] == "3"
+    assert two["image_source"] == "clear" and two["image_version"] == "1"
+    one, two, summary = audit(path, repeat=True, release=False)
+    assert summary["status"] == "incomplete" and two["ordering"] == "missing_acquire"
+    assert "target_store_version" not in two
+    one, two, summary = audit(path, repeat=True, second_width=65)
+    assert summary["status"] == "incomplete" and two["target_source"] == "incompatible_surface_view"
+    assert "target_store_version" not in two
+    assert audit(path, feedback=True)[1]["image_source"] == "surface_feedback"
     assert audit(path, missing=True, bad_sampler=True)[0]["image"] == "unsupported_sampler"
     assert audit(path, omit_image=True)[0]["image"] == "missing_register"
     one, two, summary = audit(path, omit_clear=True)
     assert one["image_clear"] == "missing_clear" and two["fragment_shader"] == "ok"
     assert summary["status"] == "incomplete"
-    audit(path, "dispatch_after_draw", late=True)
+    # A fill inserted between passes replaces the earlier store. Its own
+    # acquire must follow it and the first draw cannot see a future version.
+    one, two, summary = audit(path, interleave="both")
+    assert summary["status"] == "checked" and summary["dispatches"] == "5"
+    assert one["target_store_version"] == "2"
+    assert two["image_source"] == two["target_source"] == "clear"
+    assert two["image_version"] == "3"
+    assert two["target_load_version"] == "2" and two["target_store_version"] == "3"
+    one, two, summary = audit(path, interleave="unrelated")
+    assert summary["status"] == "checked" and two["image_source"] == "prior_target"
+    assert two["image_version"] == one["target_store_version"] == "2"
+    one, two, summary = audit(path, interleave="sample", repeat=True)
+    assert summary["status"] == "checked" and two["target_source"] == "clear"
+    assert two["target_load_version"] == "3" and two["target_store_version"] == "4"
+
+    one, two, summary = audit(path, interleave="sample", acquire_next=False)
+    assert summary["status"] == "incomplete" and two["ordering"] == "missing_acquire"
+    assert "image_version" not in two and "target_store_version" not in two
+    one, two, summary = audit(path, interleave="sample", release=False)
+    assert summary["status"] == "incomplete" and summary["fills"] == "missing_batch_release"
+    assert "target_load_version" not in two and two["vertices"] == "ok"
+    one, two, summary = audit(path, omit_clear=True, interleave="deferred")
+    assert one["image_clear"] == "missing_clear" and summary["status"] == "incomplete"
+    assert "image_version" not in one and "image_version" not in two
+    assert audit(path, interleave="alias")[-1]["fills"] == "partial_fill_alias"
+    assert audit(path, interleave="bad")[-1]["fills"] == "nonuniform_clear"
+
+    # A trailing clear does not retroactively replace the second draw's
+    # consumed or stored version. An unrelated dispatch releases neither.
+    for late in ("sample", "target", "unrelated"):
+        one, two, summary = audit(path, late=late)
+        assert summary["status"] == "checked" and summary["dispatches"] == "4"
+        assert two["image_source"] == "prior_target" and two["image_version"] == "2"
+        assert two["target_load_version"] == "1" and two["target_store_version"] == "2"
+    for late in ("sample", "target", "unrelated_then_sample"):
+        one, two, summary = audit(path, late=late, late_release=False)
+        assert summary["status"] == "incomplete" and summary["fills"] == "missing_batch_release"
+        assert two["target_store_version"] == "2"
+    assert audit(path, late="unrelated", late_release=False)[-1]["status"] == "checked"
+    assert audit(path, late="bad")[-1]["fills"] == "nonuniform_clear"
 
     *ranges, one, two, summary = audit(path, requirements=True, missing=True)
     assert summary["ranges"] == "5" and summary["executed"] == "false"
