@@ -44,6 +44,17 @@ That resource returns transparent black under the
 The implementation binds one constant texel after validating the sampler.
 A missing descriptor word is an error.
 
+### Modulation limits
+
+The renderer bounds the phase before converting radians to turns.
+For texture coordinates, it takes the largest absolute V across the
+active vertices after division by the texture height constant. For
+color-derived coordinates it uses the full UNORM range. The sum of
+absolute frequency times that bound and absolute phase must stay within
+256 turns. For example, a frequency of 2,000 with V between 0 and 0.25
+and zero phase reaches only 500 radians. The same frequency at V = 1
+exceeds the supported range. Both checks precede Metal encoding.
+
 ## Input still needed from the producer
 
 Capture the following bytes at the same observation boundary as the

@@ -26,6 +26,57 @@ static void pixels(const std::vector<uint8_t>& rgba, Word expected) {
     }
 }
 
+// V covers 0..180 in the first draw. Only the captured integer divisor
+// changes how far through the modulation cycle that range travels.
+static SubmissionCapture phase_fixture(Word divisor, float frequency, float phase) {
+    auto capture = observed_fixture();
+    auto replace = [&](Address address, auto values) {
+        const auto it = std::ranges::find(capture.resources, address, &Resource::address);
+        check(it != capture.resources.end() && it->bytes.size() == sizeof(values));
+        std::memcpy(it->bytes.data(), values.data(), sizeof(values));
+    };
+    replace(0x14000, std::array<Word,2>{320, divisor});
+    replace(0x16000, std::array<float,2>{0.125f, frequency});
+    replace(0x15570, std::array<float,1>{phase});
+    return decode_submission(encode_submission(capture));
+}
+
+static int phase_bounds(BatchRenderer& renderer, std::vector<uint8_t>& rgba) {
+    const auto original = rgba;
+    const auto translations = renderer.translations();
+    const auto pipelines = renderer.pipelines();
+    const auto allocations = renderer.allocations();
+    auto unchanged = [&] {
+        check(renderer.translations() == translations && renderer.pipelines() == pipelines);
+        check(renderer.allocations() == allocations && rgba == original);
+    };
+
+    // With V <= 0.25, a frequency of 2000 reaches 500 radians.
+    // The same scalar loads with a smaller divisor reach 2000 radians.
+    const ObservedBatch quarter(phase_fixture(720, 2000, 0));
+    if (int rc = quarter.run(renderer, rgba)) return rc;
+    unchanged();
+    auto reject_angle = [&](Word divisor, float frequency, float phase) {
+        const ObservedBatch invalid(phase_fixture(divisor, frequency, phase));
+        try {
+            invalid.run(renderer, rgba);
+        } catch (const Error& e) {
+            if (std::string_view(e.reason) != "invalid_modulation_parameters") throw;
+            unchanged();
+            return;
+        }
+        throw std::runtime_error("accepted a phase outside the modulation domain");
+    };
+    reject_angle(180, 2000, 0);
+    reject_angle(720, -2000, -1110);
+
+    // A failed validation must leave the same renderer reusable.
+    const ObservedBatch near_limit(phase_fixture(720, -2000, -1100));
+    if (int rc = near_limit.run(renderer, rgba)) return rc;
+    unchanged();
+    return 0;
+}
+
 int main(int argc, char** argv) try {
     using namespace std::chrono;
     const auto encoded = encode_submission(observed_fixture());
@@ -75,6 +126,7 @@ int main(int argc, char** argv) try {
     std::cout << " warm_median_us=" << (warm[9]+warm[10])/2
               << " warm_p95_us=" << warm[18] << " pipelines=" << renderer.pipelines() << '\n';
 
+    if (int rc = phase_bounds(renderer, rgba)) return rc;
     const ObservedBatch unbound(observed_fixture(true));
     if (int rc = unbound.run(renderer, rgba)) return rc;
     pixels(rgba, 0);
