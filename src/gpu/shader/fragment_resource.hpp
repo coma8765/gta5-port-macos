@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu/shader/interpolation.hpp"
+#include "gpu/shader/masked.hpp"
 #include "gpu/submission.hpp"
 
 #include <bitset>
@@ -131,26 +132,28 @@ inline std::optional<Allocation> match(const Resource& r, const Binding& program
     if (!found) return {};
     return Allocation{code, length};
 }
-}
 
-// Extract only the checked fragment slice. This does not establish descriptor
-// bindings, vertex inputs, draw completion or presentation.
-inline WordBuffer resolve_interpolated_fragment(const SubmissionCapture& capture, std::size_t draw_index) {
+enum class Profile { interpolated, masked };
+
+// The profile determines both the extent and decoder. The masked program
+// has two exits, so stopping at the first S_ENDPGM would lose a branch.
+inline WordBuffer resolve(const SubmissionCapture& capture, std::size_t draw_index, Profile profile) {
     validate_submission(capture);
     if (!capture.vertex.words.empty() || !capture.fragment.words.empty())
         throw Error{"unexpected_shader_fields", 0};
-    const auto program = fragment_resource::binding(capture, draw_index);
+    const auto program = binding(capture, draw_index);
     const auto entry = program.entry();
-    std::optional<fragment_resource::Allocation> allocation;
+    std::optional<Allocation> allocation;
     for (const auto& resource : capture.resources) {
-        auto candidate = fragment_resource::match(resource, program);
+        auto candidate = match(resource, program);
         if (!candidate) continue;
         if (allocation) throw Error{"ambiguous_fragment_header", program.offset, entry};
         allocation = candidate;
     }
     if (!allocation) throw Error{"missing_fragment_header", program.offset, entry};
 
-    constexpr std::size_t words = 29, bytes = words * sizeof(Word);
+    const std::size_t words = profile == Profile::masked ? masked_words : 29;
+    const std::size_t bytes = words * sizeof(Word);
     const auto [base, size] = *allocation;
     const auto it = std::ranges::find(capture.resources, base, &Resource::address);
     if (it == capture.resources.end() || it->bytes.size() != size ||
@@ -158,13 +161,25 @@ inline WordBuffer resolve_interpolated_fragment(const SubmissionCapture& capture
         throw Error{"invalid_fragment_code", program.offset, base, size, "resource"};
     WordBuffer result{entry, std::vector<Word>(words)};
     for (std::size_t i = 0; i < words; ++i)
-        result.words[i] = Word(fragment_resource::read(*it, entry - base + i * sizeof(Word), sizeof(Word)));
+        result.words[i] = Word(read(*it, entry - base + i * sizeof(Word), sizeof(Word)));
     try {
-        decode_interpolation(result.words);
+        if (profile == Profile::masked) decode_masked(result.words);
+        else decode_interpolation(result.words);
     } catch (Error& e) {
         e.locate(0, 0, entry);
         throw;
     }
     return result;
+}
+}
+
+// Extract only the checked fragment slice. This does not establish descriptor
+// bindings, vertex inputs, draw completion or presentation.
+inline WordBuffer resolve_interpolated_fragment(const SubmissionCapture& capture, std::size_t draw_index) {
+    return fragment_resource::resolve(capture, draw_index, fragment_resource::Profile::interpolated);
+}
+
+inline WordBuffer resolve_masked_fragment(const SubmissionCapture& capture, std::size_t draw_index) {
+    return fragment_resource::resolve(capture, draw_index, fragment_resource::Profile::masked);
 }
 }
