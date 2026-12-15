@@ -81,6 +81,17 @@ with tempfile.TemporaryDirectory() as directory:
 
     run(*args, "0", output, error=b"submission unavailable")
     valid = submission()
+
+    # Insert a reset after the final indirect SH table and before the
+    # selected draw. Keep the PS5S length and checksum valid so the
+    # resolver must reject the stale pair before creating an output.
+    stale = bytearray(valid[:-4])
+    command_count = struct.unpack_from("<I", stale, 40)[0]
+    at = 44 + (command_count - 3) * 4
+    stale[at:at] = words(0xc0001200, 9)
+    struct.pack_into("<I", stale, 40, command_count + 2)
+    reject(stale + words(zlib.crc32(stale)), b"missing_fragment_binding")
+
     for index in ("", "01", "+1", "-1", " 1", "1 ", "1x", "0x1", str(2**64)):
         reject(valid, b"invalid draw index", index)
     reject(valid, b"missing_draw", "2")
