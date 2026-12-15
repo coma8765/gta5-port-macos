@@ -83,7 +83,8 @@ void trailing_clear() {
         try {
             ObservedBatch accepted(bad);
         } catch (const Error& e) {
-            if (e.reason != reason || e.draw_index != 19 || e.offset != bad.commands.words.size()-5)
+            if (e.reason != reason || e.draw_index || e.prior_draws != 19 ||
+                e.offset != bad.commands.words.size()-5)
                 throw;
             return;
         }
