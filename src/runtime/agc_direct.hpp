@@ -39,6 +39,14 @@ inline uint64_t agc_pixel_reserve(cpu::Engine& engine, const cpu::Registers& arg
     return append_agc_packet<2, Count>(engine, args.rdi, std::array{0xc0007600u | (Count << 16), 12u});
 }
 
+// The cursor may already point past another writer. Only a returned
+// payload lookup can arm the sampler for this selector.
+struct PixelPublication {
+    bool ready{};
+    bool can_reserve() const { return !ready; }
+    bool can_sample() const { return ready; }
+};
+
 // The register lists stay on the same page after the compute target.
 // Only successful direct writes advance the end pinned by global acquire.
 struct PixelCursor {

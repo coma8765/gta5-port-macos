@@ -454,6 +454,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint32_t compute_records{};
     DispatchedSurface dispatched_surface{};
     PixelCursor pixel_cursor{};
+    PixelPublication next_payload{};
+    SurfaceUpload pixel_surface{};
     uint64_t compute_parent{}, compute_cursor{};
     uint64_t previous_primitive{}, primitive_destination{}, sync_end{};
     uint64_t direct_packet{}, direct_outer{}, direct_sp{};
@@ -940,6 +942,17 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (call.surface_sync && surface_pass == &main.sampler_pass) {
             if (context.pending || !dispatched_surface.matches(engine, command_buffer, command_base,
                                                                context.table, context.count, true, surface_cursor)) return event;
+            indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
+        }
+        if (call.surface_sync && surface_pass == &main.next_state && !next_payload.can_sample()) return event;
+        if (surface_pass == &main.next_state && call.service == Service::pixel_direct &&
+            !next_payload.can_reserve()) return event;
+        if (call.surface_sync && surface_pass == &main.next_state && !pixel_surface.end &&
+            !surface_cursor.matches(engine, command_buffer, command_base, pixel_cursor.end, pixel_cursor.table))
+            return event;
+        if (call.surface_sync && surface_pass == &main.next_state && pixel_surface.end) {
+            if (context.pending || !pixel_surface.matches(engine, command_buffer, command_base,
+                                                         context.table, context.count, true, surface_cursor)) return event;
             indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
         }
         if (pending_context && (call.service != Service::cx_copy || call.output != 1 ||
@@ -1739,6 +1752,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                             [&](uint64_t a) { return stack_word(engine, a); }))
                         throw std::runtime_error("invalid_sampler_restore");
                 }
+                if (surface_pass == &main.next_state && !call.source && !pixel_surface.end) {
+                    const auto& target = main.sampler_pass;
+                    if (!call.surface_sync || !main.pixel_sampler.matches(args.rsp, command_buffer,
+                            main.nested_surface.storage, target.slot, target.target, surface_pass->context,
+                            [&](uint64_t a) { return stack_word(engine, a); }))
+                        throw std::runtime_error("invalid_pixel_sampler");
+                }
                 return agc_acquire(engine, args, call.source ? acquire_label : 0, call.surface_sync);
             })) return event;
             if (call.surface_sync) surface_cursor.acquired(call.source != 0);
@@ -1748,6 +1768,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!global_pending) {
                 acquire_builder = 0;
                 if (call.surface_sync) sync_end = stack_word(engine, command_buffer + 16);
+                if (surface_pass == &main.next_state && !pixel_surface.end)
+                    pixel_surface = {sync_end, context.table, context.count};
                 if (surface_pass == &main.repeated_lines) {
                     pending_context = &main.sampler_pass;
                     surface_pass = nullptr;
@@ -1765,6 +1787,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                             return event;
                         pending_context = &main.later_lines;
                     }
+                    if (surface_pass == &main.next_state) pixel_cursor = {};
                     surface_pass = nullptr;
                 }
             }
@@ -1995,6 +2018,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                                 [&](uint64_t a) { return stack_word(engine, a); });
                 return agc_payload(engine, args, direct_offset);
             })) return event;
+            if (direct_words == 16 && surface_pass == &main.next_state) next_payload.ready = true;
             if (direct_offset == 0x8c) {
                 if (frame_step) previous_primitive = direct_packet;
                 else primitive_destination = direct_packet;
@@ -2063,7 +2087,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return profile && profile->matches(sp, main.context_return, main.nested_surface.storage,
                     command_buffer, [&](uint64_t a) { return stack_word(engine, a); });
             };
-            bool publish_compute_surface = false;
+            SurfaceUpload* publication = nullptr;
             const bool relocate = !frame_step && call.service == Service::cx_address;
             const bool split = !frame_step && (call.service == Service::cx_indirect || relocate) &&
                                surface_pass == &main.third_draw_passes.back();
@@ -2187,7 +2211,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                              surface_pass ? surface_pass->slot : 0) ||
                         !valid_viewport<16>(engine, main.surface_template, call.source, dst, add))
                         throw std::runtime_error("invalid_surface_registers");
-                    publish_compute_surface = call.service == Service::cx_add && surface_pass == &main.sampler_pass;
+                    if (surface_pass == &main.next_state &&
+                        !pixel_surface.matches(engine, command_buffer, command_base,
+                                               context.table, context.count, false, surface_cursor))
+                        throw std::runtime_error("changed_pixel_surface");
+                    if (call.service == Service::cx_add) {
+                        if (surface_pass == &main.sampler_pass) publication = &dispatched_surface.upload;
+                        if (surface_pass == &main.next_state) publication = &pixel_surface;
+                    }
                 } else if (call.output != 10 || stack_word(engine, sp + 184) != sp + 312 ||
                            stack_word(engine, sp + 320) != call.parent_return ||
                            !valid_viewport(engine, main.viewport_template, call.source, dst, add))
@@ -2262,8 +2293,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     ? uc_pair.add(engine, args, call.source, stack_word(engine, call.source))
                     : (cx ? agc_cx_add : uc ? agc_uc_add : agc_sh_add)(engine, args);
                 count += pending;
-                if (publish_compute_surface && !dispatched_surface.commit(engine, table, count))
-                    throw std::runtime_error("invalid_compute_surface_commit");
+                if (publication && !publication->commit(engine, table, count))
+                    throw std::runtime_error("invalid_surface_commit");
                 pending = 0;
                 return status;
             })) return event;
