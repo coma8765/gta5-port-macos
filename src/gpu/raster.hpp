@@ -7,8 +7,6 @@
 namespace ps5::gpu {
 enum class BlendMode : unsigned { disabled, source_over, max_alpha };
 inline constexpr unsigned blend_mode_count = 3;
-// VGT_PRIMITIVE_TYPE values in the observed UC bank.
-enum class PrimitiveTopology : Word { line_list = 2, triangle_list = 4 };
 enum class WindowOffset { unknown, verified_reset_zero };
 
 struct RasterState {
