@@ -2,7 +2,102 @@
 #include "runtime/agc_vertex_copy.hpp"
 #include "services/memory.hpp"
 
+inline void test_post_clear_tail_copy() {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    constexpr uint64_t base = 0x100020000, top = base + 4 * 1024 * 1024;
+    constexpr uint64_t bias = 0x800000, dcb = bias + 0x2d74368, owner = 0x120000;
+    constexpr uint64_t writer = 0x100408, cursor = base + 0x6000;
+    constexpr uint64_t page = top - 0x5800, source = top - 0x7200, destination = top - 0x7400;
+    auto engine = cpu::unicorn();
+    for (auto address : {writer & ~uint64_t{16383}, dcb & ~uint64_t{16383}, owner})
+        engine->map(address, 16384, 6);
+    engine->map(base, top - base, 6);
+    engine->protect_data(base, top - base, 6);
+    auto put = [&](uint64_t address, const auto& value) {
+        engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    NestedSurface target{writer - 0x40, bias + 0x261d85, bias + 0x262ac2, bias + 0x2d76134, owner};
+    DirectTail clear{writer, &target, 0x1d};
+    DirectTail last{writer};
+    last.outer = true;
+    last.tile = 10;
+    if (base + clear.register_page() != page || base + clear.register_table() != page + 268 * 8 ||
+        base + clear.destination_slot() != destination || base + clear.source_slot() != source ||
+        clear.source_slot() != last.destination_slot())
+        throw std::runtime_error("wrong post-clear descriptor allocation");
+    cpu::Registers args{};
+    args.rsp = writer + 64;
+    args.rbp = args.rsp + 0x28;
+    args.rsi = source;
+    args.rdi = destination;
+    args.rdx = 512;
+    put(dcb, std::array<uint64_t, 4>{base, top, cursor, destination});
+    put(dcb + 0x41c, 4u);
+    put(owner + 0x6d8, target.target);
+    put(owner + 0xcf0, bias + 0x2d772f0);
+    put(args.rbp, writer + 0x98);
+    put(args.rbp + 8, bias + 0x24ee9);
+    put(writer + 0x98, writer + 0xb8);
+    put(writer + 0xa0, bias + 0x1c87c);
+    put(writer + 0xa8, owner);
+    put(writer + 0xb0, dcb);
+    put(writer + 0xb8, writer + 0xe8);
+    put(writer + 0xc0, bias + 0x261d9f);
+    put(writer + 0xcc, 0x1du);
+    put(writer + 0xd0, target.target);
+    put(writer + 0xd8, owner);
+    put(writer + 0xe8, writer + 0x158);
+    put(writer + 0xf0, target.parent_resume);
+    put(writer + 0x138, owner);
+    put(writer + 0x140, owner);
+    put(writer + 0x158, writer + 0x1d8);
+    put(writer + 0x160, bias + 0x263b32);
+    std::array<uint8_t, 512> block{}, actual{};
+    for (size_t i = 0; i < block.size(); ++i) block[i] = uint8_t(i + 1);
+    VertexDescriptors staged{};
+    std::copy_n(block.begin(), staged.size(), staged.begin());
+    engine->write(source, block);
+    auto valid = [&] { return clear.matches(*engine, args, bias, dcb, base, cursor, owner, staged); };
+    if (!valid()) throw std::runtime_error("post-clear clone rejected");
+    for (auto address : {writer + 0xa0, writer + 0xa8, writer + 0xcc, writer + 0xd0, writer + 0xf0,
+                         dcb + 16, dcb + 24, owner + 0x6d8, owner + 0xcf0, source, source + 31}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        put(address, uint8_t(byte[0] ^ 4));
+        if (valid()) throw std::runtime_error("stale post-clear descriptor owner");
+        engine->write(address, byte);
+    }
+    clear.tile = 10;
+    if (valid()) throw std::runtime_error("viewport iteration leaked into nested copy");
+    clear.tile = 0;
+    put(writer + 0xa0, bias + 0x1c887);
+    if (valid()) throw std::runtime_error("configuration caller cloned a descriptor");
+    put(writer + 0xa0, bias + 0x1c87c);
+    // A previous slot can still hold identical bytes.
+    engine->write(source + 512, block);
+    args.rsi += 512;
+    if (valid()) throw std::runtime_error("old streamed allocation reused");
+    args.rsi = source;
+    args.rdi -= 4096;
+    put(dcb + 24, args.rdi);
+    if (valid()) throw std::runtime_error("spurious CX page after clear");
+    args.rdi = destination;
+    put(dcb + 24, destination);
+    put(destination - 1, uint8_t{0x79});
+    if (!valid() || services::guest_memcpy(engine->memory(), destination, source, 512) != destination)
+        throw std::runtime_error("post-clear clone failed");
+    for (auto address : {source, destination}) {
+        engine->read(address, actual);
+        if (actual != block) throw std::runtime_error("post-clear clone changed descriptor bytes");
+    }
+    std::array<uint8_t, 1> canary{};
+    engine->read(destination - 1, canary);
+    if (canary.front() != 0x79) throw std::runtime_error("post-clear clone escaped its allocation");
+}
+
 inline void test_direct_tail_copy() {
+    test_post_clear_tail_copy();
     using namespace ps5;
     constexpr uint64_t base = 0x100020000, top = base + 4 * 1024 * 1024;
     constexpr uint64_t bias = 0x800000, dcb = bias + 0x2d74368, owner = 0x123000;

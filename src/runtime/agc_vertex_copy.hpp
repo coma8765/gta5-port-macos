@@ -98,14 +98,19 @@ struct DirectTail {
                uint32_t(word(sp + 0xc8)) == first && word(sp + 0x100) == (144ull << 32) &&
                word(sp + 0x108) == ((uint64_t(index) << 32) | first);
     }
-    bool adjacent() const { return nested && selector == 0x18; }
+    bool post_clear() const { return nested && selector == 0x1d; }
+    bool adjacent() const { return nested && (selector == 0x18 || post_clear()); }
     uint64_t source_slot() const {
         if (outer) return slot - 4096 - (1024 + 512 * tile);
-        if (adjacent()) return slot - 4096 - 512;
+        // The cleared target still owns the CX page. The two nested
+        // blocks and eleven viewport draws precede this allocation.
+        if (post_clear()) return register_page() - (2 + gpu::outer_stream_limit) * 512;
+        if (adjacent()) return register_page() - 512;
         return nested ? slot : previous;
     }
     uint64_t register_page() const { return (nested || outer) ? slot - 4096 : page; }
     uint64_t register_table() const {
+        if (post_clear()) return register_page() + 268 * 8;
         const auto prior_pairs = tile ? 168 + 10 * (tile - 1) : 97;
         return register_page() + (outer ? prior_pairs : adjacent() ? 35 : 0) * 8;
     }
@@ -113,8 +118,8 @@ struct DirectTail {
 
     bool owner_matches(cpu::Engine& engine, uint64_t dcb, uint64_t bias, uint64_t owner,
                        DirectReturn caller) const {
-        if (outer || writer <= 0x110) return false;
-        if (nested) return (selector == 0x17 || selector == 0x18) && nested->storage == owner &&
+        if (outer || tile || writer <= 0x110) return false;
+        if (nested) return (selector == 0x17 || adjacent()) && nested->storage == owner &&
             valid_target_topology(engine, writer - 0x110, dcb, bias, *nested, selector, caller);
         return valid_direct_topology(engine, writer - 0x110, dcb, bias, owner, caller);
     }
