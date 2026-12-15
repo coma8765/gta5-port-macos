@@ -515,15 +515,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (interpolants.end) {
             using Layout = InterpolantPage::Layout;
             const bool cleared = interpolants.layout == Layout::post_clear;
+            const bool after_static = interpolants.layout == Layout::after_static;
             const bool sampled = interpolants.layout == Layout::sampled;
             if (sampled) {
                 if (shader_list.packet + sizeof(indirect::Packet) != interpolants.end ||
                     shader_list.pending || shader_list.drawn || !shader_list.count) return false;
                 indirect::verify_list(engine, shader_list.packet, indirect::sh, shader_list.table, shader_list.count);
             }
-            const auto& state = cleared ? main.post_clear_context : sampled ? main.sampled_context : main.direct_context;
-            const auto* target = cleared ? &main.post_clear_surface : sampled ? &main.sampled_surface : &main.direct_surface;
-            if (cleared && (!main.topology_bias || main.topology_bias > UINT64_MAX - 0x1d434 ||
+            const auto& state = after_static ? main.static_context :
+                                cleared ? main.post_clear_context : sampled ? main.sampled_context : main.direct_context;
+            const auto* target = after_static ? &main.after_static :
+                                 cleared ? &main.post_clear_surface : sampled ? &main.sampled_surface : &main.direct_surface;
+            if ((cleared || after_static) && (!main.topology_bias || main.topology_bias > UINT64_MAX - 0x1d434 ||
                 !valid_pixel_frame(engine, sp, main.topology_bias, main.topology_bias + 0x1d434))) return false;
             return !surface_pass && direct_words == InterpolantPage::extent(interpolants.layout).payload_words &&
                    sp <= UINT64_MAX - 0x40 &&
@@ -2561,8 +2564,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const bool selected_pixel = ps && !frame_step &&
                     (nested_sample == SampleStep::writer || interpolants.end ||
                      surface_pass == &main.next_state || surface_pass == &main.pixel_follow);
-                const bool clear_writer = interpolants.end &&
-                    interpolants.layout == InterpolantPage::Layout::post_clear;
+                const bool wide_writer = interpolants.end &&
+                    (interpolants.layout == InterpolantPage::Layout::post_clear ||
+                     interpolants.layout == InterpolantPage::Layout::after_static);
                 direct_words = interpolants.end ? InterpolantPage::extent(interpolants.layout).payload_words :
                                selected_pixel ? (surface_pass == &main.pixel_follow ? 28 : 16) :
                                wide_pixel ? 20 : 12;
@@ -2572,7 +2576,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         args.r8 || args.r9 != direct_words ||
                         (selected_pixel && (!pixel_owner(args.rsp) ||
                             stack_word(engine, args.rsp + 16) != direct_words ||
-                            (!clear_writer && nested_sample != SampleStep::writer &&
+                            (!wide_writer && nested_sample != SampleStep::writer &&
                              !valid_pixel_writer(engine, args.rsp, call.length, direct_words)))) ||
                         (wide_pixel && (stack_word(engine, args.rsp + 16) != 20 || surface_pass ||
                             !main.nested_context.matches(args.rsp + 0x40, main.nested_surface, command_buffer,
@@ -3325,7 +3329,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         for (const auto* saved : {&restored_surface, &sampled_target, &clear_surface, &post_clear_upload})
                             if (!saved->retained(engine, context.table, pixel_cursor.table, context.count)) return event;
                     }
-                    const auto layout = cleared ? Layout::post_clear : sampled ? Layout::sampled : Layout::fresh;
+                    const auto layout = static_mapping ? Layout::after_static :
+                                        cleared ? Layout::post_clear : sampled ? Layout::sampled : Layout::fresh;
                     if (!interpolants.publish(engine, context, restart_end, mapping_page(),
                                                layout, &shader_list) ||
                         (cleared && pixel_cursor.table != interpolants.table))

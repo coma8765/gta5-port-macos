@@ -236,7 +236,7 @@ struct RegisterList {
 // Hold each nested bind's active register pairs through the direct pixel
 // reservation and the guest's subsequent payload lookup.
 struct InterpolantPage {
-    enum class Layout { fresh, sampled, post_clear };
+    enum class Layout { fresh, sampled, post_clear, after_static };
     struct Extent {
         uint32_t prefix, count, descriptors, payload_words;
     };
@@ -245,6 +245,7 @@ struct InterpolantPage {
         // The last 32 entries are interpolants. After clear, 164 surface
         // entries, two state pairs and nine shader pairs precede them.
         switch (kind) {
+        case Layout::after_static: return {0, 32, 0, 20};
         case Layout::fresh: return {0, 32, 0, 16};
         case Layout::sampled: return {35, 59, 1, 16};
         case Layout::post_clear: return {268, 207, 13, 20};
@@ -264,22 +265,30 @@ struct InterpolantPage {
         const auto reserved = descriptors * 512;
         if (end || page <= reserved || page > UINT64_MAX - 4096 || cursor < packet_size ||
             cursor > page - reserved ||
-            (kind == Layout::fresh ? cx.packet != cursor - packet_size : cx.packet >= cursor - packet_size) ||
+            ((kind == Layout::fresh || kind == Layout::after_static) ? cx.packet != cursor - packet_size : cx.packet >= cursor - packet_size) ||
             cx.drawn || cx.pending || cx.count != count || cx.capacity != 512 - prefix ||
             cx.table != page + prefix * 8 || !engine.gpu_readable(page, 4096)) return false;
         indirect::verify_list(engine, cx.packet, indirect::cx, cx.table, count);
-        if (kind == Layout::post_clear) {
-            // The restarted SH packet immediately follows CX. Its pairs
-            // still occupy the original SH page, two pages below the top.
-            constexpr uint64_t top_offset = 5 * 4096 + 4 * 512;
-            if (!sh || sh->drawn || sh->pending || sh->count != 18 ||
-                sh->capacity < sh->count || sh->capacity > 512 ||
-                sh->packet != cx.packet + packet_size || sh->packet > cursor - packet_size ||
+        if (kind == Layout::post_clear || kind == Layout::after_static) {
+            // A split places the new CX packet immediately after SH.
+            // Without a split the original CX packet still precedes SH.
+            const bool split = kind == Layout::after_static;
+            const auto top_offset = SplitLayout::for_call(split ? ListSplit::after_static :
+                                                          ListSplit::interpolants).new_page;
+            const auto expected = split ? 6u : 18u;
+            // The preceding draws published 144 SH pairs. A matching
+            // packet and capacity at a different offset cannot replace them.
+            if (!sh || (split && sh->capacity != 512 - 144) ||
+                sh->drawn || sh->pending || sh->count != expected ||
+                sh->capacity < expected || sh->capacity > 512 ||
+                sh->packet > cursor - packet_size ||
+                (split ? sh->packet + packet_size != cx.packet : sh->packet != cx.packet + packet_size) ||
                 page > UINT64_MAX - top_offset ||
                 sh->table != page + top_offset - 4096 - sh->capacity * 8 ||
-                !engine.gpu_readable(sh->table, shader_pairs.size())) return false;
+                !engine.gpu_readable(sh->table, expected * 8)) return false;
             indirect::verify_list(engine, sh->packet, indirect::sh, sh->table, sh->count);
-            if (engine.memory().read(sh->table, shader_pairs) != cpu::CopyResult::ok) return false;
+            if (engine.memory().read(sh->table, std::span(shader_pairs).first(expected * 8)) != cpu::CopyResult::ok)
+                return false;
             sh_table = sh->table;
         }
         if (engine.memory().read(cx.table, std::span(pairs).first(count * 8)) != cpu::CopyResult::ok)
