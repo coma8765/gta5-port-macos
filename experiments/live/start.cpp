@@ -711,21 +711,23 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     }
                                 }
                                 const auto post_sp = main_sp - 0x588;
-                                startup.main_call->post_draw = {post_sp, image.bias + 0x262334, image.bias + 0x2d77338};
-                                startup.main_call->post_pass = {
-                                    startup.main_call->post_draw.resume, image.bias + 0x262349,
-                                    image.bias + 0x2d75c2c, 0x690};
-                                startup.main_call->after_stream = {
-                                    post_sp, image.bias + 0x262381, image.bias + 0x2d773f8, 0x28};
-                                startup.main_call->stream_pass.state_return = startup.main_call->after_stream.resume;
-                                startup.main_call->restored_context = startup.main_call->post_draw;
-                                startup.main_call->restored_context.resume = image.bias + 0x2623a1;
-                                startup.main_call->restored_pass = {
-                                    startup.main_call->restored_context.resume, image.bias + 0x2623b6,
-                                    image.bias + 0x2d75ce4, 0x698};
-                                startup.main_call->after_sync = {
-                                    post_sp, image.bias + 0x2623c8, image.bias + 0x2d77398, 0x24};
-                                startup.main_call->following_pass.state_return = startup.main_call->after_sync.resume;
+                                auto state_pass = [&](uint32_t selector, uint64_t resume, uint64_t state,
+                                                      uint64_t surface = 0, uint64_t target = 0, uint64_t slot = 0) {
+                                    return MainCall::SurfacePass{
+                                        image.bias + resume, surface ? image.bias + surface : 0,
+                                        target ? image.bias + target : 0, slot,
+                                        {post_sp, image.bias + resume, image.bias + state, selector}};
+                                };
+                                startup.main_call->post_pass =
+                                    state_pass(0x20, 0x262334, 0x2d77338, 0x262349, 0x2d75c2c, 0x690);
+                                startup.main_call->stream_pass = state_pass(0x28, 0x262381, 0x2d773f8);
+                                startup.main_call->restored_pass =
+                                    state_pass(0x20, 0x2623a1, 0x2d77338, 0x2623b6, 0x2d75ce4, 0x698);
+                                startup.main_call->following_pass = state_pass(0x24, 0x2623c8, 0x2d77398);
+                                startup.main_call->third_draw_passes = {
+                                    state_pass(0x22, 0x2623e8, 0x2d77368),
+                                    state_pass(0x23, 0x262408, 0x2d77380),
+                                    state_pass(0x20, 0x262428, 0x2d77338)};
                                 const auto& first_pair = startup.main_call->context_pairs.front();
                                 updates.push_back({Service::cx_indirect, context_indirect, image.bias + 0x3229f,
                                                    post_sp, dcb, 0, first_pair.wrapper, image.bias + 0x23270});
