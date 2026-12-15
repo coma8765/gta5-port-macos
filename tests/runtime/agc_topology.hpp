@@ -163,6 +163,34 @@ inline void test_agc_topology() {
     store(sp + 0x210, crossed.resume);
     if (selected(crossed)) throw std::runtime_error("wrong following topology profile accepted");
 
+    // Three consecutive triangle states share the same list after the
+    // third draw. The third selection restores the original state.
+    constexpr std::array chain{
+        runtime::PostDrawContext{sp + 0x120, bias + 0x2623e8, state + 0x800, 0x22},
+        runtime::PostDrawContext{sp + 0x120, bias + 0x262408, state + 0x818, 0x23},
+        runtime::PostDrawContext{sp + 0x120, bias + 0x262428, post.state, 0x20}};
+    for (const auto& profile : chain) {
+        const uint64_t slot = state + 0x948 + profile.selector * 32;
+        store(sp + 0x1c0, profile.state);
+        store(sp + 0x1f4, profile.selector);
+        store(sp + 0x210, profile.resume);
+        store(slot, 0u);
+        store(slot + 8, profile.state);
+        if (!selected(profile) || selected(restore) || after())
+            throw std::runtime_error("third draw topology rejected");
+        for (const auto& wrong : chain) {
+            if (wrong.resume == profile.resume) continue;
+            auto altered = profile;
+            altered.resume = wrong.resume;
+            store(sp + 0x210, wrong.resume);
+            if (selected(altered)) throw std::runtime_error("wrong third draw return accepted");
+        }
+        store(sp + 0x210, profile.resume);
+        store(slot + 8, profile.state + 8);
+        if (selected(profile)) throw std::runtime_error("changed third draw state accepted");
+        store(slot + 8, profile.state);
+    }
+
     // The nested selector returns to the shorter target-setting frame.
     constexpr runtime::NestedSurface surface{sp + 0x110, bias + 0x261d85, bias + 0x262322,
                                               0x200000, state};

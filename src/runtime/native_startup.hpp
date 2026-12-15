@@ -119,7 +119,6 @@ struct MainCall {
     struct ContextPair { uint64_t id, wrapper, caller; bool byte; };
     std::vector<ContextPair> context_pairs{};
     uint64_t context_return{};
-    PostDrawContext post_draw{}, after_stream{}, restored_context{}, after_sync{};
     // Matched state callback and the following surface bind.
     uint64_t vertex_config_template{};
     NestedSurface nested_surface{};
@@ -127,8 +126,10 @@ struct MainCall {
     struct SurfacePass {
         uint64_t state_return{}, surface_return{};
         uint64_t target{}, slot{};
+        PostDrawContext context{};
     };
     SurfacePass post_pass{}, stream_pass{}, restored_pass{}, following_pass{};
+    std::array<SurfacePass, 3> third_draw_passes{};
     std::vector<SurfacePass> surface_passes{};
     std::vector<PlatformCall> embedded_shaders{};
     uint64_t worker_lock_depth{};

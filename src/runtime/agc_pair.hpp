@@ -46,7 +46,8 @@ struct PostDrawContext {
     }
 
     bool matches(uint64_t frame, uint64_t caller, uint64_t owner, uint64_t dcb, auto word) const {
-        if (selector != 0x20 && selector != 0x24 && selector != 0x28) return false;
+        if (selector != 0x20 && selector != 0x22 && selector != 0x23 &&
+            selector != 0x24 && selector != 0x28) return false;
         const uint64_t slot = 0x948 + selector * 32 + 8;
         return sp && sp == frame && sp <= UINT64_MAX - 0x1d8 && caller && resume && dcb &&
                owner && owner <= UINT64_MAX - slot - 7 && state && state <= UINT64_MAX - 19 &&

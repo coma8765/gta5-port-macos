@@ -152,6 +152,30 @@ inline void test_post_draw_list() {
         if (following()) throw std::runtime_error("changed following state accepted");
         --slots[key];
     }
+    constexpr ps5::runtime::PostDrawContext third{sp, caller + 80, owner + 128, 0x22};
+    slots[sp + 0xd4] = third.selector;
+    slots[sp + 0xf0] = third.resume;
+    slots[sp + 0xa0] = slots[owner + 0xd90] = third.state;
+    auto final_bind = [&] {
+        return third.matches(sp, caller, owner, dcb, [&](auto address) { return slots.at(address); });
+    };
+    if (!final_bind() || following() || streamed() || matches())
+        throw std::runtime_error("third draw selector rejected");
+    for (auto key : {sp + 0xd4, sp + 0xf0, sp + 0xa0, owner + 0xd90}) {
+        ++slots[key];
+        if (final_bind()) throw std::runtime_error("changed third draw selector accepted");
+        --slots[key];
+    }
+    constexpr ps5::runtime::PostDrawContext adjacent{sp, caller + 112, owner + 152, 0x23};
+    slots[sp + 0xd4] = adjacent.selector;
+    slots[sp + 0xf0] = adjacent.resume;
+    slots[sp + 0xa0] = slots[owner + 0xdb0] = adjacent.state;
+    auto selected = [&] {
+        return adjacent.matches(sp, caller, owner, dcb, [&](auto address) { return slots.at(address); });
+    };
+    if (!selected() || final_bind()) throw std::runtime_error("adjacent selector rejected");
+    slots[owner + 0xdb0] = third.state;
+    if (selected()) throw std::runtime_error("previous state selected after third draw");
     using namespace ps5::runtime::indirect;
     for (auto header : {cx, sh, uc}) check_post_draw_list(header);
 }

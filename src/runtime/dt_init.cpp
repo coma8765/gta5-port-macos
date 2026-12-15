@@ -458,13 +458,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint32_t direct_offset{};
     const MainCall::SurfacePass* surface_pass{};
     const MainCall::SurfacePass* next_pass{};
-    bool line_setup_complete{}, restored_sync_complete{}, following_primitive{};
+    const MainCall::SurfacePass* pending_context{};
+    bool following_primitive{};
     auto active_context = [&]() -> const PostDrawContext* {
-        if (surface_pass == &main.post_pass) return &main.post_draw;
-        if (surface_pass == &main.stream_pass) return &main.after_stream;
-        if (surface_pass == &main.restored_pass) return &main.restored_context;
-        if (surface_pass == &main.following_pass) return &main.after_sync;
-        return nullptr;
+        return surface_pass && surface_pass->context.sp ? &surface_pass->context : nullptr;
     };
     // A primitive bind spans four verified returns. Select its caller
     // once, since the second service runs at a different stack depth.
@@ -923,7 +920,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             pending_boundary = true;
         }
         const auto& call = next ? *next : *site++;
-        if ((line_setup_complete || restored_sync_complete) && (call.service != Service::cx_copy || call.output != 1 ||
+        if (pending_context && (call.service != Service::cx_copy || call.output != 1 ||
             main.context_pairs.empty() || call.length != main.context_pairs.front().wrapper))
             return event;
         if (stream_cursor && (!main.stream_views || call.rsp + 64 != main.stream_views->rsp ||
@@ -1719,7 +1716,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 acquire_builder = 0;
                 if (call.surface_sync) sync_end = stack_word(engine, command_buffer + 16);
                 if (call.surface_sync && surface_pass && call.callers->parent_resume == surface_pass->surface_return) {
-                    restored_sync_complete = surface_pass == &main.restored_pass;
+                    if (surface_pass == &main.restored_pass) pending_context = &main.following_pass;
                     surface_pass = nullptr;
                 }
             }
@@ -1753,7 +1750,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                         following_primitive ? DrawSource::following : DrawSource::streamed;
                     return agc_draw_auto(engine, args, vertex_cursor, source);
                 })) return event;
-            next_pass = streamed ? &main.stream_pass : &main.post_pass;
+            next_pass = !streamed ? &main.post_pass :
+                        following_primitive ? &main.third_draw_passes.front() : &main.stream_pass;
             context.drawn = config.drawn = shader_list.drawn = true;
             restart_end = vertex_cursor + 12;
             vertex_entry = vertex_cursor = 0;
@@ -1943,7 +1941,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const uint64_t topology = lines ? 2 : 4;
                 if (prim_step && (call.output != command_buffer ||
                     (prim ? args.r8 != topology : (args.rcx != shader || args.r8 != args.rdx || args.r9 != topology)) ||
-                    (lines && uint32_t(stack_word(engine, main.after_stream.state + 16)) != topology) ||
+                    (lines && uint32_t(stack_word(engine, main.stream_pass.context.state + 16)) != topology) ||
                     stack_word(engine, command_buffer + 0x418) != (topology << 32)))
                     throw std::runtime_error("invalid_update_topology");
                 if (!agc.initialized() || args.rbp != args.rsp + (pixel ? (prim_step ? 0x38 : 0x138) : (prim_step ? 0x168 : 0x148)))
@@ -1987,8 +1985,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             const bool restart = (!frame_step && call.service == Service::cx_indirect) ||
                                  restart_shader || restart_config;
             const auto post_draw_owner = [&](uint64_t sp) {
-                const auto* profile = next_pass == &main.stream_pass ? &main.after_stream :
-                                      next_pass == &main.post_pass ? &main.post_draw : active_context();
+                const auto* profile = next_pass ? &next_pass->context : active_context();
                 return profile && profile->matches(sp, main.context_return, main.nested_surface.storage,
                     command_buffer, [&](uint64_t a) { return stack_word(engine, a); });
             };
@@ -2050,17 +2047,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         stack_word(engine, sp + 0xc0) != main.context_return)
                         throw std::runtime_error("invalid_pair_caller");
                     const auto state = stack_word(engine, sp + 0xa0);
-                    if (restored_sync_complete) {
-                        if (surface_pass || !main.after_sync.matches(sp, main.context_return,
-                                main.nested_surface.storage, command_buffer,
-                                [&](uint64_t a) { return stack_word(engine, a); }))
-                            throw std::runtime_error("invalid_after_sync_state");
-                    } else if (line_setup_complete) {
-                        if (surface_pass != &main.stream_pass || !main.restored_context.restores(
-                                main.after_stream, main.post_draw) ||
-                            !main.restored_context.matches(sp, main.context_return, main.nested_surface.storage,
+                    if (pending_context) {
+                        if (!pending_context->context.matches(sp, main.context_return, main.nested_surface.storage,
                                 command_buffer, [&](uint64_t a) { return stack_word(engine, a); }))
-                            throw std::runtime_error("invalid_triangle_restore");
+                            throw std::runtime_error("invalid_context_transition");
                     } else if (active_context()) {
                         if (surface_pass->state_return != active_context()->resume || !post_draw_owner(sp))
                             throw std::runtime_error("invalid_post_draw_state");
@@ -2349,18 +2339,22 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 vertex_entry = config.table + (config.count - 1) * 8;
                 vertex_cursor = stack_word(engine, command_buffer + 16);
             }
-            if (restored_sync_complete && call.service == Service::cx_copy) {
-                surface_pass = &main.following_pass;
-                restored_sync_complete = false;
-            }
-            if (line_setup_complete) {
-                surface_pass = &main.restored_pass;
-                line_setup_complete = false;
+            if (pending_context && call.service == Service::cx_copy) {
+                surface_pass = pending_context;
+                pending_context = nullptr;
             }
             if (rebind_step) rebind.advance(rebind_site);
             if (prim_step && ++prim_index == prim_group->size()) {
-                if (surface_pass == &main.stream_pass && prim_group == &main.topology_update)
-                    line_setup_complete = true;
+                if (surface_pass == &main.stream_pass && prim_group == &main.topology_update) {
+                    if (!main.restored_pass.context.restores(main.stream_pass.context, main.post_pass.context))
+                        return event;
+                    pending_context = &main.restored_pass;
+                }
+                if (prim_group == &main.topology_update) {
+                    const auto& passes = main.third_draw_passes;
+                    for (size_t i = 1; i < passes.size(); ++i)
+                        if (surface_pass == &passes[i - 1]) pending_context = &passes[i];
+                }
                 if (surface_pass == &main.following_pass && prim_group == &main.topology_update) {
                     following_primitive = true;
                     surface_pass = nullptr;
