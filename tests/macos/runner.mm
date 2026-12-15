@@ -1,5 +1,7 @@
 #import "Runner.h"
 #include "StartupModes.hpp"
+#include "macos/pad_channel.hpp"
+#include <thread>
 #include <spawn.h>
 #include <string_view>
 #include <sys/wait.h>
@@ -26,6 +28,31 @@ static int qualify(bool withReport) {
 }
 
 int main(int argc, char **argv) {
+    // Run a second process through the real NSTask transport. A launch
+    // starts with a fresh channel even if its predecessor held a key.
+    if (argc == 3 && std::string_view(argv[2]) == "--pad-stdin") {
+        auto sample = ps5::macos::pad_source(STDIN_FILENO);
+        if (!sample) return 1;
+        if (std::string_view(argv[1]) == "tap") {
+            using namespace std::chrono;
+            auto end = steady_clock::now() + seconds(2);
+            uint64_t last = 0;
+            for (auto [buttons, x] : {std::pair{0, 0}, {16, 0}, {0x4010, 0}, {16, 0}, {0, 0}}) {
+                for (;;) {
+                    auto state = sample();
+                    if (!state.timestamp || state.timestamp < last || steady_clock::now() > end) return 1;
+                    last = state.timestamp;
+                    if (state.buttons == buttons && state.left_x == x) break;
+                    std::this_thread::sleep_for(milliseconds(1));
+                }
+            }
+        } else {
+            auto state = sample();
+            if (state.buttons || state.left_x != 128) return 1;
+        }
+        puts(R"({"pad":"pass"})");
+        return 0;
+    }
     if (argc == 2) return qualify(std::string_view(argv[1]) == "report");
     if (argc != 4) return 1;
     @autoreleasepool {
@@ -175,6 +202,21 @@ int main(int argc, char **argv) {
             if (!done) abort();
             done = NO;
         };
+
+        auto keyboard = std::make_shared<ps5::macos::GuestKeyboard>();
+        [runner run:@(argv[0]) arguments:@[@"tap"] keyboard:keyboard completion:complete];
+        keyboard->key(0, true);
+        keyboard->key(126, true);
+        keyboard->key(49, true);
+        keyboard->key(49, true, true);
+        keyboard->key(49, false);
+        keyboard->key(126, false);
+        wait();
+        if (error || ![report[@"pad"] isEqual:@"pass"] || keyboard->sample(0).left_x != 128) return 1;
+        keyboard->key(49, true);
+        [runner run:@(argv[0]) arguments:@[@"restart"] keyboard:keyboard completion:complete];
+        wait();
+        if (error || ![report[@"pad"] isEqual:@"pass"] || keyboard->sample(0).buttons) return 1;
 
         for (const auto& mode : startupModes) {
             if ([startupDescription(@(mode.launch)) isEqual:@"Run to the selected startup boundary."]) return 1;

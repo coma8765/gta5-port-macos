@@ -5,6 +5,8 @@
 
 #include <bit>
 #include <cstring>
+#include <functional>
+#include <utility>
 #include <stdexcept>
 
 namespace ps5::services {
@@ -99,6 +101,10 @@ public:
         uint64_t timestamp{};
     };
 
+    // Optional session-local source. Only the guest execution thread polls it.
+    using Source = std::function<Input()>;
+    void bind(Source source) { source_ = std::move(source); }
+
     // Called synchronously between guest slices. This model samples the
     // most recent input only, without queued transitions or motion sensors.
     void set_input(uint64_t handle, Input input) {
@@ -111,18 +117,19 @@ public:
     uint32_t read(cpu::GuestMemory& memory, uint64_t handle, uint64_t address, uint64_t count) const {
         require_controller(handle);
         if (!count || count > 64) throw std::runtime_error("unsupported_pad_count");
+        const auto input = source_ ? source_() : input_;
         std::array<uint8_t, 120> data{};
-        std::memcpy(data.data(), &input_.buttons, 4);
-        data[4] = input_.left_x;
-        data[5] = input_.left_y;
-        data[6] = input_.right_x;
-        data[7] = input_.right_y;
-        data[8] = input_.l2;
-        data[9] = input_.r2;
+        std::memcpy(data.data(), &input.buttons, 4);
+        data[4] = input.left_x;
+        data[5] = input.left_y;
+        data[6] = input.right_x;
+        data[7] = input.right_y;
+        data[8] = input.l2;
+        data[9] = input.r2;
         constexpr float orientation_w = 1.0f;
         std::memcpy(data.data() + 24, &orientation_w, 4);
         data[76] = 1; // connected
-        std::memcpy(data.data() + 80, &input_.timestamp, 8);
+        std::memcpy(data.data() + 80, &input.timestamp, 8);
         data[104] = 1; // connection count
         write(memory, address, data);
         return 1;
@@ -158,6 +165,7 @@ private:
         return bytes;
     }
 
+    Source source_;
     Input input_{};
     Outputs outputs_{};
     static_assert(std::endian::native == std::endian::little && sizeof(float) == 4);

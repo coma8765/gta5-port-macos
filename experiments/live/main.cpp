@@ -1,4 +1,6 @@
 #include "live.hpp"
+#include "macos/pad_channel.hpp"
+#include <fcntl.h>
 #include "../gpu/diagnostics.hpp"
 #include "../gpu/save.hpp"
 
@@ -24,7 +26,7 @@ void interrupt(int) { interrupted = 1; }
 
 // Keep qualification outside the guest deadline. Use this build's tests,
 // never a cached pass file. Leave stdout exclusively for the local report.
-bool qualify() {
+bool qualify(bool pad) {
     if (std::string_view(LIVE_CONFIG) != "Release" ||
         (uc_version(nullptr, nullptr) >> 8) != 0x020104) return false;
     std::string id = live_build_id, controls = LIVE_CONTROLS;
@@ -33,7 +35,8 @@ bool qualify() {
     posix_spawn_file_actions_t actions;
     if (posix_spawn_file_actions_init(&actions)) return false;
     pid_t child{};
-    bool started = !posix_spawn_file_actions_adddup2(&actions, STDERR_FILENO, STDOUT_FILENO) &&
+    bool started = (!pad || !posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)) &&
+        !posix_spawn_file_actions_adddup2(&actions, STDERR_FILENO, STDOUT_FILENO) &&
         !posix_spawn(&child, python.c_str(), &actions, nullptr, args, environ);
     posix_spawn_file_actions_destroy(&actions);
     if (!started) return false;
@@ -166,7 +169,8 @@ int main(int argc, char** argv) {
     using namespace std::literals;
     using ps5::runtime::LiveMode;
     const bool capture = argc == 5 && std::string_view(argv[3]) == "--capture-submission";
-    const std::string_view flag = (argc == 3 || capture) ? argv[2] : "";
+    const bool pad = argc == 4 && std::string_view(argv[3]) == "--pad-stdin";
+    const std::string_view flag = (argc == 3 || capture || pad) ? argv[2] : "";
     using ps5::runtime::live_profile::options;
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
     if (option == std::end(options)) {
@@ -177,8 +181,14 @@ int main(int argc, char** argv) {
     const auto mode = option->mode;
     bool execute = !preparation_only(mode);
     if (capture && !execute) return 2;
+    ps5::services::Pad::Source input;
+    if (pad) {
+        if (mode != LiveMode::launch) return 2;
+        input = ps5::macos::pad_source(STDIN_FILENO);
+        if (!input) return 2;
+    }
     std::signal(SIGINT, interrupt);
-    if (execute && (!qualify() || interrupted)) {
+    if (execute && (!qualify(pad) || interrupted)) {
         ps5::runtime::LiveReport blocked;
         blocked.result.reason = interrupted ? "cancelled" : "backend_unqualified";
         print(blocked);
@@ -198,7 +208,7 @@ int main(int argc, char** argv) {
         (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
         user_initiated = qos_class_self() == QOS_CLASS_USER_INITIATED;
     }
-    auto report = ps5::runtime::live(argv[1], mode, {budget, 5s, cancel.get_token()});
+    auto report = ps5::runtime::live(argv[1], mode, {budget, 5s, cancel.get_token(), false, input});
     const char* file_status = "none";
     if (capture && report.result.submission) {
         try {

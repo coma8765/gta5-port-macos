@@ -1,6 +1,7 @@
 #import "Runner.h"
 #include "StartupModes.hpp"
 #import "macos/viewport.h"
+#import "macos/guest_input.h"
 #include "Replay.hpp"
 #include "readback.hpp"
 #include "samples.hpp"
@@ -34,6 +35,7 @@ struct ReplaySession {
 @implementation LiveApp {
     NSWindow *_window;
     PS5Viewport *_viewport;
+    PS5GuestInputView *_input;
     NSTextField *_path, *_status, *_caption, *_scope;
     NSTextView *_details;
     NSButton *_open, *_inspect, *_check, *_prepare, *_launch, *_stop, *_draw;
@@ -138,6 +140,9 @@ struct ReplaySession {
 
     _viewport = [[PS5Viewport alloc] initWithFrame:NSZeroRect device:MTLCreateSystemDefaultDevice()];
     [root addSubview:_viewport];
+    _input = [[PS5GuestInputView alloc] initWithFrame:NSZeroRect];
+    _input.hidden = YES;
+    [root addSubview:_input];
     _caption = [NSTextField labelWithString:_viewport.device ? @"No frame submitted" : @"Metal unavailable"];
     _caption.alignment = NSTextAlignmentCenter;
     [root addSubview:_caption];
@@ -321,6 +326,7 @@ struct ReplaySession {
     CGFloat width = size.width - 380;
     CGFloat side = MIN(width, size.height - 100);
     _viewport.frame = NSMakeRect(360 + (width-side)/2, 80 + (size.height-100-side)/2, side, side);
+    _input.frame = _viewport.frame;
     _caption.frame = NSMakeRect(350, 50, width + 20, 22);
 }
 
@@ -488,8 +494,19 @@ struct ReplaySession {
         auto elapsed = std::chrono::duration<double>(presentation::Clock::now() - start);
         self->_details.string = [NSString stringWithFormat:@"%@\n\nWorker elapsed  %.0f s", invocation, elapsed.count()];
     }];
-    [_runner run:worker arguments:args completion:^(NSDictionary *report, NSString *error, BOOL stopRequested) {
+    std::shared_ptr<ps5::macos::GuestKeyboard> keyboard;
+    if (sender == _launch && [args.lastObject isEqual:@"--execute-launch"]) {
+        _input.hidden = NO;
+        [_window makeFirstResponder:_input];
+        keyboard = _input.keyboard;
+        _caption.stringValue = @"No frame submitted · Click above for input · WASD, arrows, Space, Return";
+    }
+    [_runner run:worker arguments:args keyboard:keyboard completion:^(NSDictionary *report, NSString *error, BOOL stopRequested) {
         [timer invalidate];
+        if (!self->_input.hidden) {
+            self->_input.hidden = YES;
+            self->_caption.stringValue = @"No frame submitted";
+        }
         self->_details.string = [NSString stringWithFormat:@"%@\n\n%@", operation,
             diagnostics(report, error, stopRequested)];
         [self->_details scrollRangeToVisible:NSMakeRange(0, 0)];

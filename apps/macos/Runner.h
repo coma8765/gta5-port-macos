@@ -1,8 +1,13 @@
 #import <Foundation/Foundation.h>
+#include "macos/guest_keyboard.hpp"
+#include <memory>
 
 // Main thread only. A failed worker can still supply a diagnostic report.
 @interface PS5Runner : NSObject
 - (void)run:(NSString *)executable arguments:(NSArray<NSString *> *)arguments
+ completion:(void (^)(NSDictionary *report, NSString *error, BOOL stopRequested))completion;
+- (void)run:(NSString *)executable arguments:(NSArray<NSString *> *)arguments
+   keyboard:(std::shared_ptr<ps5::macos::GuestKeyboard>)keyboard
  completion:(void (^)(NSDictionary *report, NSString *error, BOOL stopRequested))completion;
 - (void)stop;
 @end
