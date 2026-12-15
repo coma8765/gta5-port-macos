@@ -125,6 +125,75 @@ void selectors_at(SubmissionCapture& c, Address address) {
     }
 }
 
+// Continue after the final streamed draw with the same registered kernel.
+// Rebind the destination explicitly and keep the other compute registers.
+void append_fill(SubmissionCapture& c, Address address, Word records = 64, Word control = 0x4bfac) {
+    constexpr Address kernel = 0x300000000;
+    auto& words = c.commands.words;
+    words.insert(words.end(), {
+        0xc0027600, 0x20c, Word(kernel >> 8), Word(kernel >> 40),
+        0xc0087600, 0x240, Word(address), Word(address >> 32) | 0x100000, records, control,
+        1, 1, 1, 1, 0xc0031500, records, 1, 1, 0x61});
+}
+
+void interleaved() {
+    constexpr Address first = 0x200000000;
+    constexpr Word records = 24576;
+    constexpr Address end = first + records * 16;
+    constexpr Address later = 0x500000000;
+    auto unchanged = [](auto&){};
+
+    // This dispatch cannot supply any of the earlier draw inputs, nor
+    // can it overwrite an existing table, code snapshot or the commands.
+    for (Address at : {Address{0x12004}, Address{0x30000}, Address{0x300020000}, Address{0x100000000}}) {
+        reject("fill_resource_alias", 0, [=](auto& c) { append_fill(c, at); }, unchanged);
+    }
+    // Only the draw after the late fill requests this selector pair.
+    reject("fill_resource_alias", 0, [=](auto& c) {
+        append_fill(c, later);
+        auto& words = c.commands.words;
+        words.insert(words.end(), {0xc0027600, 0x96, Word(later), Word(later >> 32), 0xc0012d00, 12, 2});
+        const auto plan = draw_requirements(c);
+        check(plan.draws.size() == 4 && plan.ranges.at(plan.draws.back().selectors).address == later);
+    }, unchanged);
+
+    // Equal bases with unequal lengths and partial intersections on
+    // either edge are ambiguous, including between two late writes.
+    for (Address at : {first, first - 1020, end - 4}) {
+        reject("partial_fill_alias", 0, [=](auto& c) { append_fill(c, at); }, unchanged);
+    }
+    reject("partial_fill_alias", 0, [=](auto& c) {
+        append_fill(c, later);
+        append_fill(c, later, 128);
+    }, unchanged);
+    reject("invalid_fill_grid", 0, [=](auto& c) { append_fill(c, later, 65); }, unchanged);
+    reject("invalid_fill_grid", 0, [=](auto& c) {
+        append_fill(c, later, max_fill_threads + 64);
+    }, unchanged);
+    reject("invalid_fill_destination", 0, [=](auto& c) {
+        append_fill(c, later, 64, 0);
+        check(draw_requirements(c).draws.size() == 3);
+    }, unchanged);
+    reject("fill_batch_limit", 0, [=](auto& c) {
+        for (size_t i = 4; i <= max_fill_steps; ++i) append_fill(c, first, records);
+    }, unchanged);
+
+    auto c = stripped();
+    append_fill(c, first, records); // exact overwrite of a prefix destination
+    append_fill(c, end);            // immediately adjacent
+    c.commands.words.insert(c.commands.words.end(), {0xc0012d00, 12, 2});
+    append_fill(c, end);
+    c.commands.words.insert(c.commands.words.end(), {0xc0012d00, 12, 2});
+    const auto before = c;
+    Source source;
+    const auto staged = capture_draw_inputs(c, source);
+    check(c == before && staged.commands == c.commands && source.calls.size() == 5);
+    const auto plan = draw_requirements(decode_submission(encode_submission(staged)));
+    check(plan.draws.size() == 5 && plan.ranges.size() == 5);
+    for (auto& draw : plan.draws)
+        check(plan.ranges.at(draw.selectors).captured && draw.selectors == plan.draws[0].selectors);
+}
+
 void fill_aliases() {
     constexpr Address first = 0x200000000;
     constexpr Address last = 0x200300000;
@@ -195,6 +264,7 @@ int main() try {
     restore();
     partial();
     fill_aliases();
+    interleaved();
     auto unchanged = [](auto&){};
     reject("missing_draw_input", 5, unchanged, [](auto& r){ r.reset(); });
     reject("provider_failure", 4, unchanged, [](auto&){ throw Error{"provider_failure", 0}; });

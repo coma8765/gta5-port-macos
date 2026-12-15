@@ -74,6 +74,24 @@ void shared() {
     for (auto& r : missing.ranges) check(!r.captured);
 }
 
+void unrelated_dispatch() {
+    auto c = observed_fixture();
+    std::erase_if(c.resources, [](const Resource& r){ return r.address == 0x12000; });
+    auto& words = c.commands.words;
+    // No valid compute descriptor or shader is required for the diagnostic.
+    // A subsequent graphics update must still produce its own distinct read.
+    words.insert(words.end(), {
+        0xc0017600, 0x243, 0, 0xc0031500, 1, 1, 1, 0x41,
+        0xc0027600, 0x96, 0x17000, 0, 0xc0012d00, 12, 2});
+    auto plan = draw_requirements(c);
+    check(plan.draws.size() == 4 && plan.ranges.size() == 6);
+    const auto& original = plan.ranges.at(plan.draws[0].selectors);
+    const auto& changed = plan.ranges.at(plan.draws[3].selectors);
+    check(!original.captured && original.address == 0x12000);
+    check(!changed.captured && changed.address == 0x17000);
+    check(plan.draws[2].viewport == plan.draws[3].viewport && !plan.draws[3].phase);
+}
+
 void intervals() {
     auto c = observed_fixture();
     // Equal starts with different widths remain separate. Only one active
@@ -98,6 +116,7 @@ void intervals() {
 int main() try {
     shared();
     intervals();
+    unrelated_dispatch();
     reject("buffer_overflow", [](auto& c){
         change(c, 0x36000, 0x96, 0xfffffffc);
         change(c, 0x36000, 0x97, 0xffff);
