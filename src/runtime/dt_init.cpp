@@ -437,6 +437,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::optional<VertexDescriptors> staged_vertices, drawn_vertices;
     uint64_t tail_cursor{}, views_cursor{}, stream_cursor{};
     std::optional<VertexDescriptors> streamed_vertices;
+    std::optional<PlatformCall> installed_stream;
     uint64_t vertex_entry{}, vertex_cursor{};
     PendingUcPair uc_pair;
     PendingContextPair cx_pair;
@@ -680,8 +681,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
                     lookup != main.launch_calls.end() || !drawn_vertices || tail->rsp != event.exit.state.rsp ||
                     !valid_tail_copy(engine, event.exit.state, main.topology_bias, command_buffer,
-                                     command_base, tail_cursor, *drawn_vertices)) return event;
+                                     command_base, tail_cursor, *drawn_vertices, following_primitive)) return event;
                 next = *tail;
+                if (following_primitive) {
+                    next->source = tail->output;
+                    next->output = tail->output - tail->length;
+                }
             } else if (const auto& copy = main.primitive_copy; copy && ret == copy->return_pc) {
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
                     lookup != main.launch_calls.end() || copy->rsp != event.exit.state.rsp ||
@@ -692,15 +697,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 next->source = previous_primitive + 8;
                 next->output = primitive_destination + 8;
             } else if (const auto& views = main.stream_views; views && views_cursor && ret == views->return_pc) {
+                next = *views;
+                if (following_primitive) {
+                    if (!main.tail_copy || views->output != main.tail_copy->output ||
+                        main.tail_copy->length != 512 || views->output < 512) return event;
+                    next->output -= main.tail_copy->length;
+                }
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
                     lookup != main.launch_calls.end() || !drawn_vertices || !main.stream_upload ||
                     !direct_memory.mapped(views->options, main.stream_upload->length) ||
-                    !valid_stream_views(engine, event.exit.state, *views, *main.stream_upload, command_buffer,
+                    !valid_stream_views(engine, event.exit.state, *next, *main.stream_upload, command_buffer,
                                         command_base, views_cursor, main.topology_bias, main.nested_surface.storage,
-                                        *drawn_vertices)) return event;
+                                        *drawn_vertices, following_primitive)) return event;
+                installed_stream = *next;
                 if (streamed_vertices || engine.memory().read(views->source, streamed_vertices.emplace()) != cpu::CopyResult::ok)
                     return event;
-                next = *views;
             } else if (const auto& vertex = main.vertex_copy; vertex && ret == vertex->return_pc) {
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
                     lookup != main.launch_calls.end() || !direct_memory.mapped(vertex->options, 65536) ||
@@ -1716,7 +1727,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::draw_auto: {
             const bool streamed = streamed_vertices.has_value();
             if (!update_active || !vertex_entry || surface_pass || streamed == staged_vertices.has_value() ||
-                (streamed ? !main.stream_views : !main.vertex_copy) ||
+                (streamed ? !installed_stream : !main.vertex_copy) ||
                 !run(draw_auto_binding, [&](const auto& args) {
                     if (!agc.initialized() || call.output != command_buffer || args.rdi != command_buffer ||
                         !call.callers || !call.callers->matches(args, [&](uint64_t a) { return stack_word(engine, a); }) ||
@@ -1725,8 +1736,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         throw std::runtime_error("invalid_auto_draw_owner");
                     if (streamed) {
                         if (!valid_stream_config(engine, args.rsp - 0x30, main.vertex_config_template, vertex_entry,
-                                                 true, *main.stream_views, command_buffer, command_base, vertex_cursor,
-                                                 main.topology_bias, main.nested_surface.storage, *streamed_vertices, true))
+                                                 true, *installed_stream, command_buffer, command_base, vertex_cursor,
+                                                 main.topology_bias, main.nested_surface.storage, *streamed_vertices, true, following_primitive))
                             throw std::runtime_error("invalid_stream_draw_owner");
                     } else if (!valid_vertex_config(engine, args.rsp - 0x50, main.vertex_config_template, vertex_entry,
                                              true, *main.vertex_copy, main.nested_surface, command_buffer,
@@ -1738,8 +1749,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (!after_register_packets(command_base, vertex_cursor,
                                                 {config.packet, context.packet, shader_list.packet}))
                         throw std::runtime_error("invalid_draw_cursor");
-                    return agc_draw_auto(engine, args, vertex_cursor,
-                                         streamed ? DrawSource::streamed : DrawSource::initial);
+                    const auto source = !streamed ? DrawSource::initial :
+                                        following_primitive ? DrawSource::following : DrawSource::streamed;
+                    return agc_draw_auto(engine, args, vertex_cursor, source);
                 })) return event;
             next_pass = streamed ? &main.stream_pass : &main.post_pass;
             context.drawn = config.drawn = shader_list.drawn = true;
@@ -1748,6 +1760,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             drawn_vertices = streamed ? streamed_vertices : staged_vertices;
             staged_vertices.reset();
             streamed_vertices.reset();
+            installed_stream.reset();
             break;
         }
         case Service::event_write:
@@ -2006,10 +2019,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         !valid_uc_pair(engine, main.uc_template, command_buffer + 0x41c, call.source, dst, add))
                         throw std::runtime_error("invalid_topology_pair");
                 } else if (config_pair && main.stream_views && sp + 64 == main.stream_views->rsp) {
-                    if (!streamed_vertices || surface_pass || call.output != 1 || call.source != sp + 0x50 ||
-                        !valid_stream_config(engine, sp, main.vertex_config_template, dst, add, *main.stream_views,
+                    if (!streamed_vertices || !installed_stream || surface_pass || call.output != 1 || call.source != sp + 0x50 ||
+                        !valid_stream_config(engine, sp, main.vertex_config_template, dst, add, *installed_stream,
                                              command_buffer, command_base, stream_cursor, main.topology_bias,
-                                             main.nested_surface.storage, *streamed_vertices))
+                                             main.nested_surface.storage, *streamed_vertices, false, following_primitive))
                         throw std::runtime_error("invalid_stream_configuration");
                 } else if (config_pair && main.vertex_copy && sp + 64 == main.vertex_copy->rsp) {
                     if (!staged_vertices || surface_pass || call.output != 1 || call.source != sp + 0x50 ||

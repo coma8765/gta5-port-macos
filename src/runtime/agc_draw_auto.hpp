@@ -18,7 +18,7 @@ inline bool after_register_packets(uint64_t base, uint64_t cursor, std::array<ui
     return true;
 }
 
-enum class DrawSource { initial, streamed };
+enum class DrawSource { initial, streamed, following };
 
 inline uint64_t agc_draw_auto(cpu::Engine& engine, const cpu::Registers& args, uint64_t committed_cursor,
                               DrawSource source = DrawSource::initial) {
@@ -27,7 +27,8 @@ inline uint64_t agc_draw_auto(cpu::Engine& engine, const cpu::Registers& args, u
         engine.memory().read(args.rdi + 16, cursor) != cpu::CopyResult::ok ||
         std::bit_cast<uint64_t>(cursor) != committed_cursor)
         throw std::runtime_error("changed_draw_cursor");
-    if (args.rsi != (source == DrawSource::streamed ? 24 : 6) || args.rdx != 0x40000000)
+    const uint64_t count = source == DrawSource::initial ? 6 : source == DrawSource::streamed ? 24 : 12;
+    if (args.rsi != count || args.rdx != 0x40000000)
         throw std::runtime_error("unsupported_agc_auto_draw");
     // This modifier selects automatic indices with no initiator flags.
     return append_agc_packet(engine, args.rdi, std::array{0xc0012d00u, uint32_t(args.rsi), 2u});
