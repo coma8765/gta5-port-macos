@@ -1,5 +1,5 @@
 #include "gpu/draw_requirements.hpp"
-#include "observed_fixture.hpp"
+#include "alpha_submission.hpp"
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
@@ -39,6 +39,41 @@ void reject(const char* reason, auto modify) {
         return;
     }
     throw std::runtime_error("invalid input accepted");
+}
+
+void alpha_inputs() {
+    auto c = observed_fixture();
+    set_alpha_submission(c);
+    const auto plan = draw_requirements(c);
+    check(plan.draws.size() == 3 && plan.ranges.size() == 3);
+    for (const auto& draw : plan.draws)
+        check(!draw.parameters && !draw.phase);
+    // Another draw using the same interpolator route rebinds the original
+    // modulation program and both scalar descriptors.
+    Resource code = at(c, 0x300040000);
+    code.address = 0x300080000;
+    std::memcpy(code.bytes.data(), batch_shaders::modulation, sizeof(batch_shaders::modulation));
+    Resource header = at(c, 0x300050000);
+    header.address = 0x300090000;
+    auto pointer = [&](size_t pos, Address value) {
+        std::memcpy(header.bytes.data()+pos, &value, sizeof(value));
+    };
+    pointer(8, header.address + 96);
+    pointer(16, code.address);
+    pointer(32, header.address + 152);
+    const Word lo = Word(code.address >> 8);
+    std::memcpy(header.bytes.data()+156, &lo, 4);
+    c.resources.push_back(header);
+    c.resources.push_back(code);
+    auto& commands = c.commands.words;
+    commands.insert(commands.end(), {
+        0xc0027600, 8, lo, 0, 0xc0087600, 0x18,
+        0x15000,0x100000,91,0x4dfac, 0x16000,0x100000,1,0x4dfac,
+        0xc0039f00, 0x31000, 0, 0x80000000, Word(at(c, 0x31000).bytes.size()/8),
+        0xc0012d00, 12, 2});
+    const auto changed = draw_requirements(c);
+    check(changed.draws.size() == 4 && changed.ranges.size() == 5);
+    check(!changed.draws[0].phase && changed.draws[3].parameters && changed.draws[3].phase);
 }
 
 void shared() {
@@ -114,6 +149,7 @@ void intervals() {
 }
 
 int main() try {
+    alpha_inputs();
     shared();
     intervals();
     unrelated_dispatch();
