@@ -1,11 +1,86 @@
 #pragma once
 #include "runtime/agc_direct.hpp"
+#include "runtime/agc_pixel_frame.hpp"
 #include "runtime/agc_payload.hpp"
 
 #include <string_view>
 #include <map>
 
+inline void test_nested_sample_writer() {
+    using namespace ps5::runtime;
+    constexpr uint64_t sp = 0x100008, bias = 0x800000, dcb = 0x200000;
+    constexpr uint64_t target = 0x300000, storage = 0x400000;
+    constexpr NestedSurface surface{sp, bias + 0x261d85, bias + 0x262786, target, storage};
+    std::map<uint64_t, uint64_t> words{
+        {sp + 0xa0, dcb}, {sp + 0xa8, target}, {sp + 0xb8, target},
+        {sp + 0xc8, sp + 0xf8}, {sp + 0xd0, bias + 0x1a371}, {sp + 0xe8, target},
+        {sp + 0xf8, sp + 0x128}, {sp + 0x100, bias + 0x35ca}, {sp + 0x110, target},
+        {sp + 0x118, storage}, {sp + 0x128, sp + 0x198}, {sp + 0x130, bias + 0x26279e}};
+    auto word = [&](uint64_t a) {
+        return words.contains(a) ? words.at(a) : uint64_t{};
+    };
+    auto owner = [&] { return nested_sample_owner(sp, bias, dcb, surface, word); };
+    constexpr auto writer = sp - 32;
+    auto valid = [&] { return nested_sample_writer(writer, bias, dcb, surface, word); };
+    if (!owner() || valid()) throw std::runtime_error("nested sampler confused with writer");
+    for (auto& [address, value] : words) {
+        ++value;
+        if (owner()) throw std::runtime_error("changed sampler owner");
+        --value;
+    }
+    words[writer + 0x68] = writer + 0xa8;
+    words[writer + 0x70] = bias + 0x256e3;
+    words[writer + 0xa8] = writer + 0xe8;
+    words[writer + 0xb0] = bias + 0x1a33c;
+    words[writer + 0xb8] = target + 4;
+    if (!valid()) throw std::runtime_error("nested sample writer rejected");
+    for (auto& [address, value] : words) {
+        value ^= 8;
+        if (valid()) throw std::runtime_error("changed nested sample writer");
+        value ^= 8;
+    }
+    if (nested_sample_writer(sp, bias, dcb, surface, word) ||
+        nested_sample_writer(writer, bias, dcb + 8, surface, word) ||
+        nested_sample_writer(UINT64_MAX - 16, bias, dcb, surface, word) ||
+        nested_sample_writer(writer, UINT64_MAX - 8, dcb, surface, word))
+        throw std::runtime_error("invalid nested writer extent");
+
+    using namespace ps5;
+    constexpr uint64_t base = 0x500000, src = base + 64, dst = base + 256;
+    auto engine = cpu::unicorn();
+    engine->map(base, 16384, 6);
+    engine->protect_data(base, 16384, 6);
+    SampleCopy copy{src, dst};
+    std::array<uint8_t, 64> original{};
+    for (size_t i = 0; i < original.size(); ++i) original[i] = uint8_t(i + 1);
+    engine->write(src + 8, original);
+    words[src] = words[dst] = (12ull << 32) | 0xc0107600;
+    words[sp + 8] = dst;
+    words[sp + 16] = dst + 8;
+    cpu::Registers args{.rsp = sp, .rdi = dst + 8, .rsi = src + 8, .rdx = 64, .rbp = sp + 0x48};
+    auto matches = [&] { return copy.matches(*engine, args, bias, dcb, surface, dst + 72, word); };
+    if (matches() || copy.pin(*engine, base, src + 71) || !copy.pin(*engine, base, src + 72) ||
+        !matches() || copy.matches(*engine, args, bias, dcb, surface, dst + 68, word))
+        throw std::runtime_error("incorrect sampler clone extent");
+    for (auto address : {src, dst, sp + 8, sp + 16, sp + 0x110}) {
+        ++words[address];
+        if (matches()) throw std::runtime_error("changed sample clone frame or header");
+        --words[address];
+    }
+    for (auto field : {&cpu::Registers::rdi, &cpu::Registers::rsi, &cpu::Registers::rdx,
+                       &cpu::Registers::rbp, &cpu::Registers::rsp}) {
+        ++(args.*field);
+        if (matches()) throw std::runtime_error("changed sampler copy argument");
+        --(args.*field);
+    }
+    engine->write(src + 71, std::array<uint8_t, 1>{0});
+    if (matches()) throw std::runtime_error("changed sampler copy source");
+    engine->write(src + 8, original);
+    if (!matches()) throw std::runtime_error("restored sampler clone rejected");
+}
+
 inline void test_sixteen_word_pixel() {
+    test_nested_sample_writer();
     using namespace ps5;
     constexpr uint64_t base = 0x180000, dcb = 0x160000, page = 16384;
     constexpr uint64_t end = base + page, packet = end - 72;
