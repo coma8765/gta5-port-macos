@@ -2,6 +2,17 @@
 #include "runtime/native_startup.hpp"
 
 namespace ps5::runtime {
+// Keep the frame above the sync builder live across its nested callbacks.
+// The same inner event helper is also used before the first draw.
+inline bool outer_sync_frame(uint64_t sp, uint64_t bias, uint64_t dcb, uint64_t owner, auto word) {
+    return sp && sp <= UINT64_MAX - 0x1ef && dcb && owner && bias && bias <= UINT64_MAX - 0x2628fb &&
+           word(sp + 0x78) == sp + 0xf8 && word(sp + 0x80) == bias + 0x1cffe &&
+           word(sp + 0xc0) == dcb && word(sp + 0xe8) == dcb &&
+           word(sp + 0xf8) == sp + 0x168 && word(sp + 0x100) == bias + 0x2628fb &&
+           word(sp + 0x148) == owner && word(sp + 0x150) == owner &&
+           word(sp + 0x168) == sp + 0x1e8;
+}
+
 // The normal flush emits three events. The sampler omits the last one.
 // SyncBuilder independently checks the copy, patch and acquire frames.
 class PixelSyncOrder {

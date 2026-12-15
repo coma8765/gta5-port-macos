@@ -622,7 +622,44 @@ inline void test_direct_sample() {
     if (valid()) throw std::runtime_error("prior sampler resume accepted");
 }
 
+inline void test_outer_sync_frame() {
+    using namespace ps5::runtime;
+    constexpr uint64_t sp = 0x100008, bias = 0x400000, dcb = 0x200000, owner = 0x300000;
+    std::map<uint64_t, uint64_t> saved{
+        {sp + 0x78, sp + 0xf8}, {sp + 0x80, bias + 0x1cffe},
+        {sp + 0xc0, dcb}, {sp + 0xe8, dcb},
+        {sp + 0xf8, sp + 0x168}, {sp + 0x100, bias + 0x2628fb},
+        {sp + 0x148, owner}, {sp + 0x150, owner}, {sp + 0x168, sp + 0x1e8}};
+    auto word = [&](uint64_t a) { return saved.at(a); };
+    auto active = [&] { return outer_sync_frame(sp, bias, dcb, owner, word); };
+    if (!active()) throw std::runtime_error("outer sync frame rejected");
+    for (auto& entry : saved) {
+        ++entry.second;
+        if (active()) throw std::runtime_error("changed outer sync frame accepted");
+        --entry.second;
+    }
+    saved[sp + 0x100] = bias + 0x261efd;
+    if (active()) throw std::runtime_error("early flush accepted at outer return");
+    saved[sp + 0x100] = bias + 0x2628fb;
+    saved[sp + 0xc0] = saved[sp + 0xe8] = dcb + 8;
+    if (active()) throw std::runtime_error("substituted outer sync buffer accepted");
+    saved[sp + 0xc0] = saved[sp + 0xe8] = dcb;
+    saved[sp + 0x148] = saved[sp + 0x150] = owner + 16;
+    if (active()) throw std::runtime_error("substituted outer sync storage accepted");
+    auto unreadable = [](uint64_t) -> uint64_t {
+        throw std::runtime_error("read through invalid outer sync frame");
+    };
+    if (outer_sync_frame(0, bias, dcb, owner, unreadable) ||
+        outer_sync_frame(sp, 0, dcb, owner, unreadable) ||
+        outer_sync_frame(sp, bias, 0, owner, unreadable) ||
+        outer_sync_frame(sp, bias, dcb, 0, unreadable) ||
+        outer_sync_frame(UINT64_MAX - 0x1ee, bias, dcb, owner, unreadable) ||
+        outer_sync_frame(sp, UINT64_MAX - 0x2628fa, dcb, owner, unreadable))
+        throw std::runtime_error("invalid outer sync bounds");
+}
+
 inline void test_pixel_successors() {
+    test_outer_sync_frame();
     test_direct_sample();
     using namespace ps5::runtime;
     MainCall main{};

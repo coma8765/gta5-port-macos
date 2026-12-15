@@ -470,6 +470,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     bool outer_sample{}, outer_flush{};
     DispatchRestart outer_dispatch{};
     SurfaceUpload outer_surface{};
+    bool target_upload{};
+    DispatchRestart target_dispatch{};
+    auto target_site = main.outer_sync.begin();
     enum class SampleStep { inactive, sync, writer, copy };
     auto nested_sample = SampleStep::inactive;
     bool direct_flush{};
@@ -954,6 +957,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (rebind.pending()) pixel_bind.select(engine.memory(), shaders, pixel);
                 next = *bind;
                 rebind_step = true;
+            } else if (target_dispatch.packet) {
+                if (!update_active || target_site == main.outer_sync.end() ||
+                    target_site->return_pc != ret || target_site->rsp != event.exit.state.rsp)
+                    return event;
+                next = *target_site;
             } else if (auto callback = std::ranges::find_if(main.update_calls, [&](const auto& site) {
                            if (site.return_pc != ret || (site.service != Service::copy && site.rsp != event.exit.state.rsp))
                                return false;
@@ -1071,6 +1079,20 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
              !pixel_order.accepts(call, true) ||
              !surface_cursor.matches(engine, command_buffer, command_base, pixel_cursor.end, pixel_cursor.table)))
             return event;
+        // A later callback can share the same trap and stack depth.
+        // Match the exact sequence selected for this dispatch.
+        const bool target_sync = target_dispatch.packet != 0;
+        if (target_sync) {
+            if (target_site == main.outer_sync.end() || call.return_pc != target_site->return_pc ||
+                call.rsp != target_site->rsp || call.service != target_site->service ||
+                call.output != target_site->output || call.source != target_site->source ||
+                !pixel_order.accepts(call, false) ||
+                !target_dispatch.intact(engine, command_base, pixel_cursor.end) ||
+                !surface_cursor.matches(engine, command_buffer, command_base, pixel_cursor.end, target_dispatch.tail) ||
+                !outer_sync_frame(main.outer_sync.front().rsp, main.topology_bias, command_buffer,
+                                  main.nested_surface.storage, [&](uint64_t a) { return stack_word(engine, a); }))
+                return event;
+        }
         if (surface_pass == &main.after_six && outer_surface.end && !outer_surface.published) {
             const auto expected = context.pending ? Service::cx_add : Service::cx_copy;
             if (call.service != expected || call.output != 16) return event;
@@ -1925,7 +1947,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 acquire_buffer.pin(engine, command_buffer);
                 return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
-            if (call.surface_sync || pixel_step == PixelStep::flush) surface_cursor.scratch_copied();
+            if (call.surface_sync || pixel_step == PixelStep::flush || target_sync)
+                surface_cursor.scratch_copied();
             scratch_ready = 0;
             relocated = event.exit.state.rax;
             next_patch = PatchOp::payload;
@@ -1998,11 +2021,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 return agc_acquire(engine, args, call.source ? acquire_label : 0, call.surface_sync);
             })) return event;
-            if (nested_sample == SampleStep::sync || restarted_target.published ||
+            if (target_sync || nested_sample == SampleStep::sync || restarted_target.published ||
                 pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
                 ((surface_pass == &main.pixel_follow || surface_pass == &main.after_six) && call.surface_sync))
                 pixel_order.returned(call);
-            if (call.surface_sync || pixel_step == PixelStep::flush) surface_cursor.acquired(call.source != 0);
+            if (call.surface_sync || pixel_step == PixelStep::flush || target_sync)
+                surface_cursor.acquired(call.source != 0);
             acquire_buffer.appended(call.source != 0);
             acquire_label = 0;
             global_pending = call.source != 0;
@@ -2043,6 +2067,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                                                      surface_pass->context)) return event;
                         pixel_cursor = {sync_end, context.table};
                         pending_context = &main.compute_lines;
+                    }
+                    if (surface_pass == &main.after_six) {
+                        if (!outer_surface.published || !outer_surface.descriptor_tail) return event;
+                        pixel_cursor = {sync_end, outer_surface.descriptor_tail};
+                        target_upload = true;
+                        pixel_step = PixelStep::flush;
                     }
                     if (surface_pass == &main.restored_pass) pending_context = &main.following_pass;
                     if (surface_pass == &main.third_draw_passes.back()) {
@@ -2134,11 +2164,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_event_caller");
                 return agc_event_write(engine, args);
             })) return event;
-            if (nested_sample == SampleStep::sync || restarted_target.published ||
+            if (target_sync || nested_sample == SampleStep::sync || restarted_target.published ||
                 pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
                 ((surface_pass == &main.pixel_follow || surface_pass == &main.after_six) && call.surface_sync))
                 pixel_order.returned(call);
-            if (call.surface_sync || pixel_step == PixelStep::flush) surface_cursor.event_written();
+            if (call.surface_sync || pixel_step == PixelStep::flush || target_sync)
+                surface_cursor.event_written();
             break;
         case Service::pad_vibration:
             if (!update_active || !run(services::pad_set_vibration_binding, [&](const auto& args) {
@@ -2234,7 +2265,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (pixel_step == PixelStep::upload) {
                 pixel_cursor.end = compute_cursor ? compute_cursor : event.exit.state.rax + 20;
                 if (call.service == Service::compute_dispatch) {
-                    if (outer_flush) {
+                    if (target_upload) {
+                        if (target_site != main.outer_sync.begin() || target_site == main.outer_sync.end())
+                            throw std::runtime_error("invalid_outer_sync");
+                        target_dispatch = {event.exit.state.rax, pixel_cursor.table, compute_records};
+                        target_upload = false;
+                        pixel_step = PixelStep::inactive;
+                    } else if (outer_flush) {
                         if (nested_target != &main.sampled_surface || surface_pass || next_pass ||
                             !context.drawn || !shader_list.drawn || !config.drawn)
                             throw std::runtime_error("invalid_outer_dispatch");
@@ -2884,6 +2921,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             ++platform_calls;
         } else {
+            if (target_sync && ++target_site == main.outer_sync.end()) {
+                if (call.service != Service::acquire || call.source) return event;
+                pixel_cursor.end = stack_word(engine, command_buffer + 16);
+                target_dispatch = {};
+            }
             if (gain_step) {
                 update_voice = stack_word(engine, call.rsp + 24);
                 update_gain_sp = call.rsp;
