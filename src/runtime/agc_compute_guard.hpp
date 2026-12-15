@@ -10,7 +10,7 @@ namespace ps5::runtime {
 // The queue writer checks the packet capacity. Also require this session's
 // command allocation and preserve the three indirect register tables.
 inline bool valid_command_buffer(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t expected_cursor,
-                                 bool payload_lookup = false) {
+                                 bool payload_lookup = false, uint64_t expected_tail = 0) {
     constexpr uint64_t size = 4 * 1024 * 1024;
     std::array<uint8_t, 32> data{};
     if (!dcb || dcb % 8 || !base || base > UINT64_MAX - size ||
@@ -18,7 +18,8 @@ inline bool valid_command_buffer(cpu::Engine& engine, uint64_t dcb, uint64_t bas
     const auto [bottom, top, up, down] = std::bit_cast<std::array<uint64_t, 4>>(data);
     return bottom == base && top == base + size && !((bottom | up | down) & 3) &&
            up >= bottom && (up < down || (payload_lookup && up == down)) && down <= top - 3 * 4096 &&
-           (!expected_cursor || up == expected_cursor) && engine.gpu_readable(base, size);
+           (!expected_cursor || up == expected_cursor) && (!expected_tail || down == expected_tail) &&
+           engine.gpu_readable(base, size);
 }
 
 // The caller already verified the relocated compute shader. Its special
