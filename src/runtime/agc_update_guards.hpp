@@ -39,6 +39,49 @@ struct ClearStatePair {
     }
 };
 
+// The static draw leaves 34 entries on the CX page. After the 16-pair
+// surface upload, both state wrappers append to that same list.
+class StaticStatePairs {
+    RegisterSnapshot<8> first{};
+    bool complete{};
+
+public:
+    bool accepts(cpu::Engine& engine, const MainCall& main, const NestedContext& profile,
+                 const PlatformCall& call, const RegisterList& cx, const SurfaceUpload& upload,
+                 uint64_t dcb, uint64_t base, uint64_t sync_end) const {
+        constexpr uint64_t size = 4 * 1024 * 1024;
+        const bool second = first.source != 0;
+        if (complete || !base || base > UINT64_MAX - size || !sync_end ||
+            cx.drawn || cx.capacity != 34 || cx.count != (second ? 17 : 16) || cx.pending > 1 ||
+            !cx.packet || cx.packet < base || cx.packet > sync_end ||
+            sync_end - cx.packet < sizeof(indirect::Packet) || upload.prefix || upload.end != sync_end ||
+            profile.selector != 0x1f || !profile.sp || profile.sp > UINT64_MAX - 0x77 ||
+            call.rsp != profile.sp || call.output != 1 || call.source != profile.sp + 0x50 ||
+            call.service != (cx.pending ? Service::cx_add : Service::cx_copy) ||
+            !call.callers || main.context_pairs.size() != 2) return false;
+        const auto& pair = main.context_pairs[second];
+        const auto top = base + size, tail = top - 0x7400;
+        if (!pair.wrapper || !pair.caller || pair.byte != second || pair.wrapper != call.length ||
+            pair.wrapper == main.context_pairs[!second].wrapper ||
+            call.callers->rbp != profile.sp + 0x38 || call.callers->parent != profile.sp + 0x68 ||
+            call.callers->resume != pair.wrapper || call.callers->parent_resume != pair.caller ||
+            cx.table != top - 0x5800 + 478 * 8 ||
+            !valid_command_buffer(engine, dcb, base, sync_end, false, tail) ||
+            !upload.retained(engine, cx.table, tail, cx.count) ||
+            (second && !first.matches(engine, cx.table + 16 * 8))) return false;
+        indirect::verify_list(engine, cx.packet, indirect::cx, cx.table, cx.count);
+        return true;
+    }
+
+    bool published(cpu::Engine& engine, const RegisterList& cx) {
+        if (complete || !cx.table || cx.table > UINT64_MAX - 17 * 8) return false;
+        if (!first.source) return cx.count == 17 && first.pin(engine, cx.table + 16 * 8);
+        if (cx.count != 18 || !first.matches(engine, cx.table + 16 * 8)) return false;
+        complete = true;
+        return true;
+    }
+};
+
 // Unlike a restarted UC list, the post-clear append follows the writer
 // directly. Preserve its payload and the exact UC slot until count publication.
 struct ClearConfig {

@@ -51,7 +51,82 @@ inline void test_pending_context() {
     reject(frame, wrapper, source, 1);
 }
 
+inline void test_static_state_pairs() {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    constexpr uint64_t base = 0x100000, top = base + 4 * 1024 * 1024, dcb = 0x600000;
+    constexpr uint64_t packet = base + 4096, cursor = packet + 248, tail = top - 0x7400;
+    constexpr uint64_t table = top - 0x5800 + 478 * 8, sp = 0x700008;
+    auto engine = cpu::unicorn();
+    engine->map(base, top - base, 6);
+    engine->protect_data(base, top - base, 6);
+    engine->map(dcb, 16384, 6);
+    auto put = [&](uint64_t address, const auto& value) {
+        engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    put(dcb, std::array<uint64_t, 4>{base, top, cursor, tail});
+    put(packet, indirect::Packet{indirect::cx, uint32_t(table), 0, 0x80000000, 16});
+    MainCall main{};
+    main.context_pairs = {{1, 0x810000, 0x820000, false}, {2, 0x810010, 0x820010, true}};
+    NestedContext profile{sp, 0x830000, 0x840000, 0x1f};
+    RegisterList cx{packet, table, 16, 0, 34};
+    SurfaceUpload upload{cursor, table, 0};
+    upload.descriptor_tail = tail;
+    StaticStatePairs state{};
+    for (unsigned i : {0u, 1u}) {
+        const auto& pair = main.context_pairs[i];
+        PlatformCall call{Service::cx_copy, 0, 0, sp, 1, sp + 0x50, pair.wrapper};
+        call.callers = PlatformCall::Callers{sp + 0x38, sp + 0x68, pair.wrapper, pair.caller};
+        auto valid = [&] { return state.accepts(*engine, main, profile, call, cx, upload, dcb, base, cursor); };
+        if (!i && (valid() || !upload.commit(*engine, table, 16)))
+            throw std::runtime_error("unpublished static surface");
+        for (bool add : {false, true}) {
+            if (!valid()) throw std::runtime_error("static state pair rejected");
+            for (auto member : {&PlatformCall::rsp, &PlatformCall::source, &PlatformCall::output,
+                                &PlatformCall::length}) {
+                ++(call.*member);
+                if (valid()) throw std::runtime_error("substituted static wrapper");
+                --(call.*member);
+            }
+            for (auto member : {&RegisterList::table, &RegisterList::capacity, &RegisterList::count,
+                                &RegisterList::pending}) {
+                ++(cx.*member);
+                if (valid()) throw std::runtime_error("changed static list accepted");
+                --(cx.*member);
+            }
+            profile.selector = 0x1d;
+            if (valid()) throw std::runtime_error("post-clear selector reused after draw");
+            profile.selector = 0x1f;
+            call.callers->parent_resume = main.context_pairs[1 - i].caller;
+            if (valid()) throw std::runtime_error("crossed static parent accepted");
+            call.callers->parent_resume = pair.caller;
+            for (auto address : {dcb + 16, dcb + 24, table, table + 127, table + 135}) {
+                if (!i && address == table + 135) continue;
+                std::array<uint8_t, 1> byte{};
+                engine->read(address, byte);
+                put(address, uint8_t(byte[0] ^ 1));
+                if (valid()) throw std::runtime_error("changed static prefix accepted");
+                engine->write(address, byte);
+            }
+            if (!valid()) throw std::runtime_error("failed check consumed static state");
+            if (!add) {
+                put(table + cx.count * 8, uint64_t{0xdeadbeef000001e0} + i);
+                cx.pending = 1;
+                call.service = Service::cx_add;
+            } else {
+                agc_cx_add(*engine, {.rdi = packet, .rsi = 1});
+                ++cx.count;
+                cx.pending = 0;
+                if (!state.published(*engine, cx) || state.published(*engine, cx))
+                    throw std::runtime_error("wrong static pair publication");
+            }
+        }
+    }
+    indirect::verify_list(*engine, packet, indirect::cx, table, 18);
+}
+
 inline void test_clear_pair_publication() {
+    test_static_state_pairs();
     using namespace ps5;
     using namespace ps5::runtime;
     constexpr uint64_t table = 0x100000, packet = table + 4096, first = table + 164 * 8;

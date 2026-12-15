@@ -463,6 +463,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     RegisterSnapshot<256> generated_pairs{};
     RegisterSnapshot<48> prior_primitive{};
     ClearStatePair clear_pairs{};
+    StaticStatePairs static_pairs{};
     size_t sampled_targets{};
     PixelPublication follow_payload{};
     SurfaceUpload pixel_surface{};
@@ -547,6 +548,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     size_t prim_index{};
     uint64_t prim_pair{};
     auto nested_profile = [&]() -> const NestedContext& {
+        if (nested_target == &main.after_static) return main.static_context;
         if (nested_target == &main.post_clear_surface) return main.post_clear_context;
         if (nested_target == &main.sampled_surface) return main.sampled_context;
         return nested_target == &main.direct_surface ? main.direct_context : main.nested_context;
@@ -1286,7 +1288,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
              !clear_config.accepts(call, main.nested_prim.front().rsp, config.pending))) return event;
         if (interpolants.end && call.service != (direct_packet ? Service::payload : Service::pixel_direct))
             return event;
-        if (restarting == &main.after_static) {
+        if (restarting == &main.after_static && nested_target != restarting) {
             // Only the 34 remaining pairs on the current CX page are
             // available after the 210-pair draw. SH and UC stay frozen.
             const auto page = command_base + 4 * 1024 * 1024 - 0x5800;
@@ -1305,7 +1307,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         }
         if (restarting == &main.sampled_surface &&
             !main.sampled_owner(nested_target == restarting ? &main.direct_surface : nested_target, [&](uint64_t a) { return stack_word(engine, a); })) return event;
-        if (restarted_target.published) {
+        if (restarting == &main.after_static && nested_target == restarting) {
+            if (surface_pass || !restarted_target.published || restart_end != sync_end ||
+                !static_pairs.accepts(engine, main, main.static_context, call, context,
+                                      restarted_target, command_buffer, command_base, sync_end))
+                return event;
+        } else if (restarted_target.published) {
             if (nested_target == restarting) {
                 // The guest runs between the global acquire and the state
                 // copy. Keep the viewport snapshot until that pair commits.
@@ -2241,6 +2248,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 if (restarted_target.published) {
                     nested_target = restarting;
+                    if (restarting == &main.after_static) pixel_cursor.end = sync_end;
                     restart_end = sync_end;
                     restarted_target.end = sync_end;
                 }
@@ -3050,8 +3058,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     : (cx ? agc_cx_add : uc ? agc_uc_add : agc_sh_add)(engine, args);
                 count += pending;
                 if (restarted_target.published && context_pair) {
-                    restarted_target = {};
-                    restarting = nullptr;
+                    if (restarting != &main.after_static) {
+                        restarted_target = {};
+                        restarting = nullptr;
+                    }
                 } else if (restarting && call.service == Service::cx_add) {
                     restarted_target = {restart_end, context.table, 0};
                     restarted_target.descriptor_tail = pixel_cursor.table;
@@ -3274,6 +3284,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (call.service == Service::uc_add && main.vertex_copy && call.rsp + 64 == main.vertex_copy->rsp) {
                 vertex_entry = config.table + (config.count - 1) * 8;
                 vertex_cursor = stack_word(engine, command_buffer + 16);
+            }
+            if (restarting == &main.after_static && nested_target == restarting &&
+                call.service == Service::cx_add) {
+                if (!static_pairs.published(engine, context)) return event;
+                if (context.count == 18) {
+                    restarted_target = {};
+                    restarting = nullptr;
+                }
             }
             if (binding_clear_state && call.service == Service::cx_add && context.count == 165 &&
                 !clear_pairs.published(engine, context.table)) return event;
