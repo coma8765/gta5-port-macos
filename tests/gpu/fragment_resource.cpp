@@ -268,9 +268,10 @@ void bound_fragments() {
     const auto& second = std::get<CommandEvent>(draws.at(1));
     check(resolve_bound_modulation(c, second) == WordBuffer{allocation, modulated});
     check(resolve_bound_masked(c, first) == WordBuffer{entry, masked});
-    auto fail = [&](const CommandEvent& event, std::string_view reason) {
+    auto fail = [&](const CommandEvent& event, std::string_view reason,
+                    decltype(&resolve_bound_masked) resolve = resolve_bound_modulation) {
         try {
-            resolve_bound_modulation(c, event);
+            resolve(c, event);
         } catch (const Error& e) {
             if (e.reason != reason) throw;
             return;
@@ -279,6 +280,17 @@ void bound_fragments() {
     };
     fail(first, "invalid_modulation_load");
     auto bad = second;
+    // The draw packet alone is insufficient. The first draw's SH pair
+    // references a valid masked entry even at the second draw's offset.
+    bad.state = first.state;
+    fail(bad, "unsupported_draw", resolve_bound_masked);
+    fail(bad, "unsupported_draw");
+    bad = second;
+    bad.offset = first.offset;
+    bad.count = first.count;
+    fail(bad, "unsupported_draw");
+    fail({second.kind, second.offset, second.count, second.state}, "unsupported_draw");
+    bad = second;
     bad.count = 24;
     fail(bad, "unsupported_draw");
     bad = second;

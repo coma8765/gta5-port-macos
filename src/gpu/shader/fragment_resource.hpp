@@ -209,7 +209,7 @@ inline WordBuffer bound(const SubmissionCapture& capture, const CommandEvent& dr
     validate_capture(capture);
     const auto& words = capture.commands.words;
     const auto at = draw.offset;
-    if (draw.kind != CommandKind::draw || !draw.count || at > words.size() || words.size() - at < 3 ||
+    if (!draw.is_reduced_draw() || at > words.size() || words.size() - at < 3 ||
         words[at] != 0xc0012d00 || words[at+1] != draw.count || words[at+2] != 2)
         throw Error{"unsupported_draw", at};
     const Word low = profile == Profile::primitive ? 0x2cc8 : 0x2c08;
@@ -231,6 +231,9 @@ inline WordBuffer resolve_modulated_fragment(const SubmissionCapture& capture, s
     return fragment_resource::resolve(capture, draw_index, fragment_resource::Profile::modulated);
 }
 
+// For all three event resolvers, pass a draw reduced from this same
+// unchanged capture. The event checks detect substitutions within the
+// draw but do not establish the identity of a different submission.
 inline WordBuffer resolve_primitive_vertex(const SubmissionCapture& capture, const CommandEvent& draw) {
     return fragment_resource::bound(capture, draw, fragment_resource::Profile::primitive);
 }
