@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_pair.hpp"
+#include "runtime/native_startup.hpp"
 #include "runtime/agc_compute_guard.hpp"
 
 #include <map>
@@ -343,7 +344,52 @@ inline void test_sampler_restore() {
     if (valid(site, lines)) throw std::runtime_error("substituted sampler target accepted");
 }
 
+inline void test_triangle_successors() {
+    using namespace ps5::runtime;
+    MainCall main{};
+    auto setup = [](MainCall::SurfacePass& pass, uint64_t resume, bool lines) {
+        pass.state_return = resume;
+        pass.context = {0x100000, resume, lines ? 0x120000u : 0x130000u, lines ? 0x28u : 0x20u};
+    };
+    using Pass = MainCall::SurfacePass;
+    struct Route {
+        Pass *prior, *lines, *restore;
+    };
+    const std::array routes{
+        Route{&main.post_pass, &main.stream_pass, &main.restored_pass},
+        Route{&main.third_draw_passes.back(), &main.later_lines, &main.later_restore},
+        Route{&main.sampler_pass, &main.compute_lines, &main.compute_restore}};
+    uint64_t resume = 0x140000;
+    for (auto [prior, lines, restore] : routes) {
+        setup(*prior, resume += 32, false);
+        setup(*lines, resume += 32, true);
+        setup(*restore, resume += 32, false);
+    }
+    setup(main.repeated_lines, resume + 32, true);
+    if (main.triangle_restore(nullptr) || main.triangle_restore(&main.repeated_lines))
+        throw std::runtime_error("missing sampler synchronization");
+    for (auto [prior, lines, restore] : routes) {
+        auto copy = *lines;
+        if (main.triangle_restore(lines) != restore || main.triangle_restore(prior) ||
+            main.triangle_restore(restore) || main.triangle_restore(&copy))
+            throw std::runtime_error("wrong triangle successor");
+        for (auto* field : {&prior->context.state, &lines->context.sp,
+                           &restore->context.resume, &restore->state_return}) {
+            ++*field;
+            if (main.triangle_restore(lines)) throw std::runtime_error("mismatched triangle route");
+            --*field;
+        }
+        auto saved = restore->context;
+        restore->context = prior->context;
+        restore->state_return = prior->state_return;
+        if (main.triangle_restore(lines)) throw std::runtime_error("prior triangle return reused");
+        restore->context = saved;
+        restore->state_return = saved.resume;
+    }
+}
+
 inline void test_post_draw_list() {
+    test_triangle_successors();
     test_sampler_restore();
     test_surface_relocation();
     test_surface_split();

@@ -142,6 +142,18 @@ inline void test_agc_topology() {
         if (selected(invalid)) throw std::runtime_error("wrong line-list continuation");
     }
     store(sp + 0x210, second.resume);
+    auto compute_lines = repeated;
+    compute_lines.resume = bias + 0x2625d3;
+    store(sp + 0x210, compute_lines.resume);
+    if (!selected(compute_lines) || selected(second) || selected(later) || selected(repeated))
+        throw std::runtime_error("line state after compute rejected");
+    for (auto wrong : {0x262501, 0x2625c1, 0x2625d2, 0x2625d4}) {
+        auto invalid = compute_lines;
+        invalid.resume = bias + wrong;
+        store(sp + 0x210, invalid.resume);
+        if (selected(invalid)) throw std::runtime_error("crossed compute line return");
+    }
+    store(sp + 0x210, second.resume);
     auto mixed = second;
     mixed.resume = post.resume;
     store(sp + 0x210, mixed.resume);
@@ -262,6 +274,32 @@ inline void test_agc_topology() {
     store(sp + 0x1f4, second.selector);
     if (selected(sampler)) throw std::runtime_error("post-sampler selector changed");
     store(sp + 0x1f4, sampler.selector);
+    auto compute_restore = sampler;
+    compute_restore.resume = bias + 0x2625f3;
+    store(sp + 0x210, compute_restore.resume);
+    if (!selected(compute_restore) || selected(sampler) || selected(compute_lines))
+        throw std::runtime_error("compute triangle restore rejected");
+    for (auto wrong : {0x2625c1, 0x2625d3, 0x2625f2, 0x2625f4}) {
+        auto invalid = compute_restore;
+        invalid.resume = bias + wrong;
+        store(sp + 0x210, invalid.resume);
+        if (selected(invalid)) throw std::runtime_error("incorrect compute triangle return");
+    }
+    store(sp + 0x210, compute_restore.resume);
+    auto duplicate = compute_restore;
+    duplicate.resume = bias + 0x262613;
+    if (selected(duplicate)) throw std::runtime_error("repeated topology started too early");
+    store(sp + 0x210, duplicate.resume);
+    if (!selected(duplicate) || selected(compute_restore))
+        throw std::runtime_error("repeated triangle caller rejected");
+    for (auto address : {sp + 0x1b0, sp + 0x1c0, sp + 0x1f4, sp + 0x210,
+                         state + 0xd48, state + 0xd50, dcb + 0x41c}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        store(address, uint8_t(byte[0] ^ 1));
+        if (selected(duplicate)) throw std::runtime_error("repeated topology mutated");
+        engine->write(address, byte);
+    }
     // The nested selector returns to the shorter target-setting frame.
     constexpr runtime::NestedSurface surface{sp + 0x110, bias + 0x261d85, bias + 0x262322,
                                               0x200000, state};
