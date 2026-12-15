@@ -1,4 +1,6 @@
 #include "gpu/shader/fragment_resource.hpp"
+#include "alpha_fixture.hpp"
+#include "batch_shaders.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -301,6 +303,97 @@ void bound_fragments() {
     fail(bad, "unsupported_draw");
 }
 
+// Register two programs inside the same allocation. The second draw
+// rebinds only PS LO/HI and the third inherits the second program.
+SubmissionCapture routed_pair(Word inputs, std::span<const Word> first, std::span<const Word> second) {
+    auto c = fixture();
+    auto& code = c.resources[2];
+    code.bytes.assign(448, 0xcd);
+    for (size_t i = 0; i < first.size(); ++i) put(code, 4*i, first[i]);
+    for (size_t i = 0; i < second.size(); ++i) put(code, 256+4*i, second[i]);
+    put(c.resources[1], 68, 448);
+    auto h = relocated(header + 4096, allocation);
+    put(h, 68, 448);
+    c.resources.push_back(h);
+    Resource initial{table + 16, std::vector<uint8_t>(16)};
+    pair(initial, 0, allocation);
+    c.resources.push_back(initial);
+    Resource cx{table + 32, std::vector<uint8_t>(24)};
+    put(cx, 0, 0x1b6); put(cx, 4, inputs);
+    put(cx, 8, 0x191); put(cx, 12, inputs == 1 ? 1 : 0);
+    put(cx, 16, 0x192); put(cx, 20, 1);
+    c.resources.push_back(cx);
+    c.commands.words = {
+        0xc0039f00, Word(table + 32), Word(table >> 32), 0x80000000, 3,
+        0xc0036300, Word(table + 16), Word(table >> 32), 0x80000000, 2,
+        0xc0012d00, 6, 2,
+        0xc0036300, Word(table), Word(table >> 32), 0x80000000, 2,
+        0xc0012d00, 6, 2, 0xc0012d00, 6, 2};
+    return c;
+}
+
+DrawFragment selected(const SubmissionCapture& c, size_t index, Word inputs) {
+    std::vector<Snapshot> memory;
+    for (const auto& r : c.resources) memory.push_back({r.address, r.bytes});
+    const auto events = CommandReducer{}.reduce_ordered({c.commands.words, memory}, c.commands.address);
+    return resolve_draw_fragment(c, std::get<CommandEvent>(events.at(index)), inputs);
+}
+
+void active_profiles() {
+    using fragment_resource::Profile;
+    const auto single = routed_pair(1, batch_shaders::modulation, batch_shaders::alpha_composite);
+    const auto dual = routed_pair(2, masked, shader);
+    auto verify = [](const auto& c, size_t i, Word inputs, Profile expected, std::span<const Word> code) {
+        const auto result = selected(c, i, inputs);
+        check(result.profile == expected && result.code.address == (i ? entry : allocation));
+        check(std::ranges::equal(result.code.words, code));
+    };
+    verify(single, 0, 1, Profile::modulated, batch_shaders::modulation);
+    verify(dual, 0, 2, Profile::masked, masked);
+    for (size_t i : {1, 2}) {
+        verify(single, i, 1, Profile::alpha_composite, batch_shaders::alpha_composite);
+        verify(dual, i, 2, Profile::interpolated, shader);
+    }
+    auto fail = [](auto c, Word inputs, std::string_view reason, auto modify,
+                   std::optional<size_t> pc = {}) {
+        modify(c);
+        try {
+            selected(c, 1, inputs);
+        } catch (const Error& e) {
+            if (e.reason != reason) throw;
+            if (pc) check(e.offset == *pc && e.word_address == entry + 4 * *pc);
+            return;
+        }
+        throw std::runtime_error("accepted invalid active fragment");
+    };
+    fail(single, 2, "unsupported_input_control", [](auto&){});
+    fail(dual, 2, "unsupported_input_control", [](auto& c){ put(c.resources.back(), 20, 2); });
+    fail(single, 1, "missing_fragment_header", [](auto& c){ c.resources[1].bytes[0] ^= 1; });
+    fail(single, 1, "ambiguous_fragment_header", [](auto& c){
+        c.resources.push_back(relocated(header + 8192, entry));
+    });
+    fail(single, 1, "invalid_fragment_code", [](auto& c){
+        put(c.resources[1], 68, 256);
+        c.resources[2].bytes.resize(256);
+    });
+    fail(single, 1, "invalid_fragment_code", [](auto& c){
+        put(c.resources[1], 68, 336);
+        c.resources[2].bytes.resize(336);
+    });
+    fail(single, 1, "unsupported_prefetch", [](auto& c){ put(c.resources[2], 256, 0); }, 0);
+    fail(single, 1, "unsupported_fragment_profile", [](auto& c){ put(c.resources[2], 260, 0); }, 1);
+    fail(single, 1, "invalid_alpha_binding", [](auto& c){
+        put(c.resources[2], 256+11*4, batch_shaders::alpha_composite[11] ^ 0x20000);
+    }, 11);
+    fail(single, 1, "missing_alpha_end", [](auto& c){ put(c.resources[2], 256+21*4, 0); }, 21);
+    fail(dual, 2, "missing_interpolation_end", [](auto& c){ put(c.resources[2], 256+28*4, 0); }, 28);
+    fail(dual, 2, "unsupported_interpolation_binding", [](auto& c){
+        put(c.resources[2], 256+11*4, shader[11] + (2u << 21));
+    });
+    fail(routed_pair(1, batch_shaders::modulation, shader), 1, "unsupported_input_control", [](auto&){});
+    fail(routed_pair(2, masked, batch_shaders::alpha_composite), 2, "unsupported_input_control", [](auto&){});
+}
+
 void masked_resources() {
     auto fail = [](std::string_view reason, auto modify) {
         auto c = masked_fixture();
@@ -390,6 +483,7 @@ int main() try {
     user_sections();
     masked_bindings();
     bound_fragments();
+    active_profiles();
     masked_resources();
 } catch (const Error& e) {
     std::cerr << e.reason << " at word " << e.offset << '\n';

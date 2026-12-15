@@ -1,5 +1,5 @@
 #include "gpu/capture_draw_inputs.hpp"
-#include "observed_fixture.hpp"
+#include "alpha_submission.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -115,6 +115,31 @@ void reject(std::string_view expected, unsigned count, auto setup, auto corrupt)
         return;
     }
     throw std::runtime_error("invalid capture accepted");
+}
+
+void alpha_inputs() {
+    auto c = stripped();
+    set_alpha_submission(c);
+    // Deliberately make image words resemble scalar descriptors into
+    // a fill destination. Never interpret these fields as SMEM pointers.
+    for (Word first : {0x18, 0x1c}) {
+        change(c, 0x30000, first, 0);
+        change(c, 0x30000, first+1, 0x100002);
+        change(c, 0x30000, first+2, first == 0x18 ? 91 : 1);
+        change(c, 0x30000, first+3, 0x4dfac);
+    }
+    Source source;
+    const auto staged = capture_draw_inputs(c, source);
+    check(source.calls.size() == 3 && staged.resources.size() == c.resources.size()+3);
+    for (const auto address : source.calls)
+        check(address == 0x12000 || address == 0x13000 || address == 0x14000);
+
+    reject("invalid_alpha_binding", 0, [](auto& invalid) {
+        set_alpha_submission(invalid);
+        auto r = std::ranges::find(invalid.resources, 0x300040000ull, &Resource::address);
+        check(r != invalid.resources.end());
+        r->bytes.at(11*4+2) ^= 2;
+    }, [](auto&){});
 }
 
 void selectors_at(SubmissionCapture& c, Address address) {
@@ -261,6 +286,7 @@ void fill_aliases() {
 }
 
 int main() try {
+    alpha_inputs();
     restore();
     partial();
     fill_aliases();
