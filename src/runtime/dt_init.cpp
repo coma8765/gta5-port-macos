@@ -443,6 +443,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     PendingContextPair cx_pair;
     RegisterList context{}, shader_list{}, config{};
     SyncBuilder sync_builder;
+    SurfaceSyncCursor surface_cursor;
     uint64_t scratch_ready{}, relocated{}, acquire_label{};
     uint64_t acquire_builder{};
     bool global_pending = false;
@@ -926,8 +927,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         // No surface sync service, including the global acquire that
         // enables the line state, may bypass relocation or the upload.
         if (call.surface_sync && surface_pass == &main.third_draw_passes.back() &&
-            !context.surface_committed(engine, command_base + 4 * 1024 * 1024,
-                                       stack_word(engine, command_buffer + 24), restart_end))
+            !context.surface_committed(engine, command_buffer, command_base, restart_end, surface_cursor))
             return event;
         if (pending_context && (call.service != Service::cx_copy || call.output != 1 ||
             main.context_pairs.empty() || call.length != main.context_pairs.front().wrapper))
@@ -1683,6 +1683,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 acquire_buffer.pin(engine, command_buffer);
                 return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
+            if (call.surface_sync) surface_cursor.scratch_copied();
             scratch_ready = 0;
             relocated = event.exit.state.rax;
             next_patch = PatchOp::payload;
@@ -1718,6 +1719,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_acquire_caller");
                 return agc_acquire(engine, args, call.source ? acquire_label : 0, call.surface_sync);
             })) return event;
+            if (call.surface_sync) surface_cursor.acquired(call.source != 0);
             acquire_buffer.appended(call.source != 0);
             acquire_label = 0;
             global_pending = call.source != 0;
@@ -1792,6 +1794,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_event_caller");
                 return agc_event_write(engine, args);
             })) return event;
+            if (call.surface_sync) surface_cursor.event_written();
             break;
         case Service::pad_vibration:
             if (!update_active || !run(services::pad_set_vibration_binding, [&](const auto& args) {

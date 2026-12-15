@@ -159,8 +159,12 @@ inline void test_surface_relocation() {
     put(packet + 4, uint32_t(old - 8));
     reject(list, args);
     put(packet, empty);
+    constexpr uint64_t dcb = 0x100000, up = packet + sizeof(indirect::Packet);
+    engine->map(dcb, 16384, 6);
+    put(dcb, std::array<uint64_t, 7>{base, top, up, down});
+    SurfaceSyncCursor sync;
     auto can_sync = [&] {
-        return list.surface_committed(*engine, top, down, packet + sizeof(indirect::Packet));
+        return list.surface_committed(*engine, dcb, base, up, sync);
     };
     if (can_sync()) throw std::runtime_error("sync before relocation");
     if (patch(list, args, down) || list.capacity != 512 || list.table != down || list.packet != packet)
@@ -169,9 +173,6 @@ inline void test_surface_relocation() {
     reject(list, args);
 
     if (can_sync()) throw std::runtime_error("sync before surface copy");
-    constexpr uint64_t dcb = 0x100000, up = packet + sizeof(indirect::Packet);
-    engine->map(dcb, 16384, 6);
-    put(dcb, std::array<uint64_t, 4>{base, top, up, down});
     for (bool add : {false, true}) {
         list.pending = add ? 16 : 0;
         if (can_sync()) throw std::runtime_error("sync before surface count");
@@ -194,6 +195,41 @@ inline void test_surface_relocation() {
     list.count = 16;
     list.pending = 0;
     if (!can_sync()) throw std::runtime_error("committed surface rejected");
+    auto write_event = [&](uint64_t type) {
+        if (!can_sync()) return false;
+        agc_event_write(*engine, {.rdi = dcb, .rsi = type});
+        sync.event_written();
+        return true;
+    };
+    auto reject_event = [&](uint64_t cursor, uint64_t type) {
+        put(dcb + 16, cursor);
+        std::array<uint8_t, 40> before{}, after{};
+        std::array<uint8_t, 8> actual{};
+        engine->read(packet, before);
+        if (write_event(type)) throw std::runtime_error("moved surface sync cursor accepted");
+        engine->read(packet, after);
+        engine->read(dcb + 16, actual);
+        if (before != after || std::bit_cast<uint64_t>(actual) != cursor)
+            throw std::runtime_error("rejected event modified surface packet or cursor");
+    };
+    reject_event(packet, 16);
+    reject_event(up + 4, 16);
+    put(dcb + 16, up);
+    if (!write_event(16)) throw std::runtime_error("first surface event rejected");
+    reject_event(up, 46);
+    put(dcb + 16, up + 8);
+    if (!write_event(46) || !can_sync()) throw std::runtime_error("second surface event rejected");
+    sync.scratch_copied();
+    if (can_sync()) throw std::runtime_error("missing scratch advance accepted");
+    put(dcb + 16, up + 16 + sizeof(scratch_words));
+    if (!can_sync()) throw std::runtime_error("scratch advance rejected");
+    sync.acquired(true);
+    if (can_sync()) throw std::runtime_error("rewind before global acquire accepted");
+    put(dcb + 16, up + 16 + sizeof(scratch_words) + 32);
+    if (!can_sync()) throw std::runtime_error("range acquire rejected");
+    sync.acquired(false);
+    if (!sync.matches(*engine, dcb, base, up + 16 + sizeof(scratch_words) + 32, down))
+        throw std::runtime_error("sync cursor leaked into next pass");
     indirect::verify_list(*engine, packet, indirect::cx, down, 16);
 }
 
