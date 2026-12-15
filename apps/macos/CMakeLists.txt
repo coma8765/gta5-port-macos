@@ -1,3 +1,5 @@
+include(scene.cmake)
+
 add_library(ui_runner STATIC Runner.mm Diagnostics.mm)
 target_include_directories(ui_runner PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 include(tone.cmake)

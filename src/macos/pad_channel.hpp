@@ -25,16 +25,21 @@ class PadChannel {
                   std::atomic<Axes>::is_always_lock_free);
 
     static constexpr unsigned history = 32;
+public:
+    static constexpr size_t capacity = history + 2;
+private:
     // Keep the reset snapshot, up to history subsequent changes and one
     // unpublished slot. Overwriting any readable slot always changes the
     // publication word first. All operations are seq_cst.
-    std::array<Slot, history + 2> slots_{};
+    std::array<Slot, capacity> slots_{};
     // High 56 bits count events, low 8 count retained edges since reset.
     std::atomic<uint64_t> published_{};
     bool motion_{}; // writer only
 
 public:
-    void publish(Input state, bool reset, bool motion = false) {
+    // Sequence lets the publisher correlate local event metadata with a
+    // sampled slot. Coalesced motion reuses its existing sequence.
+    uint64_t publish(Input state, bool reset, bool motion = false) {
         auto previous = published_.load();
         const Axes axes{state.left_x, state.left_y, state.right_x, state.right_y, state.l2, state.r2};
         // Consecutive stick/trigger updates share one slot. Only its
@@ -42,7 +47,7 @@ public:
         auto& last = slots_[(previous >> 8) % slots_.size()];
         if (!reset && motion && motion_ && last.buttons.load() == state.buttons) {
             last.axes.store(axes);
-            return;
+            return previous >> 8;
         }
         motion_ = motion && !reset;
         auto sequence = (previous >> 8) + 1;
@@ -51,6 +56,7 @@ public:
         slot.axes.store(axes);
         auto retained = reset ? 0u : std::min(history + 1, unsigned(previous & 255) + 1);
         published_.store(sequence << 8 | retained);
+        return sequence;
     }
 
     struct Cursor {

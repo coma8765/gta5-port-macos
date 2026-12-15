@@ -1,0 +1,11 @@
+add_library(ui_scene STATIC Scene.cpp)
+target_include_directories(ui_scene PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PRIVATE "${PROJECT_SOURCE_DIR}/tests/gpu")
+target_link_libraries(ui_scene PUBLIC ps5_guest_window gpu_batch_renderer)
+
+if(BUILD_TESTING)
+    add_executable(ui_scene_test ../../tests/macos/scene.cpp)
+    target_link_libraries(ui_scene_test PRIVATE ui_scene)
+    add_test(NAME macos.scene COMMAND ui_scene_test)
+    add_test(NAME macos.scene.metal COMMAND ui_scene_test --metal)
+    set_tests_properties(macos.scene.metal PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+endif()
