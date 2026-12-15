@@ -471,7 +471,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     DispatchRestart outer_dispatch{};
     SurfaceUpload outer_surface{}, restored_surface{}, sampled_target{};
     bool sampling_restored{}, clearing_target{};
-    SurfaceUpload clear_surface{};
+    SurfaceUpload clear_surface{}, post_clear_upload{};
+    bool sampling_clear{}, installing_clear_target{};
     DispatchRestart clear_dispatch{};
     bool target_upload{};
     DispatchRestart target_dispatch{};
@@ -1151,8 +1152,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         }
         auto* post_loop = surface_pass == &main.after_tiles ? &restored_surface :
                           surface_pass == &main.after_sample ? &sampled_target :
-                          surface_pass == &main.after_clear ? &clear_surface : nullptr;
-        if (clearing_target || post_loop == &clear_surface) {
+                          surface_pass == &main.after_clear ? &clear_surface :
+                          installing_clear_target ? &post_clear_upload : nullptr;
+        if (sampling_clear || installing_clear_target) {
+            if (stack_word(engine, main.nested_surface.storage + 0x6d8) != main.post_clear_surface.target ||
+                stack_word(engine, main.nested_surface.storage + 0x680) != main.after_clear.target ||
+                !clear_surface.retained(engine, context.table, pixel_cursor.table, context.count)) return event;
+            if (sampling_clear) {
+                if (context.pending || context.count != 148 ||
+                    !pixel_order.accepts_profile(call, 0x1a371, true) ||
+                    !clear_surface.matches(engine, command_buffer, command_base, context.table,
+                                           context.count, true, surface_cursor)) return event;
+                indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
+            }
+        }
+        if (clearing_target || post_loop == &clear_surface || sampling_clear || installing_clear_target) {
             if (!restored_surface.retained(engine, context.table, pixel_cursor.table, context.count) ||
                 !sampled_target.retained(engine, context.table, pixel_cursor.table, context.count)) return event;
             if (post_loop == &clear_surface &&
@@ -1169,7 +1183,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 // The target wrapper is reused by multiple callers. The saved
                 // return above the builder identifies the active target even
                 // during the inner scratch and patch callbacks.
-                if ((!surface_pass || !pixel_order.accepts_target(call, surface_pass->surface_return,
+                if (installing_clear_target ? call.sync_profile != 0x261d85 :
+                    (!surface_pass || !pixel_order.accepts_target(call, surface_pass->surface_return,
                      stack_word(engine, main.nested_surface.sp + 0x130))))
                     return event;
                 if (!pixel_order.accepts(call, true) || context.pending ||
@@ -2133,6 +2148,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                                word, nested_target == &main.sampled_surface))
                         throw std::runtime_error("invalid_nested_sample");
                 }
+                if (sampling_clear && !call.source &&
+                    !clear_sampler(args.rsp, main.topology_bias, command_buffer, main.after_clear.target,
+                                   main.post_clear_surface, [&](uint64_t a) { return stack_word(engine, a); }))
+                    throw std::runtime_error("invalid_clear_sampler");
                 if (sampling_restored && !call.source &&
                     (!restored_sampler(args.rsp, main.topology_bias, command_buffer, main.nested_surface.storage,
                                        main.after_tiles.context, [&](uint64_t a) { return stack_word(engine, a); }) ||
@@ -2140,7 +2159,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_restored_sampler");
                 return agc_acquire(engine, args, call.source ? acquire_label : 0, call.surface_sync);
             })) return event;
-            if (sampling_restored || target_sync || nested_sample == SampleStep::sync || restarted_target.published ||
+            if (sampling_clear || sampling_restored || target_sync || nested_sample == SampleStep::sync || restarted_target.published ||
                 pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
                 ((surface_pass == &main.pixel_follow || surface_pass == &main.after_six ||
                   post_loop) && call.surface_sync))
@@ -2153,6 +2172,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!global_pending) {
                 acquire_builder = 0;
                 if (call.surface_sync) sync_end = stack_word(engine, command_buffer + 16);
+                if (installing_clear_target) {
+                    if (!post_clear_upload.published || !call.surface_sync ||
+                        call.callers->parent_resume != main.post_clear_surface.resume) return event;
+                    installing_clear_target = false;
+                    post_clear_upload.end = pixel_cursor.end = restart_end = sync_end;
+                }
+                if (sampling_clear) {
+                    sampling_clear = false;
+                    installing_clear_target = true;
+                    post_clear_upload = {sync_end, context.table, context.count};
+                    post_clear_upload.descriptor_tail = pixel_cursor.table;
+                    pixel_cursor.end = restart_end = sync_end;
+                }
                 if (sampling_restored) {
                     sampling_restored = false;
                     pending_context = &main.after_sample;
@@ -2208,8 +2240,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         clearing_target = true;
                         pixel_step = PixelStep::flush;
                     }
-                    if (surface_pass == &main.after_clear)
-                        pixel_cursor.end = restart_end = sync_end;
+                    if (surface_pass == &main.after_clear) {
+                        sampling_clear = true;
+                        clear_surface.end = pixel_cursor.end = restart_end = sync_end;
+                    }
                     if (surface_pass == &main.restored_pass) pending_context = &main.following_pass;
                     if (surface_pass == &main.third_draw_passes.back()) {
                         if (!main.later_lines.context.repeats_lines(main.stream_pass.context, surface_pass->context))
@@ -2313,7 +2347,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_event_caller");
                 return agc_event_write(engine, args);
             })) return event;
-            if (sampling_restored || target_sync || nested_sample == SampleStep::sync || restarted_target.published ||
+            if (sampling_clear || sampling_restored || target_sync || nested_sample == SampleStep::sync || restarted_target.published ||
                 pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
                 ((surface_pass == &main.pixel_follow || surface_pass == &main.after_six ||
                   post_loop) && call.surface_sync))
@@ -2831,7 +2865,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                               false, pixel_cursor.table)))
                         throw std::runtime_error("invalid_direct_target");
                     if (!valid_surface_frame(sp, command_buffer, surface_pass ? surface_pass->surface_return : 0,
-                                             restarting ? *restarting : main.nested_surface,
+                                             restarting ? *restarting :
+                                             installing_clear_target ? main.post_clear_surface : main.nested_surface,
                                              [&](uint64_t a) { return stack_word(engine, a); },
                                              active_context() ? main.nested_surface.storage : 0,
                                              surface_pass ? surface_pass->target : 0,
