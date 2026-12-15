@@ -78,6 +78,22 @@ surfaces, extra mip levels and dispatches after draws remain unsupported.
 These restrictions describe the current implementation. A live submission
 is needed to determine which additional cases the producer actually uses.
 
+### Identify the required ranges locally
+
+Run `gpu_draw_audit --submission capture.ps5s --requirements` to list
+the exact shader reads for up to 64 draws. This opt-in mode prints guest
+addresses. Keep its output private. The default audit omits addresses.
+Each draw refers to zero-based range IDs. Identical reads share an ID
+within the submission. Adjacent reads and reads of different widths stay
+separate. The phase range starts at the selected dword, after adding 0x570.
+
+`captured=true` means one resource snapshot contains the whole interval.
+Use the default audit to check its values. `missing_window_offset=true`
+requests CX 0xa080 at that draw. A false flag can also mean the scissor
+ignores the offset. The report covers only the inputs listed above.
+It does not establish ownership or readiness. Verify both before staging
+any bytes at the original boundary. Regenerate the report for each capture.
+
 ## Reproduce the independent checks
 
 Use a Release build on Apple Silicon with testing enabled. The following

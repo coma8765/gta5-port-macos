@@ -153,15 +153,18 @@ def frame(*, missing=False, corrupt=False, late=False, repeat=False, bad_clear=F
     return data + pack(zlib.crc32(data))
 
 
-def audit(path, error=None, **kwargs):
+def audit(path, error=None, requirements=False, **kwargs):
     path.write_bytes(frame(**kwargs))
-    result = subprocess.run([sys.argv[1], "--submission", path], capture_output=True,
+    args = [sys.argv[1], "--submission", path]
+    if requirements:
+        args.append("--requirements")
+    result = subprocess.run(args, capture_output=True,
                             text=True, timeout=5)
     if error:
         if result.returncode != 1 or result.stdout or error not in result.stderr:
             raise RuntimeError(result)
         return
-    if result.returncode or result.stderr or "0x" in result.stdout:
+    if result.returncode or result.stderr or (not requirements and "0x" in result.stdout):
         raise RuntimeError(result)
     return [dict(field.split("=", 1) for field in line.split()) for line in result.stdout.splitlines()]
 
@@ -194,3 +197,18 @@ with tempfile.TemporaryDirectory() as directory:
     assert one["image_clear"] == "missing_clear" and two["fragment_shader"] == "ok"
     assert summary["status"] == "incomplete"
     audit(path, "dispatch_after_draw", late=True)
+
+    *ranges, one, two, summary = audit(path, requirements=True, missing=True)
+    assert summary["ranges"] == "5" and summary["executed"] == "false"
+    assert all(r["captured"] == "false" for r in ranges)
+    assert one["selectors"] == two["selectors"] and "phase" not in two
+    assert one["missing_window_offset"] == two["missing_window_offset"] == "true"
+    for key, address in (("selectors", 0x8300), ("viewport", 0x8000), ("dimensions", 0x8100),
+                         ("parameters", 0x8500), ("phase", 0x8970)):
+        r = ranges[int(one[key])]
+        assert int(r["address"], 16) == address and r["bytes"] == ("4" if key == "phase" else "8")
+    *ranges, one, two, summary = audit(path, requirements=True)
+    assert all(r["captured"] == "true" for r in ranges)
+    assert one["missing_window_offset"] == two["missing_window_offset"] == "false"
+    audit(path, "missing_mask_end", requirements=True, corrupt=True)
+    audit(path, "dispatch_after_draw", requirements=True, late=True)

@@ -1,7 +1,6 @@
 #include "fill_renderer.hpp"
-#include "gpu/primitive_views.hpp"
+#include "gpu/draw_requirements.hpp"
 #include "gpu/raster.hpp"
-#include "gpu/shader/fragment_resource.hpp"
 #include "gpu/tiled.hpp"
 
 #include <fstream>
@@ -17,20 +16,6 @@ std::array<Word,N> registers(const CommandEvent& draw, Word first) {
     std::array<Word,N> words;
     for (Word i = 0; i < N; ++i) words[i] = draw.require(first + i);
     return words;
-}
-
-void fragment(const SubmissionCapture& capture, const CommandEvent& draw, Word inputs) {
-    if (inputs == 1) {
-        auto program = decode_modulation(resolve_bound_modulation(capture, draw).words);
-        if (program.resource_sgpr() || program.sampler_sgpr() != 8 || program.m0_sgpr() != 20 ||
-            program.parameters().resource_sgpr != 16 || program.phase().resource_sgpr != 12)
-            throw Error{"unsupported_modulation_binding", draw.offset};
-    } else if (inputs == 2) {
-        auto program = decode_masked(resolve_bound_masked(capture, draw).words);
-        auto& p = program.products();
-        if (p.resource_sgpr() || p.sampler_sgpr() != 8 || p.m0_sgpr() != 12)
-            throw Error{"unsupported_mask_binding", draw.offset};
-    } else throw Error{"unknown_profile", draw.offset};
 }
 
 // Track references and observed acquire packets only. A dependency does
@@ -118,7 +103,7 @@ class Audit {
 
     void audit_draw(const SubmissionCapture& capture, std::span<const Snapshot> memory,
                     const CommandEvent& draw) {
-        if (++draws > 64) throw Error{"draw_audit_limit", draw.offset};
+        if (++draws > max_audit_draws) throw Error{"draw_audit_limit", draw.offset};
         report << "draw=" << draws << " global_acquires=" << global << " range_acquires=" << ranges;
         check("ordering", [&] {
             if (global == previous_acquires) throw Error{"missing_acquire", draw.offset};
@@ -130,25 +115,21 @@ class Audit {
             if (inputs == 2) return "masked";
             throw Error{"unknown_profile", draw.offset};
         });
-        check("input_control", [&] {
-            if (!(inputs == 1 && draw.require(0xa191) == 1) &&
-                !(inputs == 2 && !draw.require(0xa191) && draw.require(0xa192) == 1))
-                throw Error{"unsupported_input_control", draw.offset};
-        });
+        check("input_control", [&] { validate_draw_inputs(draw, inputs); });
         check("color_mask", [&] {
             if (draw.require(0xa08e) != 15 || draw.require(0xa08f) != 15)
                 throw Error{"unsupported_color_mask", draw.offset};
         });
         check("vertex_shader", [&] { resolve_primitive_vertex(capture, draw); });
-        check("fragment_shader", [&] { fragment(capture, draw, inputs); });
+        check("fragment_shader", [&] { validate_draw_fragment(capture, draw, inputs); });
         auto primitive = [&] { return PrimitiveViews(draw, memory); };
         check("vertices", [&] { primitive().vertices(); });
         check("selectors", [&] { primitive().selectors(); });
         check("viewport", [&] { primitive().viewport(); });
         check("dimensions", [&] { primitive().dimensions(); });
         if (inputs == 1) {
-            check("parameters", [&] { Float4Buffer(registers<4>(draw, 0x2c1c), 1).load<2>(0, memory); });
-            check("phase", [&] { Float4Buffer(registers<4>(draw, 0x2c18), 91).load<1>(0x570, memory); });
+            check("parameters", [&] { parameter_buffer(draw).load<2>(0, memory); });
+            check("phase", [&] { phase_buffer(draw).load<1>(0x570, memory); });
         }
         surfaces(draw);
         report << '\n';
@@ -183,11 +164,32 @@ public:
         return report.str();
     }
 };
+
+// Explicit local diagnostic only. Complete validation precedes the first
+// address, so a later invalid draw cannot publish a partial request.
+void print_requirements(const DrawRequirements& plan) {
+    std::cout << std::boolalpha;
+    for (std::size_t i = 0; i < plan.ranges.size(); ++i) {
+        const auto& range = plan.ranges[i];
+        std::cout << "range=" << i << " address=0x" << std::hex << range.address << std::dec
+                  << " bytes=" << range.size << " captured=" << range.captured << '\n';
+    }
+    for (std::size_t i = 0; i < plan.draws.size(); ++i) {
+        const auto& draw = plan.draws[i];
+        std::cout << "draw=" << i + 1 << " offset=" << draw.offset << " selectors=" << draw.selectors
+                  << " viewport=" << draw.viewport << " dimensions=" << draw.dimensions;
+        if (draw.parameters) std::cout << " parameters=" << *draw.parameters << " phase=" << *draw.phase;
+        std::cout << " missing_window_offset=" << draw.missing_window_offset << '\n';
+    }
+    std::cout << "audit=requirements ranges=" << plan.ranges.size() << " draws=" << plan.draws.size()
+              << " executed=false presented=false\n";
+}
 }
 
 int main(int argc, char** argv) try {
-    if (argc != 3 || std::string_view(argv[1]) != "--submission") {
-        std::cerr << "expected --submission capture.ps5s\n";
+    const bool requirements = argc == 4 && std::string_view(argv[3]) == "--requirements";
+    if ((!requirements && argc != 3) || std::string_view(argv[1]) != "--submission") {
+        std::cerr << "expected --submission capture.ps5s [--requirements]\n";
         return 1;
     }
     std::ifstream file(argv[2], std::ios::binary);
@@ -196,7 +198,9 @@ int main(int argc, char** argv) try {
     file.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
     if (file.bad() || !file.eof()) throw Error{"submission_read_failed_or_oversize", 0};
     bytes.resize(file.gcount());
-    std::cout << Audit{}.run(decode_submission(bytes));
+    const auto capture = decode_submission(bytes);
+    if (requirements) print_requirements(draw_requirements(capture));
+    else std::cout << Audit{}.run(capture);
 } catch (const Error& e) {
     std::cerr << e.reason << '\n';
     return 1;
