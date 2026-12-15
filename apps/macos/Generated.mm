@@ -1,12 +1,12 @@
 #import <AppKit/AppKit.h>
 #import "macos/metal_stream.h"
+#import "macos/guest_input.h"
 #include "samples.hpp"
 
 #include <cstdio>
 #include <string_view>
 
 using namespace ps5::macos;
-using namespace std::chrono;
 
 // Standalone generated workload. No external inputs, guest session or display
 // queue. Upload each independently checked image once and reuse it read-only.
@@ -20,11 +20,11 @@ using namespace std::chrono;
     uint64_t _sequence, _shown;
     BOOL _paused, _probe;
     int _result;
-    steady_clock::time_point _deadline;
 }
 
 - (void)togglePause:(NSMenuItem *)sender {
     _paused = !_paused;
+    _stream->interruptCadence();
     _stream->window().keyboard()->reset();
     sender.title = _paused ? @"Resume" : @"Pause";
 }
@@ -41,19 +41,36 @@ using namespace std::chrono;
         context:nil subtype:0 data1:0 data2:0] atStart:YES];
 }
 
-- (void)tick:(NSTimer *)timer {
+- (void)tick {
     if (!_stream->pump()) return [self finish:_probe ? @"closed during probe" : nil];
     while (auto receipt = _stream->retire()) {
         if (receipt->error) {
-            if (std::string_view(receipt->error) == "drawable_dropped") continue;
+            const std::string_view reason(receipt->error);
+            if (reason == "drawable_dropped" || reason == "drawable_unavailable") continue;
             return [self finish:@(receipt->error)];
         }
         ++_shown;
+        // Keep the native texture unchanged as the content switches between
+        // pillarboxing and letterboxing during the opt-in presentation probe.
+        if (_probe && (_shown == 30 || _shown == 60)) {
+            NSWindow *window = nil;
+            for (NSWindow *candidate in NSApp.windows) {
+                auto view = (PS5GuestInputView *)candidate.contentView;
+                if ([view isKindOfClass:PS5GuestInputView.class] &&
+                    [view keyboard] == _stream->window().keyboard()) {
+                    window = candidate;
+                    break;
+                }
+            }
+            if (!window) return [self finish:@"no demo window"];
+            [window setContentSize:_shown == 30 ? NSMakeSize(512, 384) : NSMakeSize(384, 512)];
+            auto surface = window.contentView.layer.sublayers.firstObject;
+            const auto expected = _shown == 30 ? CGRectMake(64, 0, 384, 384) : CGRectMake(0, 64, 384, 384);
+            if (!surface || !CGRectEqualToRect(surface.frame, expected))
+                return [self finish:@"incorrect aspect after resize"];
+        }
     }
-    if (_probe) {
-        if (_shown >= 120) return [self finish:nil];
-        if (steady_clock::now() >= _deadline) return [self finish:@"presentation timeout"];
-    }
+    if (_probe && _shown >= 120) return [self finish:nil];
     if (_paused) return;
     const auto next = _sequence + 1;
     // Alternate gain once a second at 60 Hz. Sequence numbers are local
@@ -88,16 +105,31 @@ using namespace std::chrono;
     auto item = [main addItemWithTitle:@"Demo" action:NULL keyEquivalent:@""];
     auto menu = [NSMenu new];
     [menu addItemWithTitle:@"Pause" action:@selector(togglePause:) keyEquivalent:@"p"].target = self;
+    auto fullscreen = [menu addItemWithTitle:@"Toggle Full Screen" action:@selector(toggleFullScreen:)
+                               keyEquivalent:@"f"];
+    fullscreen.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagControl;
     [menu addItemWithTitle:@"Quit" action:@selector(closeDemo:) keyEquivalent:@"q"].target = self;
     item.submenu = menu;
     NSApp.mainMenu = main;
-    _deadline = steady_clock::now() + seconds(10);
-    auto timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 60 target:self
-                      selector:@selector(tick:) userInfo:nil repeats:YES];
+    __weak GeneratedDemo *weakDemo = self;
+    _stream->pace(60, ^{ [weakDemo tick]; }, ^{
+        [weakDemo finish:probe ? @"closed during probe" : nil];
+    });
+    // Monitor probe timeout independently of display ticks when occluded.
+    NSTimer *timeout = nil;
+    if (probe) {
+        timeout = [NSTimer scheduledTimerWithTimeInterval:10 repeats:NO block:^(NSTimer *) {
+            [weakDemo finish:@"presentation timeout"];
+        }];
+    }
     [NSApp run];
-    [timer invalidate];
+    [timeout invalidate];
     _stream->stop();
-    printf("Generated Metal demo: %llu presentations confirmed\n", (unsigned long long)_shown);
+    auto stats = _stream->stats();
+    printf("Generated Metal demo: %llu presentations confirmed, %llu dropped, %llu errors, "
+           "%zu intervals, %.2f fps, median %.2f ms, p95 %.2f ms\n",
+           (unsigned long long)stats.presented, (unsigned long long)stats.dropped,
+           (unsigned long long)stats.errors, stats.intervals, stats.fps, stats.median_ms, stats.p95_ms);
     return _result;
 }
 
