@@ -317,6 +317,25 @@ inline void test_agc_topology() {
     store(sp + 0x210, pixel.resume);
     if (selected(pixel)) throw std::runtime_error("reused triangle return");
 
+    auto restore_pixel = duplicate;
+    restore_pixel.resume = bias + 0x2626c1;
+    store(sp + 0x210, restore_pixel.resume);
+    store(sp + 0x1f4, restore_pixel.selector);
+    store(sp + 0x1c0, restore_pixel.state);
+    if (!selected(restore_pixel) || selected(duplicate)) throw std::runtime_error("pixel restore rejected");
+    auto next_pixel = pixel;
+    next_pixel.resume = bias + 0x2626e1;
+    next_pixel.selector = 0x32;
+    next_pixel.state += 24;
+    store(sp + 0x210, next_pixel.resume);
+    store(sp + 0x1f4, next_pixel.selector);
+    store(sp + 0x1c0, next_pixel.state);
+    store(state + 0xf88, 0u);
+    store(state + 0xf90, next_pixel.state);
+    if (!selected(next_pixel) || selected(restore_pixel)) throw std::runtime_error("next pixel topology rejected");
+    store(state + 0xf90, pixel.state);
+    if (selected(next_pixel)) throw std::runtime_error("stale next pixel topology");
+
     // The nested selector returns to the shorter target-setting frame.
     constexpr runtime::NestedSurface surface{sp + 0x110, bias + 0x261d85, bias + 0x262322,
                                               0x200000, state};

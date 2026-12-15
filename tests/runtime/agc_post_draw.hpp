@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/agc_builder.hpp"
 #include "runtime/agc_pair.hpp"
 #include "runtime/native_startup.hpp"
 #include "runtime/agc_compute_guard.hpp"
@@ -365,7 +366,60 @@ inline void test_sampler_restore() {
     if (valid(site, lines)) throw std::runtime_error("substituted sampler target accepted");
 }
 
+inline void test_pixel_successors() {
+    using namespace ps5::runtime;
+    MainCall main{};
+    PixelSyncOrder order;
+    for (bool sampler : {false, true}) {
+        PlatformCall event{Service::event_write, 0, 0, 0, 0};
+        event.surface_sync = sampler;
+        auto scratch = event;
+        scratch.service = Service::scratch;
+        for (auto type : {16, 46, 44}) {
+            event.source = type;
+            if (sampler && type == 44) break;
+            if (order.accepts(scratch, sampler) || !order.accepts(event, sampler) ||
+                order.accepts(event, !sampler)) throw std::runtime_error("wrong flush event order");
+            order.returned(event);
+            if (order.accepts(event, sampler)) throw std::runtime_error("duplicate flush event");
+        }
+        if (!order.accepts(scratch, sampler) || order.accepts(event, sampler))
+            throw std::runtime_error("wrong event count before scratch");
+        scratch.service = Service::acquire;
+        order.returned(scratch);
+    }
+    constexpr uint64_t sp = 0x400000, state = 0x500000;
+    auto pass = [](uint64_t resume, uint64_t address, uint32_t selector) {
+        return MainCall::SurfacePass{resume, 0, 0, 0, {sp, resume, address, selector}};
+    };
+    main.repeated_triangles = pass(0x200000, state, 0x20);
+    main.next_state = pass(0x200020, state + 24, 0x31);
+    main.pixel_restore = pass(0x200040, state, 0x20);
+    main.pixel_follow = pass(0x200060, state + 48, 0x32);
+    auto& restore = main.pixel_restore;
+    auto& follow = main.pixel_follow;
+    auto copy = main.next_state;
+    if (main.after_pixel(&main.next_state) != &restore || main.after_pixel(&restore) != &follow ||
+        main.after_pixel(&copy) || main.after_pixel(nullptr) || main.after_pixel(&follow))
+        throw std::runtime_error("incorrect post-pixel route");
+    for (auto field : {&restore.context.sp, &restore.context.state, &restore.state_return,
+                       &main.repeated_triangles.context.state, &main.next_state.context.sp}) {
+        ++*field;
+        if (main.after_pixel(&main.next_state) || main.after_pixel(&restore))
+            throw std::runtime_error("disconnected triangle restore");
+        --*field;
+    }
+    for (auto field : {&follow.context.sp, &follow.state_return, &follow.context.resume}) {
+        ++*field;
+        if (main.after_pixel(&restore)) throw std::runtime_error("stale pixel successor");
+        --*field;
+    }
+    follow.context.state = main.next_state.context.state;
+    if (main.after_pixel(&restore)) throw std::runtime_error("reused pixel state");
+}
+
 inline void test_triangle_successors() {
+    test_pixel_successors();
     using namespace ps5::runtime;
     MainCall main{};
     auto setup = [](MainCall::SurfacePass& pass, uint64_t resume, bool lines) {
@@ -558,6 +612,19 @@ inline void test_post_draw_list() {
     for (auto key : {sp + 0xd4, sp + 0xa0, sp + 0xd8, sp + 0xf0, sp + 0x138, next_slot}) {
         ++slots[key];
         if (next_selected()) throw std::runtime_error("changed later selector accepted");
+        --slots[key];
+    }
+    constexpr ps5::runtime::PostDrawContext after{sp, caller + 208, owner + 408, 0x32};
+    slots[sp + 0xd4] = after.selector;
+    slots[sp + 0xf0] = after.resume;
+    slots[sp + 0xa0] = slots[owner + 0xf90] = after.state;
+    auto after_selected = [&] {
+        return after.matches(sp, caller, owner, dcb, [&](auto address) { return slots.at(address); });
+    };
+    if (!after_selected() || next_selected()) throw std::runtime_error("later pixel selector rejected");
+    for (auto key : {sp + 0xd4, sp + 0xf0, sp + 0xa0, owner + 0xf90}) {
+        ++slots[key];
+        if (after_selected()) throw std::runtime_error("changed pixel successor accepted");
         --slots[key];
     }
     constexpr ps5::runtime::PostDrawContext follow{sp, caller + 64, owner + 96, 0x24};

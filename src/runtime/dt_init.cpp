@@ -443,6 +443,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     PendingContextPair cx_pair;
     RegisterList context{}, shader_list{}, config{};
     SyncBuilder sync_builder;
+    PixelSyncOrder pixel_order;
     SurfaceSyncCursor surface_cursor;
     uint64_t scratch_ready{}, relocated{}, acquire_label{};
     uint64_t acquire_builder{};
@@ -456,6 +457,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     PixelCursor pixel_cursor{};
     PixelPublication next_payload{};
     SurfaceUpload pixel_surface{};
+    enum class PixelStep { inactive, flush, upload, sampler, restore };
+    auto pixel_step = PixelStep::inactive;
     uint64_t compute_parent{}, compute_cursor{};
     uint64_t previous_primitive{}, primitive_destination{}, sync_end{};
     uint64_t direct_packet{}, direct_outer{}, direct_sp{};
@@ -944,7 +947,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                                                context.table, context.count, true, surface_cursor)) return event;
             indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
         }
-        if (call.surface_sync && surface_pass == &main.next_state && !next_payload.can_sample()) return event;
+        if (call.surface_sync && surface_pass == &main.next_state &&
+            (!next_payload.can_sample() || call.sync_profile != (pixel_surface.end ? 0x2621f6u : 0x1a371u))) return event;
         if (surface_pass == &main.next_state && call.service == Service::pixel_direct &&
             !next_payload.can_reserve()) return event;
         if (call.surface_sync && surface_pass == &main.next_state && !pixel_surface.end &&
@@ -954,6 +958,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (context.pending || !pixel_surface.matches(engine, command_buffer, command_base,
                                                          context.table, context.count, true, surface_cursor)) return event;
             indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
+        }
+        if (pixel_step != PixelStep::inactive) {
+            if (!surface_cursor.matches(engine, command_buffer, command_base, pixel_cursor.end, pixel_cursor.table))
+                return event;
+            if (pixel_step == PixelStep::restore) {
+                pending_context = main.after_pixel(&main.next_state);
+                if (!pending_context) return event;
+                pixel_step = PixelStep::inactive;
+            } else if (pixel_step == PixelStep::upload) {
+                if (call.service != compute_next && call.service != Service::fill) return event;
+            } else if (!pixel_order.accepts_profile(call,
+                           pixel_step == PixelStep::sampler ? 0x35fau : 0x1c8c4u,
+                           pixel_step == PixelStep::sampler)) return event;
         }
         if (pending_context && (call.service != Service::cx_copy || call.output != 1 ||
             main.context_pairs.empty() || call.length != main.context_pairs.front().wrapper))
@@ -1709,7 +1726,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 acquire_buffer.pin(engine, command_buffer);
                 return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
-            if (call.surface_sync) surface_cursor.scratch_copied();
+            if (call.surface_sync || pixel_step == PixelStep::flush) surface_cursor.scratch_copied();
             scratch_ready = 0;
             relocated = event.exit.state.rax;
             next_patch = PatchOp::payload;
@@ -1761,13 +1778,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 return agc_acquire(engine, args, call.source ? acquire_label : 0, call.surface_sync);
             })) return event;
-            if (call.surface_sync) surface_cursor.acquired(call.source != 0);
+            if (pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler) pixel_order.returned(call);
+            if (call.surface_sync || pixel_step == PixelStep::flush) surface_cursor.acquired(call.source != 0);
             acquire_buffer.appended(call.source != 0);
             acquire_label = 0;
             global_pending = call.source != 0;
             if (!global_pending) {
                 acquire_builder = 0;
                 if (call.surface_sync) sync_end = stack_word(engine, command_buffer + 16);
+                if (pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler) {
+                    pixel_cursor.end = stack_word(engine, command_buffer + 16);
+                    pixel_step = pixel_step == PixelStep::flush ? PixelStep::upload : PixelStep::restore;
+                }
                 if (surface_pass == &main.next_state && !pixel_surface.end)
                     pixel_surface = {sync_end, context.table, context.count};
                 if (surface_pass == &main.repeated_lines) {
@@ -1787,7 +1809,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                             return event;
                         pending_context = &main.later_lines;
                     }
-                    if (surface_pass == &main.next_state) pixel_cursor = {};
+                    if (surface_pass == &main.next_state) {
+                        pixel_step = PixelStep::flush;
+                        pixel_cursor = {sync_end, context.table};
+                    }
                     surface_pass = nullptr;
                 }
             }
@@ -1849,7 +1874,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_event_caller");
                 return agc_event_write(engine, args);
             })) return event;
-            if (call.surface_sync) surface_cursor.event_written();
+            if (pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler) pixel_order.returned(call);
+            if (call.surface_sync || pixel_step == PixelStep::flush) surface_cursor.event_written();
             break;
         case Service::pad_vibration:
             if (!update_active || !run(services::pad_set_vibration_binding, [&](const auto& args) {
@@ -1942,6 +1968,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 dispatched_surface = {event.exit.state.rax, context.table, context.count, compute_records};
             // Both writers return the address of the just-published packet.
             compute_cursor = upload_data ? event.exit.state.rax + 40 : list ? event.exit.state.rax + 88 : 0;
+            if (pixel_step == PixelStep::upload) {
+                pixel_cursor.end = compute_cursor ? compute_cursor : event.exit.state.rax + 20;
+                if (call.service == Service::compute_dispatch) pixel_step = PixelStep::sampler;
+            }
             compute_next = upload_data ? Service::compute_list : list ? Service::compute_dispatch : Service::sh_upload;
             break;
         }
@@ -2500,6 +2530,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         if (!repeated.restores(main.compute_lines.context, surface_pass->context) ||
                             repeated.resume == main.sampler_pass.context.resume) return event;
                         pending_context = &main.repeated_triangles;
+                    }
+                    if (surface_pass == &main.pixel_restore) {
+                        pending_context = main.after_pixel(surface_pass);
+                        if (!pending_context) return event;
                     }
                     if (surface_pass == &main.repeated_triangles) pending_context = &main.next_state;
                     const auto& passes = main.third_draw_passes;

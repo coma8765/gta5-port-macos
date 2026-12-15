@@ -66,6 +66,9 @@ struct PlatformCall {
     };
     std::optional<Callers> callers{};
     bool surface_sync{};
+    // Outer continuation shared by every service in this generated sequence,
+    // including scratch calls whose immediate caller is the inner builder.
+    uint64_t sync_profile{};
     uint64_t parent_return{};
     uint32_t embedded_header_bytes{}, embedded_code_bytes{};
     uint8_t embedded_type{};
@@ -133,7 +136,26 @@ struct MainCall {
     SurfacePass later_lines{}, later_restore{}, repeated_lines{}, sampler_pass{};
     SamplerRestore sampler_restore{}, pixel_sampler{};
     SurfacePass compute_lines{}, compute_restore{}, repeated_triangles{};
-    SurfacePass next_state{};
+    SurfacePass next_state{}, pixel_restore{}, pixel_follow{};
+
+    const SurfacePass* after_pixel(const SurfacePass* active) const {
+        const auto& prior = repeated_triangles.context;
+        const auto& pixel = next_state.context;
+        const auto& restore = pixel_restore.context;
+        const auto& follow = pixel_follow.context;
+        if (!prior.sp || prior.sp != pixel.sp || pixel.sp != restore.sp ||
+            prior.selector != 0x20 || pixel.selector != 0x31 || restore.selector != 0x20 ||
+            !prior.state || restore.state != prior.state || !pixel.state || pixel.state == prior.state ||
+            !restore.resume || restore.resume != pixel_restore.state_return ||
+            restore.resume == prior.resume || restore.resume == pixel.resume) return nullptr;
+        if (active == &next_state) return &pixel_restore;
+        if (active != &pixel_restore || follow.sp != restore.sp || follow.selector != 0x32 ||
+            !follow.state || follow.state == pixel.state || follow.state == restore.state ||
+            !follow.resume || follow.resume != pixel_follow.state_return ||
+            follow.resume == pixel.resume || follow.resume == restore.resume || follow.resume == prior.resume)
+            return nullptr;
+        return &pixel_follow;
+    }
 
     const SurfacePass* triangle_restore(const SurfacePass* active) const {
         const auto checked = [&](const SurfacePass& prior, const SurfacePass& next) {

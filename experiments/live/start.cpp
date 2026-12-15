@@ -743,6 +743,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     main_sp - 0x5c8, image.bias + 0x35ca, image.bias + 0x26265c, 0x31};
                                 startup.main_call->next_state = state_pass(0x31, 0x262633, 0x2d774d0,
                                                                                 0x262682, 0x2d7663c, 0x6e8);
+                                startup.main_call->pixel_restore = state_pass(0x20, 0x2626c1, 0x2d77338);
+                                startup.main_call->pixel_follow = state_pass(0x32, 0x2626e1, 0x2d774e8);
                                 const auto& first_pair = startup.main_call->context_pairs.front();
                                 updates.push_back({Service::cx_indirect, context_indirect, image.bias + 0x3229f,
                                                    post_sp, dcb, 0, first_pair.wrapper, image.bias + 0x23270});
