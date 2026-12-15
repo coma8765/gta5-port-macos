@@ -206,6 +206,19 @@ inline void test_agc_topology() {
         if (selected(following)) throw std::runtime_error("changed following topology accepted");
         engine->write(address, byte);
     }
+    // After the sixth draw the same state is reached through another caller.
+    auto outer = following;
+    outer.resume = bias + 0x262830;
+    if (selected(outer)) throw std::runtime_error("early outer topology accepted");
+    store(sp + 0x210, outer.resume);
+    if (!selected(outer) || selected(following))
+        throw std::runtime_error("outer topology return confused with earlier pass");
+    store(state + 0xdd0, restore.state);
+    if (selected(outer)) throw std::runtime_error("stale outer topology accepted");
+    store(state + 0xdd0, outer.state);
+    store(sp + 0x1f4, restore.selector);
+    if (selected(outer)) throw std::runtime_error("wrong outer selector accepted");
+    store(sp + 0x1f4, outer.selector);
     auto crossed = following;
     crossed.resume = restore.resume;
     store(sp + 0x210, crossed.resume);
