@@ -16,7 +16,7 @@ if(APPLE)
 endif()
 
 if(BUILD_TESTING)
-    foreach(test IN ITEMS pair pixel interpolation masked fragment_resource vertex attribute raster rdna queue capture replay submission)
+    foreach(test IN ITEMS pair pixel interpolation masked fragment_resource scalar_views vertex attribute raster rdna queue capture replay submission)
         add_executable(gpu_${test}_test ../../tests/gpu/${test}.cpp)
         target_link_libraries(gpu_${test}_test PRIVATE ps5_gpu)
         add_test(NAME gpu.synthetic.${test} COMMAND gpu_${test}_test)
