@@ -249,6 +249,22 @@ inline void test_agc_topology() {
     store(sp + 0x210, early.resume);
     if (selected(early)) throw std::runtime_error("early triangle return at loop exit");
 
+    constexpr runtime::PostDrawContext sampled_state{sp + 0x120, bias + 0x262a32, state + 0x848, 0x21};
+    store(sp + 0x1c0, sampled_state.state);
+    store(sp + 0x1f0, uint32_t(bias + 0x2d74c5c));
+    store(sp + 0x1f4, sampled_state.selector);
+    store(sp + 0x210, sampled_state.resume);
+    store(state + 0xd68, 0u);
+    store(state + 0xd70, sampled_state.state);
+    if (!selected(sampled_state) || selected(tiled)) throw std::runtime_error("post-sampler topology");
+    for (auto address : {sp + 0x1f0, sp + 0x1f4, sp + 0x210, sp + 0x238, state + 0xd70}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        store(address, uint8_t(byte[0] ^ 1));
+        if (selected(sampled_state)) throw std::runtime_error("changed sampler caller accepted");
+        engine->write(address, byte);
+    }
+
     // Three consecutive triangle states share the same list after the
     // third draw. The third selection restores the original state.
     constexpr std::array chain{

@@ -470,6 +470,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     bool outer_sample{}, outer_flush{};
     DispatchRestart outer_dispatch{};
     SurfaceUpload outer_surface{}, restored_surface{};
+    bool sampling_restored{};
     bool target_upload{};
     DispatchRestart target_dispatch{};
     OuterDrawSync draw_sync{};
@@ -1139,6 +1140,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                   main.nested_surface.storage, [&](uint64_t a) { return stack_word(engine, a); },
                                   draw_sync.packet != 0, draw_sync.tile))
                 return event;
+        }
+        if (sampling_restored || pending_context == &main.after_sample) {
+            if (context.pending || (sampling_restored && (call.sync_profile != 0x35fa || !pixel_order.accepts(call, true))) ||
+                !restored_surface.matches(engine, command_buffer, command_base,
+                                          context.table, context.count, true, surface_cursor)) return event;
+            indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
         }
         if (surface_pass == &main.after_tiles) {
             if (restored_surface.end && !restored_surface.published) {
@@ -2112,9 +2119,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                                word, nested_target == &main.sampled_surface))
                         throw std::runtime_error("invalid_nested_sample");
                 }
+                if (sampling_restored && !call.source &&
+                    (!restored_sampler(args.rsp, main.topology_bias, command_buffer, main.nested_surface.storage,
+                                       main.after_tiles.context, [&](uint64_t a) { return stack_word(engine, a); }) ||
+                     stack_word(engine, main.nested_surface.storage + main.after_tiles.slot) != main.after_tiles.target))
+                    throw std::runtime_error("invalid_restored_sampler");
                 return agc_acquire(engine, args, call.source ? acquire_label : 0, call.surface_sync);
             })) return event;
-            if (target_sync || nested_sample == SampleStep::sync || restarted_target.published ||
+            if (sampling_restored || target_sync || nested_sample == SampleStep::sync || restarted_target.published ||
                 pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
                 ((surface_pass == &main.pixel_follow || surface_pass == &main.after_six ||
                   surface_pass == &main.after_tiles) && call.surface_sync))
@@ -2127,6 +2139,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!global_pending) {
                 acquire_builder = 0;
                 if (call.surface_sync) sync_end = stack_word(engine, command_buffer + 16);
+                if (sampling_restored) {
+                    sampling_restored = false;
+                    pending_context = &main.after_sample;
+                    restored_surface.end = pixel_cursor.end = restart_end = sync_end;
+                }
                 if (nested_sample == SampleStep::sync) {
                     if (!outer_sample && nested_target == &main.sampled_surface) outer_sample = true;
                     else nested_sample = SampleStep::writer;
@@ -2168,7 +2185,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         target_upload = true;
                         pixel_step = PixelStep::flush;
                     }
-                    if (surface_pass == &main.after_tiles) pixel_cursor.end = restart_end = sync_end;
+                    if (surface_pass == &main.after_tiles) {
+                        sampling_restored = true;
+                        restored_surface.end = pixel_cursor.end = restart_end = sync_end;
+                    }
                     if (surface_pass == &main.restored_pass) pending_context = &main.following_pass;
                     if (surface_pass == &main.third_draw_passes.back()) {
                         if (!main.later_lines.context.repeats_lines(main.stream_pass.context, surface_pass->context))
@@ -2272,7 +2292,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_event_caller");
                 return agc_event_write(engine, args);
             })) return event;
-            if (target_sync || nested_sample == SampleStep::sync || restarted_target.published ||
+            if (sampling_restored || target_sync || nested_sample == SampleStep::sync || restarted_target.published ||
                 pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
                 ((surface_pass == &main.pixel_follow || surface_pass == &main.after_six ||
                   surface_pass == &main.after_tiles) && call.surface_sync))
