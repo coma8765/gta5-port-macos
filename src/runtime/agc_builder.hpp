@@ -5,13 +5,39 @@
 namespace ps5::runtime {
 // Keep the frame above the sync builder live across its nested callbacks.
 // The same inner event helper is also used before the first draw.
-inline bool outer_sync_frame(uint64_t sp, uint64_t bias, uint64_t dcb, uint64_t owner, auto word, bool after_draw = false, uint32_t tile = 0) {
+inline bool final_tile(uint32_t tile) {
+    return tile == gpu::outer_stream_limit - 1;
+}
+
+// Only the event and global acquire return through the update frame.
+// All inner scratch and range callbacks retain the original callers.
+inline bool finish_sync_site(PlatformCall& call, uint64_t bias) {
+    if (!bias || bias > UINT64_MAX - 0x262965) return false;
+    if (call.service == Service::scratch || call.service == Service::scratch_copy ||
+        call.service == Service::scratch_patch || (call.service == Service::acquire && call.source == 1))
+        return true;
+    if (call.service == Service::event_write) {
+        if (call.source != 16 && call.source != 46 && call.source != 44) return false;
+    } else if (call.service != Service::acquire || call.source) return false;
+    if (!call.callers || call.callers->resume != bias + 0x1cffe ||
+        call.callers->parent_resume != bias + 0x2628fb) return false;
+    call.callers->parent_resume = bias + 0x262965;
+    return true;
+}
+
+inline bool outer_sync_frame(uint64_t sp, uint64_t bias, uint64_t dcb, uint64_t owner, auto word,
+                             bool after_draw = false, uint32_t tile = 0) {
+    const bool last = after_draw && final_tile(tile);
+    const uint64_t resume = last ? 0x262965 : 0x2628fb;
     return tile < gpu::outer_stream_limit && sp && sp <= UINT64_MAX - 0x1ef && dcb && owner && bias && bias <= UINT64_MAX - 0x263b32 &&
            word(sp + 0x78) == sp + 0xf8 && word(sp + 0x80) == bias + 0x1cffe &&
            word(sp + 0xc0) == dcb &&
            (after_draw ? word(sp + 0xd8) == dcb && word(sp + 0xe0) == (144ull << 32) &&
                          word(sp + 0xe8) == gpu::outer_first(tile) : word(sp + 0xe8) == dcb) &&
-           word(sp + 0xf8) == sp + 0x168 && word(sp + 0x100) == bias + 0x2628fb &&
+           word(sp + 0xf8) == sp + 0x168 && word(sp + 0x100) == bias + resume &&
+           (!last || (uint32_t(word(sp + 0x118)) == gpu::outer_stream_limit &&
+                      word(sp + 0x120) == (144ull << 32) &&
+                      word(sp + 0x128) == ((uint64_t(gpu::outer_stream_limit) << 32) | gpu::outer_first(tile)))) &&
            word(sp + 0x148) == owner && word(sp + 0x150) == owner &&
            word(sp + 0x168) == sp + 0x1e8 && word(sp + 0x170) == bias + 0x263b32;
 }

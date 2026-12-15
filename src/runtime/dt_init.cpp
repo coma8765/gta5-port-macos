@@ -985,6 +985,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     target_site->return_pc != ret || target_site->rsp != event.exit.state.rsp)
                     return event;
                 next = *target_site;
+                if (draw_sync.packet && final_tile(draw_sync.tile) &&
+                    !finish_sync_site(*next, main.topology_bias)) return event;
             } else if (auto callback = std::ranges::find_if(main.update_calls, [&](const auto& site) {
                            if (site.return_pc != ret || (site.service != Service::copy && site.rsp != event.exit.state.rsp))
                                return false;
@@ -3039,7 +3041,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     draw_sync = {};
                     restart_end = pixel_cursor.end;
                     ++tile;
-                    viewport_restart = true;
+                    viewport_restart = tile < gpu::outer_stream_limit;
                 } else {
                     target_dispatch = {};
                     viewport_pending = true;
