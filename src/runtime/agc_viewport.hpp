@@ -26,7 +26,8 @@ inline bool valid_surface_frame(uint64_t sp, uint64_t dcb, uint64_t pass,
     const auto state = word(sp + 0x148);
     if (owner) {
         // Each post-draw target has its own storage slot and return.
-        return (slot == 0x690 || slot == 0x698 || slot == 0x6d0 || slot == 0x6e0 || slot == 0x6e8) && owner == state &&
+        return (slot == 0x690 || slot == 0x698 || slot == 0x6c0 ||
+                slot == 0x6d0 || slot == 0x6e0 || slot == 0x6e8) && owner == state &&
                owner <= UINT64_MAX - slot - 7 && sp <= UINT64_MAX - 0x1e8 &&
                pass && word(sp + 0x100) == pass && word(sp + 0xf8) == sp + 0x168 &&
                word(sp + 0x150) == owner && word(sp + 0x168) == sp + 0x1e8 &&

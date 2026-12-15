@@ -469,6 +469,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     SampleCopy sample_copy{};
     bool outer_sample{}, outer_flush{};
     DispatchRestart outer_dispatch{};
+    SurfaceUpload outer_surface{};
     enum class SampleStep { inactive, sync, writer, copy };
     auto nested_sample = SampleStep::inactive;
     bool direct_flush{};
@@ -1070,6 +1071,22 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
              !pixel_order.accepts(call, true) ||
              !surface_cursor.matches(engine, command_buffer, command_base, pixel_cursor.end, pixel_cursor.table)))
             return event;
+        if (surface_pass == &main.after_six && outer_surface.end && !outer_surface.published) {
+            const auto expected = context.pending ? Service::cx_add : Service::cx_copy;
+            if (call.service != expected || call.output != 16) return event;
+        }
+        if (surface_pass == &main.after_six && outer_surface.published && !call.surface_sync)
+            return event;
+        if (surface_pass == &main.after_six && call.surface_sync) {
+            if (call.sync_profile != (outer_surface.end ? 0x2621f6u : 0x35fau)) return event;
+            if (!pixel_order.accepts(call, true) || context.pending) return event;
+            if (!outer_surface.end) {
+                if (!surface_cursor.matches(engine, command_buffer, command_base,
+                                             pixel_cursor.end, pixel_cursor.table)) return event;
+            } else if (!outer_surface.matches(engine, command_buffer, command_base,
+                                              context.table, context.count, true, surface_cursor)) return event;
+            indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
+        }
         if (next_pass == &main.after_six && (call.service != Service::cx_indirect ||
             outer_dispatch.tail != pixel_cursor.table || pixel_cursor.end != restart_end ||
             !outer_dispatch.matches(engine, command_buffer, command_base, restart_end)))
@@ -1958,6 +1975,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                             [&](uint64_t a) { return stack_word(engine, a); }))
                         throw std::runtime_error("invalid_pixel_sampler");
                 }
+                if (surface_pass == &main.after_six && !call.source && !outer_surface.end &&
+                    (!call.surface_sync || !outer_sampler(args.rsp, main.topology_bias, command_buffer,
+                        main.nested_surface.storage, surface_pass->context,
+                        [&](uint64_t a) { return stack_word(engine, a); })))
+                    throw std::runtime_error("invalid_outer_sampler");
                 if (surface_pass == &main.pixel_follow && !call.source &&
                     (!call.surface_sync || !main.direct_sampler(sampled_targets, args.rsp, command_buffer,
                         [&](uint64_t address) { return stack_word(engine, address); })))
@@ -1978,7 +2000,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             if (nested_sample == SampleStep::sync || restarted_target.published ||
                 pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
-                (surface_pass == &main.pixel_follow && call.surface_sync)) pixel_order.returned(call);
+                ((surface_pass == &main.pixel_follow || surface_pass == &main.after_six) && call.surface_sync))
+                pixel_order.returned(call);
             if (call.surface_sync || pixel_step == PixelStep::flush) surface_cursor.acquired(call.source != 0);
             acquire_buffer.appended(call.source != 0);
             acquire_label = 0;
@@ -2003,6 +2026,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (surface_pass == &main.pixel_follow) {
                     ++sampled_targets;
                     pixel_cursor.end = sync_end;
+                }
+                if (surface_pass == &main.after_six && !outer_surface.end) {
+                    outer_surface = {sync_end, context.table, context.count};
+                    outer_surface.descriptor_tail = pixel_cursor.table;
                 }
                 if (surface_pass == &main.next_state && !pixel_surface.end)
                     pixel_surface = {sync_end, context.table, context.count};
@@ -2109,7 +2136,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             if (nested_sample == SampleStep::sync || restarted_target.published ||
                 pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
-                (surface_pass == &main.pixel_follow && call.surface_sync)) pixel_order.returned(call);
+                ((surface_pass == &main.pixel_follow || surface_pass == &main.after_six) && call.surface_sync))
+                pixel_order.returned(call);
             if (call.surface_sync || pixel_step == PixelStep::flush) surface_cursor.event_written();
             break;
         case Service::pad_vibration:
@@ -2581,6 +2609,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                              surface_pass ? surface_pass->slot : 0) ||
                         !valid_viewport<16>(engine, main.surface_template, call.source, dst, add))
                         throw std::runtime_error("invalid_surface_registers");
+                    if (surface_pass == &main.after_six) {
+                        if (!outer_surface.matches(engine, command_buffer, command_base,
+                                                   context.table, context.count, false, surface_cursor))
+                            throw std::runtime_error("changed_outer_surface");
+                        if (add) publication = &outer_surface;
+                    }
                     if (surface_pass == &main.next_state &&
                         !pixel_surface.matches(engine, command_buffer, command_base,
                                                context.table, context.count, false, surface_cursor))
