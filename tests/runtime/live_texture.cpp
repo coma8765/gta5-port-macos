@@ -1,3 +1,4 @@
+#include "agc_primitive_frame.hpp"
 #include "records.hpp"
 #include "dcb.hpp"
 #include "sync.hpp"
@@ -1813,6 +1814,7 @@ int main(int argc, char** argv) try {
     reset_queue();
     test_agc_indirect();
     test_post_draw_list();
+    test_primitive_frame();
     test_agc_prim();
     test_primitive_groups();
     test_agc_pixel();
