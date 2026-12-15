@@ -76,7 +76,8 @@ inline bool valid_primitive_copy(cpu::Engine& engine, const cpu::Registers& r, u
 
 // Both the SH reservation and its payload lookup retain these three frames.
 // Only pair each direct resource writer with its own enclosing call site.
-inline bool valid_pixel_frame(cpu::Engine& engine, uint64_t sp, uint64_t bias, uint64_t expected_outer = 0) {
+inline bool valid_pixel_frame(cpu::Engine& engine, uint64_t sp, uint64_t bias, uint64_t expected_outer = 0,
+                              const PixelWriterSite* site = nullptr) {
     static_assert(std::endian::native == std::endian::little);
     if (!sp || sp > UINT64_MAX - 0x128 || bias > UINT64_MAX - 0x261637) return false;
     auto matches = [&](uint64_t offset, uint64_t parent, uint64_t resume) {
@@ -90,6 +91,8 @@ inline bool valid_pixel_frame(cpu::Engine& engine, uint64_t sp, uint64_t bias, u
                matches(0x68, sp + 0xa8, bias + inner) &&
                matches(0xa8, sp + 0xf8, bias + outer);
     };
+    if (site) return site->inner && site->outer && bias <= UINT64_MAX - UINT32_MAX &&
+                     writer(site->inner, site->outer);
     return writer(0x25ae3, 0x1d434) || writer(0x256e3, 0x1d46d) || writer(0x255e3, 0x1d4a3);
 }
 

@@ -150,6 +150,10 @@ inline bool restored_sampler(uint64_t sp, uint64_t bias, uint64_t dcb, uint64_t 
            word(sp + 0x150) == owner && word(sp + 0x168) == sp + 0x1e8;
 }
 
+struct PixelWriterSite {
+    uint32_t words{}, inner{}, outer{};
+};
+
 struct NestedContext {
     uint64_t sp{}, resume{}, state{};
     uint32_t selector{0x25};

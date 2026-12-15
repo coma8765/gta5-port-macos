@@ -262,7 +262,7 @@ inline void test_continued_interpolants() {
     auto matches = [&](uint64_t at, bool reserved) {
         return saved.matches(*engine, cx, dcb, base, at, reserved, &sh);
     };
-    for (auto words : {16u, 20u, 28u}) {
+    for (auto words : {16u, 20u, 28u, 30u}) {
         put(dcb + 16, cursor);
         if (!matches(cursor, false) || matches(cursor, true) || !saved.accepts_payload(words))
             throw std::runtime_error("invalid continuation before reservation");

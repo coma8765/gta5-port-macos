@@ -538,7 +538,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                 cleared ? main.post_clear_context : sampled ? main.sampled_context : main.direct_context;
             const auto* target = continuation ? &main.after_inputs : after_static ? &main.after_static :
                                  cleared ? &main.post_clear_surface : sampled ? &main.sampled_surface : &main.direct_surface;
-            if ((cleared || after_static || (continuation && direct_words == 20)) && (!main.topology_bias || main.topology_bias > UINT64_MAX - 0x1d434 ||
+            if (continuation && direct_words != main.inputs_writer.words) return false;
+            if ((cleared || after_static) && (!main.topology_bias || main.topology_bias > UINT64_MAX - 0x1d434 ||
                 !valid_pixel_frame(engine, sp, main.topology_bias, main.topology_bias + 0x1d434))) return false;
             return !surface_pass && interpolants.accepts_payload(direct_words) &&
                    sp <= UINT64_MAX - 0x40 &&
@@ -2671,12 +2672,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                      surface_pass == &main.next_state || surface_pass == &main.pixel_follow);
                 const bool continuation = interpolants.end &&
                     interpolants.layout == InterpolantPage::Layout::continuation;
-                if (continuation && !interpolants.accepts_payload(args.r9))
+                if (continuation && (!interpolants.accepts_payload(args.r9) || args.r9 != main.inputs_writer.words))
                     throw std::runtime_error("invalid_pixel_reservation");
                 const bool wide_writer = interpolants.end &&
-                    ((continuation && args.r9 == 20) || interpolants.layout == InterpolantPage::Layout::post_clear ||
+                    (continuation || interpolants.layout == InterpolantPage::Layout::post_clear ||
                      interpolants.layout == InterpolantPage::Layout::after_static);
-                direct_words = continuation ? uint32_t(args.r9) :
+                direct_words = continuation ? main.inputs_writer.words :
                                interpolants.end ? InterpolantPage::extent(interpolants.layout).payload_words :
                                nested_sample == SampleStep::writer && static_dispatch.packet ? 20 :
                                selected_pixel ? (surface_pass == &main.pixel_follow ? 28 : 16) :
@@ -2693,7 +2694,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                             !main.nested_context.matches(args.rsp + 0x40, main.nested_surface, command_buffer,
                                 [&](uint64_t a) { return stack_word(engine, a); }))) ||
                         args.rbp != args.rsp + 24 || stack_word(engine, args.rbp) != args.rsp + 0x68 ||
-                        (ps ? (nested_sample != SampleStep::writer && !valid_pixel_frame(engine, args.rsp, call.length)) :
+                        (ps ? (nested_sample != SampleStep::writer && !valid_pixel_frame(engine, args.rsp, call.length, 0,
+                              continuation ? &main.inputs_writer : nullptr)) :
                               direct_writer_sp ? (sync_end != pixel_cursor.end ||
                                   stack_word(engine, args.rsp + 16) != 12) :
                               (wide_pixel || surface_pass || context.capacity == 512 ||
@@ -2734,7 +2736,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         (direct_writer_sp ? direct_sp != direct_writer_sp :
                         (surface_pass || !valid_primitive_frame(engine, direct_sp, call.length, following_primitive) ||
                          stack_word(engine, direct_sp + 160) != direct_outer)) :
-                        (nested_sample != SampleStep::writer && !valid_pixel_frame(engine, direct_sp, call.length, direct_outer))) ||
+                        (nested_sample != SampleStep::writer && !valid_pixel_frame(engine, direct_sp, call.length, direct_outer,
+                            interpolants.end && interpolants.layout == InterpolantPage::Layout::continuation
+                                ? &main.inputs_writer : nullptr))) ||
                     !valid_command_buffer(engine, command_buffer, command_base, direct_packet + (direct_words + 2) * 4, true)))
                     throw std::runtime_error("invalid_pixel_payload");
                 if (!frame_step && direct_offset == 12 && pixel_cursor.end &&
@@ -2746,6 +2750,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (interpolants.end || direct_words == 16 || direct_words == 28 || static_dispatch.packet) {
                     if (!pixel_owner(direct_sp)) throw std::runtime_error("changed_pixel_owner");
                     if (direct_words == 20) return agc_payload<20>(engine, args, direct_offset);
+                    if (direct_words == 30) return agc_payload<30>(engine, args, direct_offset);
                     if (direct_words == 28) return agc_payload<28>(engine, args, direct_offset);
                     return agc_payload<16>(engine, args, direct_offset);
                 }

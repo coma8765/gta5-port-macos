@@ -817,6 +817,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 sampled = direct_surface;
                                 sampled.parent_resume = image.bias + 0x2627bb;
                                 sampled.target = startup.main_call->next_state.target;
+                                startup.main_call->inputs_writer = {30, 0x25b76, 0x1d434};
                                 startup.main_call->inputs_context = {
                                     startup.main_call->after_inputs.sp + 16, image.bias + 0x261d95,
                                     image.bias + 0x2d77248, 0x16, 0xc10};

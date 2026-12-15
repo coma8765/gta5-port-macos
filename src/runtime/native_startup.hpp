@@ -146,6 +146,7 @@ struct MainCall {
 
     NestedSurface after_static{}, after_inputs{};
     SamplerProfile samplers{};
+    PixelWriterSite inputs_writer{};
     NestedContext static_context{}, inputs_context{};
 
     // The next selector reuses the same target without the sampler sync

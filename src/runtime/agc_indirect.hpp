@@ -261,7 +261,7 @@ struct InterpolantPage {
     std::array<uint8_t, 18 * 8> shader_pairs{};
 
     bool accepts_payload(uint64_t words) const {
-        if (layout == Layout::continuation) return words == 16 || words == 20 || words == 28;
+        if (layout == Layout::continuation) return words == 16 || words == 20 || words == 28 || words == 30;
         return words == extent(layout).payload_words;
     }
 
