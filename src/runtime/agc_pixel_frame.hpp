@@ -1,5 +1,6 @@
 #pragma once
 #include "ps5/cpu.hpp"
+#include "runtime/agc_topology.hpp"
 
 #include <array>
 #include <bit>
@@ -24,7 +25,7 @@ inline bool valid_primitive_frame(cpu::Engine& engine, uint64_t sp, uint64_t bia
 // Recheck their live headers and the published payload slot after lookup.
 inline bool valid_primitive_copy(cpu::Engine& engine, const cpu::Registers& r, uint64_t bias,
                                  uint64_t owner, uint64_t dcb, uint64_t first, uint64_t packet,
-                                 bool following = false) {
+                                 bool following = false, bool direct = false) {
     constexpr uint64_t header = (uint64_t{0x8c} << 32) | 0xc00c7600;
     auto matches = [&](uint64_t address, uint64_t value) {
         std::array<uint8_t, 8> bytes{};
@@ -33,11 +34,15 @@ inline bool valid_primitive_copy(cpu::Engine& engine, const cpu::Registers& r, u
     };
     if (!dcb || dcb > UINT64_MAX - 23 || !owner || !first || first >= packet ||
         packet - first < 56 || packet > UINT64_MAX - 56 || ((first | packet) & 3) ||
-        r.rsp < 32 || !valid_primitive_frame(engine, r.rsp - 32, bias, following)) return false;
+        r.rsp < 32) return false;
+    if (direct) {
+        if (!valid_direct_writer(engine, r.rsp - 32, dcb, bias, owner)) return false;
+    } else if (!valid_primitive_frame(engine, r.rsp - 32, bias, following) ||
+               !matches(r.rsp + 0x90, following ? bias + 0x1c839 : dcb) ||
+               !matches(r.rsp + 0x98, dcb) || !matches(r.rsp + 0x138, owner) ||
+               !matches(r.rsp + 0x140, owner)) return false;
     return r.rbp == r.rsp + 0x48 && r.rdi == packet + 8 && r.rsi == first + 8 && r.rdx == 48 &&
            matches(r.rsp + 8, packet) && matches(r.rsp + 16, r.rdi) &&
-           matches(r.rsp + 0x90, following ? bias + 0x1c839 : dcb) && matches(r.rsp + 0x98, dcb) &&
-           matches(r.rsp + 0x138, owner) && matches(r.rsp + 0x140, owner) &&
            matches(dcb + 16, packet + 56) && engine.gpu_readable(first, 56) &&
            engine.gpu_readable(packet, 56) && matches(first, header) && matches(packet, header);
 }
