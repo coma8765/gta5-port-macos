@@ -57,6 +57,71 @@ auto rectangle(Pixel color) {
     return std::bit_cast<std::array<uint8_t, 120>>(std::array{tl,tr,bl,tr,br,bl});
 }
 
+// Three passes load and store one target. The last rectangle overwrites
+// only the right end of each line. A stale topology changes covered pixels.
+int topology_changes() {
+    BatchRenderer renderer;
+    std::vector<uint8_t> source(pitch*height, 255), target(pitch*height, 0), out;
+    const BatchImage images[]{{1,width,height,pitch,source}, {2,width,height,pitch,target}};
+    constexpr Pixel green{0,255,0,255}, magenta{255,0,255,255};
+    const auto left = rectangle(cyan), right = rectangle(green);
+    auto lines = rectangle(magenta);
+    // Each independent pair runs through pixel centers on a different row.
+    constexpr Word rows[]{1, 3, 6};
+    for (unsigned i = 0; i < 6; ++i) {
+        float xy[]{i % 2 ? float(width) : 0.f, rows[i/2] + 0.5f};
+        std::memcpy(lines.data() + i * PrimitiveProgram::record_bytes, xy, sizeof(xy));
+    }
+    // After the first draw only UC topology and one CX scissor corner
+    // change. The remaining registers must survive both transitions.
+    auto fp = [](float f) { return std::bit_cast<Word>(f); };
+    const Word tables[]{
+        0x10f, fp(32), 0x110, fp(32), 0x111, fp(-4), 0x112, fp(4),
+        0x113, fp(1), 0x114, 0, 0x1e0, 0, 0x94, 0x80000000, 0x95, 0x80010,
+        0x242, 4, 0x95, 0x80040, 0x242, 2, 0x94, 0x80000030
+    };
+    const Snapshot memory[]{{0x1000, {reinterpret_cast<const uint8_t*>(tables), sizeof(tables)}}};
+    const Word commands[]{
+        0xc0039f00, 0x1000, 0, 0x80000000, 9, 0xc0036400, 0x1048, 0, 0x80000000, 1,
+        0xc0012d00, 6, 2,
+        0xc0039f00, 0x1050, 0, 0x80000000, 1, 0xc0036400, 0x1058, 0, 0x80000000, 1,
+        0xc0012d00, 6, 2,
+        0xc0039f00, 0x1060, 0, 0x80000000, 1, 0xc0036400, 0x1048, 0, 0x80000000, 1,
+        0xc0012d00, 6, 2
+    };
+    const auto events = CommandReducer{}.reduce_ordered({commands, memory}, 0x2000);
+    auto draw = [&](size_t i, std::span<const uint8_t> data) {
+        auto raster = resolve_raster(std::get<CommandEvent>(events.at(i)), width, height);
+        return BatchDraw{1,2,vertex,mask,data,raster,PrimitiveRoute::interpolated,
+                         {width,height},{width,height}};
+    };
+    BatchDraw draws[]{draw(0,left), draw(1,lines), draw(2,right)};
+    for (int pass = 0; pass < 2; ++pass) {
+        if (int rc = renderer.run(images, draws, 2, out)) return rc;
+        check(out.size() == pitch*height, "invalid topology readback");
+        for (Word y = 0; y < height; ++y) {
+            const bool covered = y == 1 || y == 3 || y == 6;
+            for (Word x = 0; x < width; ++x) {
+                const Pixel expected = x >= 48 ? green : covered ? magenta : x < 16 ? cyan : Pixel{};
+                check(std::equal(expected.begin(), expected.end(), out.begin() + pitch*y + 4*x),
+                      "wrong triangle/line/triangle coverage");
+            }
+        }
+        check(renderer.translations() == 1 && renderer.pipelines() == 1 && renderer.allocations() == 2,
+              "topology change rebuilt resources");
+    }
+    const auto before = out;
+    draws[1].raster.vertex_count = 3;
+    try {
+        renderer.run(images, draws, 2, out);
+    } catch (const Error& e) {
+        check(e.offset == 1 && std::string_view(e.reason) == "unsupported_draw" && before == out,
+              "incomplete line changed output or lost draw index");
+        return 0;
+    }
+    throw std::runtime_error("accepted partial line");
+}
+
 // The source encodes each texel's XY, so early clamping in either axis
 // cannot hide behind a uniform edge color or a repeated pattern.
 int modulation_clamp() {
@@ -333,6 +398,7 @@ int interleaved() {
 }
 
 int main() try {
+    if (int rc = topology_changes()) return rc;
     if (int rc = modulation_clamp()) return rc;
     if (int rc = interleaved()) return rc;
     BatchRenderer renderer;

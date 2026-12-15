@@ -224,7 +224,9 @@ int PixelRenderer::encode(Mode mode, std::span<const Word> code, const ImageView
         [encoder setFragmentSamplerState:r.sampler atIndex:PixelSample::sampler_slot];
         // The upload begins at the first selected record. Applying the
         // guest base again here would index past the packed vertex bytes.
-        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:state.vertex_count];
+        const auto primitive = state.topology == PrimitiveTopology::line_list
+            ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle;
+        [encoder drawPrimitives:primitive vertexStart:0 vertexCount:state.vertex_count];
         [encoder endEncoding];
         [commands commit];
         [commands waitUntilCompleted];

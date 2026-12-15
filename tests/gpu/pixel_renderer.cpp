@@ -164,6 +164,20 @@ static int guest_triangle(std::span<const Word> pixel, const ImageView& texture,
                            : (x < 8 ? Pixel{10,20,110,128} : Pixel{127,127,127,128}));
     if (int rc = guest_attributes(pixel, texture, target, six, vertex, rectangle, out)) return rc;
     const auto full = out;
+    auto line_state = six;
+    line_state.topology = PrimitiveTopology::line_list;
+    // Clip Y values project onto centers of rows 2, 7 and 14.
+    const auto lines = std::bit_cast<std::array<uint8_t, 96>>(std::array<float, 24>{
+        -1, 11.f/16,0,0, 1, 11.f/16,0,0,
+        -1,  1.f/16,0,0, 1,  1.f/16,0,0,
+        -1,-13.f/16,0,0, 1,-13.f/16,0,0});
+    if (int rc = renderer.draw(pixel, texture, target, line_state, out, vertex, lines)) return rc;
+    for (Word y = 0; y < 16; ++y)
+        for (Word x = 0; x < 16; ++x)
+            at(x, y, y == 2 || y == 7 || y == 14 ? Pixel{110,20,30,128} : Pixel{20,40,60,255});
+    if (int rc = renderer.draw(pixel, texture, target, six, out, vertex, rectangle)) return rc;
+    check(out == full && renderer.pipelines() == 2 && renderer.translations() == 2,
+          "returning to triangles changed pixels or rebuilt the pipeline");
     auto invalid = [&](Word count, std::span<const Word> program, std::span<const uint8_t> data) {
         auto bad = state;
         bad.vertex_count = count;
