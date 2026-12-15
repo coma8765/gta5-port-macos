@@ -25,7 +25,8 @@ static void input_to_surface(cpu::Engine& engine) {
     const auto handle = pad.open(1, 0, 0, 0);
     GuestKeyboard keyboard;
     PadChannel channel;
-    uint64_t timestamp = 0, consumed = 0;
+    uint64_t timestamp = 0;
+    PadChannel::Cursor consumed;
     keyboard.observe([&](auto sample, bool reset) { channel.publish(sample, reset); });
     pad.bind([&] { return channel.sample(consumed, ++timestamp); });
     auto step = [&](uint8_t green) {
@@ -56,6 +57,29 @@ static void input_to_surface(cpu::Engine& engine) {
     step(0x40);
     step(0);
     step(0); // No replay of the pre-reset tap.
+    // If the guest observed the hold, it must also observe focus loss
+    // before the next tap. Check both one tap and a full queue of taps.
+    for (int taps : {1, 16}) {
+        keyboard.key(49, true);
+        step(0x40);
+        keyboard.reset();
+        for (int i = 0; i < taps; ++i) {
+            keyboard.key(49, true);
+            keyboard.key(49, false);
+        }
+        step(0);
+        for (int i = 0; i < taps; ++i) {
+            step(0x40);
+            step(0);
+        }
+    }
+    // A controller disconnect leaves a keyboard button held. This reset
+    // already matches the guest snapshot and must not delay the release.
+    keyboard.key(49, true);
+    step(0x40);
+    channel.publish(keyboard.sample(0), true);
+    keyboard.key(49, false);
+    step(0);
     for (int i = 0; i < 40; ++i) keyboard.key(49, !(i % 2));
     step(0); // Overrun converges on released, not a stuck key.
 }

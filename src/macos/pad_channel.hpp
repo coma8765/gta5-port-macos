@@ -25,9 +25,10 @@ class PadChannel {
                   std::atomic<Axes>::is_always_lock_free);
 
     static constexpr unsigned history = 32;
-    // Keep one unpublished slot. An overwrite of a sampled slot always
-    // changes the publication word first. All operations are seq_cst.
-    std::array<Slot, history + 1> slots_{};
+    // Keep the reset snapshot, up to history subsequent changes and one
+    // unpublished slot. Overwriting any readable slot always changes the
+    // publication word first. All operations are seq_cst.
+    std::array<Slot, history + 2> slots_{};
     // High 56 bits count events, low 8 count retained edges since reset.
     std::atomic<uint64_t> published_{};
 
@@ -42,26 +43,46 @@ public:
         published_.store(sequence << 8 | retained);
     }
 
-    Input sample(uint64_t& consumed, uint64_t timestamp) const {
+    struct Cursor {
+        uint64_t sequence{};
+        uint32_t buttons{};
+        Axes axes{128, 128, 128, 128};
+    };
+
+    Input sample(Cursor& cursor, uint64_t timestamp) const {
+        auto read = [&](uint64_t sequence) {
+            const auto& slot = slots_[sequence % slots_.size()];
+            return Cursor{sequence, slot.buttons.load(), slot.axes.load()};
+        };
         for (int attempt = 0; attempt < 3; ++attempt) {
             auto current = published_.load();
             auto latest = current >> 8;
             auto retained = current & 255;
-            // If focus changed since our last poll, skip all pre-reset
-            // events but keep a complete tap made after refocusing.
             auto next = latest;
-            if (consumed < latest && retained && retained <= history && retained <= latest)
-                next = std::max(consumed + 1, latest - retained + 1);
-            else if (retained == history + 1 && consumed < latest && latest - consumed <= history)
-                next = consumed + 1;
-            const auto& slot = slots_[next % slots_.size()];
-            auto buttons = slot.buttons.load();
-            auto axes = slot.axes.load();
+            if (cursor.sequence < latest && retained && retained <= history && retained <= latest) {
+                const auto reset = latest - retained;
+                if (cursor.sequence < reset) {
+                    // Drop pre-reset events. Preserve the reset itself only
+                    // when it changes the guest's last observed state. A
+                    // disconnect can leave keyboard input held.
+                    auto boundary = read(reset);
+                    next = boundary.buttons == cursor.buttons && boundary.axes == cursor.axes
+                        ? reset + 1 : reset;
+                } else {
+                    next = cursor.sequence + 1;
+                }
+            } else if (retained == history + 1 && cursor.sequence < latest &&
+                       latest - cursor.sequence <= history) {
+                next = cursor.sequence + 1;
+            }
+            auto sample = read(next);
             if (published_.load() != current) continue;
-            consumed = next;
-            return {buttons, axes[0], axes[1], axes[2], axes[3], axes[4], axes[5], timestamp};
+            cursor = sample;
+            const auto& axes = sample.axes;
+            return {sample.buttons, axes[0], axes[1], axes[2], axes[3], axes[4], axes[5], timestamp};
         }
         // Do not stall the execution thread under sustained contention.
+        cursor = Cursor{cursor.sequence};
         return {.timestamp = timestamp};
     }
 };
@@ -83,7 +104,7 @@ inline std::shared_ptr<PadChannel> map_pad(int fd, bool initialize) {
 inline services::Pad::Source pad_source(int fd) {
     auto channel = map_pad(fd, false);
     if (!channel) return {};
-    return [channel, consumed = uint64_t{}]() mutable {
+    return [channel, consumed = PadChannel::Cursor{}]() mutable {
         using namespace std::chrono;
         auto timestamp = duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
         return channel->sample(consumed, timestamp);
