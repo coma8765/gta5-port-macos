@@ -18,3 +18,12 @@ if(BUILD_TESTING)
             "$<TARGET_FILE:ps5_ui>"
         DEPENDS ps5_ui USES_TERMINAL VERBATIM)
 endif()
+
+if(BUILD_TESTING)
+    add_executable(ui_frame_producer_test ../../tests/macos/frame_producer.mm)
+    target_include_directories(ui_frame_producer_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src")
+    target_compile_options(ui_frame_producer_test PRIVATE -fobjc-arc)
+    target_link_libraries(ui_frame_producer_test PRIVATE "-framework Foundation")
+    add_test(NAME macos.frame_producer COMMAND ui_frame_producer_test)
+    set_tests_properties(macos.frame_producer PROPERTIES TIMEOUT 10)
+endif()

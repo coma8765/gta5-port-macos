@@ -19,7 +19,7 @@ struct Stress {
     bool closing{}, closed{};
     NSWindow *closedWindow{};
     FrameStats finalStats{};
-    uint64_t session{}, submitted{}, completed{};
+    uint64_t session{}, queued{}, submitted{}, completed{};
 
     struct References {
         unsigned tracked{}, released{}, keyboards{}, producers{}, textures{};
