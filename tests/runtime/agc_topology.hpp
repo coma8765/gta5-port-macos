@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_topology.hpp"
+#include "runtime/agc_pixel_frame.hpp"
 
 inline void test_agc_topology() {
     using namespace ps5;
@@ -414,4 +415,51 @@ inline void test_agc_topology() {
     if (runtime::valid_direct_topology(*engine, sp, dcb, bias, state | (5ull << 32)) ||
         runtime::valid_direct_topology(*engine, UINT64_MAX - 0x2b7, dcb, bias, state))
         throw std::runtime_error("invalid direct update extent");
+
+    constexpr auto writer = sp + 0x110;
+    store(writer + 0x68, writer + 0x98);
+    store(writer + 0x70, bias + 0x24edd);
+    auto writing = [&] { return runtime::valid_direct_writer(*engine, writer, dcb, bias, state); };
+    if (writing()) throw std::runtime_error("primitive writer accepted topology return");
+    store(writer + 0xa0, bias + 0x1c87c);
+    if (!writing() || update() || runtime::valid_primitive_frame(*engine, writer, bias))
+        throw std::runtime_error("direct resource writer rejected");
+    for (auto offset : {0x68, 0x70, 0x98, 0xa0, 0xa8, 0xb0, 0xb8, 0xc0, 0x108, 0x110, 0x128, 0x130}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(writer + offset, byte);
+        store(writer + offset, uint8_t(byte[0] ^ 1));
+        if (writing()) throw std::runtime_error("changed primitive writer accepted");
+        engine->write(writer + offset, byte);
+    }
+    constexpr uint64_t first = 0x300000, packet = first + 256;
+    constexpr uint64_t header = (uint64_t{0x8c} << 32) | 0xc00c7600;
+    engine->map(first, 16384, 6);
+    engine->protect_data(first, 16384, 6);
+    store(first, header);
+    store(packet, header);
+    store(dcb + 16, packet + 56);
+    cpu::Registers copy{};
+    copy.rsp = writer + 32;
+    copy.rbp = copy.rsp + 0x48;
+    copy.rdi = packet + 8;
+    copy.rsi = first + 8;
+    copy.rdx = 48;
+    store(copy.rsp + 8, packet);
+    store(copy.rsp + 16, copy.rdi);
+    auto clone = [&] {
+        return runtime::valid_primitive_copy(*engine, copy, bias, state, dcb, first, packet, false, true);
+    };
+    if (!clone()) throw std::runtime_error("valid direct primitive copy rejected");
+    for (auto address : {copy.rsp + 8, copy.rsp + 16, writer + 0xc0, dcb + 16, first, packet}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        store(address, uint8_t(byte[0] ^ 1));
+        if (clone()) throw std::runtime_error("stale direct primitive copy accepted");
+        engine->write(address, byte);
+    }
+    for (auto field : {&cpu::Registers::rdi, &cpu::Registers::rsi, &cpu::Registers::rdx, &cpu::Registers::rbp}) {
+        ++(copy.*field);
+        if (clone()) throw std::runtime_error("changed direct copy argument accepted");
+        --(copy.*field);
+    }
 }

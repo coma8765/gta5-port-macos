@@ -462,6 +462,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     enum class PixelStep { inactive, flush, upload, sampler, restore };
     auto pixel_step = PixelStep::inactive;
     uint64_t compute_parent{}, compute_cursor{};
+    uint64_t direct_writer_sp{};
     uint64_t previous_primitive{}, primitive_destination{}, sync_end{};
     uint64_t direct_packet{}, direct_outer{}, direct_sp{};
     uint32_t direct_words{};
@@ -710,11 +711,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
             } else if (const auto& copy = main.primitive_copy; copy && ret == copy->return_pc) {
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
-                    lookup != main.launch_calls.end() || copy->rsp != event.exit.state.rsp ||
+                    lookup != main.launch_calls.end() ||
+                    (direct_writer_sp ? direct_writer_sp + 32 : copy->rsp) != event.exit.state.rsp ||
                     !valid_command_buffer(engine, command_buffer, command_base, primitive_destination + 56, true) ||
                     !valid_primitive_copy(engine, event.exit.state, main.topology_bias, main.nested_surface.storage,
-                                          command_buffer, previous_primitive, primitive_destination, following_primitive)) return event;
+                                          command_buffer, previous_primitive, primitive_destination, following_primitive,
+                                          direct_writer_sp != 0)) return event;
                 next = *copy;
+                if (direct_writer_sp) next->rsp = direct_writer_sp + 32;
                 next->source = previous_primitive + 8;
                 next->output = primitive_destination + 8;
             } else if (const auto& views = main.stream_views; views && views_cursor && ret == views->return_pc) {
@@ -988,6 +992,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                            pixel_step == PixelStep::sampler ? 0x35fau : 0x1c8c4u,
                            pixel_step == PixelStep::sampler)) return event;
         }
+        if (direct_writer_sp) {
+            const auto expected = primitive_destination ? Service::copy :
+                                  direct_packet ? Service::payload : Service::sh_direct;
+            if (call.service != expected || call.rsp != direct_writer_sp + (expected == Service::sh_direct ? 0 : 32) ||
+                !valid_direct_writer(engine, direct_writer_sp, command_buffer, main.topology_bias,
+                                     main.nested_surface.storage) ||
+                !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end,
+                                      expected != Service::sh_direct, pixel_cursor.table)) return event;
+        }
         if (pending_context && (call.service != Service::cx_copy || call.output != 1 ||
             main.context_pairs.empty() || call.length != main.context_pairs.front().wrapper))
             return event;
@@ -1102,6 +1115,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 // reservation alone does not make it a reusable source.
                 previous_primitive = primitive_destination;
                 tail_cursor = primitive_destination + 56;
+                direct_writer_sp = 0;
             }
             primitive_destination = 0;
             returned_copy = true;
@@ -2023,6 +2037,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                 [&](uint64_t a) { return stack_word(engine, a); }))) ||
                         args.rbp != args.rsp + 24 || stack_word(engine, args.rbp) != args.rsp + 0x68 ||
                         (ps ? !valid_pixel_frame(engine, args.rsp, call.length) :
+                              direct_writer_sp ? (sync_end != pixel_cursor.end ||
+                                  stack_word(engine, args.rsp + 16) != 12) :
                               (wide_pixel || surface_pass || context.capacity == 512 ||
                                !valid_primitive_frame(engine, args.rsp, call.length, following_primitive))) ||
                         !valid_command_buffer(engine, command_buffer, command_base, 0))
@@ -2041,6 +2057,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("changed_restart_cursor");
                 if (!frame_step && !ps) {
                     direct_packet = agc_primitive_reserve(engine, args, sync_end);
+                    if (direct_writer_sp) pixel_cursor.end = direct_packet + 56;
                     sync_end = 0;
                 } else if (selected_pixel || (ps && !frame_step && pixel_cursor.end)) {
                     direct_packet = pixel_cursor.reserve(engine, args, command_base, direct_words);
@@ -2057,8 +2074,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!frame_step && (!update_active || !direct_outer || call.source != command_buffer ||
                     args.rsp < 32 || args.rsp - 32 != direct_sp ||
                     (direct_offset == 0x8c ?
+                        (direct_writer_sp ? direct_sp != direct_writer_sp :
                         (surface_pass || !valid_primitive_frame(engine, direct_sp, call.length, following_primitive) ||
-                         stack_word(engine, direct_sp + 160) != direct_outer) :
+                         stack_word(engine, direct_sp + 160) != direct_outer)) :
                         !valid_pixel_frame(engine, direct_sp, call.length, direct_outer)) ||
                     !valid_command_buffer(engine, command_buffer, command_base, direct_packet + (direct_words + 2) * 4, true)))
                     throw std::runtime_error("invalid_pixel_payload");
@@ -2555,6 +2573,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (line_list() && surface_pass != &main.repeated_lines && prim_group == &main.topology_update) {
                     pending_context = main.triangle_restore(surface_pass);
                     if (!pending_context) return event;
+                }
+                if (prim_group == &main.direct_topology) {
+                    direct_writer_sp = prim_group->front().rsp + 0x110;
+                    surface_pass = nullptr;
                 }
                 if (prim_group == &main.topology_update) {
                     if (surface_pass == &main.compute_restore) {
