@@ -175,6 +175,41 @@ inline void test_direct_tail_copy() {
     engine->read(copy.rdi, result);
     engine->read(copy.rsi + 512, saved);
     if (result != source || saved != page) throw std::runtime_error("sampled clone changed CX registers");
+
+    runtime::DirectTail outer{writer};
+    outer.outer = true;
+    copy.rsi = copy.rdi;
+    copy.rdi -= 512;
+    put(dcb + 24, copy.rdi);
+    auto outer_copy = [&] { return outer.matches(*engine, copy, bias, dcb, base, cursor, owner, views); };
+    if (outer_copy()) throw std::runtime_error("nested caller accepted on outer copy");
+    put(writer + 0x98, writer + 0xd8);
+    put(writer + 0xa0, bias + 0x1a242);
+    put(writer + 0xb8, dcb);
+    put(writer + 0xd8, writer + 0x148);
+    put(writer + 0xe0, bias + 0x262935);
+    put(writer + 0x128, owner);
+    put(writer + 0x130, owner);
+    put(writer + 0x148, writer + 0x1c8);
+    put(writer + 0x150, bias + 0x263b32);
+    if (!outer_copy() || adjacent_copy() || outer.register_table() != 0x3fab08 ||
+        outer.source_slot() != 0x3fa400 || outer.destination_slot() != 0x3fa200)
+        throw std::runtime_error("outer descriptor allocation");
+    for (auto address : {writer + 0x68, writer + 0x70, writer + 0x98, writer + 0xa0,
+                         writer + 0xb8, writer + 0xd8, writer + 0xe0, writer + 0x128,
+                         writer + 0x130, writer + 0x148, writer + 0x150,
+                         copy.rsi, copy.rsi + 31, dcb + 16, dcb + 24}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        put(address, uint8_t(byte[0] ^ 1));
+        if (outer_copy()) throw std::runtime_error("changed outer descriptor owner");
+        engine->write(address, byte);
+    }
+    if (!outer_copy() || services::guest_memcpy(engine->memory(), copy.rdi, copy.rsi, 512) != copy.rdi)
+        throw std::runtime_error("outer clone rejected");
+    engine->read(copy.rdi, result);
+    engine->read(base + outer.register_page(), saved);
+    if (result != source || saved != page) throw std::runtime_error("outer clone changed CX page");
 }
 
 inline void test_tail_copy() {

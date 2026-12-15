@@ -793,7 +793,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (direct_writer_sp) next->rsp = direct_writer_sp + 32;
                 next->source = previous_primitive + 8;
                 next->output = primitive_destination + 8;
-            } else if (const auto& first = main.vertex_copy; first && direct_tail.writer && views_cursor &&
+            } else if (const auto& first = main.vertex_copy; first && direct_tail.writer && !direct_tail.outer && views_cursor &&
                        ret == first->return_pc) {
                 const auto& args = event.exit.state;
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
@@ -813,7 +813,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                                       main.topology_bias + (direct_tail.nested ? 0x261d9f : 0x26273c)};
             } else if (const auto& views = main.stream_views; views && views_cursor && ret == views->return_pc) {
                 next = *views;
-                if (following_primitive) {
+                if (direct_tail.outer) {
+                    next->rsp = direct_tail.writer + 0x70;
+                    next->output = command_base + direct_tail.destination_slot();
+                } else if (following_primitive) {
                     if (!main.tail_copy || views->output != main.tail_copy->output ||
                         main.tail_copy->length != 512 || views->output < 512) return event;
                     next->output -= main.tail_copy->length;
@@ -823,7 +826,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     !direct_memory.mapped(views->options, main.stream_upload->length) ||
                     !valid_stream_views(engine, event.exit.state, *next, *main.stream_upload, command_buffer,
                                         command_base, views_cursor, main.topology_bias, main.nested_surface.storage,
-                                        *drawn_vertices, following_primitive)) return event;
+                                        *drawn_vertices, following_primitive, direct_tail.outer ? &direct_tail : nullptr)) return event;
                 installed_stream = *next;
                 if (streamed_vertices || engine.memory().read(views->source, streamed_vertices.emplace()) != cpu::CopyResult::ok)
                     return event;
@@ -1321,6 +1324,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 previous_primitive = primitive_destination;
                 tail_cursor = primitive_destination + 56;
                 direct_tail.writer = direct_writer_sp;
+                direct_tail.outer = outer_writer;
                 if (direct_writer_sp && nested_target != &main.nested_surface) {
                     direct_tail.nested = nested_target;
                     direct_tail.selector = nested_profile().selector;

@@ -24,7 +24,7 @@ inline bool valid_primitive_frame(cpu::Engine& engine, uint64_t sp, uint64_t bia
 // This writer follows the ten-pair viewport. It returns directly to
 // the outer update, skipping the nested target preparation frame.
 inline bool valid_outer_writer(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t bias,
-                               uint64_t owner) {
+                               uint64_t owner, bool tail = false) {
     if (!sp || sp > UINT64_MAX - 0x1cf || !dcb || !owner || !bias ||
         bias > UINT64_MAX - 0x263b32) return false;
     std::array<uint64_t, 30> frame{};
@@ -32,7 +32,7 @@ inline bool valid_outer_writer(cpu::Engine& engine, uint64_t sp, uint64_t dcb, u
     if (engine.memory().read(sp + 0x68, bytes) != cpu::CopyResult::ok) return false;
     frame = std::bit_cast<decltype(frame)>(bytes);
     auto saved = [&](unsigned offset) { return frame[(offset - 0x68) / 8]; };
-    return saved(0x68) == sp + 0x98 && saved(0x70) == bias + 0x24edd &&
+    return saved(0x68) == sp + 0x98 && saved(0x70) == bias + (tail ? 0x24ee9 : 0x24edd) &&
            saved(0x98) == sp + 0xd8 && saved(0xa0) == bias + 0x1a242 &&
            saved(0xb8) == dcb && saved(0xd8) == sp + 0x148 &&
            saved(0xe0) == bias + 0x262935 && saved(0x128) == owner &&
