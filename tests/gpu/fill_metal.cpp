@@ -1,0 +1,180 @@
+#include "fill_renderer.hpp"
+
+#include <cstring>
+#include <iostream>
+#include <stdexcept>
+#include <string_view>
+
+using namespace ps5::gpu;
+
+namespace {
+constexpr Address code = 0x123456780000, a = 0x234567800000, b = a + 0x100000;
+using Value = std::array<Word, 4>;
+constexpr Value first{0x7fc01234, 0xffffffff, 2, 3}, second{5, 6, 7, 0x80000000};
+
+void check(bool ok) {
+    if (!ok) throw std::runtime_error("fill control failed");
+}
+
+void program(SubmissionCapture& capture, Address entry, bool swap) {
+    Resource header{entry + 0x1000, std::vector<uint8_t>(304)};
+    auto put = [&](size_t offset, auto value) {
+        std::memcpy(header.bytes.data() + offset, &value, sizeof(value));
+    };
+    put(0, 0x34333231u);
+    put(4, 0x18u);
+    put(8, header.address + 96);
+    put(16, entry);
+    put(32, header.address + 152);
+    put(64, 304u);
+    put(68, 240u);
+    header.bytes[92] = 2;
+    put(152, Value{0x20c, Word(entry >> 8), 0x20d, Word(entry >> 40)});
+    // LLVM GFX1010 tests/gpu/fill.s. Optionally exchange X and W sources.
+    std::array<Word, 9> words{0xd7460001, 0x04010c08, 0x7e0c0206, 0x7e080204, 0x7e0e0207,
+                              0x7e0a0205, 0xe01c2000, 0x80000401, 0xbf810000};
+    if (swap) {
+        words[3] = 0x7e080207;
+        words[4] = 0x7e0e0204;
+    }
+    Resource shader{entry, std::vector<uint8_t>(240, 0xcd)};
+    std::memcpy(shader.bytes.data(), words.data(), sizeof(words));
+    capture.resources.push_back(std::move(header));
+    capture.resources.push_back(std::move(shader));
+}
+
+void dispatch(SubmissionCapture& capture, Address entry, Address dst, Word count, Value value) {
+    auto& w = capture.commands.words;
+    w.insert(w.end(), {
+        0xc0037600, 0x207, 64, 1, 1,
+        0xc0027600, 0x20c, Word(entry >> 8), Word(entry >> 40),
+        0xc0027600, 0x212, 0x402c0041, 0x90,
+        0xc0087600, 0x240, Word(dst), Word(dst >> 32) | 0x100000, count, 0x4bfac,
+        value[0], value[1], value[2], value[3],
+        0xc0031500, count, 1, 1, 0x61});
+}
+
+constexpr Address alternate = code + 0x20000;
+SubmissionCapture start() {
+    SubmissionCapture capture{Origin::generated, 2, 1, 0x4000};
+    capture.commands = {0x100000000, {0xc0001200, 0, 0xc004105c, 1, 0, 1, 0, 0}};
+    program(capture, code, false);
+    program(capture, alternate, true);
+    return capture;
+}
+
+void draw(SubmissionCapture& capture) {
+    auto& w = capture.commands.words;
+    w.insert(w.end(), {0xc0012d00, 6, 2});
+}
+
+SubmissionCapture fixture(Value last) {
+    auto capture = start();
+    dispatch(capture, code, a, 24576, first);
+    dispatch(capture, alternate, b, 128, first);
+    dispatch(capture, code, a, 24576, last);
+    draw(capture);
+    // Later dispatches lie outside the probe. Their absence from the
+    // result checks that the first draw is a real workload boundary.
+    dispatch(capture, code, a, 24576, first);
+    return capture;
+}
+
+void reject(SubmissionCapture capture, std::string_view expected) {
+    try {
+        FillBatch batch(capture);
+    } catch (const Error& e) {
+        if (e.reason != expected) throw;
+        return;
+    }
+    throw std::runtime_error("accepted invalid fill batch");
+}
+
+void invalid() {
+    auto bad = [](auto modify, std::string_view expected) {
+        auto c = fixture(second);
+        modify(c);
+        reject(std::move(c), expected);
+    };
+    for (size_t i : {0, 8, 32, 64, 90, 152, 156, 164})
+        bad([&](auto& c) { c.resources[0].bytes[i] ^= 1; }, "missing_fill_header");
+    bad([](auto& c) { c.resources[0].bytes[92] = 1; }, "missing_fill_header");
+    bad([](auto& c) {
+        auto duplicate = c.resources[0];
+        duplicate.address += 0x1000;
+        const auto user = duplicate.address + 96, sh = duplicate.address + 152;
+        std::memcpy(duplicate.bytes.data() + 8, &user, sizeof(user));
+        std::memcpy(duplicate.bytes.data() + 32, &sh, sizeof(sh));
+        c.resources.push_back(std::move(duplicate));
+    }, "ambiguous_fill_header");
+    bad([](auto& c) { c.resources[1].bytes.pop_back(); }, "invalid_fill_code");
+    bad([](auto& c) { c.resources[0].bytes[16+1] ^= 1; }, "invalid_fill_code");
+    bad([](auto& c) { c.commands.words[8] = 0xc003ff00; }, "unsupported_operation");
+    bad([](auto& c) {
+        // An indirect rebind to the same program cannot substitute for the
+        // required direct run. The relocated SH list is inside the header.
+        const auto address = c.resources[0].address + 152;
+        c.commands.words.insert(c.commands.words.begin()+8, {
+            0xc0036300, Word(address), Word(address >> 32), 0x80000000, 2});
+    }, "indirect_fill_binding");
+    bad([](auto& c) { c.resources[3].bytes[0] ^= 8; }, "invalid_fill_index");
+    bad([](auto& c) { c.commands.words[8+28+6] = 0x210; }, "missing_fill_binding");
+    bad([](auto& c) { c.commands.words[8+28+6] = 0x20d; }, "invalid_fill_binding");
+    bad([](auto& c) { c.commands.words[8+28+27] = 0x41; }, "invalid_fill_grid");
+    bad([](auto& c) { c.commands.words[8+28+15] = Word(a+16); }, "partial_fill_alias");
+    bad([](auto& c) { c.commands.words[8+28+15] = Word(a); }, "partial_fill_alias");
+    for (Address alias : {alternate, alternate+0x1000, Address{0x100000000}}) {
+        auto c = start();
+        dispatch(c, code, alias, 64, first);
+        draw(c);
+        reject(std::move(c), "fill_resource_alias");
+    }
+    auto empty = start();
+    draw(empty);
+    reject(empty, "missing_fill_dispatch");
+    auto many = start();
+    for (unsigned i = 0; i < 65; ++i) dispatch(many, code, a, 64, first);
+    draw(many);
+    reject(many, "fill_batch_limit");
+    auto big = start();
+    for (unsigned i = 0; i < 17; ++i)
+        dispatch(big, code, a + 0x400000*i, max_fill_threads, first);
+    draw(big);
+    reject(big, "fill_storage_limit");
+}
+}
+
+int main(int argc, char** argv) try {
+    invalid();
+    const auto bytes = encode_submission(fixture(second));
+    if (argc == 2 && std::string_view(argv[1]) == "--fixture") {
+        std::cout.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        return std::cout.flush() ? 0 : 1;
+    }
+    if (argc != 1) return 1;
+    FillBatch batch(decode_submission(bytes));
+    check(batch.dispatches() == 3 && batch.destinations() == 2 && batch.bytes() == 16*(24576+128));
+    check(batch.expected(0) == second && batch.expected(1) == Value{3, 0xffffffff, 2, 0x7fc01234});
+    FillRenderer renderer;
+    if (int rc = renderer.run(batch)) return rc;
+    check(renderer.compilations() == 2 && renderer.allocations() == 2);
+    const auto cold = renderer.completion_us();
+    // Reuse both buffers and both kernels while changing the final payload.
+    if (int rc = renderer.run(FillBatch(fixture({11, 12, 13, 14})))) return rc;
+    check(renderer.compilations() == 2 && renderer.allocations() == 2);
+    std::cout << "cold_us=" << cold << " warm_us=" << renderer.completion_us() << '\n';
+    auto many = start();
+    for (Word i = 0; i < 64; ++i)
+        dispatch(many, i % 2 ? alternate : code, a, 64, {i, i+1, i+2, i+3});
+    draw(many);
+    FillBatch repeated(many);
+    check(repeated.destinations() == 1 && repeated.expected(0) == Value{66,64,65,63});
+    if (int rc = renderer.run(repeated)) return rc;
+    check(renderer.compilations() == 2 && renderer.allocations() == 3);
+} catch (const Error& e) {
+    std::cerr << e.reason << " at offset " << e.offset << '\n';
+    return 1;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}
