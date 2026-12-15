@@ -143,6 +143,32 @@ struct MainCall {
     NestedSurface direct_surface{}, sampled_surface{}, post_clear_surface{};
     NestedContext direct_context{}, sampled_context{}, post_clear_context{};
 
+    NestedSurface after_static{};
+
+    // The next selector reuses the same target without the sampler sync
+    // used by earlier static draws. It has a distinct update return.
+    bool static_restart(uint64_t sp, uint64_t dcb, auto word, bool syncing = false) const {
+        const auto& prior = post_clear_surface;
+        const auto& next = after_static;
+        const auto bias = topology_bias;
+        return bias && bias <= UINT64_MAX - 0x2d76134 && dcb == bias + 0x2d74368 &&
+               sp && sp <= UINT64_MAX - 0x218 && next.sp == sp && prior.sp == sp &&
+               prior.resume == bias + 0x261d85 && next.resume == prior.resume &&
+               prior.parent_resume == bias + 0x262ac2 && next.parent_resume == bias + 0x262b4e &&
+               prior.target == bias + 0x2d76134 && next.target == prior.target &&
+               prior.storage && prior.storage <= UINT64_MAX - 0x6df && next.storage == prior.storage &&
+               word(next.storage + 0x6d8) == next.target && (word(sp + 0x108) >> 32) == 0x1f &&
+               word(sp + 0x178) == next.storage && word(sp + 0x180) == next.storage &&
+               word(sp + 0x198) == sp + 0x218 && word(sp + 0x1a0) == bias + 0x263b32 &&
+               word(sp + 0x110) == next.target && word(sp + 0x118) == next.storage &&
+               word(sp + 0xf8) == sp + 0x128 && word(sp + 0x100) == next.resume &&
+               word(sp + 0x128) == sp + 0x198 && word(sp + 0x130) == next.parent_resume &&
+               // The copy helper has returned before the first event.
+               // Only the outer frames remain live through global acquire.
+               (syncing || (word(sp + 0xd8) == sp + 0xf8 && word(sp + 0xe8) == dcb &&
+                            word(sp + 0xf0) == next.target));
+    }
+
     bool post_clear_pair(const PlatformCall& call, uint64_t count, bool pending) const {
         if (context_pairs.size() != 2 || count < 164 || count >= 166 ||
             !post_clear_context.sp || post_clear_context.selector != 0x1d ||
