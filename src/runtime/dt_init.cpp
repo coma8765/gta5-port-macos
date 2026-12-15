@@ -435,7 +435,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     services::Random random;
     uint64_t update_voice{}, update_gain_sp{};
     std::optional<VertexDescriptors> staged_vertices, drawn_vertices;
-    uint64_t tail_cursor{}, views_cursor{};
+    uint64_t tail_cursor{}, views_cursor{}, stream_cursor{};
+    std::optional<VertexDescriptors> streamed_vertices;
     uint64_t vertex_entry{}, vertex_cursor{};
     PendingUcPair uc_pair;
     PendingContextPair cx_pair;
@@ -688,6 +689,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     !valid_stream_views(engine, event.exit.state, *views, *main.stream_upload, command_buffer,
                                         command_base, views_cursor, main.topology_bias, main.nested_surface.storage,
                                         *drawn_vertices)) return event;
+                if (streamed_vertices || engine.memory().read(views->source, streamed_vertices.emplace()) != cpu::CopyResult::ok)
+                    return event;
                 next = *views;
             } else if (const auto& vertex = main.vertex_copy; vertex && ret == vertex->return_pc) {
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
@@ -891,6 +894,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             pending_boundary = true;
         }
         const auto& call = next ? *next : *site++;
+        if (stream_cursor && (!main.stream_views || call.rsp + 64 != main.stream_views->rsp ||
+            call.service != (config.pending ? Service::uc_add : Service::uc_copy))) return event;
         if (views_cursor && (!main.stream_views || call.service != Service::copy ||
             call.return_pc != main.stream_views->return_pc || call.rsp != main.stream_views->rsp)) return event;
         if (tail_cursor && (!main.tail_copy || call.service != Service::copy ||
@@ -987,6 +992,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
             if (views_cursor) {
+                stream_cursor = views_cursor;
                 drawn_vertices.reset();
                 views_cursor = 0;
             }
@@ -1959,6 +1965,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (call.output != 1 || !topology_owner(sp, group) ||
                         !valid_uc_pair(engine, main.uc_template, command_buffer + 0x41c, call.source, dst, add))
                         throw std::runtime_error("invalid_topology_pair");
+                } else if (config_pair && main.stream_views && sp + 64 == main.stream_views->rsp) {
+                    if (!streamed_vertices || surface_pass || call.output != 1 || call.source != sp + 0x50 ||
+                        !valid_stream_config(engine, sp, main.vertex_config_template, dst, add, *main.stream_views,
+                                             command_buffer, command_base, stream_cursor, main.topology_bias,
+                                             main.nested_surface.storage, *streamed_vertices))
+                        throw std::runtime_error("invalid_stream_configuration");
                 } else if (config_pair && main.vertex_copy && sp + 64 == main.vertex_copy->rsp) {
                     if (!staged_vertices || surface_pass || call.output != 1 || call.source != sp + 0x50 ||
                         !valid_vertex_config(engine, sp, main.vertex_config_template, dst, add, *main.vertex_copy,
@@ -2261,6 +2273,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             if (call.service == Service::cx_indirect && !frame_step)
                 surface_pass = &main.post_pass;
+            if (call.service == Service::uc_add && stream_cursor) {
+                stream_cursor = 0;
+                streamed_vertices.reset();
+            }
             if (call.service == Service::uc_add && main.vertex_copy && call.rsp + 64 == main.vertex_copy->rsp) {
                 vertex_entry = config.table + (config.count - 1) * 8;
                 vertex_cursor = stack_word(engine, command_buffer + 16);

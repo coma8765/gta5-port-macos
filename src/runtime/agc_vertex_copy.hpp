@@ -132,4 +132,35 @@ inline bool valid_stream_views(cpu::Engine& engine, const cpu::Registers& r, con
             uint32_t(word(r.rsi + offset + 8)) != capacity / 32) return false;
     return true;
 }
+
+// The UC writer reuses the descriptor upload's outer frames but has
+// already overwritten one of the saved DCB slots with its own arguments.
+inline bool valid_stream_config(cpu::Engine& engine, uint64_t sp, uint64_t id, uint64_t dst,
+                                bool copied, const PlatformCall& views, uint64_t dcb, uint64_t base,
+                                uint64_t cursor, uint64_t bias, uint64_t owner, const VertexDescriptors& staged) {
+    constexpr uint64_t tail = 4 * 1024 * 1024 - 3 * 4096;
+    if (!sp || sp > UINT64_MAX - 0x1c8 || sp + 64 != views.rsp || !id || !owner || !cursor ||
+        !bias || bias > UINT64_MAX - 0x263b32 || dcb < 68 || views.source != dcb - 68 ||
+        !valid_command_buffer(engine, dcb, base, cursor, true) || views.output != base + tail - 1024 ||
+        dst < base + tail || dst > base + tail + 4088 || (dst & 7) || !engine.gpu_readable(dst, 8))
+        return false;
+    auto word = [&](uint64_t address) {
+        std::array<uint8_t, 8> bytes{};
+        if (engine.memory().read(address, bytes) != cpu::CopyResult::ok) return uint64_t{};
+        return std::bit_cast<uint64_t>(bytes);
+    };
+    if (word(dcb + 24) != views.output || word(sp + 0x68) != sp + 0xa8 ||
+        word(sp + 0x70) != bias + 0x1a25b || word(sp + 0x88) != dcb ||
+        word(sp + 0xa8) != sp + 0xd8 || word(sp + 0xb0) != bias + 0x261d56 ||
+        word(sp + 0xd8) != sp + 0x148 || word(sp + 0xe0) != bias + 0x26236f ||
+        word(sp + 0x128) != owner || word(sp + 0x130) != owner ||
+        word(sp + 0x148) != sp + 0x1c8 || word(sp + 0x150) != bias + 0x263b32) return false;
+    VertexDescriptors current{};
+    for (auto address : {views.source, views.output})
+        if (engine.memory().read(address, current) != cpu::CopyResult::ok || current != staged) return false;
+    std::array<uint8_t, 4> reg{};
+    if (engine.memory().read(id, reg) != cpu::CopyResult::ok) return false;
+    const auto pair = std::bit_cast<uint32_t>(reg);
+    return pair && word(sp + 0x50) == pair && (!copied || word(dst) == pair);
+}
 }
