@@ -1,5 +1,6 @@
 #include "batch_renderer.hpp"
 #include "metal_blend.hpp"
+#include "parallel.hpp"
 #include "gpu/shader/masked_msl.hpp"
 #include "gpu/shader/modulation_msl.hpp"
 
@@ -224,11 +225,52 @@ struct BatchRenderer::Resources {
     }
 
     int prepare(const Plan& plan, std::span<const BatchDraw> draws) {
-        // Validate every missing program before creating or evicting objects.
-        std::map<Key, std::string> sources;
-        for (const auto& key : plan.required)
-            if (!shaders.contains(key)) sources.emplace(key, translate(key));
-        shader_hits += plan.required.size() - sources.size();
+        // Preserve first-use order separately from the sorted cache keys.
+        // Copy only missing variants. No worker touches a published entry.
+        struct Pending {
+            Variant variant{};
+            bool requested[blend_mode_count]{};
+            NSError* library_error = nil;
+        };
+        struct Program {
+            size_t draw;
+            Pending* pending;
+            std::string source;
+        };
+        struct Pipeline {
+            size_t draw;
+            Pending* pending;
+            NSError* error = nil;
+        };
+        std::map<Key, Pending> staged;
+        std::vector<Program> programs;
+        std::vector<Pipeline> states;
+        for (size_t i = 0; i < draws.size(); ++i) {
+            const auto& key = plan.keys[i];
+            const auto blend = static_cast<unsigned>(draws[i].raster.blend);
+            const auto cached = shaders.find(key);
+            if (cached != shaders.end() && cached->second.pipelines[blend]) continue;
+            auto [it, first] = staged.try_emplace(key);
+            auto& pending = it->second;
+            if (first) {
+                if (cached == shaders.end()) programs.push_back({i, &pending, {}});
+                else pending.variant = cached->second;
+            }
+            if (!std::exchange(pending.requested[blend], true))
+                states.push_back({i, &pending});
+        }
+
+        // Finish validation before creating Metal objects. A failed decode
+        // keeps its shader-relative word offset and the first requesting draw.
+        metal::parallel_jobs(programs.size(), [&](size_t i) {
+            auto& job = programs[i];
+            try {
+                job.source = translate(plan.keys[job.draw]);
+            } catch (Error& error) {
+                error.draw_index = job.draw;
+                throw;
+            }
+        });
         if (!device) device = MTLCreateSystemDefaultDevice();
         if (!device) return 77;
         if (!queue) queue = [device newCommandQueue];
@@ -241,39 +283,55 @@ struct BatchRenderer::Resources {
         }
         if (!queue || !sampler) return fail("batch_resources");
 
-        if (shaders.size() + sources.size() > max_variants)
-            std::erase_if(shaders, [&](const auto& item) { return !plan.required.contains(item.first); });
-        for (const auto& [key, source] : sources) {
-            auto options = [MTLCompileOptions new];
-            if (@available(macOS 15, *)) options.mathMode = MTLMathModeSafe;
+        metal::parallel_jobs(programs.size(), [&](size_t i) {
+            @autoreleasepool {
+                auto& job = programs[i];
+                auto options = [MTLCompileOptions new];
+                if (@available(macOS 15, *)) options.mathMode = MTLMathModeSafe;
 #if __MAC_OS_X_VERSION_MIN_REQUIRED < 150000
-            else options.fastMathEnabled = NO;
+                else options.fastMathEnabled = NO;
 #endif
-            NSError* error = nil;
-            auto library = [device newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()]
-                                               options:options error:&error];
-            if (!library) return fail("batch_compile ", error);
-            shaders[key].library = library;
-            ++translations;
-        }
-        for (size_t i = 0; i < draws.size(); ++i) {
-            auto& variant = shaders.at(plan.keys[i]);
-            const auto blend = draws[i].raster.blend;
-            auto& pipeline = variant.pipelines[static_cast<unsigned>(blend)];
-            if (pipeline) {
-                ++render_hits;
-                continue;
+                NSError* error = nil;
+                auto source = [NSString stringWithUTF8String:job.source.c_str()];
+                job.pending->variant.library = [device newLibraryWithSource:source options:options error:&error];
+                job.pending->library_error = error;
             }
-            auto desc = [MTLRenderPipelineDescriptor new];
-            desc.vertexFunction = [variant.library newFunctionWithName:@"triangle"];
-            desc.fragmentFunction = [variant.library newFunctionWithName:@"pixel_main"];
-            desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-            configure_blend(desc.colorAttachments[0], blend);
-            NSError* error = nil;
-            pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
-            if (!pipeline) return fail("batch_pipeline ", error);
-            ++pipelines;
+        });
+        metal::parallel_jobs(states.size(), [&](size_t i) {
+            @autoreleasepool {
+                auto& job = states[i];
+                auto& variant = job.pending->variant;
+                if (!variant.library) return;
+                const auto blend = draws[job.draw].raster.blend;
+                auto desc = [MTLRenderPipelineDescriptor new];
+                desc.vertexFunction = [variant.library newFunctionWithName:@"triangle"];
+                desc.fragmentFunction = [variant.library newFunctionWithName:@"pixel_main"];
+                desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+                configure_blend(desc.colorAttachments[0], blend);
+                NSError* error = nil;
+                variant.pipelines[static_cast<unsigned>(blend)] =
+                    [device newRenderPipelineStateWithDescriptor:desc error:&error];
+                job.error = error;
+            }
+        });
+        // Inspect results in draw order even across library and pipeline
+        // failures. Do not evict usable programs for an unsuccessful batch.
+        for (const auto& job : states) {
+            const auto& variant = job.pending->variant;
+            const auto blend = static_cast<unsigned>(draws[job.draw].raster.blend);
+            if (variant.pipelines[blend]) continue;
+            std::cerr << "draw=" << job.draw << ' ';
+            if (!variant.library) return fail("batch_compile ", job.pending->library_error);
+            return fail("batch_pipeline ", job.error);
         }
+        if (shaders.size() + programs.size() > max_variants)
+            std::erase_if(shaders, [&](const auto& item) { return !plan.required.contains(item.first); });
+        for (auto& [key, pending] : staged)
+            shaders.insert_or_assign(key, std::move(pending.variant));
+        translations += programs.size();
+        pipelines += states.size();
+        shader_hits += plan.required.size() - programs.size();
+        render_hits += draws.size() - states.size();
         std::erase_if(textures, [&](const auto& item) {
             auto it = plan.images.find(item.first);
             return it == plan.images.end() || item.second.width != it->second->width ||
