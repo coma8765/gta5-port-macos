@@ -29,21 +29,35 @@ public:
     static constexpr Word sampler_sgpr() { return 8; }
     static constexpr Word m0_sgpr() { return 20; }
     static constexpr ModulationLoad parameters() { return {16,0,2,2}; }
-    ModulationLoad color() const { return {12,0x4e0,4,rgba_at}; }
+    static constexpr Word pair_load = 0xf4241a88;
+    static constexpr Word color_offset = 0x4e0;
+    ModulationLoad color() const { return {12,color_offset,4,rgba_at}; }
     ModulationLoad phase() const { return {12,0x570,1,phase_at}; }
+
+    // The audit checks each field independently. Full graph validation
+    // supplies the instruction offsets from this particular program.
+    static void validate_scale(float value) {
+        if (!(value > 0 && std::isnormal(value)))
+            throw Error{"invalid_color_scale", parameters().offset, 0, 0, "fragment"};
+    }
+    static void validate_phase(float value, std::size_t offset) {
+        if (!std::isfinite(value))
+            throw Error{"invalid_color_phase", offset, 0, 0, "fragment"};
+    }
+    static void validate_color(std::array<float,4> rgba, std::size_t offset) {
+        for (float f : rgba)
+            if (!std::isfinite(f)) throw Error{"invalid_color_vector", offset, 0, 0, "fragment"};
+    }
 
     void validate_inputs(std::array<float,3> values, std::array<float,4> rgba,
                          std::array<float,2> max_abs_uv) const {
         for (unsigned i = 0; i < 2; ++i) {
-            if (!(values[i] > 0 && std::isnormal(values[i])))
-                throw Error{"invalid_color_scale", 2, 0, 0, "fragment"};
+            validate_scale(values[i]);
             if (!(max_abs_uv[i] >= 0 && max_abs_uv[i] <= 16))
                 throw Error{"invalid_color_uv", sample, 0, 0, "fragment"};
         }
-        if (!std::isfinite(values[2]))
-            throw Error{"invalid_color_phase", phase_at, 0, 0, "fragment"};
-        for (float f : rgba)
-            if (!std::isfinite(f)) throw Error{"invalid_color_vector", rgba_at, 0, 0, "fragment"};
+        validate_phase(values[2], phase_at);
+        validate_color(rgba, rgba_at);
         graph_detail::validate(graph, values, max_abs_uv, rgba, "color_range");
     }
 };
@@ -76,7 +90,7 @@ inline ColorProgram color_detail::decode(std::span<const Word> code, std::size_t
     expect(0xbfa00003, "unsupported_prefetch");
     expect(0xbefc0314, "invalid_color_m0");
     at = pc;
-    expect(0xf4241a88, "invalid_color_pair");
+    expect(ColorProgram::pair_load, "invalid_color_pair");
     expect(0xfa000000, "invalid_color_pair");
     std::array<Word,108> scalar{};
     scalar[106] = node(width);
@@ -86,7 +100,7 @@ inline ColorProgram color_detail::decode(std::span<const Word> code, std::size_t
         at = pc;
         const Word inst = take();
         if (inst == 0xf4280406 && !result.rgba_at) {
-            expect(0xfa0004e0, "invalid_color_load");
+            expect(0xfa000000 | ColorProgram::color_offset, "invalid_color_load");
             result.rgba_at = at;
             for (Word i = 0; i < 4; ++i) scalar[16+i] = node(channel,0,0,0,i);
             continue;

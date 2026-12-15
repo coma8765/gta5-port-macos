@@ -2,6 +2,7 @@
 #include "alpha_fixture.hpp"
 #include "batch_shaders.hpp"
 #include "procedural_fixture.hpp"
+#include "color_fixture.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -395,7 +396,7 @@ void active_profiles() {
     fail(routed_pair(2, masked, batch_shaders::alpha_composite), 2, "unsupported_input_control", [](auto&){});
 }
 
-void procedural_entries() {
+void graph_entries() {
     using fragment_resource::Profile;
     // The selected shader starts 256 bytes into a shared allocation. Leave
     // more than 512 words after it and another valid program before it.
@@ -410,11 +411,11 @@ void procedural_entries() {
     auto install = [&] {
         for (size_t i = 0; i < generated.size(); ++i) put(code, 256+4*i, generated[i]);
     };
-    auto verify = [&] {
+    auto verify = [&](Profile expected = Profile::procedural) {
         check(selected(c, 0, 1).profile == Profile::modulated);
         for (size_t index : {1,2}) {
             const auto result = selected(c, index, 1);
-            check(result.profile == Profile::procedural && result.code.address == entry);
+            check(result.profile == expected && result.code.address == entry);
             check(result.code.words == generated);
         }
     };
@@ -427,7 +428,7 @@ void procedural_entries() {
             if (e.operation) check(e.word_address == entry + 4*at);
             return;
         }
-        throw std::runtime_error("accepted invalid procedural shader");
+        throw std::runtime_error("accepted invalid graph shader");
     };
     install();
     verify();
@@ -458,6 +459,31 @@ void procedural_entries() {
     generated.insert(generated.end()-10, 0x20282880);
     install();
     fail("truncated_shader", max_procedural_words);
+
+    // The same prefetch and M0 now select a VCC pair destination. Stop
+    // exactly at END even with another valid program in the allocation.
+    generated.assign(color_fixture.begin(), color_fixture.end());
+    install();
+    verify(Profile::color);
+    put(code, 256+2*4, 0xf4241ac8); // odd pair
+    fail("unsupported_fragment_profile", 2);
+    install();
+    put(code, 256+10*4, 0xfa0004e4);
+    fail("invalid_color_load", 10);
+    install();
+    resize(256+72*4);
+    fail("truncated_shader", 72);
+
+    // Directly exercise the bounds guard. Actual registered allocations
+    // are multiples of 16, so this short prefix is not registrable.
+    resize(256+8);
+    try {
+        fragment_resource::identify({{Word(entry >> 8), Word(entry >> 40), 17}, code, false});
+    } catch (const Error& e) {
+        if (std::string_view(e.reason) != "invalid_fragment_code" || e.offset != 17) throw;
+        return;
+    }
+    throw std::runtime_error("read beyond the selected entry");
 }
 
 void masked_resources() {
@@ -550,7 +576,7 @@ int main() try {
     masked_bindings();
     bound_fragments();
     active_profiles();
-    procedural_entries();
+    graph_entries();
     masked_resources();
 } catch (const Error& e) {
     std::cerr << e.reason << " at word " << e.offset << '\n';

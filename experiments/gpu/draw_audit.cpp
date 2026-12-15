@@ -24,6 +24,7 @@ const char* profile_name(Profile profile) {
     case Profile::alpha_composite: return "alpha_composite";
     case Profile::horizontal_filter: return "horizontal_filter";
     case Profile::vertical_filter: return "vertical_filter";
+    case Profile::color: return "color";
     case Profile::procedural: return "procedural";
     default: throw Error{"unsupported_fragment_profile", 0};
     }
@@ -186,16 +187,24 @@ class Audit {
             check("selectors", [&] { primitive().selectors(); });
             check("viewport", [&] { primitive().viewport(); });
             check("dimensions", [&] { primitive().dimensions(); });
-            if (*profile == Profile::modulated || *profile == Profile::procedural) {
+            if (fragment_resource::uses_parameters(*profile)) {
                 check("parameters", [&] {
                     const auto pair = parameter_buffer(draw).load<2>(0, memory);
                     if (*profile == Profile::procedural)
                         for (auto word : pair) ProceduralProgram::validate_divisor(std::bit_cast<float>(word));
+                    if (*profile == Profile::color)
+                        for (auto word : pair) ColorProgram::validate_scale(std::bit_cast<float>(word));
                 });
                 check("phase", [&] {
                     const auto phase = phase_buffer(draw).load<1>(0x570, memory);
                     if (*profile == Profile::procedural)
                         ProceduralProgram::validate_phase(std::bit_cast<float>(phase[0]));
+                    if (*profile == Profile::color)
+                        ColorProgram::validate_phase(std::bit_cast<float>(phase[0]), 0);
+                });
+                if (*profile == Profile::color) check("color", [&] {
+                    const auto rgba = phase_buffer(draw).load<4>(ColorProgram::color_offset, memory);
+                    ColorProgram::validate_color(std::bit_cast<std::array<float,4>>(rgba), 0);
                 });
             } else if (fragment_resource::is_filter(*profile)) {
                 check("filter_step", [&] {
@@ -259,6 +268,7 @@ void print_requirements(const DrawRequirements& plan) {
         std::cout << "draw=" << i + 1 << " offset=" << draw.offset << " selectors=" << draw.selectors
                   << " viewport=" << draw.viewport << " dimensions=" << draw.dimensions;
         if (draw.parameters) std::cout << " parameters=" << *draw.parameters << " phase=" << *draw.phase;
+        if (draw.color) std::cout << " color=" << *draw.color;
         if (draw.filter_step) std::cout << " filter_step=" << *draw.filter_step;
         std::cout << " missing_window_offset=" << draw.missing_window_offset << '\n';
     }

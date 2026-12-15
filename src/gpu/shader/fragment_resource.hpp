@@ -6,6 +6,7 @@
 #include "gpu/shader/modulation.hpp"
 #include "gpu/shader/primitive.hpp"
 #include "gpu/shader/procedural.hpp"
+#include "gpu/shader/color_program.hpp"
 #include "gpu/submission.hpp"
 
 #include <bitset>
@@ -148,8 +149,12 @@ inline std::optional<Allocation> match(const Resource& r, const Binding& program
 
 enum class Profile {
     interpolated, masked, modulated, primitive, alpha_composite, horizontal_filter, vertical_filter,
-    procedural
+    procedural, color
 };
+
+inline bool uses_parameters(Profile profile) {
+    return profile == Profile::modulated || profile == Profile::procedural || profile == Profile::color;
+}
 
 inline bool is_filter(Profile profile) {
     return profile == Profile::horizontal_filter || profile == Profile::vertical_filter;
@@ -226,7 +231,21 @@ inline Profile identify(const RegisteredEntry& entry) {
     }
     if (prefetch == 0xbfa00003) {
         if (m0 == 0xbefc0310) return identify_filter(entry);
-        if (m0 == 0xbefc0314) return Profile::procedural;
+        if (m0 == 0xbefc0314) {
+            // Both shaders start with the same prefetch and M0. Only
+            // color loads the pair into VCC. The procedural decoder
+            // requires an ordinary SGPR pair and rejects other encodings.
+            const auto& r = entry.resource;
+            if (r.bytes.size() - (entry.binding.entry() - r.address) < 3 * sizeof(Word))
+                throw Error{"invalid_fragment_code", entry.binding.offset, r.address, r.bytes.size(), "resource"};
+            const Word load = entry.word(2);
+            if (load == ColorProgram::pair_load) return Profile::color;
+            if (ProceduralProgram::pair_load(load)) return Profile::procedural;
+            Error e{"unsupported_fragment_profile", 2};
+            e.at_word("fragment", std::array{prefetch, m0, load});
+            e.locate(0, 0, entry.binding.entry());
+            throw e;
+        }
     }
     const bool known = prefetch == 0xbfa00001 || prefetch == 0xbfa00002 || prefetch == 0xbfa00003;
     Error e{known ? "unsupported_fragment_profile" : "unsupported_prefetch", known ? 1u : 0u};
@@ -276,11 +295,13 @@ inline WordBuffer extract_program(const RegisteredEntry& program, Profile profil
                 p.phase().resource_sgpr != 12 || p.phase().byte_offset != 0x570))
                 throw Error{"unsupported_modulation_binding", offset};
         });
+    case Profile::color:
     case Profile::procedural: {
         const auto& r = program.resource;
         const std::size_t available = (r.bytes.size() - (entry - r.address)) / sizeof(Word);
-        return extract(std::min(available, max_procedural_words), [](auto& words) {
-            words.resize(procedural_extent(words));
+        const auto limit = profile == Profile::color ? max_color_words : max_procedural_words;
+        return extract(std::min(available, limit), [profile](auto& words) {
+            words.resize(profile == Profile::color ? color_extent(words) : procedural_extent(words));
         });
     }
     case Profile::alpha_composite:
@@ -369,8 +390,7 @@ inline DrawFragment resolve_draw_fragment(const SubmissionCapture& capture, cons
     validate_draw_inputs(draw, inputs);
     const Profile profile = identify(entry);
     const bool compatible = inputs == 1
-        ? profile == Profile::modulated || profile == Profile::procedural ||
-          profile == Profile::alpha_composite || is_filter(profile)
+        ? uses_parameters(profile) || profile == Profile::alpha_composite || is_filter(profile)
         : profile == Profile::interpolated || profile == Profile::masked;
     if (draw.require(0xa1b6) != inputs || !compatible)
         throw Error{"unsupported_input_control", draw.offset};
