@@ -1142,7 +1142,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return event;
         }
         if (sampling_restored || pending_context == &main.after_sample) {
-            if (context.pending || (sampling_restored && (call.sync_profile != 0x35fa || !pixel_order.accepts(call, true))) ||
+            if (context.pending || (sampling_restored && !pixel_order.accepts_profile(call, 0x35fa, true)) ||
                 !restored_surface.matches(engine, command_buffer, command_base,
                                           context.table, context.count, true, surface_cursor)) return event;
             indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
