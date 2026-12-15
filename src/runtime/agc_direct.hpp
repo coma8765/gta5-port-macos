@@ -71,6 +71,7 @@ struct PixelCursor {
         switch (words) {
         case 12: packet = agc_sh_direct(engine, args); break;
         case 16: packet = agc_pixel_reserve<16>(engine, args); break;
+        case 20: packet = agc_pixel_reserve<20>(engine, args); break;
         case 28: packet = agc_pixel_reserve<28>(engine, args); break;
         default: throw std::runtime_error("unsupported_agc_sh_direct");
         }

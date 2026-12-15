@@ -209,44 +209,75 @@ struct RegisterList {
     }
 };
 
-// The nested writer follows a fresh page containing only the 32
-// interpolant pairs. Neither guest return may replace the published data.
+// Hold each nested bind's active register pairs through the direct pixel
+// reservation and the guest's subsequent payload lookup.
 struct InterpolantPage {
-    uint64_t end{}, table{};
-    uint64_t cx_packet{};
-    bool sampled{};
-    std::array<uint8_t, 59 * 8> pairs{};
+    enum class Layout { fresh, sampled, post_clear };
+    struct Extent {
+        uint32_t prefix, count, descriptors, payload_words;
+    };
 
-    // On the next bind the 32 pairs follow a viewport, two state
-    // entries and nine shader pairs. The SH packet now ends the DCB.
+    static constexpr Extent extent(Layout kind) {
+        // The last 32 entries are interpolants. After clear, 164 surface
+        // entries, two state pairs and nine shader pairs precede them.
+        switch (kind) {
+        case Layout::fresh: return {0, 32, 0, 16};
+        case Layout::sampled: return {35, 59, 1, 16};
+        case Layout::post_clear: return {268, 207, 13, 20};
+        }
+        throw std::runtime_error("invalid_interpolant_layout");
+    }
+
+    uint64_t end{}, table{}, cx_packet{}, sh_table{};
+    Layout layout{};
+    std::array<uint8_t, 207 * 8> pairs{};
+    std::array<uint8_t, 18 * 8> shader_pairs{};
+
     bool publish(cpu::Engine& engine, const RegisterList& cx, uint64_t cursor, uint64_t page,
-                 bool append = false) {
+                 Layout kind = Layout::fresh, const RegisterList* sh = nullptr) {
         constexpr auto packet_size = sizeof(indirect::Packet);
-        const auto count = append ? 59u : 32u;
-        const auto prefix = append ? 35u : 0u;
-        const auto tail = append ? page - 512 : page;
-        if (end || page < 512 || page > UINT64_MAX - 4096 || cursor < packet_size ||
-            (append ? cx.packet >= cursor - packet_size : cx.packet != cursor - packet_size) ||
+        const auto [prefix, count, descriptors, words] = extent(kind);
+        const auto reserved = descriptors * 512;
+        if (end || page <= reserved || page > UINT64_MAX - 4096 || cursor < packet_size ||
+            cursor > page - reserved ||
+            (kind == Layout::fresh ? cx.packet != cursor - packet_size : cx.packet >= cursor - packet_size) ||
             cx.drawn || cx.pending || cx.count != count || cx.capacity != 512 - prefix ||
-            cx.table != page + prefix * 8 || !engine.gpu_readable(page, 4096) ||
-            engine.memory().read(cx.table, std::span(pairs).first(count * 8)) != cpu::CopyResult::ok)
-            return false;
+            cx.table != page + prefix * 8 || !engine.gpu_readable(page, 4096)) return false;
         indirect::verify_list(engine, cx.packet, indirect::cx, cx.table, count);
+        if (kind == Layout::post_clear) {
+            // The restarted SH packet immediately follows CX. Its pairs
+            // still occupy the original SH page, two pages below the top.
+            constexpr uint64_t top_offset = 5 * 4096 + 4 * 512;
+            if (!sh || sh->drawn || sh->pending || sh->count != 18 ||
+                sh->capacity < sh->count || sh->capacity > 512 ||
+                sh->packet != cx.packet + packet_size || sh->packet > cursor - packet_size ||
+                page > UINT64_MAX - top_offset ||
+                sh->table != page + top_offset - 4096 - sh->capacity * 8 ||
+                !engine.gpu_readable(sh->table, shader_pairs.size())) return false;
+            indirect::verify_list(engine, sh->packet, indirect::sh, sh->table, sh->count);
+            if (engine.memory().read(sh->table, shader_pairs) != cpu::CopyResult::ok) return false;
+            sh_table = sh->table;
+        }
+        if (engine.memory().read(cx.table, std::span(pairs).first(count * 8)) != cpu::CopyResult::ok)
+            return false;
         end = cursor;
-        table = tail;
+        table = page - reserved;
         cx_packet = cx.packet;
-        sampled = append;
+        layout = kind;
         return true;
     }
 
     bool matches(cpu::Engine& engine, const RegisterList& cx, uint64_t dcb, uint64_t base,
-                 uint64_t cursor, bool reserved) const {
+                 uint64_t cursor, bool reserved, const RegisterList* sh = nullptr) const {
         auto live = InterpolantPage{};
-        const auto bytes = reserved ? 18 * sizeof(uint32_t) : 0;
+        const auto spec = extent(layout);
+        const auto bytes = reserved ? (spec.payload_words + 2) * sizeof(uint32_t) : 0;
+        const auto offset = spec.descriptors * 512;
         return end && end <= UINT64_MAX - bytes && cursor == end + bytes &&
                valid_command_buffer(engine, dcb, base, cursor, reserved, table) &&
-               cx.packet == cx_packet &&
-               live.publish(engine, cx, end, sampled ? table + 512 : table, sampled) && live.pairs == pairs;
+               cx.packet == cx_packet && cx_packet >= base && table <= UINT64_MAX - offset &&
+               live.publish(engine, cx, end, table + offset, layout, sh) &&
+               live.pairs == pairs && live.sh_table == sh_table && live.shader_pairs == shader_pairs;
     }
 };
 }
