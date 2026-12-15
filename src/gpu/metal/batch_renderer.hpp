@@ -1,0 +1,59 @@
+#pragma once
+#include "fill_renderer.hpp"
+#include "gpu/raster.hpp"
+#include "gpu/shader/primitive.hpp"
+
+// Each opaque, nonzero ID names one RGBA8Unorm texture for the entire
+// batch. Initialize once from rows or a uniform full overwrite. The caller
+// verifies the original allocation size and ownership before assigning IDs.
+struct BatchImage {
+    ps5::gpu::Address id;
+    ps5::gpu::Word width, height, row_bytes;
+    std::span<const uint8_t> bytes;
+    ps5::gpu::Address fill = 0;
+};
+
+struct BatchDraw {
+    ps5::gpu::Address source, target;
+    std::span<const ps5::gpu::Word> vertex, fragment;
+    // Exactly the active records after first_vertex selection, packed
+    // as float4 XYUV followed by RGBA8. Metal vertex_id starts at zero.
+    std::span<const uint8_t> vertices;
+    ps5::gpu::RasterState raster;
+    ps5::gpu::PrimitiveRoute route;
+    std::array<float, 2> viewport;
+    std::array<int32_t, 2> texture_dimensions;
+    std::array<float, 3> modulation{}; // amplitude, angular frequency, phase
+};
+
+// One serial owner per renderer. Source spans are borrowed only during
+// encoding. run() waits and publishes a tightly packed CPU copy.
+class BatchRenderer {
+    struct Resources;
+    std::shared_ptr<Resources> resources;
+public:
+    BatchRenderer();
+    BatchRenderer(const BatchRenderer&) = delete;
+    BatchRenderer& operator=(const BatchRenderer&) = delete;
+#ifdef __OBJC__
+    using Completion = void (^)(uint64_t token, id<MTLTexture> texture, double gpu_seconds, NSError *error);
+    explicit BatchRenderer(id<MTLDevice> device);
+    // Tokens increase from 1 or greater per renderer. Only a zero return
+    // schedules a callback on a Metal thread, even if this renderer dies.
+    // GPU failure supplies nil texture and an error. Success supplies a
+    // read-only RGBA8Unorm texture and GPU seconds (zero if unavailable).
+    int submit(std::span<const BatchImage>, std::span<const BatchDraw>, ps5::gpu::Address final_target,
+               const FillBatch*, uint64_t token, Completion);
+    // After callback delivery AND the last texture consumer, retire on the
+    // serial owner before reusing this renderer, including on GPU failure.
+    bool retire(uint64_t token);
+#endif
+    ~BatchRenderer();
+    int run(std::span<const BatchImage> images, std::span<const BatchDraw> draws,
+            ps5::gpu::Address final_target, std::vector<uint8_t>& out,
+            const FillBatch* fills = nullptr);
+    unsigned translations() const;
+    unsigned pipelines() const;
+    unsigned allocations() const;
+    uint64_t completion_us() const;
+};

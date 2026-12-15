@@ -1,0 +1,16 @@
+# Apple-only execution layer. The portable decoder remains linkable without
+# Objective-C++, a device, a window or a CPU execution backend.
+add_library(ps5_gpu_metal STATIC
+    src/gpu/metal/fill_renderer.mm
+    src/gpu/metal/batch_renderer.mm)
+target_compile_options(ps5_gpu_metal PRIVATE -fobjc-arc)
+target_link_libraries(ps5_gpu_metal PUBLIC ps5_gpu PRIVATE
+    "-framework Metal" "-framework Foundation")
+
+if(BUILD_TESTING)
+    add_executable(gpu_platform_test tests/gpu/metal_platform.mm)
+    target_compile_options(gpu_platform_test PRIVATE -fobjc-arc)
+    target_link_libraries(gpu_platform_test PRIVATE ps5_gpu_metal)
+    add_test(NAME gpu.metal.platform COMMAND gpu_platform_test)
+    set_tests_properties(gpu.metal.platform PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+endif()
