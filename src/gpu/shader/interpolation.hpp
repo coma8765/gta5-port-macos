@@ -18,6 +18,8 @@ struct InterpolationProduct {
     std::size_t offset; // MUL
 };
 
+class MaskedProgram;
+
 // Each channel represents half_rtz(sample[component] * input). Resolve
 // register reuse and the compressed export into final RGBA order.
 class InterpolationProgram {
@@ -26,6 +28,10 @@ class InterpolationProgram {
     std::array<InterpolationInput, 2> coordinates{};
     std::array<InterpolationProduct, 4> output{};
     InterpolationProgram() = default;
+    // Masked fragments have a checked branch between the sample and color
+    // interpolations. Keep the original word offsets in both schedules.
+    static InterpolationProgram decode_color(std::span<const Word>, std::optional<Word> saved);
+    friend MaskedProgram decode_masked(std::span<const Word>);
     friend InterpolationProgram decode_interpolation(std::span<const Word>);
 public:
     Word resource_sgpr() const { return resource; }
@@ -37,7 +43,8 @@ public:
     auto rgba() const { return output; }
 };
 
-inline InterpolationProgram decode_interpolation(std::span<const Word> code) try {
+inline InterpolationProgram InterpolationProgram::decode_color(std::span<const Word> code,
+                                                                 std::optional<Word> saved) {
     if (code.size() > max_interpolation_words)
         throw Error{"interpolation_word_limit", max_interpolation_words};
 
@@ -51,13 +58,20 @@ inline InterpolationProgram decode_interpolation(std::span<const Word> code) try
         const auto pc = cursor;
         if (next(pc) != word) throw Error{reason, pc};
     };
-    expect(0xbfa00001, "unsupported_prefetch");
+    auto wait_for_sample = [&] {
+        const auto wait = next(cursor);
+        if (wait != 0xbf8c3f70 && wait != 0xbf8c0000)
+            throw Error{"missing_interpolation_wait", cursor - 1};
+    };
+    expect(saved ? 0xbfa00002 : 0xbfa00001, "unsupported_prefetch");
     const auto m0 = next(1);
     program.parameter = m0 & 255;
     if ((m0 >> 8) != 0xbefc03 || program.parameter > 105)
         throw Error{"unsupported_interpolation_m0", 1};
-    // Save EXEC in VCC. None of the allowed vector operations write VCC.
-    expect(0xbeea047e, "missing_exec_save");
+    // The straight-line variant can keep EXEC in VCC. A masked fragment
+    // needs a separate SGPR pair for EXEC because the compares write VCC.
+    const Word exec_save = saved.value_or(106);
+    expect(0xbe80047e | (exec_save << 16), "missing_exec_save");
     expect(0xbefe0a7e, "missing_wqm");
 
     enum class Kind { empty, i, j, partial, input, texel, product, pair };
@@ -77,8 +91,16 @@ inline InterpolationProgram decode_interpolation(std::span<const Word> code) try
     // RDNA 2 ISA §10.4.2. P1 writes the partial result that P2 reads
     // implicitly from VDST. Allow the sample anywhere after both UVs.
     for (unsigned n = 0; n < 13; ++n) {
+        if (saved && n == 5) {
+            wait_for_sample();
+            // decode_masked validates the ten scalar/compare words here.
+            // They do not change VGPR contents on the nonempty path.
+            cursor += 10;
+        }
         const auto pc = cursor;
         const Word inst = next(pc);
+        if (saved && (n == 4) != (inst == 0xf0800f08))
+            throw Error{"invalid_mask_sample", pc};
         if (inst == 0xf0800f08 && !program.image) { // IMAGE_SAMPLE 2D, RGBA
             const Word operands = next(pc);
             const Word src = operands & 255, dst = (operands >> 8) & 255;
@@ -90,6 +112,11 @@ inline InterpolationProgram decode_interpolation(std::span<const Word> code) try
                 (resource <= program.parameter && program.parameter < resource + 8) ||
                 (sampler <= program.parameter && program.parameter < sampler + 4))
                 throw Error{"unsupported_interpolation_binding", pc};
+            // M0 was loaded before the EXEC save. Both descriptors are
+            // still live until the sample and cannot alias the saved pair.
+            if (saved && ((*saved < resource + 8 && resource < *saved + 2) ||
+                          (*saved < sampler + 4 && sampler < *saved + 2)))
+                throw Error{"invalid_mask_sgpr", 2};
             program.resource = resource;
             program.sampler = sampler;
             program.image = pc;
@@ -128,9 +155,7 @@ inline InterpolationProgram decode_interpolation(std::span<const Word> code) try
         }
     }
     if (!program.image || finished != 0x3f) throw Error{"incomplete_interpolation", cursor};
-    const auto wait = next(cursor);
-    if (wait != 0xbf8c3f70 && wait != 0xbf8c0000)
-        throw Error{"missing_interpolation_wait", cursor - 1};
+    if (!saved) wait_for_sample();
 
     std::array<InterpolationProduct, 4> products{};
     std::array<std::array<Word, 2>, 2> packs{};
@@ -157,7 +182,7 @@ inline InterpolationProgram decode_interpolation(std::span<const Word> code) try
             dest = {Kind::pair, i - 4};
         }
     }
-    expect(0xbefe046a, "missing_exec_restore");
+    expect(0xbefe0400 | exec_save, "missing_exec_restore");
     const auto pc = cursor;
     expect(0xf8001c0f, "unsupported_interpolation_export"); // MRT0 DONE COMPR VM
     const Word channels = next(pc);
@@ -171,6 +196,10 @@ inline InterpolationProgram decode_interpolation(std::span<const Word> code) try
     expect(0xbf810000, "missing_interpolation_end");
     if (cursor != code.size()) throw Error{"interpolation_trailing_code", cursor};
     return program;
+}
+
+inline InterpolationProgram decode_interpolation(std::span<const Word> code) try {
+    return InterpolationProgram::decode_color(code, std::nullopt);
 } catch (Error& e) {
     e.at_word("fragment", code);
     throw;
