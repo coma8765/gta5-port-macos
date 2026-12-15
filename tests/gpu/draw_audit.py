@@ -169,7 +169,7 @@ def frame(*, missing=False, corrupt=False, late=None, repeat=False, bad_clear=Fa
             acquire()
         if late in ("unrelated", "unrelated_then_sample"):
             clear(0x320000)
-        if late in ("sample", "unrelated_then_sample"):
+        if late is True or late in ("sample", "unrelated_then_sample"):
             clear(first)
         if late in ("target", "bad"):
             clear(second, uniform=late != "bad")
@@ -289,3 +289,4 @@ with tempfile.TemporaryDirectory() as directory:
     assert all(r["captured"] == "true" for r in ranges)
     assert one["missing_window_offset"] == two["missing_window_offset"] == "false"
     audit(path, "missing_mask_end", requirements=True, corrupt=True)
+    audit(path, "dispatch_after_draw", requirements=True, late=True)
