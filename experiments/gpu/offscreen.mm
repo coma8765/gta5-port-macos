@@ -1,5 +1,5 @@
 #import <Metal/Metal.h>
-#include "readback.hpp"
+#include "compute_metal.hpp"
 #include <chrono>
 #include <iostream>
 
@@ -53,7 +53,7 @@ struct MetalRenderer::Resources {
 
     explicit Resources(Path path) : path(path) {}
 
-    int prepare(const PairProgram& program, bool blend, id<MTLRenderPipelineState> __strong& pipeline) {
+    int initialize() {
         if (!device) device = MTLCreateSystemDefaultDevice();
         if (!device) {
             std::cerr << "no_metal_device\n";
@@ -71,6 +71,10 @@ struct MetalRenderer::Resources {
         if (!queue) queue = [device newCommandQueue];
         if (!tex || !target || !queue) return failure("metal_resources");
 
+        return 0;
+    }
+
+    int prepare(const PairProgram& program, bool blend, id<MTLRenderPipelineState> __strong& pipeline) {
         unsigned key = 0;
         if (path == Path::translated)
             for (auto uv : program.vertex)
@@ -110,6 +114,29 @@ struct MetalRenderer::Resources {
         ++pipelines;
         return 0;
     }
+
+    MTLRenderPassDescriptor* render_pass(const Triangle& state, id<MTLTexture> destination) {
+        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        auto attachment = pass.colorAttachments[0];
+        attachment.texture = destination;
+        attachment.storeAction = MTLStoreActionStore;
+        auto channel = [&](int shift) { return ((state.clear_rgba >> shift) & 255) / 255.0; };
+        attachment.clearColor = MTLClearColorMake(channel(0), channel(8), channel(16), channel(24));
+        return pass;
+    }
+
+    void draw(id<MTLRenderCommandEncoder> encoder, id<MTLRenderPipelineState> pipeline,
+              const ShaderPair& pair, const PairProgram& program, id<MTLTexture> texture) {
+        [encoder setRenderPipelineState:pipeline];
+        if (path == Path::reference)
+            [encoder setVertexBytes:pair.vertices.data() length:sizeof(pair.vertices) atIndex:0];
+        [encoder setFragmentTexture:texture atIndex:SampleUV::texture_slot];
+        const auto& rgb = program.fragment.rgb;
+        [encoder setFragmentBytes:&rgb.gain length:sizeof(rgb.gain) atIndex:ScaleRGB::gain_buffer];
+        [encoder setFragmentBytes:&rgb.operation length:sizeof(rgb.operation)
+                          atIndex:ScaleRGB::operation_buffer];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:pair.vertices.size()];
+    }
 };
 
 unsigned MetalRenderer::translations() const { return resources->translations; }
@@ -133,6 +160,7 @@ int MetalRenderer::render(const Triangle& state, const ShaderPair& pair,
         auto& r = *resources;
         id<MTLRenderPipelineState> pipeline;
         const auto program = lower_pair(pair);
+        if (int rc = r.initialize()) return rc;
         if (int rc = r.prepare(program, state.source_over, pipeline)) return rc;
         auto start = std::chrono::steady_clock::now();
         auto event = [r.device newSharedEvent];
@@ -145,27 +173,14 @@ int MetalRenderer::render(const Triangle& state, const ShaderPair& pair,
             ++r.uploads;
         }
 
-        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        auto attachment = pass.colorAttachments[0];
-        attachment.texture = r.target;
-        attachment.storeAction = MTLStoreActionStore;
-        auto channel = [&](int shift) { return ((state.clear_rgba >> shift) & 255) / 255.0; };
-        attachment.clearColor = MTLClearColorMake(channel(0), channel(8), channel(16), channel(24));
+        auto pass = r.render_pass(state, r.target);
         for (bool draw : {false, true}) {
-            attachment.loadAction = draw ? MTLLoadActionLoad : MTLLoadActionClear;
+            pass.colorAttachments[0].loadAction = draw ? MTLLoadActionLoad : MTLLoadActionClear;
             auto buffer = [r.queue commandBuffer];
             auto encoder = [buffer renderCommandEncoderWithDescriptor:pass];
             if (!encoder) return failure("metal_encoder");
             if (draw) {
-                [encoder setRenderPipelineState:pipeline];
-                if (r.path == Path::reference)
-                    [encoder setVertexBytes:pair.vertices.data() length:sizeof(pair.vertices) atIndex:0];
-                [encoder setFragmentTexture:r.tex atIndex:SampleUV::texture_slot];
-                const auto& rgb = program.fragment.rgb;
-                [encoder setFragmentBytes:&rgb.gain length:sizeof(rgb.gain) atIndex:ScaleRGB::gain_buffer];
-                [encoder setFragmentBytes:&rgb.operation length:sizeof(rgb.operation)
-                                  atIndex:ScaleRGB::operation_buffer];
-                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:state.count];
+                r.draw(encoder, pipeline, pair, program, r.tex);
             }
             [encoder endEncoding];
             if (draw) [buffer encodeSignalEvent:event value:state.fence];
@@ -181,4 +196,20 @@ int MetalRenderer::render(const Triangle& state, const ShaderPair& pair,
             std::chrono::steady_clock::now() - start).count();
         return 0;
     }
+}
+
+int MixedEncoder::draw(MetalRenderer& renderer, id<MTLCommandBuffer> commands,
+                       const MixedDraw& work, id<MTLTexture> input, id<MTLTexture> target) {
+    auto& r = *renderer.resources;
+    r.device = commands.device;
+    const auto program = lower_pair(work.pair);
+    id<MTLRenderPipelineState> pipeline;
+    if (int rc = r.prepare(program, work.triangle.source_over, pipeline)) return rc;
+    auto pass = r.render_pass(work.triangle, target);
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    if (!encoder) return failure("mixed_render_encoder");
+    r.draw(encoder, pipeline, work.pair, program, input);
+    [encoder endEncoding];
+    return 0;
 }

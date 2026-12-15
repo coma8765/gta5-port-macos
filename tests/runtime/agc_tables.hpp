@@ -49,6 +49,51 @@ inline void test_agc_tables() {
     if (!runtime::capture_agc_tables(*engine, capture, uc, end, &shaders) ||
         shaders.size() != 1 || shaders[0].address != sh || shaders[0].bytes != shader.size())
         throw std::runtime_error("missing indirect shader range");
+    // Each post-draw restart begins immediately after the frozen range.
+    // Replaying a previous packet must reuse the same snapshot.
+    auto split = original;
+    split.commands.words.insert(split.commands.words.end(), {
+        0xc0012d00, 6, 2,
+        0xc0039f00, uint32_t(cx + 8), 1, 0x80000000, 3,
+        0xc0036300, uint32_t(sh + 16), 1, 0x80000000, 510,
+        0xc0036300, uint32_t(sh), 1, 0x80000000, 2});
+    const std::vector<uint8_t> more_context(24, 0x71), more_shader(4080, 0x72);
+    engine->write(cx + 8, more_context);
+    engine->write(sh + 16, more_shader);
+    auto complete = split;
+    if (!runtime::capture_agc_tables(*engine, complete, uc, end, &shaders) ||
+        shaders.size() != 2 || shaders[0].address != sh || shaders[0].bytes != 16 ||
+        shaders[1].address != sh + 16 || shaders[1].bytes != 4080)
+        throw std::runtime_error("missing restarted tables");
+    auto expected = split;
+    expected.resources = {{cx, context}, {cx + 8, more_context}, {sh, shader},
+                          {sh + 16, more_shader}, {uc, config}};
+    if (complete != expected || gpu::decode_submission(gpu::encode_submission(complete)) != expected)
+        throw std::runtime_error("restarted packet snapshots changed");
+    for (auto [index, value] : std::array<std::array<uint32_t, 2>, 7>{{
+             {32, uint32_t(cx + 16)}, {32, uint32_t(cx + 4)}, {35, 512},
+             {37, uint32_t(sh + 8)}, {40, 511}, {42, uint32_t(sh + 16)}, {45, 1}}}) {
+        auto bad = split;
+        bad.commands.words.at(index) = value;
+        reject(bad, uc, end);
+    }
+    // Count unique extents only. A late failure must not retain the
+    // earlier snapshots or clear the caller's shader range output.
+    auto many = original;
+    many.commands.words.clear();
+    auto append = [&](size_t index) {
+        auto& words = many.commands.words;
+        words.insert(words.end(), {0xc0036400, uint32_t(uc + index * 8), 1, 0x80000000, 1});
+    };
+    for (size_t i = 0; i < gpu::max_submission_resources; ++i) append(i);
+    append(0);
+    auto at_limit = many;
+    if (!runtime::capture_agc_tables(*engine, at_limit, uc, end, &shaders) ||
+        at_limit.resources.size() != gpu::max_submission_resources || !shaders.empty())
+        throw std::runtime_error("repeated packet charged against resource limit");
+    append(gpu::max_submission_resources);
+    reject(many, uc, end);
+
     engine->write(sh, std::array<uint8_t, 1>{0}); // Snapshots must survive guest reuse.
     original.resources = {{cx, context}, {sh, shader}, {uc, config}};
     if (capture != original || gpu::decode_submission(gpu::encode_submission(capture)) != original)

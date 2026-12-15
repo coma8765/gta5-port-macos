@@ -3,6 +3,7 @@
 #include "ps5/cpu.hpp"
 
 #include <array>
+#include <map>
 #include <utility>
 
 namespace ps5::runtime {
@@ -22,9 +23,15 @@ inline bool capture_agc_tables(cpu::Engine& engine, gpu::SubmissionCapture& capt
         !engine.gpu_readable(commands.address, bytes)) return false;
 
     // CX, SH and UC each occupy a distinct 4 KiB slot descending from top.
-    // Each finalized packet refers to a prefix of its slot, in register pairs.
+    // After a draw the guest restarts each list at the next pair. Keep
+    // packet boundaries so shader LO/HI checks cannot span two draws.
     constexpr uint64_t slot = 4096;
-    std::array<gpu::BufferRange, 3> ranges{};
+    struct Slot {
+        uint64_t used{};
+        std::map<uint64_t, uint64_t> extents;
+    };
+    std::array<Slot, 3> ranges{};
+    size_t unique{};
     for (size_t i = 0; i < words.size();) {
         const auto header = words[i];
         const size_t length = 2 + ((header >> 16) & 0x3fff);
@@ -42,20 +49,26 @@ inline bool capture_agc_tables(cpu::Engine& engine, gpu::SubmissionCapture& capt
         const auto address = uint64_t(words[start + 1]) | (uint64_t(words[start + 2]) << 32);
         const auto count = words[start + 4];
         const auto offset = (index + 1) * slot;
-        if (!count || count > slot / 8 || offset > tail_end - tail_begin ||
-            address != tail_end - offset) return false;
+        if (!count || count > slot / 8 || offset > tail_end - tail_begin) return false;
         auto& range = ranges[index];
-        if (range.bytes && range.bytes != count * 8) return false;
-        range = {address, count * 8};
+        const uint64_t size = count * 8;
+        if (const auto old = range.extents.find(address); old != range.extents.end()) {
+            if (old->second != size) return false;
+            continue;
+        }
+        if (address != tail_end - offset + range.used || size > slot - range.used ||
+            ++unique > gpu::max_submission_resources) return false;
+        range.extents.emplace(address, size);
+        range.used += size;
     }
 
     std::vector<gpu::BufferRange> tables, shaders;
     for (size_t i = 0; i < ranges.size(); ++i) {
-        const auto range = ranges[i];
-        if (!range.bytes) continue;
-        if (!engine.gpu_readable(range.address, range.bytes)) return false;
-        tables.push_back(range);
-        if (i == 1) shaders.push_back(range);
+        for (const auto& [address, size] : ranges[i].extents) {
+            if (!engine.gpu_readable(address, size)) return false;
+            tables.push_back({address, size});
+            if (i == 1) shaders.push_back({address, size});
+        }
     }
     if (tables.empty()) return false;
     gpu::validate_ranges({commands.address, bytes}, {}, {}, tables);

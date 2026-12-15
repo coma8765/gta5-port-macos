@@ -368,11 +368,195 @@ The table uses SH offsets relative to 0x2c00. Address pairs are low word first.
 | 14–19 | Compute program, four-word input and four-word output addresses |
 
 The dispatch uses four X lanes, Y and Z of one and initiator 0x41. Each lane
-XORs one input word with a literal mask and stores the result. After Metal
-completion, the CPU copies those 16 bytes into the draw's 2×2 texture upload.
+XORs one input word with a literal mask and writes the packed result to a
+private 2×2 RGBA8 texture. The next encoder in the same Metal command buffer
+samples that texture directly. Two in-flight slots retain independent textures
+and targets until FIFO retirement. Run `build/experiments/gpu/gpu_mixed_test
+--benchmark` to compare with the CPU-transfer control on the same input.
 The target is cleared before drawing. Standard output receives its 4,096 bytes
 only after successful rendering. The capture is immutable.
 
 These bindings and the XOR/store instruction are fixture conventions. Live
 captures, arbitrary RDNA programs, tiled images and presentation are outside
 this mode. Existing replay and diagnostic modes keep their original protocols.
+
+## Indexed RDNA 2 compute replay
+
+`gpu_replay CAPTURE.ps5s --rdna-compute > result.bin` returns the complete
+destination buffer view after one successful Metal dispatch. The view includes
+unchanged padding and inactive records. Errors go to stderr and publish no data.
+This offline mode accepts either PS5S origin. It never connects to a guest or
+credits a live frame.
+
+The [assembly regression](../../tests/gpu/indexed.s) uses real gfx1030
+instruction encodings. The surrounding PS5S and inputs are constructed by the
+test. CTest uses checked words. To verify those words independently and run
+the assembled bytes with LLVM 19 and an Apple GPU:
+
+```sh
+llvm-mc -triple=amdgcn -mcpu=gfx1030 -filetype=obj tests/gpu/indexed.s -o build/indexed.o
+llvm-objcopy -O binary --only-section=.text build/indexed.o build/indexed.bin
+python3 tests/gpu/rdna_replay.py build/experiments/gpu/gpu_replay build/indexed.bin
+```
+
+### Accepted state and instructions
+
+The restricted layout follows the [AMD RDNA 2 ISA](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/rdna2-shader-instruction-set-architecture.pdf),
+the [GFX10.3 register offsets](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_3_0_offset.h)
+and [field masks](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_3_0_sh_mask.h).
+The runtime records the [compute program pair](../../src/runtime/agc_shaders.hpp)
+and an [eight-word user-data write](../../src/runtime/agc_direct.hpp).
+Interpreting those eight words as two descriptors requires the supported
+program and register layout. A matching packet length alone is insufficient.
+
+| SH offset | Required state |
+| --- | --- |
+| 0x207–209 | One workgroup of 1–1024 local X threads, Y and Z equal to one. Initiator 0x41 counts groups and 0x61 counts threads. |
+| 0x20c–20d | Entry in 256-byte units. The remaining captured code range must hold at most 256 words including padding. |
+| 0x212–213 | RSRC1 zero and RSRC2 16 for v0–v3 and eight user SGPRs |
+| 0x240–247 | Source and destination buffer descriptors with 48-bit base, positive dword-aligned stride, record count and control 0x01014fac |
+
+One indexed DWORD load through s[0:3] is followed by a wait, optional literal
+moves and bitwise AND, OR or XOR operations, one indexed DWORD store through
+s[4:7] and program end. Local X in v0 remains unchanged. The host gathers
+the first dword of each source record and scatters completed results into
+a copy of the destination view. Unsupported modifiers, missing ranges,
+output aliasing with source or code, and other control flow stop replay.
+
+A live submission needs snapshots for both complete views in addition to
+the shader code and register data. Capturing program ranges alone does not
+establish buffer contents. Graphics shaders, image descriptors and tiled
+textures remain outside this compute path.
+
+## Ordered pixel replay on Metal
+
+The pixel regression runs an assembled GFX10.3 fragment shader twice, first
+with a control vertex stage and then with an assembled vertex shader. Each
+run starts by writing a scissored region of a 64×64
+RGBA8 target. The surface synchronization sequence releases those writes,
+waits on a label in the command buffer and acquires the label range followed
+by the global range. The second draw samples that target through an image
+descriptor and writes another attachment. Omitting the barrier fails with
+`missing_acquire`. Replaying a file cannot signal a guest fence or present a frame.
+
+```sh
+llvm-mc -triple=amdgcn -mcpu=gfx1030 -filetype=obj tests/gpu/pixel.s -o build/pixel.o
+llvm-objcopy -O binary --only-section=.text build/pixel.o build/pixel.bin
+llvm-mc -triple=amdgcn -mcpu=gfx1030 -filetype=obj tests/gpu/vertex.s -o build/vertex.o
+llvm-objcopy -O binary --only-section=.text build/vertex.o build/vertex.bin
+python3 tests/gpu/pixel_replay.py build/experiments/gpu/gpu_replay build/pixel.bin build/pixel build/vertex.bin
+build/experiments/gpu/gpu_replay build/pixel/pair.ps5s --rdna-pixel > build/result.rgba
+cmp build/pixel/pixel.rgba build/result.rgba
+build/experiments/gpu/gpu_replay build/pixel/rectangle.ps5s --rdna-pixel > build/rectangle.rgba
+cmp build/pixel/rectangle.rgba build/rectangle.rgba
+```
+
+The generated pair binds the vertex entry through SH 0x48–0x49 and requires
+RSRC1 and RSRC2 values of 1 and 8. SH 0x4c–0x4f describe a buffer with at
+least one record per vertex and a stride of at least 16 bytes. Each draw
+reads the current version of the first four dwords of each active record.
+An indexed load and wait supply the float32 components for POS0 and PARAM0.
+The translated moves set Z to zero and W to one. Changing the XY or UV
+bytes reuses the compiled pipeline.
+Changing an export's register routing selects a different shader variant.
+
+The test checks both binaries against LLVM output when supplied. The control
+and translated pair must produce identical bytes, including untouched pixels.
+The test also changes positions and UVs independently so a renderer that always
+uses the built-in triangle cannot pass.
+
+The raw XYUV path supports ordered `DRAW_INDEX_AUTO` with three or six vertices and
+initiator 2. The six-vertex packet `0xc0012d00, 6, 2` matches the
+[Stream 1 adapter](https://github.com/coma8765/gta5-port-macos/pull/149).
+The generated rectangle uses two adjacent triangles and checks all 4,096
+pixels after the second pass, including their shared edge. The control
+vertex shader remains limited to three vertices. Both counts use the same
+compiled guest pipeline when only vertex data and count change.
+
+The CLI accepts one generated PS5S with up to 64 triangle-list draws. The fragment
+address matches SH 8–9, and SH 10–11 select eight VGPRs and twelve user SGPRs.
+The latter hold one linear image descriptor and one normalized nearest
+clamp-to-edge sampler. The CX and UC tables bind viewport, scissor,
+blend, color attachment and topology. Prior attachment bytes survive outside
+the drawn region. The serial reference path takes an owned version at each
+binding and reads back completed graphics writes before reuse. The separate
+`--compute-draw` path keeps its intermediate texture on the GPU.
+
+A successful run verifies the shader subset and constructed bindings.
+It supplies no evidence for a live vertex program, arbitrary tiled resources,
+or a complete game frame.
+
+### Interleaved vertex attributes
+
+The six-vertex upload uses two views into the same 192 bytes. A local check
+at the validated draw identified formats 77 and 56, with no swizzle flags.
+LLVM 19 confirms the GFX10.3 format names. The [test shader](../../tests/gpu/attribute.s)
+uses the float4 as clip position and passes two normalized channels to the
+pixel stage. Those choices belong to the regression. The guest shader's
+interpretation of the channels remains unverified.
+
+| Offset in each 32-byte record | Bound format | Bytes fetched |
+| --- | --- | --- |
+| 0 | 32_32_32_32_FLOAT | 16 |
+| 16 | 8_8_8_8_UNORM | 4 |
+| 20 | Padding | 0 |
+
+The generated typed replay also accepts `0xc0012d00, 24, 2`, matching the
+[streamed draw](https://github.com/coma8765/gta5-port-macos/pull/166).
+Both descriptors must advertise [76,800 records](https://github.com/coma8765/gta5-port-macos/pull/162)
+from a 300 × 8 KiB allocation. Replay checks the first 24 complete strides
+(768 bytes) and reads 480 bytes of attributes. The generated `streamed.ps5s`
+draws four quadrants and checks that changing UVs on the last six vertices
+affects only the last quadrant. The fixture uses the same two formats as the
+first upload. The guest shader's use of these fields remains unverified.
+
+For offline inspection, supply the address of a standalone 32-byte descriptor
+snapshot in a PS5S file. The diagnostic checks both views and writes six
+packed records, preserving the float bits and the original channel bytes.
+It accepts decimal or hexadecimal addresses and performs no draw.
+
+```sh
+build/experiments/gpu/gpu_replay "$capture" --vertex-attributes "$address" > build/attributes.bin
+```
+
+The generated replay instead binds both descriptors directly through SH
+0x4c–0x53 with RSRC1 and RSRC2 set to 2 and 16. After assembling the pixel
+and vertex controls above, verify the two typed fetches independently.
+
+```sh
+llvm-mc -triple=amdgcn -mcpu=gfx1030 -filetype=obj tests/gpu/attribute.s -o build/attribute.o
+llvm-objcopy -O binary --only-section=.text build/attribute.o build/attribute.bin
+python3 tests/gpu/pixel_replay.py build/experiments/gpu/gpu_replay build/pixel.bin build/pixel build/vertex.bin build/attribute.bin
+build/experiments/gpu/gpu_replay build/pixel/attributes.ps5s --rdna-pixel > build/typed.rgba
+cmp build/pixel/rectangle.rgba build/typed.rgba
+```
+
+### Interpolated fragment probe
+
+`gpu_interpolation_metal` accepts one little-endian GFX10.3 fragment entry
+from its first instruction through `s_endpgm`. A registered code allocation
+can include other data beyond that boundary. Resolve the entry from its
+verified LO/HI pair and decode instructions through the terminator before
+supplying a file. Keep local shader binaries out of source control.
+
+The probe expects perspective color in ATTR0, UV in ATTR1.xy, the image in
+s[0:7], the sampler in s[8:11] and the parameter base in s12. It supplies
+controlled vertices and a 4×4 RGBA8 texture. Metal samples with normalized
+nearest coordinates, multiplies by the interpolated color and applies the
+compressed export's round-toward-zero conversion. The host checks all four
+channels of all 256 pixels against a separate numeric reference.
+
+```sh
+cmake --build build --target gpu_interpolation_metal --parallel 6
+llvm-mc -triple=amdgcn -mcpu=gfx1030 -filetype=obj tests/gpu/interpolation.s -o build/interpolation.o
+llvm-objcopy -O binary --only-section=.text build/interpolation.o build/interpolation.bin
+run=$(mktemp -d)
+probe=build/experiments/gpu/gpu_interpolation_metal
+"$probe" build/interpolation.bin "$run/control.rgba"
+"$probe" "$FRAGMENT_ENTRY" "$run/fragment.rgba"
+cmp "$run/control.rgba" "$run/fragment.rgba"
+```
+
+The optional output path must be new. Successful comparison establishes
+fragment behavior for these inputs. It gives no evidence of driver submission,
+the original draw's vertex processing, texture contents or presentation.
