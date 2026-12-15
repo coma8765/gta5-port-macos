@@ -1,12 +1,28 @@
 #pragma once
 
 #include "gpu/tiled.hpp"
+#include "runtime/bounded.hpp"
 #include "macos/runtime_channel.hpp"
 
 namespace ps5::macos {
 inline services::Pad::Source runtime_pad(const std::shared_ptr<RuntimeChannel>& channel) {
     if (!channel) return {};
     return pad_source(std::shared_ptr<PadChannel>(channel, &channel->pad));
+}
+
+// Both workers install the same input source and submission boundary.
+// Admission must already be available. Never suspend the runtime here.
+inline void bind_runtime(runtime::Limits& limits, const std::shared_ptr<RuntimeChannel>& channel,
+                         gpu::Origin expected) {
+    limits.pad_input = runtime_pad(channel);
+    limits.observe_submission = [channel, expected](const auto& capture, auto addresses) noexcept {
+        try {
+            if (capture.origin == expected && channel->publish(capture, addresses)) return;
+        } catch (...) {
+            // Keep host errors visible even when the runtime isolates observers.
+        }
+        channel->cancel();
+    };
 }
 
 // This identifies a requested surface only. The consumer must independently

@@ -182,13 +182,16 @@ int main(int argc, char** argv) {
     const auto mode = option->mode;
     bool execute = !preparation_only(mode);
     if (capture && !execute) return 2;
-    ps5::services::Pad::Source input;
+    ps5::runtime::Limits limits;
     std::shared_ptr<ps5::macos::RuntimeChannel> channel;
     if (pad || runtime) {
         if (mode != LiveMode::launch) return 2;
-        if (runtime) channel = ps5::macos::map_runtime(STDIN_FILENO, false);
-        input = runtime ? ps5::macos::runtime_pad(channel) : ps5::macos::pad_source(STDIN_FILENO);
-        if (!input) return 2;
+        if (runtime) {
+            channel = ps5::macos::map_runtime(STDIN_FILENO, false);
+            if (!channel) return 2;
+            ps5::macos::bind_runtime(limits, channel, ps5::gpu::Origin::live);
+        } else limits.pad_input = ps5::macos::pad_source(STDIN_FILENO);
+        if (!limits.pad_input) return 2;
     }
     std::signal(SIGINT, interrupt);
     if (execute && (!qualify(pad || runtime) || interrupted)) {
@@ -216,14 +219,9 @@ int main(int argc, char** argv) {
         (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
         user_initiated = qos_class_self() == QOS_CLASS_USER_INITIATED;
     }
-    ps5::runtime::Limits limits{budget, 5s, cancel.get_token(), false, input};
-    if (channel) {
-        limits.observe_submission = [channel](const auto& capture, auto addresses) {
-            // Bounded launch stops at its first submission. Never wait for a drawable.
-            if (capture.origin != ps5::gpu::Origin::live || !channel->publish(capture, addresses))
-                channel->cancel();
-        };
-    }
+    limits.max_dispatches = budget;
+    limits.timeout = 5s;
+    limits.cancel = cancel.get_token();
     auto report = ps5::runtime::live(argv[1], mode, limits);
     const char* file_status = "none";
     if (capture && report.result.submission) {

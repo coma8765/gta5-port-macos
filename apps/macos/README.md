@@ -42,3 +42,41 @@ frame timing measurements. Exit 77 means display or device coverage is
 missing. A passing report identifies `source` as `generated` and `executed`
 as false. Verifying input in an original application requires a separate live
 run.
+
+## Runtime viewport
+
+**Automatic → Launch** uses a fresh shared mapping for each worker. Click
+the viewport for keyboard or controller focus. Pause and Resume suspend
+and resume the worker. Wall-clock limits still apply. Stop or close the
+window to cancel. Launch again after the worker exits to start fresh.
+
+The worker publishes frozen PS5S submissions with registered video
+addresses. Two slots bound outstanding work. The renderer must produce
+the surface selected by the validated flip on the viewport's Metal device.
+A slot stays occupied until GPU completion, a successful drawable copy,
+a positive presentation timestamp and executor retirement. Cancellation
+abandons unacknowledged textures. The caption reports presentation FPS,
+p95 drawable intervals, host decode and encode time, GPU execution time
+and outstanding queue depth at presentation.
+
+The bounded runtime still stops at its first verified submission boundary.
+An unsupported command, absent registration or mismatched final target
+cannot earn display credit. No generated content replaces missing guest frames.
+
+### Generated verification
+
+In a Release build with testing enabled, run on an unlocked desktop.
+
+```sh
+cmake --build build --target runtime_desktop
+```
+
+This uses a separate generated worker with the launcher's runner, input
+mapping, submission queue, executor and viewport. The small panel leaves
+the user's app active. The first session pauses, resumes and cancels with
+a key held. The second starts neutral, moves via keyboard and presses a
+button via a software GameController profile. Disconnecting the profile
+releases the button. Success requires 120 consecutive presentations,
+a peak of two in flight and release of both sessions. The test never
+opens a guest image or reads pixels back to the CPU. Headless
+`macos.runtime_fixture` uses simulated receipts and earns no display credit.
