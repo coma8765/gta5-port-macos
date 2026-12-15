@@ -9,7 +9,7 @@
 
 namespace ps5::runtime {
 // An initial static draw, two streamed draws and three static reuses,
-// then a noncontiguous slice of the original stream.
+// then eleven stream slices followed by a return to the static geometry.
 // PS5S v1 cannot describe successive versions of a reused slot. Reject the
 // whole vertex stage on ambiguity, preserving earlier diagnostic stages.
 class AgcVertices {
@@ -42,6 +42,7 @@ class AgcVertices {
         std::array<uint8_t, gpu::outer_stream_count * 32> records{};
     };
     std::vector<StreamSlice> slices{};
+    Reuse after_tiles{};
     static constexpr uint64_t outer_slot(size_t i) { return reuse_slots.back() - (i + 1) * 512; }
     static constexpr uint32_t first(size_t i) { return gpu::outer_first(static_cast<uint32_t>(i)); }
     static constexpr uint64_t outer_pair(size_t i) { return (uint64_t(first(i)) << 32) | vertex_base_offset; }
@@ -151,15 +152,22 @@ public:
     void remember_direct(cpu::Engine& engine, const services::DirectMemory& memory, uint64_t base,
                          uint64_t packet, uint64_t tail, uint64_t data, const Descriptors& staged,
                          uint64_t entry) {
-        const bool eligible = command && command == base && following_draw && reuses < reused.size();
+        // Returning to the static data requires a fresh descriptor after
+        // the complete tile sequence, never midway through a stream.
+        const bool tiled = slices.size() == gpu::outer_stream_limit;
+        const bool eligible = command && command == base && following_draw && !after_tiles.packet &&
+            (tiled || (slices.empty() && reuses < reused.size()));
         seen = true;
         command = 0;
         constexpr auto uc = capacity - 3 * 4096;
         std::array<uint8_t, 8> pair{};
         Records live{};
         Descriptors installed{};
-        const auto previous = reuses ? reused[reuses - 1] : Reuse{following_draw, following_entry};
-        if (!eligible || tail != base + reuse_slots[reuses] || data != vertices || staged != descriptors ||
+        if (!eligible) return;
+        const auto previous = tiled ? slices.back().draw : reuses ? reused[reuses - 1] :
+                              Reuse{following_draw, following_entry};
+        const auto expected_slot = tiled ? outer_slot(slices.size()) : reuse_slots[reuses];
+        if (tail != base + expected_slot || data != vertices || staged != descriptors ||
             packet < previous.packet + 12 || packet > tail - 12 || packet % 4 ||
             entry <= previous.entry || entry > base + uc + 4088 || entry % 8 ||
             !readable(engine, memory, base, data) ||
@@ -167,7 +175,8 @@ public:
             std::bit_cast<uint64_t>(pair) != vertex_base_offset ||
             engine.memory().read(tail, installed) != cpu::CopyResult::ok || installed != descriptors ||
             engine.memory().read(data, live) != cpu::CopyResult::ok || live != records) return;
-        reused[reuses++] = {packet, entry};
+        if (tiled) after_tiles = {packet, entry};
+        else reused[reuses++] = {packet, entry};
         command = base;
     }
 
@@ -177,14 +186,18 @@ public:
                 gpu::SubmissionCapture& capture, uint64_t down, uint64_t top) const try {
         const auto& words = capture.commands.words;
         const auto slice_count = slices.size();
-        const size_t draws = following_draw ? 3 + reuses + slice_count : stream_draw ? 2 : 1;
-        const auto lowest = slice_count ? outer_slot(slice_count - 1) : reuses ? reuse_slots[reuses - 1] :
+        const auto first_slice = 3 + reuses;
+        const auto past_slices = first_slice + slice_count;
+        const bool returned = after_tiles.packet != 0;
+        const size_t draws = following_draw ? past_slices + returned : stream_draw ? 2 : 1;
+        const auto lowest = returned ? outer_slot(slice_count) :
+                            slice_count ? outer_slot(slice_count - 1) : reuses ? reuse_slots[reuses - 1] :
                             following_draw ? following_slot : stream_draw ? stream_slot : slot;
         if (!command || capture.origin != gpu::Origin::live || capture.commands.address != command ||
             top != command + capacity || down < command ||
             down > command + lowest || down % 4 ||
             words.size() > (down - command) / 4 ||
-            capture.resources.size() > gpu::max_submission_resources - (draws * 2 - reuses) ||
+            capture.resources.size() > gpu::max_submission_resources - (draws * 2 - reuses - returned) ||
             (stream_draw && !stream_readable(engine, memory, stream)) ||
             !readable(engine, memory, command, vertices)) return false;
         gpu::validate_submission(capture);
@@ -195,7 +208,7 @@ public:
             snapshots.push_back({r.address, r.bytes});
             ranges.push_back({r.address, r.bytes.size()});
         }
-        const uint64_t packets[]{draw, stream_draw, following_draw};
+        const Reuse initial[]{{draw, 0}, {stream_draw, 0}, {following_draw, following_entry}};
         constexpr uint32_t counts[]{6, 24, 12};
         size_t found = 0;
         bool matched_base = false;
@@ -207,20 +220,23 @@ public:
                 for (size_t i = 0; i < p.pairs.size(); i += 2)
                     if (p.pairs[i] == vertex_base_offset) first_vertex = p.pairs[i + 1];
             }
-            const bool last_stream = found >= 3 + reuses && found < draws;
-            const auto index = last_stream ? found - (3 + reuses) : 0;
-            if (found >= 2 && found < draws && p.opcode == 0x64) {
-                const auto entry = found == 2 ? following_entry : last_stream ? slices[index].draw.entry : reused[found - 3].entry;
+            if (found == draws) {
+                if (p.opcode == 0x2d) return false;
+                continue;
+            }
+            const bool tile = found >= first_slice && found < past_slices;
+            const auto expected = found < 3 ? initial[found] : found < first_slice ? reused[found - 3] :
+                                  tile ? slices[found - first_slice].draw : after_tiles;
+            if (found >= 2 && p.opcode == 0x64) {
+                const auto entry = expected.entry;
                 const auto n = p.pairs.size();
                 matched_base = words[p.offset] == 0xc0036400 && n >= 2 &&
                     (n - 2) <= entry / 4 && p.address == entry - (n - 2) * 4 &&
-                    p.pairs[n - 2] == vertex_base_offset && p.pairs[n - 1] == (found == 2 ? 24 : last_stream ? first(index) : 0);
+                    p.pairs[n - 2] == vertex_base_offset && p.pairs[n - 1] == (found == 2 ? 24 : tile ? first(found - first_slice) : 0);
             }
             if (p.opcode != 0x2d) continue;
-            if (found == draws) return false;
-            const auto packet = found < 3 ? packets[found] : last_stream ? slices[index].draw.packet : reused[found - 3].packet;
-            const auto count = found < 3 ? counts[found] : last_stream ? gpu::outer_stream_count : counts[0];
-            if (command + p.offset * 4 != packet ||
+            const auto count = found < 3 ? counts[found] : tile ? gpu::outer_stream_count : counts[0];
+            if (command + p.offset * 4 != expected.packet ||
                 words[p.offset] != 0xc0012d00 || p.payload[0] != count ||
                 !gpu::typed_vertex_range(count, first_vertex) ||
                 p.payload[1] != 2 || (found >= 2 && !matched_base)) return false;
@@ -243,12 +259,15 @@ public:
             ranges.push_back({command + following_slot, following_descriptors.size()});
             ranges.push_back({stream + stream_records.size(), following_records.size()});
         }
-        for (size_t i = 0; i < reuses; ++i) {
+        auto static_range = [&](Reuse reuse, uint64_t offset) {
             std::array<uint8_t, 8> bytes{};
-            if (engine.memory().read(reused[i].entry, bytes) != cpu::CopyResult::ok ||
+            if (engine.memory().read(reuse.entry, bytes) != cpu::CopyResult::ok ||
                 std::bit_cast<uint64_t>(bytes) != vertex_base_offset) return false;
-            ranges.push_back({command + reuse_slots[i], descriptors.size()});
-        }
+            ranges.push_back({command + offset, descriptors.size()});
+            return true;
+        };
+        for (size_t i = 0; i < reuses; ++i)
+            if (!static_range(reused[i], reuse_slots[i])) return false;
         for (size_t i = 0; i < slice_count; ++i) {
             std::array<uint8_t, 8> bytes{};
             if (engine.memory().read(slices[i].draw.entry, bytes) != cpu::CopyResult::ok ||
@@ -256,6 +275,7 @@ public:
             ranges.push_back({command + outer_slot(i), stream_descriptors.size()});
             ranges.push_back({stream + first(i) * 32, slices[i].records.size()});
         }
+        if (returned && !static_range(after_tiles, outer_slot(slice_count))) return false;
         auto extent = [](const gpu::WordBuffer& b) -> gpu::BufferRange {
             return {b.address, b.words.size() * 4};
         };
@@ -277,6 +297,7 @@ public:
         for (size_t i = 0; i < slice_count; ++i)
             if (!stage(command + outer_slot(i), stream_descriptors) ||
                 !stage(stream + first(i) * 32, slices[i].records)) return false;
+        if (returned && !stage(command + outer_slot(slice_count), descriptors)) return false;
         capture.resources.reserve(ranges.size());
         for (auto& r : pending) capture.resources.push_back(std::move(r));
         return true;

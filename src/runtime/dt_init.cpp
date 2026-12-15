@@ -798,7 +798,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     lookup != main.launch_calls.end() ||
                     (direct_writer_sp ? direct_writer_sp + 32 : copy->rsp) != event.exit.state.rsp ||
                     !valid_command_buffer(engine, command_buffer, command_base, primitive_destination + 56, true) ||
-                    (nested_target == &main.sampled_surface &&
+                    ((nested_target == &main.sampled_surface || nested_target == &main.post_clear_surface) &&
                      !prior_primitive.matches(engine, previous_primitive + 8)) ||
                     !valid_primitive_copy(engine, event.exit.state, main.topology_bias, main.nested_surface.storage,
                                           command_buffer, previous_primitive, primitive_destination, following_primitive,
@@ -2345,6 +2345,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (direct_tail.outer) {
                 if (target_site != main.outer_sync.end() || main.outer_sync.empty()) return event;
                 pixel_cursor = {vertex_cursor + 12, command_base + direct_tail.destination_slot()};
+                if (final_tile(tile) && !prior_primitive.pin(engine, previous_primitive + 8)) return event;
                 draw_sync = {vertex_cursor, vertex_entry, pixel_cursor.table, tile};
                 target_site = main.outer_sync.begin();
             } else if (direct_tail.nested) {

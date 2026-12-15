@@ -168,7 +168,8 @@ inline bool valid_target_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb
     if (selector == 0x1d) {
         // Both the topology call and the SH writer retain the same update
         // frame. The selector helper has already returned at this point.
-        if ((caller != DirectReturn::topology && caller != DirectReturn::views) ||
+        if ((caller != DirectReturn::topology && caller != DirectReturn::views &&
+             caller != DirectReturn::config && caller != DirectReturn::draw) ||
             !valid_post_clear_selection(engine, bias, surface) || sp > UINT64_MAX - 0x2e8)
             return false;
         std::array<uint8_t, 48> outer{};
