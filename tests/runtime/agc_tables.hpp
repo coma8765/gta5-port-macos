@@ -159,6 +159,94 @@ inline void test_agc_tables() {
     auto late_error = relocated;
     late_error.commands.words.push_back(0xc0039f00);
     reject(late_error, next, end);
+    // The interpolant packet cannot fit in the last 27 pairs of the
+    // surface page. Its new page follows a fourth descriptor allocation.
+    constexpr auto page = end - 0x5800;
+    static_assert(page + 4096 + 512 == next);
+    auto mapped = relocated;
+    auto cx_packet = [](gpu::SubmissionCapture& input, uint64_t address, uint32_t count) {
+        auto& data = input.commands.words;
+        const auto offset = data.size();
+        data.insert(data.end(), {0xc0039f00, uint32_t(address), uint32_t(address >> 32), 0x80000000, count});
+        return offset;
+    };
+    const auto body = cx_packet(mapped, next + 18 * 8, 440);
+    const auto closing = cx_packet(mapped, next + 458 * 8, 27);
+    const auto fresh = cx_packet(mapped, page, 32);
+    const std::vector<uint8_t> prior(440 * 8, 0x21), closing_pairs(27 * 8, 0x22);
+    const std::vector<uint8_t> initial(32 * 8, 0x23), state(3 * 8, 0x24), sampled(62 * 8, 0x25);
+    engine->write(next + 18 * 8, prior);
+    engine->write(next + 458 * 8, closing_pairs);
+    engine->write(page, initial);
+    engine->write(page + initial.size(), state);
+    engine->write(page + 35 * 8, sampled);
+    auto published = mapped;
+    auto expected_pages = relocated_expected.resources;
+    expected_pages.push_back({next + 18 * 8, prior});
+    expected_pages.push_back({next + 458 * 8, closing_pairs});
+    expected_pages.push_back({page, initial});
+    if (!runtime::capture_agc_tables(*engine, published, page, end, &shaders) ||
+        published.resources != expected_pages || shaders.size() != 1 || shaders.front().address != sh ||
+        gpu::decode_submission(gpu::encode_submission(published)) != published)
+        throw std::runtime_error("missing interpolant page");
+    reject(mapped, page + 4, end);
+    for (auto [at, value] : std::array<std::pair<size_t, uint32_t>, 9>{{
+             {closing + 4, 26}, {closing + 4, 28}, {fresh + 4, 31},
+             {fresh + 1, uint32_t(page + 8)}, {fresh + 1, uint32_t(page - 512)},
+             {fresh + 1, uint32_t(page + 4096)}, {fresh + 2, 0},
+             {fresh, 0xc0036300}, {fresh, 0xc0036400}}}) {
+        auto bad = mapped;
+        bad.commands.words.at(at) = value;
+        reject(bad, page - 512, end);
+    }
+    auto fragmented = mapped;
+    fragmented.commands.words[closing + 4] = 26;
+    fragmented.commands.words.insert(fragmented.commands.words.begin() + fresh,
+        {0xc0039f00, uint32_t(next + 484 * 8), 1, 0x80000000, 1});
+    reject(fragmented, page, end);
+    auto wrong_split = mapped;
+    auto& wrong_words = wrong_split.commands.words;
+    ++wrong_words[body + 4];
+    wrong_words[closing + 1] += 8;
+    --wrong_words[closing + 4];
+    reject(wrong_split, page, end); // Same 485 pairs, different final packet.
+    auto premature = relocated;
+    cx_packet(premature, page, 32);
+    reject(premature, page, end);
+    // Three state pairs join the first packet before the sampled pass.
+    // An older packet from either frozen page can be referenced again.
+    auto resumed = mapped;
+    resumed.commands.words[fresh + 4] = 35;
+    cx_packet(resumed, page + 35 * 8, 62);
+    cx_packet(resumed, cx, 412);
+    cx_packet(resumed, next + 458 * 8, 27);
+    cx_packet(resumed, page, 35);
+    auto replayed = resumed;
+    expected_pages.back().bytes.insert(expected_pages.back().bytes.end(), state.begin(), state.end());
+    expected_pages.push_back({page + 35 * 8, sampled});
+    if (!runtime::capture_agc_tables(*engine, replayed, page - 13 * 512, end) ||
+        replayed.resources != expected_pages || gpu::decode_submission(gpu::encode_submission(replayed)) != replayed)
+        throw std::runtime_error("post-relocation packet boundaries changed");
+    for (auto address : {cx + 506 * 8, next + 485 * 8, next + 458 * 8, page, page + 96 * 8,
+                         page + 98 * 8, page - 512}) {
+        auto bad = resumed;
+        cx_packet(bad, address, 1);
+        reject(bad, page - 512, end);
+    }
+    auto overflow = resumed;
+    cx_packet(overflow, page + 97 * 8, 416);
+    reject(overflow, page, end);
+    overflow.commands.words.back() = 415;
+    auto filled = overflow;
+    if (!runtime::capture_agc_tables(*engine, filled, page, end) ||
+        filled.resources.back().address != page + 97 * 8 || filled.resources.back().bytes.size() != 415 * 8)
+        throw std::runtime_error("final interpolant page pair rejected");
+    cx_packet(overflow, page + 4096, 1);
+    reject(overflow, page, end);
+    engine->write(page + 97 * 8 - 1, std::array<uint8_t, 1>{0});
+    if (replayed.resources != expected_pages)
+        throw std::runtime_error("interpolant page was borrowed");
+
     engine->write(next, std::array<uint8_t, 1>{0});
     if (snapshot != relocated_expected) throw std::runtime_error("relocated page was borrowed");
     // Count unique extents only. A late failure must not retain the
