@@ -1,13 +1,11 @@
 #import <Metal/Metal.h>
 #include "gpu/shader/interpolation_msl.hpp"
-#include "gpu/shader/fragment_resource.hpp"
+#include "probe_input.hpp"
 
-#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
-#include <string_view>
 
 using namespace ps5::gpu;
 
@@ -128,11 +126,8 @@ vertex Interpolated cover(uint id [[vertex_id]]) {
 }
 
 int main(int argc, char** argv) try {
-    const bool submission = argc >= 2 && std::string_view(argv[1]) == "--submission";
-    if (submission ? (argc < 4 || argc > 5) : argc > 3)
-        return fail("expected [fragment.bin [out.rgba]] or "
-                    "--submission capture.ps5s DRAW_INDEX [out.rgba] (zero-based)");
-    const char* output = argc == (submission ? 5 : 3) ? argv[argc - 1] : nullptr;
+    ProbeInput probe;
+    if (auto error = probe.read(argc, argv, resolve_interpolated_fragment)) return fail(error);
     // GFX10.3 straight-line fragment assembled from tests/gpu/interpolation.s.
     constexpr Word generated[]{
         0xbfa00001, 0xbefc030c, 0xbeea047e, 0xbefe0a7e, 0xc8200400,
@@ -144,25 +139,8 @@ int main(int argc, char** argv) try {
     };
     std::span<const Word> code = generated;
     std::array<Word, max_interpolation_words + 1> storage{};
-    WordBuffer selected;
-    std::size_t draw_index{};
-    if (submission) {
-        const std::string_view token(argv[3]);
-        const auto end = token.data() + token.size();
-        const auto parsed = std::from_chars(token.data(), end, draw_index);
-        if (parsed.ec != std::errc{} || parsed.ptr != end || (token.size() > 1 && token[0] == '0'))
-            return fail("invalid draw index");
-
-        std::ifstream file(argv[2], std::ios::binary);
-        if (!file) return fail("submission unavailable");
-        std::vector<uint8_t> bytes(max_submission_bytes + 1);
-        file.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
-        if (file.bad() || !file.eof()) return fail("submission read failed or oversize");
-        bytes.resize(file.gcount());
-        // Only the fragment comes from the selected draw. Keep the probe's
-        // generated vertex stage, texture and numeric oracle unchanged.
-        selected = resolve_interpolated_fragment(decode_submission(bytes), draw_index);
-        code = selected.words;
+    if (probe.submission) {
+        code = probe.selected.words;
     } else if (argc >= 2) {
         std::ifstream file(argv[1], std::ios::binary);
         if (!file) return fail("fragment unavailable");
@@ -174,19 +152,7 @@ int main(int argc, char** argv) try {
         if (code.back() != 0xbf810000) return fail("expected fragment through s_endpgm");
     }
     const auto program = decode_interpolation(code);
-    if (program.resource_sgpr() != 0 || program.sampler_sgpr() != 8 || program.m0_sgpr() != 12)
-        return fail("unsupported fragment bindings");
-
-    // The binary probe checks one known interface against an independent
-    // oracle. Reject other valid programs even if some pixels coincide.
-    const auto uv = program.uv();
-    for (Word i = 0; i < uv.size(); ++i)
-        if (uv[i].attribute != 1 || uv[i].channel != i)
-            return fail("unexpected UV routing");
-    const auto rgba = program.rgba();
-    for (Word i = 0; i < rgba.size(); ++i)
-        if (rgba[i].sampled != i || rgba[i].input.attribute != 0 || rgba[i].input.channel != i)
-            return fail("unexpected RGBA routing");
+    if (auto error = check_probe_interface(program)) return fail(error);
 
     @autoreleasepool {
         auto device = MTLCreateSystemDefaultDevice();
@@ -204,15 +170,15 @@ int main(int argc, char** argv) try {
             if (int rc = render(device, decode_interpolation(routed), texels, out)) return rc;
             if (out != reference(texels, true)) return fail("incorrect interpolant or export routing");
         }
-        if (output) {
-            auto file = std::fopen(output, "wbx");
+        if (probe.output) {
+            auto file = std::fopen(probe.output, "wbx");
             if (!file) return fail("cannot create new output");
             const auto written = std::fwrite(out.data(), 1, out.size(), file);
             if (std::fclose(file) || written != out.size()) return fail("output write failed");
         }
     }
-    if (submission)
-        std::cout << "Verified fragment for draw " << draw_index
+    if (probe.submission)
+        std::cout << "Verified fragment for draw " << probe.draw_index
                   << " with synthetic vertices and texture, 16x16 RGBA8. No presentation.\n";
     return 0;
 } catch (const Error& e) {
