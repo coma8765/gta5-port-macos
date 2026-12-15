@@ -547,6 +547,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     const std::vector<PlatformCall>* prim_group{};
     size_t prim_index{};
     uint64_t prim_pair{};
+    auto mapping_split = [&] {
+        return nested_target == &main.after_static ? ListSplit::after_static : ListSplit::interpolants;
+    };
+    auto mapping_page = [&] {
+        return command_base + 4 * 1024 * 1024 - SplitLayout::for_call(mapping_split()).new_page;
+    };
     auto nested_profile = [&]() -> const NestedContext& {
         if (nested_target == &main.after_static) return main.static_context;
         if (nested_target == &main.post_clear_surface) return main.post_clear_context;
@@ -970,9 +976,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     stack_word(engine, sp + 0x1d0) != main.context_return ||
                     (bind->service != Service::cx_copy && bind->service != Service::sh_copy &&
                      bind->output != command_buffer)) return event;
-                if (nested_target == &main.direct_surface && group && rebind_site - group >= 5 &&
+                if ((nested_target == &main.direct_surface || nested_target == &main.after_static) &&
+                    group && rebind_site - group >= 5 &&
                     (context.drawn || context.count || context.capacity != 512 ||
-                     context.table != command_base + DirectTail::slot - 4096 ||
+                     context.table != mapping_page() ||
                      context.packet + sizeof(indirect::Packet) != restart_end ||
                      !valid_command_buffer(engine, command_buffer, command_base, restart_end, false,
                                            context.table))) return event;
@@ -1366,7 +1373,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         const bool restart_shader = !frame_step && call.service == Service::sh_indirect;
         if (restart_shader && !rebind.shader_restart(call, main.rebind_calls, event.exit.state, command_buffer,
                 [&](uint64_t a) { return stack_word(engine, a); })) return event;
-        const bool mapped_split = nested_target == &main.direct_surface &&
+        const bool static_mapping = nested_target == &main.after_static;
+        const bool mapped_split = (nested_target == &main.direct_surface || static_mapping) &&
             (call.service == Service::cx_indirect || call.service == Service::cx_address) &&
             rebind.accepts(12, Service::cx_copy, 32);
         if (rebind.pending() && !rebind_step && !restart_shader && !mapped_split) return event;
@@ -2723,7 +2731,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             const bool relocate = !frame_step && call.service == Service::cx_address;
             const bool split = !frame_step && (call.service == Service::cx_indirect || relocate) &&
                                surface_pass == &main.third_draw_passes.back();
-            const auto split_kind = mapped_split ? ListSplit::interpolants :
+            const auto split_kind = mapped_split ? mapping_split() :
                                     split ? ListSplit::surface : ListSplit::none;
             if (mapped_split) {
                 auto word = [&](uint64_t a) { return stack_word(engine, a); };
@@ -2732,9 +2740,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     !call.callers->matches(event.exit.state, word) || sp > UINT64_MAX - 0x1d7 ||
                     word(sp + 0x178) != sp + 0x1c8 || word(sp + 0x1d0) != main.context_return ||
                     word(sp + 0x1a8) != word(rebind.pixel_source(main.rebind_calls)) ||
-                    !main.direct_context.matches(sp + 0x110, *nested_target, command_buffer, word) ||
+                    !nested_profile().matches(sp + 0x110, *nested_target, command_buffer, word) ||
                     !valid_command_buffer(engine, command_buffer, command_base, restart_end, false,
-                        command_base + DirectTail::slot - (relocate ? 4096 : 0)))
+                        mapping_page() + (relocate ? 0 : 4096)))
                     throw std::runtime_error("invalid_interpolant_split");
                 pixel_bind.select(engine.memory(), shaders, rebind.pixel_source(main.rebind_calls));
             } else if (viewport_restart && restart) {
@@ -3318,7 +3326,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                             if (!saved->retained(engine, context.table, pixel_cursor.table, context.count)) return event;
                     }
                     const auto layout = cleared ? Layout::post_clear : sampled ? Layout::sampled : Layout::fresh;
-                    if (!interpolants.publish(engine, context, restart_end, command_base + DirectTail::slot - 4096,
+                    if (!interpolants.publish(engine, context, restart_end, mapping_page(),
                                                layout, &shader_list) ||
                         (cleared && pixel_cursor.table != interpolants.table))
                         throw std::runtime_error("invalid_interpolant_page");

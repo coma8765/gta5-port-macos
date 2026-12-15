@@ -142,24 +142,37 @@ inline uint64_t agc_uc_add(cpu::Engine& engine, const cpu::Registers& args) {
     return indirect::add(engine, args, indirect::uc);
 }
 
-enum class ListSplit { none, surface, interpolants };
+enum class ListSplit { none, surface, interpolants, after_static };
+
+// The restart closes a live CX prefix. The address patch that follows
+// must move the empty list from that same page to the next allocation.
+// Both offsets are measured down from the top of the DCB.
+struct SplitLayout {
+    uint64_t capacity, count, previous_page, new_page;
+    static constexpr SplitLayout for_call(ListSplit split) {
+        switch (split) {
+        case ListSplit::surface: return {100, 94, 0x1000, 0x4600};
+        case ListSplit::interpolants: return {54, 27, 0x4600, 0x5800};
+        // Fourteen descriptor blocks now separate the two CX pages.
+        case ListSplit::after_static: return {34, 27, 0x5800, 0x8400};
+        default: throw std::runtime_error("invalid_surface_split");
+        }
+    }
+};
 
 struct RegisterList {
     uint64_t packet{}, table{}, count{}, pending{}, capacity{512};
     bool drawn{};
 
-    // A new page follows the three original tables and the three
-    // 512-byte descriptor blocks. Only the empty split packet may move.
     uint64_t relocate_surface(cpu::Engine& engine, const cpu::Registers& args,
                               uint64_t top, uint64_t tail, uint64_t cursor,
                               ListSplit split = ListSplit::surface) {
         constexpr uint64_t page = 4096;
-        const bool mapped = split == ListSplit::interpolants;
-        const auto allocated = mapped ? 5 * page + 4 * 512 : 4 * page + 3 * 512;
-        const auto remaining = mapped ? 27u : 6u;
-        const auto previous_end = mapped ? top - (3 * page + 3 * 512) : top;
-        if (drawn || count || pending || split == ListSplit::none || capacity != remaining || top < allocated ||
-            table != previous_end - remaining * 8 || tail != top - allocated || args.rsi != tail ||
+        const auto layout = SplitLayout::for_call(split);
+        const auto remaining = layout.capacity - layout.count;
+        if (drawn || count || pending || capacity != remaining || top < layout.new_page ||
+            table != top - layout.previous_page + page - remaining * 8 ||
+            tail != top - layout.new_page || args.rsi != tail ||
             packet != args.rdi || cursor < sizeof(indirect::Packet) ||
             packet != cursor - sizeof(indirect::Packet) || tail < cursor ||
             !engine.gpu_readable(tail, page))
@@ -188,12 +201,23 @@ struct RegisterList {
             engine.memory().read(args.rdi + 16, cursor) != cpu::CopyResult::ok ||
             std::bit_cast<uint64_t>(cursor) != committed_end)
             throw std::runtime_error("changed_restart_cursor");
-        // Only these two CX callers can close a live prefix before drawing.
         const bool closing = split != ListSplit::none;
-        if (closing && (header != indirect::cx ||
-            (split == ListSplit::surface ? capacity != 100 || count != 94 :
-             split != ListSplit::interpolants || capacity != 54 || count != 27)))
-            throw std::runtime_error("invalid_surface_split");
+        if (closing) {
+            const auto layout = SplitLayout::for_call(split);
+            if (header != indirect::cx || capacity != layout.capacity || count != layout.count)
+                throw std::runtime_error("invalid_surface_split");
+            if (split == ListSplit::after_static) {
+                constexpr uint64_t size = 4 * 1024 * 1024;
+                const auto offset = size - layout.previous_page + (512 - capacity) * 8;
+                if (table <= offset || table - offset > UINT64_MAX - size)
+                    throw std::runtime_error("invalid_static_split_owner");
+                const auto base = table - offset;
+                const auto tail = base + size - layout.new_page + 4096;
+                if (packet < base || packet > committed_end || committed_end - packet < sizeof(indirect::Packet) ||
+                    !valid_command_buffer(engine, args.rdi, base, committed_end, false, tail))
+                    throw std::runtime_error("invalid_static_split_owner");
+            }
+        }
         if (drawn == closing || pending || !count || count >= capacity || capacity > 512 ||
             !table || table > UINT64_MAX - 8 * capacity || args.rsi != table + 8 * count ||
             args.rdx || !engine.gpu_readable(table, capacity * 8))
