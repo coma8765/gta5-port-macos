@@ -68,16 +68,123 @@ void draw(SubmissionCapture& capture) {
     w.insert(w.end(), {0xc0012d00, 6, 2});
 }
 
+// Stop at each dispatch boundary so a later overwrite cannot hide an
+// unwritten record. The first three commands match fixture(second). The
+// fourth and fifth change the kernel used on each existing destination.
+struct Write {
+    Address entry;
+    Address target;
+    Word records;
+    Value payload;
+};
+
+constexpr std::array writes{
+    Write{code, a, 24576, first},
+    Write{alternate, b, 128, first},
+    Write{code, a, 24576, second},
+    Write{code, b, 128, second},
+    Write{alternate, a, 24576, first},
+};
+
+SubmissionCapture draw_after(std::span<const Write> sequence, bool warm) {
+    auto c = start();
+    for (const auto& w : sequence) {
+        Value value = w.payload;
+        if (warm)
+            for (auto& lane : value) lane = ~lane;
+        dispatch(c, w.entry, w.target, w.records, value);
+    }
+    draw(c);
+    return c;
+}
+
 SubmissionCapture fixture(Value last) {
-    auto capture = start();
-    dispatch(capture, code, a, 24576, first);
-    dispatch(capture, alternate, b, 128, first);
-    dispatch(capture, code, a, 24576, last);
-    draw(capture);
+    auto sequence = writes;
+    sequence[2].payload = last;
+    auto capture = draw_after(std::span(sequence).first(3), false);
     // Later dispatches lie outside the probe. Their absence from the
     // result checks that the first draw is a real workload boundary.
     dispatch(capture, code, a, 24576, first);
     return capture;
+}
+
+// These are post-swizzle bytes, independent of FillBatch's own decoder
+// and its expected() result. Check guest addresses as well as lengths.
+constexpr Value swapped{3, 0xffffffff, 2, 0x7fc01234};
+constexpr std::array<Value, 5> expected_a{first, first, second, second, swapped};
+constexpr std::array<Value, 5> expected_b{{{}, swapped, swapped, second, second}};
+
+using Outputs = std::vector<FillEncoder::Destination>;
+void verify(const Outputs& outputs, size_t count, bool warm) {
+    check(outputs.size() == (count == 1 ? 1 : 2));
+    bool seen_a = false, seen_b = false;
+    for (const auto& output : outputs) {
+        const bool large = output.address == a;
+        check(large || output.address == b);
+        bool& seen = large ? seen_a : seen_b;
+        check(!seen);
+        seen = true;
+        const size_t records = large ? 24576 : 128;
+        check(output.buffer.length == records * sizeof(Value));
+        auto expected = (large ? expected_a : expected_b)[count - 1];
+        if (warm)
+            for (auto& lane : expected) lane = ~lane;
+        const auto* bytes = static_cast<const uint8_t*>(output.buffer.contents);
+        check(bytes != nullptr);
+        for (size_t record = 0; record < records; ++record) {
+            if (std::memcmp(bytes + record * sizeof(Value), expected.data(), sizeof(Value))) {
+                std::cerr << "prefix=" << count << " warm=" << warm
+                          << " target=" << (large ? "a" : "b") << " record=" << record << '\n';
+                throw std::runtime_error("unexpected Metal fill payload");
+            }
+        }
+    }
+    check(seen_a && seen_b == (count > 1));
+}
+
+int prefixes() {
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (!device) return 77;
+        auto queue = [device newCommandQueue];
+        check(queue != nil);
+        for (size_t count = 1; count <= writes.size(); ++count) {
+            // Each prefix gets its own cold buffers and pipelines, including
+            // the first 24,576-record fill alone on a fresh allocation.
+            FillRenderer renderer;
+            Outputs prior;
+            for (bool warm : {false, true}) {
+                const auto bytes = encode_submission(draw_after(std::span(writes).first(count), warm));
+                const FillBatch batch(decode_submission(bytes));
+                check(batch.dispatches() == count);
+                auto commands = [queue commandBuffer];
+                check(commands != nil);
+                if (warm) {
+                    // Poison every byte before reusing the cached buffers.
+                    // A partial dispatch must fail even at the last record.
+                    auto blit = [commands blitCommandEncoder];
+                    check(blit != nil);
+                    for (const auto& dst : prior)
+                        [blit fillBuffer:dst.buffer range:NSMakeRange(0, dst.buffer.length) value:0xa5];
+                    [blit endEncoding];
+                }
+                Outputs current;
+                if (int rc = FillEncoder::encode(renderer, commands, batch, current)) return rc;
+                [commands commit];
+                [commands waitUntilCompleted];
+                check(commands.status == MTLCommandBufferStatusCompleted);
+                verify(current, count, warm);
+                const unsigned distinct = count == 1 ? 1 : 2;
+                check(renderer.compilations() == distinct && renderer.allocations() == distinct);
+                if (warm) {
+                    for (size_t i = 0; i < current.size(); ++i)
+                        check(current[i].buffer == prior[i].buffer);
+                }
+                prior = std::move(current);
+            }
+        }
+        return 0;
+    }
 }
 
 void reject(SubmissionCapture capture, std::string_view expected) {
@@ -152,6 +259,7 @@ int main(int argc, char** argv) try {
         return std::cout.flush() ? 0 : 1;
     }
     if (argc != 1) return 1;
+    if (int rc = prefixes()) return rc;
     FillBatch batch(decode_submission(bytes));
     check(batch.dispatches() == 3 && batch.destinations() == 2 && batch.bytes() == 16*(24576+128));
     check(batch.expected(0) == second && batch.expected(1) == Value{3, 0xffffffff, 2, 0x7fc01234});
