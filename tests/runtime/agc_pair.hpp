@@ -254,7 +254,45 @@ inline void test_static_restart() {
         throw std::runtime_error("wrong post-draw restart bounds");
 }
 
+inline void test_static_config_owner() {
+    using namespace ps5::runtime;
+    constexpr uint64_t sp = 0x100008, owner = 0x200000, bias = 0x800000;
+    constexpr uint64_t frame = sp - 0x140, caller = bias + 0x261637, dcb = bias + 0x2d74368;
+    NestedSurface surface{sp - 16, bias + 0x261d85, bias + 0x262b4e, bias + 0x2d76134, owner};
+    NestedContext profile{sp, bias + 0x261d95, bias + 0x2d77320, 0x1f};
+    std::map<uint64_t, uint64_t> saved{
+        {surface.storage + 0xd30, profile.state},
+        {sp + 0xb8, sp + 0xe8}, {sp + 0x90, dcb},
+        {sp + 0xa0, profile.state}, {sp + 0xd4, 0x1f},
+        {sp + 0xd8, surface.storage}, {sp + 0xe8, sp + 0x118},
+        {sp + 0xf0, profile.resume}, {sp + 0x100, surface.target},
+        {sp + 0x108, surface.storage}, {sp + 0x118, sp + 0x188},
+        {sp + 0x120, surface.parent_resume}};
+    auto word = [&](uint64_t a) { return saved.at(a); };
+    saved[frame + 0x1a8] = frame + 0x1f8;
+    saved[frame + 0x200] = caller;
+    saved[frame + 0x170] = (4ull << 32) | 0x242;
+    saved[owner + 0x6d8] = surface.target;
+    auto valid = [&] { return profile.config_owner(frame, surface, caller, dcb, word); };
+    if (!valid() || profile.clear_config_owner(frame, surface, caller, dcb, word))
+        throw std::runtime_error("wrong static UC route");
+    for (auto& [at, value] : saved) {
+        ++value;
+        if (valid()) throw std::runtime_error("changed static UC frame accepted");
+        --value;
+    }
+    saved[sp + 0x120] = surface.parent_resume = bias + 0x262ac2;
+    if (valid()) throw std::runtime_error("stale static UC parent accepted");
+    saved[sp + 0x120] = surface.parent_resume = bias + 0x262b4e;
+    saved[owner + 0xd30] = saved[sp + 0xa0] = profile.state = bias + 0x2d772f0;
+    if (valid()) throw std::runtime_error("substituted static UC state accepted");
+    saved[owner + 0xd30] = saved[sp + 0xa0] = profile.state = bias + 0x2d77320;
+    if (!valid() || profile.config_owner(frame, surface, caller, UINT64_MAX, word))
+        throw std::runtime_error("invalid static UC image bounds");
+}
+
 inline void test_post_clear_context() {
+    test_static_config_owner();
     test_static_restart();
     test_clear_config();
     test_clear_pair_publication();
