@@ -93,29 +93,34 @@ void validate_draw(const BatchDraw& d, const BatchImage& target, size_t i) {
 
 // A replicated dword is invariant under tiling and row padding. No
 // inference about the layout of nonuniform guest memory is permitted.
-void validate_clear(const BatchImage& image, const FillBatch* fills) {
-    if (!fills || !image.bytes.empty() || image.width % 64 || image.row_bytes != image.width * 4)
-        throw Error{"invalid_batch_fill", 0, image.fill};
-    for (size_t i = 0; i < fills->destinations(); ++i) {
-        const auto extent = fills->extent(i);
-        if (extent.address != image.fill) continue;
-        const auto value = fills->expected(i);
-        if (extent.size < size_t(image.row_bytes) * image.height ||
-            !std::ranges::all_of(value, [&](auto component) { return component == value[0]; }))
-            throw Error{"invalid_batch_clear", i, image.fill};
-        return;
-    }
-    throw Error{"missing_batch_clear", 0, image.fill};
+void validate_clear(const BatchImage& image, const FillBatch::StepInfo& step) {
+    if (step.extent.size < size_t(image.row_bytes) * image.height ||
+        !std::ranges::all_of(step.expected, [&](auto value) { return value == step.expected[0]; }))
+        throw Error{"invalid_batch_clear", step.offset, image.fill};
 }
+
+// One group ends before a draw, or after all draws. An image can be
+// overwritten several times inside one group but only its last value
+// reaches the next render pass. Unrelated compute work needs no blit.
+struct ClearGroup {
+    size_t prior_draws, first, count;
+    struct Copy {
+        const BatchImage* image;
+        size_t step;
+    };
+    std::map<size_t, Copy> copies;
+};
 
 struct Plan {
     std::map<Address, const BatchImage*> images;
+    std::vector<ClearGroup> groups;
     std::vector<Key> keys;
     std::set<Key> required;
     Plan(std::span<const BatchImage> input, std::span<const BatchDraw> draws,
          Address final_target, const FillBatch* fills) {
         if (input.empty() || input.size() > max_images || draws.empty() || draws.size() > max_draws)
             throw Error{"invalid_batch_size", 0};
+        std::map<Address, const BatchImage*> backed;
         size_t remaining = budget;
         for (const auto& image : input) {
             if (!image.id || !image.width || !image.height || image.width > 16384 ||
@@ -126,13 +131,48 @@ struct Plan {
             const auto size = size_t(image.row_bytes) * image.height;
             if (size > remaining) throw Error{"batch_texture_limit", 0};
             remaining -= size;
-            if (image.fill) validate_clear(image, fills);
-            else if (image.bytes.size() != size) throw Error{"invalid_batch_rows", 0, image.id};
+            if (image.fill) {
+                if (!fills || !image.bytes.empty() || image.width % 64 || image.row_bytes != image.width * 4)
+                    throw Error{"invalid_batch_fill", 0, image.fill};
+                if (!backed.emplace(image.fill, &image).second)
+                    throw Error{"duplicate_batch_fill", 0, image.fill};
+            } else if (image.bytes.size() != size) throw Error{"invalid_batch_rows", 0, image.id};
         }
+
+        // Resolve every use before touching the device or any warm cache.
+        std::map<Address, size_t> initialized;
+        if (fills) {
+            for (size_t i = 0; i < fills->dispatches(); ++i) {
+                const auto step = fills->step(i);
+                if (step.prior_draws > draws.size())
+                    throw Error{"invalid_batch_fill_order", step.offset};
+                if (groups.empty() || groups.back().prior_draws != step.prior_draws)
+                    groups.push_back({step.prior_draws, i, 0, {}});
+                auto& group = groups.back();
+                ++group.count;
+                const auto it = backed.find(step.extent.address);
+                if (it == backed.end()) continue;
+                group.copies[step.slot] = {it->second, i};
+                initialized.try_emplace(it->first, step.prior_draws);
+            }
+            for (const auto& group : groups)
+                for (const auto& [slot, copy] : group.copies)
+                    validate_clear(*copy.image, fills->step(copy.step));
+        }
+        for (const auto& [address, image] : backed)
+            if (!initialized.contains(address)) throw Error{"missing_batch_clear", 0, address};
+
         bool written = false;
         for (const auto& d : draws) {
             if (d.source == d.target || !images.contains(d.source) || !images.contains(d.target))
                 throw Error{"invalid_batch_binding", keys.size()};
+            // Even an apparently full target draw starts with a load.
+            // Never sample or load bytes retained from an earlier batch.
+            for (const auto id : {d.source, d.target}) {
+                const auto address = images.at(id)->fill;
+                if (address && initialized.at(address) > keys.size())
+                    throw Error{"uninitialized_batch_image", keys.size(), address};
+            }
             validate_draw(d, *images.at(d.target), keys.size());
             written |= d.target == final_target;
             keys.push_back({d.route, {d.vertex.begin(), d.vertex.end()},
@@ -169,10 +209,18 @@ struct BatchRenderer::Resources {
         if (int rc = prepare(plan, draws)) return rc;
         commands = [queue commandBuffer];
         if (!commands) return fail("batch_commands");
+        FillEncoder encoder;
         if (batch)
-            if (int rc = clear(commands, plan, *batch)) return rc;
-        for (size_t i = 0; i < draws.size(); ++i)
+            if (int rc = encoder.prepare(fills, commands, *batch)) return rc;
+        auto group = plan.groups.begin();
+        for (size_t i = 0; i <= draws.size(); ++i) {
+            if (group != plan.groups.end() && group->prior_draws == i) {
+                if (int rc = clear(commands, encoder, *group)) return rc;
+                ++group;
+            }
+            if (i == draws.size()) break; // Include clears after the last pass.
             if (int rc = draw(commands, plan.keys[i], draws[i])) return rc;
+        }
         return 0;
     }
 
@@ -308,18 +356,18 @@ struct BatchRenderer::Resources {
         return 0;
     }
 
-    int clear(id<MTLCommandBuffer> commands, const Plan& plan, const FillBatch& batch) {
-        std::vector<FillEncoder::Destination> buffers;
-        if (int rc = FillEncoder::encode(fills, commands, batch, buffers)) return rc;
+    int clear(id<MTLCommandBuffer> commands, FillEncoder& encoder, const ClearGroup& group) {
+        if (int rc = encoder.group(group.first, group.count)) return rc;
+        if (group.copies.empty()) return 0;
         auto blit = [commands blitCommandEncoder];
         if (!blit) return fail("batch_blit");
-        for (const auto& [id, image] : plan.images) {
-            if (!image->fill) continue;
-            const auto src = std::ranges::find(buffers, image->fill, &FillEncoder::Destination::address);
-            [blit copyFromBuffer:src->buffer sourceOffset:0 sourceBytesPerRow:image->row_bytes
+        for (const auto& [slot, copy] : group.copies) {
+            const auto* image = copy.image;
+            const auto& src = encoder.destinations().at(slot);
+            [blit copyFromBuffer:src.buffer sourceOffset:0 sourceBytesPerRow:image->row_bytes
              sourceBytesPerImage:image->row_bytes*image->height
                       sourceSize:MTLSizeMake(image->width,image->height,1)
-                       toTexture:textures.at(id) destinationSlice:0 destinationLevel:0
+                       toTexture:textures.at(image->id) destinationSlice:0 destinationLevel:0
                destinationOrigin:MTLOriginMake(0,0,0)];
         }
         [blit endEncoding];

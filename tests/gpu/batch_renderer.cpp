@@ -24,18 +24,10 @@ void check(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
 }
 
-FillBatch clear(Pixel color, bool uniform = true) {
-    // The full overwrite includes padding beyond the visible image.
-    constexpr Word pc = 0x10000, records = 256;
-    const auto value = std::bit_cast<Word>(color);
+SubmissionCapture clear_program() {
+    constexpr Word pc = 0x10000;
     SubmissionCapture capture{Origin::generated, 1, 1, 0x4000};
-    capture.commands = {0x50000, {
-        0xc0001200, 0, 0xc004105c, 1, 0, 1, 0, 0,
-        0xc0037600, 0x207, 64, 1, 1, 0xc0027600, 0x20c, pc >> 8, 0,
-        0xc0027600, 0x212, 0x402c0041, 0x90,
-        0xc0087600, 0x240, clear_address, 0x100000, records, 0x4bfac,
-        value, value, value, uniform ? value : ~value,
-        0xc0031500, records, 1, 1, 0x61, 0xc0012d00, 6, 2}};
+    capture.commands = {0x50000, {0xc0001200, 0, 0xc004105c, 1, 0, 1, 0, 0}};
     Resource header{0x20000, std::vector<uint8_t>(304)};
     auto put = [&](size_t offset, auto v) {
         std::memcpy(header.bytes.data() + offset, &v, sizeof(v));
@@ -52,7 +44,7 @@ FillBatch clear(Pixel color, bool uniform = true) {
     Resource kernel{pc, std::vector<uint8_t>(240)};
     std::memcpy(kernel.bytes.data(), fill, sizeof(fill));
     capture.resources = {header, kernel};
-    return FillBatch(capture);
+    return capture;
 }
 
 auto rectangle(Pixel color) {
@@ -254,11 +246,161 @@ int modulation_clamp() {
     check(renderer.translations() == 1 && renderer.pipelines() == 1, "UVs changed the pipeline key");
     return 0;
 }
+
+// The default overwrite includes padding beyond the visible image.
+// Draw markers separate groups of dispatches to the same destinations.
+constexpr Word a = clear_address, b = a + 0x1000, c = b + 0x1000, unrelated = c + 0x1000;
+struct Schedule {
+    SubmissionCapture capture = clear_program();
+
+    void write(Word address, Pixel color, bool uniform = true, Word records = 256) {
+        const auto value = std::bit_cast<Word>(color);
+        auto& words = capture.commands.words;
+        words.insert(words.end(), {
+            0xc0037600, 0x207, 64, 1, 1, 0xc0027600, 0x20c, 0x100, 0,
+            0xc0027600, 0x212, 0x402c0041, 0x90,
+            0xc0087600, 0x240, address, 0x100000, records, 0x4bfac,
+            value, value, value, uniform ? value : ~value,
+            0xc0031500, records, 1, 1, 0x61});
+    }
+    void draw() {
+        auto& words = capture.commands.words;
+        words.insert(words.end(), {0xc0012d00, 6, 2});
+    }
+    FillBatch batch() const { return FillBatch(capture, FillScope::all); }
+};
+
+FillBatch clear(Pixel color, bool uniform = true) {
+    Schedule s;
+    s.write(clear_address, color, uniform);
+    s.draw();
+    return FillBatch(s.capture);
+}
+
+int interleaved() {
+    BatchRenderer renderer;
+    const std::array images{
+        BatchImage{1,width,height,pitch,{},a},
+        BatchImage{2,width,height,pitch,{},b},
+        BatchImage{3,width,height,pitch,{},c}};
+    const auto vertices = rectangle({255,255,255,255});
+    auto copy = [&](Address source, Address target, Word left, Word columns) {
+        RasterState region{0,0,width,height, left,0,columns,height, BlendMode::disabled, 6};
+        return BatchDraw{source,target,vertex,modulation,vertices,region,
+                         PrimitiveRoute::modulation_param1,{width,height},{width,height},{0.125f,0,0}};
+    };
+    const std::array draws{copy(1,2,8,32), copy(2,3,0,48), copy(1,3,48,8)};
+    std::vector<uint8_t> out;
+    uint64_t retained = 0;
+    for (bool warm : {false,true}) {
+        const Pixel old_a = warm ? cyan : red;
+        const Pixel new_a = warm ? red : cyan;
+        const Pixel base = warm ? Pixel{3,4,5,6} : prior;
+        const Pixel tail = warm ? Pixel{11,13,17,19} : Pixel{23,29,31,37};
+        Schedule s;
+        s.write(a, old_a);
+        s.write(b, base);
+        s.write(c, tail);
+        s.draw();
+        s.write(a, new_a);
+        s.write(unrelated, prior, false); // not a texture, still executed
+        s.draw();
+        s.draw();
+        const auto fills = s.batch();
+        if (int rc = renderer.run(images, draws, 3, out, &fills)) return rc;
+        check(out.size() == pitch * height, "wrong interleaved extent");
+        for (Word y = 0; y < height; ++y)
+            for (Word x = 0; x < width; ++x) {
+                // B must retain both A's original patch and its own borders.
+                // C must also see A's new contents and retain its own tail.
+                const auto expected = x < 8 ? base : x < 40 ? old_a :
+                                      x < 48 ? base : x < 56 ? new_a : tail;
+                check(std::equal(expected.begin(), expected.end(), out.begin() + pitch*y + x*4),
+                      "incorrect clear or lost render target contents");
+            }
+        const auto stats = renderer.stats();
+        if (!warm) retained = stats.retained_bytes;
+        check(stats.retained_bytes == retained && retained && stats.textures == 3 && stats.buffers == 4 &&
+              stats.translations == 1 && stats.compute_pipelines == 1 && stats.render_pipelines == 1 &&
+              stats.texture_hits == (warm ? 3 : 0) && stats.buffer_hits == (warm ? 4 : 0) &&
+              stats.render_hits == (warm ? 5 : 2) && stats.compute_hits == (warm ? 9 : 4),
+              "interleaved cache accounting");
+    }
+
+    Schedule end;
+    end.write(a, red);
+    end.write(b, prior);
+    end.draw();
+    end.write(c, prior); // first used by the second draw
+    end.draw();
+    end.draw();
+    end.write(c, red, false); // fully overwritten before the blit
+    end.write(c, cyan);
+    const auto trailing = end.batch();
+    if (int rc = renderer.run(images, draws, 3, out, &trailing)) return rc;
+    check(out.size() == pitch * height, "wrong trailing extent");
+    for (size_t pos = 0; pos < out.size(); pos += 4)
+        check(std::equal(cyan.begin(), cyan.end(), out.begin() + pos), "missed trailing clear");
+
+    const auto before = out;
+    const auto stats = renderer.stats();
+    auto reject = [&](const Schedule& s, std::string_view reason, auto input) {
+        const auto fills = s.batch();
+        try {
+            renderer.run(input, draws, 3, out, &fills);
+        } catch (const Error& e) {
+            check(e.reason == reason && out == before, "wrong interleaved rejection or partial output");
+            const auto after = renderer.stats();
+            check(after.texture_hits == stats.texture_hits && after.compute_hits == stats.compute_hits,
+                  "invalid schedule reached Metal preparation");
+            return;
+        }
+        throw std::runtime_error("accepted invalid interleaved schedule");
+    };
+    auto alias = images;
+    alias[2].fill = b;
+    reject(end, "duplicate_batch_fill", alias);
+    for (auto deferred : {a,b}) {
+        Schedule s;
+        s.write(deferred == a ? b : a, prior);
+        s.write(c, cyan);
+        s.draw();
+        s.write(deferred, red);
+        reject(s, "uninitialized_batch_image", images);
+    }
+    auto bad_pitch = images;
+    bad_pitch[2].row_bytes += 4;
+    reject(end, "invalid_batch_fill", bad_pitch);
+    auto missing = images;
+    missing[2].fill = unrelated;
+    reject(end, "missing_batch_clear", missing);
+    auto nonuniform = end;
+    nonuniform.write(c, red, false);
+    reject(nonuniform, "invalid_batch_clear", images);
+    Schedule hidden;
+    hidden.write(a, red, false);
+    hidden.write(b, prior);
+    hidden.write(c, cyan);
+    hidden.draw();
+    hidden.write(a, prior); // a valid last clear must not hide the invalid first one
+    reject(hidden, "invalid_batch_clear", images);
+    Schedule short_clear;
+    short_clear.write(a, red);
+    short_clear.write(b, prior);
+    short_clear.draw();
+    short_clear.write(c, cyan, true, 64);
+    reject(short_clear, "invalid_batch_clear", images);
+    end.draw();
+    end.write(unrelated, red);
+    reject(end, "invalid_batch_fill_order", images);
+    return 0;
+}
 }
 
 int main() try {
     if (int rc = topology_changes()) return rc;
     if (int rc = modulation_clamp()) return rc;
+    if (int rc = interleaved()) return rc;
     BatchRenderer renderer;
     auto fills = clear(prior);
     auto vertices = rectangle({255,255,255,255});
