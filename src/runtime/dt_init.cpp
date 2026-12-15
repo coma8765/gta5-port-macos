@@ -964,7 +964,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 next = *bind;
                 rebind_step = true;
             } else if (direct_tail.outer && stream_cursor) {
-                const auto& site = main.outer_config[config.pending != 0];
+                const auto& site = direct_tail.second && config.drawn ? main.outer_config_restart :
+                                   main.outer_config[config.pending != 0];
                 if (!update_active || site.return_pc != ret || site.rsp != event.exit.state.rsp)
                     return event;
                 next = site;
@@ -1182,6 +1183,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                            pixel_step == PixelStep::sampler)) return event;
         }
         if (direct_writer_sp) {
+            if (outer_writer && second_viewport &&
+                !direct_tail.second_owner(direct_writer_sp, [&](uint64_t a) { return stack_word(engine, a); }))
+                return event;
             const auto expected = primitive_destination ? Service::copy :
                                   direct_packet ? Service::payload : Service::sh_direct;
             if (call.service != expected || call.rsp != direct_writer_sp + (expected == Service::sh_direct ? 0 : 32) ||
@@ -1221,7 +1225,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             return event;
         if (stream_cursor && (!main.stream_views ||
             call.rsp + 64 != (direct_tail.writer ? direct_tail.writer + 0x70 : main.stream_views->rsp) ||
-            call.service != (config.pending ? Service::uc_add : Service::uc_copy))) return event;
+            call.service != (direct_tail.second && config.drawn ? Service::uc_indirect :
+                             config.pending ? Service::uc_add : Service::uc_copy))) return event;
         if (views_cursor && (!main.stream_views || call.service != Service::copy ||
             call.return_pc != main.stream_views->return_pc ||
             call.rsp != (direct_tail.writer ? direct_tail.writer + 0x70 : main.stream_views->rsp))) return event;
@@ -1346,6 +1351,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 tail_cursor = primitive_destination + 56;
                 direct_tail.writer = direct_writer_sp;
                 direct_tail.outer = outer_writer;
+                direct_tail.second = outer_writer && second_viewport;
                 if (direct_writer_sp && nested_target != &main.nested_surface) {
                     direct_tail.nested = nested_target;
                     direct_tail.selector = nested_profile().selector;
@@ -2135,7 +2141,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         case Service::draw_auto: {
             const bool streamed = streamed_vertices.has_value();
-            if (!update_active || !vertex_entry || surface_pass || streamed == staged_vertices.has_value() ||
+            if (direct_tail.second || !update_active || !vertex_entry || surface_pass || streamed == staged_vertices.has_value() ||
                 (streamed ? !installed_stream : !main.vertex_copy) ||
                 !run(draw_auto_binding, [&](const auto& args) {
                     if (!agc.initialized() || call.output != command_buffer || args.rdi != command_buffer ||
@@ -2559,6 +2565,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                          surface_pass->target, surface_pass->slot) ||
                     !valid_viewport_source<16>(engine, main.surface_template, call.rsp + 72))
                     throw std::runtime_error("invalid_surface_split_caller");
+            } else if (restart_config && direct_tail.second && stream_cursor) {
+                auto word = [&](uint64_t address) { return stack_word(engine, address); };
+                const auto dst = event.exit.state.rsi;
+                if (!config.drawn || context.drawn || !shader_list.drawn || config.pending ||
+                    !call.callers || !call.callers->matches(event.exit.state, word) ||
+                    call.output != command_buffer || !installed_stream || !streamed_vertices ||
+                    dst < 8 || word(dst - 8) != ((1104ull << 32) | 0x24a) ||
+                    restart_end != stream_cursor ||
+                    !valid_outer_config(engine, call.rsp, main.vertex_config_template, dst, false, *installed_stream,
+                                        command_buffer, command_base, stream_cursor, main.topology_bias,
+                                        main.nested_surface.storage, *streamed_vertices, direct_tail))
+                    throw std::runtime_error("invalid_stream_config_restart");
             } else if (restart_config && nested_target != &main.nested_surface) {
                 if (!nested_payload.consume(restart_end, pixel_cursor.end))
                     throw std::runtime_error("missing_nested_payload");
@@ -3006,11 +3024,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (context.pending || !outer_viewport.destination || direct_writer_sp ||
                     call.rsp > UINT64_MAX - 0x60 || nested_target != &main.nested_surface) return event;
                 viewport_pending = false;
-                if (!second_viewport) {
-                    outer_writer = true;
-                    direct_writer_sp = call.rsp + 0x60;
-                    sync_end = pixel_cursor.end;
-                }
+                outer_writer = true;
+                direct_writer_sp = call.rsp + 0x60;
+                sync_end = pixel_cursor.end;
             }
             if (target_sync && ++target_site == main.outer_sync.end()) {
                 if (call.service != Service::acquire || call.source) return event;
@@ -3032,6 +3048,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 surface_pass = next_pass;
                 next_pass = nullptr;
             }
+            if (call.service == Service::uc_indirect && direct_tail.second && stream_cursor)
+                stream_cursor = pixel_cursor.end = restart_end;
             if (call.service == Service::uc_add && stream_cursor) {
                 vertex_entry = config.table + (config.count - 1) * 8;
                 vertex_cursor = stream_cursor;

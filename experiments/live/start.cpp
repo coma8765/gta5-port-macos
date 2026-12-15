@@ -874,6 +874,14 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     site.callers->parent += 0x30;
                                     startup.main_call->outer_config[add] = site;
                                 }
+                                auto& config_restart = startup.main_call->outer_config_restart;
+                                config_restart = startup.main_call->outer_config.front();
+                                config_restart.service = Service::uc_indirect;
+                                config_restart.trap_pc = config_indirect;
+                                config_restart.return_pc = image.bias + 0x3253f;
+                                config_restart.options = image.bias + 0x23280;
+                                config_restart.output = dcb;
+                                config_restart.source = 0;
                                 const auto draw_sp = config_sp + 0x50;
                                 updates.push_back({Service::draw_auto,
                                     activate(Through::launch, 0x2252f30, "Yw0jKSqop+E#B#C"),
