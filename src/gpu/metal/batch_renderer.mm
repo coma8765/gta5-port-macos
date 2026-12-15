@@ -565,29 +565,42 @@ int BatchRenderer::run(std::span<const BatchImage> images, std::span<const Batch
     }
 }
 
+int BatchRenderer::prepare(std::span<const BatchImage> images, std::span<const BatchDraw> draws,
+                           Address final_target, const FillBatch* fills, uint64_t token,
+                           Pending& pending) {
+    if (token <= resources->last_token) return fail("invalid_batch_request");
+    if (int rc = resources->encode(images, draws, final_target, fills, pending.commands)) return rc;
+    pending.texture = resources->textures.at(final_target);
+    return 0;
+}
+
+void BatchRenderer::commit(const Pending& pending, uint64_t token, Completion completion) {
+    // Retain the complete resource set through completion. Neither the
+    // renderer nor the borrowed batch needs to survive the commit.
+    auto owner = resources;
+    auto texture = pending.texture;
+    owner->leased = owner->last_token = token;
+    [pending.commands addCompletedHandler:^(id<MTLCommandBuffer> result) {
+        const auto start = result.GPUStartTime;
+        const auto seconds = start > 0 ? result.GPUEndTime - start : 0;
+        NSError *error = nil;
+        if (result.status != MTLCommandBufferStatusCompleted)
+            error = result.error ?: [NSError errorWithDomain:@"BatchRenderer" code:1 userInfo:nil];
+        owner->completed.store(token);
+        completion(token, error ? nil : texture,
+                   std::isfinite(seconds) && seconds > 0 ? seconds : 0, error);
+    }];
+    [pending.commands commit];
+}
+
 int BatchRenderer::submit(std::span<const BatchImage> images, std::span<const BatchDraw> draws,
                           Address final_target, const FillBatch* fills, uint64_t token,
                           Completion completion) {
     @autoreleasepool {
-        // The block retains the complete resource set through completion.
-        // It never dereferences the renderer or borrowed batch afterwards.
-        auto owner = resources;
-        if (!completion || token <= owner->last_token) return fail("invalid_batch_request");
-        id<MTLCommandBuffer> commands = nil;
-        if (int rc = owner->encode(images, draws, final_target, fills, commands)) return rc;
-        auto texture = owner->textures.at(final_target);
-        owner->leased = owner->last_token = token;
-        [commands addCompletedHandler:^(id<MTLCommandBuffer> result) {
-            const auto start = result.GPUStartTime;
-            const auto seconds = start > 0 ? result.GPUEndTime - start : 0;
-            NSError *error = nil;
-            if (result.status != MTLCommandBufferStatusCompleted)
-                error = result.error ?: [NSError errorWithDomain:@"BatchRenderer" code:1 userInfo:nil];
-            owner->completed.store(token);
-            completion(token, error ? nil : texture,
-                       std::isfinite(seconds) && seconds > 0 ? seconds : 0, error);
-        }];
-        [commands commit];
+        if (!completion) return fail("invalid_batch_request");
+        Pending pending;
+        if (int rc = prepare(images, draws, final_target, fills, token, pending)) return rc;
+        commit(pending, token, completion);
         return 0;
     }
 }

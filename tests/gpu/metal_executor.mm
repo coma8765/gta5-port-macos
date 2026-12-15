@@ -2,12 +2,64 @@
 #include "observed_fixture.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <future>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
+
+// Hold the real command buffer so the test can distinguish a discarded
+// encoding from a committed buffer whose callback was merely suppressed.
+@interface RecordingQueue : NSObject {
+@public
+    id<MTLCommandQueue> queue;
+    id<MTLCommandBuffer> last;
+}
+@end
+
+@implementation RecordingQueue
+- (id<MTLCommandBuffer>)commandBuffer {
+    last = [queue commandBuffer];
+    return last;
+}
+- (id)forwardingTargetForSelector:(SEL)selector {
+    return queue;
+}
+@end
+
+// Forward every Metal operation to the real device. The first cold
+// library request after arming pauses inside compilation, even if the
+// parallel worker wins the job. A timeout avoids stranding a failed test.
+@interface PausedLibraryDevice : NSObject {
+@public
+    id<MTLDevice> device;
+    RecordingQueue* newest;
+    std::atomic<bool> armed;
+    dispatch_semaphore_t entered, resume;
+}
+@end
+
+@implementation PausedLibraryDevice
+- (id<MTLCommandQueue>)newCommandQueue {
+    newest = [RecordingQueue new];
+    newest->queue = [device newCommandQueue];
+    return (id<MTLCommandQueue>)newest;
+}
+- (id)forwardingTargetForSelector:(SEL)selector {
+    return device;
+}
+- (id<MTLLibrary>)newLibraryWithSource:(NSString*)source options:(MTLCompileOptions*)options
+                                error:(NSError**)error {
+    if (armed.exchange(false)) {
+        dispatch_semaphore_signal(entered);
+        if (dispatch_semaphore_wait(resume, dispatch_time(DISPATCH_TIME_NOW, 10*NSEC_PER_SEC)))
+            return nil;
+    }
+    return [device newLibraryWithSource:source options:options error:error];
+}
+@end
 
 namespace {
 using namespace ps5::gpu::metal;
@@ -54,6 +106,62 @@ void pixels(id<MTLTexture> texture, uint32_t expected) {
     [texture getBytes:data.data() bytesPerRow:320 * 4 fromRegion:MTLRegionMake2D(0,0,320,180)
             mipmapLevel:0];
     for (auto pixel : data) check(pixel == expected, "unexpected texture contents");
+}
+
+void stop_during_compile(id<MTLDevice> device) {
+    auto proxy = [PausedLibraryDevice new];
+    proxy->device = device;
+    proxy->entered = dispatch_semaphore_create(0);
+    proxy->resume = dispatch_semaphore_create(0);
+    Executor executor((id<MTLDevice>)proxy, 7);
+    const ObservedBatch frame(observed_fixture());
+    Delivery held, cancelled;
+    auto first = executor.submit(1, frame, held.callback());
+    pixels(held.receive(first, device), 0xff0000ff);
+    const auto committed = executor.stats();
+    auto original = proxy->newest;
+    check(original->last.status == MTLCommandBufferStatusCompleted, "missing first commit");
+
+    proxy->armed = true;
+    auto encoding = std::async(std::launch::async, [&] {
+        @autoreleasepool {
+            return executor.submit(2, frame, cancelled.callback());
+        }
+    });
+    check(!dispatch_semaphore_wait(proxy->entered, dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC)),
+          "second slot never compiled");
+
+    // The first lease remains valid while the reserved slot is discarded.
+    auto control = std::async(std::launch::async, [&] {
+        const auto snapshot = executor.stats();
+        const auto busy = executor.submit(3, frame, cancelled.callback());
+        executor.stop();
+        const auto remaining = executor.occupancy();
+        return busy.status == Admission::busy && executor.stalls() == 1 &&
+               snapshot.translations == committed.translations && remaining == 1 &&
+               executor.stopped() && executor.retire(first.ticket) && !executor.occupancy() &&
+               executor.submit(2, frame, cancelled.callback()).status == Admission::stopped;
+    });
+    const auto ready = control.wait_for(2s);
+    dispatch_semaphore_signal(proxy->resume);
+    check(ready == std::future_status::ready, "compilation blocked stop or retirement");
+    check(control.get(), "wrong pending reservation or lease state");
+    const auto rejected = encoding.get();
+    check(rejected.status == Admission::stopped && rejected.ticket == Ticket{} &&
+          executor.occupancy() == 0, "stopped reservation committed");
+
+    check(proxy->newest != original && proxy->newest->last &&
+          proxy->newest->last.status == MTLCommandBufferStatusNotEnqueued,
+          "cancelled buffer reached Metal queue");
+
+    Executor restarted(device, 8);
+    Delivery fresh;
+    auto next = restarted.submit(2, frame, fresh.callback());
+    pixels(fresh.receive(next, device), 0xff0000ff);
+    check(next.ticket.session == 8 && next.ticket.sequence == 2 &&
+          !restarted.retire(first.ticket) && restarted.retire(next.ticket), "wrong restart ticket");
+    check(cancelled.future.wait_for(0s) == std::future_status::timeout,
+          "cancelled compilation delivered a completion");
 }
 
 void exercise(id<MTLDevice> device) {
@@ -139,6 +247,7 @@ int main() try {
         auto device = MTLCreateSystemDefaultDevice();
         if (!device) return 77;
         exercise(device);
+        stop_during_compile(device);
     }
 } catch (const ps5::gpu::Error& e) {
     std::cerr << e.reason << '\n';

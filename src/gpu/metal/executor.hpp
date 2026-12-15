@@ -7,8 +7,9 @@
 
 namespace ps5::gpu::metal {
 // A session owns one renderer and its texture cache per slot. Use a fresh
-// nonzero session on restart. Public methods serialize CPU access, including
-// encoding, but never wait for a GPU or a texture consumer.
+// nonzero session on restart. Only one submission can encode at a time.
+// A concurrent submit may return busy while a reservation is outstanding.
+// Stop, completion, retirement and stats do not wait for compilation.
 class Executor {
     struct State;
     std::shared_ptr<State> state;
@@ -30,12 +31,15 @@ public:
     // or after receiving a GPU error with no texture. No further consumers
     // may access the texture after successful retirement.
     bool retire(Ticket);
-    void stop(); // Close admission, preserving committed deliveries and leases.
+    // Close admission and cancel uncommitted reservations. An encoder
+    // already in progress returns stopped after abandoning its commands.
+    // Committed deliveries and leases survive.
+    void stop();
     bool stopped() const;
     std::size_t capacity() const;
     std::size_t occupancy() const;
     std::size_t peak() const;
     std::uint64_t stalls() const;
-    CacheStats stats() const;
+    CacheStats stats() const; // Last finished encoding attempt per slot.
 };
 }
