@@ -1,12 +1,12 @@
 #pragma once
 #include "batch_renderer.hpp"
-#include "gpu/primitive_views.hpp"
-#include "gpu/shader/fragment_resource.hpp"
+#include "gpu/draw_requirements.hpp"
+#include "gpu/draw_surfaces.hpp"
 #include "gpu/surface_history.hpp"
 
 #include <string_view>
 
-// Self-contained PS5S subset of ordered fills and automatic triangle
+// Self-contained PS5S subset of ordered fills and automatic
 // draws with tracked attachment loads and samples. Never publish scratch
 // labels, update guest memory or treat the final target as a display flip.
 class ObservedBatch {
@@ -25,11 +25,19 @@ class ObservedBatch {
     std::vector<BatchDraw> draws;
     std::vector<ps5::gpu::SurfaceDependencies> versions;
 
-    template<std::size_t N>
-    static auto registers(const Event& draw, Word start) {
-        std::array<Word,N> words;
-        for (Word i = 0; i < N; ++i) words[i] = draw.require(start+i);
-        return words;
+    static BatchFragment batch_profile(ps5::gpu::fragment_resource::Profile profile) {
+        using enum ps5::gpu::fragment_resource::Profile;
+        switch (profile) {
+        case modulated: return BatchFragment::modulated;
+        case masked: return BatchFragment::masked;
+        case interpolated: return BatchFragment::interpolated;
+        case alpha_composite: return BatchFragment::alpha_composite;
+        case horizontal_filter: return BatchFragment::horizontal_filter;
+        case vertical_filter: return BatchFragment::vertical_filter;
+        case procedural: return BatchFragment::procedural;
+        case primitive: break;
+        }
+        throw ps5::gpu::Error{"unsupported_fragment_profile", 0};
     }
 
     // SurfaceHistory has already verified coverage and geometry at the
@@ -53,10 +61,25 @@ class ObservedBatch {
     static std::array<float,3> parameters(const Event& draw, Memory memory) {
         using namespace ps5::gpu;
         // The Metal translator checks the matching SBASE and SMEM offsets.
-        const auto pair = Float4Buffer(registers<4>(draw, 0x2c1c), 1).load<2>(0, memory);
-        const auto phase = Float4Buffer(registers<4>(draw, 0x2c18), 91).load<1>(0x570, memory);
+        const auto pair = parameter_buffer(draw).load<2>(0, memory);
+        const auto phase = phase_buffer(draw).load<1>(0x570, memory);
         return {std::bit_cast<float>(pair[0]), std::bit_cast<float>(pair[1]),
                 std::bit_cast<float>(phase[0])};
+    }
+
+    static float filter_step(const Event& draw, Memory memory, const ps5::gpu::WordBuffer& code) {
+        using namespace ps5::gpu;
+        constexpr auto load = FilterProgram::step();
+        const auto raw = phase_buffer(draw).load<1>(load.byte_offset, memory);
+        const float spacing = std::bit_cast<float>(raw[0]);
+        try {
+            validate_filter_spacing(spacing, load.offset);
+        } catch (Error& e) {
+            e.at_word("fragment", code.words);
+            e.locate(0, 0, code.address);
+            throw;
+        }
+        return spacing;
     }
 
     void append(const ps5::gpu::SubmissionCapture& capture, const Event& cmd, Memory memory,
@@ -65,39 +88,38 @@ class ObservedBatch {
         if (draws.size() >= 128) throw Error{"batch_draw_limit", cmd.offset};
         const Word write_mask = resolve_write_mask(cmd);
         const auto target = tiled_target(cmd);
-        std::array<std::optional<TiledSurface>,3> sampled{};
-        const auto image = registers<8>(cmd, 0x2c0c);
-        const auto sampler = registers<4>(cmd, 0x2c14);
-        if (!unbound_image(image, sampler)) sampled[0] = tiled_image(image, sampler);
+        // NUM_INTERP selects the export route. The registered shader
+        // determines which SH words are images, samplers or scalar buffers.
+        const Word count = cmd.require(0xa1b6);
+        auto fragment = resolve_draw_fragment(capture, cmd, count);
+        const auto profile = fragment.profile;
+        const auto sampled = draw_surfaces(cmd, profile);
         versions.push_back(history.draw(sampled, target, cmd.offset));
         const auto raster = resolve_raster(cmd, target.width, target.height);
         const PrimitiveViews inputs(cmd, memory);
         const auto view = inputs.checked_vertices();
         auto& owned = storage.emplace_back();
         owned.vertex = resolve_primitive_vertex(capture, cmd);
+        owned.fragment = std::move(fragment.code);
         constexpr size_t bytes = PrimitiveProgram::record_bytes;
         owned.packed.resize(cmd.count * bytes);
         for (size_t i = 0; i < cmd.count; ++i)
             std::copy_n(view.bytes.data() + i * view.stride, bytes, owned.packed.data() + i * bytes);
 
-        // SPI_PS_IN_CONTROL.NUM_INTERP and SPI_PS_INPUT_CNTL_n.
-        // Accept only the two direct, perspective-correct export routes.
-        const Word count = cmd.require(0xa1b6);
-        const Word first = cmd.require(0xa191);
-        PrimitiveRoute route;
-        std::array<float,3> modulation{};
-        if (count == 1 && first == 1) {
-            route = PrimitiveRoute::modulation_param1;
-            owned.fragment = resolve_bound_modulation(capture, cmd);
-            modulation = parameters(cmd, memory);
-        } else if (count == 2 && first == 0 && cmd.require(0xa192) == 1) {
-            route = PrimitiveRoute::interpolated;
-            owned.fragment = resolve_bound_masked(capture, cmd);
-        } else throw Error{"unsupported_interpolators", cmd.offset};
-
-        draws.push_back({bind(sampled[0]), bind(target),
-                         owned.vertex.words, owned.fragment.words, owned.packed, raster,
-                         route, inputs.viewport(), inputs.dimensions(), modulation, write_mask});
+        const auto route = count == 1 ? PrimitiveRoute::modulation_param1 : PrimitiveRoute::interpolated;
+        BatchDraw draw{bind(sampled[0]), bind(target),
+                       owned.vertex.words, owned.fragment.words, owned.packed, raster,
+                       route, inputs.viewport(), inputs.dimensions(), {}, write_mask, batch_profile(profile)};
+        // Bind an active all-zero T# to the constant zero image. Inactive
+        // slots stay empty even when their SGPRs retain older descriptors.
+        for (size_t slot = 1; slot < draw_surface_count(profile); ++slot)
+            draw.extra_sources[slot-1] = bind(sampled[slot]);
+        using enum fragment_resource::Profile;
+        if (profile == modulated || profile == procedural)
+            draw.modulation = parameters(cmd, memory);
+        if (fragment_resource::is_filter(profile))
+            draw.filter_step = filter_step(cmd, memory, owned.fragment);
+        draws.push_back(draw);
     }
 
     static bool touches(const ps5::gpu::SurfaceDependencies& previous, Address address) {
@@ -110,6 +132,9 @@ class ObservedBatch {
     static void identify(ps5::gpu::Error& e, const ps5::gpu::WordBuffer& commands,
                          size_t packet, size_t prior_draws) {
         e.draw_index = prior_draws;
+        // Keep the established adapter diagnostic for unsupported SPI routes.
+        if (std::string_view(e.reason) == "unsupported_input_control")
+            e.reason = "unsupported_interpolators";
         // Decoders report word offsets inside a shader, with the operation
         // and relocated PC. Keep those more precise diagnostics intact.
         const std::string_view stage = e.stage ? e.stage : "";
