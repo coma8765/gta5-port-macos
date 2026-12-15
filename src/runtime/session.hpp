@@ -3,6 +3,7 @@
 #include "gpu/submission.hpp"
 #include "ps5/cpu.hpp"
 #include "runtime/upload_slices.hpp"
+#include "runtime/agc_vertices.hpp"
 #include "services/read.hpp"
 #include "services/constructors.hpp"
 #include "services/game_intent.hpp"
@@ -115,6 +116,7 @@ class Session {
     services::Shader shaders;
     // Only a DCB that returned from the checked queue reset is eligible.
     uint64_t command_buffer{}, command_base{};
+    AgcVertices vertex_capture;
     services::Counter counter;
     services::SystemStatus system_status;
     services::ThreadPad thread_pad;
