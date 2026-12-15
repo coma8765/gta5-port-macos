@@ -13,8 +13,8 @@ struct DrawRange {
     bool captured; // contained in one snapshot, without validating its values
 };
 
-// Each binding indexes DrawRequirements::ranges. A masked draw consumes
-// neither modulation input, even if SH retains an earlier descriptor.
+// Each binding indexes DrawRequirements::ranges. Only modulation consumes
+// scalar inputs. Alpha uses those same SH slots for image descriptors.
 struct DrawInputs {
     std::size_t offset, selectors, viewport, dimensions;
     std::optional<std::size_t> parameters, phase;
@@ -26,25 +26,9 @@ struct DrawRequirements {
     std::vector<DrawInputs> draws;
 };
 
-inline void validate_draw_inputs(const CommandEvent& draw, Word inputs) {
-    if (!(inputs == 1 && draw.require(0xa191) == 1) &&
-        !(inputs == 2 && !draw.require(0xa191) && draw.require(0xa192) == 1))
-        throw Error{"unsupported_input_control", draw.offset};
-}
-
 inline void validate_draw_fragment(const SubmissionCapture& capture, const CommandEvent& draw, Word inputs) {
-    if (inputs == 1) {
-        auto program = decode_modulation(resolve_bound_modulation(capture, draw).words);
-        if (program.resource_sgpr() || program.sampler_sgpr() != 8 || program.m0_sgpr() != 20 ||
-            program.parameters().resource_sgpr != 16 || program.parameters().byte_offset != 0 ||
-            program.phase().resource_sgpr != 12 || program.phase().byte_offset != 0x570)
-            throw Error{"unsupported_modulation_binding", draw.offset};
-    } else if (inputs == 2) {
-        auto program = decode_masked(resolve_bound_masked(capture, draw).words);
-        auto& p = program.products();
-        if (p.resource_sgpr() || p.sampler_sgpr() != 8 || p.m0_sgpr() != 12)
-            throw Error{"unsupported_mask_binding", draw.offset};
-    } else throw Error{"unknown_profile", draw.offset};
+    if (inputs != 1 && inputs != 2) throw Error{"unknown_profile", draw.offset};
+    resolve_draw_fragment(capture, draw, inputs);
 }
 
 inline Float4Buffer modulation_buffer(const CommandEvent& draw, Word first, Word records) {
@@ -100,15 +84,14 @@ DrawRequirements collect(const SubmissionCapture& capture, OnDispatch on_dispatc
         // contents as pointers. The events and registrations share one PS5S.
         resolve_primitive_vertex(capture, *cmd);
         const Word inputs = cmd->require(0xa1b6);
-        validate_draw_inputs(*cmd, inputs);
-        validate_draw_fragment(capture, *cmd, inputs);
+        const auto fragment = resolve_draw_fragment(capture, *cmd, inputs);
         const PrimitiveViews views(*cmd, memory);
         DrawInputs draw{};
         draw.offset = cmd->offset;
         draw.selectors = add(views.selectors_address(), 8);
         draw.viewport = add(views.viewport_buffer().load_address<2>(0), 8);
         draw.dimensions = add(views.dimensions_buffer().load_address<2>(0), 8);
-        if (inputs == 1) {
+        if (fragment.profile == fragment_resource::Profile::modulated) {
             draw.parameters = add(parameter_buffer(*cmd).load_address<2>(0), 8);
             draw.phase = add(phase_buffer(*cmd).load_address<1>(0x570), 4);
         }

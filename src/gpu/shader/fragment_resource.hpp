@@ -1,4 +1,5 @@
 #pragma once
+#include "gpu/shader/alpha_composite.hpp"
 #include "gpu/shader/interpolation.hpp"
 #include "gpu/shader/masked.hpp"
 #include "gpu/shader/modulation.hpp"
@@ -143,7 +144,7 @@ inline std::optional<Allocation> match(const Resource& r, const Binding& program
     return Allocation{code, length};
 }
 
-enum class Profile { interpolated, masked, modulated, primitive };
+enum class Profile { interpolated, masked, modulated, primitive, alpha_composite };
 
 inline void validate_capture(const SubmissionCapture& capture) {
     validate_submission(capture);
@@ -151,10 +152,17 @@ inline void validate_capture(const SubmissionCapture& capture) {
         throw Error{"unexpected_shader_fields", 0};
 }
 
-// The profile determines both the extent and decoder. The masked program
-// has two exits, so stopping at the first S_ENDPGM would lose a branch.
-inline WordBuffer extract_program(const SubmissionCapture& capture, Binding program, Profile profile) {
-    const bool vertex = profile == Profile::primitive;
+struct RegisteredEntry {
+    Binding binding;
+    const Resource& resource;
+    bool vertex;
+
+    Word word(std::size_t i) const {
+        return Word(read(resource, binding.entry() - resource.address + i * sizeof(Word), sizeof(Word)));
+    }
+};
+
+inline RegisteredEntry lookup(const SubmissionCapture& capture, Binding program, bool vertex) {
     const auto stage = vertex ? Stage::primitive : Stage::pixel;
     const auto entry = program.entry();
     std::optional<Allocation> allocation;
@@ -170,50 +178,103 @@ inline WordBuffer extract_program(const SubmissionCapture& capture, Binding prog
 
     const auto [base, size] = *allocation;
     const auto it = std::ranges::find(capture.resources, base, &Resource::address);
+    // Both prefix words must belong to the selected entry's allocation.
+    if (it == capture.resources.end() || it->bytes.size() != size || entry < base ||
+        size < 8 || entry - base > size - 8)
+        throw Error{vertex ? "invalid_primitive_code" : "invalid_fragment_code",
+                    program.offset, base, size, "resource"};
+    return {program, *it, vertex};
+}
+
+// The observed prefetch count and M0 source identify a single decoder.
+// Never probe another entry or a second decoder after a failed match.
+inline Profile identify(const RegisteredEntry& entry) {
+    const Word prefetch = entry.word(0), m0 = entry.word(1);
+    if (prefetch == 0xbfa00001) {
+        if (m0 == 0xbefc030c) return Profile::interpolated;
+        if (m0 == 0xbefc031c) return Profile::alpha_composite;
+    } else if (prefetch == 0xbfa00002) {
+        if (m0 == 0xbefc030c) return Profile::masked;
+        if (m0 == 0xbefc0314) return Profile::modulated;
+    }
+    const bool known = prefetch == 0xbfa00001 || prefetch == 0xbfa00002;
+    Error e{known ? "unsupported_fragment_profile" : "unsupported_prefetch", known ? 1u : 0u};
+    e.at_word("fragment", std::array{prefetch, m0});
+    e.locate(0, 0, entry.binding.entry());
+    throw e;
+}
+
+// Explicit decoder probes allow arbitrary supported SGPR allocations.
+// A routed draw must additionally match the concrete resource layout.
+inline WordBuffer extract_program(const RegisteredEntry& program, Profile profile, bool routed = false) {
+    const auto entry = program.binding.entry();
+    const auto offset = program.binding.offset;
     auto extract = [&](std::size_t words, auto decode) {
-        const std::size_t bytes = words * sizeof(Word);
-        if (it == capture.resources.end() || it->bytes.size() != size ||
-            entry < base || size < bytes || entry - base > size - bytes)
-            throw Error{vertex ? "invalid_primitive_code" : "invalid_fragment_code",
-                        program.offset, base, size, "resource"};
+        const auto& r = program.resource;
+        if (words * sizeof(Word) > r.bytes.size() - (entry - r.address))
+            throw Error{program.vertex ? "invalid_primitive_code" : "invalid_fragment_code",
+                        offset, r.address, r.bytes.size(), "resource"};
         WordBuffer result{entry, std::vector<Word>(words)};
-        for (std::size_t i = 0; i < words; ++i)
-            result.words[i] = Word(read(*it, entry - base + i * sizeof(Word), sizeof(Word)));
+        for (std::size_t i = 0; i < words; ++i) result.words[i] = program.word(i);
         try {
             decode(result.words);
         } catch (Error& e) {
-            e.locate(0, vertex ? entry : 0, vertex ? 0 : entry);
+            e.locate(0, program.vertex ? entry : 0, program.vertex ? 0 : entry);
             throw;
         }
         return result;
     };
+    auto check_color = [&](const InterpolationProgram& p, const char* reason) {
+        if (routed && (p.resource_sgpr() || p.sampler_sgpr() != 8 || p.m0_sgpr() != 12))
+            throw Error{reason, offset};
+    };
     switch (profile) {
-    case Profile::interpolated: return extract(29, decode_interpolation);
-    case Profile::masked: return extract(masked_words, decode_masked);
-    case Profile::modulated: return extract(modulation_words, decode_modulation);
+    case Profile::interpolated:
+        return extract(29, [&](auto& words) {
+            check_color(decode_interpolation(words), "unsupported_interpolation_binding");
+        });
+    case Profile::masked:
+        return extract(masked_words, [&](auto& words) {
+            check_color(decode_masked(words).products(), "unsupported_mask_binding");
+        });
+    case Profile::modulated:
+        return extract(modulation_words, [&](auto& words) {
+            const auto p = decode_modulation(words);
+            if (routed && (p.resource_sgpr() || p.sampler_sgpr() != 8 || p.m0_sgpr() != 20 ||
+                p.parameters().resource_sgpr != 16 || p.parameters().byte_offset != 0 ||
+                p.phase().resource_sgpr != 12 || p.phase().byte_offset != 0x570))
+                throw Error{"unsupported_modulation_binding", offset};
+        });
+    case Profile::alpha_composite:
+        // The decoder itself checks all three fixed T# operands and shared S#.
+        return extract(alpha_composite_words, decode_alpha_composite);
     case Profile::primitive: return extract(primitive_words, decode_primitive);
     }
-    throw Error{"unsupported_fragment_profile", program.offset, entry};
+    throw Error{"unsupported_fragment_profile", offset, entry};
 }
 
 inline WordBuffer resolve(const SubmissionCapture& capture, std::size_t draw_index, Profile profile) {
     validate_capture(capture);
     if (profile == Profile::primitive) throw Error{"unsupported_fragment_profile", 0};
-    return extract_program(capture, binding(capture, draw_index), profile);
+    return extract_program(lookup(capture, binding(capture, draw_index), false), profile);
 }
 
 // The caller supplies the event from reduction of this same capture. Its
 // immutable register file includes previous draws' writes and frame reset.
 // Check the draw boundary and use its active pair without rescanning PM4.
-inline WordBuffer bound(const SubmissionCapture& capture, const CommandEvent& draw, Profile profile) {
+inline RegisteredEntry bound_entry(const SubmissionCapture& capture, const CommandEvent& draw, bool vertex) {
     validate_capture(capture);
     const auto& words = capture.commands.words;
     const auto at = draw.offset;
     if (!draw.is_reduced_draw() || at > words.size() || words.size() - at < 3 ||
         words[at] != 0xc0012d00 || words[at+1] != draw.count || words[at+2] != 2)
         throw Error{"unsupported_draw", at};
-    const Word low = profile == Profile::primitive ? 0x2cc8 : 0x2c08;
-    return extract_program(capture, {draw.require(low), draw.require(low+1), at}, profile);
+    const Word low = vertex ? 0x2cc8 : 0x2c08;
+    return lookup(capture, {draw.require(low), draw.require(low+1), at}, vertex);
+}
+
+inline WordBuffer bound(const SubmissionCapture& capture, const CommandEvent& draw, Profile profile) {
+    return extract_program(bound_entry(capture, draw, profile == Profile::primitive), profile);
 }
 }
 
@@ -231,7 +292,7 @@ inline WordBuffer resolve_modulated_fragment(const SubmissionCapture& capture, s
     return fragment_resource::resolve(capture, draw_index, fragment_resource::Profile::modulated);
 }
 
-// For all three event resolvers, pass a draw reduced from this same
+// For all event resolvers, pass a draw reduced from this same
 // unchanged capture. The event checks detect substitutions within the
 // draw but do not establish the identity of a different submission.
 inline WordBuffer resolve_primitive_vertex(const SubmissionCapture& capture, const CommandEvent& draw) {
@@ -244,5 +305,31 @@ inline WordBuffer resolve_bound_masked(const SubmissionCapture& capture, const C
 
 inline WordBuffer resolve_bound_modulation(const SubmissionCapture& capture, const CommandEvent& draw) {
     return fragment_resource::bound(capture, draw, fragment_resource::Profile::modulated);
+}
+
+struct DrawFragment {
+    fragment_resource::Profile profile;
+    WordBuffer code;
+};
+
+inline void validate_draw_inputs(const CommandEvent& draw, Word inputs) {
+    if (!(inputs == 1 && draw.require(0xa191) == 1) &&
+        !(inputs == 2 && !draw.require(0xa191) && draw.require(0xa192) == 1))
+        throw Error{"unsupported_input_control", draw.offset};
+}
+
+// The supplied draw must come from reduction of this unchanged capture.
+inline DrawFragment resolve_draw_fragment(const SubmissionCapture& capture, const CommandEvent& draw,
+                                          Word inputs) {
+    using namespace fragment_resource;
+    const auto entry = bound_entry(capture, draw, false);
+    validate_draw_inputs(draw, inputs);
+    const Profile profile = identify(entry);
+    const bool compatible = inputs == 1
+        ? profile == Profile::modulated || profile == Profile::alpha_composite
+        : profile == Profile::interpolated || profile == Profile::masked;
+    if (draw.require(0xa1b6) != inputs || !compatible)
+        throw Error{"unsupported_input_control", draw.offset};
+    return {profile, extract_program(entry, profile, true)};
 }
 }
