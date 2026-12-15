@@ -80,3 +80,30 @@ for mode in ("mod_nan", "mod_tiny", "mod_huge", "mod_frequency", "mod_phase", "m
 
 edge = replay(fixture("mod_edge"), "--verify")
 assert edge.returncode == 0 and edge.stdout == expected, edge.stderr
+
+# The same generated programs and active vertex slices fail preflight at
+# their concrete shader instruction or their draw packet, before readback.
+for mode, reason, offset in (("color_range", "color_range", 9),
+                             ("color_product", "color_range", 22),
+                             ("procedural_range", "procedural_range", 4),
+                             ("procedural_reciprocal", "procedural_range", 14)):
+    error = reject(fixture(mode), "--verify")
+    assert error["reason"] == reason and error["stage"] == "fragment", (mode, error)
+    assert error["shader_word_offset"] == str(offset) and error["draw_index_zero_based"] == "0"
+
+for mode, index, reason in (
+    ("color_uv", 0, "invalid_batch_uv"), ("procedural_uv", 0, "invalid_batch_uv"),
+    ("filter_uv", 0, "invalid_batch_uv"), ("alpha_uv", 0, "invalid_batch_uv"),
+    ("interpolated_uv", 1, "invalid_batch_uv"), ("color_vertex", 0, "invalid_primitive_vertex"),
+    ("masked_nan", 2, "invalid_primitive_vertex"),
+):
+    error = reject(fixture(mode), "--verify")
+    assert error["reason"] == reason and error["stage"] == "packet", (mode, error)
+    assert error["draw_index_zero_based"] == str(index)
+    assert error["packet_word_offset"] == str((192, 267, 342)[index])
+
+for mode in ("masked_uv", "masked_padding", "procedural", "color"):
+    result = replay(fixture(mode), "--verify")
+    assert result.returncode == 0 and len(result.stdout) == len(expected), (mode, result.stderr)
+    if mode != "color":
+        assert result.stdout == expected

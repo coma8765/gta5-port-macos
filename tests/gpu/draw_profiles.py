@@ -144,3 +144,42 @@ for mode, result in (("mod_edge", "ok"), ("mod_angle", "invalid_modulation_param
     first, _, _, summary = audit(mode)
     assert first["phase"] == first["parameters"] == "ok" and first["modulation"] == result, first
     assert summary["status"] == ("checked" if result == "ok" else "incomplete")
+
+# Scalar loads can all be valid while arithmetic on the active inputs
+# exceeds the supported binary32 range.
+for mode, reason in (("color_range", "color_range"), ("color_product", "color_range"),
+                     ("procedural_range", "procedural_range"),
+                     ("procedural_reciprocal", "procedural_range")):
+    first, _, _, summary = audit(mode)
+    assert summary["status"] == "incomplete", (mode, first)
+    assert first["parameters"] == first["phase"] == first["vertex_bounds"] == "ok"
+    assert first["graph"] == reason, (mode, first)
+    if mode.startswith("color"):
+        assert first["color"] == "ok"
+
+for mode, index, reason in (
+    ("color_uv", 0, "invalid_batch_uv"), ("procedural_uv", 0, "invalid_batch_uv"),
+    ("filter_uv", 0, "invalid_batch_uv"), ("alpha_uv", 0, "invalid_batch_uv"),
+    ("interpolated_uv", 1, "invalid_batch_uv"), ("color_vertex", 0, "invalid_primitive_vertex"),
+    ("masked_nan", 2, "invalid_primitive_vertex"),
+):
+    *draws, summary = audit(mode)
+    assert summary["status"] == "incomplete", (mode, draws)
+    assert draws[index]["vertex_bounds"] == reason and "graph" not in draws[index]
+    assert all(draw.get("vertex_bounds", draw.get("modulation")) == "ok" for draw in draws[:index])
+
+for mode in ("masked_uv", "masked_padding", "color", "procedural"):
+    first, second, third, summary = audit(mode)
+    assert summary["status"] == "checked" and summary["executed"] == "false"
+    assert second["vertex_bounds"] == third["vertex_bounds"] == "ok"
+    if mode in ("color", "procedural"):
+        assert first["vertex_bounds"] == first["graph"] == "ok"
+    assert "graph" not in second and "graph" not in third
+
+for mode, field in (("color_no_viewport", "viewport"), ("procedural_no_vertices", "vertices"),
+                    ("color_partial", "color"), ("color_short", "color")):
+    first, _, _, summary = audit(mode)
+    assert summary["status"] == "incomplete" and first[field] == "missing_range"
+    assert "graph" not in first and first["parameters"] == "ok"
+    if mode == "color_partial":
+        assert first["phase"] == "invalid_color_phase" and first["vertex_bounds"] == "ok"
