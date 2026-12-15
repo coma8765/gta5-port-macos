@@ -5,11 +5,22 @@
 #include <cmath>
 
 namespace ps5::gpu {
-enum class BlendMode : unsigned { disabled, source_over, max_alpha };
-inline constexpr unsigned blend_mode_count = 3;
-// VGT_PRIMITIVE_TYPE values in the observed UC bank.
-enum class PrimitiveTopology : Word { line_list = 2, triangle_list = 4 };
+enum class BlendMode : unsigned { disabled, source_over, max_alpha, additive };
+inline constexpr unsigned blend_mode_count = 4;
 enum class WindowOffset { unknown, verified_reset_zero };
+
+// CB_TARGET_MASK selects the stored MRT0 channels. Both supported
+// attachments still require a full RGBA export in CB_SHADER_MASK.
+inline void validate_write_mask(Word mask, std::size_t offset) {
+    if (mask != 15 && mask != 14) throw Error{"unsupported_color_mask", offset};
+}
+
+inline Word resolve_write_mask(const CommandEvent& draw) {
+    const Word mask = draw.require(0xa08e);
+    validate_write_mask(mask, draw.offset);
+    if (draw.require(0xa08f) != 15) throw Error{"unsupported_color_mask", draw.offset};
+    return mask;
+}
 
 struct RasterState {
     double x, y, width, height;
@@ -77,13 +88,14 @@ inline RasterState resolve_raster(const CommandEvent& draw, Word width, Word hei
     }
 
     // AMD PAL gfx9_plus_merged_registers.h CB_BLEND0_CONTROL and
-    // gfx9_plus_merged_enum.h CombFunc. Both enabled profiles use RGB
-    // ADD with SRC_ALPHA and INV_SRC_ALPHA. ALPHA_COMB_FCN[23:21] = 3
-    // selects MAX with both factors ONE in the second profile.
+    // gfx9_plus_merged_enum.h CombFunc. All enabled profiles use RGB
+    // ADD with SRC_ALPHA. The additive profile uses ONE for destination
+    // RGB and both alpha factors. ALPHA_COMB_FCN[23:21] = 3 selects MAX.
     const Word control = draw.require(0xa1e0);
     BlendMode blend = BlendMode::disabled;
     if (control == 0x65010504) blend = BlendMode::source_over;
     else if (control == 0x61610504) blend = BlendMode::max_alpha;
+    else if (control == 0x61010104) blend = BlendMode::additive;
     // ENABLE clear ignores factors, including the observed 0x21010101.
     // Still reject reserved bits and DISABLE_ROP3.
     else if (control & 0xc000e000) throw Error{"unsupported_blend", draw.offset};
