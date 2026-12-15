@@ -18,6 +18,33 @@
 #include "agc_direct.hpp"
 #include "agc_draw_auto.hpp"
 #include "agc_pixel_reservation.hpp"
+#include "runtime/agc_update_guards.hpp"
+
+inline void test_register_snapshots() {
+    using namespace ps5;
+    auto engine = cpu::unicorn();
+    constexpr uint64_t src = 0x100000, dst = src + 512;
+    engine->map(src, 16384, 6);
+    engine->protect_data(src, 16384, 6);
+    auto check = [&]<size_t N>(runtime::RegisterSnapshot<N> snapshot) {
+        if (snapshot.matches(*engine, src) || !snapshot.pin(*engine, src) ||
+            !snapshot.matches(*engine, src, dst) || snapshot.matches(*engine, dst))
+            throw std::runtime_error("incorrect payload ownership");
+        for (auto address : {src, src + N - 1, dst, dst + N - 1}) {
+            engine->write(address, std::array<uint8_t, 1>{1});
+            if (snapshot.matches(*engine, src, dst))
+                throw std::runtime_error("changed payload accepted");
+            engine->write(address, std::array<uint8_t, 1>{0});
+        }
+        engine->write(src, std::array<uint8_t, 1>{1});
+        engine->write(dst, std::array<uint8_t, 1>{1});
+        if (snapshot.matches(*engine, src, dst))
+            throw std::runtime_error("matching mutations accepted");
+        engine->write(src, std::array<uint8_t, 1>{0});
+        engine->write(dst, std::array<uint8_t, 1>{0});
+    };
+    check(runtime::RegisterSnapshot<256>{});
+}
 #include "agc_payload.hpp"
 #include "agc_event.hpp"
 #include "agc_compute.hpp"
@@ -1826,6 +1853,7 @@ int main(int argc, char** argv) try {
     test_agc_direct();
     test_draw_auto();
     test_pixel_reservation();
+    test_register_snapshots();
     {
         using namespace ps5::runtime;
         live_profile::SyncSites sites(0x800000, 0x900000, [](auto, uint64_t address, const char*) { return address; });

@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_builder.hpp"
+#include "runtime/agc_direct.hpp"
 #include "runtime/agc_pair.hpp"
 #include "runtime/native_startup.hpp"
 #include "runtime/agc_compute_guard.hpp"
@@ -144,6 +145,55 @@ inline void test_interpolant_relocation() {
     if (list.capacity != 512 || list.table != page) throw std::runtime_error("wrong new CX page");
     indirect::verify_list(*engine, base, indirect::cx, table, 27);
     indirect::verify_list(*engine, end, indirect::cx, page, 0);
+
+    // Before the add, a copied table is still private to the producer.
+    std::array<uint8_t, 256> pairs{};
+    for (size_t i = 0; i < pairs.size(); ++i) pairs[i] = uint8_t(i);
+    engine->write(page, pairs);
+    InterpolantPage saved{};
+    constexpr uint64_t cursor = end + sizeof(indirect::Packet);
+    if (saved.publish(*engine, list, cursor, page))
+        throw std::runtime_error("empty interpolant packet published");
+    if (agc_cx_add(*engine, {.rdi = end, .rsi = 32}))
+        throw std::runtime_error("interpolant add failed");
+    list.count = 32;
+    for (auto field : {&RegisterList::packet, &RegisterList::capacity, &RegisterList::pending,
+                       &RegisterList::table, &RegisterList::count}) {
+        auto wrong = list;
+        ++(wrong.*field);
+        if (saved.publish(*engine, wrong, cursor, page))
+            throw std::runtime_error("unowned interpolant page published");
+    }
+    if (!saved.publish(*engine, list, cursor, page) || saved.publish(*engine, list, cursor, page))
+        throw std::runtime_error("wrong interpolant publication count");
+    auto matches = [&](bool reserved) {
+        return saved.matches(*engine, list, dcb, base, cursor + (reserved ? 72 : 0), reserved);
+    };
+    if (!matches(false) || matches(true))
+        throw std::runtime_error("unreserved pixel packet accepted");
+    if (saved.matches(*engine, list, dcb, base, cursor, true) ||
+        saved.matches(*engine, list, dcb, base, cursor + 72, false))
+        throw std::runtime_error("cursor substituted between writer phases");
+    PixelCursor writer{cursor, page};
+    const cpu::Registers reserve{.rdi = dcb, .rsi = 12, .rcx = 16};
+    if (writer.reserve(*engine, reserve, base, 16) != cursor || writer.end != cursor + 72 ||
+        matches(false) || !matches(true))
+        throw std::runtime_error("wrong nested pixel packet extent");
+    for (auto at : {page, page + 127, page + 255, dcb + 16, dcb + 24}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(at, byte);
+        put(at, uint8_t(byte[0] ^ 4));
+        if (matches(true)) throw std::runtime_error("changed interpolant owner accepted");
+        engine->write(at, byte);
+    }
+    put(end + 16, uint32_t{31});
+    try {
+        matches(true);
+        throw std::logic_error("changed interpolant packet accepted");
+    } catch (const std::runtime_error&) {}
+    put(end + 16, uint32_t{32});
+    if (!matches(true)) throw std::runtime_error("restored interpolant page rejected");
+    indirect::verify_list(*engine, base, indirect::cx, table, 27);
 }
 
 inline void test_surface_relocation() {

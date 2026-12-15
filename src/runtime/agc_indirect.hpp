@@ -208,4 +208,31 @@ struct RegisterList {
         return packet;
     }
 };
+
+// The nested writer follows a fresh page containing only the 32
+// interpolant pairs. Neither guest return may replace the published data.
+struct InterpolantPage {
+    uint64_t end{}, table{};
+    std::array<uint8_t, 32 * 8> pairs{};
+
+    bool publish(cpu::Engine& engine, const RegisterList& cx, uint64_t cursor, uint64_t page) {
+        if (end || !page || cursor < sizeof(indirect::Packet) || cx.packet != cursor - sizeof(indirect::Packet) ||
+            cx.drawn || cx.pending || cx.count != 32 || cx.capacity != 512 || cx.table != page ||
+            !engine.gpu_readable(page, 4096) ||
+            engine.memory().read(page, pairs) != cpu::CopyResult::ok) return false;
+        indirect::verify_list(engine, cx.packet, indirect::cx, page, 32);
+        end = cursor;
+        table = page;
+        return true;
+    }
+
+    bool matches(cpu::Engine& engine, const RegisterList& cx, uint64_t dcb, uint64_t base,
+                 uint64_t cursor, bool reserved) const {
+        auto live = InterpolantPage{};
+        const auto bytes = reserved ? 18 * sizeof(uint32_t) : 0;
+        return end && end <= UINT64_MAX - bytes && cursor == end + bytes &&
+               valid_command_buffer(engine, dcb, base, cursor, reserved, table) &&
+               live.publish(engine, cx, end, table) && live.pairs == pairs;
+    }
+};
 }
