@@ -37,7 +37,21 @@ inline bool capture_agc_tables(cpu::Engine& engine, gpu::SubmissionCapture& capt
     // A fourth descriptor block separates the relocated surface page
     // from the page opened for the 32 interpolant pairs.
     constexpr uint64_t interpolants = relocated + 512 + slot;
-    std::array<Slot, 5> ranges{};
+    // Two nested draws, eleven viewport draws and the static draw
+    // each reserve a descriptor block before the next CX allocation.
+    constexpr uint64_t after_static = interpolants + 14 * 512 + slot;
+    std::array<Slot, 6> ranges{};
+    struct Relocation {
+        size_t index;
+        uint64_t offset, previous_bytes, closing_bytes, minimum_pairs;
+    };
+    // A matching total alone does not establish an interpolant split.
+    // Its final packet must contain all 27 pairs at the expected offset.
+    constexpr std::array pages{
+        Relocation{3, relocated, prefix, 0, 16},
+        Relocation{4, interpolants, (458 + 27) * 8, 27 * 8, 32},
+        Relocation{5, after_static, (478 + 27) * 8, 27 * 8, 32},
+    };
     size_t unique{};
     for (size_t i = 0; i < words.size();) {
         const auto header = words[i];
@@ -58,24 +72,21 @@ inline bool capture_agc_tables(cpu::Engine& engine, gpu::SubmissionCapture& capt
         auto offset = (index + 1) * slot;
         if (!count || count > slot / 8 || offset > tail_end - tail_begin) return false;
         if (index == 0) {
-            if (address < tail_end - slot) {
-                if (relocated > tail_end - tail_begin || ranges[0].used != prefix) return false;
-                offset = relocated;
-                index = 3;
-                if (address < tail_end - relocated) {
-                    // A total of 485 pairs alone does not establish the
-                    // split. The last packet must start at pair 458.
-                    if (interpolants > tail_end - tail_begin || ranges[3].used != (458 + 27) * 8 ||
-                        ranges[3].extents.empty() || ranges[3].extents.rbegin()->second != 27 * 8 ||
-                        (!ranges[4].used && count < 32)) return false;
-                    offset = interpolants;
-                    index = 4;
-                } else if (!ranges[3].used && count < 16) return false;
+            for (const auto& page : pages) {
+                const auto& current = ranges[index];
+                if (address >= tail_end - offset) {
+                    // Once a later page is live, only exact repeats of
+                    // earlier extents are legal. The size is checked below.
+                    if (ranges[page.index].used && !current.extents.contains(address)) return false;
+                    break;
+                }
+                if (page.offset > tail_end - tail_begin || current.used != page.previous_bytes ||
+                    (page.closing_bytes && (current.extents.empty() ||
+                        current.extents.rbegin()->second != page.closing_bytes))) return false;
+                index = page.index;
+                offset = page.offset;
+                if (!ranges[index].used && count < page.minimum_pairs) return false;
             }
-            // Earlier pages can be referenced again at exactly the same
-            // packet boundaries, but cannot grow after relocation.
-            if (((index == 0 && ranges[3].used) || (index == 3 && ranges[4].used)) &&
-                !ranges[index].extents.contains(address)) return false;
         }
         auto& range = ranges[index];
         const uint64_t size = count * 8;
