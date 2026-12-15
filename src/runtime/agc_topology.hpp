@@ -36,11 +36,11 @@ inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint6
             !frame(0x238, 0x2a8, surface->parent_resume - bias)) return false;
     } else if (post) {
         uint64_t selected{}, saved{}, parent{};
-        if (post->selector != 0x20 && post->selector != 0x28) return false;
+        if (post->selector != 0x20 && post->selector != 0x24 && post->selector != 0x28) return false;
         const uint64_t slot = 0x948 + post->selector * 32 + 8;
         const uint64_t resume = post->resume - bias;
         if (post->selector == 0x20 ? (resume != 0x262334 && resume != 0x2623a1) :
-                                     resume != 0x262381) return false;
+            post->selector == 0x24 ? resume != 0x2623c8 : resume != 0x262381) return false;
         if (!owner || owner > UINT64_MAX - slot - 7 || sp > UINT64_MAX - 0x2f8 ||
             post->sp != sp + 0x120 || !post->state ||
             !frame(0x208, 0x278, resume) || !read(sp + 0x278, parent) || parent != sp + 0x2f8 ||

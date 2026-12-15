@@ -103,6 +103,36 @@ inline void test_primitive_frame() {
         engine->write(address, original);
     }
 
+    // After the restored surface, the same helper has a new outer
+    // return and its caller reuses one saved DCB slot.
+    put(0x110, bias + 0x2623d6);
+    put(0xb0, bias + 0x1c839);
+    auto following = [&] {
+        return runtime::valid_primitive_copy(*engine, copy, bias, bias, dcb, base, base + 56, true);
+    };
+    if (!runtime::valid_primitive_frame(*engine, sp, bias, true) || !following() || valid() || allowed())
+        throw std::runtime_error("following primitive frame rejected");
+    for (auto address : {sp + 0xb0, sp + 0xb8, sp + 0x110, sp + 0x158, sp + 0x160}) {
+        std::array<uint8_t, 1> original{};
+        engine->read(address, original);
+        engine->write(address, std::array{uint8_t(original[0] ^ 1)});
+        if (following()) throw std::runtime_error("changed following primitive owner accepted");
+        engine->write(address, original);
+    }
+    // A second update advances both packet pointers. The original
+    // header remains valid but can no longer authorize this source.
+    put(0x410, base + 168);
+    put(0x418, base + 256);
+    put(40, base + 112);
+    put(48, base + 120);
+    copy.rdi = base + 120;
+    engine->write(base + 112, std::bit_cast<std::array<uint8_t, 8>>(std::array{0xc00c7600u, 0x8cu}));
+    auto latest = [&] {
+        return runtime::valid_primitive_copy(*engine, copy, bias, bias, dcb, base + 56, base + 112, true);
+    };
+    if (latest()) throw std::runtime_error("stale primitive packet reused");
+    copy.rsi = base + 64;
+    if (!latest()) throw std::runtime_error("previous primitive packet rejected");
     // A completed surface synchronization pins the next reservation.
     // A rewind still leaves enough writable room to overwrite the draw.
     constexpr std::array<uint32_t, 3> draw{0xc0012d00, 6, 2};
