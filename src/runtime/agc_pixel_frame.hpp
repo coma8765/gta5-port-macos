@@ -76,4 +76,56 @@ inline bool valid_pixel_writer(cpu::Engine& engine, uint64_t sp, uint64_t bias, 
     if ((words != 16 && words != 28) || bias > UINT64_MAX - 0x261637) return false;
     return valid_pixel_frame(engine, sp, bias, bias + (words == 28 ? 0x1d46d : 0x1d434));
 }
+
+// After the nested draw the guest samples the freshly installed target.
+// The global acquire and descriptor writer share these outer frames.
+inline bool nested_sample_owner(uint64_t sp, uint64_t bias, uint64_t dcb,
+                                const NestedSurface& surface, auto word) {
+    const auto target = surface.target;
+    return sp && sp == surface.sp && sp <= UINT64_MAX - 0x198 && bias && bias <= UINT64_MAX - 0x26279e &&
+           dcb && target && target <= UINT64_MAX - 4 && surface.storage &&
+           word(sp + 0xa0) == dcb && word(sp + 0xa8) == target && word(sp + 0xb8) == target &&
+           word(sp + 0xc8) == sp + 0xf8 && word(sp + 0xd0) == bias + 0x1a371 &&
+           word(sp + 0xe8) == target && word(sp + 0xf8) == sp + 0x128 &&
+           word(sp + 0x100) == bias + 0x35ca && word(sp + 0x110) == target &&
+           word(sp + 0x118) == surface.storage && word(sp + 0x128) == sp + 0x198 &&
+           word(sp + 0x130) == bias + 0x26279e;
+}
+
+inline bool nested_sample_writer(uint64_t sp, uint64_t bias, uint64_t dcb,
+                                 const NestedSurface& surface, auto word) {
+    return sp && sp <= UINT64_MAX - 32 && nested_sample_owner(sp + 32, bias, dcb, surface, word) &&
+           word(sp + 0x68) == sp + 0xa8 && word(sp + 0x70) == bias + 0x256e3 &&
+           word(sp + 0xa8) == sp + 0xe8 && word(sp + 0xb0) == bias + 0x1a33c &&
+           word(sp + 0xb8) == surface.target + 4;
+}
+
+struct SampleCopy {
+    uint64_t source{}, destination{};
+    std::array<uint8_t, 64> data{};
+    uint64_t pinned{};
+
+    bool pin(cpu::Engine& engine, uint64_t base, uint64_t end) {
+        pinned = 0;
+        if (!source || source < base || source % 4 || end < source || end - source < 72 ||
+            !engine.gpu_readable(source, 72)) return false;
+        if (engine.memory().read(source + 8, data) != cpu::CopyResult::ok) return false;
+        pinned = source;
+        return true;
+    }
+
+    bool matches(cpu::Engine& engine, const cpu::Registers& args, uint64_t bias, uint64_t dcb,
+                 const NestedSurface& target, uint64_t cursor, auto word) const {
+        constexpr auto header = (12ull << 32) | 0xc0107600;
+        decltype(data) live{};
+        return source && source == pinned && destination && destination <= UINT64_MAX - 72 &&
+               source < destination && destination - source >= 72 && cursor == destination + 72 &&
+               args.rsp >= 32 && args.rbp == args.rsp + 0x48 && args.rdi == destination + 8 &&
+               args.rsi == source + 8 && args.rdx == data.size() &&
+               nested_sample_writer(args.rsp - 32, bias, dcb, target, word) &&
+               word(args.rsp + 8) == destination && word(args.rsp + 16) == args.rdi &&
+               word(source) == header && word(destination) == header &&
+               engine.memory().read(source + 8, live) == cpu::CopyResult::ok && live == data;
+    }
+};
 }

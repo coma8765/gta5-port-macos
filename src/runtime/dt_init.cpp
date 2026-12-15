@@ -465,6 +465,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     SurfaceUpload pixel_surface{};
     enum class PixelStep { inactive, flush, upload, sampler, restore };
     auto pixel_step = PixelStep::inactive;
+    SampleCopy sample_copy{};
+    enum class SampleStep { inactive, sync, writer, copy };
+    auto nested_sample = SampleStep::inactive;
     bool direct_flush{};
     bool direct_restart{};
     SurfaceUpload restarted_target{};
@@ -484,6 +487,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         return surface_pass && surface_pass->context.sp ? &surface_pass->context : nullptr;
     };
     const auto pixel_owner = [&](uint64_t sp) {
+        if (nested_sample == SampleStep::writer)
+            return direct_words == 16 && !surface_pass && nested_target == &main.direct_surface &&
+                   nested_sample_writer(sp, main.topology_bias, command_buffer, *nested_target,
+                       [&](uint64_t a) { return stack_word(engine, a); }) &&
+                   valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end,
+                                        direct_packet != 0, pixel_cursor.table);
         if (interpolants.end) {
             return !surface_pass && direct_words == 16 && sp <= UINT64_MAX - 0x40 &&
                    nested_target == &main.direct_surface && pixel_cursor.table == interpolants.table &&
@@ -738,6 +747,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     next->source = tail->output;
                     next->output = tail->output - tail->length;
                 }
+            } else if (const auto& site = main.primitive_copy; site && ret == site->return_pc &&
+                       nested_sample == SampleStep::copy) {
+                const auto& args = event.exit.state;
+                if (!update_active || surface_pass || joined_workers != parked.size() ||
+                    lookup != main.launch_calls.end() ||
+                    !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end, true, pixel_cursor.table) ||
+                    !sample_copy.matches(engine, args, main.topology_bias, command_buffer, *nested_target,
+                                         pixel_cursor.end, [&](uint64_t a) { return stack_word(engine, a); })) return event;
+                next = *site;
+                next->rsp = args.rsp;
+                next->source = sample_copy.source + 8;
+                next->output = sample_copy.destination + 8;
+                next->length = sample_copy.data.size();
             } else if (const auto& copy = main.primitive_copy; copy && ret == copy->return_pc) {
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
                     lookup != main.launch_calls.end() ||
@@ -1034,6 +1056,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
              !pixel_order.accepts(call, true) ||
              !surface_cursor.matches(engine, command_buffer, command_base, pixel_cursor.end, pixel_cursor.table)))
             return event;
+        if (nested_sample == SampleStep::sync &&
+            (!pixel_order.accepts(call, true) ||
+             !surface_cursor.matches(engine, command_buffer, command_base, pixel_cursor.end, pixel_cursor.table)))
+            return event;
+        if (nested_sample == SampleStep::copy && (call.service != Service::copy ||
+            !main.primitive_copy || call.return_pc != main.primitive_copy->return_pc)) return event;
+        if (nested_sample == SampleStep::writer &&
+            call.service != (direct_packet ? Service::payload : Service::pixel_direct)) return event;
         if (pixel_step != PixelStep::inactive) {
             if (!surface_cursor.matches(engine, command_buffer, command_base, pixel_cursor.end, pixel_cursor.table))
                 return event;
@@ -1188,6 +1218,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
+            if (nested_sample == SampleStep::copy) nested_sample = SampleStep::inactive;
             if (views_cursor) {
                 stream_cursor = views_cursor;
                 drawn_vertices.reset();
@@ -1904,9 +1935,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     !main.after_direct_sample(args.rsp, command_buffer,
                         [&](uint64_t address) { return stack_word(engine, address); }))
                     throw std::runtime_error("invalid_direct_sample");
+                if (nested_sample == SampleStep::sync && !call.source &&
+                    !nested_sample_owner(args.rsp, main.topology_bias, command_buffer, *nested_target,
+                        [&](uint64_t a) { return stack_word(engine, a); }))
+                    throw std::runtime_error("invalid_nested_sample");
                 return agc_acquire(engine, args, call.source ? acquire_label : 0, call.surface_sync);
             })) return event;
-            if (restarted_target.published || pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
+            if (nested_sample == SampleStep::sync || restarted_target.published ||
+                pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
                 (surface_pass == &main.pixel_follow && call.surface_sync)) pixel_order.returned(call);
             if (call.surface_sync || pixel_step == PixelStep::flush) surface_cursor.acquired(call.source != 0);
             acquire_buffer.appended(call.source != 0);
@@ -1915,6 +1951,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!global_pending) {
                 acquire_builder = 0;
                 if (call.surface_sync) sync_end = stack_word(engine, command_buffer + 16);
+                if (nested_sample == SampleStep::sync) {
+                    nested_sample = SampleStep::writer;
+                    restart_end = pixel_cursor.end = sync_end;
+                }
                 if (restarted_target.published) {
                     nested_target = &main.direct_surface;
                     restart_end = sync_end;
@@ -2004,7 +2044,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             next_pass = direct_tail.writer ? nullptr : !streamed ? &main.post_pass :
                         following_primitive ? &main.third_draw_passes.front() : &main.stream_pass;
             context.drawn = config.drawn = shader_list.drawn = true;
-            if (direct_tail.writer && !direct_tail.nested) {
+            if (direct_tail.nested) {
+                if (!sample_copy.pin(engine, command_base, vertex_cursor)) return event;
+                nested_sample = SampleStep::sync;
+                pixel_cursor = {vertex_cursor + 12, command_base + direct_tail.destination_slot()};
+            } else if (direct_tail.writer) {
                 direct_flush = true;
                 pixel_cursor = {vertex_cursor + 12, command_base + direct_tail.destination_slot()};
                 pixel_step = PixelStep::flush;
@@ -2026,7 +2070,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_event_caller");
                 return agc_event_write(engine, args);
             })) return event;
-            if (restarted_target.published || pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
+            if (nested_sample == SampleStep::sync || restarted_target.published ||
+                pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
                 (surface_pass == &main.pixel_follow && call.surface_sync)) pixel_order.returned(call);
             if (call.surface_sync || pixel_step == PixelStep::flush) surface_cursor.event_written();
             break;
@@ -2133,12 +2178,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(sh_direct_binding, [&](const auto& args) {
                 const bool ps = call.service == Service::pixel_direct;
                 if (!frame_step && !writer_site(args.rsp, main.nested_surface.sp, ps, direct_writer_sp,
-                    false, false, false))
+                    nested_sample == SampleStep::writer, false, false))
                     throw std::runtime_error("unexpected_update_writer");
                 const bool wide_pixel = !frame_step && !interpolants.end && main.nested_context.sp && args.rsp <= UINT64_MAX - 0x40 &&
                              args.rsp + 0x40 == main.nested_context.sp;
                 const bool selected_pixel = ps && !frame_step &&
-                    (interpolants.end || surface_pass == &main.next_state || surface_pass == &main.pixel_follow);
+                    (nested_sample == SampleStep::writer || interpolants.end ||
+                     surface_pass == &main.next_state || surface_pass == &main.pixel_follow);
                 direct_words = selected_pixel ? (surface_pass == &main.pixel_follow ? 28 : 16) :
                                wide_pixel ? 20 : 12;
                 direct_sp = args.rsp;
@@ -2147,12 +2193,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         args.r8 || args.r9 != direct_words ||
                         (selected_pixel && (!pixel_owner(args.rsp) ||
                             stack_word(engine, args.rsp + 16) != direct_words ||
-                            !valid_pixel_writer(engine, args.rsp, call.length, direct_words))) ||
+                            (nested_sample != SampleStep::writer && !valid_pixel_writer(engine, args.rsp, call.length, direct_words)))) ||
                         (wide_pixel && (stack_word(engine, args.rsp + 16) != 20 || surface_pass ||
                             !main.nested_context.matches(args.rsp + 0x40, main.nested_surface, command_buffer,
                                 [&](uint64_t a) { return stack_word(engine, a); }))) ||
                         args.rbp != args.rsp + 24 || stack_word(engine, args.rbp) != args.rsp + 0x68 ||
-                        (ps ? !valid_pixel_frame(engine, args.rsp, call.length) :
+                        (ps ? (nested_sample != SampleStep::writer && !valid_pixel_frame(engine, args.rsp, call.length)) :
                               direct_writer_sp ? (sync_end != pixel_cursor.end ||
                                   stack_word(engine, args.rsp + 16) != 12) :
                               (wide_pixel || surface_pass || context.capacity == 512 ||
@@ -2193,7 +2239,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         (direct_writer_sp ? direct_sp != direct_writer_sp :
                         (surface_pass || !valid_primitive_frame(engine, direct_sp, call.length, following_primitive) ||
                          stack_word(engine, direct_sp + 160) != direct_outer)) :
-                        !valid_pixel_frame(engine, direct_sp, call.length, direct_outer)) ||
+                        (nested_sample != SampleStep::writer && !valid_pixel_frame(engine, direct_sp, call.length, direct_outer))) ||
                     !valid_command_buffer(engine, command_buffer, command_base, direct_packet + (direct_words + 2) * 4, true)))
                     throw std::runtime_error("invalid_pixel_payload");
                 if (!frame_step && direct_offset == 12 && pixel_cursor.end &&
@@ -2221,7 +2267,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             if (interpolants.end) {
                 nested_payload.end = pixel_cursor.end;
+                sample_copy.source = direct_packet;
                 interpolants = {};
+            }
+            if (nested_sample == SampleStep::writer) {
+                sample_copy.destination = direct_packet;
+                nested_sample = SampleStep::copy;
             }
             direct_packet = 0;
             direct_offset = 0;
