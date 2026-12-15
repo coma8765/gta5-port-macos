@@ -1,0 +1,89 @@
+// Supply generated PS5S inputs to the audit process. No guest or GPU access.
+#include "alpha_submission.hpp"
+#include "filter_submission.hpp"
+#include "procedural_submission.hpp"
+
+#include <iostream>
+#include <string_view>
+
+using namespace ps5::gpu;
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 1;
+    const std::string_view mode = argv[1];
+    auto c = observed_fixture();
+    auto bytes = [&](Address address) -> auto& {
+        auto r = std::ranges::find(c.resources, address, &Resource::address);
+        if (r == c.resources.end()) throw std::runtime_error("fixture resource");
+        return r->bytes;
+    };
+    auto set = [&](Address table, Word index, Word value) {
+        auto& data = bytes(table);
+        for (size_t pos = 0; pos + 8 <= data.size(); pos += 8) {
+            Word reg;
+            std::memcpy(&reg, data.data()+pos, 4);
+            if (reg != index) continue;
+            std::memcpy(data.data()+pos+4, &value, 4);
+            return;
+        }
+        throw std::runtime_error("fixture register");
+    };
+    if (mode == "procedural" || mode == "procedural_zero" ||
+        mode == "procedural_bad_y" || mode == "procedural_nonfinite_phase") {
+        set_procedural_submission(c);
+        if (mode == "procedural_zero") std::fill_n(bytes(0x16000).begin(), 4, 0);
+        if (mode == "procedural_bad_y") std::fill_n(bytes(0x16000).begin()+4, 4, 0xff);
+        if (mode == "procedural_nonfinite_phase") std::ranges::fill(bytes(0x15570), 0xff);
+    } else if (mode == "interpolated") {
+        // LLVM 19 gfx1030, tests/gpu/interpolation.s
+        constexpr Word entry[]{
+            0xbfa00001, 0xbefc030c, 0xbeea047e, 0xbefe0a7e,
+            0xc8200400, 0xc8240500, 0xc8300200, 0xc8280000, 0xc8250501, 0xc8210401,
+            0xf0800f08, 0x00400408, 0xc82c0100, 0xc8000300, 0xc8290001, 0xc8310201,
+            0xc82d0101, 0xc8010301, 0xbf8c3f70, 0x1008090a, 0x100a1705, 0x100c1906,
+            0x100e0f00, 0x5e120f06, 0x5e100b04, 0xbefe046a, 0xf8001c0f, 0x00000908, 0xbf810000
+        };
+        std::memcpy(bytes(0x300060000).data(), entry, sizeof(entry));
+    } else if (mode.starts_with("filter_")) {
+        set_filter_submission(c, mode == "filter_y" ? FilterAxis::vertical : FilterAxis::horizontal);
+        if (mode == "filter_missing")
+            std::erase_if(c.resources, [](const auto& r){ return r.address == 0x15584; });
+        if (mode == "filter_nan") std::ranges::fill(bytes(0x15584), 0xff);
+        if (mode == "filter_corrupt") bytes(0x300040000)[12] ^= 4;
+    } else if (mode.starts_with("alpha")) {
+        set_alpha_submission(c);
+        if (mode == "alpha_bad_sampler") set(0x30000, 0x24, 0);
+        if (mode == "alpha_bad_image") set(0x30000, 0x17, 0);
+        if (mode == "alpha_unbound")
+            for (Word index = 0x14; index < 0x1c; ++index) set(0x30000, index, 0);
+        if (mode == "alpha_feedback") set(0x30000, 0x1c, 0x2001000);
+        if (mode == "alpha_history" || mode == "alpha_overwrite") {
+            // Rebind the same program at the final draw. Slots 1 and 2
+            // sample the two previous targets. Keep the streamed vertex view.
+            auto& sh = bytes(0x36000);
+            sh = bytes(0x30000);
+            set(0x36000, 0x94, 0x11000);
+            set(0x36000, 0x1c, 0x2001000);
+            auto& words = c.commands.words;
+            auto address = std::ranges::find(words, 0x36000);
+            if (words.end()-address < 4 || address == words.begin() || address[-1] != 0xc0036300)
+                throw std::runtime_error("missing SH packet");
+            address[3] = sh.size()/8;
+            set(0x37000, 0x191, 1);
+            set(0x37000, 0x1b6, 1);
+            if (mode == "alpha_overwrite") {
+                // Repeat the second initial dispatch without releasing
+                // the final draw. Only its third sampled slot uses this ID.
+                constexpr size_t dispatch = 8 + 28;
+                const std::vector<Word> overwrite(words.begin()+dispatch, words.begin()+dispatch+28);
+                words.insert(words.end(), overwrite.begin(), overwrite.end());
+            }
+        }
+    } else if (mode == "invalid_vertex") bytes(0x300020000)[0] ^= 1;
+    else if (mode == "partial_mask") c = observed_fixture(false,14);
+    else if (mode == "invalid_mask") c = observed_fixture(false,15,14);
+    else return 1;
+    const auto packed = encode_submission(c);
+    std::cout.write(reinterpret_cast<const char*>(packed.data()), packed.size());
+    return std::cout.flush() ? 0 : 1;
+}

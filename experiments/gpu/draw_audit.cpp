@@ -1,21 +1,32 @@
 #include "fill_renderer.hpp"
 #include "gpu/draw_requirements.hpp"
+#include "gpu/draw_surfaces.hpp"
 #include "gpu/raster.hpp"
 #include "gpu/surface_history.hpp"
 
+#include <bit>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <string>
 #include <string_view>
 
 using namespace ps5::gpu;
 
 namespace {
-template<std::size_t N>
-std::array<Word,N> registers(const CommandEvent& draw, Word first) {
-    std::array<Word,N> words;
-    for (Word i = 0; i < N; ++i) words[i] = draw.require(first + i);
-    return words;
+using fragment_resource::Profile;
+
+const char* profile_name(Profile profile) {
+    switch (profile) {
+    case Profile::modulated: return "modulated";
+    case Profile::masked: return "masked";
+    case Profile::interpolated: return "interpolated";
+    case Profile::alpha_composite: return "alpha_composite";
+    case Profile::horizontal_filter: return "horizontal_filter";
+    case Profile::vertical_filter: return "vertical_filter";
+    case Profile::procedural: return "procedural";
+    default: throw Error{"unsupported_fragment_profile", 0};
+    }
 }
 
 // Track references and observed acquire packets only. A dependency does
@@ -30,7 +41,7 @@ class Audit {
     unsigned previous_acquires{};
     std::ostringstream report;
 
-    void field(const char* name, auto probe) {
+    void field(std::string_view name, auto probe) {
         try {
             const char* value = probe();
             report << ' ' << name << '=' << value;
@@ -40,7 +51,7 @@ class Audit {
         }
     }
 
-    void check(const char* name, auto probe) {
+    void check(std::string_view name, auto probe) {
         field(name, [&] { probe(); return "ok"; });
     }
 
@@ -84,48 +95,64 @@ class Audit {
         return state.writer == SurfaceWriter::clear ? "clear" : "prior_target";
     }
 
-    void surfaces(const CommandEvent& draw) {
-        std::optional<TiledSurface> image, target;
-        bool unbound = false;
-        field("image", [&] {
-            auto t = registers<8>(draw, 0x2c0c);
-            auto s = registers<4>(draw, 0x2c14);
-            unbound = unbound_image(t, s);
-            if (unbound) return "unbound_zero";
-            image = tiled_image(t, s);
-            return "ok";
-        });
+    void surfaces(const CommandEvent& draw, std::optional<Profile> profile) {
+        // Preserve the original first-slot field names for single-image
+        // consumers. The additional fields follow guest descriptor order.
+        constexpr const char* names[]{"image", "image1", "image2"};
+        const auto count = profile ? draw_surface_count(*profile) : 0;
+        DrawSurfaces images{};
+        std::array<const char*,3> errors{};
+        if (profile) {
+            images = draw_surfaces(draw, *profile, [&](Word slot, const Error& e) {
+                errors[slot] = e.reason;
+                complete = false;
+                history.reset();
+            });
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const auto status = errors[i] ? errors[i] : images[i] ? "ok" : "unbound_zero";
+            report << ' ' << names[i] << '=' << status;
+            if (images[i]) check(std::string(names[i]) + "_clear", [&] { clear(*images[i]); });
+        }
+        std::optional<TiledSurface> target;
         check("target", [&] { target = tiled_target(draw); });
-        if (image) check("image_clear", [&] { clear(*image); });
         if (target) {
             check("target_clear", [&] { clear(*target); });
             check("raster", [&] { resolve_raster(draw, target->width, target->height); });
         }
 
-        // Publish a version only after validating all reads, including
-        // the attachment load. Missing registers are not unbound textures.
-        // Keep reporting independent fields after a gap in the history.
+        // Never publish versions through an incomplete set of reads.
         if (global == previous_acquires) {
-            if (image) report << " image_source=missing_acquire";
+            for (size_t i = 0; i < count; ++i)
+                if (images[i]) report << ' ' << names[i] << "_source=missing_acquire";
             if (target) report << " target_source=missing_acquire";
             history.reset();
             return;
         }
-        if (!history || !target || (!image && !unbound)) {
+        if (!history || !target || !profile) {
             history.reset();
             return;
         }
         try {
-            const auto versions = history->draw({image, {}, {}}, *target, draw.offset);
-            if (const auto& read = versions.sampled[0])
-                report << " image_source=" << writer(*read) << " image_version=" << read->version;
+            const auto versions = history->draw(images, *target, draw.offset);
+            for (size_t i = 0; i < count; ++i) {
+                if (const auto& read = versions.sampled[i])
+                    report << ' ' << names[i] << "_source=" << writer(*read)
+                           << ' ' << names[i] << "_version=" << read->version;
+            }
             report << " target_source=" << writer(versions.before)
                    << " target_load_version=" << versions.before.version
                    << " target_store_version=" << versions.after.version;
             unreleased.emplace(versions);
         } catch (const Error& e) {
-            const bool source = image && image->address == e.address;
-            report << (source ? " image_source=" : " target_source=") << e.reason;
+            bool source = false;
+            for (size_t i = 0; i < count; ++i) {
+                if (images[i] && images[i]->address == e.address) {
+                    report << ' ' << names[i] << "_source=" << e.reason;
+                    source = true;
+                }
+            }
+            if (!source) report << " target_source=" << e.reason;
             history.reset();
             complete = false;
         }
@@ -138,30 +165,46 @@ class Audit {
         check("ordering", [&] {
             if (global == previous_acquires) throw Error{"missing_acquire", draw.offset};
         });
-        Word inputs = 0;
-        field("profile", [&] {
-            inputs = draw.require(0xa1b6);
-            if (inputs == 1) return "modulated";
-            if (inputs == 2) return "masked";
-            throw Error{"unknown_profile", draw.offset};
+        check("input_control", [&] { validate_draw_inputs(draw, draw.require(0xa1b6)); });
+        check("color_mask", [&] { resolve_write_mask(draw); });
+        bool vertex = false;
+        check("vertex_shader", [&] {
+            resolve_primitive_vertex(capture, draw);
+            vertex = true;
         });
-        check("input_control", [&] { validate_draw_inputs(draw, inputs); });
-        check("color_mask", [&] {
-            if (draw.require(0xa08e) != 15 || draw.require(0xa08f) != 15)
-                throw Error{"unsupported_color_mask", draw.offset};
+        std::optional<Profile> profile;
+        check("fragment_shader", [&] {
+            profile = resolve_draw_fragment(capture, draw, draw.require(0xa1b6)).profile;
         });
-        check("vertex_shader", [&] { resolve_primitive_vertex(capture, draw); });
-        check("fragment_shader", [&] { validate_draw_fragment(capture, draw, inputs); });
-        auto primitive = [&] { return PrimitiveViews(draw, memory); };
-        check("vertices", [&] { primitive().vertices(); });
-        check("selectors", [&] { primitive().selectors(); });
-        check("viewport", [&] { primitive().viewport(); });
-        check("dimensions", [&] { primitive().dimensions(); });
-        if (inputs == 1) {
-            check("parameters", [&] { parameter_buffer(draw).load<2>(0, memory); });
-            check("phase", [&] { phase_buffer(draw).load<1>(0x570, memory); });
+        report << " profile=" << (profile ? profile_name(*profile) : "unresolved");
+
+        // Only the checked shader pair establishes which SH words may
+        // be interpreted as descriptors or pointers into captured memory.
+        if (vertex && profile) {
+            auto primitive = [&] { return PrimitiveViews(draw, memory); };
+            check("vertices", [&] { primitive().vertices(); });
+            check("selectors", [&] { primitive().selectors(); });
+            check("viewport", [&] { primitive().viewport(); });
+            check("dimensions", [&] { primitive().dimensions(); });
+            if (*profile == Profile::modulated || *profile == Profile::procedural) {
+                check("parameters", [&] {
+                    const auto pair = parameter_buffer(draw).load<2>(0, memory);
+                    if (*profile == Profile::procedural)
+                        for (auto word : pair) ProceduralProgram::validate_divisor(std::bit_cast<float>(word));
+                });
+                check("phase", [&] {
+                    const auto phase = phase_buffer(draw).load<1>(0x570, memory);
+                    if (*profile == Profile::procedural)
+                        ProceduralProgram::validate_phase(std::bit_cast<float>(phase[0]));
+                });
+            } else if (fragment_resource::is_filter(*profile)) {
+                check("filter_step", [&] {
+                    const auto step = phase_buffer(draw).load<1>(FilterProgram::step().byte_offset, memory);
+                    validate_filter_spacing(std::bit_cast<float>(step[0]), draw.offset);
+                });
+            }
         }
-        surfaces(draw);
+        surfaces(draw, vertex ? profile : std::nullopt);
         report << '\n';
     }
 
@@ -216,6 +259,7 @@ void print_requirements(const DrawRequirements& plan) {
         std::cout << "draw=" << i + 1 << " offset=" << draw.offset << " selectors=" << draw.selectors
                   << " viewport=" << draw.viewport << " dimensions=" << draw.dimensions;
         if (draw.parameters) std::cout << " parameters=" << *draw.parameters << " phase=" << *draw.phase;
+        if (draw.filter_step) std::cout << " filter_step=" << *draw.filter_step;
         std::cout << " missing_window_offset=" << draw.missing_window_offset << '\n';
     }
     std::cout << "audit=requirements ranges=" << plan.ranges.size() << " draws=" << plan.draws.size()

@@ -1,0 +1,92 @@
+"""Audit generated shader profiles without opening a GPU device."""
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def audit(mode, requirements=False):
+    capture = subprocess.check_output([sys.argv[2], mode], timeout=5)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "profile.ps5s"
+        path.write_bytes(capture)
+        command = [sys.argv[1], "--submission", path]
+        if requirements:
+            command.append("--requirements")
+        output = subprocess.check_output(command, text=True, timeout=5)
+    if not requirements:
+        assert "0x" not in output
+    return [dict(field.split("=", 1) for field in line.split()) for line in output.splitlines()]
+
+
+def no_scalars(draw):
+    assert {"parameters", "phase", "filter_step"}.isdisjoint(draw)
+
+
+first, second, third, summary = audit("procedural")
+assert summary["status"] == "checked" and first["profile"] == "procedural"
+assert first["parameters"] == first["phase"] == "ok" and "filter_step" not in first
+assert second["profile"] == "masked" and second["image_source"] == "prior_target"
+no_scalars(second)
+for mode in ("procedural_zero", "procedural_bad_y"):
+    first, _, _, summary = audit(mode)
+    assert first["parameters"] == "invalid_procedural_divisor" and first["phase"] == "ok", first
+    assert summary["status"] == "incomplete"
+first, _, _, summary = audit("procedural_nonfinite_phase")
+assert first["phase"] == "invalid_procedural_phase" and first["parameters"] == "ok", first
+assert summary["status"] == "incomplete"
+
+first, second, third, summary = audit("interpolated")
+assert summary["status"] == "checked" and first["profile"] == "modulated"
+assert second["profile"] == third["profile"] == "interpolated"
+no_scalars(second)
+
+for mode, profile in (("filter_x", "horizontal_filter"), ("filter_y", "vertical_filter")):
+    first, second, third, summary = audit(mode)
+    assert summary["status"] == "checked" and first["profile"] == profile
+    assert first["filter_step"] == "ok" and "phase" not in first and "parameters" not in first
+    assert "image1" not in first and first["image_version"] == "1"
+    *ranges, first, second, third, summary = audit(mode, True)
+    assert summary["ranges"] == "4" and "parameters" not in first and "phase" not in first
+    step = ranges[int(first["filter_step"])]
+    assert step["bytes"] == "4" and step["address"] == "0x15584" and step["captured"] == "true"
+    no_scalars(second)
+assert audit("filter_missing")[0]["filter_step"] == "missing_range"
+assert audit("filter_nan")[0]["filter_step"] == "invalid_filter_spacing"
+*ranges, first, second, third, summary = audit("filter_missing", True)
+assert ranges[int(first["filter_step"])]["captured"] == "false"
+
+first, second, third, summary = audit("alpha_history")
+assert summary["status"] == "checked" and summary["executed"] == "false"
+assert first["profile"] == third["profile"] == "alpha_composite"
+for slot in ("image", "image1", "image2"):
+    assert first[slot] == first[slot+"_clear"] == "ok"
+    assert first[slot+"_source"] == "clear" and first[slot+"_version"] == "1"
+assert third["image_version"] == "1" and third["image_source"] == "clear"
+assert third["image1_source"] == third["image2_source"] == "prior_target"
+assert third["image1_version"] == second["target_store_version"] == "2"
+assert third["image2_version"] == first["target_store_version"] == "2"
+no_scalars(first)
+no_scalars(third)
+assert "image1" not in second and "image2" not in second
+assert audit("alpha_overwrite")[-1]["fills"] == "missing_batch_release"
+
+first, _, _, summary = audit("alpha_unbound")
+assert summary["status"] == "checked" and first["image1"] == "unbound_zero"
+assert "image1_version" not in first and first["image2_version"] == "1"
+first, _, _, summary = audit("alpha_feedback")
+assert first["image2_source"] == "surface_feedback" and "target_store_version" not in first
+first, _, _, summary = audit("alpha_bad_image")
+assert summary["status"] == "incomplete" and first["image1"] == "unsupported_tiled_image"
+assert first["image"] == first["image2"] == "ok" and "image_version" not in first
+first, _, _, summary = audit("alpha_bad_sampler")
+assert first["image"] == first["image1"] == first["image2"] == "unsupported_sampler"
+assert "target_store_version" not in first
+assert audit("partial_mask")[2]["color_mask"] == "ok"
+assert audit("invalid_mask")[2]["color_mask"] == "unsupported_color_mask"
+
+for mode, field in (("filter_corrupt", "fragment_shader"), ("invalid_vertex", "vertex_shader")):
+    first, _, _, summary = audit(mode)
+    assert summary["status"] == "incomplete" and first[field] != "ok"
+    no_scalars(first)
+    assert {"image", "viewport", "vertices", "dimensions", "selectors", "target_store_version"}.isdisjoint(first)
