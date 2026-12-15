@@ -262,9 +262,9 @@ void fill_aliases() {
 
 int main() try {
     restore();
+    interleaved();
     partial();
     fill_aliases();
-    interleaved();
     auto unchanged = [](auto&){};
     reject("missing_draw_input", 5, unchanged, [](auto& r){ r.reset(); });
     reject("provider_failure", 4, unchanged, [](auto&){ throw Error{"provider_failure", 0}; });
