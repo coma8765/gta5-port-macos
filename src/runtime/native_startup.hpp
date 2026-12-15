@@ -131,7 +131,7 @@ struct MainCall {
     SurfacePass post_pass{}, stream_pass{}, restored_pass{}, following_pass{};
     std::array<SurfacePass, 3> third_draw_passes{};
     SurfacePass later_lines{}, later_restore{}, repeated_lines{}, sampler_pass{};
-    SamplerRestore sampler_restore{};
+    SamplerRestore sampler_restore{}, pixel_sampler{};
     SurfacePass compute_lines{}, compute_restore{}, repeated_triangles{};
     SurfacePass next_state{};
 

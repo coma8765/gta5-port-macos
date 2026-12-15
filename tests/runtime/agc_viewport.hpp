@@ -156,6 +156,18 @@ inline void test_surface_frame() {
         if (compute()) throw std::runtime_error("changed compute surface accepted");
         --saved[key];
     }
+    constexpr uint64_t pixel_target = 0x524000, pixel_return = old_return + 48;
+    saved[sp + 0x100] = pixel_return;
+    saved[sp + 0xf0] = saved[state + 0x6e8] = pixel_target;
+    auto pixel = [&] {
+        return valid_surface_frame(sp, dcb, pixel_return, other, word, state, pixel_target, 0x6e8);
+    };
+    if (!pixel() || compute() || split()) throw std::runtime_error("pixel target rejected");
+    for (auto key : {sp + 0xf0, sp + 0x100, sp + 0x148, sp + 0x150, sp + 0x168, state + 0x6e8}) {
+        ++saved[key];
+        if (pixel()) throw std::runtime_error("changed pixel surface accepted");
+        --saved[key];
+    }
     saved[sp + 0x100] = restored_return;
     saved[sp + 0xf0] = saved[state + 0x698] = post_target;
     if (restored()) throw std::runtime_error("earlier surface reused after selector restore");
@@ -192,11 +204,11 @@ inline void test_dispatched_surface() {
     const auto pending = saved;
     constexpr auto last_value = table + 115 * 8 + 4;
     put(last_value, 0x12345678u);
-    if (saved.commit(*engine, table, 115) || saved.commit(*engine, table + 8, 116) ||
-        !saved.commit(*engine, table, 116) || valid(false) || !valid(true))
+    if (saved.upload.commit(*engine, table, 115) || saved.upload.commit(*engine, table + 8, 116) ||
+        !saved.upload.commit(*engine, table, 116) || valid(false) || !valid(true))
         throw std::runtime_error("unexpected compute surface publication");
     put(last_value, 0x12345679u);
-    if (valid(true) || saved.commit(*engine, table, 116))
+    if (valid(true) || saved.upload.commit(*engine, table, 116))
         throw std::runtime_error("changed committed surface pair accepted");
     put(last_value, 0x12345678u);
     for (auto& word : dispatch) {
@@ -239,11 +251,11 @@ inline void test_dispatched_surface() {
     cursor.acquired(false);
     put(dcb + 16, packet + 20);
     saved = pending;
-    saved.prefix = 497;
+    saved.upload.prefix = 497;
     if (saved.matches(*engine, dcb, base, table, 497, false, cursor))
         throw std::runtime_error("surface exceeds remaining page");
-    saved.prefix = 496;
-    if (!saved.commit(*engine, table, 512) || !saved.matches(*engine, dcb, base, table, 512, true, cursor))
+    saved.upload.prefix = 496;
+    if (!saved.upload.commit(*engine, table, 512) || !saved.matches(*engine, dcb, base, table, 512, true, cursor))
         throw std::runtime_error("last surface slot rejected");
 }
 

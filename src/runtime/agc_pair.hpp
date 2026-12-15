@@ -84,21 +84,23 @@ struct PostDrawContext {
 };
 
 // The sampler's final acquire shares the inner wrapper with earlier
-// updates. Follow the outer frames back to the selected line state and
+// updates. Follow the outer frames back to the selected state and
 // to the target that was installed on the new register page.
 struct SamplerRestore {
     uint64_t sp{}, wrapper{}, resume{};
 
+    uint32_t selector{0x28};
+
     bool matches(uint64_t frame, uint64_t dcb, uint64_t owner, uint64_t slot, uint64_t target,
-                 const PostDrawContext& lines, auto word) const {
+                 const PostDrawContext& state, auto word) const {
         return sp && frame == sp && sp <= UINT64_MAX - 0x198 &&
                wrapper && resume && dcb && owner && target && slot &&
                slot <= UINT64_MAX - 7 && owner <= UINT64_MAX - slot - 7 &&
-               lines.sp == sp + 0x40 && lines.selector == 0x28 && lines.selected(owner, word) &&
+               state.sp == sp + 0x40 && state.selector == selector && state.selected(owner, word) &&
                word(owner + slot) == target &&
                word(sp + 0xa0) == dcb && word(sp + 0xa8) == target &&
                word(sp + 0xb8) == target && word(sp + 0xc8) == sp + 0xf8 &&
-               word(sp + 0xe0) == lines.state && word(sp + 0xe8) == target &&
+               word(sp + 0xe0) == state.state && word(sp + 0xe8) == target &&
                word(sp + 0xf8) == sp + 0x128 && word(sp + 0x100) == wrapper &&
                word(sp + 0x110) == target && word(sp + 0x128) == sp + 0x198 &&
                word(sp + 0x130) == resume;

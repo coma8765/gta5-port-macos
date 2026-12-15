@@ -23,12 +23,10 @@ inline bool valid_command_buffer(cpu::Engine& engine, uint64_t dcb, uint64_t bas
            engine.gpu_readable(base, size);
 }
 
-// The compute helper returns the dispatch packet address. Hold its
-// exact position and the current register prefix until the target upload
-// publishes its sixteen pairs. Sync packets can advance the cursor later.
-struct DispatchedSurface {
-    uint64_t packet{}, table{}, prefix{};
-    uint32_t groups{};
+// Both the dispatch and the sampler acquire lead to a sixteen-pair
+// append on the current page. Pin the cursor before the guest resumes.
+struct SurfaceUpload {
+    uint64_t end{}, table{}, prefix{};
 
     using Pairs = std::array<uint8_t, 16 * 8>;
     std::optional<Pairs> published{};
@@ -46,18 +44,33 @@ struct DispatchedSurface {
 
     bool matches(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t current_table,
                  uint64_t count, bool committed, const auto& cursor) const {
-        using Dispatch = std::array<uint32_t, 5>;
-        if (!packet || packet < base || packet > UINT64_MAX - sizeof(Dispatch) ||
-            !groups || !table || table != current_table || prefix > 512 - 16 ||
+        if (!end || !table || table != current_table || prefix > 512 - 16 ||
             committed != published.has_value() || count != prefix + (committed ? 16 : 0))
             return false;
-        const auto end = packet + sizeof(Dispatch);
         if (published) {
             Pairs pairs{};
             if (!cursor.matches(engine, dcb, base, end, table) ||
                 engine.memory().read(table + prefix * 8, pairs) != cpu::CopyResult::ok ||
                 pairs != *published) return false;
         } else if (!valid_command_buffer(engine, dcb, base, end, false, table)) return false;
+        return true;
+    }
+};
+
+struct DispatchedSurface {
+    using Dispatch = std::array<uint32_t, 5>;
+    SurfaceUpload upload{};
+    uint32_t groups{};
+
+    DispatchedSurface() = default;
+    DispatchedSurface(uint64_t packet, uint64_t table, uint64_t prefix, uint32_t groups)
+        : upload{packet + sizeof(Dispatch), table, prefix}, groups(groups) {}
+
+    bool matches(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t current_table,
+                 uint64_t count, bool committed, const auto& cursor) const {
+        if (!groups || upload.end < sizeof(Dispatch) || upload.end - sizeof(Dispatch) < base ||
+            !upload.matches(engine, dcb, base, current_table, count, committed, cursor)) return false;
+        const auto packet = upload.end - sizeof(Dispatch);
         std::array<uint8_t, sizeof(Dispatch)> bytes{};
         if (engine.memory().read(packet, bytes) != cpu::CopyResult::ok) return false;
         return std::bit_cast<Dispatch>(bytes) == Dispatch{0xc0031500, groups, 1, 1, 0x61};

@@ -318,6 +318,27 @@ inline void test_sampler_restore() {
         if (valid(site, lines)) throw std::runtime_error("changed sampler frame accepted");
         --value;
     }
+    // The later acquire uses the same wrapper but a different outer
+    // continuation, selector and sampled target.
+    constexpr SamplerRestore pixel{sp, site.wrapper, site.resume + 32, 0x31};
+    constexpr PostDrawContext selected{sp + 0x40, lines.resume + 32, lines.state + 128, 0x31};
+    constexpr uint64_t source = target + 256;
+    auto next = saved;
+    next[owner + 0xf70] = next[sp + 0xe0] = selected.state;
+    next[sp + 0x130] = pixel.resume;
+    next[owner + 0x6d0] = next[sp + 0xa8] = next[sp + 0xb8] = source;
+    next[sp + 0xe8] = next[sp + 0x110] = source;
+    auto pixel_valid = [&](const SamplerRestore& caller, const PostDrawContext& context) {
+        return caller.matches(sp, dcb, owner, 0x6d0, source, context,
+                              [&](auto address) { return next.at(address); });
+    };
+    if (!pixel_valid(pixel, selected) || pixel_valid(site, selected) || pixel_valid(pixel, lines))
+        throw std::runtime_error("wrong pixel sampler caller");
+    for (auto address : {owner + 0x6d0, owner + 0xf70, sp + 0x130, sp + 0xe0, sp + 0x110}) {
+        ++next[address];
+        if (pixel_valid(pixel, selected)) throw std::runtime_error("stale pixel sampler");
+        --next[address];
+    }
     auto state = lines;
     state.sp += 8;
     if (valid(site, state)) throw std::runtime_error("unrelated line frame accepted");

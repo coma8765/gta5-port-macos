@@ -121,6 +121,12 @@ inline void test_pixel_cursor() {
     if (cursor.reserve(*engine, args, base, true) != next || cursor.end != next + 72 ||
         !runtime::valid_command_buffer(*engine, dcb, base, next + 72, false, table))
         throw std::runtime_error("wrong end of post-compute pixel packet");
+    runtime::PixelPublication publication;
+    if (publication.can_sample() || !publication.can_reserve())
+        throw std::runtime_error("cursor enabled sampler before payload");
+    publication.ready = true;
+    if (!publication.can_sample() || publication.can_reserve())
+        throw std::runtime_error("replacement writer accepted after publication");
     constexpr auto out = dcb + 64;
     put(out, UINT64_MAX);
     put(dcb + 24, table + 4096);
