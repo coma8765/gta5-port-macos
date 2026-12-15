@@ -8,6 +8,20 @@ namespace ps5::gpu {
 // Bound its expanded size to the same budget as a PS5S submission.
 inline constexpr Word max_fill_threads = max_submission_bytes / 16;
 
+inline constexpr std::size_t max_fill_steps = 64;
+
+// A full overwrite cannot also be an immutable input in this profile.
+// Compare distances so the upper endpoint need never be materialized.
+inline bool fill_overlaps(const BufferExtent& dst, Address base, std::size_t bytes) {
+    return dst.address <= base ? base - dst.address < dst.size : dst.address - base < bytes;
+}
+
+inline void check_fill_input(const BufferExtent& dst, Address base, std::size_t bytes,
+                             std::size_t offset) {
+    if (bytes && fill_overlaps(dst, base, bytes))
+        throw Error{"fill_resource_alias", offset};
+}
+
 class FillDispatch {
     Address program;
     BufferExtent output;

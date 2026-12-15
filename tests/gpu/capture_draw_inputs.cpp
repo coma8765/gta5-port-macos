@@ -116,11 +116,85 @@ void reject(std::string_view expected, unsigned count, auto setup, auto corrupt)
     }
     throw std::runtime_error("invalid capture accepted");
 }
+
+void selectors_at(SubmissionCapture& c, Address address) {
+    // All three draws still share one pair, now above the 32-bit boundary.
+    for (Address table : {0x30000, 0x33000, 0x36000}) {
+        change(c, table, 0x96, Word(address));
+        change(c, table, 0x97, Word(address >> 32));
+    }
+}
+
+void fill_aliases() {
+    constexpr Address first = 0x200000000;
+    constexpr Address last = 0x200300000;
+    constexpr Address extent = 3 * 2 * 65536; // padded tiles, not just visible pixels
+    auto unchanged = [](auto&){};
+    for (Address address : {first, first - 4, first + extent - 4, last + 16}) {
+        reject("fill_resource_alias", 0, [=](auto& c) {
+            selectors_at(c, address);
+        }, unchanged);
+    }
+
+    // An existing snapshot would invalidate the same batch even when
+    // the five new requests are all disjoint from the destination.
+    reject("fill_resource_alias", 0, [=](auto& c) {
+        c.resources.push_back({last + 4, {0,0,0,0}});
+    }, unchanged);
+
+    // An unknown output format has no safe staging extent. Keep the
+    // diagnostic report available independently of capture eligibility.
+    reject("invalid_fill_destination", 0, [](auto& c) {
+        auto format = std::ranges::find(c.commands.words, 0x4bfac);
+        check(format != c.commands.words.end());
+        *format = 0;
+        check(draw_requirements(c).draws.size() == 3);
+    }, unchanged);
+
+    // The phase descriptor begins outside the fourth fill, but its active
+    // load lands exactly on the first word. Earlier inputs must not be read.
+    reject("fill_resource_alias", 0, [=](auto& c) {
+        constexpr Address base = last - 0x570;
+        change(c, 0x30000, 0x18, Word(base));
+        change(c, 0x30000, 0x19, 0x100000 | Word(base >> 32));
+    }, unchanged);
+
+    // Only the final draw uses this selector. Preflight must still reject
+    // it before calling the provider for any of the first draw's inputs.
+    reject("fill_resource_alias", 0, [=](auto& c) {
+        change(c, 0x36000, 0x96, Word(first));
+        change(c, 0x36000, 0x97, Word(first >> 32));
+    }, unchanged);
+
+    // Exact adjacency on either side is safe. Relocate the source snapshot
+    // as well, then verify all three draws resolve the same restored bytes.
+    for (Address address : {first - 8, first + extent}) {
+        auto c = stripped();
+        selectors_at(c, address);
+        const auto saved = c;
+        Source source;
+        auto& data = source.original.resources;
+        const auto pair = std::ranges::find(data, 0x12000, &Resource::address);
+        check(pair != data.end());
+        pair->address = address;
+        const auto restored = capture_draw_inputs(c, source);
+        check(c == saved && source.calls.size() == 5);
+        check(std::ranges::count(source.calls, address) == 1);
+        check(std::ranges::find(restored.resources, *pair) != restored.resources.end());
+        const auto plan = draw_requirements(restored);
+        check(plan.draws.size() == 3);
+        for (const auto& draw : plan.draws) {
+            const auto& range = plan.ranges.at(draw.selectors);
+            check(range.captured && range.address == address && range.size == 8);
+        }
+    }
+}
 }
 
 int main() try {
     restore();
     partial();
+    fill_aliases();
     auto unchanged = [](auto&){};
     reject("missing_draw_input", 5, unchanged, [](auto& r){ r.reset(); });
     reject("provider_failure", 4, unchanged, [](auto&){ throw Error{"provider_failure", 0}; });

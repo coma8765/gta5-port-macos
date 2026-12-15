@@ -61,11 +61,9 @@ inline Float4Buffer phase_buffer(const CommandEvent& draw) {
     return modulation_buffer(draw, 0x2c18, 91);
 }
 
-// Describe only the five indirect shader inputs and relative scissor
-// dependency in OBSERVED.md. No guest access or implied permission to read
-// memory. A producer must verify ownership, visibility and the observation
-// boundary separately. Never reuse a plan across submissions.
-inline DrawRequirements draw_requirements(const SubmissionCapture& capture) {
+namespace draw_detail {
+template<class OnDispatch>
+DrawRequirements collect(const SubmissionCapture& capture, OnDispatch on_dispatch) {
     fragment_resource::validate_capture(capture);
     std::vector<Snapshot> memory;
     for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
@@ -93,6 +91,7 @@ inline DrawRequirements draw_requirements(const SubmissionCapture& capture) {
         if (!cmd) continue;
         if (cmd->kind == CommandKind::dispatch) {
             if (!result.draws.empty()) throw Error{"dispatch_after_draw", cmd->offset};
+            on_dispatch(*cmd);
             continue;
         }
         if (result.draws.size() == max_audit_draws)
@@ -118,5 +117,14 @@ inline DrawRequirements draw_requirements(const SubmissionCapture& capture) {
     }
     if (result.draws.empty()) throw Error{"missing_draw", capture.commands.words.size()};
     return result;
+}
+}
+
+// Describe only the five indirect shader inputs and relative scissor
+// dependency in OBSERVED.md. No guest access or implied permission to read
+// memory. A producer must verify ownership, visibility and the observation
+// boundary separately. Never reuse a plan across submissions.
+inline DrawRequirements draw_requirements(const SubmissionCapture& capture) {
+    return draw_detail::collect(capture, [](const CommandEvent&) {});
 }
 }

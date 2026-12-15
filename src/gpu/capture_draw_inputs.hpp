@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu/draw_requirements.hpp"
+#include "gpu/fill_dispatch.hpp"
 
 namespace ps5::gpu {
 // Call synchronously while the submission and input allocations are frozen
@@ -9,7 +10,18 @@ namespace ps5::gpu {
 // Never satisfy requests from a later observation or synthesize CX state.
 template<class Provider>
 SubmissionCapture capture_draw_inputs(const SubmissionCapture& capture, Provider&& provider) {
-    const auto plan = draw_requirements(capture);
+    // Decode destinations from the same reduced commands as the draws.
+    // The diagnostic audit can still report dependencies independently
+    // when the dispatch layout is unsupported for staging.
+    struct Write {
+        BufferExtent extent;
+        std::size_t offset;
+    };
+    std::vector<Write> writes;
+    const auto plan = draw_detail::collect(capture, [&](const CommandEvent& cmd) {
+        if (writes.size() == max_fill_steps) throw Error{"fill_batch_limit", cmd.offset};
+        writes.push_back({FillDispatch(cmd).destination(), cmd.offset});
+    });
 
     // Validate the entire proposed PS5S layout before the first callback.
     // Partial snapshots must not be combined, patched or read a second time.
@@ -32,6 +44,14 @@ SubmissionCapture capture_draw_inputs(const SubmissionCapture& capture, Provider
         return BufferRange{b.address, b.words.size() * sizeof(Word)};
     };
     validate_ranges(words(capture.commands), words(capture.vertex), words(capture.fragment), layout);
+
+    // Check both existing snapshots and proposed reads. Even a valid
+    // provider cannot recover a post-dispatch value from the frozen input.
+    for (const auto& [dst, offset] : writes) {
+        check_fill_input(dst, capture.commands.address, capture.commands.words.size() * sizeof(Word), offset);
+        for (const auto& range : layout)
+            check_fill_input(dst, range.address, range.bytes, offset);
+    }
 
     auto staged = capture;
     staged.resources.reserve(layout.size());
