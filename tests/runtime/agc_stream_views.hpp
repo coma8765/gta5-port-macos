@@ -1,0 +1,63 @@
+#pragma once
+#include "runtime/agc_vertex_copy.hpp"
+
+inline void test_stream_views() {
+    using namespace ps5;
+    constexpr uint64_t sp = 0x100008, dcb = 0x101000, owner = 0x102000, bias = 0x800000;
+    constexpr uint64_t base = 0x100000000, dst = base + 0x3fcc00, stream = base + 0x400000;
+    constexpr uint64_t capacity = 300 * 8192, mapping = 38 * 65536;
+    auto engine = cpu::unicorn();
+    engine->map(sp - 8, 16384, 6);
+    engine->map(base, 0x400000 + mapping, 6);
+    engine->protect_data(base, 0x400000 + mapping, 6);
+    auto put = [&](uint64_t address, uint64_t value) {
+        engine->write(address, std::bit_cast<std::array<uint8_t, 8>>(value));
+    };
+    put(dcb, base);
+    put(dcb + 8, stream);
+    put(dcb + 16, base + 128);
+    put(dcb + 24, dst);
+    cpu::Registers r{};
+    r.rsp = sp;
+    r.rbp = sp + 0x28;
+    r.rdi = dst;
+    r.rsi = dcb - 68;
+    r.rdx = 32;
+    put(sp + 0x28, sp + 0x68);
+    put(sp + 0x30, bias + 0x1a242);
+    put(sp + 0x40, dcb);
+    put(sp + 0x48, dcb);
+    put(sp + 0x68, sp + 0x98);
+    put(sp + 0x70, bias + 0x261d56);
+    put(sp + 0x98, sp + 0x108);
+    put(sp + 0xa0, bias + 0x26236f);
+    put(sp + 0xe8, owner);
+    put(sp + 0xf0, owner);
+    put(sp + 0x108, sp + 0x188);
+    put(sp + 0x110, bias + 0x263b32);
+    put(owner, stream);
+    runtime::VertexDescriptors original{};
+    original.fill(0x38);
+    engine->write(dst, original);
+    for (uint64_t offset : {0, 16}) {
+        put(r.rsi + offset, (32ull << 48) | (stream + offset));
+        put(r.rsi + offset + 8, (0x1234ull << 32) | (capacity / 32));
+    }
+    runtime::PlatformCall site{runtime::Service::copy, 1, bias + 0x24f1f, sp, dst, r.rsi, 32, stream};
+    runtime::PlatformCall upload{runtime::Service::copy, 1, bias + 0x167f, 0, stream, 0, mapping, owner};
+    auto valid = [&] { return runtime::valid_stream_views(*engine, r, site, upload, dcb, base,
+                                                        base + 128, bias, owner, original); };
+    if (!valid()) throw std::runtime_error("streamed vertex views rejected");
+    for (auto address : {sp + 0x28, sp + 0x30, sp + 0x40, sp + 0x48, sp + 0x68, sp + 0x70,
+                         sp + 0x98, sp + 0xa0, sp + 0xe8, sp + 0xf0, sp + 0x108, sp + 0x110,
+                         dcb + 16, dcb + 24, owner, dst, dst + 31, r.rsi, r.rsi + 6, r.rsi + 8,
+                         r.rsi + 16, r.rsi + 22, r.rsi + 24}) {
+        std::array<uint8_t, 1> before{};
+        engine->read(address, before);
+        engine->write(address, std::array{uint8_t(before[0] ^ 1)});
+        if (valid()) throw std::runtime_error("mutated stream view accepted");
+        engine->write(address, before);
+    }
+    put(r.rsi + 8, mapping / 32);
+    if (valid()) throw std::runtime_error("stream mapping padding included");
+}

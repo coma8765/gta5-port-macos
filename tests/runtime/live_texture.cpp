@@ -1,3 +1,4 @@
+#include "agc_stream_views.hpp"
 #include "agc_tail_copy.hpp"
 #include "agc_primitive_frame.hpp"
 #include "records.hpp"
@@ -1817,6 +1818,7 @@ int main(int argc, char** argv) try {
     test_post_draw_list();
     test_primitive_frame();
     test_tail_copy();
+    test_stream_views();
     test_agc_prim();
     test_primitive_groups();
     test_agc_pixel();

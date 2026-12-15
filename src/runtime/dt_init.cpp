@@ -435,7 +435,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     services::Random random;
     uint64_t update_voice{}, update_gain_sp{};
     std::optional<VertexDescriptors> staged_vertices, drawn_vertices;
-    uint64_t tail_cursor{};
+    uint64_t tail_cursor{}, views_cursor{};
     uint64_t vertex_entry{}, vertex_cursor{};
     PendingUcPair uc_pair;
     PendingContextPair cx_pair;
@@ -681,6 +681,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 next = *copy;
                 next->source = first_primitive + 8;
                 next->output = primitive_destination + 8;
+            } else if (const auto& views = main.stream_views; views && views_cursor && ret == views->return_pc) {
+                if (!update_active || surface_pass || joined_workers != parked.size() ||
+                    lookup != main.launch_calls.end() || !drawn_vertices || !main.stream_upload ||
+                    !direct_memory.mapped(views->options, main.stream_upload->length) ||
+                    !valid_stream_views(engine, event.exit.state, *views, *main.stream_upload, command_buffer,
+                                        command_base, views_cursor, main.topology_bias, main.nested_surface.storage,
+                                        *drawn_vertices)) return event;
+                next = *views;
             } else if (const auto& vertex = main.vertex_copy; vertex && ret == vertex->return_pc) {
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
                     lookup != main.launch_calls.end() || !direct_memory.mapped(vertex->options, 65536) ||
@@ -883,6 +891,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             pending_boundary = true;
         }
         const auto& call = next ? *next : *site++;
+        if (views_cursor && (!main.stream_views || call.service != Service::copy ||
+            call.return_pc != main.stream_views->return_pc || call.rsp != main.stream_views->rsp)) return event;
         if (tail_cursor && (!main.tail_copy || call.service != Service::copy ||
             call.return_pc != main.tail_copy->return_pc)) return event;
         if (primitive_destination && (!main.primitive_copy || call.service != Service::copy ||
@@ -976,8 +986,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
-            if (tail_cursor) {
+            if (views_cursor) {
                 drawn_vertices.reset();
+                views_cursor = 0;
+            }
+            if (tail_cursor) {
+                views_cursor = tail_cursor;
                 tail_cursor = 0;
             }
             if (primitive_destination) tail_cursor = primitive_destination + 56;
