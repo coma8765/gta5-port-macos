@@ -32,6 +32,10 @@ assert reject(capture, "--verify", "--verify")["reason"] == "invalid_arguments"
 assert reject(b"PS5S", "--verify") == {
     "reason": "truncated_submission", "stage": "submission", "byte_offset": "4"}
 for options in ((), ("--verify",)):
+    overflow = reject(fixture("fill_overflow"), *options)
+    assert overflow == dict(reason="buffer_overflow", origin="generated", queue="1",
+                            sequence="1", prior_draws="0", stage="resource",
+                            packet_word_offset="31"), overflow
     trailing = reject(fixture("alpha_overwrite"), *options)
     assert trailing == dict(reason="missing_batch_release", origin="generated", queue="1",
                             sequence="1", prior_draws="3", stage="resource",

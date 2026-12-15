@@ -80,7 +80,7 @@ FillBatch::FillBatch(const SubmissionCapture& capture, FillScope scope) {
     // ordinals let the consumer place each overwrite at its actual boundary.
     std::size_t draws = 0;
     const auto frame = CommandReducer{}.reduce_frame(input, capture.commands.address);
-    for (const auto& event : frame.events) {
+    for (const auto& event : frame.events) try {
         const auto* cmd = std::get_if<CommandEvent>(&event);
         if (!cmd) continue;
         if (cmd->kind == CommandKind::draw) {
@@ -116,6 +116,17 @@ FillBatch::FillBatch(const SubmissionCapture& capture, FillScope scope) {
             outputs[slot].value = expected;
         }
         steps.push_back({code, dispatch.payload(), expected, slot, cmd->offset, draws});
+    } catch (Error& e) {
+        // Resource helpers have no packet context. Attach the dispatch
+        // here, while preserving any compute shader PC from the decoder.
+        const auto& cmd = std::get<CommandEvent>(event);
+        e.prior_draws = draws;
+        if (!e.stage || std::string_view(e.stage) != "compute") {
+            e.offset = cmd.offset;
+            if (!e.stage) e.at_word("packet", input.words);
+            e.word_address = capture.commands.address + cmd.offset * sizeof(Word);
+        }
+        throw;
     }
 }
 

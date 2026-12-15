@@ -148,10 +148,10 @@ class ObservedBatch {
     static FillBatch ordered_fills(const ps5::gpu::SubmissionCapture& capture) try {
         return FillBatch(capture, FillScope::all);
     } catch (ps5::gpu::Error& e) {
-        // Fill registration and alias checks run before this adapter walks
-        // the frame. Recover the boundary for packet errors on this path.
+        // Dispatch validation retains its location directly. Earlier
+        // packet binding checks can fail before the frame is reduced.
         using namespace ps5::gpu;
-        if (e.offset && (!e.stage || std::string_view(e.stage) == "packet")) {
+        if (!e.prior_draws && e.offset && (!e.stage || std::string_view(e.stage) == "packet")) {
             std::vector<Snapshot> memory;
             for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
             try {

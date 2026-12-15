@@ -80,7 +80,7 @@ static int replay(const SubmissionCapture& capture, bool verify) {
         std::cerr << " stage=" << where;
         if (where == "fragment" || where == "vertex" || where == "compute")
             std::cerr << " shader_word_offset=" << e.offset;
-        else if (where == "packet" || std::string_view(stage) == "packet")
+        else if (where == "packet" || (std::string_view(stage) == "packet" && e.word_address))
             std::cerr << " packet_word_offset=" << e.offset;
         if (e.bytes) std::cerr << " range_bytes=" << e.bytes;
         std::cerr << '\n';

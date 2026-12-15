@@ -85,6 +85,10 @@ int main(int argc, char** argv) {
         c.sequence = 93;
         if (mode == "second_mask") set(0x34000, 0x8f, 14);
         if (mode == "second_shader") bytes(0x300060000)[42 * sizeof(Word)] ^= 1;
+    } else if (mode == "fill_overflow") {
+        // First destination ends above the 48-bit address limit.
+        c.commands.words.at(23) = 0xfffffffc;
+        c.commands.words.at(24) = 0x0010ffff;
     } else if (mode == "invalid_vertex") bytes(0x300020000)[0] ^= 1;
     else if (mode == "partial_mask") c = observed_fixture(false,14);
     else if (mode == "invalid_mask") c = observed_fixture(false,15,14);
