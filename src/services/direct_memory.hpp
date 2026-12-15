@@ -97,6 +97,19 @@ public:
         return false;
     }
 
+    // Capture may read a subrange of one mapped GPU allocation. A
+    // reserved physical offset has no virtual address until map_named
+    // commits. Engine GPU permissions are an independent requirement.
+    [[nodiscard]] bool gpu_contains(uint64_t address, uint64_t size) const {
+        if (!size) return false;
+        for (const auto& [_, allocation] : allocations) {
+            if (allocation.cpu_only || !allocation.address || address < allocation.address) continue;
+            if (size <= allocation.size && address - allocation.address <= allocation.size - size)
+                return true;
+        }
+        return false;
+    }
+
     // Guest CPU ranges may start inside one live CPU-only mapping. Check
     // the offset by subtraction so a wrapped end cannot pass.
     bool cpu_contains(uint64_t address, uint64_t size) const {
