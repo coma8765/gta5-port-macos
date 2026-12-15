@@ -742,6 +742,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->compute_lines = state_pass(0x28, 0x2625d3, 0x2d773f8);
                                 startup.main_call->compute_restore = state_pass(0x20, 0x2625f3, 0x2d77338);
                                 startup.main_call->repeated_triangles = state_pass(0x20, 0x262613, 0x2d77338);
+                                startup.main_call->direct_sample_return = image.bias + 0x262769;
                                 startup.main_call->pixel_sampler = {
                                     main_sp - 0x5c8, image.bias + 0x35ca, image.bias + 0x26265c, 0x31};
                                 startup.main_call->next_state = state_pass(0x31, 0x262633, 0x2d774d0,
@@ -763,6 +764,15 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 updates.back().callers = PlatformCall::Callers{
                                     split_sp + 0x38, split_sp + 0xd8, image.bias + 0x267403, image.bias + 0x1c928};
                                 const auto split_callers = updates.back().callers;
+                                auto& direct_surface = startup.main_call->direct_surface;
+                                direct_surface = startup.main_call->nested_surface;
+                                direct_surface.parent_resume = image.bias + 0x262786;
+                                direct_surface.target = image.bias + 0x2d75d9c;
+                                auto restart = updates.back();
+                                restart.rsp = direct_surface.sp;
+                                restart.callers->rbp = direct_surface.sp + 0x38;
+                                restart.callers->parent = direct_surface.sp + 0xd8;
+                                updates.push_back(restart);
                                 updates.push_back({Service::cx_address, context_address, image.bias + 0x3234d,
                                                    split_sp, dcb, 0, image.bias + 0x267403, image.bias + 0x27ce0});
                                 updates.back().callers = split_callers;

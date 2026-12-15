@@ -139,6 +139,24 @@ struct MainCall {
     SurfacePass next_state{}, pixel_restore{}, pixel_follow{};
 
     std::array<SamplerRestore, 3> direct_samplers{};
+    uint64_t direct_sample_return{};
+    NestedSurface direct_surface{};
+
+    // The fourth draw samples the last pixel target after a compute
+    // dispatch. Its caller no longer keeps the earlier state in +0xe0.
+    bool after_direct_sample(uint64_t sp, uint64_t dcb, auto word) const {
+        const auto owner = nested_surface.storage;
+        const auto target = next_state.target;
+        return sp && sp == pixel_sampler.sp && sp <= UINT64_MAX - 0x198 && dcb && target &&
+               next_state.slot == 0x6e8 && owner && owner <= UINT64_MAX - next_state.slot - 7 &&
+               pixel_sampler.wrapper && direct_sample_return && direct_sample_return != pixel_sampler.resume &&
+               word(owner + next_state.slot) == target && word(sp + 0xa0) == dcb &&
+               word(sp + 0xa8) == target && word(sp + 0xb8) == target &&
+               word(sp + 0xc8) == sp + 0xf8 && word(sp + 0xe8) == target &&
+               word(sp + 0xf8) == sp + 0x128 && word(sp + 0x100) == pixel_sampler.wrapper &&
+               word(sp + 0x110) == target && word(sp + 0x128) == sp + 0x198 &&
+               word(sp + 0x130) == direct_sample_return && word(sp + 0x178) == owner;
+    }
 
     bool direct_sampler(size_t index, uint64_t sp, uint64_t dcb, auto word) const {
         const SurfacePass* sources[]{&sampler_pass, &post_pass, &third_draw_passes.back()};
