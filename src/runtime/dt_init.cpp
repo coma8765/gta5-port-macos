@@ -980,6 +980,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!update_active || viewport.return_pc != ret || viewport.rsp != event.exit.state.rsp)
                     return event;
                 next = viewport;
+                if (tile == gpu::outer_stream_limit)
+                    next->parent_return = main.topology_bias + 0x262965;
             } else if (target_dispatch.packet || draw_sync.packet) {
                 if (!update_active || target_site == main.outer_sync.end() ||
                     target_site->return_pc != ret || target_site->rsp != event.exit.state.rsp)
@@ -1117,7 +1119,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 call.output != 10 || call.source != call.rsp + 72 ||
                 !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end, false, pixel_cursor.table) ||
                 !outer_viewport.frame(call.rsp, main.topology_bias, command_buffer, main.nested_surface.storage,
-                                      [&](uint64_t a) { return stack_word(engine, a); })) return event;
+                                      [&](uint64_t a) { return stack_word(engine, a); },
+                                      tile == gpu::outer_stream_limit)) return event;
         }
         const bool target_sync = target_dispatch.packet || draw_sync.packet;
         if (target_sync) {
@@ -1223,6 +1226,25 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (restarting && context.drawn && call.service != Service::cx_indirect) return event;
         if (restarting && !restarted_target.published && !context.drawn && (call.output != 16 ||
             call.service != (context.pending ? Service::cx_add : Service::cx_copy))) return event;
+        if (surface_pass == &main.after_tiles && (call.service == Service::pixel_direct ||
+            (call.service == Service::payload && direct_offset == 12))) {
+            const auto writer = direct_packet ? direct_sp : call.rsp;
+            auto word = [&](uint64_t a) { return stack_word(engine, a); };
+            if (!main.after_tiles.context.selected(main.nested_surface.storage, word) ||
+                writer > UINT64_MAX - 0x40 || !valid_pixel_frame(engine, writer, main.topology_bias,
+                    main.topology_bias + 0x1d46d) || !main.after_tiles.context.after_tiles(writer + 0x40,
+                    main.topology_bias, word) || word(writer + 0xe0) != main.after_tiles.context.state ||
+                word(writer + 0x130) != main.after_tiles.context.resume ||
+                !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end,
+                                      direct_packet != 0, pixel_cursor.table)) return event;
+        }
+        if (pending_context == &main.after_tiles || (!prim_step && !rebind_step && surface_pass == &main.after_tiles &&
+            (call.service == Service::cx_copy || call.service == Service::cx_add) && call.output == 1)) {
+            if (context.count < 10 || !outer_viewport.closes(engine, context.table, 10, context.table + 80, tile) ||
+                !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end, false, pixel_cursor.table) ||
+                !main.after_tiles.context.after_tiles(call.rsp, main.topology_bias,
+                    [&](uint64_t address) { return stack_word(engine, address); })) return event;
+        }
         if (pending_context && (call.service != Service::cx_copy || call.output != 1 ||
             main.context_pairs.empty() || call.length != main.context_pairs.front().wrapper))
             return event;
@@ -2546,7 +2568,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     !call.callers || !call.callers->matches(event.exit.state, word) || call.output != command_buffer ||
                     !outer_viewport.closes(engine, context.table, context.count, event.exit.state.rsi, tile) ||
                     !outer_viewport.frame(call.rsp, main.topology_bias, command_buffer,
-                                          main.nested_surface.storage, word) ||
+                                          main.nested_surface.storage, word, tile == gpu::outer_stream_limit) ||
                     !outer_viewport.next_tile(call.rsp, word, tile) ||
                     !valid_viewport_source(engine, main.viewport_template, call.rsp + 72) ||
                     !valid_command_buffer(engine, command_buffer, command_base,
@@ -2772,7 +2794,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 call.service == Service::uc_indirect) {
                 if (!run(cx ? cx_indirect_binding : uc ? uc_indirect_binding : sh_indirect_binding, [&](const auto& args) {
                     if (restart && args.rdi == dcb) {
-                        const bool outer = next_pass == &main.after_six || surface_pass == &main.after_six;
+                        const bool outer = next_pass == &main.after_six || surface_pass == &main.after_six ||
+                                           surface_pass == &main.after_tiles;
                         if (outer && (pixel_cursor.end != restart_end ||
                             !valid_command_buffer(engine, dcb, command_base, restart_end, false, pixel_cursor.table)))
                             throw std::runtime_error("changed_outer_cursor");
@@ -3030,9 +3053,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (context.pending || !outer_viewport.destination || direct_writer_sp ||
                     call.rsp > UINT64_MAX - 0x60 || nested_target != &main.nested_surface) return event;
                 viewport_pending = false;
-                outer_writer = true;
-                direct_writer_sp = call.rsp + 0x60;
-                sync_end = pixel_cursor.end;
+                if (tile < gpu::outer_stream_limit) {
+                    outer_writer = true;
+                    direct_writer_sp = call.rsp + 0x60;
+                    sync_end = pixel_cursor.end;
+                } else pending_context = &main.after_tiles;
             }
             if (target_sync && ++target_site == main.outer_sync.end()) {
                 if (call.service != Service::acquire || call.source) return event;
@@ -3041,7 +3066,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     draw_sync = {};
                     restart_end = pixel_cursor.end;
                     ++tile;
-                    viewport_restart = tile < gpu::outer_stream_limit;
+                    viewport_restart = true;
                 } else {
                     target_dispatch = {};
                     viewport_pending = true;

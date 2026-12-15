@@ -101,6 +101,67 @@ inline void test_outer_viewport() {
     }
 }
 
+inline void test_restored_viewport() {
+    using namespace ps5::runtime;
+    constexpr uint64_t sp = 0x100008, bias = 0x400000, dcb = 0x200000, owner = 0x300000;
+    constexpr uint32_t exit_index = 11;
+    OuterViewport viewport{};
+    std::map<uint64_t, uint64_t> saved{
+        {sp + 0xc8, 320}, {sp + 0xd0, 180}, {sp + 0xe8, 320},
+        {sp + 0xf0, 0x3f80000000000000ull}, {sp + 0x100, dcb},
+        {sp + 0x138, sp + 0x1a8}, {sp + 0x140, bias + 0x262965},
+        {sp + 0x158, 0x42b400000000000bull}, {sp + 0x160, 144ull << 32},
+        {sp + 0x168, (11ull << 32) | 2544}, {sp + 0x188, owner},
+        {sp + 0x190, owner}, {sp + 0x1a8, sp + 0x228},
+        {sp + 0x1b0, bias + 0x263b32}};
+    auto word = [&](uint64_t a) { return saved.at(a); };
+    auto valid = [&] {
+        return viewport.frame(sp, bias, dcb, owner, word, true) &&
+               viewport.next_tile(sp, word, exit_index);
+    };
+    if (!valid() || viewport.frame(sp, bias, dcb, owner, word) ||
+        viewport.next_tile(sp, word, 1) || viewport.next_tile(sp, word, exit_index - 1) ||
+        viewport.next_tile(sp, word, exit_index + 1))
+        throw std::runtime_error("restore confused with loop body");
+    for (auto& item : saved) {
+        ++item.second;
+        if (valid()) throw std::runtime_error("changed restore frame");
+        --item.second;
+    }
+    // The next state frame starts 80 bytes above the viewport.
+    constexpr auto context_sp = sp + 0x50;
+    PostDrawContext selected{context_sp, bias + 0x26299d, bias + 0x2d773e0, 0x27};
+    saved[owner + 0xe30] = selected.state;
+    auto active = [&] {
+        return selected.after_tiles(context_sp, bias, word) && selected.selected(owner, word);
+    };
+    if (!active()) throw std::runtime_error("post-loop context rejected");
+    for (auto a : {sp + 0x158, sp + 0x160, sp + 0x168, owner + 0xe30}) {
+        ++saved[a];
+        if (active()) throw std::runtime_error("changed post-loop context");
+        --saved[a];
+    }
+    selected.selector = 0x24;
+    if (active()) throw std::runtime_error("reused prior selector at loop exit");
+    selected.selector = 0x27;
+    selected.resume = bias + 0x262830;
+    if (active()) throw std::runtime_error("reused prior return at loop exit");
+    saved[sp + 0x140] = bias + 0x2628fb;
+    if (valid()) throw std::runtime_error("loop resume accepted at restore");
+    saved[sp + 0x140] = bias + 0x262965;
+    saved[sp + 0x168] = (10ull << 32) | 2400;
+    saved[sp + 0x158] = 10;
+    if (valid()) throw std::runtime_error("early viewport restore");
+    saved[sp + 0x168] = (11ull << 32) | 2544;
+    saved[sp + 0x158] = 11;
+    saved[sp + 0xf0] = 0;
+    if (!valid()) throw std::runtime_error("unrelated upper dword rejected");
+    auto missing = [](uint64_t) -> uint64_t { throw std::runtime_error("unbounded restore read"); };
+    if (viewport.restored(UINT64_MAX - 0x168, missing) ||
+        viewport.frame(sp, UINT64_MAX - 0x2628fb, dcb, owner, missing, true))
+        throw std::runtime_error("restore arithmetic overflow");
+}
+
 inline void test_second_viewport() {
     using namespace ps5::runtime;
     constexpr uint64_t sp = 0x100008;
@@ -505,6 +566,7 @@ inline void test_agc_viewport() {
     test_dispatched_surface();
     test_outer_viewport();
     test_second_viewport();
+    test_restored_viewport();
     test_surface_frame();
     test_viewport_pairs<10>();
     test_viewport_pairs<16>();

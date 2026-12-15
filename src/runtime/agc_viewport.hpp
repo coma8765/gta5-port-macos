@@ -43,10 +43,12 @@ struct OuterViewport {
     uint64_t destination{};
     Bytes snapshot{};
 
-    bool frame(uint64_t sp, uint64_t bias, uint64_t dcb, uint64_t owner, auto word) const {
+    bool frame(uint64_t sp, uint64_t bias, uint64_t dcb, uint64_t owner, auto word,
+               bool restore = false) const {
+        const uint64_t resume = restore ? 0x262965 : 0x2628fb;
         return sp && sp <= UINT64_MAX - 0x22f && bias && bias <= UINT64_MAX - 0x263b32 &&
                owner && dcb && word(sp + 0x100) == dcb && word(sp + 0x138) == sp + 0x1a8 &&
-               word(sp + 0x140) == bias + 0x2628fb && word(sp + 0x188) == owner &&
+               word(sp + 0x140) == bias + resume && word(sp + 0x188) == owner &&
                word(sp + 0x190) == owner && word(sp + 0x1a8) == sp + 0x228 &&
                word(sp + 0x1b0) == bias + 0x263b32;
     }
@@ -60,7 +62,20 @@ struct OuterViewport {
         return engine.memory().read(destination, bytes) == cpu::CopyResult::ok && bytes == snapshot;
     }
 
+    // At loop exit the guest restores the original rectangle. The
+    // preceding draw is still the last tile, not an additional slice.
+    bool restored(uint64_t sp, auto word) const {
+        return sp && sp <= UINT64_MAX - 0x16f &&
+               word(sp + 0xc8) == 320 && word(sp + 0xd0) == 180 &&
+               word(sp + 0xe8) == 320 && uint32_t(word(sp + 0xf0)) == 0 &&
+               uint32_t(word(sp + 0x158)) == gpu::outer_stream_limit &&
+               word(sp + 0x160) == (144ull << 32) &&
+               word(sp + 0x168) == ((uint64_t(gpu::outer_stream_limit) << 32) |
+                                    gpu::outer_first(gpu::outer_stream_limit - 1));
+    }
+
     bool next_tile(uint64_t sp, auto word, uint32_t tile = 1) const {
+        if (tile == gpu::outer_stream_limit) return restored(sp, word);
         if (!tile || tile >= gpu::outer_stream_limit) return false;
         const uint64_t left = tile % 4 * 320;
         const uint64_t top = tile / 4 * 180;
