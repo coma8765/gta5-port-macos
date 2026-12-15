@@ -530,3 +530,33 @@ python3 tests/gpu/pixel_replay.py build/experiments/gpu/gpu_replay build/pixel.b
 build/experiments/gpu/gpu_replay build/pixel/attributes.ps5s --rdna-pixel > build/typed.rgba
 cmp build/pixel/rectangle.rgba build/typed.rgba
 ```
+
+### Interpolated fragment probe
+
+`gpu_interpolation_metal` accepts one little-endian GFX10.3 fragment entry
+from its first instruction through `s_endpgm`. A registered code allocation
+can include other data beyond that boundary. Resolve the entry from its
+verified LO/HI pair and decode instructions through the terminator before
+supplying a file. Keep local shader binaries out of source control.
+
+The probe expects perspective color in ATTR0, UV in ATTR1.xy, the image in
+s[0:7], the sampler in s[8:11] and the parameter base in s12. It supplies
+controlled vertices and a 4×4 RGBA8 texture. Metal samples with normalized
+nearest coordinates, multiplies by the interpolated color and applies the
+compressed export's round-toward-zero conversion. The host checks all four
+channels of all 256 pixels against a separate numeric reference.
+
+```sh
+cmake --build build --target gpu_interpolation_metal --parallel 6
+llvm-mc -triple=amdgcn -mcpu=gfx1030 -filetype=obj tests/gpu/interpolation.s -o build/interpolation.o
+llvm-objcopy -O binary --only-section=.text build/interpolation.o build/interpolation.bin
+run=$(mktemp -d)
+probe=build/experiments/gpu/gpu_interpolation_metal
+"$probe" build/interpolation.bin "$run/control.rgba"
+"$probe" "$FRAGMENT_ENTRY" "$run/fragment.rgba"
+cmp "$run/control.rgba" "$run/fragment.rgba"
+```
+
+The optional output path must be new. Successful comparison establishes
+fragment behavior for these inputs. It gives no evidence of driver submission,
+the original draw's vertex processing, texture contents or presentation.
