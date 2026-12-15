@@ -22,7 +22,12 @@ inline Binding binding(const SubmissionCapture& capture, std::size_t draw_index)
     std::optional<Binding> current;
     std::size_t index = 0;
     for (const auto& p : inspect({words, memory})) {
-        if (p.opcode == 0x63) {
+        if (p.opcode == 0x12) {
+            // Mirror the frame reducer. A reset invalidates inherited SH state.
+            if (words[p.offset] != 0xc0001200 || p.payload[0] > 15)
+                throw Error{"unsupported_frame_reset", p.offset};
+            current.reset();
+        } else if (p.opcode == 0x63) {
             // capture_agc_shaders preserves one exact snapshot per SH list.
             const auto it = std::ranges::find(memory, p.address, &Snapshot::address);
             if (!p.address || it == memory.end() || it->data.size() > 4096 ||
@@ -89,7 +94,10 @@ inline std::optional<Allocation> match(const Resource& r, const Binding& program
     auto section = [&](std::size_t field, Address bytes, unsigned alignment) {
         const auto pointer = read(r, field, 8);
         if (!pointer && !bytes) return true;
-        if (pointer < r.address + 96 || pointer % alignment) return false;
+        // Creation adds a nonzero unsigned offset to each pointer field.
+        // Even a nonnull empty array must be forward of its own field.
+        if (pointer <= r.address + field || pointer < r.address + 96 || pointer % alignment)
+            return false;
         const auto start = pointer - r.address;
         if (start > size || bytes > size - start) return false;
         for (auto i = start; i < start + bytes; ++i) {

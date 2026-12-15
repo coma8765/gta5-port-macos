@@ -125,6 +125,47 @@ void bindings() {
     });
 }
 
+void resets() {
+    auto insert = [](SubmissionCapture& c, std::initializer_list<Word> packet) {
+        auto& w = c.commands.words;
+        w.insert(w.begin()+5, packet);
+    };
+    reject("missing_fragment_binding", [&](auto& c){ insert(c, {0xc0001200, 9}); });
+    reject("unsupported_frame_reset", [&](auto& c){ insert(c, {0xc0001200, 16}); });
+    reject("unsupported_frame_reset", [&](auto& c){ insert(c, {0xc0001201, 9}); });
+    reject("unsupported_frame_reset", [&](auto& c){ insert(c, {0xc0011200, 9, 0}); });
+    auto c = fixture();
+    insert(c, {0xc0001200, 9, 0xc0036300, Word(table), Word(table >> 32), 0x80000000, 2});
+    check(resolve_interpolated_fragment(c, 0) == WordBuffer{entry, shader});
+}
+
+void user_sections() {
+    for (Word size : {344, 368}) {
+        auto move_user = [size](SubmissionCapture& c, Address target, unsigned count) {
+            auto& r = c.resources[1];
+            r = relocated(header, entry, size);
+            put(r, 8, header + 192, 8);
+            put(r, 192, target, 8);
+            put(r, 236, count, 2);
+        };
+        // A backward pointer can lie in unused space without overlapping
+        // other sections, but no positive field-relative offset produces it.
+        for (unsigned count : {1, 0}) {
+            for (unsigned offset : {96, 192})
+                reject("missing_fragment_header", [&](auto& c){
+                    move_user(c, header + offset, count);
+                });
+        }
+        auto c = fixture();
+        move_user(c, 0, 0);
+        check(resolve_interpolated_fragment(c, 0) == WordBuffer{entry, shader});
+        move_user(c, header + size, 0);
+        check(resolve_interpolated_fragment(c, 0) == WordBuffer{entry, shader});
+        move_user(c, header + 248, 1);
+        check(resolve_interpolated_fragment(c, 0) == WordBuffer{entry, shader});
+    }
+}
+
 void resources() {
     for (auto byte : {0, 4, 8, 32, 64, 68, 90, 152, 156, 160, 167})
         reject("missing_fragment_header", [=](auto& f){ f.resources[1].bytes[byte] ^= 1; });
@@ -167,6 +208,8 @@ void resources() {
 int main() try {
     bindings();
     resources();
+    resets();
+    user_sections();
 } catch (const Error& e) {
     std::cerr << e.reason << " at word " << e.offset << '\n';
     return 1;
