@@ -178,7 +178,7 @@ struct NestedContext {
     bool matches(uint64_t frame, const NestedSurface& surface, uint64_t dcb, auto word) const {
         // The nested selector uses a fixed state record, after the
         // surface upload. Both callers retain the same storage and target.
-        if (selector != 0x25 && selector != 0x17 && selector != 0x18 && selector != 0x1d) return false;
+        if (selector != 0x25 && selector != 0x17 && selector != 0x18 && selector != 0x1d && selector != 0x1f) return false;
         const uint64_t slot = 0x948 + selector * 32 + 8;
         return sp >= 16 && frame == sp && sp <= UINT64_MAX - 0x188 &&
                surface.sp && surface.sp == sp - 16 && surface.storage && surface.target &&

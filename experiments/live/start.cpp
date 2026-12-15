@@ -803,6 +803,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 sampled = direct_surface;
                                 sampled.parent_resume = image.bias + 0x2627bb;
                                 sampled.target = startup.main_call->next_state.target;
+                                startup.main_call->static_context = {
+                                    startup.main_call->after_static.sp + 16, image.bias + 0x261d95,
+                                    image.bias + 0x2d77320, 0x1f};
                                 startup.main_call->post_clear_context = {
                                     startup.main_call->post_clear_surface.sp + 16, image.bias + 0x261d95,
                                     image.bias + 0x2d772f0, 0x1d};

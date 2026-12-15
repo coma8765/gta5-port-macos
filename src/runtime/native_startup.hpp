@@ -144,6 +144,7 @@ struct MainCall {
     NestedContext direct_context{}, sampled_context{}, post_clear_context{};
 
     NestedSurface after_static{};
+    NestedContext static_context{};
 
     // The next selector reuses the same target without the sampler sync
     // used by earlier static draws. It has a distinct update return.
