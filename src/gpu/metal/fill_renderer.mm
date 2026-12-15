@@ -14,11 +14,14 @@ constexpr std::size_t max_storage = 64 * 1024 * 1024;
 
 // Require one fresh direct LO/HI run per dispatch, as captured by
 // capture_agc_shaders. Do not inherit an entry from a previous list.
-void check_bindings(Submission input) {
+void check_bindings(Submission input, FillScope scope) {
     bool bound = false;
     std::size_t count = 0;
     for (const auto& packet : inspect(input)) {
-        if (packet.opcode == 0x2d) break;
+        if (packet.opcode == 0x2d) {
+            if (scope == FillScope::initial) break;
+            if (bound) throw Error{"unused_fill_binding", packet.offset};
+        }
         if (packet.opcode == 0x76) {
             const auto first = packet.payload[0];
             const auto end = first + packet.payload.size() - 1;
@@ -65,21 +68,26 @@ int fail(const char* message, NSError* error = nil) {
 }
 }
 
-FillBatch::FillBatch(const SubmissionCapture& capture) {
+FillBatch::FillBatch(const SubmissionCapture& capture, FillScope scope) {
     validate_submission(capture);
     if (!capture.vertex.words.empty() || !capture.fragment.words.empty())
         throw Error{"unexpected_shader_fields", 0};
     std::vector<Snapshot> resources;
     for (const auto& r : capture.resources) resources.push_back({r.address, r.bytes});
     const Submission input{capture.commands.words, resources};
-    check_bindings(input);
-    // Validate the complete frame structure. Only the initial dispatches
-    // are selected. Scratch labels and display requests remain observations.
+    check_bindings(input, scope);
+    // Always reduce the complete frame. Original command offsets and draw
+    // ordinals let the consumer place each overwrite at its actual boundary.
+    std::size_t draws = 0;
     const auto frame = CommandReducer{}.reduce_frame(input, capture.commands.address);
     for (const auto& event : frame.events) {
         const auto* cmd = std::get_if<CommandEvent>(&event);
         if (!cmd) continue;
-        if (cmd->kind == CommandKind::draw) break;
+        if (cmd->kind == CommandKind::draw) {
+            if (scope == FillScope::initial) break;
+            ++draws;
+            continue;
+        }
         const FillDispatch dispatch(*cmd);
         registered(capture, dispatch.entry(), cmd->offset);
         const auto code = dispatch.code(resources);
@@ -107,7 +115,7 @@ FillBatch::FillBatch(const SubmissionCapture& capture) {
         } else {
             outputs[slot].value = expected;
         }
-        steps.push_back({code, dispatch.payload(), slot});
+        steps.push_back({code, dispatch.payload(), expected, slot, cmd->offset, draws});
     }
 }
 
@@ -140,10 +148,21 @@ metal::CacheStats FillRenderer::stats() const {
 
 int FillEncoder::encode(FillRenderer& renderer, id<MTLCommandBuffer> commands,
                         const FillBatch& batch, std::vector<Destination>& outputs) {
+    if (!batch.steps.empty() && batch.steps.back().prior_draws) return fail("interleaved_fill_batch");
+    FillEncoder encoder;
+    if (int rc = encoder.prepare(renderer, commands, batch)) return rc;
+    if (int rc = encoder.group(0, batch.dispatches())) return rc;
+    outputs.swap(encoder.buffers);
+    return 0;
+}
+
+int FillEncoder::prepare(FillRenderer& renderer, id<MTLCommandBuffer> target, const FillBatch& batch) {
+    if (commands || !target || target.status >= MTLCommandBufferStatusCommitted)
+        return fail("invalid_fill_commands");
     auto& r = *renderer.resources;
-    if (!commands || (r.device && r.device != commands.device)) return fail("fill_device");
+    if (r.device && r.device != target.device) return fail("fill_device");
     if (batch.steps.empty()) return fail("empty_fill_batch");
-    r.device = commands.device;
+    r.device = target.device;
     // Retain only current outputs and programs. Prune before allocation so
     // a changing workload cannot grow the session past the per-batch caps.
     std::erase_if(r.buffers, [&](const auto& item) {
@@ -184,20 +203,39 @@ int FillEncoder::encode(FillRenderer& renderer, id<MTLCommandBuffer> commands,
         else ++r.buffer_hits;
         destinations.push_back({extent.address, buffer});
     }
+    // Retain everything the encoders need without borrowing the batch or
+    // looking up cache entries again when crossing a graphics boundary.
+    std::vector<Dispatch> prepared;
+    prepared.reserve(batch.dispatches());
+    for (const auto& step : batch.steps) {
+        const auto groups = batch.extent(step.slot).records / fill_group_size;
+        prepared.push_back({r.pipelines.at(step.code), step.payload, step.slot, step.prior_draws, groups});
+    }
+    buffers.swap(destinations);
+    work.swap(prepared);
+    commands = target;
+    return 0;
+}
+
+int FillEncoder::group(std::size_t first, std::size_t count) {
+    if (!commands || commands.status >= MTLCommandBufferStatusCommitted ||
+        first != next || !count || count > work.size() - next ||
+        work[first].prior_draws != work[first + count - 1].prior_draws)
+        return fail("invalid_fill_group");
     // Serial dispatches preserve exact overwrite order. Each lane stores a
     // full uint4, so never upload prior contents or launch padded threads.
     auto encoder = [commands computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
     if (!encoder) return fail("fill_encoder");
-    for (const auto& step : batch.steps) {
-        const auto& dst = destinations[step.slot];
-        [encoder setComputePipelineState:r.pipelines.at(step.code)];
+    for (const auto& step : std::span(work).subspan(first, count)) {
+        const auto& dst = buffers[step.slot];
+        [encoder setComputePipelineState:step.pipeline];
         [encoder setBytes:step.payload.data() length:sizeof(step.payload) atIndex:0];
         [encoder setBuffer:dst.buffer offset:0 atIndex:1];
-        [encoder dispatchThreadgroups:MTLSizeMake(batch.outputs[step.slot].extent.records / fill_group_size, 1, 1)
+        [encoder dispatchThreadgroups:MTLSizeMake(step.groups, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(fill_group_size, 1, 1)];
     }
     [encoder endEncoding];
-    outputs.swap(destinations);
+    next += count;
     return 0;
 }
 
