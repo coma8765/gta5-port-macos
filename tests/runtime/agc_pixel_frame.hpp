@@ -13,6 +13,7 @@ inline void test_static_sampler() {
         {owner + 0xd30, bias + 0x2d77320},
         {sp + 0x88, sp + 0xc8}, {sp + 0x90, bias + 0x1a2f0},
         {sp + 0xa0, dcb}, {sp + 0xa8, input}, {sp + 0xb8, input},
+        {sp + 0xc0, 0}, {sp + 0xf0, bias + 0x2d74300},
         {sp + 0xc8, sp + 0xf8}, {sp + 0xd0, bias + 0x1a371},
         {sp + 0xe8, input}, {sp + 0xf8, sp + 0x128}, {sp + 0x100, bias + 0x35ca},
         {sp + 0x110, input}, {sp + 0x118, owner}, {sp + 0x128, sp + 0x198},
@@ -49,6 +50,77 @@ inline void test_static_sampler() {
     saved[sp + 0x158] = (10ull << 32) | 2544;
     if (valid()) throw std::runtime_error("stale viewport index accepted");
     saved[sp + 0x158] = (11ull << 32) | 2544;
+    // Only the outer global acquire advances the expected index. A
+    // repeated first frame and a premature second frame must both fail.
+    const auto first_frame = saved;
+    constexpr uint64_t second = bias + 0x2d75d9c;
+    auto next = [&] { return static_sampler(bias, dcb, surface, word, 1); };
+    if (next()) throw std::runtime_error("first static sampler accepted twice");
+    saved[owner + 0x6a0] = second;
+    saved[sp + 0x98] = input + 4;
+    for (auto address : {sp + 0xa8, sp + 0xb8, sp + 0xe8, sp + 0x110})
+        saved[address] = second;
+    if (valid() || next()) throw std::runtime_error("input change advanced static sampler");
+    saved[sp + 0x130] = bias + 0x262b96;
+    if (valid() || next()) throw std::runtime_error("unpacked sampler index accepted");
+    saved[sp + 0xc0] = 1ull << 32;
+    saved[sp + 0xf0] = (1ull << 32) | (bias + 0x2d74300);
+    saved[sp + 0x118] = (1ull << 32) | owner;
+    if (valid() || !next()) throw std::runtime_error("incorrect second sampler frame");
+
+    // Swapping just one packed argument with the earlier invocation
+    // must fail even when the rest of the frame identifies input two.
+    for (auto offset : {0xc0, 0xf0, 0x118}) {
+        auto& field = saved[sp + offset];
+        const auto original = field;
+        field = first_frame.at(sp + offset);
+        if (next()) throw std::runtime_error("stale packed static sampler index");
+        field = (2ull << 32) | uint32_t(original);
+        if (next()) throw std::runtime_error("future packed static sampler index");
+        field = original;
+    }
+    for (auto& [address, value] : saved) {
+        ++value;
+        if (next()) throw std::runtime_error("changed second sampler caller accepted");
+        --value;
+    }
+    saved[sp + 0x130] = bias + 0x262b7b;
+    if (next()) throw std::runtime_error("first return reused on second sampler");
+    saved[sp + 0x130] = bias + 0x262b96;
+    saved[sp + 0x98] = second + 4;
+    if (next()) throw std::runtime_error("second sampler lost prior input");
+    saved[sp + 0x98] = input + 4;
+    saved[owner + 0x690] = second;
+    if (next()) throw std::runtime_error("first sampler slot changed after acquire");
+    saved[owner + 0x690] = input;
+    if (!next()) throw std::runtime_error("failed checks consumed the second sampler");
+    auto no_read = [](uint64_t) -> uint64_t {
+        throw std::runtime_error("unsupported static sampler read");
+    };
+    for (unsigned invalid : {2u, 3u, UINT32_MAX}) {
+        if (static_sampler(bias, dcb, surface, no_read, invalid))
+            throw std::runtime_error("unsupported static sampler index");
+    }
+    auto alias = surface;
+    alias.storage |= 1ull << 32;
+    if (static_sampler(bias, dcb, alias, no_read, 1))
+        throw std::runtime_error("wide owner aliased packed sampler index");
+    constexpr uint64_t wide_bias = (1ull << 32) + bias;
+    alias = surface;
+    alias.target += 1ull << 32;
+    alias.parent_resume += 1ull << 32;
+    alias.resume += 1ull << 32;
+    if (static_sampler(wide_bias, dcb + (1ull << 32), alias, no_read, 1))
+        throw std::runtime_error("wide address overlapped packed sampler argument");
+    saved = first_frame;
+    // Neither index zero nor its validator should consume the next input.
+    auto only_first = [&](uint64_t address) {
+        if (address == owner + 0x6a0 || address == sp + 0x98)
+            throw std::runtime_error("first sampler read second-only input");
+        return word(address);
+    };
+    if (!static_sampler(bias, dcb, surface, only_first, 0))
+        throw std::runtime_error("explicit first static sampler rejected");
     // Scratch construction can change the entire inner frame. The
     // outer frame at +0x88 and its caller remain in place.
     for (uint64_t address = sp - 0x500; address < sp + 0x88; address += 8)

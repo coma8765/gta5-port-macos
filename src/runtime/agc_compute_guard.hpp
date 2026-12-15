@@ -128,6 +128,15 @@ class StaticDispatch {
 
 public:
     uint64_t packet{};
+    unsigned sampler{};
+
+    // Two event packets, a scratch copy and two acquire packets.
+    bool next_sampler(uint64_t up) {
+        if (stage != Stage::dispatch || sampler || up < end || up - end != 16 + 148 + 64)
+            return false;
+        ++sampler;
+        return true;
+    }
 
     bool pin(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t at, uint64_t down, uint32_t count) {
         constexpr uint64_t size = 4 * 1024 * 1024;
@@ -173,9 +182,9 @@ public:
 
     bool matches(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t up, uint64_t down,
                  const auto& cursor) const {
-        return packet && buffer == dcb && up == end && tail == down &&
+        return packet && buffer == dcb && up == end + sampler * (16 + 148 + 64) && tail == down &&
                base <= UINT64_MAX - 0x400000 && tail == base + 0x400000 - 0x8600 &&
-               cursor.matches(engine, dcb, base, end, tail) &&
+               cursor.matches(engine, dcb, base, up, tail) &&
                (stage == Stage::dispatch || valid_command_buffer(engine, dcb, base, end, false, tail)) &&
                intact(engine, base);
     }

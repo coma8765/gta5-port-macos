@@ -1261,7 +1261,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (static_dispatch.packet && pixel_step == PixelStep::sampler &&
             (nested_target != &main.after_static ||
              !static_sampler(main.topology_bias, command_buffer, main.after_static,
-                             [&](uint64_t a) { return stack_word(engine, a); }))) return event;
+                             [&](uint64_t a) { return stack_word(engine, a); }, static_dispatch.sampler))) return event;
         if (static_dispatch.packet &&
             !static_dispatch.matches(engine, command_buffer, command_base, pixel_cursor.end,
                                      pixel_cursor.table, surface_cursor)) return event;
@@ -2284,7 +2284,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     restarted_target.end = sync_end;
                 }
                 if (pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler) {
-                    if (pixel_step == PixelStep::sampler) static_dispatch = {};
+                    if (static_dispatch.packet && pixel_step == PixelStep::sampler) {
+                        if (!static_dispatch.sampler) {
+                            if (!static_dispatch.next_sampler(sync_end)) return event;
+                            pixel_cursor.end = sync_end;
+                            break;
+                        }
+                        static_dispatch = {};
+                    }
                     static_sync = {};
                     pixel_cursor.end = stack_word(engine, command_buffer + 16);
                     pixel_step = pixel_step == PixelStep::flush ? PixelStep::upload : PixelStep::restore;

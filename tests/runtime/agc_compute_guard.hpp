@@ -90,6 +90,17 @@ inline void test_static_dispatch() {
     if (matches(end)) throw std::runtime_error("changed record count at global acquire");
     put(upload + 16, 17u);
     if (!matches(end)) throw std::runtime_error("restored dispatch rejected");
+    constexpr auto second = copied + 64;
+    cursor.acquired(false);
+    put(dcb + 16, second);
+    if (saved.next_sampler(second - 4) || saved.next_sampler(second + 4) ||
+        !saved.next_sampler(second) || !matches(second) || saved.next_sampler(second))
+        throw std::runtime_error("incorrect second sampler transition");
+    put(dcb + 16, end);
+    if (matches(end) || matches(second)) throw std::runtime_error("rewound first sampler");
+    put(dcb + 16, second);
+    put(packet + 4, 16u);
+    if (matches(second)) throw std::runtime_error("changed dispatch at second sampler");
 }
 
 inline void test_agc_compute_guard() {
