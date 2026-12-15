@@ -103,10 +103,24 @@ def frame(*, missing=False, corrupt=False, late=False, repeat=False, bad_clear=F
     def image(addr):
         return [addr >> 8, 0xc3800000, 0xfc00f, 0x91b00fac, 0, 0x700000, 0, 0]
 
+    def acquire():
+        label = (0x10000 + len(cmd)*4 + 16 + 11) & ~7
+        cmd.extend([0xc0004600, 0x410, 0xc0004600, 46, 0xc0081000, *([0]*9),
+                    0xc0033700, 0x100200, label, 0, 0,
+                    0xc0064900, 0x52d, 0x20010000, label, 0, 1, 0, 0,
+                    0xc0027904, 0x342, 0xc8010000, label,
+                    0xc0053c00, 0x13, label, 0, 1, 0xffffffff, 0x19,
+                    0xc0017904, 0x342, 0xc8000000,
+                    0xc0065800, 0x80000000, ((label & 255)+287)//256, 0,
+                    label >> 8, 0, 0x19, 0x9000,
+                    0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x320])
+
     if not omit_clear:
         clear(source)
     clear(first)
     clear(second, 2048 if bad_clear else 4096)
+    if sync:
+        acquire()
     table(0xc0036300, 0x4000, 0xc8, vs >> 8, 0xc9, 0, 8, ps >> 8, 9, 0)
     table(0xc0036400, 0x5000, 0x242, 4)
     table(0xc0039f00, 0x6000, 0x318, first >> 8, 0x390, 0, 0x31b, 0, 0x31c, 0x8028,
@@ -125,16 +139,7 @@ def frame(*, missing=False, corrupt=False, late=False, repeat=False, bad_clear=F
         resources.update({0x8000: pack(0x42800000, 0x42800000), 0x8100: pack(64, 64),
                           0x8300: pack(0, 1), 0x8970: pack(0), 0x8500: pack(0x3e000000, 0)})
     if sync:
-        label = (0x10000 + len(cmd)*4 + 16 + 11) & ~7
-        cmd.extend([0xc0004600, 0x410, 0xc0004600, 46, 0xc0081000, *([0]*9),
-                    0xc0033700, 0x100200, label, 0, 0,
-                    0xc0064900, 0x52d, 0x20010000, label, 0, 1, 0, 0,
-                    0xc0027904, 0x342, 0xc8010000, label,
-                    0xc0053c00, 0x13, label, 0, 1, 0xffffffff, 0x19,
-                    0xc0017904, 0x342, 0xc8000000,
-                    0xc0065800, 0x80000000, ((label & 255)+287)//256, 0,
-                    label >> 8, 0, 0x19, 0x9000,
-                    0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x320])
+        acquire()
     table(0xc0036300, 0x4100, 8, alt >> 8, 9, 0)
     table(0xc0039f00, 0x6100, 0x318, (first if repeat else second) >> 8,
           0x1b6, 2, 0x191, 0, 0x192, 1)
@@ -167,8 +172,8 @@ with tempfile.TemporaryDirectory() as directory:
     assert one["vertex_shader"] == one["fragment_shader"] == "ok"
     assert one["profile"] == "modulated" and two["profile"] == "masked"
     assert one["image_clear"] == two["target_clear"] == "ok"
-    assert two["image_source"] == "prior_target" and two["global_acquires"] == "1"
-    assert summary["status"] == "checked" and summary["range_acquires"] == "1"
+    assert two["image_source"] == "prior_target" and two["global_acquires"] == "2"
+    assert summary["status"] == "checked" and summary["range_acquires"] == "2"
     assert summary["executed"] == "false" and summary["draws"] == "2"
     one, two, summary = audit(path, missing=True, corrupt=True)
     assert one["image"] == "unbound_zero" and one["raster"] == "unknown_window_offset"
@@ -179,6 +184,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert two["fragment_shader"] == "missing_mask_end"
     assert summary["status"] == "incomplete"
     assert audit(path, bad_clear=True)[1]["target_clear"] == "tiled_extent"
+    assert audit(path, sync=False)[0]["ordering"] == "missing_acquire"
     assert audit(path, sync=False)[1]["image_source"] == "missing_acquire"
     assert audit(path, repeat=True)[1]["target_source"] == "repeated_target"
     assert audit(path, missing=True, bad_sampler=True)[0]["image"] == "unsupported_sampler"

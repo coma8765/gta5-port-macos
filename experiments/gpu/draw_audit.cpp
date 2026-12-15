@@ -41,6 +41,7 @@ class Audit {
     std::optional<FillBatch> fills;
     unsigned global{}, ranges{}, draws{}, dispatches{};
     bool complete = true;
+    unsigned previous_acquires{};
     std::ostringstream report;
 
     void field(const char* name, auto probe) {
@@ -119,6 +120,9 @@ class Audit {
                     const CommandEvent& draw) {
         if (++draws > 64) throw Error{"draw_audit_limit", draw.offset};
         report << "draw=" << draws << " global_acquires=" << global << " range_acquires=" << ranges;
+        check("ordering", [&] {
+            if (global == previous_acquires) throw Error{"missing_acquire", draw.offset};
+        });
         Word inputs = 0;
         field("profile", [&] {
             inputs = draw.require(0xa1b6);
@@ -166,6 +170,7 @@ public:
                 if (draws) throw Error{"dispatch_after_draw", cmd.offset};
                 ++dispatches;
             } else audit_draw(capture, resources, cmd);
+            previous_acquires = global;
         }
         report << "audit=draw_dependencies status=" << (complete && draws ? "checked" : "incomplete")
                << " draws=" << draws << " dispatches=" << dispatches << " fills=" << fill_status
