@@ -1,15 +1,16 @@
 #pragma once
+#include "gpu/commands.hpp"
 #include "runtime/native_startup.hpp"
 
 namespace ps5::runtime {
 // Keep the frame above the sync builder live across its nested callbacks.
 // The same inner event helper is also used before the first draw.
-inline bool outer_sync_frame(uint64_t sp, uint64_t bias, uint64_t dcb, uint64_t owner, auto word, bool after_draw = false) {
-    return sp && sp <= UINT64_MAX - 0x1ef && dcb && owner && bias && bias <= UINT64_MAX - 0x263b32 &&
+inline bool outer_sync_frame(uint64_t sp, uint64_t bias, uint64_t dcb, uint64_t owner, auto word, bool after_draw = false, uint32_t tile = 0) {
+    return tile < gpu::outer_stream_limit && sp && sp <= UINT64_MAX - 0x1ef && dcb && owner && bias && bias <= UINT64_MAX - 0x263b32 &&
            word(sp + 0x78) == sp + 0xf8 && word(sp + 0x80) == bias + 0x1cffe &&
            word(sp + 0xc0) == dcb &&
            (after_draw ? word(sp + 0xd8) == dcb && word(sp + 0xe0) == (144ull << 32) &&
-                         word(sp + 0xe8) == 1104 : word(sp + 0xe8) == dcb) &&
+                         word(sp + 0xe8) == gpu::outer_first(tile) : word(sp + 0xe8) == dcb) &&
            word(sp + 0xf8) == sp + 0x168 && word(sp + 0x100) == bias + 0x2628fb &&
            word(sp + 0x148) == owner && word(sp + 0x150) == owner &&
            word(sp + 0x168) == sp + 0x1e8 && word(sp + 0x170) == bias + 0x263b32;

@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_queue.hpp"
+#include "gpu/commands.hpp"
 
 namespace ps5::runtime {
 // https://github.com/StonedModder/ps5-3.20_libs/blob/main/libSceAgc.c#L1469
@@ -22,11 +23,12 @@ inline bool after_register_packets(uint64_t base, uint64_t cursor, std::array<ui
 // the recorded vertex range and the draw packet pinned during the sync.
 struct OuterDrawSync {
     uint64_t packet{}, entry{}, tail{};
+    uint32_t tile{};
 
     bool intact(cpu::Engine& engine, uint64_t base, uint64_t end) const {
         if (!base || base > UINT64_MAX - 0x400000 || !packet || packet < base ||
             packet % 4 || end < packet || end - packet != 12 || end > tail ||
-            tail != base + 0x3fa200 || entry < base + 0x3fd000 ||
+            tile >= gpu::outer_stream_limit || tail != base + 0x3fa200 - 512 * tile || entry < base + 0x3fd000 ||
             entry > base + 0x3fdff8 || entry % 8) return false;
         std::array<uint8_t, 12> bytes{};
         std::array<uint8_t, 8> pair{};
@@ -35,7 +37,7 @@ struct OuterDrawSync {
                    std::array<uint32_t, 3>{0xc0012d00, 144, 2} &&
                engine.memory().read(entry, pair) == cpu::CopyResult::ok &&
                std::bit_cast<std::array<uint32_t, 2>>(pair) ==
-                   std::array<uint32_t, 2>{0x24a, 1104};
+                   std::array<uint32_t, 2>{0x24a, gpu::outer_first(tile)};
     }
 };
 

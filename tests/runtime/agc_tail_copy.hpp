@@ -212,7 +212,7 @@ inline void test_direct_tail_copy() {
     if (result != source || saved != page) throw std::runtime_error("outer clone changed CX page");
 
     auto second = outer;
-    second.second = true;
+    second.tile = 1;
     if (second.register_table() != outer.register_table() + 71 * 8 ||
         second.register_page() != outer.register_page() ||
         second.source_slot() != outer.destination_slot() ||

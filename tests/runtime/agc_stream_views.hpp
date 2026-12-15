@@ -260,7 +260,7 @@ inline void test_stream_views() {
     put(entry, (24ull << 32) | 0x24a);
     if (selected(true)) throw std::runtime_error("earlier vertex base reused");
 
-    outer.second = true;
+    outer.tile = 1;
     if (selected(false)) throw std::runtime_error("second viewport used earlier descriptors");
     outer_site.output -= 512;
     put(dcb + 24, outer_site.output);
