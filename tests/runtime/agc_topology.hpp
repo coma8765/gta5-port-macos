@@ -130,6 +130,18 @@ inline void test_agc_topology() {
         if (selected(other)) throw std::runtime_error("crossed later line-list return");
     }
     store(sp + 0x210, second.resume);
+    auto repeated = later;
+    repeated.resume = bias + 0x2624c6;
+    store(sp + 0x210, repeated.resume);
+    if (!selected(repeated) || selected(later) || selected(second))
+        throw std::runtime_error("line-list return after restore rejected");
+    for (auto wrong : {0x26247d, 0x2624c5, 0x2624c7}) {
+        auto invalid = repeated;
+        invalid.resume = bias + wrong;
+        store(sp + 0x210, invalid.resume);
+        if (selected(invalid)) throw std::runtime_error("wrong line-list continuation");
+    }
+    store(sp + 0x210, second.resume);
     auto mixed = second;
     mixed.resume = post.resume;
     store(sp + 0x210, mixed.resume);
@@ -214,6 +226,31 @@ inline void test_agc_topology() {
         store(slot + 8, profile.state);
     }
 
+    // Both restores use the original triangle state. Each frame
+    // still has to match its own specific return.
+    auto final_restore = restore;
+    final_restore.resume = bias + 0x26247d;
+    if (selected(final_restore)) throw std::runtime_error("restore reused a previous return");
+    store(sp + 0x210, final_restore.resume);
+    if (!selected(final_restore) || selected(later) || selected(restore) ||
+        selected(chain.back()) || after())
+        throw std::runtime_error("triangle restore after relocation rejected");
+    for (auto address : {sp + 0x1b0, sp + 0x1c0, sp + 0x1c8, sp + 0x1d4,
+                         sp + 0x1f4, sp + 0x1f8, sp + 0x210, sp + 0x258,
+                         state + 0xd48, state + 0xd50, dcb + 0x41c}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        store(address, uint8_t(byte[0] ^ 1));
+        if (selected(final_restore)) throw std::runtime_error("changed final restore accepted");
+        engine->write(address, byte);
+    }
+    for (auto resume : {0x26245d, 0x26247c, 0x26247e}) {
+        auto other = final_restore;
+        other.resume = bias + resume;
+        store(sp + 0x210, other.resume);
+        if (selected(other)) throw std::runtime_error("wrong final restore caller");
+    }
+    store(sp + 0x210, final_restore.resume);
     // The nested selector returns to the shorter target-setting frame.
     constexpr runtime::NestedSurface surface{sp + 0x110, bias + 0x261d85, bias + 0x262322,
                                               0x200000, state};

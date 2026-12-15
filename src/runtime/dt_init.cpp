@@ -465,7 +465,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         return surface_pass && surface_pass->context.sp ? &surface_pass->context : nullptr;
     };
     auto line_list = [&] {
-        return surface_pass == &main.stream_pass || surface_pass == &main.later_lines;
+        return surface_pass == &main.stream_pass || surface_pass == &main.later_lines ||
+               surface_pass == &main.repeated_lines;
     };
     // A primitive bind spans four verified returns. Select its caller
     // once, since the second service runs at a different stack depth.
@@ -2400,10 +2401,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             if (rebind_step) rebind.advance(rebind_site);
             if (prim_step && ++prim_index == prim_group->size()) {
-                if (surface_pass == &main.stream_pass && prim_group == &main.topology_update) {
-                    if (!main.restored_pass.context.restores(main.stream_pass.context, main.post_pass.context))
-                        return event;
-                    pending_context = &main.restored_pass;
+                if (surface_pass == &main.later_restore && prim_group == &main.topology_update) {
+                    if (!main.repeated_lines.context.after_restore(main.later_lines.context,
+                            surface_pass->context, main.third_draw_passes.back().context)) return event;
+                    pending_context = &main.repeated_lines;
+                }
+                if ((surface_pass == &main.stream_pass || surface_pass == &main.later_lines) &&
+                    prim_group == &main.topology_update) {
+                    const bool later = surface_pass == &main.later_lines;
+                    const auto& restore = later ? main.later_restore : main.restored_pass;
+                    const auto& previous = later ? main.third_draw_passes.back() : main.post_pass;
+                    if (!restore.context.restores(surface_pass->context, previous.context)) return event;
+                    pending_context = &restore;
                 }
                 if (prim_group == &main.topology_update) {
                     const auto& passes = main.third_draw_passes;

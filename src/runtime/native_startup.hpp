@@ -130,7 +130,7 @@ struct MainCall {
     };
     SurfacePass post_pass{}, stream_pass{}, restored_pass{}, following_pass{};
     std::array<SurfacePass, 3> third_draw_passes{};
-    SurfacePass later_lines{};
+    SurfacePass later_lines{}, later_restore{}, repeated_lines{};
     std::vector<SurfacePass> surface_passes{};
     std::vector<PlatformCall> embedded_shaders{};
     uint64_t worker_lock_depth{};
