@@ -165,6 +165,18 @@ inline bool valid_target_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb
     if (!sp || sp > UINT64_MAX - 0x268 || bias > UINT64_MAX - 0x2d74787 ||
         dcb != bias + 0x2d74368 || surface.sp != sp + 0xd0 || !surface.storage ||
         !surface.target || !surface.parent_resume) return false;
+    if (selector == 0x1d) {
+        // Both the topology call and the SH writer retain the same update
+        // frame. The selector helper has already returned at this point.
+        if ((caller != DirectReturn::topology && caller != DirectReturn::views) ||
+            !valid_post_clear_selection(engine, bias, surface) || sp > UINT64_MAX - 0x2e8)
+            return false;
+        std::array<uint8_t, 48> outer{};
+        if (engine.memory().read(sp + 0x248, outer) != cpu::CopyResult::ok) return false;
+        const auto frame = std::bit_cast<std::array<uint64_t, 6>>(outer);
+        if (frame[0] != surface.storage || frame[1] != surface.storage ||
+            frame[4] != sp + 0x2e8 || frame[5] != bias + 0x263b32) return false;
+    } else if (selector != 0x25 && selector != 0x17 && selector != 0x18) return false;
     std::array<uint64_t, 12> saved{};
     std::array<uint8_t, sizeof(saved)> data{};
     std::array<uint8_t, 4> topology{};
@@ -175,14 +187,14 @@ inline bool valid_target_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb
     return saved[0] == sp + 0x1c8 && saved[1] == bias + uint64_t(caller) &&
            saved[2] == surface.storage && saved[3] == dcb &&
            saved[4] == sp + 0x1f8 && saved[5] == bias + 0x261d9f &&
-           (selector == 0x25 || selector == 0x17 || selector == 0x18) && (saved[6] >> 32) == selector && saved[7] == surface.target &&
+           (saved[6] >> 32) == selector && saved[7] == surface.target &&
            saved[8] == surface.storage && saved[10] == sp + 0x268 &&
            saved[11] == surface.parent_resume;
 }
 
 inline bool valid_nested_writer(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t bias,
                                 const NestedSurface& target, uint32_t selector = 0x17) {
-    if (sp <= 0x110 || (selector != 0x17 && selector != 0x18) ||
+    if (sp <= 0x110 || (selector != 0x17 && selector != 0x18 && selector != 0x1d) ||
         !valid_target_topology(engine, sp - 0x110, dcb, bias, target, selector, DirectReturn::views))
         return false;
     std::array<uint8_t, 16> bytes{};

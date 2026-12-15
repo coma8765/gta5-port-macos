@@ -714,6 +714,48 @@ inline void test_agc_topology() {
         engine->write(writer + offset, byte);
     }
 
+    // Only the inner return changes when the resource writer takes over.
+    cleared.sp = target.sp;
+    auto clear_target = [&] {
+        return runtime::valid_target_topology(*engine, sp, dcb, bias, cleared, 0x1d);
+    };
+    auto clear_writer = [&] {
+        return runtime::valid_nested_writer(*engine, writer, dcb, bias, cleared, 0x1d);
+    };
+    auto clear_copy = [&] {
+        return runtime::valid_primitive_copy(*engine, copy, bias, state, dcb, first, packet,
+                                             true, true, &cleared, 0x1d);
+    };
+    if (clear_target() || clear_writer() || clear_copy())
+        throw std::runtime_error("sampled pass used as post-clear writer");
+    store(writer + 0xa0, bias + 0x1c85f);
+    store(writer + 0xcc, 0x1du);
+    store(writer + 0xd0, cleared.target);
+    store(writer + 0xf0, cleared.parent_resume);
+    store(writer + 0x138, state);
+    store(writer + 0x140, state);
+    store(writer + 0x158, writer + 0x1d8);
+    store(writer + 0x160, bias + 0x263b32);
+    if (!clear_target() || clear_writer() || clear_copy() || sampled_copy() || new_target())
+        throw std::runtime_error("post-clear target return confused with writer");
+    auto check_target = [&](auto check) {
+        reject_change(check, {writer + 0x98, writer + 0xa0, writer + 0xa8, writer + 0xb0,
+            writer + 0xb8, writer + 0xc0, writer + 0xcc, writer + 0xd0, writer + 0xd8,
+            writer + 0xe8, writer + 0xf0, writer + 0x138, writer + 0x140, writer + 0x158,
+            writer + 0x160, state + 0x6d8, state + 0xce8, state + 0xcf0, dcb + 0x41c});
+    };
+    check_target(clear_target);
+    store(writer + 0xa0, bias + 0x1c87c);
+    if (clear_target() || !clear_writer() || !clear_copy() || sampled_copy() || nested_copy())
+        throw std::runtime_error("post-clear primitive clone rejected");
+    check_target(clear_writer);
+    check_target(clear_copy);
+    reject_change(clear_copy, {writer + 0x68, writer + 0x70, copy.rsp + 8, copy.rsp + 16,
+                               dcb + 16, first, packet});
+    store(writer + 0xa0, bias + 0x1c887);
+    if (clear_target() || clear_writer() || clear_copy())
+        throw std::runtime_error("configuration return accepted during post-clear clone");
+
     // The viewport writer takes the short path back to the update.
     // A nested frame cannot authorize it, even with a valid packet pair.
     auto outer_frame = [&] {
