@@ -456,7 +456,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t compute_parent{}, compute_cursor{};
     uint64_t previous_primitive{}, primitive_destination{}, sync_end{};
     uint64_t direct_packet{}, direct_outer{}, direct_sp{};
-    bool wide_pixel{};
+    uint32_t direct_words{};
     uint32_t direct_offset{};
     const MainCall::SurfacePass* surface_pass{};
     const MainCall::SurfacePass* next_pass{};
@@ -464,6 +464,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     bool following_primitive{};
     auto active_context = [&]() -> const PostDrawContext* {
         return surface_pass && surface_pass->context.sp ? &surface_pass->context : nullptr;
+    };
+    const auto pixel_owner = [&](uint64_t sp) {
+        return surface_pass == &main.next_state && sp <= UINT64_MAX - 0x40 &&
+               main.next_state.context.matches(sp + 0x40, main.context_return, main.nested_surface.storage,
+                                                command_buffer, [&](uint64_t a) { return stack_word(engine, a); });
     };
     auto line_list = [&] {
         return surface_pass == &main.stream_pass || surface_pass == &main.later_lines ||
@@ -1919,12 +1924,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::pixel_direct:
             if (!run(sh_direct_binding, [&](const auto& args) {
                 const bool ps = call.service == Service::pixel_direct;
-                wide_pixel = !frame_step && main.nested_context.sp && args.rsp <= UINT64_MAX - 0x40 &&
+                const bool wide_pixel = !frame_step && main.nested_context.sp && args.rsp <= UINT64_MAX - 0x40 &&
                              args.rsp + 0x40 == main.nested_context.sp;
+                const bool sixteen = ps && !frame_step && surface_pass == &main.next_state;
+                direct_words = sixteen ? 16 : wide_pixel ? 20 : 12;
                 direct_sp = args.rsp;
                 if (!frame_step) {
                     if (!update_active || direct_packet || args.rdi != command_buffer ||
-                        args.r8 || args.r9 != (wide_pixel ? 20 : 12) ||
+                        args.r8 || args.r9 != direct_words ||
+                        (sixteen && (stack_word(engine, args.rsp + 16) != 16 || !pixel_owner(args.rsp))) ||
                         (wide_pixel && (stack_word(engine, args.rsp + 16) != 20 || surface_pass ||
                             !main.nested_context.matches(args.rsp + 0x40, main.nested_surface, command_buffer,
                                 [&](uint64_t a) { return stack_word(engine, a); }))) ||
@@ -1950,9 +1958,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     direct_packet = agc_primitive_reserve(engine, args, sync_end);
                     sync_end = 0;
                 } else {
-                    direct_packet = wide_pixel ? agc_pixel_reserve(engine, args) : agc_sh_direct(engine, args);
+                    direct_packet = sixteen ? agc_pixel_reserve<16>(engine, args) :
+                                    wide_pixel ? agc_pixel_reserve(engine, args) : agc_sh_direct(engine, args);
                 }
-                if (track_restart) restart_end = direct_packet + (wide_pixel ? 88 : 56);
+                if (track_restart) restart_end = direct_packet + (direct_words + 2) * 4;
                 direct_offset = uint32_t(args.rsi);
                 return direct_packet;
             })) return event;
@@ -1965,12 +1974,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         (surface_pass || !valid_primitive_frame(engine, direct_sp, call.length, following_primitive) ||
                          stack_word(engine, direct_sp + 160) != direct_outer) :
                         !valid_pixel_frame(engine, direct_sp, call.length, direct_outer)) ||
-                    !valid_command_buffer(engine, command_buffer, command_base, direct_packet + (wide_pixel ? 88 : 56), true)))
+                    !valid_command_buffer(engine, command_buffer, command_base, direct_packet + (direct_words + 2) * 4, true)))
                     throw std::runtime_error("invalid_pixel_payload");
                 if (!direct_packet || args.rsi != direct_packet || args.rdi != call.output ||
                     args.rbp != args.rsp + 72 || stack_word(engine, args.rsp + 8) != direct_packet)
                     throw std::runtime_error("invalid_payload_caller");
-                if (wide_pixel)
+                if (direct_words == 16) {
+                    if (!pixel_owner(direct_sp)) throw std::runtime_error("changed_pixel_owner");
+                    return agc_payload<16>(engine, args, direct_offset);
+                }
+                if (direct_words == 20)
                     return nested_pixel_payload(engine, args, direct_offset, direct_sp, main.nested_context,
                                                 main.nested_surface, command_buffer,
                                                 [&](uint64_t a) { return stack_word(engine, a); });
@@ -1984,7 +1997,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             direct_offset = 0;
             direct_outer = 0;
             direct_sp = 0;
-            wide_pixel = false;
+            direct_words = 0;
             break;
         case Service::prim:
         case Service::interpolant: {
@@ -2451,6 +2464,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                             repeated.resume == main.sampler_pass.context.resume) return event;
                         pending_context = &main.repeated_triangles;
                     }
+                    if (surface_pass == &main.repeated_triangles) pending_context = &main.next_state;
                     const auto& passes = main.third_draw_passes;
                     for (size_t i = 1; i < passes.size(); ++i)
                         if (surface_pass == &passes[i - 1]) pending_context = &passes[i];

@@ -30,11 +30,12 @@ inline uint64_t agc_primitive_reserve(cpu::Engine& engine, const cpu::Registers&
     return agc_sh_direct(engine, args);
 }
 
+template<uint32_t Count = 20>
 inline uint64_t agc_pixel_reserve(cpu::Engine& engine, const cpu::Registers& args) {
-    // The nested pixel writer fills the twenty reserved words itself.
-    if (args.rsi != 12 || args.rdx || args.rcx != 20)
+    static_assert(Count == 16 || Count == 20);
+    if (args.rsi != 12 || args.rdx || args.rcx != Count)
         throw std::runtime_error("unsupported_agc_sh_direct");
-    return append_agc_packet<2, 20>(engine, args.rdi, std::array{0xc0147600u, 12u});
+    return append_agc_packet<2, Count>(engine, args.rdi, std::array{0xc0007600u | (Count << 16), 12u});
 }
 
 // The non-null form snapshots eight guest words before changing the DCB.

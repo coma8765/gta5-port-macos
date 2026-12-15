@@ -5,7 +5,53 @@
 #include <string_view>
 #include <map>
 
+inline void test_sixteen_word_pixel() {
+    using namespace ps5;
+    constexpr uint64_t base = 0x180000, dcb = 0x160000, page = 16384;
+    constexpr uint64_t end = base + page, packet = end - 72;
+    auto engine = cpu::unicorn();
+    engine->map(dcb, page, 6);
+    engine->map(base, page, 6);
+    engine->protect_data(base, page, 6);
+    auto put = [&](uint64_t address, const auto& data) {
+        engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(data)>>(data));
+    };
+    put(dcb, std::array<uint64_t, 7>{base, end, packet, end, 0, 0, 0});
+    std::array<uint32_t, 18> words{};
+    words.fill(0xabcdef00);
+    put(packet, words);
+    const cpu::Registers args{.rdi = dcb, .rsi = 12, .rcx = 16};
+    if (runtime::agc_pixel_reserve<16>(*engine, args) != packet)
+        throw std::runtime_error("wrong sixteen-word packet address");
+    words[0] = 0xc0107600;
+    words[1] = 12;
+    std::array<uint8_t, sizeof(words)> bytes{};
+    engine->read(packet, bytes);
+    if (bytes != std::bit_cast<decltype(bytes)>(words)) throw std::runtime_error("pixel payload overwritten");
+    std::array<uint8_t, 8> ptr{};
+    engine->read(dcb + 16, ptr);
+    if (std::bit_cast<uint64_t>(ptr) != end) throw std::runtime_error("wrong sixteen-word extent");
+
+    constexpr uint64_t out = dcb + 64;
+    const cpu::Registers lookup{.rdi = out, .rsi = packet, .rdx = 1};
+    put(out, UINT64_MAX);
+    put(packet, 0xc00c7600u);
+    try {
+        runtime::agc_payload<16>(*engine, lookup, 12);
+        throw std::runtime_error("accepted shorter pixel packet");
+    } catch (const std::runtime_error& e) {
+        if (std::string_view(e.what()) != "unsupported_agc_payload_packet") throw;
+    }
+    engine->read(out, ptr);
+    if (std::bit_cast<uint64_t>(ptr) != UINT64_MAX) throw std::runtime_error("published stale payload");
+    put(packet, words[0]);
+    if (runtime::agc_payload<16>(*engine, lookup, 12)) throw std::runtime_error("pixel lookup failed");
+    engine->read(out, ptr);
+    if (std::bit_cast<uint64_t>(ptr) != packet + 8) throw std::runtime_error("wrong pixel address");
+}
+
 inline void test_pixel_reservation() {
+    test_sixteen_word_pixel();
     using namespace ps5;
     constexpr uint64_t dcb = 0x20000, out = dcb + 64, base = 0x100020000ull;
     constexpr uint64_t page = 16384, packet = base + page - 88;
