@@ -461,6 +461,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     NestedPublication nested_payload{};
     RegisterSnapshot<256> generated_pairs{};
     RegisterSnapshot<48> prior_primitive{};
+    ClearStatePair clear_pairs{};
     size_t sampled_targets{};
     PixelPublication follow_payload{};
     SurfaceUpload pixel_surface{};
@@ -472,7 +473,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     SurfaceUpload outer_surface{}, restored_surface{}, sampled_target{};
     bool sampling_restored{}, clearing_target{};
     SurfaceUpload clear_surface{}, post_clear_upload{};
-    bool sampling_clear{}, installing_clear_target{};
+    bool sampling_clear{}, installing_clear_target{}, binding_clear_state{};
     DispatchRestart clear_dispatch{};
     bool target_upload{};
     DispatchRestart target_dispatch{};
@@ -539,6 +540,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     size_t prim_index{};
     uint64_t prim_pair{};
     auto nested_profile = [&]() -> const NestedContext& {
+        if (nested_target == &main.post_clear_surface) return main.post_clear_context;
         if (nested_target == &main.sampled_surface) return main.sampled_context;
         return nested_target == &main.direct_surface ? main.direct_context : main.nested_context;
     };
@@ -1154,6 +1156,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                           surface_pass == &main.after_sample ? &sampled_target :
                           surface_pass == &main.after_clear ? &clear_surface :
                           installing_clear_target ? &post_clear_upload : nullptr;
+        if (binding_clear_state) {
+            if (!clear_pairs.intact(engine, context.table, context.count))
+                return event;
+            // Both pairs append to the existing list. Keep its four surface
+            // ranges live until the guest publishes the byte pair.
+            if (surface_pass || context.drawn || !main.post_clear_pair(call, context.count, context.pending) ||
+                !valid_command_buffer(engine, command_buffer, command_base, post_clear_upload.end,
+                                      false, pixel_cursor.table) ||
+                stack_word(engine, nested_target->storage + 0x6d8) != nested_target->target) return event;
+            for (const auto* upload : {&restored_surface, &sampled_target, &clear_surface, &post_clear_upload})
+                if (!upload->retained(engine, context.table, pixel_cursor.table, context.count)) return event;
+            indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
+        }
         if (sampling_clear || installing_clear_target) {
             if (stack_word(engine, main.nested_surface.storage + 0x6d8) != main.post_clear_surface.target ||
                 stack_word(engine, main.nested_surface.storage + 0x680) != main.after_clear.target ||
@@ -2176,6 +2191,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (!post_clear_upload.published || !call.surface_sync ||
                         call.callers->parent_resume != main.post_clear_surface.resume) return event;
                     installing_clear_target = false;
+                    nested_target = &main.post_clear_surface;
+                    binding_clear_state = true;
                     post_clear_upload.end = pixel_cursor.end = restart_end = sync_end;
                 }
                 if (sampling_clear) {
@@ -3204,6 +3221,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 vertex_entry = config.table + (config.count - 1) * 8;
                 vertex_cursor = stack_word(engine, command_buffer + 16);
             }
+            if (binding_clear_state && call.service == Service::cx_add && context.count == 165 &&
+                !clear_pairs.published(engine, context.table)) return event;
+            if (binding_clear_state && call.service == Service::cx_add && context.count == 166)
+                binding_clear_state = false;
             if (pending_context && call.service == Service::cx_copy) {
                 surface_pass = pending_context;
                 pending_context = nullptr;

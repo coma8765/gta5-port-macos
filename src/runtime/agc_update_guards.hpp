@@ -24,6 +24,20 @@ struct RegisterSnapshot {
     }
 };
 
+// The state wrapper commits two independent pairs. While the second is
+// being copied and added, the first must still match its published bytes.
+struct ClearStatePair {
+    RegisterSnapshot<8> first{};
+    static constexpr uint64_t offset = 164 * 8;
+    bool published(cpu::Engine& engine, uint64_t table) {
+        return table && table <= UINT64_MAX - offset - 7 && first.pin(engine, table + offset);
+    }
+    bool intact(cpu::Engine& engine, uint64_t table, uint64_t count) const {
+        return count == 164 || (count == 165 && table && table <= UINT64_MAX - offset - 7 &&
+                                first.matches(engine, table + offset));
+    }
+};
+
 struct NestedPublication {
     uint64_t end{};
     bool consume(uint64_t restart, uint64_t cursor) {
