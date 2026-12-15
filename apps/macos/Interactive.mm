@@ -13,6 +13,7 @@
 #include <string_view>
 
 using namespace ps5::macos;
+#include "InteractiveStress.hpp"
 
 namespace {
 // The main thread owns all frame transitions. The serial producer queue
@@ -65,22 +66,27 @@ int report(NSDictionary *fields, int code) {
 
 @interface PS5Interactive : NSObject <NSApplicationDelegate>
 - (BOOL)probeControllerResume;
-- (int)runProbe:(BOOL)probe audio:(BOOL)audio hud:(BOOL)hud;
+- (int)runProbe:(BOOL)probe audio:(BOOL)audio hud:(BOOL)hud stress:(BOOL)stress;
 @end
 
 @implementation PS5Interactive {
     std::unique_ptr<Session> _session;
+    std::unique_ptr<Stress> _stress;
     dispatch_queue_t _producer;
     NSMenuItem *_pause;
     BOOL _probe, _audio, _hud;
     BOOL _controllerResume;
     unsigned _restarts;
     NSString *_reason;
+    NSDictionary *_stressResult;
     int _code;
 }
 
 - (void)finish:(NSString *)reason code:(int)code {
     if (_reason) return;
+    // Sample before NSApp unwinds. Event-loop teardown can release the
+    // last input view and hide the reference responsible for a timeout.
+    if (_stress) _stressResult = _stress->metrics();
     _reason = reason;
     _code = code;
     [NSApp stop:nil];
@@ -90,6 +96,10 @@ int report(NSDictionary *fields, int code) {
 }
 
 - (void)stop:(id)sender {
+    if (_stress && _stress->closing) {
+        _stress->closed = true;
+        return;
+    }
     [self finish:_probe ? @"probe_interrupted" : @"stopped" code:_probe ? 1 : 0];
 }
 
@@ -184,9 +194,29 @@ int report(NSDictionary *fields, int code) {
     slot.phase = Phase::ready;
     slot.texture = texture;
     _session->hud.completed(seconds);
+    if (_stress) _stress->retired[_restarts].texture = texture;
+}
+
+// Called only after a native batch was accepted. Its completion may be
+// queued already, but cannot reach the slot until after restart.
+- (void)stressAccepted:(FrameId)key {
+    if (_reason || !_session || key.session != _session->id) return;
+    if (_session->slotFor(key.sequence).phase != Phase::encoding)
+        return [self finish:@"no_pending_submission" code:1];
+    [self restart:nil];
+}
+
+- (void)hold:(FrameId)key texture:(id<MTLTexture>)texture seconds:(double)seconds error:(NSString *)error {
+    if (_reason) return;
+    if (!texture || error || _stress->texture)
+        return [self finish:error ?: @"missing_delayed_texture" code:1];
+    _stress->delayed = key;
+    _stress->texture = texture;
+    _stress->seconds = seconds;
 }
 
 - (void)encode:(FrameId)key state:(SceneState)state {
+    bool delay = _stress && _restarts < Stress::cycles;
     std::weak_ptr<BatchRenderer> producer = _session->slots[key.slot].renderer;
     __weak PS5Interactive *worker = self;
     auto queue = _producer;
@@ -199,7 +229,8 @@ int report(NSDictionary *fields, int code) {
                 // first, including for a completion that arrives immediately.
                 dispatch_async(queue, ^{
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        [worker completed:key texture:texture gpuSeconds:seconds error:error];
+                        if (delay) [worker hold:key texture:texture seconds:seconds error:error];
+                        else [worker completed:key texture:texture gpuSeconds:seconds error:error];
                     });
                 });
             };
@@ -215,6 +246,7 @@ int report(NSDictionary *fields, int code) {
                     auto owner = worker;
                     if (!owner || !owner->_session || owner->_session->id != key.session) return;
                     ++owner->_session->submitted;
+                    if (delay) [owner stressAccepted:key];
                 });
             } catch (const ps5::gpu::Error& error) {
                 deliver(nil, 0, @(error.reason));
@@ -242,7 +274,7 @@ int report(NSDictionary *fields, int code) {
     auto sequence = s.queued + 1;
     auto& slot = s.slotFor(sequence);
     if (slot.phase != Phase::free) return;
-    if (_probe) [self script:sequence];
+    if (_probe && !_stress) [self script:sequence];
     slot.state = s.scene.step(uint64_t(CACurrentMediaTime() * 1e6));
     if (s.tone && slot.state.action && !s.pressing) s.tone->trigger();
     s.pressing = slot.state.action;
@@ -285,13 +317,83 @@ int report(NSDictionary *fields, int code) {
     });
 }
 
+// A pause spans display ticks. Exercise the actual pause and resume
+// actions, then submit sequence one in the same slot on every restart.
+- (void)stressTick {
+    auto& s = *_session;
+    auto& test = *_stress;
+    if (s.queued || (_restarts && !test.texture)) return;
+    auto keys = s.stream.window().keyboard();
+    if (!s.paused) {
+        auto& old = test.retired[_restarts];
+        // Unused weak references must never count as released sessions.
+        if (test.released() > _restarts) return [self finish:@"untracked_release" code:1];
+        old.tracked = true;
+        old.keyboard = keys;
+        old.renderers = {s.slots[0].renderer, s.slots[1].renderer};
+        if (!_controllerResume) return [self finish:@"stress_controller_resume" code:1];
+        if (!test.inputs(s.stream, s.scene)) return [self finish:@"stress_input" code:1];
+        [self togglePause:nil];
+        if (test.released() > _restarts) return [self finish:@"early_release" code:1];
+        if (!s.paused || keys->sample(8).buttons) return [self finish:@"stress_pause" code:1];
+        return;
+    }
+    keys->key(49, true);
+    [self togglePause:nil];
+    [self produce];
+    auto& first = s.slotFor(1);
+    if (s.paused || first.state.action || keys->sample(9).buttons)
+        return [self finish:@"stress_resume" code:1];
+    ++test.resets;
+    if (!_restarts) return;
+    auto key = test.delayed;
+    if (key.session == s.id || key.sequence != first.key.sequence || key.slot != first.key.slot ||
+        key.generation != first.key.generation) return [self finish:@"wrong_collision" code:1];
+    test.retired[_restarts - 1].texture = test.texture;
+    [self completed:key texture:test.texture gpuSeconds:test.seconds error:nil];
+    test.texture = nil;
+    if (s.completed || first.texture || first.phase != Phase::encoding || s.stream.stats().presented)
+        return [self finish:@"stale_completion" code:1];
+    ++test.rejected;
+}
+
+- (void)stressClose {
+    auto& test = *_stress;
+    test.finalStats = _session->stream.stats();
+    test.session = _session->id;
+    test.submitted = _session->submitted;
+    test.completed = _session->completed;
+    test.closing = true;
+    // Keep the host alive through the release check even if AppKit
+    // would normally drop it. The stream owns the view teardown.
+    test.closedWindow = _session->stream.hostWindow();
+    [test.closedWindow close];
+    if (!test.closed) return [self finish:@"no_close_callback" code:1];
+    _session.reset();
+    __weak PS5Interactive *worker = self;
+    // AppKit and the GPU may retain a window or a resource past close.
+    // Yield to both instead of waiting on the main thread. The process
+    // timeout bounds this check even after the display link stops.
+    [NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {
+        auto owner = worker;
+        if (!owner || owner->_reason) return [timer invalidate];
+        if (owner->_stress->released() == Stress::cycles + 1) {
+            [timer invalidate];
+            [owner finish:@"stress_complete" code:0];
+        }
+    }];
+}
+
 - (void)tick {
     if (!_session || _reason) return;
     auto& s = *_session;
     try {
+        if (_stress && (_restarts < Stress::cycles || !s.queued))
+            return [self stressTick];
         while (auto receipt = s.stream.retire()) {
             [self retire:*receipt];
             if (_reason) return;
+            if (_stress && s.stream.stats().presented >= 8) return [self stressClose];
             if (_probe && s.stream.stats().presented == 120) {
                 if (!s.released) return [self finish:@"probe_input_missing" code:1];
                 return [self finish:@"probe_complete" code:0];
@@ -340,14 +442,15 @@ int report(NSDictionary *fields, int code) {
 }
 
 - (void)restart:(id)sender {
-    if (_reason) return;
+    if (_reason || (_stress && sender)) return;
     _session.reset();
     ++_restarts;
     [self startSession];
 }
 
-- (int)runProbe:(BOOL)probe audio:(BOOL)audio hud:(BOOL)hud {
+- (int)runProbe:(BOOL)probe audio:(BOOL)audio hud:(BOOL)hud stress:(BOOL)stress {
     _probe = probe;
+    if (stress) _stress = std::make_unique<Stress>();
     _audio = audio;
     _hud = hud;
     _producer = dispatch_queue_create("org.ps5probes.generated", DISPATCH_QUEUE_SERIAL);
@@ -359,17 +462,18 @@ int report(NSDictionary *fields, int code) {
     dispatch_activate(interrupt);
     NSTimer *timeout = nil;
     if (probe) {
-        timeout = [NSTimer timerWithTimeInterval:15 repeats:NO block:^(NSTimer *) {
+        timeout = [NSTimer timerWithTimeInterval:(_stress ? 40 : 15) repeats:NO block:^(NSTimer *) {
             [worker finish:@"presentation_timeout" code:1];
         }];
         [NSRunLoop.mainRunLoop addTimer:timeout forMode:NSRunLoopCommonModes];
     }
-    [self startSession];
+    @autoreleasepool { [self startSession]; }
     if (!_reason) [NSApp run];
     [timeout invalidate];
     dispatch_source_cancel(interrupt);
     FrameStats stats{};
     if (_session) stats = _session->stream.stats();
+    else if (_stress) stats = _stress->finalStats;
     auto s = _session.get();
     auto result = @{
         @"source": @"generated", @"executed": @NO,
@@ -385,14 +489,25 @@ int report(NSDictionary *fields, int code) {
     };
     _session.reset();
     NSApp.delegate = nil;
+    if (_stress) {
+        NSMutableDictionary *fields = result.mutableCopy;
+        [fields addEntriesFromDictionary:(_stressResult ?: _stress->metrics())];
+        if (_stress->closed) {
+            fields[@"session"] = @(_stress->session);
+            fields[@"submitted"] = @(_stress->submitted);
+            fields[@"completed"] = @(_stress->completed);
+        }
+        return report(fields, _code);
+    }
     return report(result, _code);
 }
 @end
 
 int runGenerated(NSArray<NSString *> *arguments) {
-    const bool probe = [arguments[1] isEqual:@"--generated-probe"];
+    const bool stress = [arguments[1] isEqual:@"--generated-stress"];
+    const bool probe = stress || [arguments[1] isEqual:@"--generated-probe"];
     const bool audio = !probe && [arguments containsObject:@"--audio"];
-    const bool hud = [arguments containsObject:@"--hud"];
+    const bool hud = !stress && [arguments containsObject:@"--hud"];
     if ((!probe && ![arguments[1] isEqual:@"--generated-interactive"]) ||
         arguments.count != 2u + audio + hud) return 2;
     [NSApplication sharedApplication];
@@ -402,5 +517,5 @@ int runGenerated(NSArray<NSString *> *arguments) {
         return report(@{@"source":@"generated", @"executed":@NO, @"status":@"skip",
                         @"reason":@"no_display_or_device"}, 77);
     signal(SIGINT, SIG_IGN);
-    return [[PS5Interactive new] runProbe:probe audio:audio hud:hud];
+    return [[PS5Interactive new] runProbe:probe audio:audio hud:hud stress:stress];
 }
