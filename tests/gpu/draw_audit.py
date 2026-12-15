@@ -127,7 +127,7 @@ def frame(*, missing=False, corrupt=False, late=False, repeat=False, bad_clear=F
           0x31d, 0, 0x31e, 0x48, 0x3b0, (63 << 14) | 63, 0x3b8, 0x4dc6c000,
           0x10f, 0x42000000, 0x110, 0x42000000, 0x111, 0xc2000000, 0x112, 0x42000000,
           0x113, 0x3f800000, 0x114, 0, 0x94, 0 if missing else 0x80000000, 0x95, 0x400040,
-          0x1e0, 0, 0x1b6, 1, 0x191, 1)
+          0x8e, 15, 0x8f, 15, 0x1e0, 0, 0x1b6, 1, 0x191, 1)
     cmd.extend([0xc00c7600, 0x8c, *desc(0x8000), *desc(0x8100), 0x8200, 0, 0x8300, 0,
                 0xc00c7600 if omit_image else 0xc0147600, 0x14 if omit_image else 0x0c,
                 *([] if omit_image else [0]*8 if missing else image(source)),
@@ -170,6 +170,7 @@ with tempfile.TemporaryDirectory() as directory:
     path = Path(directory) / "audit.ps5s"
     one, two, summary = audit(path)
     assert one["vertex_shader"] == one["fragment_shader"] == "ok"
+    assert one["color_mask"] == two["color_mask"] == "ok"
     assert one["profile"] == "modulated" and two["profile"] == "masked"
     assert one["image_clear"] == two["target_clear"] == "ok"
     assert two["image_source"] == "prior_target" and two["global_acquires"] == "2"

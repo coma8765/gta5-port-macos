@@ -135,6 +135,10 @@ class Audit {
                 !(inputs == 2 && !draw.require(0xa191) && draw.require(0xa192) == 1))
                 throw Error{"unsupported_input_control", draw.offset};
         });
+        check("color_mask", [&] {
+            if (draw.require(0xa08e) != 15 || draw.require(0xa08f) != 15)
+                throw Error{"unsupported_color_mask", draw.offset};
+        });
         check("vertex_shader", [&] { resolve_primitive_vertex(capture, draw); });
         check("fragment_shader", [&] { fragment(capture, draw, inputs); });
         auto primitive = [&] { return PrimitiveViews(draw, memory); };
