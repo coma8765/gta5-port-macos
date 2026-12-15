@@ -448,4 +448,9 @@ void MetalStream::stop() {
     [host.delegate stopPacing];
     if (!host.delegate.closed) [host.window close];
 }
+
+NSWindow *MetalStream::hostWindow() const {
+    require_main();
+    return window_.impl_->window;
+}
 }

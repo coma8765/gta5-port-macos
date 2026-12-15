@@ -1,0 +1,11 @@
+add_library(ui_hud STATIC Hud.mm)
+target_include_directories(ui_hud PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_options(ui_hud PRIVATE -fobjc-arc)
+target_link_libraries(ui_hud PUBLIC ps5_guest_window)
+
+if(BUILD_TESTING)
+    add_executable(ui_hud_test ../../tests/macos/hud.mm)
+    target_compile_options(ui_hud_test PRIVATE -fobjc-arc)
+    target_link_libraries(ui_hud_test PRIVATE ui_hud)
+    add_test(NAME macos.hud COMMAND ui_hud_test)
+endif()

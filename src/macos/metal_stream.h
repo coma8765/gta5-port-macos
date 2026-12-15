@@ -3,6 +3,8 @@
 #include "macos/pacing.hpp"
 #include "macos/guest_window.hpp"
 
+@class NSWindow;
+
 namespace ps5::macos {
 // One stream per window, confined to the main thread. Forward producer
 // notifications there with their original session ID. A stopped stream
@@ -36,5 +38,6 @@ public:
     FrameStats stats() const;
     void interruptCadence();
     void stop();
+    NSWindow *hostWindow() const;
 };
 }

@@ -23,7 +23,7 @@ inline Viewport fit(double width, double height, double scale, double sourceWidt
 struct FrameStats {
     uint64_t presented{}, dropped{}, errors{};
     size_t intervals{};
-    double fps{}, median_ms{}, p95_ms{};
+    double fps{}, median_ms{}, p95_ms{}, p99_ms{};
 };
 
 // Totals cover the whole session. Timing uses the latest 120 positive
@@ -71,6 +71,7 @@ public:
             result.fps = n / std::accumulate(samples.begin(), samples.begin() + n, 0.0);
             result.median_ms = 500 * (samples[(n - 1) / 2] + samples[n / 2]);
             result.p95_ms = 1000 * samples[(95 * n - 1) / 100];
+            result.p99_ms = 1000 * samples[(99 * n - 1) / 100];
         }
         return result;
     }
