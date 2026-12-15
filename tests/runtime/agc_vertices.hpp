@@ -363,6 +363,44 @@ inline void test_agc_vertices() {
     if (!pending.append(*engine, direct, final_capture, fifth_tail, top) ||
         final_capture != five_expected || decode_submission(encode_submission(final_capture)) != five_expected)
         throw std::runtime_error("wrong nested static reuse capture");
+    const auto after_fifth = pending;
+    constexpr Address sixth_tail = fifth_tail - 512, last_reset = next_reset + 8;
+    engine->write(sixth_tail, typed);
+    engine->write(scratch + 24, std::bit_cast<std::array<uint8_t, 8>>(sixth_tail));
+    engine->write(last_reset, std::bit_cast<std::array<uint8_t, 8>>(uint64_t{0x24a}));
+    const auto sixth_list = runtime::append_agc_packet(*engine, scratch,
+        std::array{0xc0036400u, Word(last_reset), Word(last_reset >> 32), 0x80000000u, 1u});
+    const auto sixth = runtime::agc_draw_auto(*engine, args, sixth_list + 20);
+    SubmissionCapture six{Origin::live, 1, 1, 0x2000};
+    six.commands = {base, std::vector<Word>(50)};
+    engine->read(base, {reinterpret_cast<uint8_t*>(six.commands.words.data()), 200});
+    runtime::capture_agc_resources(*engine, shaders, six, sixth_tail, top);
+    auto bind_sixth = [&](Address tail, Address address) {
+        pending.remember_direct(*engine, direct, base, sixth, tail, vertices, typed, address);
+    };
+    bind_sixth(sixth_tail, last_reset);
+    auto six_expected = six;
+    six_expected.resources.insert(six_expected.resources.end(),
+                                  five_expected.resources.begin() + 5, five_expected.resources.end());
+    six_expected.resources.push_back({sixth_tail, {typed.begin(), typed.end()}});
+    auto six_result = six;
+    if (!pending.append(*engine, direct, six_result, sixth_tail, top) || six_result != six_expected ||
+        decode_submission(encode_submission(six_result)) != six_expected)
+        throw std::runtime_error("wrong adjacent static reuse");
+    reject(five, sixth_tail);
+    reject(six, fifth_tail);
+    changed = six;
+    changed.commands.words[43] = Word(next_reset);
+    reject(changed, sixth_tail);
+    engine->write(sixth_tail + 31, std::array{uint8_t(typed.back() ^ 1)});
+    reject(six, sixth_tail);
+    engine->write(sixth_tail, typed);
+    bind_sixth(sixth_tail, last_reset);
+    reject(six, sixth_tail);
+    pending = after_fifth;
+    bind_sixth(sixth_tail - 4096, last_reset);
+    reject(six, sixth_tail);
+    pending = after_fifth;
     reject(four, fifth_tail);
     reject(five, fourth_tail);
     changed = five;

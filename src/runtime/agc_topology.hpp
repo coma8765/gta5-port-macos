@@ -144,9 +144,9 @@ inline bool valid_target_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb
 }
 
 inline bool valid_nested_writer(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t bias,
-                                const NestedSurface& target) {
-    if (sp <= 0x110 ||
-        !valid_target_topology(engine, sp - 0x110, dcb, bias, target, 0x17, DirectReturn::views))
+                                const NestedSurface& target, uint32_t selector = 0x17) {
+    if (sp <= 0x110 || (selector != 0x17 && selector != 0x18) ||
+        !valid_target_topology(engine, sp - 0x110, dcb, bias, target, selector, DirectReturn::views))
         return false;
     std::array<uint8_t, 16> bytes{};
     return engine.memory().read(sp + 0x68, bytes) == cpu::CopyResult::ok &&
