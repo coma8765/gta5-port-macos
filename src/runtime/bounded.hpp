@@ -5,6 +5,8 @@
 #include "gpu/submission.hpp"
 #include "ps5/loader.hpp"
 
+#include <array>
+#include <functional>
 #include <stop_token>
 
 namespace ps5::runtime {
@@ -14,6 +16,8 @@ struct Limits {
     std::stop_token cancel{};
     bool upload_slices{};
     services::Pad::Source pad_input{};
+    // Synchronous, borrowed snapshot. Observers must not block guest execution.
+    std::function<void(const gpu::SubmissionCapture&, std::array<uint64_t, 2>)> observe_submission{};
 };
 
 struct Result {

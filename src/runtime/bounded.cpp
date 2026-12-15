@@ -149,6 +149,15 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             result.submission = snapshot_submission(engine.memory(), startup.origin,
                 site->trap_pc, 1, site->ranges(result.exit.state));
             session.capture_register_resources(*result.submission);
+            if (limits.observe_submission) {
+                const auto* registration = session.video_registration();
+                try {
+                    limits.observe_submission(*result.submission,
+                        registration ? registration->addresses : std::array<uint64_t, 2>{});
+                } catch (...) {
+                    // Host output failure cannot replace the guest decode result.
+                }
+            }
             gpu::FrameQueue queue;
             gpu::submit_snapshot(queue, *result.submission);
             result.reason = "submission_decoded";

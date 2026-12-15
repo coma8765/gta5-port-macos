@@ -143,3 +143,7 @@ else:
         if subprocess.run([sys.argv[1], path, "--prepare", "--capture-submission", capture],
                           timeout=5).returncode != 2 or capture.exists():
             raise ValueError("capture allowed during preparation")
+        for mode in ("--prepare-launch", "--execute-launch"):
+            if subprocess.run([sys.argv[1], path, mode, "--runtime-stdin"],
+                              stdin=subprocess.DEVNULL, timeout=5).returncode != 2:
+                raise ValueError("runtime channel accepted without a valid mapping")

@@ -21,9 +21,11 @@ class Scene {
 public:
     using EventClock = uint64_t (*)();
     explicit Scene(std::shared_ptr<GuestKeyboard>, EventClock = nullptr);
+    explicit Scene(services::Pad::Source);
     ~Scene();
     SceneState step(uint64_t timestamp_us);
     void resetInput();
+    static gpu::SubmissionCapture capture(SceneState);
     static std::unique_ptr<ObservedBatch> batch(SceneState);
 };
 }

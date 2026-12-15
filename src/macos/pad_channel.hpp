@@ -117,13 +117,16 @@ inline std::shared_ptr<PadChannel> map_pad(int fd, bool initialize) {
     return {channel, [](PadChannel* ptr) { munmap(ptr, sizeof(PadChannel)); }};
 }
 
-inline services::Pad::Source pad_source(int fd) {
-    auto channel = map_pad(fd, false);
+inline services::Pad::Source pad_source(std::shared_ptr<PadChannel> channel) {
     if (!channel) return {};
     return [channel, consumed = PadChannel::Cursor{}]() mutable {
         using namespace std::chrono;
         auto timestamp = duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
         return channel->sample(consumed, timestamp);
     };
+}
+
+inline services::Pad::Source pad_source(int fd) {
+    return pad_source(map_pad(fd, false));
 }
 }
