@@ -13,6 +13,7 @@
 #include "runtime/agc_topology.hpp"
 #include "runtime/agc_rebind.hpp"
 #include "runtime/agc_pixel_frame.hpp"
+#include "runtime/agc_static_sample_copy.hpp"
 #include "runtime/agc_acquire.hpp"
 #include "runtime/agc_scratch.hpp"
 #include "runtime/agc_patch.hpp"
@@ -470,6 +471,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     enum class PixelStep { inactive, flush, upload, sampler, restore };
     auto pixel_step = PixelStep::inactive;
     SampleCopy sample_copy{};
+    StaticSampleCopy static_copy{};
     bool outer_sample{}, outer_flush{};
     DispatchRestart outer_dispatch{};
     SurfaceUpload outer_surface{}, restored_surface{}, sampled_target{};
@@ -804,15 +806,27 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                        nested_sample == SampleStep::copy) {
                 const auto& args = event.exit.state;
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
-                    lookup != main.launch_calls.end() ||
-                    !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end, true, pixel_cursor.table) ||
-                    !sample_copy.matches(engine, args, main.topology_bias, command_buffer, *nested_target,
-                                         pixel_cursor.end, [&](uint64_t a) { return stack_word(engine, a); }, outer_sample)) return event;
+                    lookup != main.launch_calls.end() || !nested_target) return event;
+                auto word = [&](uint64_t a) { return stack_word(engine, a); };
                 next = *site;
                 next->rsp = args.rsp;
-                next->source = sample_copy.source + 8;
-                next->output = sample_copy.destination + 8;
-                next->length = sample_copy.data.size();
+                if (static_dispatch.packet) {
+                    if (outer_sample || nested_target != &main.after_static || args.rsp != nested_target->sp ||
+                        !static_sampler(main.topology_bias, command_buffer, *nested_target, word, 2, true) ||
+                        !static_dispatch.writer_matches(engine, command_buffer, command_base, pixel_cursor.end,
+                                                        pixel_cursor.table, static_copy.destination) ||
+                        !static_copy.matches(engine, args, pixel_cursor.end, word)) return event;
+                    next->source = static_copy.source + 8;
+                    next->output = static_copy.destination + 8;
+                    next->length = static_copy.data.size();
+                } else {
+                    if (!valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end, true, pixel_cursor.table) ||
+                        !sample_copy.matches(engine, args, main.topology_bias, command_buffer, *nested_target,
+                                             pixel_cursor.end, word, outer_sample)) return event;
+                    next->source = sample_copy.source + 8;
+                    next->output = sample_copy.destination + 8;
+                    next->length = sample_copy.data.size();
+                }
             } else if (const auto& copy = main.primitive_copy; copy && ret == copy->return_pc) {
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
                     lookup != main.launch_calls.end() ||
@@ -1269,7 +1283,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             (nested_target != &main.after_static ||
              !static_sampler(main.topology_bias, command_buffer, main.after_static,
                              [&](uint64_t a) { return stack_word(engine, a); }, static_dispatch.sampler))) return event;
-        if (static_dispatch.packet && nested_sample != SampleStep::writer &&
+        if (static_dispatch.packet && nested_sample == SampleStep::inactive &&
             !static_dispatch.matches(engine, command_buffer, command_base, pixel_cursor.end,
                                      pixel_cursor.table, surface_cursor)) return event;
         if (static_sync.packet) {
@@ -1494,7 +1508,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             if (nested_sample == SampleStep::copy) {
                 nested_sample = SampleStep::inactive;
-                if (outer_sample) {
+                if (static_dispatch.packet) {
+                    if (!static_copy.copied(engine)) return event;
+                    static_dispatch = {};
+                    restart_end = pixel_cursor.end;
+                } else if (outer_sample) {
                     outer_flush = true;
                     pixel_step = PixelStep::flush;
                 } else restarting = &main.sampled_surface;
@@ -2410,6 +2428,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                                *staged_vertices};
                         if (!pending.pin(engine, command_base, context, shader_list, config))
                             throw std::runtime_error("invalid_static_draw_registers");
+                        if (!static_copy.pin(engine, command_base, sample_copy.source, vertex_cursor))
+                            throw std::runtime_error("invalid_static_pixel_source");
                         static_sync = pending;
                     }
                     const auto packet = agc_draw_auto(engine, args, vertex_cursor, source);
@@ -2719,11 +2739,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 sample_copy.source = direct_packet;
                 interpolants = {};
             }
-            if (nested_sample == SampleStep::writer && static_dispatch.packet) {
-                nested_sample = SampleStep::inactive;
-                static_dispatch = {};
-            } else if (nested_sample == SampleStep::writer) {
-                sample_copy.destination = direct_packet;
+            if (nested_sample == SampleStep::writer) {
+                if (static_dispatch.packet) static_copy.destination = direct_packet;
+                else sample_copy.destination = direct_packet;
                 nested_sample = SampleStep::copy;
             }
             direct_packet = 0;
