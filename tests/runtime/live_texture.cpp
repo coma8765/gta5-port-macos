@@ -62,6 +62,7 @@ inline void test_register_snapshots() {
         !payload.consume(dst, dst) || payload.consume(dst, dst))
         throw std::runtime_error("stale or repeated nested UC restart");
     check(runtime::RegisterSnapshot<48>{});
+    check(runtime::RegisterSnapshot<8>{});
 }
 #include "agc_payload.hpp"
 #include "agc_event.hpp"

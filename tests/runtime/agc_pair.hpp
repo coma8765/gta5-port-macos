@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_pair.hpp"
+#include "runtime/native_startup.hpp"
 #include "services/memory.hpp"
 #include <map>
 
@@ -49,7 +50,75 @@ inline void test_pending_context() {
     reject(frame, wrapper, source, 1);
 }
 
+inline void test_post_clear_context() {
+    using namespace ps5::runtime;
+    constexpr uint64_t sp = 0x100008, dcb = 0x200000;
+    MainCall main{};
+    main.post_clear_surface = {sp - 16, 0x400010, 0x400020, 0x500000, 0x600000};
+    main.post_clear_context = {sp, 0x400030, 0x700000, 0x1d};
+    main.context_pairs = {{1, 0x410000, 0x420000, false}, {2, 0x410010, 0x420010, true}};
+    auto& surface = main.post_clear_surface;
+    auto& profile = main.post_clear_context;
+    std::map<uint64_t, uint64_t> saved{
+        {surface.storage + 0xcf0, profile.state},
+        {sp + 0xb8, sp + 0xe8}, {sp + 0x90, dcb},
+        {sp + 0xa0, profile.state}, {sp + 0xd4, 0x1d},
+        {sp + 0xd8, surface.storage}, {sp + 0xe8, sp + 0x118},
+        {sp + 0xf0, profile.resume}, {sp + 0x100, surface.target},
+        {sp + 0x108, surface.storage}, {sp + 0x118, sp + 0x188},
+        {sp + 0x120, surface.parent_resume}};
+    auto word = [&](uint64_t a) { return saved.at(a); };
+    auto matches = [&] { return profile.matches(sp, surface, dcb, word); };
+    if (!matches()) throw std::runtime_error("post-clear context rejected");
+    for (auto& [address, value] : saved) {
+        ++value;
+        if (matches()) throw std::runtime_error("changed post-clear frame accepted");
+        --value;
+    }
+    auto previous = surface;
+    previous.parent_resume += 8;
+    if (profile.matches(sp, previous, dcb, word))
+        throw std::runtime_error("stale nested parent accepted");
+    saved[surface.storage + 0xc50] = profile.state;
+    saved[sp + 0xd4] = 0x18;
+    if (matches()) throw std::runtime_error("sampled selector reused after clear");
+    saved[sp + 0xd4] = profile.selector;
+
+    // Check all four returns independently. A repeated wrapper must
+    // never publish the second pair by increasing the destination.
+    for (uint64_t index : {0, 1}) {
+        for (bool pending : {false, true}) {
+            const auto count = 164 + index;
+            PlatformCall call{pending ? Service::cx_add : Service::cx_copy,
+                              0, 0, sp, 1, 0, main.context_pairs[index].wrapper};
+            auto accepts = [&] { return main.post_clear_pair(call, count, pending); };
+            if (!accepts() || main.post_clear_pair(call, count, !pending) ||
+                main.post_clear_pair(call, 165 - index, pending) ||
+                main.post_clear_pair(call, 163, pending) ||
+                main.post_clear_pair(call, 166, pending) ||
+                main.post_clear_pair(call, UINT64_MAX, pending))
+                throw std::runtime_error("incorrect post-clear pair phase");
+            for (auto member : {&PlatformCall::rsp, &PlatformCall::output, &PlatformCall::length}) {
+                ++(call.*member);
+                if (accepts()) throw std::runtime_error("crossed post-clear pair sites");
+                --(call.*member);
+            }
+            call.service = pending ? Service::sh_add : Service::sh_copy;
+            if (accepts()) throw std::runtime_error("shader accepted as context pair");
+        }
+    }
+    PlatformCall first{Service::cx_copy, 0, 0, sp, 1, 0, main.context_pairs.front().wrapper};
+    profile.selector = 0x18;
+    if (main.post_clear_pair(first, 164, false))
+        throw std::runtime_error("sampled profile accepted as post-clear");
+    profile.selector = 0x1d;
+    main.context_pairs.pop_back();
+    if (main.post_clear_pair(first, 164, false))
+        throw std::runtime_error("incomplete post-clear pair sequence");
+}
+
 inline void test_nested_context() {
+    test_post_clear_context();
     using namespace ps5::runtime;
     constexpr uint64_t sp = 0x100008, dcb = 0x200000;
     constexpr NestedSurface surface{sp - 16, 0x400010, 0x400020, 0x500000, 0x600000};

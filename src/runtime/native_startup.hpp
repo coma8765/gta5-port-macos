@@ -141,7 +141,16 @@ struct MainCall {
     std::array<SamplerRestore, 3> direct_samplers{};
     uint64_t direct_sample_return{};
     NestedSurface direct_surface{}, sampled_surface{}, post_clear_surface{};
-    NestedContext direct_context{}, sampled_context{};
+    NestedContext direct_context{}, sampled_context{}, post_clear_context{};
+
+    bool post_clear_pair(const PlatformCall& call, uint64_t count, bool pending) const {
+        if (context_pairs.size() != 2 || count < 164 || count >= 166 ||
+            !post_clear_context.sp || post_clear_context.selector != 0x1d ||
+            call.rsp != post_clear_context.sp || call.output != 1 ||
+            call.service != (pending ? Service::cx_add : Service::cx_copy)) return false;
+        const auto& pair = context_pairs[count - 164];
+        return pair.byte == (count == 165) && pair.wrapper && pair.wrapper == call.length;
+    }
 
     // Only the caller after draw five restores the earlier pixel target.
     // The two nested sites share the inner helper and storage object.
