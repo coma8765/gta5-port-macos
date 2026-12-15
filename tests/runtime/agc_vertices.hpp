@@ -291,6 +291,60 @@ inline void test_agc_vertices() {
     if (all != full || decode_submission(encode_submission(all)) != full)
         throw std::runtime_error("wrong following stream capture");
 
+    // The fourth draw uses another descriptor slot but the original bytes.
+    constexpr Address fourth_tail = third_tail - 4096 - 512, reset = entry + 16;
+    const auto prior = pending;
+    engine->write(fourth_tail, typed);
+    engine->write(scratch + 24, std::bit_cast<std::array<uint8_t, 8>>(fourth_tail));
+    // The final entry selects the vertex base even in a multi-pair UC list.
+    engine->write(reset - 8, std::bit_cast<std::array<uint8_t, 8>>((4ull << 32) | 0x242));
+    engine->write(reset, std::bit_cast<std::array<uint8_t, 8>>(uint64_t{0x24a}));
+    const auto fourth_list = runtime::append_agc_packet(*engine, scratch,
+        std::array{0xc0036400u, Word(reset - 8), Word((reset - 8) >> 32), 0x80000000u, 2u});
+    args.rsi = 6;
+    const auto fourth = runtime::agc_draw_auto(*engine, args, fourth_list + 20);
+    SubmissionCapture four{Origin::live, 1, 1, 0x2000};
+    four.commands = {base, std::vector<Word>(34)};
+    engine->read(base, {reinterpret_cast<uint8_t*>(four.commands.words.data()), 136});
+    runtime::capture_agc_resources(*engine, shaders, four, fourth_tail, top);
+    auto bind_direct = [&] {
+        pending.remember_direct(*engine, direct, base, fourth, fourth_tail, vertices, typed, reset);
+    };
+    bind_direct();
+    const auto published = pending;
+    auto four_expected = four;
+    four_expected.resources.insert(four_expected.resources.end(), full.resources.begin() + 3, full.resources.end());
+    four_expected.resources.push_back({fourth_tail, {typed.begin(), typed.end()}});
+    auto result = four;
+    if (!pending.append(*engine, direct, result, fourth_tail, top) || result != four_expected ||
+        decode_submission(encode_submission(result)) != four_expected)
+        throw std::runtime_error("wrong static vertex reuse");
+    reject(three, fourth_tail);
+    reject(four, third_tail);
+    changed = four;
+    changed.commands.words[27] = Word(entry);
+    reject(changed, fourth_tail);
+    changed = four;
+    changed.resources.back().bytes[12] = 24;
+    reject(changed, fourth_tail);
+    for (auto address : {fourth_tail, fourth_tail + 31, vertices + 191, reset + 4}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        engine->write(address, std::array{uint8_t(byte[0] ^ 1)});
+        reject(four, fourth_tail);
+        pending = prior;
+        bind_direct();
+        engine->write(address, byte);
+        reject(four, fourth_tail);
+        pending = published;
+    }
+    bind_direct();
+    reject(four, fourth_tail);
+    pending = second;
+    bind_direct();
+    reject(four, fourth_tail);
+    pending = prior;
+
     reject(two, third_tail);
     reject(three, second_tail);
     reject(all, third_tail);

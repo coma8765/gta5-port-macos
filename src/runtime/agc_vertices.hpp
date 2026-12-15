@@ -8,7 +8,7 @@
 #include <bit>
 
 namespace ps5::runtime {
-// One initial draw and up to two streamed draws in separate slots.
+// Two static draws surrounding two streamed draws in separate slots.
 // PS5S v1 cannot describe successive versions of a reused slot. Reject the
 // whole vertex stage on ambiguity, preserving earlier diagnostic stages.
 class AgcVertices {
@@ -16,6 +16,8 @@ class AgcVertices {
     static constexpr uint64_t slot = capacity - 3 * 4096 - 512;
     static constexpr uint64_t stream_slot = slot - 512, stream_mapping = 38 * 65536;
     static constexpr uint64_t following_slot = stream_slot - 512;
+    static constexpr uint64_t direct_slot = following_slot - 4096 - 512;
+    uint64_t direct_draw{}, direct_entry{};
     static constexpr uint32_t vertex_base_offset = 0x24a;
     using Descriptors = std::array<uint8_t, 32>;
     using Records = std::array<uint8_t, 192>;
@@ -110,18 +112,43 @@ public:
         command = base;
     }
 
+    // The direct update binds the initial six records through a new slot.
+    // Reusing a snapshot is safe only while both versions are identical.
+    void remember_direct(cpu::Engine& engine, const services::DirectMemory& memory, uint64_t base,
+                         uint64_t packet, uint64_t tail, uint64_t data, const Descriptors& staged,
+                         uint64_t entry) {
+        const bool eligible = command && command == base && following_draw && !direct_draw;
+        seen = true;
+        command = 0;
+        constexpr auto uc = capacity - 3 * 4096;
+        std::array<uint8_t, 8> pair{};
+        Records live{};
+        Descriptors installed{};
+        if (!eligible || tail != base + direct_slot || data != vertices || staged != descriptors ||
+            packet < following_draw + 12 || packet > tail - 12 || packet % 4 ||
+            entry <= following_entry || entry > base + uc + 4088 || entry % 8 ||
+            !readable(engine, memory, base, data) ||
+            engine.memory().read(entry, pair) != cpu::CopyResult::ok ||
+            std::bit_cast<uint64_t>(pair) != vertex_base_offset ||
+            engine.memory().read(tail, installed) != cpu::CopyResult::ok || installed != descriptors ||
+            engine.memory().read(data, live) != cpu::CopyResult::ok || live != records) return;
+        direct_draw = packet;
+        direct_entry = entry;
+        command = base;
+    }
+
     // Called on the paused submission. A later downward allocation may
     // extend below our slot, but the live slot and data must still match.
     bool append(cpu::Engine& engine, const services::DirectMemory& memory,
                 gpu::SubmissionCapture& capture, uint64_t down, uint64_t top) const try {
         const auto& words = capture.commands.words;
-        const size_t draws = following_draw ? 3 : stream_draw ? 2 : 1;
-        const auto lowest = following_draw ? following_slot : stream_draw ? stream_slot : slot;
+        const size_t draws = direct_draw ? 4 : following_draw ? 3 : stream_draw ? 2 : 1;
+        const auto lowest = direct_draw ? direct_slot : following_draw ? following_slot : stream_draw ? stream_slot : slot;
         if (!command || capture.origin != gpu::Origin::live || capture.commands.address != command ||
             top != command + capacity || down < command ||
             down > command + lowest || down % 4 ||
             words.size() > (down - command) / 4 ||
-            capture.resources.size() > gpu::max_submission_resources - draws * 2 ||
+            capture.resources.size() > gpu::max_submission_resources - (direct_draw ? 7 : draws * 2) ||
             (stream_draw && !stream_readable(engine, memory, stream)) ||
             !readable(engine, memory, command, vertices)) return false;
         gpu::validate_submission(capture);
@@ -132,8 +159,8 @@ public:
             snapshots.push_back({r.address, r.bytes});
             ranges.push_back({r.address, r.bytes.size()});
         }
-        const uint64_t packets[]{draw, stream_draw, following_draw};
-        constexpr uint32_t counts[]{6, 24, 12};
+        const uint64_t packets[]{draw, stream_draw, following_draw, direct_draw};
+        constexpr uint32_t counts[]{6, 24, 12, 6};
         size_t found = 0;
         bool matched_base = false;
         uint32_t first_vertex = 0;
@@ -144,17 +171,19 @@ public:
                 for (size_t i = 0; i < p.pairs.size(); i += 2)
                     if (p.pairs[i] == vertex_base_offset) first_vertex = p.pairs[i + 1];
             }
-            if (following_draw && found == 2 && p.opcode == 0x64) {
+            if (found >= 2 && found < draws && p.opcode == 0x64) {
+                const auto entry = found == 2 ? following_entry : direct_entry;
                 const auto n = p.pairs.size();
                 matched_base = words[p.offset] == 0xc0036400 && n >= 2 &&
-                    p.address == following_entry - (n - 2) * 4 &&
-                    p.pairs[n - 2] == vertex_base_offset && p.pairs[n - 1] == 24;
+                    (n - 2) <= entry / 4 && p.address == entry - (n - 2) * 4 &&
+                    p.pairs[n - 2] == vertex_base_offset && p.pairs[n - 1] == (found == 2 ? 24 : 0);
             }
             if (p.opcode != 0x2d) continue;
             if (found == draws || command + p.offset * 4 != packets[found] ||
                 words[p.offset] != 0xc0012d00 || p.payload[0] != counts[found] ||
                 !gpu::typed_vertex_range(counts[found], first_vertex) ||
-                p.payload[1] != 2 || (found == 2 && !matched_base)) return false;
+                p.payload[1] != 2 || (found >= 2 && !matched_base)) return false;
+            matched_base = false;
             ++found;
         }
         if (found != draws) return false;
@@ -173,6 +202,12 @@ public:
             ranges.push_back({command + following_slot, following_descriptors.size()});
             ranges.push_back({stream + stream_records.size(), following_records.size()});
         }
+        if (direct_draw) {
+            std::array<uint8_t, 8> bytes{};
+            if (engine.memory().read(direct_entry, bytes) != cpu::CopyResult::ok ||
+                std::bit_cast<uint64_t>(bytes) != vertex_base_offset) return false;
+            ranges.push_back({command + direct_slot, descriptors.size()});
+        }
         auto extent = [](const gpu::WordBuffer& b) -> gpu::BufferRange {
             return {b.address, b.words.size() * 4};
         };
@@ -189,6 +224,7 @@ public:
                             !stage(stream, stream_records))) return false;
         if (following_draw && (!stage(command + following_slot, following_descriptors) ||
                                !stage(stream + stream_records.size(), following_records))) return false;
+        if (direct_draw && !stage(command + direct_slot, descriptors)) return false;
         capture.resources.reserve(ranges.size());
         for (auto& r : pending) capture.resources.push_back(std::move(r));
         return true;
