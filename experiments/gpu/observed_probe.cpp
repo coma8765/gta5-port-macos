@@ -75,6 +75,7 @@ static int replay(const SubmissionCapture& capture, bool verify) {
         std::cerr << "reason=" << e.reason;
         identity(capture);
         if (e.draw_index) std::cerr << " draw_index_zero_based=" << *e.draw_index;
+        if (e.prior_draws) std::cerr << " prior_draws=" << *e.prior_draws;
         const std::string_view where = e.stage ? e.stage : stage;
         std::cerr << " stage=" << where;
         if (where == "fragment" || where == "vertex" || where == "compute")

@@ -32,6 +32,11 @@ assert reject(capture, "--verify", "--verify")["reason"] == "invalid_arguments"
 assert reject(b"PS5S", "--verify") == {
     "reason": "truncated_submission", "stage": "submission", "byte_offset": "4"}
 for options in ((), ("--verify",)):
+    trailing = reject(fixture("alpha_overwrite"), *options)
+    assert trailing == dict(reason="missing_batch_release", origin="generated", queue="1",
+                            sequence="1", prior_draws="3", stage="resource",
+                            packet_word_offset="368", range_bytes="393216"), trailing
+    assert "draw_index_zero_based" not in trailing
     second = reject(fixture("second_mask"), *options)
     assert second == dict(reason="unsupported_color_mask", origin="generated", queue="17",
                           sequence="93", draw_index_zero_based="1", stage="packet",

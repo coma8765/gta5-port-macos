@@ -78,11 +78,14 @@ static int phase_bounds(BatchRenderer& renderer, std::vector<uint8_t>& rgba) {
     return 0;
 }
 
-static void expect_failure(const SubmissionCapture& c, std::string_view reason, size_t index, size_t offset) {
+static void expect_failure(const SubmissionCapture& c, std::string_view reason, size_t index,
+                           size_t offset, CommandKind kind = CommandKind::draw) {
     try {
         ObservedBatch batch(c);
     } catch (const Error& e) {
-        if (e.reason != reason || e.draw_index != index || e.offset != offset ||
+        const bool draw = kind == CommandKind::draw;
+        if ((draw ? e.draw_index : e.prior_draws) != index || (draw ? e.prior_draws : e.draw_index) ||
+            e.reason != reason || e.offset != offset ||
             e.word_address != c.commands.address + 4*offset) throw;
         return;
     }
@@ -92,21 +95,21 @@ static void expect_failure(const SubmissionCapture& c, std::string_view reason, 
 static void ordered_errors() {
     using ordered_fixture::Frame;
     Frame unsafe(1, 2, false);
-    expect_failure(unsafe.capture, "missing_batch_release", 1, unsafe.dispatch);
+    expect_failure(unsafe.capture, "missing_batch_release", 1, unsafe.dispatch, CommandKind::dispatch);
     // Both a sampled source and a written attachment remain in use.
     unsafe.capture.commands.words[unsafe.dispatch-8] = Word(ordered_fixture::b);
-    expect_failure(unsafe.capture, "missing_batch_release", 1, unsafe.dispatch);
+    expect_failure(unsafe.capture, "missing_batch_release", 1, unsafe.dispatch, CommandKind::dispatch);
     Frame independent(1, 2, true, true, true);
     check(ObservedBatch(independent.capture).image_count() == 2);
     Frame still_busy(1, 2, false, true, true);
-    expect_failure(still_busy.capture, "missing_batch_release", 1, still_busy.dispatch);
+    expect_failure(still_busy.capture, "missing_batch_release", 1, still_busy.dispatch, CommandKind::dispatch);
     Frame stale(1, 2, true, false);
     expect_failure(stale.capture, "missing_batch_acquire", 1, stale.middle);
 
     Frame f;
     auto c = f.capture;
     c.commands.words[f.dispatch-8] += 16;
-    expect_failure(c, "partial_fill_alias", 1, f.dispatch);
+    expect_failure(c, "partial_fill_alias", 1, f.dispatch, CommandKind::dispatch);
     // A later uniform dispatch must not hide the initial mixed payload.
     c = f.capture;
     c.commands.words[8+19] ^= 1;
@@ -117,7 +120,7 @@ static void ordered_errors() {
     expect_failure(c, "missing_tiled_clear", 0, f.first);
     c = f.capture;
     c.commands.words[f.dispatch-4] ^= 1;
-    expect_failure(c, "nonuniform_clear", 1, f.dispatch);
+    expect_failure(c, "nonuniform_clear", 1, f.dispatch, CommandKind::dispatch);
 
     constexpr Address shader = 0x300060000;
     c = f.capture;
@@ -196,7 +199,7 @@ int main(int argc, char** argv) try {
     reject(std::move(c), "missing_batch_acquire");
     c = observed_fixture();
     c.commands.words.insert(c.commands.words.end(), {0xc0031500,24576,1,1,0x61});
-    expect_failure(c, "missing_fill_binding", 3, c.commands.words.size()-5);
+    expect_failure(c, "missing_fill_binding", 3, c.commands.words.size()-5, CommandKind::dispatch);
     ordered_errors();
     if (int rc = interleaved()) return rc;
 

@@ -63,12 +63,12 @@ void repeat(SubmissionCapture& c, bool vertical = false) {
     set(c,0x37000,0x1b6,1);
 }
 
-void reject(const SubmissionCapture& c, std::string_view reason, size_t draw,
-            std::optional<Address> shader_pc = {}) {
+void reject(const SubmissionCapture& c, std::string_view reason, std::optional<size_t> draw,
+            std::optional<Address> shader_pc = {}, std::optional<size_t> prior_draws = {}) {
     try {
         ObservedBatch batch(decode_submission(encode_submission(c)));
     } catch (const Error& e) {
-        if (e.reason != reason || e.draw_index != draw) throw;
+        if (e.reason != reason || e.draw_index != draw || e.prior_draws != prior_draws) throw;
         if (shader_pc) {
             check(e.stage && std::string_view(e.stage) == "fragment" && e.word_address == shader_pc,
                   "lost fragment PC");
@@ -223,7 +223,7 @@ int alpha() {
     reject(bad,"unknown_window_offset",0);
     const std::vector<Word> overwrite(words.begin()+36,words.begin()+64);
     words.insert(words.end(),overwrite.begin(),overwrite.end());
-    reject(c,"missing_batch_release",3);
+    reject(c,"missing_batch_release",std::nullopt,{},3);
     return 0;
 }
 }
