@@ -636,6 +636,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->nested_surface = {
                                     main_sp - 0x5c8, image.bias + 0x261d85, image.bias + 0x262322,
                                     image.bias + 0x2d75b74, application_storage + 0x248110};
+                                startup.main_call->post_clear_surface = {
+                                    main_sp - 0x5c8, image.bias + 0x261d85, image.bias + 0x262ac2,
+                                    image.bias + 0x2d76134, application_storage + 0x248110};
                                 startup.main_call->surface_template = image.bias + 0x226f0e0;
                                 for (auto surface_sp : {main_sp - 0x598, startup.main_call->nested_surface.sp}) {
                                     for (const bool add : {false, true}) {

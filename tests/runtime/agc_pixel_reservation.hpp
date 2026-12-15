@@ -6,7 +6,42 @@
 #include <string_view>
 #include <map>
 
+inline void test_clear_sampler() {
+    using namespace ps5::runtime;
+    constexpr uint64_t sp = 0x200008, bias = 0x800000, dcb = 0x100000;
+    constexpr uint64_t target = 0x300000, storage = 0x400000, source = 0x500000;
+    constexpr NestedSurface surface{sp, bias + 0x261d85, bias + 0x262ac2, target, storage};
+    std::map<uint64_t, uint64_t> words{
+        {storage + 0x680, source}, {storage + 0x6d8, target},
+        {sp + 0xa0, dcb}, {sp + 0xa8, source}, {sp + 0xb8, source},
+        {sp + 0xc8, sp + 0xf8}, {sp + 0xd0, bias + 0x1a371}, {sp + 0xe8, source},
+        {sp + 0xf8, sp + 0x128}, {sp + 0x100, bias + 0x35ca}, {sp + 0x110, source},
+        {sp + 0x118, 0}, {sp + 0x128, sp + 0x198}, {sp + 0x130, bias + 0x262aa5},
+        {sp + 0x148, (0x42b40000ull << 32) | 11}, {sp + 0x150, 144ull << 32},
+        {sp + 0x158, (11ull << 32) | 2544}};
+    auto word = [&](uint64_t a) { return words.at(a); };
+    auto matches = [&] { return clear_sampler(sp, bias, dcb, source, surface, word); };
+    if (!matches() || clear_sampler(sp + 8, bias, dcb, source, surface, word) ||
+        clear_sampler(sp, bias, dcb, target, surface, word) ||
+        clear_sampler(sp, UINT64_MAX, dcb, source, surface, word))
+        throw std::runtime_error("wrong post-clear sampler frame");
+    for (auto& [address, value] : words) {
+        ++value;
+        if (matches()) throw std::runtime_error("changed post-clear sampler accepted");
+        --value;
+    }
+    auto changed = surface;
+    ++changed.parent_resume;
+    if (clear_sampler(sp, bias, dcb, source, changed, word))
+        throw std::runtime_error("wrong post-clear parent");
+    changed = surface;
+    changed.storage = UINT64_MAX - 0x6d8;
+    if (clear_sampler(sp, bias, dcb, source, changed, word))
+        throw std::runtime_error("wrapped post-clear owner");
+}
+
 inline void test_nested_sample_writer() {
+    test_clear_sampler();
     using namespace ps5::runtime;
     constexpr uint64_t sp = 0x100008, bias = 0x800000, dcb = 0x200000;
     constexpr uint64_t target = 0x300000, storage = 0x400000;

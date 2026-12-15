@@ -140,7 +140,7 @@ struct MainCall {
 
     std::array<SamplerRestore, 3> direct_samplers{};
     uint64_t direct_sample_return{};
-    NestedSurface direct_surface{}, sampled_surface{};
+    NestedSurface direct_surface{}, sampled_surface{}, post_clear_surface{};
     NestedContext direct_context{}, sampled_context{};
 
     // Only the caller after draw five restores the earlier pixel target.

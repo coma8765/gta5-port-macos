@@ -117,6 +117,26 @@ inline bool nested_sample_owner(uint64_t sp, uint64_t bias, uint64_t dcb,
                      : word(sp + 0x118) == surface.storage && word(sp + 0x130) == bias + 0x26279e);
 }
 
+// This sampler shares the nested frame layout but carries no storage
+// pointer at +0x118. Bind both surfaces through the outer allocation.
+inline bool clear_sampler(uint64_t sp, uint64_t bias, uint64_t dcb, uint64_t source,
+                          const NestedSurface& next, auto word) {
+    const auto owner = next.storage;
+    return sp && sp == next.sp && sp <= UINT64_MAX - 0x198 &&
+           bias && bias <= UINT64_MAX - 0x262ac2 && dcb && source && next.target &&
+           source != next.target && owner && owner <= UINT64_MAX - 0x6df &&
+           next.parent_resume == bias + 0x262ac2 && next.resume == bias + 0x261d85 &&
+           word(owner + 0x680) == source && word(owner + 0x6d8) == next.target &&
+           word(sp + 0xa0) == dcb && word(sp + 0xa8) == source && word(sp + 0xb8) == source &&
+           word(sp + 0xc8) == sp + 0xf8 && word(sp + 0xd0) == bias + 0x1a371 &&
+           word(sp + 0xe8) == source && word(sp + 0xf8) == sp + 0x128 &&
+           word(sp + 0x100) == bias + 0x35ca && word(sp + 0x110) == source &&
+           word(sp + 0x118) == 0 && word(sp + 0x128) == sp + 0x198 &&
+           word(sp + 0x130) == bias + 0x262aa5 &&
+           uint32_t(word(sp + 0x148)) == 11 && word(sp + 0x150) == (144ull << 32) &&
+           word(sp + 0x158) == ((11ull << 32) | 2544);
+}
+
 // The next acquire returns through the outer update, one frame shorter.
 inline bool outer_sample_owner(uint64_t sp, uint64_t bias, uint64_t dcb,
                                const NestedSurface& surface, auto word) {
