@@ -1,3 +1,5 @@
+include(src/macos/audio.cmake)
+
 add_library(ps5_guest_window STATIC src/macos/guest_input.mm src/macos/guest_window.mm)
 target_include_directories(ps5_guest_window PUBLIC src include)
 target_compile_options(ps5_guest_window PRIVATE -fobjc-arc)
