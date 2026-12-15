@@ -456,6 +456,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     DispatchedSurface dispatched_surface{};
     PixelCursor pixel_cursor{};
     PixelPublication next_payload{};
+    size_t sampled_targets{};
+    PixelPublication follow_payload{};
     SurfaceUpload pixel_surface{};
     enum class PixelStep { inactive, flush, upload, sampler, restore };
     auto pixel_step = PixelStep::inactive;
@@ -487,11 +489,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     size_t prim_index{};
     uint64_t prim_pair{};
     auto topology_group = [&](uint64_t sp) -> const std::vector<PlatformCall>* {
-        for (const auto* group : {&main.topology_update, &main.nested_topology, &main.target_topology})
+        for (const auto* group : {&main.topology_update, &main.nested_topology, &main.target_topology, &main.direct_topology})
             if (!group->empty() && group->front().rsp == sp) return group;
         return nullptr;
     };
     auto topology_owner = [&](uint64_t sp, const auto* group) {
+        if (group == &main.direct_topology)
+            return surface_pass == &main.pixel_follow && sampled_targets == main.direct_samplers.size() &&
+                   valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end, false, pixel_cursor.table) &&
+                   valid_direct_topology(engine, sp, command_buffer, main.topology_bias, main.nested_surface.storage);
         if (group == &main.target_topology)
             return !surface_pass && valid_target_topology(engine, sp, command_buffer, main.topology_bias,
                                                            main.nested_surface);
@@ -960,6 +966,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                                          context.table, context.count, true, surface_cursor)) return event;
             indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
         }
+        if (surface_pass == &main.pixel_follow && !follow_payload.can_reserve() &&
+            call.service == Service::pixel_direct) return event;
+        if (surface_pass == &main.pixel_follow && call.surface_sync &&
+            (!follow_payload.can_sample() || call.sync_profile != 0x1a371)) return event;
+        if (surface_pass == &main.pixel_follow && call.surface_sync &&
+            (sampled_targets >= main.direct_samplers.size() ||
+             !pixel_order.accepts(call, true) ||
+             !surface_cursor.matches(engine, command_buffer, command_base, pixel_cursor.end, pixel_cursor.table)))
+            return event;
         if (pixel_step != PixelStep::inactive) {
             if (!surface_cursor.matches(engine, command_buffer, command_base, pixel_cursor.end, pixel_cursor.table))
                 return event;
@@ -1777,9 +1792,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                             [&](uint64_t a) { return stack_word(engine, a); }))
                         throw std::runtime_error("invalid_pixel_sampler");
                 }
+                if (surface_pass == &main.pixel_follow && !call.source &&
+                    (!call.surface_sync || !main.direct_sampler(sampled_targets, args.rsp, command_buffer,
+                        [&](uint64_t address) { return stack_word(engine, address); })))
+                    throw std::runtime_error("invalid_direct_sampler");
                 return agc_acquire(engine, args, call.source ? acquire_label : 0, call.surface_sync);
             })) return event;
-            if (pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler) pixel_order.returned(call);
+            if (pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
+                (surface_pass == &main.pixel_follow && call.surface_sync)) pixel_order.returned(call);
             if (call.surface_sync || pixel_step == PixelStep::flush) surface_cursor.acquired(call.source != 0);
             acquire_buffer.appended(call.source != 0);
             acquire_label = 0;
@@ -1790,6 +1810,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler) {
                     pixel_cursor.end = stack_word(engine, command_buffer + 16);
                     pixel_step = pixel_step == PixelStep::flush ? PixelStep::upload : PixelStep::restore;
+                }
+                if (surface_pass == &main.pixel_follow) {
+                    ++sampled_targets;
+                    pixel_cursor.end = sync_end;
                 }
                 if (surface_pass == &main.next_state && !pixel_surface.end)
                     pixel_surface = {sync_end, context.table, context.count};
@@ -1875,7 +1899,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_event_caller");
                 return agc_event_write(engine, args);
             })) return event;
-            if (pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler) pixel_order.returned(call);
+            if (pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
+                (surface_pass == &main.pixel_follow && call.surface_sync)) pixel_order.returned(call);
             if (call.surface_sync || pixel_step == PixelStep::flush) surface_cursor.event_written();
             break;
         case Service::pad_vibration:
@@ -2055,6 +2080,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return agc_payload(engine, args, direct_offset);
             })) return event;
             if (direct_words == 16 && surface_pass == &main.next_state) next_payload.ready = true;
+            if (direct_words == 28 && surface_pass == &main.pixel_follow) follow_payload.ready = true;
             if (direct_offset == 0x8c) {
                 if (frame_step) previous_primitive = direct_packet;
                 else primitive_destination = direct_packet;

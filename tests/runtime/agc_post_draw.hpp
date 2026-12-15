@@ -340,6 +340,31 @@ inline void test_sampler_restore() {
         if (pixel_valid(pixel, selected)) throw std::runtime_error("stale pixel sampler");
         --next[address];
     }
+    MainCall main{};
+    main.nested_surface.storage = owner;
+    main.pixel_follow.context = {sp + 0x40, site.resume + 80, lines.state + 256, 0x32};
+    next[owner + 0xf90] = next[sp + 0xe0] = main.pixel_follow.context.state;
+    MainCall::SurfacePass* sampled[]{&main.sampler_pass, &main.post_pass, &main.third_draw_passes.back()};
+    for (size_t i = 0; i < 3; ++i) {
+        main.direct_samplers[i] = {sp, site.wrapper, site.resume + 128 + 16 * i, 0x32};
+        sampled[i]->slot = 0x680 + i * 8;
+        sampled[i]->target = source + i * 256;
+        next[owner + sampled[i]->slot] = sampled[i]->target;
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        next[sp + 0x130] = main.direct_samplers[i].resume;
+        for (auto offset : {0xa8, 0xb8, 0xe8, 0x110}) next[sp + offset] = sampled[i]->target;
+        auto accepts = [&](size_t index) {
+            return main.direct_sampler(index, sp, dcb, [&](auto address) { return next.at(address); });
+        };
+        if (!accepts(i) || accepts((i + 1) % 3) || accepts(3))
+            throw std::runtime_error("direct sampler order");
+        for (auto key : {owner + sampled[i]->slot, owner + 0xf90, sp + 0x130, sp + 0xe0}) {
+            ++next[key];
+            if (accepts(i)) throw std::runtime_error("disconnected direct sampler");
+            --next[key];
+        }
+    }
     auto state = lines;
     state.sp += 8;
     if (valid(site, state)) throw std::runtime_error("unrelated line frame accepted");

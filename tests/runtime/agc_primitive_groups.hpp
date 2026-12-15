@@ -12,7 +12,11 @@ inline void test_primitive_groups() {
 
     live_profile::append_prim_update(main.nested_topology, bias, frame - 0x6d8, live_profile::PrimitiveCaller::topology);
     live_profile::append_prim_update(main.target_topology, bias, frame - 0x698, live_profile::PrimitiveCaller::target);
-    for (const auto* group : {&main.prim_update, &main.topology_update, &main.nested_prim, &main.nested_topology, &main.target_topology}) {
+    live_profile::append_prim_update(main.direct_topology, bias, frame - 0x668, live_profile::PrimitiveCaller::direct);
+    if (main.direct_topology[1].callers->parent_resume != bias + 0x26273c ||
+        main.direct_topology[1].callers->parent != frame - 0x4a0)
+        throw std::runtime_error("wrong direct caller");
+    for (const auto* group : {&main.prim_update, &main.topology_update, &main.nested_prim, &main.nested_topology, &main.target_topology, &main.direct_topology}) {
         const auto sp = group->front().rsp;
         if (select_primitive_group(main, sp) != group)
             throw std::runtime_error("unrecognized primitive group");

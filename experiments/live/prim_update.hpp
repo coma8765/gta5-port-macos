@@ -3,7 +3,7 @@
 #include "runtime/native_startup.hpp"
 
 namespace ps5::runtime::live_profile {
-enum class PrimitiveCaller { state, topology, target };
+enum class PrimitiveCaller { state, topology, target, direct };
 
 inline void append_prim_update(std::vector<PlatformCall>& calls, uint64_t bias, uint64_t sp,
                                PrimitiveCaller caller) {
@@ -11,10 +11,11 @@ inline void append_prim_update(std::vector<PlatformCall>& calls, uint64_t bias, 
     const auto dcb = bias + 0x2d74368;
     const auto geometry = bias + 0x2d76fc0;
     const bool topology = caller == PrimitiveCaller::topology;
-    const bool target = caller == PrimitiveCaller::target;
+    const bool direct = caller == PrimitiveCaller::direct;
+    const bool target = direct || caller == PrimitiveCaller::target;
     const auto resume = bias + (target ? 0x1c85f : topology ? 0x1c839 : 0x1d4b3);
     const auto parent = sp + (target ? 0x1c8 : topology ? 0x1d8 : 0x1f8);
-    const auto outer = bias + (target ? 0x261d9f : topology ? 0x26165a : 0x261637);
+    const auto outer = bias + (direct ? 0x26273c : target ? 0x261d9f : topology ? 0x26165a : 0x261637);
 
     calls.push_back({Service::interpolant, user_trap + 178, bias + 0x321af, sp,
                      dcb, geometry, bias + 0x2d76fc8, bias + 0x22c70});

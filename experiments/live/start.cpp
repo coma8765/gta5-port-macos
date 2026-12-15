@@ -693,6 +693,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 primitive_sites(startup.main_call->nested_prim, main_sp - 0x6f8, PrimitiveCaller::state);
                                 primitive_sites(startup.main_call->nested_topology, main_sp - 0x6d8, PrimitiveCaller::topology);
                                 primitive_sites(startup.main_call->target_topology, main_sp - 0x698, PrimitiveCaller::target);
+                                primitive_sites(startup.main_call->direct_topology, main_sp - 0x668, PrimitiveCaller::direct);
                                 startup.main_call->nested_context = {
                                     main_sp - 0x5b8, image.bias + 0x261d95, image.bias + 0x2d773b0};
                                 startup.main_call->context_return = image.bias + 0x261637;
@@ -745,6 +746,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                                                                 0x262682, 0x2d7663c, 0x6e8);
                                 startup.main_call->pixel_restore = state_pass(0x20, 0x2626c1, 0x2d77338);
                                 startup.main_call->pixel_follow = state_pass(0x32, 0x2626e1, 0x2d774e8);
+                                startup.main_call->direct_samplers = {{
+                                    {main_sp - 0x5c8, image.bias + 0x35ca, image.bias + 0x2626fc, 0x32},
+                                    {main_sp - 0x5c8, image.bias + 0x35ca, image.bias + 0x262717, 0x32},
+                                    {main_sp - 0x5c8, image.bias + 0x35ca, image.bias + 0x262732, 0x32}}};
                                 const auto& first_pair = startup.main_call->context_pairs.front();
                                 updates.push_back({Service::cx_indirect, context_indirect, image.bias + 0x3229f,
                                                    post_sp, dcb, 0, first_pair.wrapper, image.bias + 0x23270});
