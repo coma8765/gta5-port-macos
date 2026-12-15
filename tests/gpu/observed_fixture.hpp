@@ -7,7 +7,9 @@
 
 // Synthetic PS5S. The four surfaces have no initial snapshots. Their only
 // source of pixels is the fill dispatches and the three dependent draws.
-inline ps5::gpu::SubmissionCapture observed_fixture(bool unbound_final = false) {
+inline ps5::gpu::SubmissionCapture observed_fixture(bool unbound_final = false,
+                                                     uint32_t final_mask = 15,
+                                                     uint32_t shader_mask = 15) {
     using namespace ps5::gpu;
     using Words = std::vector<Word>;
     static_assert(std::endian::native == std::endian::little);
@@ -140,6 +142,7 @@ inline ps5::gpu::SubmissionCapture observed_fixture(bool unbound_final = false) 
             0x31d, 0, 0x31e, 0x48, 0x3b8, 0x4dc6c000,
             0x10f, fp(160), 0x110, fp(160), 0x111, fp(-90), 0x112, fp(90),
             0x113, fp(1), 0x114, 0, 0x80, 0, 0x94, 0, 0x95, 0xb40140,
+            0x8e, i == 2 ? final_mask : 15u, 0x8f, shader_mask,
             0x1e0, i == 2 ? 0x21010101u : 0x61610504u,
             0x191, i ? 0u : 1u, 0x192, 1, 0x1b6, i ? 2u : 1u});
         table(0xc0036400, {0x242, 4, vertex_base_register - 0xc000, i == 2 ? 24u : 0u});

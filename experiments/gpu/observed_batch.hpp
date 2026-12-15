@@ -75,6 +75,10 @@ class ObservedBatch {
     void append(const ps5::gpu::SubmissionCapture& capture, const Event& cmd, Memory memory) {
         using namespace ps5::gpu;
         if (draws.size() >= 128) throw Error{"batch_draw_limit", cmd.offset};
+        // The only cached attachment writes all four channels of MRT0.
+        // Require both CB_TARGET_MASK and CB_SHADER_MASK explicitly.
+        if (cmd.require(0xa08e) != 15 || cmd.require(0xa08f) != 15)
+            throw Error{"unsupported_color_mask", cmd.offset};
         const auto target = tiled_target(cmd);
         const auto source = sample(cmd);
         if (target.address == source) throw Error{"surface_feedback", cmd.offset};
@@ -113,6 +117,7 @@ public:
         using namespace ps5::gpu;
         std::vector<Snapshot> memory;
         for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
+        // Resolve entries only from unmodified events of this same capture.
         const auto frame = CommandReducer{}.reduce_frame({capture.commands.words,memory},
                                                          capture.commands.address);
         // The reducer validates self-contained scratch writes, waits and

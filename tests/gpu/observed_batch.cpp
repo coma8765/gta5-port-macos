@@ -38,6 +38,12 @@ int main(int argc, char** argv) try {
         std::erase_if(c.resources, [&](const auto& r){ return r.address == address; });
         reject(std::move(c), "missing_range");
     }
+    // The last target starts blue. An unsupported mask must never allow
+    // a full-channel red write, even after two valid draws.
+    for (Word mask : {0u, 7u, 0x1fu}) {
+        reject(observed_fixture(false, mask), "unsupported_color_mask");
+        reject(observed_fixture(false, 15, mask), "unsupported_color_mask");
+    }
     auto c = observed_fixture();
     auto& words = c.commands.words;
     const auto start = std::ranges::find(words, 0xc0004600u);
