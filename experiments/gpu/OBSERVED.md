@@ -54,7 +54,7 @@ requires a new path. With `graphics_submission=not_reached` there is no
 submission file. When a snapshot exists, check `capture_file` and
 `draw_input_capture` independently.
 
-The [paused capture path](../../src/runtime/agc_draw_inputs.hpp) resolves
+The [paused capture path](../../src/runtime/agc_draw_inputs.hpp) in #346 resolves
 the registered shader pair before reading active scalar intervals. It
 checks allocation ownership, GPU visibility, aliases and consistency
 with existing snapshots. The whole command buffer allocation is excluded.
@@ -141,3 +141,10 @@ Earlier isolated compute checks verified 4,325,376 bytes per pass across
 the 11 initial destinations. The original three-draw shader control also
 matched all 230,400 output bytes on generated resources. Those comparisons
 establish compatibility under the controlled inputs only.
+
+An earlier three-draw run timed the renderer through readback, excluding
+PS5S parsing, batch construction and CPU comparison. Its cold call took
+59.5 ms. Across 20 warm calls the median was 0.61 ms and p95 was 1.47 ms.
+It reused two translated shader pairs, three render pipelines and four
+native textures. Driver caches can affect the cold measurement. See the
+[continuous run](CONTINUOUS.md) for separate native texture timings.
