@@ -8,7 +8,7 @@
 
 namespace ps5::runtime {
 // The caller owns a paused guest, a checked command-only snapshot and the
-// verified DCB allocation tail [tail_begin, tail_end). Only the three observed
+// verified DCB allocation tail [tail_begin, tail_end). Only the observed
 // register allocations are eligible. Opaque Type 3 packets stay undecoded.
 inline bool capture_agc_tables(cpu::Engine& engine, gpu::SubmissionCapture& capture,
                                uint64_t tail_begin, uint64_t tail_end,
@@ -30,7 +30,11 @@ inline bool capture_agc_tables(cpu::Engine& engine, gpu::SubmissionCapture& capt
         uint64_t used{};
         std::map<uint64_t, uint64_t> extents;
     };
-    std::array<Slot, 3> ranges{};
+    // The surface wrapper allocates one more CX page below the three
+    // 512-byte descriptor blocks. It leaves six unused pairs at top.
+    constexpr uint64_t relocated = 4 * slot + 3 * 512;
+    constexpr uint64_t prefix = slot - 6 * 8;
+    std::array<Slot, 4> ranges{};
     size_t unique{};
     for (size_t i = 0; i < words.size();) {
         const auto header = words[i];
@@ -48,8 +52,19 @@ inline bool capture_agc_tables(cpu::Engine& engine, gpu::SubmissionCapture& capt
         if (length != 5 || (header & 0xff) || words[start + 3] != 0x80000000u) return false;
         const auto address = uint64_t(words[start + 1]) | (uint64_t(words[start + 2]) << 32);
         const auto count = words[start + 4];
-        const auto offset = (index + 1) * slot;
+        auto offset = (index + 1) * slot;
         if (!count || count > slot / 8 || offset > tail_end - tail_begin) return false;
+        if (index == 0) {
+            if (address < tail_end - slot) {
+                if (relocated > tail_end - tail_begin || ranges[0].used != prefix ||
+                    (!ranges[3].used && count < 16)) return false;
+                offset = relocated;
+                index = 3;
+            } else if (ranges[3].used && !ranges[0].extents.contains(address)) {
+                // Old packets may be referenced again, but cannot grow.
+                return false;
+            }
+        }
         auto& range = ranges[index];
         const uint64_t size = count * 8;
         if (const auto old = range.extents.find(address); old != range.extents.end()) {

@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime/agc_tables.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 
 inline void test_agc_tables() {
@@ -77,6 +78,89 @@ inline void test_agc_tables() {
         bad.commands.words.at(index) = value;
         reject(bad, uc, end);
     }
+    // A sixteen-pair target update outgrows the six pairs remaining
+    // in the initial page. Three descriptor blocks separate the pages.
+    constexpr auto next = uc - 3 * 512 - 4096;
+    auto relocated = original;
+    auto& words = relocated.commands.words;
+    words[6] = 412;
+    words.insert(words.end(), {
+        0xc0012d00, 12, 2,
+        0xc0039f00, uint32_t(cx + 412 * 8), 1, 0x80000000, 94,
+        0xc0039f00, uint32_t(next), 1, 0x80000000, 16,
+        0xc0039f00, uint32_t(next + 128), 1, 0x80000000, 2,
+        0xc0039f00, uint32_t(next), 1, 0x80000000, 16});
+    const std::vector<uint8_t> first(412 * 8, 0x12), last(94 * 8, 0x13);
+    const std::vector<uint8_t> target(128, 0x14), continuation(16, 0x15);
+    engine->write(cx, first);
+    engine->write(cx + first.size(), last);
+    engine->write(next, target);
+    engine->write(next + target.size(), continuation);
+    auto snapshot = relocated;
+    if (!runtime::capture_agc_tables(*engine, snapshot, next, end, &shaders))
+        throw std::runtime_error("missing relocated context");
+    auto relocated_expected = relocated;
+    relocated_expected.resources = {{cx, first}, {cx + first.size(), last},
+                                    {sh, shader}, {uc, config},
+                                    {next, target}, {next + target.size(), continuation}};
+    if (snapshot != relocated_expected || shaders.size() != 1 || shaders.front().address != sh ||
+        gpu::decode_submission(gpu::encode_submission(snapshot)) != relocated_expected)
+        throw std::runtime_error("relocated context snapshot changed");
+    reject(relocated, next + 4, end);
+    for (auto [index, value] : std::array<std::array<uint32_t, 2>, 9>{{
+             {35, 93}, {35, 95}, {36, 0xc0036300}, {37, uint32_t(next + 8)},
+             {37, uint32_t(next + 4096)}, {40, 15}, {42, uint32_t(next + 120)},
+             {45, 497}, {50, 17}}}) {
+        auto bad = relocated;
+        bad.commands.words.at(index) = value;
+        reject(bad, next, end);
+    }
+    auto stale = relocated;
+    stale.commands.words.insert(stale.commands.words.end(), {
+        0xc0039f00, uint32_t(end - 48), 1, 0x80000000, 1});
+    reject(stale, next, end);
+    // A duplicate of an earlier packet is still legal after relocation.
+    auto duplicate = relocated;
+    duplicate.commands.words.insert(duplicate.commands.words.end(), {
+        0xc0039f00, uint32_t(cx), 1, 0x80000000, 412});
+    if (!runtime::capture_agc_tables(*engine, duplicate, next, end) ||
+        duplicate.resources != snapshot.resources)
+        throw std::runtime_error("previous page identity lost");
+    auto cross = relocated;
+    auto& extra = cross.commands.words;
+    extra.insert(extra.end(), {
+        0xc0039f00, uint32_t(next + 144), 1, 0x80000000, 494});
+    auto full_page = cross;
+    if (!runtime::capture_agc_tables(*engine, full_page, next, end) ||
+        full_page.resources.back().bytes.size() != 494 * 8)
+        throw std::runtime_error("missing final context extent");
+    extra.insert(extra.end(), {
+        0xc0039f00, uint32_t(next + 4096), 1, 0x80000000, 1});
+    reject(cross, next, end);
+    auto unallocated = relocated;
+    unallocated.commands.words.at(37) = uint32_t(next - 8);
+    reject(unallocated, next - 8, end);
+    // A later allocation can move the tail without moving either page.
+    // Resolve relative to top even when the tail has moved again.
+    auto later = relocated;
+    if (!runtime::capture_agc_tables(*engine, later, next - 512, end) ||
+        later.resources != snapshot.resources)
+        throw std::runtime_error("later allocation moved the context page");
+    auto borrowed = relocated;
+    borrowed.commands.words.at(37) = uint32_t(next - 512);
+    reject(borrowed, next - 512, end);
+    auto out_of_order = relocated;
+    auto& reordered = out_of_order.commands.words;
+    std::swap_ranges(reordered.begin() + 31, reordered.begin() + 36, reordered.begin() + 36);
+    reject(out_of_order, next, end);
+    auto fake_page = relocated;
+    fake_page.commands.words.at(38) = 0;
+    reject(fake_page, next, end);
+    auto late_error = relocated;
+    late_error.commands.words.push_back(0xc0039f00);
+    reject(late_error, next, end);
+    engine->write(next, std::array<uint8_t, 1>{0});
+    if (snapshot != relocated_expected) throw std::runtime_error("relocated page was borrowed");
     // Count unique extents only. A late failure must not retain the
     // earlier snapshots or clear the caller's shader range output.
     auto many = original;
