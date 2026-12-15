@@ -425,6 +425,97 @@ static int interpolated(std::span<const Word> control, const ImageView& texture,
     return 0;
 }
 
+static int masked(const ImageView& target, RasterState state) {
+    // tests/gpu/masked.s assembled by llvm-mc-19 for GFX10.3 wave64.
+    constexpr std::array<Word, 43> cyan_key{
+        0xbfa00002, 0xbefc030c, 0xbe90047e, 0xbefe0a7e,
+        0xc8200400, 0xc8240500, 0xc8210401, 0xc8250501,
+        0xf0800f08, 0x00400408, 0xbf8c3f70, 0x7c0408f9,
+        0x06869280, 0x7c040cf2, 0x7c040af9, 0x068694f2,
+        0x87ea126a, 0x87ea6a14, 0x8a906a10, 0xbf840013,
+        0xbefe0a10, 0xc8280000, 0xc82c0100, 0xc8300200,
+        0xc8340300, 0xc8290001, 0xc82d0101, 0xc8310201,
+        0xc8350301, 0x10081504, 0x100a1705, 0x100c1906,
+        0x100e1b07, 0x5e100b04, 0x5e120f06, 0xbefe0410,
+        0xf8001c0f, 0x00000908, 0xbf810000, 0xbefe0480,
+        0xf8001c00, 0x00000000, 0xbf810000
+    };
+    auto code = cyan_key;
+    state.vertex_count = 6;
+    struct Vertex {
+        std::array<float, 4> clip;
+        std::array<float, 2> uv;
+        Pixel color;
+    };
+    constexpr Pixel white{255,255,255,255};
+    const Vertex tl{{-1,1,0,1}, {0,0}, white}, tr{{1,1,0,1}, {1,0}, white};
+    const Vertex bl{{-1,-1,0,1}, {0,1}, white}, br{{1,-1,0,1}, {1,1}, white};
+    std::array vertices{tl, tr, bl, tr, br, bl};
+    auto packed = [&] { return std::bit_cast<std::array<uint8_t, 168>>(vertices); };
+
+    constexpr Pixel cyan{0,255,255,255}, transparent{0,255,255,0}, near{1,255,255,255};
+    std::array texels{cyan, white, near, transparent};
+    auto pixels = std::bit_cast<std::array<uint8_t, 16>>(texels);
+    ImageView texture{0x1000, 2, 2, 8, pixels};
+    PixelRenderer renderer;
+    std::vector<uint8_t> out;
+    auto render = [&](unsigned variants, std::array<Pixel, 4> colors) {
+        if (int rc = renderer.draw_interpolated(code, texture, target, state, out, packed()))
+            return rc;
+        check(renderer.translations() == variants && renderer.pipelines() == variants,
+              "incorrect masked shader cache hit or miss");
+        // Compare every covered and discarded pixel plus the row padding.
+        auto expected = std::vector<uint8_t>(target.bytes.begin(), target.bytes.end());
+        for (Word y = 0; y < target.height; ++y)
+            for (Word x = 0; x < target.width; ++x) {
+                const auto index = (y >= target.height/2) * 2 + (x >= target.width/2);
+                std::ranges::copy(colors[index], expected.begin() + target.row_bytes*y + 4*x);
+            }
+        check(out == expected, "incorrect masked renderer output");
+        return 0;
+    };
+    constexpr Pixel prior{20,40,60,255};
+    if (int rc = render(1, {prior, white, near, prior})) return rc;
+    // Exchange two texels at the same address, then change only vertex data.
+    std::swap(texels[0], texels[1]);
+    pixels = std::bit_cast<decltype(pixels)>(texels);
+    if (int rc = render(1, {white, prior, near, prior})) return rc;
+    // A white sample now produces cyan after modulation and must survive.
+    for (auto& v : vertices) v.color = cyan;
+    if (int rc = render(1, {cyan, prior, cyan, prior})) return rc;
+    code[12] = 0x068692f2; // compare red against one, making white the key
+    if (int rc = render(2, {prior, cyan, cyan, transparent})) return rc;
+    code = cyan_key;
+    if (int rc = render(2, {cyan, prior, cyan, prior})) return rc;
+
+    const auto before = out;
+    auto reject = [&](std::span<const Word> program, std::string_view reason) {
+        try {
+            renderer.draw_interpolated(program, texture, target, state, out, packed());
+        } catch (const Error& e) {
+            check(e.stage && std::string_view(e.stage) == "fragment" && e.reason == reason,
+                  "incorrect masked fragment diagnostic");
+            check(renderer.translations() == 2 && renderer.pipelines() == 2 && out == before,
+                  "invalid mask changed cache or output");
+            return;
+        }
+        throw std::runtime_error("accepted invalid masked fragment");
+    };
+    reject(std::span(code).first(39), "truncated_shader"); // missing empty-wave path
+    auto bad = [&](size_t index, Word word, std::string_view reason) {
+        auto invalid = code;
+        invalid[index] = word;
+        reject(invalid, reason);
+    };
+    bad(19, 0xbf840012, "invalid_mask_branch");
+    bad(40, 0xf8001c0f, "invalid_empty_export");
+    bad(13, 0x7c040cf0, "invalid_mask_constant");
+    bad(1, 0xbefc030d, "unsupported_interpolation_bindings");
+    bad(9, 0x00480408, "unsupported_interpolation_bindings");
+    bad(9, 0x01000408, "unsupported_interpolation_bindings");
+    return render(2, {cyan, prior, cyan, prior});
+}
+
 int main() try {
     PixelRenderer renderer;
     Word code[]{0xf0800f08, 0x00400200, 0xbf8c3f70,
@@ -467,6 +558,7 @@ int main() try {
     at(15, 15, clear);
     if (int rc = guest_triangle(code, src, dst, raster, out)) return rc;
     if (int rc = interpolated(code, src, dst, raster)) return rc;
+    if (int rc = masked(dst, raster)) return rc;
     raster.source_over = true;
     if (int rc = draw(1, 2)) return rc;
     at(1, 1, {65,30,45,255});
