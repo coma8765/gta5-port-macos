@@ -1,7 +1,99 @@
 #pragma once
 #include "runtime/agc_compute_guard.hpp"
+#include "runtime/agc_event.hpp"
+
+inline void test_static_dispatch() {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    constexpr uint64_t dcb = 0x20000, base = 0x100030000ull, size = 4 * 1024 * 1024;
+    constexpr uint64_t top = base + size, tail = top - 0x8600;
+    constexpr uint64_t upload = base + 128, list = upload + 40, packet = list + 88, end = packet + 20;
+    constexpr uint64_t surface = top + 16384 - 17 * 16;
+    auto engine = cpu::unicorn();
+    engine->map(dcb, 16384, 6);
+    engine->map(base, size + 16384, 6);
+    engine->protect_data(base, size + 16384, 6);
+    auto put = [&](uint64_t address, const auto& value) {
+        engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    put(upload, std::array<uint32_t, 10>{0xc0087600, 0x240, uint32_t(surface),
+        uint32_t(surface >> 32) | (16u << 16), 17, 0xabcd, 0, 1, 2, 3});
+    put(list, std::array<uint32_t, 22>{
+        0xc0027600, 0x20c, 11, 12, 0xc0017600, 0x212, 13, 0xc0017600, 0x212, 14,
+        0xc0027600, 0x216, 15, 16, 0xc0017600, 0x21b, 17, 0xc0037600, 0x220, 18, 19, 20});
+    put(packet, DispatchRestart::Packet{0xc0031500, 17, 1, 1, 0x61});
+    SurfaceSyncCursor cursor;
+    StaticDispatch saved{};
+    auto matches = [&](uint64_t at) { return saved.matches(*engine, dcb, base, at, tail, cursor); };
+    auto pin = [&](uint64_t at, uint32_t records = 17) {
+        return saved.pin(*engine, dcb, base, at, tail, records);
+    };
+    put(dcb, std::array<uint64_t, 4>{base, top, list, tail});
+    if (matches(list) || pin(upload, 0) || pin(upload, 18) || pin(list) || pin(UINT64_MAX - 8))
+        throw std::runtime_error("unpublished static dispatch accepted");
+    put(dcb + 24, tail + 512);
+    if (saved.pin(*engine, dcb, base, upload, tail + 512, 17))
+        throw std::runtime_error("wrong static dispatch allocation");
+    put(dcb + 24, tail);
+    put(upload + 8, uint32_t(surface + 16));
+    if (pin(upload)) throw std::runtime_error("truncated static surface accepted");
+    put(upload + 8, uint32_t(surface));
+    if (!pin(upload) || saved.packet != upload || !matches(list) || matches(packet))
+        throw std::runtime_error("wrong static upload cursor");
+    put(upload + 36, 4u);
+    if (matches(list)) throw std::runtime_error("changed upload before shader list");
+    put(dcb + 16, packet);
+    if (pin(list)) throw std::runtime_error("changed upload during shader list");
+    put(upload + 36, 3u);
+    if (pin(list, 16) || !pin(list) || saved.packet != list || !matches(packet))
+        throw std::runtime_error("wrong static shader cursor");
+    put(list + 84, 21u);
+    if (matches(packet)) throw std::runtime_error("changed shader before dispatch");
+    put(dcb + 16, end);
+    if (pin(packet)) throw std::runtime_error("changed shader during dispatch");
+    put(list + 84, 20u);
+    put(packet + 4, 16u);
+    if (pin(packet)) throw std::runtime_error("changed dispatch count accepted");
+    put(packet + 4, 17u);
+    if (!pin(packet) || saved.packet != packet || !matches(end) || pin(packet) ||
+        matches(end - 4) || saved.matches(*engine, dcb, base, end, tail + 512, cursor))
+        throw std::runtime_error("static dispatch identity mismatch");
+    for (uint64_t at = upload; at < end; at += 4) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(at, byte);
+        put(at, uint8_t(byte[0] ^ 1));
+        if (matches(end)) throw std::runtime_error("modified compute words accepted during sampler");
+        engine->write(at, byte);
+    }
+    put(dcb + 24, tail + 512);
+    if (matches(end)) throw std::runtime_error("stale static dispatch tail");
+    put(dcb + 24, tail);
+    for (auto event : {16u, 46u}) {
+        if (!matches(end)) throw std::runtime_error("verified sampler event rejected");
+        agc_event_write(*engine, {.rdi = dcb, .rsi = event});
+        if (matches(end)) throw std::runtime_error("untracked sampler cursor advance");
+        cursor.event_written();
+    }
+    put(dcb + 16, end + 8);
+    if (matches(end)) throw std::runtime_error("replayed sampler event accepted");
+    cursor.scratch_copied();
+    constexpr auto copied = end + 16 + sizeof(scratch_words);
+    put(dcb + 16, copied);
+    if (!matches(end)) throw std::runtime_error("sampler scratch copy rejected");
+    cursor.acquired(true);
+    put(dcb + 16, copied + 32);
+    if (!matches(end)) throw std::runtime_error("sampler range acquire rejected");
+    put(packet + 4, 16u);
+    if (matches(end)) throw std::runtime_error("changed dispatch count at global acquire");
+    put(packet + 4, 17u);
+    put(upload + 16, 16u);
+    if (matches(end)) throw std::runtime_error("changed record count at global acquire");
+    put(upload + 16, 17u);
+    if (!matches(end)) throw std::runtime_error("restored dispatch rejected");
+}
 
 inline void test_agc_compute_guard() {
+    test_static_dispatch();
     using namespace ps5;
     constexpr uint64_t dcb = 0x10000, page = 16384, base = 0x400000, size = 4 * 1024 * 1024;
     constexpr uint64_t top = base + size, up = base + 256;

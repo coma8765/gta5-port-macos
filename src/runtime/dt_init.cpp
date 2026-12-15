@@ -481,6 +481,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     DispatchRestart target_dispatch{};
     OuterDrawSync draw_sync{};
     StaticDrawSync static_sync{};
+    StaticDispatch static_dispatch{};
     auto target_site = main.outer_sync.begin();
     bool viewport_pending{}, outer_writer{}, viewport_restart{};
     uint32_t tile{};
@@ -1257,6 +1258,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             !main.primitive_copy || call.return_pc != main.primitive_copy->return_pc)) return event;
         if (nested_sample == SampleStep::writer &&
             call.service != (direct_packet ? Service::payload : Service::pixel_direct)) return event;
+        if (static_dispatch.packet &&
+            !static_dispatch.matches(engine, command_buffer, command_base, pixel_cursor.end,
+                                     pixel_cursor.table, surface_cursor)) return event;
         if (static_sync.packet) {
             if (pixel_step != PixelStep::flush || nested_target != &main.after_static ||
                 static_sync.tail != pixel_cursor.table ||
@@ -2545,6 +2549,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             // Both writers return the address of the just-published packet.
             compute_cursor = upload_data ? event.exit.state.rax + 40 : list ? event.exit.state.rax + 88 : 0;
             if (pixel_step == PixelStep::upload) {
+                if (nested_target == &main.after_static &&
+                    !static_dispatch.pin(engine, command_buffer, command_base, event.exit.state.rax,
+                                         pixel_cursor.table, compute_records)) return event;
                 pixel_cursor.end = compute_cursor ? compute_cursor : event.exit.state.rax + 20;
                 if (call.service == Service::compute_dispatch) {
                     if (clearing_target) {
