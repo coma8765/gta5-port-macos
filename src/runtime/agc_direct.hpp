@@ -33,7 +33,7 @@ inline uint64_t agc_primitive_reserve(cpu::Engine& engine, const cpu::Registers&
 
 template<uint32_t Count = 20>
 inline uint64_t agc_pixel_reserve(cpu::Engine& engine, const cpu::Registers& args) {
-    static_assert(Count == 16 || Count == 20);
+    static_assert(Count == 16 || Count == 20 || Count == 28);
     if (args.rsi != 12 || args.rdx || args.rcx != Count)
         throw std::runtime_error("unsupported_agc_sh_direct");
     return append_agc_packet<2, Count>(engine, args.rdi, std::array{0xc0007600u | (Count << 16), 12u});
@@ -59,12 +59,18 @@ struct PixelCursor {
 
     uint64_t end{}, table{};
 
-    uint64_t reserve(cpu::Engine& engine, const cpu::Registers& args, uint64_t base, bool sixteen) {
+    uint64_t reserve(cpu::Engine& engine, const cpu::Registers& args, uint64_t base, uint32_t words) {
         if (!end || !table || !valid_command_buffer(engine, args.rdi, base, end, false, table))
             throw std::runtime_error("changed_pixel_cursor");
         if (args.rsi != 12) throw std::runtime_error("unsupported_agc_sh_direct");
-        const auto packet = sixteen ? agc_pixel_reserve<16>(engine, args) : agc_sh_direct(engine, args);
-        end += (sixteen ? 18 : 14) * sizeof(uint32_t);
+        uint64_t packet;
+        switch (words) {
+        case 12: packet = agc_sh_direct(engine, args); break;
+        case 16: packet = agc_pixel_reserve<16>(engine, args); break;
+        case 28: packet = agc_pixel_reserve<28>(engine, args); break;
+        default: throw std::runtime_error("unsupported_agc_sh_direct");
+        }
+        end += (words + 2) * sizeof(uint32_t);
         return packet;
     }
 };

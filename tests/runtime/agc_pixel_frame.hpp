@@ -20,6 +20,10 @@ inline void test_agc_pixel_frame() {
         store(0x70, bias + inner[i]);
         for (size_t j = 0; j < 3; ++j) {
             store(0xb0, bias + outer[j]);
+            if (runtime::valid_pixel_writer(*engine, sp, bias, 16) != (i == 0 && j == 0) ||
+                runtime::valid_pixel_writer(*engine, sp, bias, 28) != (i == 1 && j == 1) ||
+                runtime::valid_pixel_writer(*engine, sp, bias, 20))
+                throw std::runtime_error("wrong writer for selected pixel packet");
             if (valid() != (i == j) || valid(bias + outer[i]) != (i == j) ||
                 valid(bias + outer[(i + 1) % 3]))
                 throw std::runtime_error("pixel resource caller mismatch");

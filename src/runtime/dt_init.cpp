@@ -472,8 +472,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         return surface_pass && surface_pass->context.sp ? &surface_pass->context : nullptr;
     };
     const auto pixel_owner = [&](uint64_t sp) {
-        return surface_pass == &main.next_state && sp <= UINT64_MAX - 0x40 &&
-               main.next_state.context.matches(sp + 0x40, main.context_return, main.nested_surface.storage,
+        const auto* profile = direct_words == 28 ? &main.pixel_follow : &main.next_state;
+        return surface_pass == profile && sp <= UINT64_MAX - 0x40 &&
+               profile->context.matches(sp + 0x40, main.context_return, main.nested_surface.storage,
                                                 command_buffer, [&](uint64_t a) { return stack_word(engine, a); });
     };
     auto line_list = [&] {
@@ -1981,13 +1982,17 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const bool ps = call.service == Service::pixel_direct;
                 const bool wide_pixel = !frame_step && main.nested_context.sp && args.rsp <= UINT64_MAX - 0x40 &&
                              args.rsp + 0x40 == main.nested_context.sp;
-                const bool sixteen = ps && !frame_step && surface_pass == &main.next_state;
-                direct_words = sixteen ? 16 : wide_pixel ? 20 : 12;
+                const bool selected_pixel = ps && !frame_step &&
+                    (surface_pass == &main.next_state || surface_pass == &main.pixel_follow);
+                direct_words = selected_pixel ? (surface_pass == &main.next_state ? 16 : 28) :
+                               wide_pixel ? 20 : 12;
                 direct_sp = args.rsp;
                 if (!frame_step) {
                     if (!update_active || direct_packet || args.rdi != command_buffer ||
                         args.r8 || args.r9 != direct_words ||
-                        (sixteen && (stack_word(engine, args.rsp + 16) != 16 || !pixel_owner(args.rsp))) ||
+                        (selected_pixel && (!pixel_owner(args.rsp) ||
+                            stack_word(engine, args.rsp + 16) != direct_words ||
+                            !valid_pixel_writer(engine, args.rsp, call.length, direct_words))) ||
                         (wide_pixel && (stack_word(engine, args.rsp + 16) != 20 || surface_pass ||
                             !main.nested_context.matches(args.rsp + 0x40, main.nested_surface, command_buffer,
                                 [&](uint64_t a) { return stack_word(engine, a); }))) ||
@@ -2012,8 +2017,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!frame_step && !ps) {
                     direct_packet = agc_primitive_reserve(engine, args, sync_end);
                     sync_end = 0;
-                } else if (sixteen || (ps && !frame_step && pixel_cursor.end)) {
-                    direct_packet = pixel_cursor.reserve(engine, args, command_base, sixteen);
+                } else if (selected_pixel || (ps && !frame_step && pixel_cursor.end)) {
+                    direct_packet = pixel_cursor.reserve(engine, args, command_base, direct_words);
                 } else {
                     direct_packet = wide_pixel ? agc_pixel_reserve(engine, args) : agc_sh_direct(engine, args);
                 }
@@ -2038,8 +2043,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!direct_packet || args.rsi != direct_packet || args.rdi != call.output ||
                     args.rbp != args.rsp + 72 || stack_word(engine, args.rsp + 8) != direct_packet)
                     throw std::runtime_error("invalid_payload_caller");
-                if (direct_words == 16) {
+                if (direct_words == 16 || direct_words == 28) {
                     if (!pixel_owner(direct_sp)) throw std::runtime_error("changed_pixel_owner");
+                    if (direct_words == 28) return agc_payload<28>(engine, args, direct_offset);
                     return agc_payload<16>(engine, args, direct_offset);
                 }
                 if (direct_words == 20)
