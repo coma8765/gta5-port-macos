@@ -1,4 +1,5 @@
 #pragma once
+#include "cache_stats.hpp"
 #include "gpu/fill_dispatch.hpp"
 
 #ifdef __OBJC__
@@ -44,6 +45,7 @@ public:
     unsigned compilations() const;
     unsigned allocations() const;
     uint64_t completion_us() const;
+    ps5::gpu::metal::CacheStats stats() const;
 };
 
 #ifdef __OBJC__

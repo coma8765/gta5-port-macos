@@ -156,6 +156,7 @@ struct BatchRenderer::Resources {
     std::map<Key, Variant> shaders;
     std::map<Address, id<MTLTexture>> textures;
     unsigned translations{}, pipelines{}, allocations{};
+    uint64_t texture_hits{}, shader_hits{}, render_hits{};
     uint64_t completion_us{};
     uint64_t last_token{}, leased{};
     std::atomic<uint64_t> completed{};
@@ -179,6 +180,7 @@ struct BatchRenderer::Resources {
         std::map<Key, std::string> sources;
         for (const auto& key : plan.required)
             if (!shaders.contains(key)) sources.emplace(key, translate(key));
+        shader_hits += plan.required.size() - sources.size();
         if (!device) device = MTLCreateSystemDefaultDevice();
         if (!device) return 77;
         if (!queue) queue = [device newCommandQueue];
@@ -210,7 +212,10 @@ struct BatchRenderer::Resources {
             auto& variant = shaders.at(plan.keys[i]);
             const auto blend = draws[i].raster.blend;
             auto& pipeline = variant.pipelines[static_cast<unsigned>(blend)];
-            if (pipeline) continue;
+            if (pipeline) {
+                ++render_hits;
+                continue;
+            }
             auto desc = [MTLRenderPipelineDescriptor new];
             desc.vertexFunction = [variant.library newFunctionWithName:@"triangle"];
             desc.fragmentFunction = [variant.library newFunctionWithName:@"pixel_main"];
@@ -237,6 +242,7 @@ struct BatchRenderer::Resources {
                 if (!texture) return fail("batch_texture");
                 ++allocations;
             }
+            else ++texture_hits;
             if (!image->fill)
                 [texture replaceRegion:MTLRegionMake2D(0,0,image->width,image->height) mipmapLevel:0
                              withBytes:image->bytes.data() bytesPerRow:image->row_bytes];
@@ -305,6 +311,19 @@ unsigned BatchRenderer::translations() const { return resources->translations; }
 unsigned BatchRenderer::pipelines() const { return resources->pipelines; }
 unsigned BatchRenderer::allocations() const { return resources->allocations; }
 uint64_t BatchRenderer::completion_us() const { return resources->completion_us; }
+
+ps5::gpu::metal::CacheStats BatchRenderer::stats() const {
+    auto result = resources->fills.stats();
+    result.textures = resources->allocations;
+    result.translations = resources->translations;
+    result.render_pipelines = resources->pipelines;
+    result.texture_hits = resources->texture_hits;
+    result.shader_hits = resources->shader_hits;
+    result.render_hits = resources->render_hits;
+    for (const auto& [address, texture] : resources->textures)
+        result.retained_bytes += texture.allocatedSize;
+    return result;
+}
 
 int BatchRenderer::run(std::span<const BatchImage> images, std::span<const BatchDraw> draws,
                        Address final_target, std::vector<uint8_t>& out, const FillBatch* fills) {
