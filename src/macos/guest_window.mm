@@ -9,14 +9,34 @@
 @interface PS5GuestWindowDelegate : NSObject <NSWindowDelegate>
 @property(nonatomic, readonly) BOOL closed;
 @property(nonatomic) CAMetalLayer *surface;
-@property(nonatomic) CADisplayLink *link;
+@property(nonatomic) CADisplayLink *link API_AVAILABLE(macos(14.0));
 @property(nonatomic, copy) void (^tick)(void);
 @property(nonatomic, copy) void (^onClose)(void);
 - (void)layout:(NSWindow *)window;
 - (void)stopPacing;
+- (ps5::macos::Cadence&)cadence;
+- (BOOL)updateVisibility:(NSWindow *)window;
 @end
 
-@implementation PS5GuestWindowDelegate
+@implementation PS5GuestWindowDelegate {
+    ps5::macos::Cadence _cadence;
+}
+- (ps5::macos::Cadence&)cadence { return _cadence; }
+- (BOOL)updateVisibility:(NSWindow *)window {
+    BOOL visible = !window.miniaturized && (window.occlusionState & NSWindowOcclusionStateVisible);
+    _cadence.visibility(visible, CACurrentMediaTime());
+    return visible;
+}
+// NSView's display link can stop before the first hidden tick.
+- (void)windowDidChangeOcclusionState:(NSNotification *)notification {
+    [self updateVisibility:notification.object];
+}
+- (void)windowDidMiniaturize:(NSNotification *)notification {
+    _cadence.visibility(false, CACurrentMediaTime());
+}
+- (void)windowDidDeminiaturize:(NSNotification *)notification {
+    [self updateVisibility:notification.object];
+}
 - (void)windowWillClose:(NSNotification *)notification {
     _closed = YES;
     auto callback = self.onClose;
@@ -24,12 +44,14 @@
     if (callback) callback();
 }
 - (void)stopPacing {
-    [_link invalidate];
-    _link = nil;
+    if (@available(macOS 14.0, *)) {
+        [_link invalidate];
+        _link = nil;
+    }
     _tick = nil;
     _onClose = nil;
 }
-- (void)refresh:(CADisplayLink *)sender {
+- (void)refresh:(CADisplayLink *)sender API_AVAILABLE(macos(14.0)) {
     auto callback = self.tick;
     if (callback) callback();
 }
@@ -290,7 +312,6 @@ struct MetalStream::State {
         id<MTLTexture> texture{};
     };
     std::array<Slot, 2> slots{};
-    Cadence cadence;
     std::shared_ptr<FrameQueue> frames = std::make_shared<FrameQueue>();
     std::shared_ptr<std::atomic<bool>> stopped = std::make_shared<std::atomic<bool>>(false);
     dispatch_queue_t worker = dispatch_queue_create("org.ps5probes.presentation", DISPATCH_QUEUE_SERIAL);
@@ -356,10 +377,7 @@ bool MetalStream::pump() {
         stop();
         return false;
     }
-    if (!(host.window.occlusionState & NSWindowOcclusionStateVisible)) {
-        interruptCadence();
-        return true;
-    }
+    if (![host.delegate updateVisibility:host.window]) return true;
     if (auto ready = state_->frames->ready()) {
         for (auto& slot : state_->slots) {
             if (slot.key != *ready) continue;
@@ -384,7 +402,7 @@ std::optional<Receipt> MetalStream::retire() {
     if (!state_->frames || window_.impl_->delegate.closed) return {};
     auto receipt = state_->frames->retire();
     if (receipt) {
-        state_->cadence.record(*receipt);
+        [window_.impl_->delegate cadence].record(*receipt);
         for (auto& slot : state_->slots)
             if (slot.key == receipt->id) slot = {};
     }
@@ -399,23 +417,27 @@ void MetalStream::pace(float hz, void (^tick)(void), void (^closed)(void)) {
     auto delegate = host.delegate;
     if (delegate.closed) return closed();
     [delegate stopPacing];
-    auto link = [host.input displayLinkWithTarget:delegate selector:@selector(refresh:)];
-    if (!link) throw std::runtime_error("display_link_unavailable");
-    delegate.link = link;
-    delegate.tick = tick;
-    delegate.onClose = closed;
-    link.preferredFrameRateRange = CAFrameRateRangeMake(1, hz, hz);
-    [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    if (@available(macOS 14.0, *)) {
+        auto link = [host.input displayLinkWithTarget:delegate selector:@selector(refresh:)];
+        if (!link) throw std::runtime_error("display_link_unavailable");
+        delegate.link = link;
+        delegate.tick = tick;
+        delegate.onClose = closed;
+        link.preferredFrameRateRange = CAFrameRateRangeMake(1, hz, hz);
+        [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    } else {
+        throw std::runtime_error("display_link_unavailable");
+    }
 }
 
 FrameStats MetalStream::stats() const {
     require_main();
-    return state_->cadence.stats();
+    return [window_.impl_->delegate cadence].stats();
 }
 
 void MetalStream::interruptCadence() {
     require_main();
-    state_->cadence.interrupt();
+    [window_.impl_->delegate cadence].interrupt(CACurrentMediaTime());
 }
 
 void MetalStream::stop() {

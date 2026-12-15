@@ -32,10 +32,19 @@ class Cadence {
     FrameStats totals;
     std::array<double, 120> intervals{};
     size_t cursor{};
-    double previous{};
+    double previous{}, cutoff{};
+    bool visible{true};
 
 public:
-    void interrupt() { previous = 0; }
+    void interrupt(double now) {
+        previous = 0;
+        cutoff = std::max(cutoff, now);
+    }
+    void visibility(bool shown, double now) {
+        if (visible == shown) return;
+        visible = shown;
+        interrupt(now);
+    }
     void record(const Receipt& receipt) {
         if (receipt.error) {
             const std::string_view reason(receipt.error);
@@ -44,6 +53,9 @@ public:
             return;
         }
         ++totals.presented;
+        // The host and drawable timestamps use the Core Animation clock.
+        // Delayed pre-restore callbacks still count, but cannot seed timing.
+        if (!visible || receipt.presented <= cutoff) return;
         if (previous && receipt.presented > previous) {
             intervals[cursor] = receipt.presented - previous;
             cursor = (cursor + 1) % intervals.size();
