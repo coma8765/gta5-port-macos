@@ -116,16 +116,16 @@ inline void test_sampled_interpolants() {
     RegisterList cx{base, table, 59, 0, 477};
     InterpolantPage snapshot{};
     if (snapshot.publish(*engine, cx, cursor, page) ||
-        snapshot.publish(*engine, cx, cursor, tail, true))
+        snapshot.publish(*engine, cx, cursor, tail, InterpolantPage::Layout::sampled))
         throw std::runtime_error("sampled bind accepted a fresh page");
     for (auto field : {&RegisterList::pending, &RegisterList::capacity, &RegisterList::count,
                        &RegisterList::table}) {
         auto changed = cx;
         ++(changed.*field);
-        if (snapshot.publish(*engine, changed, cursor, page, true))
+        if (snapshot.publish(*engine, changed, cursor, page, InterpolantPage::Layout::sampled))
             throw std::runtime_error("wrong sampled bind prefix");
     }
-    if (!snapshot.publish(*engine, cx, cursor, page, true) || snapshot.table != tail)
+    if (!snapshot.publish(*engine, cx, cursor, page, InterpolantPage::Layout::sampled) || snapshot.table != tail)
         throw std::runtime_error("sampled interpolant append rejected");
     auto valid = [&](bool reserved) {
         return snapshot.matches(*engine, cx, dcb, base, cursor + (reserved ? 72 : 0), reserved);
@@ -152,7 +152,90 @@ inline void test_sampled_interpolants() {
     indirect::verify_list(*engine, cursor - 20, indirect::sh, top - 8192, 6);
 }
 
+inline void test_post_clear_interpolants() {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    using Layout = InterpolantPage::Layout;
+    constexpr uint64_t base = 0x400000, top = base + 4 * 1024 * 1024, dcb = 0x180000;
+    constexpr uint64_t page = top - 0x5800, tail = top - 0x7200;
+    constexpr uint64_t table = page + 268 * 8, cursor = base + 0x1000;
+    auto engine = cpu::unicorn();
+    engine->map(dcb, 16384, 6);
+    engine->map(base, top - base, 6);
+    engine->protect_data(base, top - base, 6);
+    auto put = [&](uint64_t at, const auto& value) {
+        engine->write(at, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    put(dcb, std::array<uint64_t, 7>{base, top, cursor, tail, 0, 0, 0});
+    put(base, indirect::Packet{indirect::cx, uint32_t(table), 0, 0x80000000, 207});
+    RegisterList cx{base, table, 207, 0, 244};
+    constexpr uint64_t shader = top - 8192 + 64;
+    put(base + 20, indirect::Packet{indirect::sh, uint32_t(shader), 0, 0x80000000, 18});
+    RegisterList sh{base + 20, shader, 18, 0, 504};
+    InterpolantPage snapshot{};
+    if (snapshot.publish(*engine, cx, cursor, page, Layout::post_clear) ||
+        snapshot.publish(*engine, cx, base + 36, page, Layout::post_clear, &sh) ||
+        snapshot.publish(*engine, cx, tail + 4, page, Layout::post_clear, &sh))
+        throw std::runtime_error("missing or truncated post-clear shader accepted");
+    for (auto field : {&RegisterList::packet, &RegisterList::table, &RegisterList::pending,
+                       &RegisterList::capacity, &RegisterList::count}) {
+        auto changed = sh;
+        ++(changed.*field);
+        if (snapshot.publish(*engine, cx, cursor, page, Layout::post_clear, &changed))
+            throw std::runtime_error("wrong post-clear shader extent");
+    }
+    if (snapshot.publish(*engine, cx, cursor, page, Layout::fresh) ||
+        snapshot.publish(*engine, cx, cursor, page, Layout::sampled) ||
+        snapshot.publish(*engine, cx, cursor, tail, Layout::post_clear, &sh) ||
+        snapshot.publish(*engine, cx, cursor, 512, Layout::post_clear, &sh))
+        throw std::runtime_error("wrong post-clear layout accepted");
+    for (auto field : {&RegisterList::pending, &RegisterList::capacity, &RegisterList::count,
+                       &RegisterList::table}) {
+        auto changed = cx;
+        ++(changed.*field);
+        if (snapshot.publish(*engine, changed, cursor, page, Layout::post_clear, &sh))
+            throw std::runtime_error("wrong post-clear register extent");
+    }
+    if (!snapshot.publish(*engine, cx, cursor, page, Layout::post_clear, &sh) || snapshot.table != tail)
+        throw std::runtime_error("post-clear interpolants rejected");
+    auto valid = [&](bool reserved) {
+        return snapshot.matches(*engine, cx, dcb, base, cursor + (reserved ? 88 : 0), reserved, &sh);
+    };
+    if (!valid(false) || valid(true)) throw std::runtime_error("wrong post-clear reservation phase");
+    for (auto index : {0, 163, 164, 165, 166, 174, 175, 206}) {
+        auto address = table + 8 * index + 7;
+        put(address, uint8_t{1});
+        if (valid(false)) throw std::runtime_error("mutated post-clear interpolant list");
+        put(address, uint8_t{0});
+    }
+    for (auto at : {shader, shader + 18 * 8 - 1}) {
+        put(at, uint8_t{1});
+        if (valid(false)) throw std::runtime_error("changed post-clear shader accepted");
+        put(at, uint8_t{0});
+    }
+    put(shader - 1, uint8_t{1});
+    put(shader + 18 * 8, uint8_t{1});
+    put(dcb + 24, tail + 512);
+    if (valid(false)) throw std::runtime_error("old descriptor slot after clear");
+    put(dcb + 24, tail);
+    put(table - 1, uint8_t{1});
+    put(table + 207 * 8, uint8_t{1});
+    if (!valid(false)) throw std::runtime_error("post-clear list escaped its own extent");
+    PixelCursor writer{cursor, tail};
+    const cpu::Registers args{.rdi = dcb, .rsi = 12, .rcx = 20};
+    if (writer.reserve(*engine, args, base, 20) != cursor || !valid(true) || valid(false))
+        throw std::runtime_error("post-clear writer lost the register list");
+    put(shader + 8, uint8_t{1});
+    if (valid(true)) throw std::runtime_error("substituted shader during pixel lookup");
+    put(shader + 8, uint8_t{0});
+    put(table + 206 * 8, uint8_t{1});
+    if (valid(true)) throw std::runtime_error("substituted final interpolant during pixel lookup");
+    put(table + 206 * 8, uint8_t{0});
+    if (!valid(true)) throw std::runtime_error("restored pixel lookup rejected");
+}
+
 inline void test_interpolant_relocation() {
+    test_post_clear_interpolants();
     test_sampled_interpolants();
     using namespace ps5;
     using namespace ps5::runtime;
