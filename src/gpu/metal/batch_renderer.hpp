@@ -6,6 +6,8 @@
 
 #include <optional>
 
+namespace ps5::gpu::metal { class Executor; }
+
 // Each opaque, nonzero ID names one RGBA8Unorm texture for the entire
 // batch. Initialize once from rows or a uniform full overwrite. The caller
 // verifies the original allocation size and ownership before assigning IDs.
@@ -63,6 +65,18 @@ public:
     // After callback delivery AND the last texture consumer, retire on the
     // serial owner before reusing this renderer, including on GPU failure.
     bool retire(uint64_t token);
+private:
+    friend class ObservedBatch;
+    friend class ps5::gpu::metal::Executor;
+    // Discarding uncommitted commands creates neither a callback nor a lease.
+    struct Pending {
+        id<MTLCommandBuffer> commands = nil;
+        id<MTLTexture> texture = nil;
+    };
+    int prepare(std::span<const BatchImage>, std::span<const BatchDraw>, ps5::gpu::Address,
+                const FillBatch*, uint64_t token, Pending&);
+    void commit(const Pending&, uint64_t token, Completion);
+public:
 #endif
     ~BatchRenderer();
     int run(std::span<const BatchImage> images, std::span<const BatchDraw> draws,

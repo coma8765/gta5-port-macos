@@ -19,9 +19,11 @@ entry point for byte comparisons. Use `Executor::submit` for presentation.
 2. Construct an `ObservedBatch` from a complete, validated PS5S snapshot.
    The plan owns the selected shader words and vertex records. Reuse it
    only while the input and resource versions are unchanged.
-3. Submit a strictly increasing sequence. A busy result transfers no
-   ownership. Resume after a retirement and retry that sequence. Neither
-   a rejected admission nor an encoding exception schedules a callback.
+3. Submit strictly increasing sequences from one serial owner. A busy
+   result transfers no ownership. Retry the same sequence after retirement
+   if all slots are occupied. A concurrent submit can also return busy
+   until the active encoder commits or rolls back its reservation.
+   A rejection or an encoding exception schedules no callback.
 4. Keep the returned ticket with the frame. Its session, sequence, slot
    and generation must all match. Completion can race the return from
    submit. Queue delivery to the consumer owner before inspecting any
@@ -57,7 +59,9 @@ A matching receipt allows retirement after the consumer has finished.
 Only a successful receipt with a positive presented time earns display
 credit. Never turn a dropped drawable into a successful presentation.
 
-On stop, close admission and drain committed callbacks. A stopped session
+Stop closes admission without waiting for shader compilation. A pending
+encoder discards its uncommitted commands and returns `stopped` without
+a lease or callback. Drain all committed callbacks. A stopped session
 cannot restart. Ignore late output for presentation in the next session.
 If the consumer abandons outstanding textures, discard the stopped owner
 instead of recycling those textures into a new session.

@@ -233,6 +233,12 @@ public:
     }
     size_t image_count() const { return images.size(); }
 #ifdef __OBJC__
+private:
+    friend class ps5::gpu::metal::Executor;
+    int prepare(BatchRenderer& renderer, uint64_t token, BatchRenderer::Pending& pending) const {
+        return renderer.prepare(images, draws, draws.back().target, &fills, token, pending);
+    }
+public:
     int submit(BatchRenderer& renderer, uint64_t token, BatchRenderer::Completion completion) const {
         return renderer.submit(images, draws, draws.back().target, &fills, token, completion);
     }
