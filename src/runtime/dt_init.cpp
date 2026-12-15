@@ -1258,6 +1258,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             !main.primitive_copy || call.return_pc != main.primitive_copy->return_pc)) return event;
         if (nested_sample == SampleStep::writer &&
             call.service != (direct_packet ? Service::payload : Service::pixel_direct)) return event;
+        if (static_dispatch.packet && pixel_step == PixelStep::sampler &&
+            (nested_target != &main.after_static ||
+             !static_sampler(main.topology_bias, command_buffer, main.after_static,
+                             [&](uint64_t a) { return stack_word(engine, a); }))) return event;
         if (static_dispatch.packet &&
             !static_dispatch.matches(engine, command_buffer, command_base, pixel_cursor.end,
                                      pixel_cursor.table, surface_cursor)) return event;
@@ -1288,7 +1292,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (pixel_step == PixelStep::upload) {
                 if (call.service != compute_next && call.service != Service::fill) return event;
             } else if (!pixel_order.accepts_profile(call,
-                           pixel_step == PixelStep::sampler ? (direct_flush ? 0x1a371u : 0x35fau) : 0x1c8c4u,
+                           pixel_step == PixelStep::sampler ? ((direct_flush || static_dispatch.packet) ? 0x1a371u : 0x35fau) : 0x1c8c4u,
                            pixel_step == PixelStep::sampler)) return event;
         }
         if (direct_writer_sp) {
@@ -2280,6 +2284,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     restarted_target.end = sync_end;
                 }
                 if (pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler) {
+                    if (pixel_step == PixelStep::sampler) static_dispatch = {};
                     static_sync = {};
                     pixel_cursor.end = stack_word(engine, command_buffer + 16);
                     pixel_step = pixel_step == PixelStep::flush ? PixelStep::upload : PixelStep::restore;
