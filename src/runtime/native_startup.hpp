@@ -145,7 +145,6 @@ struct MainCall {
     NestedContext direct_context{}, sampled_context{}, post_clear_context{};
 
     NestedSurface after_static{}, after_inputs{};
-    uint32_t inputs_selector{};
     SamplerProfile samplers{};
     NestedContext static_context{}, inputs_context{};
 

@@ -644,7 +644,6 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->after_inputs = startup.main_call->after_static;
                                 startup.main_call->after_inputs.parent_resume = image.bias + 0x262c3a;
                                 startup.main_call->after_inputs.target = image.bias + 0x2d7635c;
-                                startup.main_call->inputs_selector = 0x16;
                                 startup.main_call->samplers = {
                                     .inputs = {{0x690, 0x2d75c2c, 0x262b7b, 0}, {0x6a0, 0x2d75d9c, 0x262b96, 1},
                                                {0x6d0, 0x2d762a4, 0x262bb1, 2},
@@ -820,7 +819,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 sampled.target = startup.main_call->next_state.target;
                                 startup.main_call->inputs_context = {
                                     startup.main_call->after_inputs.sp + 16, image.bias + 0x261d95,
-                                    image.bias + 0x2d77248, startup.main_call->inputs_selector, 0xc10};
+                                    image.bias + 0x2d77248, 0x16, 0xc10};
                                 startup.main_call->static_context = {
                                     startup.main_call->after_static.sp + 16, image.bias + 0x261d95,
                                     image.bias + 0x2d77320, 0x1f};
