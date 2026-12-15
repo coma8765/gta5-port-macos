@@ -5,7 +5,9 @@
 #import "macos/metal_stream.h"
 #import <QuartzCore/QuartzCore.h>
 
+#include "FrameProducer.hpp"
 #include "Scene.hpp"
+#include "gpu/metal/executor.hpp"
 #include "Tone.hpp"
 
 #include <csignal>
@@ -13,19 +15,60 @@
 #include <string_view>
 
 using namespace ps5::macos;
+using ps5::gpu::metal::Admission;
+using ps5::gpu::metal::Executor;
+using ps5::gpu::metal::Ticket;
+
+namespace {
+FrameId frameId(Ticket ticket) {
+    return {ticket.session, ticket.sequence, ticket.generation, unsigned(ticket.slot)};
+}
+
+// A completion can outlive both worker and session. Retire on the serial
+// producer queue, including when AppKit discards a stale or failed delivery.
+struct Lease {
+    using Retired = void (^)(bool success, bool stale);
+    std::shared_ptr<Executor> owner;
+    Ticket ticket;
+    id<MTLTexture> texture;
+    double seconds;
+    dispatch_queue_t queue;
+    Retired retired;
+
+    Lease(std::shared_ptr<Executor> executor, Ticket key, id<MTLTexture> image, double duration,
+          dispatch_queue_t producer, Retired callback)
+        : owner(std::move(executor)), ticket(key), texture(image), seconds(duration),
+          queue(producer), retired(callback) {}
+    Lease(const Lease&) = delete;
+    ~Lease() { release(); }
+
+    void release(bool stale = false) {
+        if (!owner) return;
+        auto executor = std::move(owner);
+        auto key = ticket;
+        auto done = retired;
+        texture = nil;
+        dispatch_async(queue, ^{
+            auto success = executor->retire(key);
+            if (!success || stale) dispatch_async(dispatch_get_main_queue(), ^{
+                done(success, stale);
+            });
+        });
+    }
+};
+}
 #include "InteractiveStress.hpp"
 
 namespace {
-// The main thread owns all frame transitions. The serial producer queue
-// touches only the renderer. Never return a texture to it before retirement.
+// The main thread tracks presentation order by sequence. Executor owns
+// allocation, so a pending entry's array index need not match its GPU slot.
 enum class Phase { free, encoding, ready, presenting };
 
 struct Slot {
-    std::shared_ptr<BatchRenderer> renderer;
-    FrameId key{};
+    std::shared_ptr<Lease> lease;
+    Ticket ticket{};
     SceneState state;
     Phase phase{};
-    id<MTLTexture> texture{};
 };
 
 struct Session {
@@ -35,17 +78,28 @@ struct Session {
     Hud hud{stream};
     std::unique_ptr<Tone> tone;
     std::array<Slot, 2> slots;
-    uint64_t queued{}, submitted{}, completed{}, nextDisplay{1};
+    std::shared_ptr<Executor> executor = std::make_shared<Executor>(stream.device(), id, slots.size());
+    dispatch_queue_t producer;
+    FrameProducer frames;
+    uint64_t completed{}, nextDisplay{1};
     bool paused{}, pressing{}, moved{}, action{}, released{};
 
-    explicit Session(bool audio) {
-        for (auto& slot : slots) slot.renderer = std::make_shared<BatchRenderer>(stream.device());
+    Session(bool audio, dispatch_queue_t queue) : producer(queue) {
         if (audio) tone = std::make_unique<Tone>();
     }
 
     ~Session() {
+        frames.cancel();
         if (tone) tone->stop();
+        // stop() invalidates queued receipts. A copy may still be in flight
+        // on the display queue, so abandon those textures without recycling.
+        // Unsubmitted leases can retire normally. Executor::stop takes an
+        // encoding mutex and must stay off the AppKit thread.
         stream.stop();
+        for (auto& slot : slots)
+            if (slot.phase == Phase::presenting) slot.lease->owner.reset();
+        auto closing = std::move(executor);
+        dispatch_async(producer, ^{ closing->stop(); });
     }
 
     Slot& slotFor(uint64_t sequence) { return slots[(sequence - 1) % slots.size()]; }
@@ -87,6 +141,7 @@ int report(NSDictionary *fields, int code) {
     // Sample before NSApp unwinds. Event-loop teardown can release the
     // last input view and hide the reference responsible for a timeout.
     if (_stress) _stressResult = _stress->metrics();
+    if (_session) _session->frames.cancel();
     _reason = reason;
     _code = code;
     [NSApp stop:nil];
@@ -182,76 +237,107 @@ int report(NSDictionary *fields, int code) {
     NSApp.mainMenu = main;
 }
 
-// No strong references to this worker or its session escape onto Metal or
-// encoding queues. A stopped session abandons its renderer and texture set.
-- (void)completed:(FrameId)key texture:(id<MTLTexture>)texture gpuSeconds:(double)seconds
-            error:(NSString *)error {
-    if (_reason || !_session || _session->id != key.session) return;
+- (void)completed:(std::shared_ptr<Lease>)lease error:(NSString *)error {
+    auto key = lease->ticket;
+    if (_reason || !_session || _session->id != key.session) {
+        lease->release(true);
+        return;
+    }
     auto& slot = _session->slotFor(key.sequence);
-    if (slot.key != key || slot.phase != Phase::encoding) return;
-    if (error || !texture) return [self finish:error ?: @"missing_texture" code:1];
+    if (slot.ticket != key || slot.phase != Phase::encoding)
+        return [self finish:@"wrong_render_ticket" code:1];
+    if (error || !lease->texture) return [self finish:error ?: @"missing_texture" code:1];
     ++_session->completed;
     slot.phase = Phase::ready;
-    slot.texture = texture;
-    _session->hud.completed(seconds);
-    if (_stress) _stress->retired[_restarts].texture = texture;
+    slot.lease = lease;
+    _session->hud.completed(lease->seconds);
+    if (_stress) _stress->retired[_restarts].texture = lease->texture;
 }
 
-// Called only after a native batch was accepted. Its completion may be
-// queued already, but cannot reach the slot until after restart.
-- (void)stressAccepted:(FrameId)key {
+// Called only after an accepted reservation. Compare a real delayed
+// completion with the next session's actual ticket before releasing it.
+- (void)accepted:(Ticket)key {
     if (_reason || !_session || key.session != _session->id) return;
-    if (_session->slotFor(key.sequence).phase != Phase::encoding)
-        return [self finish:@"no_pending_submission" code:1];
-    [self restart:nil];
+    auto& s = *_session;
+    auto& slot = s.slotFor(key.sequence);
+    if (slot.phase != Phase::encoding || slot.ticket.sequence != key.sequence ||
+        key.slot >= s.slots.size() || !key.generation || !s.frames.accepted(key.sequence))
+        return [self finish:@"invalid_reservation" code:1];
+    slot.ticket = key;
+    if (!_stress || key.sequence != 1) return;
+    if (_restarts) {
+        auto& test = *_stress;
+        if (!test.delayed) return [self finish:@"missing_delayed_ticket" code:1];
+        auto old = test.delayed->ticket;
+        if (old.session == key.session || key.sequence != old.sequence ||
+            key.slot != old.slot || key.generation != old.generation)
+            return [self finish:@"wrong_collision" code:1];
+        test.retired[_restarts - 1].texture = test.delayed->texture;
+        [self completed:test.delayed error:nil];
+        test.delayed.reset();
+        if (s.completed || slot.lease || slot.phase != Phase::encoding || s.stream.stats().presented)
+            return [self finish:@"stale_completion" code:1];
+        ++test.rejected;
+    }
+    if (_restarts < Stress::cycles) [self restart:nil];
 }
 
-- (void)hold:(FrameId)key texture:(id<MTLTexture>)texture seconds:(double)seconds error:(NSString *)error {
+- (void)hold:(std::shared_ptr<Lease>)lease error:(NSString *)error {
     if (_reason) return;
-    if (!texture || error || _stress->texture)
+    if (!lease->texture || error || _stress->delayed)
         return [self finish:error ?: @"missing_delayed_texture" code:1];
-    _stress->delayed = key;
-    _stress->texture = texture;
-    _stress->seconds = seconds;
+    _stress->delayed = lease;
 }
 
-- (void)encode:(FrameId)key state:(SceneState)state {
+- (void)encode:(uint64_t)sequence state:(SceneState)state {
     bool delay = _stress && _restarts < Stress::cycles;
-    std::weak_ptr<BatchRenderer> producer = _session->slots[key.slot].renderer;
+    auto producer = _producer;
+    auto session = _session->id;
+    auto executor = _session->executor;
+    auto job = _session->frames.enqueue();
     __weak PS5Interactive *worker = self;
-    auto queue = _producer;
-    dispatch_async(queue, ^{
+    auto retired = ^(bool success, bool stale) {
+        auto owner = worker;
+        if (!owner || owner->_reason) return;
+        // The final window close may also discard in-flight work. Count
+        // only the deliberately delayed collisions in the stress result.
+        if (delay && stale && success) ++owner->_stress->staleRetired;
+        if (!success && (owner->_stress || (owner->_session && owner->_session->id == session)))
+            [owner finish:@"retire_failed" code:1];
+    };
+    dispatch_async(producer, ^{
         @autoreleasepool {
-            auto renderer = producer.lock();
-            if (!renderer) return;
-            auto deliver = ^(id<MTLTexture> texture, double seconds, NSString *error) {
-                // Metal can call back before submit returns. Publish admission
-                // first, including for a completion that arrives immediately.
-                dispatch_async(queue, ^{
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        if (delay) [worker hold:key texture:texture seconds:seconds error:error];
-                        else [worker completed:key texture:texture gpuSeconds:seconds error:error];
-                    });
+            auto fail = ^(NSString *reason) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    auto owner = worker;
+                    if (owner && owner->_session && owner->_session->id == session)
+                        [owner finish:reason code:1];
                 });
             };
             try {
-                auto batch = Scene::batch(state);
-                int result = batch->submit(*renderer, key.sequence,
-                    ^(uint64_t token, id<MTLTexture> texture, double seconds, NSError *error) {
-                        if (token != key.sequence) return deliver(nil, 0, @"wrong_render_token");
-                        deliver(texture, seconds, error ? @"render_failed" : nil);
+                auto completion = ^(Ticket ticket, id<MTLTexture> texture, double seconds, NSError *error) {
+                    auto lease = std::make_shared<Lease>(executor, ticket, texture, seconds, producer, retired);
+                    // Metal may complete before submit returns. Bounce
+                    // through this serial queue so accepted: is always
+                    // enqueued first, even for an immediate callback.
+                    dispatch_async(producer, ^{
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            NSString *reason = error ? @"render_failed" : nil;
+                            if (delay) [worker hold:lease error:reason];
+                            else [worker completed:lease error:reason];
+                        });
                     });
-                if (result) return deliver(nil, 0, @"encode_failed");
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    auto owner = worker;
-                    if (!owner || !owner->_session || owner->_session->id != key.session) return;
-                    ++owner->_session->submitted;
-                    if (delay) [owner stressAccepted:key];
-                });
+                };
+                auto reservation = job.run([&] { return Scene::batch(state); },
+                    [&](const auto& batch) { return executor->submit(sequence, batch, completion); });
+                if (!reservation) return;
+                if (reservation->status != Admission::accepted)
+                    return fail(@"executor_admission_failed");
+                dispatch_async(dispatch_get_main_queue(), ^{ [worker accepted:reservation->ticket]; });
             } catch (const ps5::gpu::Error& error) {
-                deliver(nil, 0, @(error.reason));
+                fail(@(error.reason));
             } catch (const std::exception& error) {
-                deliver(nil, 0, @(error.what()));
+                fail(@(error.what()));
             }
         }
     });
@@ -271,50 +357,38 @@ int report(NSDictionary *fields, int code) {
 
 - (void)produce {
     auto& s = *_session;
-    auto sequence = s.queued + 1;
+    auto sequence = s.frames.queued + 1;
     auto& slot = s.slotFor(sequence);
     if (slot.phase != Phase::free) return;
     if (_probe && !_stress) [self script:sequence];
     slot.state = s.scene.step(uint64_t(CACurrentMediaTime() * 1e6));
     if (s.tone && slot.state.action && !s.pressing) s.tone->trigger();
     s.pressing = slot.state.action;
-    slot.key = {s.id, sequence, slot.key.generation + 1, unsigned((sequence - 1) % s.slots.size())};
+    slot.ticket = {s.id, sequence}; // Slot and generation arrive from Executor.
     slot.phase = Phase::encoding;
-    s.queued = sequence;
-    [self encode:slot.key state:slot.state];
+    [self encode:sequence state:slot.state];
 }
 
 - (void)retire:(Receipt)receipt {
     auto& s = *_session;
     auto key = receipt.id;
     auto& slot = s.slotFor(key.sequence);
-    if (slot.key != key || slot.phase != Phase::presenting)
+    if (frameId(slot.ticket) != key || slot.phase != Phase::presenting)
         return [self finish:@"wrong_receipt" code:1];
     if (receipt.error) {
         std::string_view reason(receipt.error);
         if (reason != "drawable_dropped" && reason != "drawable_unavailable")
-            return [self finish:@(receipt.error) code:1];
+            [self finish:@(receipt.error) code:1];
     } else {
         if (slot.state.input_us) s.hud.presented(slot.state.input_us, receipt.presented);
         if (slot.state.x > 160) s.moved = true;
         if (s.moved && slot.state.action) s.action = true;
         if (s.action && !slot.state.action) s.released = true;
     }
-    slot.texture = nil;
+    // Queue retirement before the next encode can claim this capacity.
+    slot.lease->release();
+    slot.lease.reset();
     slot.phase = Phase::free;
-    // Enqueued before any subsequent encode on this same serial queue.
-    std::weak_ptr<BatchRenderer> producer = slot.renderer;
-    __weak PS5Interactive *worker = self;
-    dispatch_async(_producer, ^{
-        auto renderer = producer.lock();
-        if (renderer && !renderer->retire(key.sequence)) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                auto owner = worker;
-                if (owner && owner->_session && owner->_session->id == key.session)
-                    [owner finish:@"retire_failed" code:1];
-            });
-        }
-    });
 }
 
 // A pause spans display ticks. Exercise the actual pause and resume
@@ -322,7 +396,7 @@ int report(NSDictionary *fields, int code) {
 - (void)stressTick {
     auto& s = *_session;
     auto& test = *_stress;
-    if (s.queued || (_restarts && !test.texture)) return;
+    if (s.frames.queued || (_restarts && !test.delayed)) return;
     auto keys = s.stream.window().keyboard();
     if (!s.paused) {
         auto& old = test.retired[_restarts];
@@ -330,7 +404,7 @@ int report(NSDictionary *fields, int code) {
         if (test.released() > _restarts) return [self finish:@"untracked_release" code:1];
         old.tracked = true;
         old.keyboard = keys;
-        old.renderers = {s.slots[0].renderer, s.slots[1].renderer};
+        old.executor = s.executor;
         if (!_controllerResume) return [self finish:@"stress_controller_resume" code:1];
         if (!test.inputs(s.stream, s.scene)) return [self finish:@"stress_input" code:1];
         [self togglePause:nil];
@@ -345,23 +419,14 @@ int report(NSDictionary *fields, int code) {
     if (s.paused || first.state.action || keys->sample(9).buttons)
         return [self finish:@"stress_resume" code:1];
     ++test.resets;
-    if (!_restarts) return;
-    auto key = test.delayed;
-    if (key.session == s.id || key.sequence != first.key.sequence || key.slot != first.key.slot ||
-        key.generation != first.key.generation) return [self finish:@"wrong_collision" code:1];
-    test.retired[_restarts - 1].texture = test.texture;
-    [self completed:key texture:test.texture gpuSeconds:test.seconds error:nil];
-    test.texture = nil;
-    if (s.completed || first.texture || first.phase != Phase::encoding || s.stream.stats().presented)
-        return [self finish:@"stale_completion" code:1];
-    ++test.rejected;
 }
 
 - (void)stressClose {
     auto& test = *_stress;
     test.finalStats = _session->stream.stats();
     test.session = _session->id;
-    test.submitted = _session->submitted;
+    test.queued = _session->frames.queued;
+    test.submitted = _session->frames.submitted;
     test.completed = _session->completed;
     test.closing = true;
     // Keep the host alive through the release check even if AppKit
@@ -377,7 +442,8 @@ int report(NSDictionary *fields, int code) {
     [NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {
         auto owner = worker;
         if (!owner || owner->_reason) return [timer invalidate];
-        if (owner->_stress->released() == Stress::cycles + 1) {
+        if (owner->_stress->released() == Stress::cycles + 1 &&
+            owner->_stress->staleRetired == Stress::cycles) {
             [timer invalidate];
             [owner finish:@"stress_complete" code:0];
         }
@@ -388,7 +454,7 @@ int report(NSDictionary *fields, int code) {
     if (!_session || _reason) return;
     auto& s = *_session;
     try {
-        if (_stress && (_restarts < Stress::cycles || !s.queued))
+        if (_stress && (_restarts < Stress::cycles || !s.frames.queued))
             return [self stressTick];
         while (auto receipt = s.stream.retire()) {
             [self retire:*receipt];
@@ -402,10 +468,11 @@ int report(NSDictionary *fields, int code) {
         // A later renderer may finish first. Wait for its predecessor
         // without blocking AppKit or advancing the presentation sequence.
         auto& next = s.slotFor(s.nextDisplay);
-        if (next.phase == Phase::ready && next.key.sequence == s.nextDisplay) {
-            if (!s.stream.submit(next.key, next.texture)) return [self finish:@"submit_failed" code:1];
-            s.stream.complete(next.key);
-            s.stream.flip(next.key);
+        if (next.phase == Phase::ready && next.ticket.sequence == s.nextDisplay) {
+            const auto key = frameId(next.lease->ticket);
+            if (!s.stream.submit(key, next.lease->texture)) return [self finish:@"submit_failed" code:1];
+            s.stream.complete(key);
+            s.stream.flip(key);
             next.phase = Phase::presenting;
             ++s.nextDisplay;
         }
@@ -419,13 +486,16 @@ int report(NSDictionary *fields, int code) {
 
 - (void)startSession {
     try {
-        _session = std::make_unique<Session>(_audio);
+        _session = std::make_unique<Session>(_audio, _producer);
         _pause.title = @"Pause";
         _session->updateTitle();
         _session->hud.visible(_hud);
         if (_probe) {
             _controllerResume = [self probeControllerResume];
             if (!_controllerResume) return [self finish:@"controller_resume_failed" code:1];
+            auto window = _session->stream.hostWindow();
+            window.level = NSFloatingWindowLevel;
+            [window orderFrontRegardless];
         }
         __weak PS5Interactive *worker = self;
         const auto session = _session->id;
@@ -479,7 +549,8 @@ int report(NSDictionary *fields, int code) {
         @"source": @"generated", @"executed": @NO,
         @"status": _code ? @"fail" : @"pass", @"reason": _reason ?: @"stopped",
         @"session": @(s ? s->id : 0), @"restarts": @(_restarts),
-        @"submitted": @(s ? s->submitted : 0), @"completed": @(s ? s->completed : 0),
+        @"queued": @(s ? s->frames.queued : 0), @"submitted": @(s ? s->frames.submitted : 0),
+        @"completed": @(s ? s->completed : 0),
         @"presented": @(stats.presented), @"dropped": @(stats.dropped), @"errors": @(stats.errors),
         @"fps": @(stats.fps), @"median_ms": @(stats.median_ms), @"p95_ms": @(stats.p95_ms),
         @"p99_ms": @(stats.p99_ms), @"hud": @(_hud),
@@ -494,6 +565,7 @@ int report(NSDictionary *fields, int code) {
         [fields addEntriesFromDictionary:(_stressResult ?: _stress->metrics())];
         if (_stress->closed) {
             fields[@"session"] = @(_stress->session);
+            fields[@"queued"] = @(_stress->queued);
             fields[@"submitted"] = @(_stress->submitted);
             fields[@"completed"] = @(_stress->completed);
         }
@@ -511,7 +583,9 @@ int runGenerated(NSArray<NSString *> *arguments) {
     if ((!probe && ![arguments[1] isEqual:@"--generated-interactive"]) ||
         arguments.count != 2u + audio + hud) return 2;
     [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    // A regular activation can leave the probe behind a fullscreen Space.
+    [NSApp setActivationPolicy:probe ? NSApplicationActivationPolicyAccessory
+                                     : NSApplicationActivationPolicyRegular];
     [NSApp finishLaunching];
     if (!NSScreen.mainScreen || !MTLCreateSystemDefaultDevice())
         return report(@{@"source":@"generated", @"executed":@NO, @"status":@"skip",

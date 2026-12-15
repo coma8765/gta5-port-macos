@@ -9,18 +9,17 @@ struct Stress {
     struct Retired {
         bool tracked{};
         std::weak_ptr<GuestKeyboard> keyboard;
-        std::array<std::weak_ptr<BatchRenderer>, 2> renderers;
+        std::weak_ptr<Executor> executor;
         __weak id<MTLTexture> texture;
     };
     std::array<Retired, cycles + 1> retired{};
-    FrameId delayed{};
-    id<MTLTexture> texture{};
-    double seconds{};
+    std::shared_ptr<Lease> delayed;
+    unsigned staleRetired{};
     unsigned resets{}, rejected{};
     bool closing{}, closed{};
     NSWindow *closedWindow{};
     FrameStats finalStats{};
-    uint64_t session{}, submitted{}, completed{};
+    uint64_t session{}, queued{}, submitted{}, completed{};
 
     struct References {
         unsigned tracked{}, released{}, keyboards{}, producers{}, textures{};
@@ -32,7 +31,7 @@ struct Stress {
             if (!r.tracked) continue;
             ++refs.tracked;
             const bool keyboard = !r.keyboard.expired();
-            const bool producer = !r.renderers[0].expired() || !r.renderers[1].expired();
+            const bool producer = !r.executor.expired();
             const bool texture = r.texture != nil;
             refs.keyboards += keyboard;
             refs.producers += producer;
@@ -72,7 +71,7 @@ struct Stress {
 
     NSDictionary *metrics() const {
         const auto refs = references();
-        return @{@"stale_rejected": @(rejected), @"released_sessions": @(refs.released),
+        return @{@"stale_retired": @(staleRetired), @"stale_rejected": @(rejected), @"released_sessions": @(refs.released),
                  @"tracked_sessions": @(refs.tracked), @"pending_keyboards": @(refs.keyboards),
                  @"pending_producers": @(refs.producers), @"pending_textures": @(refs.textures),
                  @"input_resets": @(resets), @"closed": @(closed)};
