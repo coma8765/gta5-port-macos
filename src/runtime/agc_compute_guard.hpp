@@ -96,6 +96,91 @@ struct DispatchRestart {
     }
 };
 
+// The flush after the static draw writes a descriptor, six SH runs and
+// a dispatch. Freeze each append before the guest resumes. The sampler
+// may advance the DCB, but cannot replace any of these commands.
+class StaticDispatch {
+    using Upload = std::array<uint32_t, 10>;
+    using List = std::array<uint32_t, 22>;
+    enum class Stage { empty, upload, list, dispatch };
+    Stage stage{};
+    uint64_t start{}, end{}, buffer{}, tail{};
+    uint32_t records{};
+    Upload upload{};
+    List list{};
+
+    static bool read(cpu::Engine& engine, uint64_t at, auto& words) {
+        std::array<uint8_t, sizeof(words)> bytes{};
+        if (engine.memory().read(at, bytes) != cpu::CopyResult::ok) return false;
+        std::memcpy(words.data(), bytes.data(), bytes.size());
+        return true;
+    }
+
+    bool intact(cpu::Engine& engine, uint64_t base) const {
+        Upload current{};
+        List registers{};
+        const auto surface = uint64_t(upload[2]) | (uint64_t(upload[3] & 0xffff) << 32);
+        return read(engine, start, current) && current == upload &&
+               engine.gpu_readable(surface, uint64_t(records) * 16) &&
+               (stage == Stage::upload || (read(engine, start + sizeof(Upload), registers) && registers == list)) &&
+               (stage != Stage::dispatch || DispatchRestart{packet, tail, records}.intact(engine, base, end));
+    }
+
+public:
+    uint64_t packet{};
+
+    bool pin(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t at, uint64_t down, uint32_t count) {
+        constexpr uint64_t size = 4 * 1024 * 1024;
+        const auto bytes = stage == Stage::empty ? sizeof(Upload) :
+                           stage == Stage::upload ? sizeof(List) : sizeof(DispatchRestart::Packet);
+        if (stage == Stage::dispatch || !count || base > UINT64_MAX - size ||
+            down != base + size - 0x8600 || at < base || at > down - bytes ||
+            !valid_command_buffer(engine, dcb, base, at + bytes, false, down)) return false;
+        if (stage == Stage::empty) {
+            Upload data{};
+            if (!read(engine, at, data) || data[0] != 0xc0087600 || data[1] != 0x240 ||
+                ((data[3] >> 16) & 0x3fff) != 16 || data[4] != count) return false;
+            const auto surface = uint64_t(data[2]) | (uint64_t(data[3] & 0xffff) << 32);
+            if (!engine.gpu_readable(surface, uint64_t(count) * 16)) return false;
+            buffer = dcb;
+            start = at;
+            tail = down;
+            records = count;
+            upload = data;
+            stage = Stage::upload;
+        } else {
+            if (at != end || buffer != dcb || tail != down || records != count || !intact(engine, base))
+                return false;
+            if (stage == Stage::upload) {
+                List data{};
+                if (!read(engine, at, data)) return false;
+                size_t offset{};
+                for (auto length : {2u, 1u, 1u, 2u, 1u, 3u}) {
+                    if (data[offset] != (0xc0007600u | (length << 16))) return false;
+                    offset += length + 2;
+                }
+                list = data;
+                stage = Stage::list;
+            } else {
+                if (!DispatchRestart{at, down, count}.intact(engine, base, at + bytes)) return false;
+                stage = Stage::dispatch;
+            }
+        }
+        packet = at;
+        end = at + bytes;
+        return true;
+    }
+
+    bool matches(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t up, uint64_t down,
+                 const auto& cursor) const {
+        return packet && buffer == dcb && up == end && tail == down &&
+               base <= UINT64_MAX - 0x400000 && tail == base + 0x400000 - 0x8600 &&
+               cursor.matches(engine, dcb, base, end, tail) &&
+               (stage == Stage::dispatch || valid_command_buffer(engine, dcb, base, end, false, tail)) &&
+               intact(engine, base);
+    }
+};
+
 struct DispatchedSurface {
     using Dispatch = DispatchRestart::Packet;
     SurfaceUpload upload{};
