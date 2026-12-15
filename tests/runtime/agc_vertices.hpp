@@ -346,6 +346,18 @@ inline void test_agc_vertices() {
     publish();
     engine->write(entry, offset);
     reject(three, third_tail);
+    // A different UC register holding 24 cannot authorize a base vertex.
+    // Keep the live pair and captured table identical during this attempt.
+    pending = second;
+    const auto unrelated = std::bit_cast<std::array<uint8_t, 8>>(std::array<Word, 2>{0x18a, 24});
+    engine->write(entry, unrelated);
+    publish();
+    changed = three;
+    changed.resources.back().bytes.assign(unrelated.begin(), unrelated.end());
+    reject(changed, third_tail);
+    reject(two, second_tail);
+    engine->write(entry, offset);
+    reject(three, third_tail); // Correcting the pair afterward cannot recover the draw.
     pending = second;
     pending.remember_stream(*engine, foreign, base, third, third_tail, stream, views,
                             runtime::DrawSource::following, entry);

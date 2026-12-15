@@ -16,6 +16,7 @@ class AgcVertices {
     static constexpr uint64_t slot = capacity - 3 * 4096 - 512;
     static constexpr uint64_t stream_slot = slot - 512, stream_mapping = 38 * 65536;
     static constexpr uint64_t following_slot = stream_slot - 512;
+    static constexpr uint32_t vertex_base_offset = 0x24a;
     using Descriptors = std::array<uint8_t, 32>;
     using Records = std::array<uint8_t, 192>;
     bool seen{};
@@ -26,7 +27,6 @@ class AgcVertices {
     Descriptors stream_descriptors{};
     std::array<uint8_t, 24 * 32> stream_records{};
     uint64_t following_draw{}, following_entry{};
-    uint32_t following_index{};
     Descriptors following_descriptors{};
     std::array<uint8_t, 12 * 32> following_records{};
 
@@ -90,17 +90,16 @@ public:
         auto& installed = following ? following_descriptors : stream_descriptors;
         if (engine.memory().read(tail, installed) != cpu::CopyResult::ok || installed != staged) return;
         if (following) {
-            // Retain the actual template index. Only the checked last pair
-            // of the restarted UC table authorizes the nonzero record base.
+            // Only a write to UC 0xc24a in the last pair of the restarted
+            // table authorizes fetching the stream at record 24.
             constexpr auto uc = capacity - 3 * 4096;
             std::array<uint8_t, 8> bytes{};
             if (entry < base + uc || entry > base + uc + 4088 || entry % 8 ||
                 engine.memory().read(entry, bytes) != cpu::CopyResult::ok) return;
             const auto pair = std::bit_cast<std::array<uint32_t, 2>>(bytes);
-            if (!pair[0] || pair[1] != 24 ||
+            if (pair[0] != vertex_base_offset || pair[1] != 24 ||
                 engine.memory().read(stream + stream_records.size(), following_records) != cpu::CopyResult::ok)
                 return;
-            following_index = pair[0];
             following_entry = entry;
             following_draw = packet;
         } else {
@@ -142,7 +141,7 @@ public:
                 const auto n = p.pairs.size();
                 matched_base = words[p.offset] == 0xc0036400 && n >= 2 &&
                     p.address == following_entry - (n - 2) * 4 &&
-                    p.pairs[n - 2] == following_index && p.pairs[n - 1] == 24;
+                    p.pairs[n - 2] == vertex_base_offset && p.pairs[n - 1] == 24;
             }
             if (p.opcode != 0x2d) continue;
             if (found == draws || command + p.offset * 4 != packets[found] ||
@@ -154,7 +153,7 @@ public:
         if (following_draw) {
             std::array<uint8_t, 8> bytes{};
             if (engine.memory().read(following_entry, bytes) != cpu::CopyResult::ok ||
-                std::bit_cast<uint64_t>(bytes) != ((24ull << 32) | following_index)) return false;
+                std::bit_cast<uint64_t>(bytes) != ((24ull << 32) | vertex_base_offset)) return false;
         }
         ranges.push_back({command + slot, descriptors.size()});
         ranges.push_back({vertices, records.size()});
