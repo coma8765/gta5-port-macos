@@ -131,6 +131,21 @@ inline void test_direct_tail_copy() {
     engine->read(copy.rdi + 512, saved);
     std::copy(views.begin(), views.end(), source.begin());
     if (saved != page || result != source) throw std::runtime_error("nested clone changed CX page");
+    // Both static draws reuse the same source. Only the newly installed
+    // slot can supply this draw, even if the previous one still matches.
+    put(writer + 0xa0, bias + 0x1c887);
+    if (!next.config(*engine, sp, dcb, base, cursor, bias, owner, first, views, id, dst, true))
+        throw std::runtime_error("nested static configuration rejected");
+    put(writer + 0xa0, bias + 0x1c895);
+    auto fifth = [&] {
+        return next.config(*engine, sp, dcb, base, cursor, bias, owner, first, views, id, dst, true, true);
+    };
+    if (!fifth() || config(true, true)) throw std::runtime_error("wrong static draw frame");
+    put(copy.rdi + 31, uint8_t(views.back() ^ 1));
+    if (fifth()) throw std::runtime_error("stale nested descriptor accepted");
+    engine->write(copy.rdi, views);
+    put(writer + 0xf0, bias + 0x262322);
+    if (fifth()) throw std::runtime_error("prior nested return accepted");
 }
 
 inline void test_tail_copy() {

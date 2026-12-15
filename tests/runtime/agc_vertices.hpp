@@ -338,6 +338,64 @@ inline void test_agc_vertices() {
         reject(four, fourth_tail);
         pending = published;
     }
+    // The second static reuse crosses the interpolant page. It must
+    // have a distinct UC reset and slot but share the same six records.
+    constexpr Address fifth_tail = fourth_tail - 4096 - 512, next_reset = reset + 8;
+    engine->write(fifth_tail, typed);
+    engine->write(scratch + 24, std::bit_cast<std::array<uint8_t, 8>>(fifth_tail));
+    engine->write(next_reset, std::bit_cast<std::array<uint8_t, 8>>(uint64_t{0x24a}));
+    const auto fifth_list = runtime::append_agc_packet(*engine, scratch,
+        std::array{0xc0036400u, Word(next_reset), Word(next_reset >> 32), 0x80000000u, 1u});
+    const auto fifth = runtime::agc_draw_auto(*engine, args, fifth_list + 20);
+    SubmissionCapture five{Origin::live, 1, 1, 0x2000};
+    five.commands = {base, std::vector<Word>(42)};
+    engine->read(base, {reinterpret_cast<uint8_t*>(five.commands.words.data()), 168});
+    runtime::capture_agc_resources(*engine, shaders, five, fifth_tail, top);
+    auto fifth_bind = [&](Address slot, Address pair) {
+        pending.remember_direct(*engine, direct, base, fifth, slot, vertices, typed, pair);
+    };
+    fifth_bind(fifth_tail, next_reset);
+    auto five_expected = five;
+    five_expected.resources.insert(five_expected.resources.end(),
+                                   four_expected.resources.begin() + 4, four_expected.resources.end());
+    five_expected.resources.push_back({fifth_tail, {typed.begin(), typed.end()}});
+    auto final_capture = five;
+    if (!pending.append(*engine, direct, final_capture, fifth_tail, top) ||
+        final_capture != five_expected || decode_submission(encode_submission(final_capture)) != five_expected)
+        throw std::runtime_error("wrong nested static reuse capture");
+    reject(four, fifth_tail);
+    reject(five, fourth_tail);
+    changed = five;
+    changed.commands.words[35] = Word(reset);
+    reject(changed, fifth_tail);
+    changed = five;
+    changed.commands.words[40] = 24;
+    reject(changed, fifth_tail);
+    changed = five;
+    changed.resources.back().bytes[4] = 24;
+    reject(changed, fifth_tail);
+    for (auto address : {fourth_tail, fifth_tail, fifth_tail + 31, vertices + 191, reset, next_reset + 4}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        engine->write(address, std::array{uint8_t(byte[0] ^ 1)});
+        reject(five, fifth_tail);
+        engine->write(address, byte);
+    }
+    auto recovered_five = five;
+    if (!pending.append(*engine, direct, recovered_five, fifth_tail, top) || recovered_five != final_capture)
+        throw std::runtime_error("restored fifth draw changed resource ownership");
+    fifth_bind(fifth_tail, next_reset);
+    reject(five, fifth_tail);
+    pending = published;
+    fifth_bind(fourth_tail, next_reset);
+    reject(five, fifth_tail);
+    pending = published;
+    fifth_bind(fifth_tail, reset);
+    reject(five, fifth_tail);
+    pending = prior;
+    fifth_bind(fifth_tail, next_reset);
+    reject(five, fifth_tail);
+    pending = published;
     bind_direct();
     reject(four, fourth_tail);
     pending = second;
