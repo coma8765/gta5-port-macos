@@ -1,142 +1,143 @@
 # Offscreen replay of registered shader programs
 
-Full live replay remains blocked on a genuine graphics submission.
-The saved observations stop at command construction. They contain no
-evidence of submission, completion, presentation or the final game image.
-The queue and submission fields used to package prefixes for local checks
-were generated. Do not classify these files as live captures.
+The local diagnostic on #334 reached **19 automatic triangle draws and
+19 compute fills** during command construction. The default audit remains incomplete.
+Both texture dimension integers were zero at every draw. Every relative
+scissor lacked an explicit CX window offset. Obtain valid divisors and
+window state at the same boundary as the commands. Never substitute the
+target size, assume a zero offset or borrow values from a later frame.
 
-## Evidence from the three draw boundaries
+No genuine guest graphics submission was observed. Local prefix checks
+used generated queue and sequence fields. Keep those files classified as
+diagnostics. They establish no guest completion, presentation or game image.
 
-The longest prefix contains 12 direct compute dispatches before the first
-automatic draw. They write 11 disjoint destinations. One is written twice.
-Each dispatch writes 24,576 uint4 records in groups of 64 lanes. Both the
-kernel and the destination descriptors are validated before use.
+## Observed command order
 
-| Draw | Active vertex records | Captured bytes | Pixel program | Texture | Blending |
-| --- | --- | --- | --- | --- | --- |
-| 1 | 0–5 | 192 | UV modulation | Cleared RGBA8 | Source alpha for RGB, maximum alpha |
-| 2 | 0–23 | 768 | Masked color | Unbound | Source alpha for RGB, maximum alpha |
-| 3 | 24–35 | 384 | Masked color | Unbound | Disabled |
+The fills wrote 16 distinct destinations. The initial 12 fills covered
+11 destinations, including one overwrite. Each initial dispatch wrote
+24,576 uint4 records in groups of 64 lanes. Additional fills occurred
+between draws. A final uniform clear wrote an unrelated allocation.
 
-All three draws select the same 113-word primitive entry. It reads an
-indirect selector pair, fetches two typed attributes, converts XY to clip
-space and divides UV by integer texture dimensions. The host packs only
-the 20 active bytes of each 32-byte record after resolving the first vertex.
-Applying the first vertex again in Metal would shift the third draw twice.
+| Draw | Active work |
+| --- | --- |
+| 1 | Records 0–5, 192 bytes. UV modulation samples a cleared RGBA8 image. RGB uses source alpha and alpha uses maximum. |
+| 2 | Records 0–23, 768 bytes. Masked color with an unbound texture and the same blend state. |
+| 3 | Records 24–35, 384 bytes. Masked color with an unbound texture and blending disabled. |
+| 4 | Three alpha samples with a shared sampler. The GBA write mask preserves destination red. |
+| 5–6 | Horizontal and vertical seven-sample filters. Draw 6 writes back to draw 4’s attachment. |
+| 7–17 | Eleven slices of 144 records on a 1280×720 target. First vertices advance from 1104 to 2544 in steps of 144. |
+| 18 | A 402-word procedural fragment program adds to a 320×180 target. |
+| 19 | A 254-word alpha-gated color program adds to the same target. |
 
-The first fragment uses scalar buffer loads, interpolation, reciprocal,
-sine, bounded horizontal displacement, an image sample and packed exports.
-The other fragment compares sampled RGB, updates the execution mask and
-has two exits. Reading only through its first end instruction would drop
-the empty-mask path. The exact entry lengths are 40 and 43 words.
+The first three draws share a 113-word primitive entry. The host applies
+the first vertex once and packs the active 20 bytes of each 32-byte record.
+The 40-word modulation program displaces U before sampling. The 43-word
+masked program compares RGB and has a second exit for an empty execution
+mask. Preserve both exits when extracting the entry.
 
-All three targets and the first sampled image match prior uniform fills.
-Each is a 320×180 RGBA8 surface occupying six 64 KiB blocks. A repeated
-packed pixel is invariant under swizzling. The renderer checks the full
-393,216-byte allocation before initializing a native texture. It never
-reinterprets arbitrary tiled bytes as linear rows. See the
+The first three targets and first sampled image each occupy six 64 KiB
+blocks. A uniform packed pixel survives swizzling. The renderer checks
+the full 393,216-byte allocation before initializing a 320×180 texture.
+Arbitrary tiled uploads remain unsupported. See the
 [AMD GFX10 address library](https://github.com/GPUOpen-Drivers/pal/blob/dev/src/core/imported/addrlib/src/gfx10/gfx10addrlib.cpp).
 
 Draws 2 and 3 explicitly set all eight texture descriptor words to zero.
-That resource returns transparent black under the
-[AMD RDNA 2 instruction set, page 73](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/rdna2-shader-instruction-set-architecture.pdf#page=73).
-The implementation binds one constant texel after validating the sampler.
+After checking the sampler, replay binds one transparent black texel per
+the [AMD RDNA 2 instruction set, page 73](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/rdna2-shader-instruction-set-architecture.pdf#page=73).
 A missing descriptor word is an error.
 
-### Modulation limits
+## Capture and audit
 
-The renderer bounds the phase before converting radians to turns.
-For texture coordinates, it takes the largest absolute V across the
-active vertices after division by the texture height constant. For
-color-derived coordinates it uses the full UNORM range. The sum of
-absolute frequency times that bound and absolute phase must stay within
-256 turns. For example, a frequency of 2,000 with V between 0 and 0.25
-and zero phase reaches only 500 radians. The same frequency at V = 1
-exceeds the supported range. Both checks precede Metal encoding.
+In a CPU-enabled build, adding `--capture-submission NEW_FILE` to a
+`ps5_live` execution mode requests a separate diagnostic file. The writer
+requires a new path. With `graphics_submission=not_reached` there is no
+submission file. When a snapshot exists, check `capture_file` and
+`draw_input_capture` independently.
 
-## Input still needed from the producer
+The [paused capture path](../../src/runtime/agc_draw_inputs.hpp) resolves
+the registered shader pair before reading active scalar intervals. It
+checks allocation ownership, GPU visibility, aliases and consistency
+with existing snapshots. The whole command buffer allocation is excluded.
+Successful staging enriches only the file copy. If staging is unavailable,
+the writer falls back to the original snapshot. Check `draw_input_reason`
+when present. Execution and observers always use the original snapshot.
 
-Capture the following bytes at the same observation boundary as the
-commands, register tables, shader allocations and active vertex records.
-Do not reconstruct them from the target dimensions or a later frame.
+The last paused diagnostic identified seven distinct intervals across
+19 draws. Each active shader pair and the applicable selectors, viewport,
+filter spacing, parameter pair, phase and RGBA values passed their
+individual checks. The zero texture divisors still fail value validation.
 
-| Input | Binding | Required evidence |
+| Input | Binding | Active read |
 | --- | --- | --- |
-| Fetch selectors | SH 0x2c96–97 | Two dwords at the referenced address |
-| Viewport divisors | SH 0x2c8c–8f | Two floats at byte offset zero |
-| Texture divisors | SH 0x2c90–93 | Two signed integers at byte offset zero |
-| Amplitude and frequency | SH 0x2c1c–1f | Two floats at byte offset zero |
+| Fetch selectors | SH 0x2c96–97 | Two dwords |
+| Viewport divisors | SH 0x2c8c–8f | Two floats |
+| Texture divisors | SH 0x2c90–93 | Two positive signed integers |
+| Modulation, procedural or color parameters | SH 0x2c1c–1f | Two floats |
 | Phase | SH 0x2c18–1b | One float at byte offset 0x570 |
-| Window offset | CX 0xa080 | Explicit state for a window-relative scissor |
+| Filter spacing | SH 0x2c18–1b | One float at byte offset 0x584 |
+| Color | SH 0x2c18–1b | Four floats at byte offset 0x4e0 |
 
-The prefixes contain the descriptors but omit these pointed-to bytes.
-The raster path cannot infer a zero window offset from an absent write.
-The renderer requires explicit full target and shader masks for MRT0.
-Partial masks, descriptor overrides, nonuniform tiled uploads, compressed
-surfaces, extra mip levels and dispatches after draws remain unsupported.
-These restrictions describe the current implementation. A live submission
-is needed to determine which additional cases the producer actually uses.
+Run `gpu_draw_audit --submission FILE` to inspect values, active bindings,
+ordering and surface versions without GPU execution. It omits addresses.
+Check the summary even on exit code zero. An incomplete report can identify
+both `invalid_primitive_dimensions` and `unknown_window_offset` on one draw.
 
-### Identify the required ranges locally
+Append `--requirements` to list exact reads for up to 64 draws. **Keep
+this output private** because it prints guest addresses. Draw numbers
+start at one. Range IDs start at zero and are local to one observation.
+Only identical intervals share an ID. `captured=true` means one snapshot
+covers the whole interval. `missing_window_offset=true` requests CX 0xa080
+for a relative scissor. A scissor that ignores the offset leaves the flag
+clear. Regenerate the report for each capture.
 
-Run `gpu_draw_audit --submission capture.ps5s --requirements` to list
-the exact shader reads for up to 64 draws. This opt-in mode prints guest
-addresses. Keep its output private. The default audit omits addresses.
-Each draw refers to zero-based range IDs. Identical reads share an ID
-within the submission. Adjacent reads and reads of different widths stay
-separate. The phase range starts at the selected dword, after adding 0x570.
+The modulation check bounds absolute frequency times the largest absolute
+normalized V plus absolute phase to 256 turns. With zero phase and a
+frequency of 2,000, V up to 0.25 gives at most 500 radians. V of 1 exceeds
+the supported range.
 
-`captured=true` means one resource snapshot contains the whole interval.
-Use the default audit to check its values. `missing_window_offset=true`
-requests CX 0xa080 at that draw. A false flag can also mean the scissor
-ignores the offset. The report covers only the inputs listed above.
-It does not establish ownership or readiness. Verify both before staging
-any bytes at the original boundary. Regenerate the report for each capture.
+## Reproduce the generated checks
 
-## Reproduce the independent checks
-
-Use a Release build on Apple Silicon with testing enabled. The following
-commands write only generated inputs and the final tightly packed RGBA8
-texture. Keep any separate private captures outside Git and CI artifacts.
+Run from the repository root on Apple Silicon. The fixture below uses
+four fills and three draws. Its last two draws sample prior targets.
+The mixed tests cover all 18 earlier prefixes and the optional nineteenth
+draw, including warm cache reuse and recovery after an invalid final draw.
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPS5_CPU=OFF
-cmake --build build --parallel 8
-ctest --test-dir build --output-on-failure
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPS5_CPU=OFF -DBUILD_TESTING=ON
+cmake --build build --parallel 6 --target gpu_observed_test gpu_draw_audit \
+    gpu_draw_profiles_fixture gpu_fill_metal gpu_observed_metal \
+    gpu_mixed_sequence_metal_test gpu_mixed_color_test
+ctest --test-dir build --output-on-failure \
+    -R '^gpu\.(draw\.(audit|profiles)|observed\.(batch|replay)|metal\.(mixed_sequence|mixed_color))$'
 tools=build/experiments/gpu
 "$tools/gpu_observed_test" --fixture > build/control.ps5s
 "$tools/gpu_draw_audit" --submission build/control.ps5s
+"$tools/gpu_draw_audit" --submission build/control.ps5s --requirements > build/control.ranges
 "$tools/gpu_fill_metal" --submission build/control.ps5s
-"$tools/gpu_observed_metal" --submission build/control.ps5s > build/control.rgba
+"$tools/gpu_observed_metal" --submission build/control.ps5s --verify > build/control.rgba
+wc -c < build/control.rgba
 ```
 
-The audit reports each dependency independently. Check the summary for
-`status=incomplete` even when the process exits successfully. The audit
-never executes the work. The fill probe executes only initial dispatches.
-The renderer validates the complete batch before publishing any pixels.
+Expect `status=checked` for the generated control. The fill probe checks
+only the initial dispatches. The full adapter tracks later overwrites and
+requires a fresh global acquire before each draw. It checks scratch label
+sequences locally and publishes no guest labels or fences.
 
-The generated control uses four fills followed by three draws. Two draws
-sample a preceding render target. The last target starts blue, so skipping
-the last draw cannot pass the red or transparent-black comparison.
-The renderer uses one command buffer and one completion wait, followed by
-one readback. Tracked resources preserve order across encoder boundaries.
-Only self-contained scratch synchronization is supported. The reducer
-checks the label sequences and the adapter requires a fresh global acquire
-before each draw. No label or fence is published back to a guest queue.
+`gpu_observed_metal --verify` rebuilds the batch from the same immutable
+snapshot and repeats the render on a warm renderer. It compares both
+readbacks before writing one tightly packed RGBA8 image to stdout.
+Expect 230,400 bytes on stdout. The stderr summary includes
+`passes=2 verified=true` and `presented=false`. Omitting `--verify` selects
+a single pass. The [native executor](CONTINUOUS.md) delivers a Metal
+texture without CPU readback. Its verification consumer can explicitly read pixels.
 
-## Results and timing boundaries
+On rejection, inspect `reason`, `stage` and the available shader or packet
+word offset. `draw_index_zero_based=1` identifies draw 2. A dispatch with
+`prior_draws=3` follows three draws. `range_bytes` gives the affected
+length when available. Queue, sequence and origin describe the decoded
+file. A source tag alone cannot establish live execution.
 
-The isolated compute comparison verified 4,325,376 bytes per pass across
-all 11 destinations. The registered shader entries from the private
-observations also ran together on generated resources. All 230,400 bytes
-matched the independent control. This establishes shader compatibility
-under controlled inputs. It does not establish the original draw colors.
-
-The generated three-draw test times one cold renderer call and 20 warm
-calls through readback. It excludes PS5S parsing, plan construction and
-the CPU pixel comparison. On one Apple Silicon run, cold time was 59.5 ms,
-warm median was 0.61 ms and warm p95 was 1.47 ms. The process reused two
-translated shader pairs, three render pipelines and four native textures.
-Cold measurements include device compilation and may vary with driver
-caches. These measurements do not predict the frame rate of a game.
+Earlier isolated compute checks verified 4,325,376 bytes per pass across
+the 11 initial destinations. The original three-draw shader control also
+matched all 230,400 output bytes on generated resources. Those comparisons
+establish compatibility under the controlled inputs only.
