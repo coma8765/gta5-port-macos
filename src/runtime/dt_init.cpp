@@ -473,7 +473,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     bool target_upload{};
     DispatchRestart target_dispatch{};
     auto target_site = main.outer_sync.begin();
-    bool viewport_pending{};
+    bool viewport_pending{}, outer_writer{};
     OuterViewport outer_viewport{};
     enum class SampleStep { inactive, sync, writer, copy };
     auto nested_sample = SampleStep::inactive;
@@ -788,7 +788,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     !valid_primitive_copy(engine, event.exit.state, main.topology_bias, main.nested_surface.storage,
                                           command_buffer, previous_primitive, primitive_destination, following_primitive,
                                           direct_writer_sp != 0, nested_target != &main.nested_surface
-                                              ? nested_target : nullptr, nested_profile().selector)) return event;
+                                              ? nested_target : nullptr, nested_profile().selector, outer_writer)) return event;
                 next = *copy;
                 if (direct_writer_sp) next->rsp = direct_writer_sp + 32;
                 next->source = previous_primitive + 8;
@@ -1161,7 +1161,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             const auto expected = primitive_destination ? Service::copy :
                                   direct_packet ? Service::payload : Service::sh_direct;
             if (call.service != expected || call.rsp != direct_writer_sp + (expected == Service::sh_direct ? 0 : 32) ||
-                !(nested_target != &main.nested_surface
+                !(outer_writer
+                    ? valid_outer_writer(engine, direct_writer_sp, command_buffer, main.topology_bias,
+                                         main.nested_surface.storage)
+                    : nested_target != &main.nested_surface
                     ? valid_nested_writer(engine, direct_writer_sp, command_buffer, main.topology_bias,
                                           *nested_target, nested_profile().selector)
                     : valid_direct_writer(engine, direct_writer_sp, command_buffer, main.topology_bias,
@@ -1323,6 +1326,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     direct_tail.selector = nested_profile().selector;
                 }
                 direct_writer_sp = 0;
+                outer_writer = false;
             }
             primitive_destination = 0;
             returned_copy = true;
@@ -2308,7 +2312,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (!run(sh_direct_binding, [&](const auto& args) {
                 const bool ps = call.service == Service::pixel_direct;
                 if (!frame_step && !writer_site(args.rsp, main.nested_surface.sp, ps, direct_writer_sp,
-                    nested_sample == SampleStep::writer, outer_sample, false))
+                    nested_sample == SampleStep::writer, outer_sample, outer_writer))
                     throw std::runtime_error("unexpected_update_writer");
                 const bool wide_pixel = !frame_step && !interpolants.end && main.nested_context.sp && args.rsp <= UINT64_MAX - 0x40 &&
                              args.rsp + 0x40 == main.nested_context.sp;
@@ -2938,7 +2942,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             ++platform_calls;
         } else {
-            if (viewport_pending && call.service == Service::cx_add) viewport_pending = false;
+            if (viewport_pending && call.service == Service::cx_add) {
+                if (context.pending || !outer_viewport.destination || direct_writer_sp ||
+                    call.rsp > UINT64_MAX - 0x60 || nested_target != &main.nested_surface) return event;
+                viewport_pending = false;
+                outer_writer = true;
+                direct_writer_sp = call.rsp + 0x60;
+                sync_end = pixel_cursor.end;
+            }
             if (target_sync && ++target_site == main.outer_sync.end()) {
                 if (call.service != Service::acquire || call.source) return event;
                 pixel_cursor.end = stack_word(engine, command_buffer + 16);
