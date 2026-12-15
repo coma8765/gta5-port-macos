@@ -29,6 +29,7 @@ def probe(executable):
     assert report["submitted"] >= report["completed"] >= report["presented"]
     outstanding = report["submitted"] - report["presented"] - report["dropped"]
     assert 0 <= outstanding <= 2
+    assert report["controller_resume"] is True
     assert report["moved"] and report["action"] and report["released"]
     assert report["audio"] == "off" and report["errors"] == 0
 

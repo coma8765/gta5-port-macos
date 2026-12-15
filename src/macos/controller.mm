@@ -76,11 +76,19 @@ ControllerState readProfile(GCExtendedGamepad *p) {
         __weak PS5ControllerInput *weakInput = self;
         const auto generation = _generation;
         __block auto held = readProfile(profile).buttons;
+        __block auto previous = held;
+        __block auto reset = _keyboard->resetCount();
         _handler = ^(GCExtendedGamepad *pad, GCControllerElement *) {
             auto input = weakInput;
             if (!input || input->_generation != generation || input->_selected.extendedGamepad != pad) return;
             auto state = readProfile(pad);
-            // Buttons held at refocus must be released before a new press.
+            // Pause can reset input without detaching this adapter. Mask
+            // what was held before reset, not a fresh press in this event.
+            if (reset != input->_keyboard->resetCount()) {
+                reset = input->_keyboard->resetCount();
+                held = previous;
+            }
+            previous = state.buttons;
             held &= state.buttons;
             state.buttons &= ~held;
             if (held & 0x100) state.l2 = 0;

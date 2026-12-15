@@ -1,6 +1,7 @@
 #import "Interactive.h"
 #import <AppKit/AppKit.h>
 #import "Hud.h"
+#import "macos/controller.h"
 #import "macos/metal_stream.h"
 #import <QuartzCore/QuartzCore.h>
 
@@ -63,6 +64,7 @@ int report(NSDictionary *fields, int code) {
 }
 
 @interface PS5Interactive : NSObject <NSApplicationDelegate>
+- (BOOL)probeControllerResume;
 - (int)runProbe:(BOOL)probe audio:(BOOL)audio hud:(BOOL)hud;
 @end
 
@@ -71,6 +73,7 @@ int report(NSDictionary *fields, int code) {
     dispatch_queue_t _producer;
     NSMenuItem *_pause;
     BOOL _probe, _audio, _hud;
+    BOOL _controllerResume;
     unsigned _restarts;
     NSString *_reason;
     int _code;
@@ -105,6 +108,44 @@ int report(NSDictionary *fields, int code) {
     s.stream.interruptCadence();
     _pause.title = s.paused ? @"Resume" : @"Pause";
     s.updateTitle();
+}
+
+// Before the first frame, exercise a held action across both real pause
+// transitions. The right stick changes the profile without moving the marker.
+- (BOOL)probeControllerResume {
+    auto& s = *_session;
+    auto keys = s.stream.window().keyboard();
+    auto adapter = [[PS5ControllerInput alloc] initWithKeyboard:keys];
+    auto device = GCController.controllerWithExtendedGamepad;
+    [adapter selectFrom:@[device]];
+    auto profile = device.extendedGamepad;
+    auto changed = profile.valueChangedHandler;
+    if (!changed) return NO;
+    auto press = [&](bool down) {
+        [profile.buttonA setValue:down ? 1 : 0];
+        changed(profile, profile.buttonA);
+    };
+    auto sample = [&] { return s.scene.step(uint64_t(CACurrentMediaTime() * 1e6)); };
+    press(true);
+    bool ok = sample().action;
+    [self togglePause:nil];
+    ok &= s.paused;
+    [self togglePause:nil];
+    ok &= !s.paused && !sample().action;
+    [profile.rightThumbstick setValueForXAxis:1 yAxis:0];
+    changed(profile, profile.rightThumbstick);
+    ok &= keys->sample(0).right_x == 255 && !sample().action;
+    press(false);
+    ok &= !sample().action;
+    press(true);
+    ok &= sample().action;
+    press(false);
+    ok &= !sample().action;
+    [adapter selectFrom:@[]];
+    s.scene.resetInput();
+    auto restored = sample();
+    return ok && !restored.action && restored.x == 160 && restored.y == 90 &&
+           !profile.valueChangedHandler && keys->sample(0).right_x == 128;
 }
 
 - (void)toggleHud:(NSMenuItem *)sender {
@@ -270,6 +311,10 @@ int report(NSDictionary *fields, int code) {
         _pause.title = @"Pause";
         _session->updateTitle();
         _session->hud.visible(_hud);
+        if (_probe) {
+            _controllerResume = [self probeControllerResume];
+            if (!_controllerResume) return [self finish:@"controller_resume_failed" code:1];
+        }
         __weak PS5Interactive *worker = self;
         const auto session = _session->id;
         _session->stream.pace(60, ^{
@@ -324,6 +369,7 @@ int report(NSDictionary *fields, int code) {
         @"presented": @(stats.presented), @"dropped": @(stats.dropped), @"errors": @(stats.errors),
         @"fps": @(stats.fps), @"median_ms": @(stats.median_ms), @"p95_ms": @(stats.p95_ms),
         @"p99_ms": @(stats.p99_ms), @"hud": @(_hud),
+        @"controller_resume": @(_controllerResume),
         @"moved": @(s && s->moved), @"action": @(s && s->action), @"released": @(s && s->released),
         @"audio": !_audio ? @"off" : s && s->tone && s->tone->failed() ? @"failed" : @"requested"
     };
