@@ -16,6 +16,7 @@ for launch in range(2):
     assert report["source"] == "generated" and report["executed"] is False
     assert report["reason"] == "stress_complete" and report["restarts"] == 12
     assert report["stale_rejected"] == 12 and report["released_sessions"] == 13
+    assert report["controller_resume"] is True
     assert report["input_resets"] == 13 and report["closed"] is True
     assert report["submitted"] >= report["completed"] >= report["presented"] >= 8
     assert report["audio"] == "off" and report["errors"] == 0

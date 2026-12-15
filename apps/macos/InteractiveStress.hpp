@@ -7,6 +7,7 @@ namespace {
 struct Stress {
     static constexpr unsigned cycles = 12;
     struct Retired {
+        bool tracked{};
         std::weak_ptr<GuestKeyboard> keyboard;
         std::array<std::weak_ptr<BatchRenderer>, 2> renderers;
         __weak id<MTLTexture> texture;
@@ -22,7 +23,7 @@ struct Stress {
 
     unsigned released() const {
         return std::ranges::count_if(retired, [](const Retired& r) {
-            return r.keyboard.expired() && r.renderers[0].expired() &&
+            return r.tracked && r.keyboard.expired() && r.renderers[0].expired() &&
                    r.renderers[1].expired() && !r.texture;
         });
     }

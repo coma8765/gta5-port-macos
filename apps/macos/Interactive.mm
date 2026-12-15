@@ -322,10 +322,15 @@ int report(NSDictionary *fields, int code) {
     auto keys = s.stream.window().keyboard();
     if (!s.paused) {
         auto& old = test.retired[_restarts];
+        // Unused weak references must never count as released sessions.
+        if (test.released() > _restarts) return [self finish:@"untracked_release" code:1];
+        old.tracked = true;
         old.keyboard = keys;
         old.renderers = {s.slots[0].renderer, s.slots[1].renderer};
+        if (!_controllerResume) return [self finish:@"stress_controller_resume" code:1];
         if (!test.inputs(s.stream, s.scene)) return [self finish:@"stress_input" code:1];
         [self togglePause:nil];
+        if (test.released() > _restarts) return [self finish:@"early_release" code:1];
         if (!s.paused || keys->sample(8).buttons) return [self finish:@"stress_pause" code:1];
         return;
     }
