@@ -1,6 +1,7 @@
 #import "guest_window.hpp"
 #import "guest_input.h"
 #import "metal_stream.h"
+#import "texture_copy.hpp"
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -266,14 +267,19 @@ double GuestWindow::present(const LinearFrame& frame, Clock::time_point deadline
 }
 
 // Acquiring a drawable can block. Serialize blits off the AppKit thread.
-// Keep only immutable submission data and a cancellation bit on that queue.
+// The converter and cancellation bit can outlive a window with pending work.
 // Post both result events back to the originating session on the main queue.
 namespace {
+struct PresentationWorker {
+    std::atomic<bool> stopped{};
+    TextureCopy copy;
+};
+
 void encode(CAMetalLayer *layer, id<MTLCommandQueue> queue, id<MTLTexture> source,
-            std::shared_ptr<std::atomic<bool>> stopped, std::weak_ptr<FrameQueue> frames, FrameId id_) {
-    if (stopped->load()) return;
+            PresentationWorker& worker, std::weak_ptr<FrameQueue> frames, FrameId id_) {
+    if (worker.stopped.load()) return;
     auto drawable = [layer nextDrawable];
-    if (stopped->load()) return;
+    if (worker.stopped.load()) return;
 
     void (^finish)(const char *) = ^(const char *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -284,13 +290,7 @@ void encode(CAMetalLayer *layer, id<MTLCommandQueue> queue, id<MTLTexture> sourc
     if (drawable.texture.width != source.width || drawable.texture.height != source.height)
         return finish("unexpected_drawable_size");
     auto command = [queue commandBuffer];
-    auto copy = [command blitCommandEncoder];
-    if (!copy) return finish("presentation_encoder");
-    [copy copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                sourceSize:MTLSizeMake(source.width, source.height, 1)
-                 toTexture:drawable.texture destinationSlice:0 destinationLevel:0
-         destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [copy endEncoding];
+    if (!worker.copy.encode(command, source, drawable.texture)) return finish("presentation_encoder");
     [command addCompletedHandler:^(id<MTLCommandBuffer> result) {
         finish(result.status == MTLCommandBufferStatusCompleted ? nullptr : "presentation_command");
     }];
@@ -300,7 +300,7 @@ void encode(CAMetalLayer *layer, id<MTLCommandQueue> queue, id<MTLTexture> sourc
             if (auto session = frames.lock()) session->presented(id_, seconds);
         });
     }];
-    if (stopped->load()) return;
+    if (worker.stopped.load()) return;
     [command presentDrawable:drawable];
     [command commit];
 }
@@ -313,7 +313,7 @@ struct MetalStream::State {
     };
     std::array<Slot, 2> slots{};
     std::shared_ptr<FrameQueue> frames = std::make_shared<FrameQueue>();
-    std::shared_ptr<std::atomic<bool>> stopped = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<PresentationWorker> presentation = std::make_shared<PresentationWorker>();
     dispatch_queue_t worker = dispatch_queue_create("org.ps5probes.presentation", DISPATCH_QUEUE_SERIAL);
 };
 
@@ -344,10 +344,7 @@ bool MetalStream::submit(FrameId key, id<MTLTexture> texture) {
     auto& host = *window_.impl_;
     if (!state_->frames || host.delegate.closed) return false;
     const auto extent = host.layer.drawableSize;
-    if (!texture || texture.device != device() || texture.textureType != MTLTextureType2D ||
-        texture.width != extent.width || texture.height != extent.height ||
-        texture.pixelFormat != MTLPixelFormatBGRA8Unorm || texture.framebufferOnly ||
-        texture.storageMode == MTLStorageModeMemoryless)
+    if (!presentation_source(device(), texture, extent.width, extent.height))
         throw std::runtime_error("unsupported_presentation_texture");
     for (auto& slot : state_->slots) {
         if (slot.texture) continue;
@@ -384,11 +381,11 @@ bool MetalStream::pump() {
             auto texture = slot.texture;
             auto layer = host.layer;
             auto queue = host.queue;
-            auto stopped = state_->stopped;
+            auto presentation = state_->presentation;
             std::weak_ptr<FrameQueue> frames = state_->frames;
             dispatch_async(state_->worker, ^{
                 @autoreleasepool {
-                    encode(layer, queue, texture, stopped, frames, *ready);
+                    encode(layer, queue, texture, *presentation, frames, *ready);
                 }
             });
             break;
@@ -443,7 +440,7 @@ void MetalStream::interruptCadence() {
 void MetalStream::stop() {
     require_main();
     if (!state_->frames) return;
-    state_->stopped->store(true);
+    state_->presentation->stopped.store(true);
     state_->frames.reset();
     state_->slots = {};
     window_.keyboard()->reset();

@@ -20,7 +20,8 @@ public:
     id<MTLDevice> device() const;
     uint64_t session() const;
 
-    // Same-device BGRA8Unorm, fixed size. The renderer owns the texture
+    // Same-device fixed-size BGRA8Unorm or shader-readable RGBA8Unorm.
+    // RGBA uses Metal Performance Shaders. The renderer owns the texture
     // contents through complete(), then keeps them immutable until retire().
     // On stop abandon outstanding textures, never recycle their storage.
     bool submit(FrameId, id<MTLTexture>);
