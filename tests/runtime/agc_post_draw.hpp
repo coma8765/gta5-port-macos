@@ -152,7 +152,76 @@ inline void test_sampled_interpolants() {
     indirect::verify_list(*engine, cursor - 20, indirect::sh, top - 8192, 6);
 }
 
+inline void test_static_interpolants() {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    using Layout = InterpolantPage::Layout;
+    constexpr uint64_t base = 0x400000, top = base + 4 * 1024 * 1024, dcb = 0x180000;
+    constexpr auto page = top - 0x8400, shader = top - 8192 + 144 * 8;
+    constexpr auto packet = base + 0x1000, cursor = packet + 40;
+    auto engine = cpu::unicorn();
+    engine->map(dcb, 16384, 6);
+    engine->map(base, top - base, 6);
+    engine->protect_data(base, top - base, 6);
+    auto put = [&](uint64_t at, const auto& value) {
+        engine->write(at, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    put(dcb, std::array<uint64_t, 7>{base, top, cursor, page, 0, 0, 0});
+    put(packet, indirect::Packet{indirect::sh, uint32_t(shader), 0, 0x80000000, 6});
+    put(packet + 20, indirect::Packet{indirect::cx, uint32_t(page), 0, 0x80000000, 32});
+    RegisterList cx{packet + 20, page, 32, 0, 512};
+    RegisterList sh{packet, shader, 6, 0, 368};
+    InterpolantPage saved{};
+    auto publish = [&](const auto& list) {
+        return saved.publish(*engine, cx, cursor, page, Layout::after_static, &list);
+    };
+    if (saved.publish(*engine, cx, cursor, page, Layout::after_static))
+        throw std::runtime_error("static mapping missing shader");
+    for (auto field : {&RegisterList::packet, &RegisterList::table, &RegisterList::pending,
+                       &RegisterList::capacity, &RegisterList::count}) {
+        auto changed = sh;
+        ++(changed.*field);
+        if (publish(changed)) throw std::runtime_error("changed static shader extent");
+    }
+    auto shifted = sh;
+    ++shifted.capacity;
+    shifted.table -= 8;
+    put(packet, indirect::Packet{indirect::sh, uint32_t(shifted.table), 0, 0x80000000, 6});
+    if (publish(shifted)) throw std::runtime_error("substituted static SH range");
+    put(packet, indirect::Packet{indirect::sh, uint32_t(shader), 0, 0x80000000, 6});
+    if (!publish(sh)) throw std::runtime_error("static interpolants rejected");
+    auto matches = [&](uint64_t at, bool reserved) {
+        return saved.matches(*engine, cx, dcb, base, at, reserved, &sh);
+    };
+    if (!matches(cursor, false) || matches(cursor, true))
+        throw std::runtime_error("static mapping cursor rejected");
+    for (auto address : {page, page + 255, shader, shader + 47}) {
+        put(address, uint8_t{1});
+        if (matches(cursor, false)) throw std::runtime_error("changed static mapping accepted");
+        put(address, uint8_t{0});
+    }
+    const auto end = cursor + (InterpolantPage::extent(Layout::after_static).payload_words + 2) * 4;
+    put(shader - 1, uint8_t{1});
+    put(shader + 48, uint8_t{1});
+    put(page + 256, uint8_t{1});
+    if (!matches(cursor, false)) throw std::runtime_error("static snapshot exceeded active extent");
+    PixelCursor writer{cursor, page};
+    const cpu::Registers args{.rdi = dcb, .rsi = 12, .rcx = 20};
+    if (writer.reserve(*engine, args, base, 20) != cursor || writer.end != end)
+        throw std::runtime_error("wrong static reservation size");
+    for (auto address : {page + 255, shader + 47}) {
+        put(address, uint8_t{1});
+        if (matches(end, true)) throw std::runtime_error("changed static lookup accepted");
+        put(address, uint8_t{0});
+    }
+    if (!matches(end, true) || matches(end, false) || matches(end - 4, true))
+        throw std::runtime_error("static writer cursor mismatch");
+    put(dcb + 24, page + 512);
+    if (matches(end, true)) throw std::runtime_error("changed static allocation accepted");
+}
+
 inline void test_post_clear_interpolants() {
+    test_static_interpolants();
     using namespace ps5;
     using namespace ps5::runtime;
     using Layout = InterpolantPage::Layout;
