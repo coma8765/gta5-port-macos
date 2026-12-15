@@ -1,4 +1,5 @@
 #include "gpu/shader/primitive.hpp"
+#include "gpu/shader/fragment_resource.hpp"
 
 #include <fstream>
 #include <iostream>
@@ -80,6 +81,94 @@ void valid() {
     check(uv.find("return {position, uv}") != std::string::npos);
 }
 
+void registered() {
+    constexpr Address base = 0x123400010000, entry = base + 256;
+    constexpr Address header = 0x222200010000, table = 0x8000;
+    constexpr Word flags = 0x42000100;
+    auto put = [](Resource& resource, std::size_t pos, Address value, unsigned bytes = 4) {
+        for (unsigned i = 0; i < bytes; ++i) resource.bytes.at(pos+i) = uint8_t(value >> (8*i));
+    };
+    auto bind = [&](Resource& r, std::size_t pos, Address pc) {
+        put(r, pos, 0xc8);
+        put(r, pos+4, pc >> 8);
+        put(r, pos+8, 0xc9);
+        put(r, pos+12, flags | (pc >> 40));
+    };
+    auto registration = [&](Address address) {
+        Resource r{address, std::vector<uint8_t>(376)};
+        put(r, 0, 0x34333231);
+        put(r, 4, 0x18);
+        put(r, 8, address + 96, 8);
+        put(r, 16, base, 8);
+        put(r, 32, address + 152, 8);
+        put(r, 64, 376);
+        put(r, 68, 800);
+        r.bytes[90] = r.bytes[92] = 2;
+        bind(r, 152, entry);
+        return r;
+    };
+    Resource code{base, std::vector<uint8_t>(800, 0xfd)};
+    for (std::size_t i = 0; i < shader.size(); ++i) put(code, 256 + 4*i, shader[i]);
+    Resource sh{table, std::vector<uint8_t>(16)};
+    bind(sh, 0, entry);
+    SubmissionCapture capture{Origin::generated, 1, 1, 0x4000,
+        {0x10000, {0xc0001200, 9, 0xc004105c, 1, 0, 1, 0, 0,
+                   0xc0036300, Word(table), 0, 0x80000000, 2,
+                   0xc0012d00, 6, 2, 0xc0012d00, 24, 2}},
+        {}, {}, {sh, registration(header), code}};
+    auto frame = [](const auto& c) {
+        std::vector<Snapshot> memory;
+        for (const auto& r : c.resources) memory.push_back({r.address, r.bytes});
+        return CommandReducer{}.reduce_frame({c.commands.words, memory}, c.commands.address);
+    };
+    const auto saved = decode_submission(encode_submission(capture));
+    const auto events = frame(saved).events;
+    check(events.size() == 2);
+    for (const auto& event : events) {
+        const auto result = resolve_primitive_vertex(saved, std::get<CommandEvent>(event));
+        check(result.address == entry && std::ranges::equal(result.words, shader));
+    }
+
+    auto reject = [&](std::string_view reason, auto modify) {
+        auto c = saved;
+        modify(c);
+        auto draw = std::get<CommandEvent>(frame(c).events.at(0));
+        try {
+            resolve_primitive_vertex(c, draw);
+        } catch (const Error& e) {
+            if (e.reason != reason) throw;
+            if (reason == "missing_primitive_end") {
+                check(e.stage && std::string_view(e.stage) == "vertex");
+                check(e.offset == 112 && e.word_address == entry + 448);
+            }
+            return;
+        }
+        throw std::runtime_error("invalid primitive registration accepted");
+    };
+    reject("unexpected_shader_fields", [](auto& c){ c.vertex = {0x7000, {1}}; });
+    reject("missing_register", [&](auto& c){ put(c.resources[0], 8, 0xca); });
+    reject("missing_primitive_header", [](auto& c){ c.resources[0].bytes[15] ^= 1; });
+    reject("missing_primitive_header", [](auto& c){ c.resources[1].bytes[90] = 1; });
+    reject("missing_primitive_header", [&](auto& c){ put(c.resources[1], 160, 9); });
+    reject("missing_primitive_header", [&](auto& c){
+        c.resources[1].bytes.resize(368);
+        put(c.resources[1], 64, 368);
+    });
+    reject("missing_primitive_header", [&](auto& c){
+        c.resources[2].bytes.resize(784);
+        put(c.resources[1], 68, 784);
+    });
+    reject("ambiguous_primitive_header", [&](auto& c){
+        c.resources.push_back(registration(header + 4096));
+    });
+    reject("invalid_primitive_code", [](auto& c){ c.resources[2].bytes.pop_back(); });
+    reject("invalid_primitive_code", [&](auto& c){
+        bind(c.resources[0], 0, base + 512);
+        bind(c.resources[1], 152, base + 512);
+    });
+    reject("missing_primitive_end", [&](auto& c){ put(c.resources[2], 256 + 4*112, 0); });
+}
+
 void invalid() {
     for (unsigned i = 0; i < shader.size(); ++i) rejects(std::span(shader).first(i), i);
     std::vector<Word> extra(shader.begin(), shader.end());
@@ -137,6 +226,7 @@ int main(int argc, char** argv) try {
     }
     valid();
     invalid();
+    registered();
 } catch (const Error& e) {
     std::cerr << e.reason << " at word " << e.offset << '\n';
     return 1;

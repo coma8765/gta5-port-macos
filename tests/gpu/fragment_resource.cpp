@@ -236,6 +236,71 @@ void masked_bindings() {
     mismatch(resolve_interpolated_fragment, 1, entry, 0);
 }
 
+void bound_fragments() {
+    // tests/gpu/modulation.s, placed at zero in the same allocation as
+    // the masked entry at +256. Each draw must retain its own active pair.
+    const std::vector<Word> modulated{
+    0xbfa00002, 0xbefc0314, 0xf4240608, 0xfa000000, 0xf4201a86,
+    0xfa000570, 0xbe9a047e, 0xbefe0a7e, 0xc8200100, 0xbf8cc07f,
+    0x101430f9, 0x868606f4, 0xc8240000, 0xd541000b, 0x03cc30f4,
+    0xc8210101, 0x7e14550a, 0xc8250001, 0xd541000c, 0x01aa1019,
+    0x101a1509, 0x06161709, 0x101818f8, 0x201a1a80, 0xd541800a,
+    0x23ca170a, 0x7e166b0c, 0x1e1a1b0a, 0x10141618, 0x3e12150d,
+    0xf0800f0a, 0x00400409, 0x00000008, 0xbf8c3f70, 0x5e100b04,
+    0x5e120f06, 0xbefe041a, 0xf8001c0f, 0x00000908, 0xbf810000,
+};
+    auto c = masked_fixture();
+    auto& code = c.resources[2];
+    for (std::size_t i = 0; i < modulated.size(); ++i) put(code, i * 4, modulated[i]);
+    auto registration = relocated(header + 0x1000, allocation);
+    put(registration, 68, code.bytes.size());
+    c.resources.push_back(registration);
+    Resource change{table + 16, std::vector<uint8_t>(16)};
+    pair(change, 0, allocation);
+    c.resources.push_back(change);
+    auto& words = c.commands.words;
+    words.insert(words.end(), {0xc0036300, Word(table+16), Word(table >> 32), 0x80000000, 2,
+                               0xc0012d00, 6, 2});
+    std::vector<Snapshot> resources;
+    for (const auto& r : c.resources) resources.push_back({r.address, r.bytes});
+    const auto draws = CommandReducer{}.reduce_ordered({words, resources}, c.commands.address);
+    const auto& first = std::get<CommandEvent>(draws.at(0));
+    const auto& second = std::get<CommandEvent>(draws.at(1));
+    check(resolve_bound_modulation(c, second) == WordBuffer{allocation, modulated});
+    check(resolve_bound_masked(c, first) == WordBuffer{entry, masked});
+    auto fail = [&](const CommandEvent& event, std::string_view reason,
+                    decltype(&resolve_bound_masked) resolve = resolve_bound_modulation) {
+        try {
+            resolve(c, event);
+        } catch (const Error& e) {
+            if (e.reason != reason) throw;
+            return;
+        }
+        throw std::runtime_error("invalid bound fragment accepted");
+    };
+    fail(first, "invalid_modulation_load");
+    auto bad = second;
+    // The draw packet alone is insufficient. The first draw's SH pair
+    // references a valid masked entry even at the second draw's offset.
+    bad.state = first.state;
+    fail(bad, "unsupported_draw", resolve_bound_masked);
+    fail(bad, "unsupported_draw");
+    bad = second;
+    bad.offset = first.offset;
+    bad.count = first.count;
+    fail(bad, "unsupported_draw");
+    fail({second.kind, second.offset, second.count, second.state}, "unsupported_draw");
+    bad = second;
+    bad.count = 24;
+    fail(bad, "unsupported_draw");
+    bad = second;
+    bad.kind = CommandKind::dispatch;
+    fail(bad, "unsupported_draw");
+    bad = second;
+    bad.offset = SIZE_MAX;
+    fail(bad, "unsupported_draw");
+}
+
 void masked_resources() {
     auto fail = [](std::string_view reason, auto modify) {
         auto c = masked_fixture();
@@ -324,6 +389,7 @@ int main() try {
     resets();
     user_sections();
     masked_bindings();
+    bound_fragments();
     masked_resources();
 } catch (const Error& e) {
     std::cerr << e.reason << " at word " << e.offset << '\n';

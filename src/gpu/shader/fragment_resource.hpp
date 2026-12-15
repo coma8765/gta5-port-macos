@@ -2,6 +2,7 @@
 #include "gpu/shader/interpolation.hpp"
 #include "gpu/shader/masked.hpp"
 #include "gpu/shader/modulation.hpp"
+#include "gpu/shader/primitive.hpp"
 #include "gpu/submission.hpp"
 
 #include <bitset>
@@ -71,16 +72,18 @@ inline Address read(const Resource& r, std::size_t pos, unsigned bytes) {
 
 // Mirror services::Shader without linking a CPU engine. The stage fixes
 // both the registration profile and the consecutive LO/HI register pair.
-enum class Stage : uint8_t { compute = 0, pixel = 1 };
+enum class Stage : uint8_t { compute = 0, pixel = 1, primitive = 2 };
 
 inline std::optional<Allocation> match(const Resource& r, const Binding& program,
                                        Stage stage = Stage::pixel) {
     constexpr Address limit = Address{1} << 48;
     const auto size = r.bytes.size();
-    const bool compute = stage == Stage::compute;
-    const bool embedded = compute ? (size == 304 || size == 328) : size == 344;
-    if (!embedded && (compute || size < 360 || size > 392 || size % 8)) return {};
-    const Word lo = compute ? 0x20c : 8;
+    const bool embedded = (stage == Stage::compute && (size == 304 || size == 328)) ||
+                          (stage == Stage::pixel && size == 344);
+    const bool pixel = stage == Stage::pixel && size >= 360 && size <= 392 && size % 8 == 0;
+    const bool primitive = stage == Stage::primitive && size == 376;
+    if (!embedded && !pixel && !primitive) return {};
+    const Word lo = stage == Stage::compute ? 0x20c : primitive ? 0xc8 : 8;
     auto word = [&](std::size_t pos) { return Word(read(r, pos, 4)); };
     const auto code = read(r, 16, 8);
     const auto length = word(68);
@@ -88,6 +91,7 @@ inline std::optional<Allocation> match(const Resource& r, const Binding& program
         word(0) != 0x34333231 || word(4) != 0x18 || word(64) != size || r.bytes[90] != uint8_t(stage) ||
         !code || code % 256 || !length || length % 16 || code > limit - length)
         return {};
+    if (primitive && length != 800) return {};
     if (embedded) {
         if (length < 160 || length > 1232) return {};
     } else if (length > 65536 || (r.address & 0xffff) + size > 65536 ||
@@ -139,24 +143,30 @@ inline std::optional<Allocation> match(const Resource& r, const Binding& program
     return Allocation{code, length};
 }
 
-enum class Profile { interpolated, masked, modulated };
+enum class Profile { interpolated, masked, modulated, primitive };
 
-// The profile determines both the extent and decoder. The masked program
-// has two exits, so stopping at the first S_ENDPGM would lose a branch.
-inline WordBuffer resolve(const SubmissionCapture& capture, std::size_t draw_index, Profile profile) {
+inline void validate_capture(const SubmissionCapture& capture) {
     validate_submission(capture);
     if (!capture.vertex.words.empty() || !capture.fragment.words.empty())
         throw Error{"unexpected_shader_fields", 0};
-    const auto program = binding(capture, draw_index);
+}
+
+// The profile determines both the extent and decoder. The masked program
+// has two exits, so stopping at the first S_ENDPGM would lose a branch.
+inline WordBuffer extract_program(const SubmissionCapture& capture, Binding program, Profile profile) {
+    const bool vertex = profile == Profile::primitive;
+    const auto stage = vertex ? Stage::primitive : Stage::pixel;
     const auto entry = program.entry();
     std::optional<Allocation> allocation;
     for (const auto& resource : capture.resources) {
-        auto candidate = match(resource, program);
+        auto candidate = match(resource, program, stage);
         if (!candidate) continue;
-        if (allocation) throw Error{"ambiguous_fragment_header", program.offset, entry};
+        if (allocation)
+            throw Error{vertex ? "ambiguous_primitive_header" : "ambiguous_fragment_header", program.offset, entry};
         allocation = candidate;
     }
-    if (!allocation) throw Error{"missing_fragment_header", program.offset, entry};
+    if (!allocation)
+        throw Error{vertex ? "missing_primitive_header" : "missing_fragment_header", program.offset, entry};
 
     const auto [base, size] = *allocation;
     const auto it = std::ranges::find(capture.resources, base, &Resource::address);
@@ -164,14 +174,15 @@ inline WordBuffer resolve(const SubmissionCapture& capture, std::size_t draw_ind
         const std::size_t bytes = words * sizeof(Word);
         if (it == capture.resources.end() || it->bytes.size() != size ||
             entry < base || size < bytes || entry - base > size - bytes)
-            throw Error{"invalid_fragment_code", program.offset, base, size, "resource"};
+            throw Error{vertex ? "invalid_primitive_code" : "invalid_fragment_code",
+                        program.offset, base, size, "resource"};
         WordBuffer result{entry, std::vector<Word>(words)};
         for (std::size_t i = 0; i < words; ++i)
             result.words[i] = Word(read(*it, entry - base + i * sizeof(Word), sizeof(Word)));
         try {
             decode(result.words);
         } catch (Error& e) {
-            e.locate(0, 0, entry);
+            e.locate(0, vertex ? entry : 0, vertex ? 0 : entry);
             throw;
         }
         return result;
@@ -180,8 +191,29 @@ inline WordBuffer resolve(const SubmissionCapture& capture, std::size_t draw_ind
     case Profile::interpolated: return extract(29, decode_interpolation);
     case Profile::masked: return extract(masked_words, decode_masked);
     case Profile::modulated: return extract(modulation_words, decode_modulation);
+    case Profile::primitive: return extract(primitive_words, decode_primitive);
     }
     throw Error{"unsupported_fragment_profile", program.offset, entry};
+}
+
+inline WordBuffer resolve(const SubmissionCapture& capture, std::size_t draw_index, Profile profile) {
+    validate_capture(capture);
+    if (profile == Profile::primitive) throw Error{"unsupported_fragment_profile", 0};
+    return extract_program(capture, binding(capture, draw_index), profile);
+}
+
+// The caller supplies the event from reduction of this same capture. Its
+// immutable register file includes previous draws' writes and frame reset.
+// Check the draw boundary and use its active pair without rescanning PM4.
+inline WordBuffer bound(const SubmissionCapture& capture, const CommandEvent& draw, Profile profile) {
+    validate_capture(capture);
+    const auto& words = capture.commands.words;
+    const auto at = draw.offset;
+    if (!draw.is_reduced_draw() || at > words.size() || words.size() - at < 3 ||
+        words[at] != 0xc0012d00 || words[at+1] != draw.count || words[at+2] != 2)
+        throw Error{"unsupported_draw", at};
+    const Word low = profile == Profile::primitive ? 0x2cc8 : 0x2c08;
+    return extract_program(capture, {draw.require(low), draw.require(low+1), at}, profile);
 }
 }
 
@@ -197,5 +229,20 @@ inline WordBuffer resolve_masked_fragment(const SubmissionCapture& capture, std:
 
 inline WordBuffer resolve_modulated_fragment(const SubmissionCapture& capture, std::size_t draw_index) {
     return fragment_resource::resolve(capture, draw_index, fragment_resource::Profile::modulated);
+}
+
+// For all three event resolvers, pass a draw reduced from this same
+// unchanged capture. The event checks detect substitutions within the
+// draw but do not establish the identity of a different submission.
+inline WordBuffer resolve_primitive_vertex(const SubmissionCapture& capture, const CommandEvent& draw) {
+    return fragment_resource::bound(capture, draw, fragment_resource::Profile::primitive);
+}
+
+inline WordBuffer resolve_bound_masked(const SubmissionCapture& capture, const CommandEvent& draw) {
+    return fragment_resource::bound(capture, draw, fragment_resource::Profile::masked);
+}
+
+inline WordBuffer resolve_bound_modulation(const SubmissionCapture& capture, const CommandEvent& draw) {
+    return fragment_resource::bound(capture, draw, fragment_resource::Profile::modulated);
 }
 }
