@@ -1343,6 +1343,17 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
              !clear_config.accepts(call, main.nested_prim.front().rsp, config.pending))) return event;
         if (interpolants.end && call.service != (direct_packet ? Service::payload : Service::pixel_direct))
             return event;
+        // Only the surface and its synchronization are authorized here.
+        // A later state bind cannot reuse the default nested context.
+        if (restarting == &main.after_inputs) {
+            const bool syncing = restarted_target.published.has_value();
+            if (nested_target != &main.after_static || pixel_cursor.table != static_sync.tail ||
+                !static_sync.accepts_restart(pixel_cursor.end, restart_end, context, shader_list, config, syncing) ||
+                !surface_cursor.matches(engine, command_buffer, command_base, restart_end, static_sync.tail) ||
+                !nested_restart_owner(*nested_target, *restarting, command_buffer, main.topology_bias, main.samplers,
+                                      main.inputs_selector, [&](uint64_t a) { return stack_word(engine, a); }, syncing))
+                return event;
+        }
         if (restarting == &main.after_static && nested_target != restarting) {
             // Only the 34 remaining pairs on the current CX page are
             // available after the 210-pair draw. SH and UC stay frozen.
@@ -2308,7 +2319,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 if (restarted_target.published) {
                     nested_target = restarting;
-                    if (restarting == &main.after_static) pixel_cursor.end = sync_end;
+                    if (restarting == &main.after_static || restarting == &main.after_inputs)
+                        pixel_cursor.end = sync_end;
                     restart_end = sync_end;
                     restarted_target.end = sync_end;
                 }

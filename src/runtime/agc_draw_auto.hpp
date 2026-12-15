@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime/agc_queue.hpp"
 #include "runtime/agc_update_guards.hpp"
+#include "runtime/agc_sampler_profile.hpp"
 #include "gpu/commands.hpp"
 
 namespace ps5::runtime {
@@ -72,6 +73,25 @@ struct StaticDrawSync {
         return true;
     }
 
+    // The next CX packet owns only the unused suffix. The old draw is
+    // checked by retained() throughout the restart, copy, add and sync.
+    bool accepts_restart(uint64_t cursor, uint64_t end, const RegisterList& cx,
+                         const RegisterList& sh, const RegisterList& uc, bool syncing) const {
+        auto closed = [](const RegisterList& list, const RegisterList& saved) {
+            return list.drawn && !list.pending && list.packet == saved.packet && list.table == saved.table &&
+                   list.count == saved.count && list.capacity == saved.capacity;
+        };
+        const auto& prior = published_cx;
+        constexpr auto pairs = sizeof(SurfaceUpload::Pairs) / 8;
+        if (!draw_end || cursor < draw_end || cursor > end || end > tail || prior.capacity > 512 ||
+            prior.count > prior.capacity || prior.capacity - prior.count < pairs ||
+            !closed(sh, published_sh) || !closed(uc, published_uc)) return false;
+        if (cx.drawn) return !syncing && cursor == end && closed(cx, prior);
+        return cx.packet == cursor && end - cursor == sizeof(indirect::Packet) &&
+               cx.table == prior.table + context.bytes.size() && cx.capacity == prior.capacity - prior.count &&
+               (syncing ? cx.count == pairs && !cx.pending : !cx.count && (!cx.pending || cx.pending == pairs));
+    }
+
     // Freeze the active ranges while the checked draw is still paused.
     // Headers alone cannot detect edits to a value between two callbacks.
     bool pin(cpu::Engine& engine, uint64_t base, const RegisterList& cx,
@@ -107,6 +127,25 @@ struct StaticDrawSync {
                memory.read(tail + 512 + 4096, current) == cpu::CopyResult::ok && current == views;
     }
 };
+
+// The inner surface helper returns before synchronization. The target
+// and its caller still own the outer frames through global acquire.
+inline bool nested_restart_owner(const NestedSurface& prior, const NestedSurface& next,
+                                 uint64_t dcb, uint64_t bias, const SamplerProfile& profile, uint32_t selector,
+                                 auto word, bool syncing) {
+    const auto sp = next.sp, storage = next.storage;
+    if (!sp || sp > UINT64_MAX - 0x218 || prior.sp != sp || !bias || bias > UINT64_MAX - UINT32_MAX ||
+        !profile.outer_return || !profile.queue || dcb != bias + profile.queue ||
+        !storage || storage > UINT64_MAX - profile.target_slot - 7 || prior.storage != storage ||
+        !prior.target || !next.target || !next.resume || next.resume != prior.resume || !next.parent_resume ||
+        word(storage + profile.target_slot) != prior.target || word(sp + 0x108) >> 32 != selector ||
+        word(sp + 0x178) != storage || word(sp + 0x180) != storage ||
+        word(sp + 0x198) != sp + 0x218 || word(sp + 0x1a0) != bias + profile.outer_return) return false;
+    if (!syncing) return valid_surface_frame(sp, dcb, 0, next, word);
+    return word(sp + 0xf8) == sp + 0x128 && word(sp + 0x100) == next.resume &&
+           word(sp + 0x110) == next.target && word(sp + 0x118) == storage &&
+           word(sp + 0x128) == sp + 0x198 && word(sp + 0x130) == next.parent_resume;
+}
 
 enum class DrawSource { initial, streamed, following, outer };
 
