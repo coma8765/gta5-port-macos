@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_pair.hpp"
+#include "runtime/agc_compute_guard.hpp"
 
 #include <map>
 
@@ -96,12 +97,12 @@ inline void check_post_draw_list(uint32_t header) {
 inline void test_surface_relocation() {
     using namespace ps5;
     using namespace ps5::runtime;
-    constexpr uint64_t base = 0x120000, top = base + 32768;
+    constexpr uint64_t base = 0x120000, top = base + 4 * 1024 * 1024;
     constexpr uint64_t packet = base + 64, old = top - 48;
     constexpr uint64_t down = top - 3 * 4096 - 3 * 512 - 4096;
     auto engine = cpu::unicorn();
-    engine->map(base, 32768, 6);
-    engine->protect_data(base, 32768, 6);
+    engine->map(base, top - base, 6);
+    engine->protect_data(base, top - base, 6);
     auto put = [&](uint64_t at, const auto& value) {
         engine->write(at, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
     };
@@ -162,6 +163,29 @@ inline void test_surface_relocation() {
         throw std::runtime_error("surface table not relocated");
     indirect::verify_list(*engine, packet, indirect::cx, down, 0);
     reject(list, args);
+
+    constexpr uint64_t dcb = 0x100000, up = packet + sizeof(indirect::Packet);
+    engine->map(dcb, 16384, 6);
+    put(dcb, std::array<uint64_t, 4>{base, top, up, down});
+    for (bool add : {false, true}) {
+        list.pending = add ? 16 : 0;
+        auto upload = [&] {
+            if (!valid_command_buffer(*engine, dcb, base, up, false, list.table)) return false;
+            if (add) indirect::add(*engine, {.rdi = packet, .rsi = 16}, indirect::cx);
+            else put(down, uint64_t{17});
+            return true;
+        };
+        put(dcb + 24, down + 4096);
+        if (upload()) throw std::runtime_error("abandoned surface allocation accepted");
+        indirect::verify_list(*engine, packet, indirect::cx, down, 0);
+        put(dcb + 24, down);
+        put(dcb + 16, up + 4);
+        if (upload()) throw std::runtime_error("moved surface cursor accepted");
+        indirect::verify_list(*engine, packet, indirect::cx, down, 0);
+        put(dcb + 16, up);
+        if (!upload()) throw std::runtime_error("stable surface allocation rejected");
+    }
+    indirect::verify_list(*engine, packet, indirect::cx, down, 16);
 }
 
 inline void test_surface_split() {
