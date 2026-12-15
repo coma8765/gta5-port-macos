@@ -2,10 +2,12 @@
 #include "batch_renderer.hpp"
 #include "gpu/primitive_views.hpp"
 #include "gpu/shader/fragment_resource.hpp"
-#include "gpu/tiled.hpp"
+#include "gpu/surface_history.hpp"
 
-// Self-contained PS5S subset. Only the initial fill dispatches and the
-// following automatic triangle draws are executable. Never publish scratch
+#include <string_view>
+
+// Self-contained PS5S subset of ordered fills and automatic triangle
+// draws with tracked attachment loads and samples. Never publish scratch
 // labels, update guest memory or treat the final target as a display flip.
 class ObservedBatch {
     using Address = ps5::gpu::Address;
@@ -21,6 +23,7 @@ class ObservedBatch {
     std::vector<Storage> storage;
     std::vector<BatchImage> images;
     std::vector<BatchDraw> draws;
+    std::vector<ps5::gpu::SurfaceDependencies> versions;
 
     template<std::size_t N>
     static auto registers(const Event& draw, Word start) {
@@ -29,31 +32,15 @@ class ObservedBatch {
         return words;
     }
 
-    Address bind(ps5::gpu::TiledSurface surface, size_t offset) {
-        using namespace ps5::gpu;
-        for (const auto& image : images) {
-            if (image.id != surface.address) continue;
-            if (image.width != surface.width || image.height != surface.height)
-                throw Error{"incompatible_surface_view", offset, surface.address};
-            return image.id; // Preserve all intervening native draws.
+    // SurfaceHistory has already verified coverage and geometry at the
+    // point of use. A future dispatch is never proof of initialization.
+    Address bind(std::optional<ps5::gpu::TiledSurface> surface) {
+        if (surface) {
+            if (std::ranges::find(images, surface->address, &BatchImage::id) == images.end())
+                images.push_back({surface->address, surface->width, surface->height,
+                                  4 * surface->width, {}, surface->address});
+            return surface->address;
         }
-        for (size_t i = 0; i < fills.destinations(); ++i) {
-            const auto extent = fills.extent(i);
-            if (extent.address != surface.address) continue;
-            surface.check_clear(extent, fills.expected(i));
-            images.push_back({surface.address, surface.width, surface.height,
-                              4 * surface.width, {}, surface.address});
-            return surface.address;
-        }
-        throw Error{"missing_tiled_clear", offset, surface.address, surface.size, "resource"};
-    }
-
-    Address sample(const Event& cmd) {
-        using namespace ps5::gpu;
-        const auto image = registers<8>(cmd, 0x2c0c);
-        const auto sampler = registers<4>(cmd, 0x2c14);
-        if (!unbound_image(image, sampler))
-            return bind(tiled_image(image, sampler), cmd.offset);
         // A one-texel constant implements the ISA's unbound result for
         // every coordinate. Its ID lies outside the 48-bit guest range.
         constexpr Address unbound = Address{1} << 48;
@@ -72,7 +59,8 @@ class ObservedBatch {
                 std::bit_cast<float>(phase[0])};
     }
 
-    void append(const ps5::gpu::SubmissionCapture& capture, const Event& cmd, Memory memory) {
+    void append(const ps5::gpu::SubmissionCapture& capture, const Event& cmd, Memory memory,
+                ps5::gpu::SurfaceHistory& history) {
         using namespace ps5::gpu;
         if (draws.size() >= 128) throw Error{"batch_draw_limit", cmd.offset};
         // The only cached attachment writes all four channels of MRT0.
@@ -80,8 +68,11 @@ class ObservedBatch {
         if (cmd.require(0xa08e) != 15 || cmd.require(0xa08f) != 15)
             throw Error{"unsupported_color_mask", cmd.offset};
         const auto target = tiled_target(cmd);
-        const auto source = sample(cmd);
-        if (target.address == source) throw Error{"surface_feedback", cmd.offset};
+        std::array<std::optional<TiledSurface>,3> sampled{};
+        const auto image = registers<8>(cmd, 0x2c0c);
+        const auto sampler = registers<4>(cmd, 0x2c14);
+        if (!unbound_image(image, sampler)) sampled[0] = tiled_image(image, sampler);
+        versions.push_back(history.draw(sampled, target, cmd.offset));
         const auto raster = resolve_raster(cmd, target.width, target.height);
         const PrimitiveViews inputs(cmd, memory);
         const auto view = inputs.checked_vertices();
@@ -107,37 +98,99 @@ class ObservedBatch {
             owned.fragment = resolve_bound_masked(capture, cmd);
         } else throw Error{"unsupported_interpolators", cmd.offset};
 
-        draws.push_back({source, bind(target, cmd.offset),
+        draws.push_back({bind(sampled[0]), bind(target),
                          owned.vertex.words, owned.fragment.words, owned.packed, raster,
                          route, inputs.viewport(), inputs.dimensions(), modulation});
     }
 
+    static bool touches(const ps5::gpu::SurfaceDependencies& previous, Address address) {
+        if (previous.after.address == address) return true;
+        return std::ranges::any_of(previous.sampled, [&](const auto& read) {
+            return read && read->address == address;
+        });
+    }
+
+    static void identify(ps5::gpu::Error& e, const ps5::gpu::WordBuffer& commands,
+                         size_t packet, size_t prior_draws) {
+        e.draw_index = prior_draws;
+        // Decoders report word offsets inside a shader, with the operation
+        // and relocated PC. Keep those more precise diagnostics intact.
+        const std::string_view stage = e.stage ? e.stage : "";
+        if (stage == "vertex" || stage == "fragment" || stage == "compute") return;
+        e.offset = packet;
+        if (!e.stage) e.at_word("packet", commands.words);
+        e.word_address = commands.address + packet * sizeof(Word);
+    }
+
+    static FillBatch ordered_fills(const ps5::gpu::SubmissionCapture& capture) try {
+        return FillBatch(capture, FillScope::all);
+    } catch (ps5::gpu::Error& e) {
+        // Fill registration and alias checks run before this adapter walks
+        // the frame. Recover the boundary for packet errors on this path.
+        using namespace ps5::gpu;
+        if (e.offset && (!e.stage || std::string_view(e.stage) == "packet")) {
+            std::vector<Snapshot> memory;
+            for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
+            try {
+                size_t prior = 0;
+                for (const auto& p : inspect({capture.commands.words, memory})) {
+                    if (p.offset == e.offset) {
+                        identify(e, capture.commands, p.offset, prior);
+                        break;
+                    }
+                    if (p.opcode == 0x2d) ++prior;
+                }
+            } catch (const Error&) {
+                // A malformed packet stream may not have a draw ordinal.
+            }
+        }
+        throw;
+    }
+
 public:
-    explicit ObservedBatch(const ps5::gpu::SubmissionCapture& capture) : fills(capture) {
+    explicit ObservedBatch(const ps5::gpu::SubmissionCapture& capture) : fills(ordered_fills(capture)) {
         using namespace ps5::gpu;
         std::vector<Snapshot> memory;
         for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
-        // Resolve entries only from unmodified events of this same capture.
         const auto frame = CommandReducer{}.reduce_frame({capture.commands.words,memory},
                                                          capture.commands.address);
-        // The reducer validates self-contained scratch writes, waits and
-        // acquires. No external observer can see those labels. Implement
-        // the required producer/consumer order with tracked Metal resources.
-        bool acquired = false;
+        SurfaceHistory history;
+        size_t next = 0;
+        bool acquired = false, released = true;
         for (const auto& event : frame.events) {
             if (const auto* sync = std::get_if<SyncEvent>(&event)) {
-                if (sync->kind == SyncOp::acquire_global) acquired = true;
+                // The reducer checked the full release/wait/acquire sequence.
+                if (sync->kind == SyncOp::acquire_global) {
+                    history.acquire(*sync);
+                    acquired = released = true;
+                }
                 continue;
             }
             const auto& cmd = std::get<Event>(event);
-            if (cmd.kind == CommandKind::dispatch) {
-                if (!draws.empty()) throw Error{"late_batch_dispatch", cmd.offset};
-            } else {
-                if (!acquired) throw Error{"missing_batch_acquire", cmd.offset};
-                append(capture, cmd, memory);
+            try {
+                if (cmd.kind == CommandKind::dispatch) {
+                    if (next == fills.dispatches()) throw Error{"invalid_batch_fill_order", cmd.offset};
+                    const auto step = fills.step(next++);
+                    if (step.offset != cmd.offset || step.prior_draws != draws.size())
+                        throw Error{"invalid_batch_fill_order", cmd.offset};
+                    // Unrelated dispatches do not release the last draw's
+                    // textures. Require synchronization before overwriting.
+                    if (!released && touches(versions.back(), step.extent.address))
+                        throw Error{"missing_batch_release", cmd.offset,
+                                    step.extent.address, step.extent.size, "resource"};
+                    history.clear(step.extent, step.expected, cmd.offset);
+                } else {
+                    if (!acquired) throw Error{"missing_batch_acquire", cmd.offset};
+                    append(capture, cmd, memory, history);
+                    released = false;
+                }
+                acquired = false;
+            } catch (Error& e) {
+                identify(e, capture.commands, cmd.offset, draws.size());
+                throw;
             }
-            acquired = false;
         }
+        if (next != fills.dispatches()) throw Error{"invalid_batch_fill_order", fills.step(next).offset};
         if (draws.empty()) throw Error{"missing_draw", capture.commands.words.size()};
     }
 
@@ -146,6 +199,9 @@ public:
     ObservedBatch& operator=(const ObservedBatch&) = delete;
 
     size_t draw_count() const { return draws.size(); }
+    const ps5::gpu::SurfaceDependencies& dependencies(size_t draw_index) const {
+        return versions.at(draw_index);
+    }
     size_t image_count() const { return images.size(); }
 #ifdef __OBJC__
     int submit(BatchRenderer& renderer, uint64_t token, BatchRenderer::Completion completion) const {

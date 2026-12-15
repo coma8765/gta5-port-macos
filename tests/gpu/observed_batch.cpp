@@ -1,5 +1,6 @@
 #include "observed_batch.hpp"
 #include "observed_fixture.hpp"
+#include "ordered_fixture.hpp"
 
 #include <chrono>
 #include <iostream>
@@ -77,6 +78,96 @@ static int phase_bounds(BatchRenderer& renderer, std::vector<uint8_t>& rgba) {
     return 0;
 }
 
+static void expect_failure(const SubmissionCapture& c, std::string_view reason, size_t index, size_t offset) {
+    try {
+        ObservedBatch batch(c);
+    } catch (const Error& e) {
+        if (e.reason != reason || e.draw_index != index || e.offset != offset ||
+            e.word_address != c.commands.address + 4*offset) throw;
+        return;
+    }
+    throw std::runtime_error("unexpected ordered batch success");
+}
+
+static void ordered_errors() {
+    using ordered_fixture::Frame;
+    Frame unsafe(1, 2, false);
+    expect_failure(unsafe.capture, "missing_batch_release", 1, unsafe.dispatch);
+    // Both a sampled source and a written attachment remain in use.
+    unsafe.capture.commands.words[unsafe.dispatch-8] = Word(ordered_fixture::b);
+    expect_failure(unsafe.capture, "missing_batch_release", 1, unsafe.dispatch);
+    Frame independent(1, 2, true, true, true);
+    check(ObservedBatch(independent.capture).image_count() == 2);
+    Frame still_busy(1, 2, false, true, true);
+    expect_failure(still_busy.capture, "missing_batch_release", 1, still_busy.dispatch);
+    Frame stale(1, 2, true, false);
+    expect_failure(stale.capture, "missing_batch_acquire", 1, stale.middle);
+
+    Frame f;
+    auto c = f.capture;
+    c.commands.words[f.dispatch-8] += 16;
+    expect_failure(c, "partial_fill_alias", 1, f.dispatch);
+    // A later uniform dispatch must not hide the initial mixed payload.
+    c = f.capture;
+    c.commands.words[8+19] ^= 1;
+    expect_failure(c, "nonuniform_clear", 0, f.first);
+    // Nor may a later destination initialize the earlier sample.
+    c = f.capture;
+    c.commands.words[8+15] += 0x400000;
+    expect_failure(c, "missing_tiled_clear", 0, f.first);
+    c = f.capture;
+    c.commands.words[f.dispatch-4] ^= 1;
+    expect_failure(c, "nonuniform_clear", 1, f.dispatch);
+
+    constexpr Address shader = 0x300060000;
+    c = f.capture;
+    auto it = std::ranges::find(c.resources, shader, &Resource::address);
+    check(it != c.resources.end());
+    it->bytes[4*42] ^= 1;
+    try {
+        ObservedBatch invalid(c);
+    } catch (const Error& e) {
+        check(e.draw_index == 1 && e.offset == 42 && e.word_address == shader + 4*42 &&
+              e.stage && std::string_view(e.stage) == "fragment");
+        return;
+    }
+    throw std::runtime_error("accepted corrupted shader");
+}
+
+static int interleaved() {
+    using namespace ordered_fixture;
+    BatchRenderer renderer;
+    std::vector<uint8_t> rgba;
+    for (bool warm : {false, true}) {
+        const Word initial = warm ? 0xff00ff00 : 0xff0000ff;
+        const Word clear = warm ? 0xff00ffff : 0xffff0000;
+        const ordered_fixture::Frame f(initial, clear);
+        const ObservedBatch batch(decode_submission(encode_submission(f.capture)));
+        check(batch.draw_count() == 3 && batch.image_count() == 2);
+        const auto& first = batch.dependencies(0);
+        const auto& middle = batch.dependencies(1);
+        const auto& last = batch.dependencies(2);
+        check(first.sampled[0] == SurfaceState{a,1,SurfaceWriter::clear,8+23});
+        check(first.before == SurfaceState{b,1,SurfaceWriter::clear,8+28+23});
+        check(first.after == SurfaceState{b,2,SurfaceWriter::draw,f.first});
+        check(middle.sampled[0] == first.after && middle.before == SurfaceState{a,2,SurfaceWriter::clear,f.dispatch});
+        check(middle.after == SurfaceState{a,3,SurfaceWriter::draw,f.middle});
+        check(last.sampled[0] == middle.after && !last.sampled[1] && !last.sampled[2]);
+        check(last.before == first.after && last.after == SurfaceState{b,3,SurfaceWriter::draw,f.last});
+        if (int rc = batch.run(renderer, rgba)) return rc;
+        check(rgba.size() == 320*180*4);
+        for (size_t i = 0; i < 320*180; ++i) {
+            Word pixel;
+            std::memcpy(&pixel, rgba.data()+4*i, 4);
+            check(pixel == (i % 320 < 160 ? initial : clear));
+        }
+        const auto stats = renderer.stats();
+        check(stats.textures == 2 && stats.buffers == 2 && stats.translations == 2 &&
+              stats.render_pipelines == 3 && stats.compute_pipelines == 1);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) try {
     using namespace std::chrono;
     const auto encoded = encode_submission(observed_fixture());
@@ -105,7 +196,9 @@ int main(int argc, char** argv) try {
     reject(std::move(c), "missing_batch_acquire");
     c = observed_fixture();
     c.commands.words.insert(c.commands.words.end(), {0xc0031500,24576,1,1,0x61});
-    reject(std::move(c), "late_batch_dispatch");
+    expect_failure(c, "missing_fill_binding", 3, c.commands.words.size()-5);
+    ordered_errors();
+    if (int rc = interleaved()) return rc;
 
     // Source storage dies before the first encoder reads the batch.
     const ObservedBatch batch(decode_submission(encoded));
@@ -128,6 +221,7 @@ int main(int argc, char** argv) try {
 
     if (int rc = phase_bounds(renderer, rgba)) return rc;
     const ObservedBatch unbound(observed_fixture(true));
+    check(!unbound.dependencies(2).sampled[0]);
     if (int rc = unbound.run(renderer, rgba)) return rc;
     pixels(rgba, 0);
     if (int rc = batch.run(renderer, rgba)) return rc;
