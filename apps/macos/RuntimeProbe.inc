@@ -4,6 +4,8 @@
         fprintf(stderr, "stale_runtime_session\n");
         exit(1);
     }
+    auto initial = _input.keyboard->sample(0);
+    if (initial.buttons || initial.left_x != 128 || initial.left_y != 128) exit(1);
     _previousDisplay = _display;
     _previousChannel = channel;
 }
@@ -33,15 +35,29 @@
     switch (count) {
         case 1: _input.keyboard->key(2, true); break;
         case 20: _input.keyboard->key(2, false); break;
-        case 30: _input.keyboard->key(49, true); break;
-        case 50: _input.keyboard->key(49, false); break;
+        case 30: {
+            _testController = [[PS5ControllerInput alloc] initWithKeyboard:_input.keyboard];
+            _testDevice = GCController.controllerWithExtendedGamepad;
+            [_testController selectFrom:@[_testDevice]];
+            auto pad = _testDevice.extendedGamepad;
+            if (!pad.valueChangedHandler) exit(1);
+            [pad.buttonA setValue:1];
+            pad.valueChangedHandler(pad, pad.buttonA);
+            break;
+        }
+        case 50:
+            [_testController selectFrom:@[]];
+            if (_testDevice.extendedGamepad.valueChangedHandler) exit(1);
+            _testController = nil;
+            _testDevice = nil;
+            break;
     }
 }
 
 - (void)runtimeDone:(NSDictionary *)report error:(NSString *)error stopped:(BOOL)stopped {
     if (!_smokeStep && stopped && _priorSession && !_displayError && !_quitting) {
         ++_smokeStep;
-        [self performSelector:@selector(restartRuntimeProbe) withObject:nil afterDelay:0.1];
+        [self awaitRelease];
         return;
     }
     if (!_smokeStep || stopped || error || _displayError || ![report[@"generated"] isEqual:@YES] ||
@@ -53,8 +69,32 @@
         NSLog(@"runtime probe failed %@ %@ %@ %@", _displayError, error, report, _metrics);
         exit(1);
     }
-    NSDictionary *result = @{@"worker": report, @"viewport": _metrics, @"restarts": @1,
-                             @"cancelled_session": @(_priorSession)};
+    _probeResult = @{@"worker": report, @"viewport": _metrics, @"restarts": @1,
+                     @"cancelled_session": @(_priorSession), @"released_sessions": @2};
+    [self awaitRelease];
+}
+
+// Give autorelease pools and already committed Metal commands time to drain.
+// Never derive a release from a window simply being hidden.
+- (void)awaitRelease {
+    _releaseAttempts = 0;
+    [self performSelector:@selector(checkRelease) withObject:nil afterDelay:0.01];
+}
+
+- (void)checkRelease {
+    if (_previousDisplay || !_previousChannel.expired() || !_resources.released()) {
+        if (++_releaseAttempts == 200) {
+            fprintf(stderr, "runtime_resources_retained display=%d channel=%d executor=%d textures=%d,%d\n",
+                    !!_previousDisplay, !_previousChannel.expired(), !_resources.executor.expired(),
+                    !!_resources.textures[0], !!_resources.textures[1]);
+            exit(1);
+        }
+        [self performSelector:@selector(checkRelease) withObject:nil afterDelay:0.01];
+        return;
+    }
+    if (!_probeResult) return [self restartRuntimeProbe];
+    if (_viewport.hidden || !(_viewport.lastPresentedTime > 0)) exit(1);
+    auto result = _probeResult;
     NSData *json = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
     if (!json || fwrite(json.bytes, 1, json.length, stdout) != json.length) exit(1);
     putchar('\n');

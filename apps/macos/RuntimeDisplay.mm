@@ -26,6 +26,7 @@ struct Output {
     FrameQueue _frames;
     Cadence _cadence;
     std::array<Output, 2> _outputs;
+    RuntimeResources _resources;
     BOOL _generated, _encoding, _showing, _stopped;
     uint64_t _taken, _peak;
     NSTimer *_timer;
@@ -55,12 +56,16 @@ struct Output {
     return self;
 }
 
-- (void)stop {
+- (RuntimeResources)resources { return _resources; }
+
+- (void)stop { [self closeKeepingDrawable:NO]; }
+
+- (void)closeKeepingDrawable:(BOOL)keep {
     if (_stopped) return;
     _stopped = YES;
     [_timer invalidate];
     _channel->cancel();
-    [_view reset];
+    if (!keep) [_view reset];
     // Abandon unacknowledged copies. Never recycle them in another session.
     _outputs = {};
     auto owner = std::move(_executor);
@@ -105,6 +110,7 @@ struct Output {
         return [self fail:@"runtime_gpu"];
     auto& output = _outputs[ticket.slot];
     output.texture = texture;
+    _resources.textures[ticket.slot] = texture;
     output.gpu = seconds * 1000;
     _frames.complete(identity(ticket));
     [self pump];
@@ -149,6 +155,7 @@ struct Output {
                     auto display = weak;
                     if (!display || display->_stopped) return;
                     display->_executor = owner;
+                    display->_resources.executor = owner;
                     [display accept:reservation.ticket cpu:cpu];
                 });
             } catch (const ps5::gpu::Error& e) {
@@ -197,7 +204,10 @@ struct Output {
     if (_channel->cancelled()) return [self fail:@"runtime_cancelled"];
     auto submitted = _channel->submitted();
     auto retired = _channel->retired();
-    if (_finished && !_showing && submitted == retired) return [self stop];
+    // The compositor owns the last confirmed drawable. A one-shot worker
+    // can exit without hiding it or retaining its source texture.
+    if (_finished && !_showing && submitted == retired)
+        return [self closeKeepingDrawable:retired > 0];
     _peak = std::max(_peak, submitted - retired);
     if (!_encoding && _taken < submitted) [self encode];
     if (_showing) return;

@@ -20,7 +20,9 @@ struct Probe {
     bool moved{}, action{}, released{};
 
     bool run(const std::shared_ptr<RuntimeChannel>& channel) {
-        Scene scene(runtime_pad(channel));
+        runtime::Limits limits;
+        bind_runtime(limits, channel, gpu::Origin::generated);
+        Scene scene(limits.pad_input);
         const auto deadline = Clock::now() + 30s;
         while (!interrupted && !channel->cancelled() && Clock::now() < deadline) {
             const auto submitted = channel->submitted();
@@ -40,7 +42,9 @@ struct Probe {
             gpu::FlipRequest flip{};
             const auto target = final_draw_target(capture, flip);
             // Generated fixture only. Live registration comes from VideoOut.
-            if (flip.buffer || !channel->publish(capture, {target.address, 0})) return false;
+            if (flip.buffer) return false;
+            limits.observe_submission(capture, {target.address, 0});
+            if (channel->cancelled() || channel->submitted() != capture.sequence) return false;
             moved |= state.x > 160;
             action |= moved && state.action;
             released |= action && !state.action;

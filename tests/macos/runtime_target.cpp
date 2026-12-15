@@ -21,6 +21,9 @@ int main() {
     macos::verify_display_target(capture, addresses, true);
     capture.commands.words[4] = 2;
     if (!rejected("unsupported_frame_flip")) return 3;
-    capture.commands.words[2] = 0;
-    if (!rejected("runtime_origin", false)) return 4;
+    auto channel = std::make_shared<macos::RuntimeChannel>();
+    runtime::Limits limits;
+    macos::bind_runtime(limits, channel, gpu::Origin::live);
+    limits.observe_submission(observed_fixture(), addresses);
+    if (channel->submitted() || !channel->cancelled()) return 4;
 }

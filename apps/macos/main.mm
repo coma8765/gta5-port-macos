@@ -1,5 +1,6 @@
 #import "Runner.h"
 #import "RuntimeDisplay.h"
+#import "macos/controller.h"
 #include "macos/pacing.hpp"
 #import "Interactive.h"
 #include "StartupModes.hpp"
@@ -51,6 +52,11 @@ struct ReplaySession {
     NSString *_displayError;
     NSSize _textureSize;
     uint64_t _priorSession;
+    RuntimeResources _resources;
+    PS5ControllerInput *_testController;
+    GCController *_testDevice;
+    NSDictionary *_probeResult;
+    unsigned _releaseAttempts;
     __weak PS5RuntimeDisplay *_previousDisplay;
     std::weak_ptr<ps5::macos::RuntimeChannel> _previousChannel;
     NSURL *_source;
@@ -448,7 +454,7 @@ struct ReplaySession {
                                                      @[@"--generated-interactive"];
     _replay.reset();
     _captureURL = nil;
-    [_viewport reset];
+    [self resetViewport];
     [self setBusy:YES];
     _caption.stringValue = @"Generated scene in a separate window";
     _status.stringValue = @"Running interactive diagnostic…";
@@ -559,6 +565,7 @@ struct ReplaySession {
 
 - (void)replayFrame:(NSInteger)index opening:(NSURL *)url {
     if (_busy || (!url && !_replay)) return;
+    if (_textureSize.width) [self resetViewport];
     [self setBusy:YES];
     _stop.enabled = NO;
     _status.stringValue = url ? @"Validating capture…" : @"Rendering replay…";
@@ -628,9 +635,15 @@ struct ReplaySession {
     _launch.toolTip = @(mode.launch);
 }
 
+- (void)resetViewport {
+    [_viewport reset];
+    _textureSize = NSZeroSize;
+    [self layoutViewport];
+}
+
 - (void)runtimeCaption {
     _caption.stringValue = [NSString stringWithFormat:
-        @"%@ · Session %@ · %@ presented · %.1f FPS\nCPU %.2f ms · GPU %.2f ms · p95 %.2f ms · Queue %@ (peak %@)",
+        @"%@ · Session %@ · %@ presented · %.1f FPS\nCPU encode %.2f ms · GPU %.2f ms · p95 %.2f ms · Queue %@ (peak %@)",
         _runtimeProbe ? @"Generated" : @"Live", _metrics[@"session"], _metrics[@"presented"],
         [_metrics[@"fps"] doubleValue], [_metrics[@"cpu_ms"] doubleValue],
         [_metrics[@"gpu_ms"] doubleValue], [_metrics[@"p95_ms"] doubleValue],
@@ -690,7 +703,7 @@ struct ReplaySession {
     _displayError = nil;
     _replay.reset();
     _captureURL = nil;
-    [_viewport reset];
+    [self resetViewport];
     _caption.stringValue = @"No frame submitted";
     [self setBusy:YES];
     _status.stringValue = _runtimeProbe ? @"Starting generated runtime probe…" :
@@ -719,9 +732,10 @@ struct ReplaySession {
         self->_pause.enabled = NO;
         self->_input.hidden = YES;
         auto finish = ^{
+            if (self->_runtimeProbe && self->_display)
+                self->_resources = [self->_display resources];
             self->_display = nil;
-            self->_textureSize = NSZeroSize;
-            [self layoutViewport];
+            if (self->_viewport.hidden) [self resetViewport];
             if (self->_metrics && !self->_displayError) [self runtimeCaption];
             else self->_caption.stringValue = self->_displayError ?: @"No frame submitted";
             self->_details.string = [NSString stringWithFormat:@"%@\n\n%@", operation,
@@ -773,7 +787,7 @@ struct ReplaySession {
     _activeSample = nil;
     _replay.reset();
     _captureURL = nil;
-    [_viewport reset];
+    [self resetViewport];
     _caption.stringValue = @"No frame submitted";
     _status.stringValue = @"Display cancelled";
     _details.string = @"";
@@ -783,6 +797,7 @@ struct ReplaySession {
 - (void)windowWillClose:(NSNotification *)notification {
     if (_activeSample) [self cancelDisplay];
     else [self stop:nil];
+    if (_textureSize.width) [self resetViewport];
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
@@ -795,6 +810,7 @@ struct ReplaySession {
 
 - (void)drawSample:(id)sender {
     if (_busy) return;
+    if (_textureSize.width) [self resetViewport];
     [self setBusy:YES];
     _stop.enabled = NO;
     NSInteger index = _sample.indexOfSelectedItem;
