@@ -38,6 +38,7 @@ void require(bool ok, const char* reason) {
 
 void context_diagnostics() {
     PlatformCall call{Service::cx_copy, 0, 0, 0, 2};
+    std::vector<PlatformCall> updates;
     RegisterList list{};
     const cpu::Registers state{.rbp = 16};
     auto expect = [&](bool selected, bool add, unsigned reads, std::string_view reason) {
@@ -49,7 +50,7 @@ void context_diagnostics() {
             return values[seen++];
         };
         try {
-            require_context_caller(selected, call, list, add, state, word);
+            require_context_caller(selected, call, list, add, state, updates, word);
         } catch (const std::runtime_error& error) {
             if (reason.empty() || reason != error.what()) throw;
             require(seen == reads, "wrong failure precedence");
@@ -57,11 +58,46 @@ void context_diagnostics() {
         }
         require(reason.empty() && seen == reads, "missing context diagnostic");
     };
-    expect(true, false, 0, "invalid_context_caller_frame");
+    expect(true, false, 0, "invalid_context_caller_frame_missing_cx_copy_none");
     call.callers = PlatformCall::Callers{16,32,9,2};
     expect(false, false, 0, "invalid_context_caller_service");
-    expect(true, false, 2, "invalid_context_caller_frame");
-    call.callers->resume = 1;
+    expect(true, false, 2, "invalid_context_caller_frame_mismatch_cx_copy_none");
+    auto other = call;
+    other.service = Service::cx_add;
+    updates.push_back(other);
+    other = call;
+    ++other.return_pc;
+    updates.push_back(other);
+    other = call;
+    ++other.rsp;
+    updates.push_back(other);
+    other = call;
+    ++other.length;
+    updates.push_back(other);
+    expect(true, false, 2, "invalid_context_caller_frame_mismatch_cx_copy_none");
+    updates.push_back(call);
+    expect(true, false, 2, "invalid_context_caller_frame_mismatch_cx_copy_one");
+    auto alternative = call;
+    alternative.callers->resume = 1;
+    updates.push_back(alternative);
+    // A matching alternative must never replace the selected callback.
+    expect(true, false, 2, "invalid_context_caller_frame_mismatch_cx_copy_multiple");
+    std::ranges::reverse(updates);
+    expect(true, false, 2, "invalid_context_caller_frame_mismatch_cx_copy_multiple");
+    call.service = Service::cx_add;
+    expect(true, true, 2, "invalid_context_caller_frame_mismatch_cx_add_one");
+    call.service = Service::uc_copy;
+    updates = {call};
+    other = call;
+    ++other.length; // UC selection does not inspect the CX wrapper key.
+    updates.push_back(other);
+    expect(true, false, 2, "invalid_context_caller_frame_mismatch_uc_copy_multiple");
+    call.service = Service::uc_add;
+    updates.push_back(call);
+    call.callers.reset();
+    expect(true, true, 0, "invalid_context_caller_frame_missing_uc_add_one");
+    call.service = Service::cx_copy;
+    call.callers = PlatformCall::Callers{16,32,1,2};
     list.count = 5;
     list.capacity = 4;
     list.pending = 1;

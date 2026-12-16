@@ -1,8 +1,19 @@
 #pragma once
 #include "gpu/commands.hpp"
 #include "runtime/native_startup.hpp"
+#include <algorithm>
 
 namespace ps5::runtime {
+inline auto select_update_callback(const MainCall& main, uint64_t ret, uint64_t rsp, auto word) {
+    return std::ranges::find_if(main.update_calls, [&](const auto& site) {
+        if (site.return_pc != ret || (site.service != Service::copy && site.rsp != rsp))
+            return false;
+        // The two state wrappers use the same stack depth and import.
+        return (site.service != Service::cx_copy && site.service != Service::cx_add) ||
+               word(site.rsp + 64) == site.length;
+    });
+}
+
 // Keep the frame above the sync builder live across its nested callbacks.
 // The same inner event helper is also used before the first draw.
 inline bool final_tile(uint32_t tile) {

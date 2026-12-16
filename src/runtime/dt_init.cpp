@@ -1096,13 +1096,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 next = *target_site;
                 if (draw_sync.packet && final_tile(draw_sync.tile) &&
                     !finish_sync_site(*next, main.topology_bias)) return event;
-            } else if (auto callback = std::ranges::find_if(main.update_calls, [&](const auto& site) {
-                           if (site.return_pc != ret || (site.service != Service::copy && site.rsp != event.exit.state.rsp))
-                               return false;
-                           // The two state wrappers use the same stack depth and import.
-                           return (site.service != Service::cx_copy && site.service != Service::cx_add) ||
-                                  stack_word(engine, site.rsp + 64) == site.length;
-                       }); callback != main.update_calls.end() && joined_workers == parked.size() &&
+            } else if (auto callback = select_update_callback(main, ret, event.exit.state.rsp,
+                           [&](uint64_t a) { return stack_word(engine, a); });
+                       callback != main.update_calls.end() && joined_workers == parked.size() &&
                        update_active && lookup == main.launch_calls.end()) {
                 if (callback->service == Service::copy &&
                     !matches_update_copy(*callback, event.exit.state, *main.continuation, heap))
@@ -3173,7 +3169,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto& list = config_pair ? config : context;
                 const bool add = call.service == Service::cx_add || call.service == Service::uc_add;
                 const bool selected = update_active && (config_pair || add || call.service == Service::cx_copy);
-                require_context_caller(selected, call, list, add, event.exit.state,
+                require_context_caller(selected, call, list, add, event.exit.state, main.update_calls,
                                        [&](uint64_t a) { return stack_word(engine, a); });
                 const auto dst = list.table + list.count * 8;
                 const auto sp = call.rsp;
