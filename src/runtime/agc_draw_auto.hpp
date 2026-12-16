@@ -3,6 +3,7 @@
 #include "runtime/agc_update_guards.hpp"
 #include "runtime/agc_sampler_profile.hpp"
 #include "gpu/commands.hpp"
+#include <vector>
 
 namespace ps5::runtime {
 // https://github.com/StonedModder/ps5-3.20_libs/blob/main/libSceAgc.c#L1469
@@ -215,6 +216,25 @@ struct PublishedDraws {
     InputDrawSync input{};
     RestoredDrawSync stream{};
     StreamDispatch compute{};
+    // Keep incomplete work separate. Every completed group remains part
+    // of this DCB until queue reset, including while the next one is built.
+    std::optional<StreamDispatch> cycle_compute{};
+    std::vector<StreamDispatch> completed_cycles{};
+
+    bool cycles_retained(cpu::Engine& engine, uint64_t base) const {
+        return std::ranges::all_of(completed_cycles, [&](const auto& dispatch) {
+            return dispatch.retained(engine, base);
+        });
+    }
+
+    bool finish_cycle(cpu::Engine& engine, uint64_t base) {
+        if (!cycle_compute || !cycle_compute->retained(engine, base) ||
+            (!completed_cycles.empty() && cycle_compute->packet <= completed_cycles.back().packet))
+            return false;
+        completed_cycles.push_back(*cycle_compute);
+        cycle_compute.reset();
+        return true;
+    }
     PublishedList context{indirect::cx}, shader{indirect::sh}, config{indirect::uc};
 
     // Only the final count update may see a copied, unpublished CX pair.
@@ -244,6 +264,7 @@ struct PublishedDraws {
                (!input.packet || input.retained(engine, base)) &&
                (!stream.packet || stream.retained(engine, base)) &&
                (!compute.packet || compute.retained(engine, base)) &&
+               !cycle_compute && cycles_retained(engine, base) &&
                lists_retained(engine);
     } catch (const std::runtime_error&) {
         // Bad indirect headers leave only the diagnostic command snapshot.

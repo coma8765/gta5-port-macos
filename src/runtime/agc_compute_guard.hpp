@@ -180,6 +180,15 @@ public:
         return stage == Stage::dispatch && intact(engine, base);
     }
 
+    // Check the allocation and every previously emitted packet before the
+    // next writer can mutate the DCB. A complete dispatch cannot be reused.
+    bool can_append(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t up, uint64_t down) const {
+        return stage != Stage::dispatch && base <= UINT64_MAX - 0x400000 &&
+               down == base + 0x400000 - TailOffset &&
+               valid_command_buffer(engine, dcb, base, up, false, down) &&
+               (stage == Stage::empty || (buffer == dcb && tail == down && end == up && intact(engine, base)));
+    }
+
     bool pin(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t at, uint64_t down, uint32_t count) {
         constexpr uint64_t size = 4 * 1024 * 1024;
         const auto bytes = stage == Stage::empty ? sizeof(Upload) :

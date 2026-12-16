@@ -9,6 +9,7 @@
 #include "prim_update.hpp"
 #include "runtime/agc_stream_topology.hpp"
 #include "agc_cycle_sync.hpp"
+#include "runtime/agc_compute.hpp"
 #include "sync.hpp"
 
 #include <string_view>
@@ -381,7 +382,7 @@ inline void test_agc_pixel() {
     put(phase_sites[0].source, UcPair{0x242, 4});
     engine->map(dcb & ~uint64_t{16383}, 16384, 6);
     put(dcb + 0x41c, 4u);
-    constexpr PixelCursor cursor{base + 512, table};
+    constexpr PixelCursor cursor{base + 512, base + size - 0x8b00};
     main.stream_restore.state_return = restore.resume;
     put(dcb, std::array<uint64_t, 4>{base, base + size, cursor.end, cursor.table});
     const auto* target = &main.nested_surface;
@@ -751,72 +752,195 @@ inline void test_agc_pixel() {
 
     live_profile::SyncSites builders(bias, dcb, [](auto, auto address, auto) { return address; });
     builders.append(main.update_calls, restore_sp, restore_sp + 0xf8, 0x1cffe, 0x261efd);
+    builders.append(main.update_calls, restore_sp, restore_sp + 0x138, 0x1d527, 0x1c8c4);
     builders.append_sampler(main.update_calls, restore_sp + 0x600);
     builders.append_cycle(main);
     CycleSync sync;
-    const auto& events = main.stream_cycle_sync.front();
-    const auto& first_event = events.front();
-    if (sync.starts(main, phase, first_event.return_pc, first_event.rsp))
-        throw std::runtime_error("premature cycle sync");
+    if (CycleSync::after_topology(phase)) throw std::runtime_error("premature cycle sync");
     run_topology();
-    const auto frame = *first_event.callers;
-    put(frame.rbp, frame.parent);
-    put(frame.rbp + 8, frame.resume);
-    put(frame.parent + 8, frame.parent_resume);
-    cpu::Registers event_args{.rsp = restore_sp - 0x70, .rdi = dcb, .rsi = 16, .rbp = frame.rbp};
-    auto begin = [&] {
-        return sync.begin(main, image, phase, first_event.return_pc, event_args, word,
-                          [&](uint64_t a, auto& bytes) { engine->read(a, bytes); });
-    };
-    event_args.rsi = 46;
-    if (begin()) throw std::runtime_error("sync skipped event 16");
-    event_args.rsi = 16;
-    put(frame.parent + 8, uint64_t{});
-    if (begin()) throw std::runtime_error("foreign sync caller");
-    put(frame.parent + 8, frame.parent_resume);
-    if (!begin() || begin()) throw std::runtime_error("wrong cycle sync entry");
-    CycleFlushFixture flush;
-    SurfaceSyncCursor written;
-    PixelSyncOrder order;
-    SyncBuilder builder;
-    auto live = [&] {
-        return sync.retained(*engine, main, target, dcb, base, cursor, written, cx, sh, uc, published, word);
-    };
-    for (size_t i = 0; i < events.size(); ++i) {
-        const auto& expected_site = events[i];
-        if (i + 1 < events.size() && sync.select(events[i + 1].return_pc, events[i + 1].rsp, word))
-            throw std::runtime_error("out-of-order cycle service");
-        put(frame.parent + 8, frame.parent_resume + 1);
-        if (sync.select(expected_site.return_pc, expected_site.rsp, word))
-            throw std::runtime_error("changed cycle caller");
+    auto entry = CycleSync::after_topology(phase);
+    uint64_t first_upload{};
+    for (size_t cycle = 0; cycle < 2; ++cycle) {
+        const auto cycle_cursor = PixelCursor{word(dcb + 16), cursor.table};
+        const auto& events = main.stream_cycle_sync[cycle];
+        const auto& first_event = events.front();
+        const auto frame = *first_event.callers;
+        put(frame.rbp, frame.parent);
+        put(frame.rbp + 8, frame.resume);
         put(frame.parent + 8, frame.parent_resume);
-        const auto request = sync.select(expected_site.return_pc, expected_site.rsp, word);
-        if (!request || !order.accepts(*request, false) || !builder.accepts(*request))
-            throw std::runtime_error("wrong cycle service");
-        if (request->service == Service::event_write) {
+        cpu::Registers event_args{.rsp = restore_sp - 0x70, .rdi = dcb, .rsi = 16, .rbp = frame.rbp};
+        auto begin = [&] {
+            return sync.begin(main, image, entry, first_event.return_pc, event_args, word,
+                              [&](uint64_t a, auto& bytes) { engine->read(a, bytes); });
+        };
+        event_args.rsi = 46;
+        if (begin()) throw std::runtime_error("sync skipped event 16");
+        event_args.rsi = 16;
+        put(frame.parent + 8, uint64_t{});
+        if (begin()) throw std::runtime_error("foreign sync caller");
+        put(frame.parent + 8, frame.parent_resume);
+        if (!begin() || begin()) throw std::runtime_error("wrong cycle sync entry");
+        if (entry->uc.count != uc.count || entry->cx.count != cx.count || entry->sh.count != sh.count)
+            throw std::runtime_error("sync recounted published lists");
+        entry.reset();
+        CycleFlushFixture flush;
+        SurfaceSyncCursor written;
+        PixelSyncOrder order;
+        SyncBuilder builder;
+        auto live = [&] {
+            return published.cycles_retained(*engine, base) &&
+                   sync.retained(*engine, main, target, dcb, base, cycle_cursor, written, cx, sh, uc, published, word);
+        };
+        if (cycle) {
             const auto before = word(dcb + 16);
-            for (auto at : {cx.table, sh.table, uc.table, dcb + 16, restore_sp + 0x190, owner + restore.wrapper.slot}) {
+            const auto original = word(first_upload);
+            put(first_upload, original ^ 1);
+            if (live() || published.ready(*engine, packet)) throw std::runtime_error("changed earlier upload retained");
+            put(first_upload, original);
+            if (!live() || word(dcb + 16) != before) throw std::runtime_error("stale sync changed cursor");
+        }
+        for (size_t i = 0; i < events.size(); ++i) {
+            const auto& expected_site = events[i];
+            if (i + 1 < events.size() && sync.select(events[i + 1].return_pc, events[i + 1].rsp, word))
+                throw std::runtime_error("out-of-order cycle service");
+            put(frame.parent + 8, frame.parent_resume + 1);
+            if (sync.select(expected_site.return_pc, expected_site.rsp, word))
+                throw std::runtime_error("changed cycle caller");
+            put(frame.parent + 8, frame.parent_resume);
+            const auto request = sync.select(expected_site.return_pc, expected_site.rsp, word);
+            if (!request || !order.accepts(*request, false) || !builder.accepts(*request))
+                throw std::runtime_error("wrong cycle service");
+            if (request->service == Service::event_write) {
+                const auto before = word(dcb + 16);
+                for (auto at : {cx.table, sh.table, uc.table, dcb + 16, restore_sp + 0x190, owner + restore.wrapper.slot}) {
+                    const auto prior = word(at);
+                    put(at, prior ^ 1);
+                    if (live()) throw std::runtime_error("stale cycle event owner");
+                    put(at, prior);
+                }
+                if (!live() || word(dcb + 16) != before) throw std::runtime_error("cycle rejection changed cursor");
+                event_args.rsi = request->source;
+                if (!request->callers->matches(event_args, word) || agc_event_write(*engine, event_args) != before ||
+                    word(before) != ((request->source == 16 ? 0x410ull : request->source) << 32 | 0xc0004600u))
+                    throw std::runtime_error("wrong cycle event packet");
+                written.event_written();
+            } else {
+                if (!live()) throw std::runtime_error("sync lost list or command cursor");
+                flush.invoke(*engine, *request, base, dcb, written, put, word);
+            }
+            builder.returned(*request);
+            order.returned(*request);
+            sync.returned(word(dcb + 16));
+        }
+        if (sync.active() || word(dcb + 16) != cycle_cursor.end + 24 + sizeof(scratch_words) + 64 || !published.ready(*engine, packet))
+            throw std::runtime_error("cycle events lost register publication");
+
+        // Replay the same registered compute trio at the completed flush's
+        // depth. No ordinary callback is added at the new stack location.
+        const auto upload_sp = first_event.rsp - 1808;
+        const auto original_sp = upload_sp + 64;
+        const auto registered = main.update_calls.size();
+        for (auto service : {Service::sh_upload, Service::compute_list, Service::compute_dispatch}) {
+            PlatformCall op{service, bias + 4, bias + main.update_calls.size(),
+                            original_sp + (service == Service::sh_upload ? 0 : 32), dcb, bias + 32, bias + 48};
+            op.parent_return = bias + 64;
+            if (service == Service::sh_upload)
+                op.callers = PlatformCall::Callers{original_sp + 24, original_sp + 0xe8, bias + 80, 0};
+            main.update_calls.push_back(op);
+        }
+        const auto source_list = ps + 4096 + 64;
+        put(source_list, std::array<uint32_t, 20>{0x20c, 11, 0x20d, 12, 0x212, 13, 0x212, 14,
+            0x216, 15, 0x217, 16, 0x21b, 17, 0x220, 18, 0x221, 19, 0x222, 20});
+        const auto surface = base + 8192;
+        put(upload_sp + 136, std::array<uint32_t, 8>{uint32_t(surface), 16u << 16, 17, 0x4bfac, 1, 2, 3, 4});
+        const auto begin_compute = word(dcb + 16);
+        if (!cycle) first_upload = begin_compute;
+        PixelCursor current_cursor{begin_compute, cursor.table};
+        auto pending_compute = sync.take_compute();
+        const PlatformCall fill{Service::fill, bias, bias + 16, upload_sp + 32, upload_sp + 136, 0, 32};
+        if (!pending_compute || sync.take_compute()) throw std::runtime_error("compute ownership consumed twice");
+        for (auto out : {dcb, cx.table, upload_sp, first_event.rsp - 16, UINT64_MAX}) {
+            auto unrelated = fill;
+            unrelated.output = out;
+            if (pending_compute->allow_fill(unrelated)) throw std::runtime_error("foreign compute fill");
+        }
+        if (!pending_compute->allow_fill(fill) || pending_compute->allow_fill(fill))
+            throw std::runtime_error("unbounded compute fill");
+        auto& saved_dispatch = published.cycle_compute.emplace();
+        if (published.ready(*engine, packet)) throw std::runtime_error("unverified upload captured");
+        for (size_t i = 0; i < 3; ++i) {
+            const auto ordinary = main.update_calls[registered + i];
+            const auto current_sp = upload_sp + (i ? 32 : 0);
+            auto select = [&] {
+                return pending_compute->compute_site(main, ordinary.service, ordinary.return_pc, current_sp);
+            };
+            auto valid = [&] {
+                return pending_compute->retained(*engine, main, target, dcb, base, current_cursor, written,
+                                                 cx, sh, uc, published, word) &&
+                       saved_dispatch.can_append(*engine, dcb, base, current_cursor.end, cursor.table);
+            };
+            const auto op = select();
+            if (!op || op->rsp != current_sp || op->return_pc != ordinary.return_pc ||
+                (!i && (!op->callers || op->callers->rbp != upload_sp + 24 ||
+                        op->callers->parent != upload_sp + 0xe8)) ||
+                pending_compute->compute_site(main, ordinary.service, ordinary.return_pc, current_sp + 8) ||
+                pending_compute->compute_site(main, ordinary.service, ordinary.return_pc + 1, current_sp))
+                throw std::runtime_error("wrong cycle compute site");
+            main.update_calls.push_back(ordinary);
+            if (select()) throw std::runtime_error("ambiguous compute callback");
+            main.update_calls.pop_back();
+            for (auto at : {dcb + 16, dcb + 24, cx.table, sh.table, uc.table, restore_sp + 0x190,
+                            i ? begin_compute : dcb, i == 2 ? begin_compute + 40 : dcb}) {
                 const auto prior = word(at);
                 put(at, prior ^ 1);
-                if (live()) throw std::runtime_error("stale cycle event owner");
+                if (valid()) throw std::runtime_error("changed cycle compute owner");
                 put(at, prior);
             }
-            if (!live() || word(dcb + 16) != before) throw std::runtime_error("cycle rejection changed cursor");
-            event_args.rsi = request->source;
-            if (!request->callers->matches(event_args, word) || agc_event_write(*engine, event_args) != before ||
-                word(before) != ((request->source == 16 ? 0x410ull : request->source) << 32 | 0xc0004600u))
-                throw std::runtime_error("wrong cycle event packet");
-            written.event_written();
-        } else {
-            if (!live()) throw std::runtime_error("sync lost list or command cursor");
-            flush.invoke(*engine, *request, base, dcb, written, put, word);
+            if (!valid() || (i && published.ready(*engine, packet)))
+                throw std::runtime_error("wrong partial compute publication");
+            const auto at = !i ? agc_sh_upload(*engine, {.rsp = current_sp, .rdi = dcb, .rsi = 0x240,
+                                                          .rdx = current_sp + 136, .rcx = 8}) :
+                            i == 1 ? agc_compute_list(*engine, {.rdi = dcb, .rsi = source_list, .rdx = 10}) :
+                            agc_compute_dispatch(*engine, {.rdi = dcb, .rsi = 17, .rdx = 1, .rcx = 1, .r8 = 0x21});
+            if (!i && (saved_dispatch.pin(*engine, dcb, base, at, cursor.table, 18) ||
+                       published.ready(*engine, packet))) throw std::runtime_error("failed first pin captured");
+            if (at != current_cursor.end || !saved_dispatch.pin(*engine, dcb, base, at, cursor.table, 17))
+                throw std::runtime_error("lost cycle compute packet");
+            current_cursor.end = word(dcb + 16);
+            if (i < 2) {
+                if (pending_compute->after_dispatch(*engine, saved_dispatch, current_cursor) ||
+                    published.finish_cycle(*engine, base)) throw std::runtime_error("partial dispatch rearmed sync");
+                pending_compute->advanced(current_cursor.end);
+                sync = *pending_compute;
+                pending_compute = sync.take_compute();
+            }
         }
-        builder.returned(*request);
-        order.returned(*request);
-        sync.returned();
+        auto stale = current_cursor;
+        stale.end -= 4;
+        if (pending_compute->after_dispatch(*engine, saved_dispatch, stale))
+            throw std::runtime_error("stale dispatch cursor rearmed sync");
+        entry = pending_compute->after_dispatch(*engine, saved_dispatch, current_cursor);
+        if (!entry || pending_compute->after_dispatch(*engine, saved_dispatch, current_cursor) ||
+            current_cursor.end != begin_compute + 148 || published.ready(*engine, packet) ||
+            saved_dispatch.can_append(*engine, dcb, base, current_cursor.end, cursor.table) ||
+            !published.finish_cycle(*engine, base) || !published.ready(*engine, packet) ||
+            published.completed_cycles.size() != cycle + 1)
+            throw std::runtime_error("wrong completed compute publication");
+        for (auto at : {begin_compute + 32, begin_compute + 120, begin_compute + 132}) {
+            const auto prior = word(at);
+            put(at, prior ^ 1);
+            if (published.ready(*engine, packet)) throw std::runtime_error("changed cycle dispatch captured");
+            put(at, prior);
+        }
+        main.update_calls.resize(registered);
     }
-    if (sync.active() || word(dcb + 16) != cursor.end + 24 + sizeof(scratch_words) + 64 || !published.ready(*engine, packet))
-        throw std::runtime_error("cycle events lost register publication");
+    // A later dispatch must not displace the first at capture time.
+    for (auto at : {first_upload + 32, first_upload + 120, first_upload + 132}) {
+        const auto prior = word(at);
+        put(at, prior ^ 1);
+        if (published.ready(*engine, packet)) throw std::runtime_error("earlier compute packet forgotten");
+        put(at, prior);
+    }
 
     // A second registration with the same UC key cannot be resolved by
     // vector order. Exercise both orders for copy and count publication.

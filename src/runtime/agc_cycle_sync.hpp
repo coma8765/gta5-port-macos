@@ -4,15 +4,39 @@
 #include "runtime/agc_stream_topology.hpp"
 
 namespace ps5::runtime {
-// A completed repeat topology group can be followed by an event instead
-// of another state update. Only its immediate successor may begin a sync.
+// A completed topology group or compute dispatch can be followed by an
+// event. Only its immediate successor may begin a fresh sync.
 class CycleSync {
     const std::vector<PlatformCall>* sites{};
     size_t index{};
-    uint64_t parent_return{};
+    uint64_t parent_return{}, upload_sp{};
+    static constexpr uint64_t depth = 0x710;
+    bool filled{};
     std::optional<StreamTopology> owner;
 public:
     bool active() const { return sites != nullptr; }
+
+    // The topology snapshot predates its UC add. Compute has no such
+    // increment and hands off the already current counts instead.
+    static std::optional<StreamTopology> after_topology(const std::optional<StreamTopology>& prior) {
+        if (!prior || prior->phase != StreamTopology::Phase::context || !prior->published_input ||
+            prior->pending_input || prior->published_wrapper || prior->uc.count >= prior->uc.capacity) return {};
+        auto entry = prior;
+        ++entry->uc.count;
+        return entry;
+    }
+
+    std::optional<StreamTopology> after_dispatch(cpu::Engine& engine, const StreamDispatch& dispatch,
+                                                 PixelCursor live) {
+        if (!upload_sp || !owner || dispatch.packet != owner->cursor.end ||
+            live.table != owner->cursor.table || live.end < dispatch.packet ||
+            live.end - dispatch.packet != sizeof(DispatchRestart::Packet) ||
+            !dispatch.matches(engine, owner->dcb, owner->base, live.end, live.table, SurfaceSyncCursor{}))
+            return {};
+        owner->cursor = live;
+        upload_sp = 0;
+        return std::exchange(owner, {});
+    }
 
     bool starts(const MainCall& main, const std::optional<StreamTopology>& prior,
                 uint64_t pc, uint64_t sp) const {
@@ -49,7 +73,6 @@ public:
         sites = selected;
         parent_return = observed;
         owner = prior;
-        ++owner->uc.count; // the topology add preceded the final primitive
         return true;
     }
 
@@ -91,8 +114,66 @@ public:
                same(owner->uc, uc, published.config.list) && published.lists_retained(engine);
     }
 
-    void returned() {
-        if (++index == sites->size()) *this = {};
+    void returned(uint64_t up) {
+        if (++index != sites->size()) return;
+        const auto& first = sites->front();
+        const auto& last = sites->back();
+        // Only a normal flush ending in global acquire can own the upload.
+        constexpr uint64_t bytes = 3 * 8 + sizeof(scratch_words) + 2 * 32;
+        if (first.surface_sync || first.rsp <= depth || last.service != Service::acquire || last.source ||
+            up < owner->cursor.end || up - owner->cursor.end != bytes) {
+            *this = {};
+            return;
+        }
+        upload_sp = first.rsp - depth;
+        owner->cursor.end = up;
+        sites = nullptr;
     }
+
+    // Consume before dispatch. Only a checked fill or compute callback
+    // may hand this ownership to the next service.
+    std::optional<CycleSync> take_compute() {
+        if (!upload_sp) return {};
+        return std::exchange(*this, {});
+    }
+
+    // Only a bounded stack initialization between the upload and flush
+    // frames can preserve this continuation. Normal libc checks still apply.
+    bool allow_fill(const PlatformCall& call) {
+        const auto end = upload_sp + depth;
+        if (!upload_sp || filled || call.service != Service::fill || call.source ||
+            call.rsp < upload_sp || call.rsp >= end || call.output < call.rsp + 8 ||
+            call.output >= end || !call.length || call.length > end - call.output) return false;
+        filled = true;
+        return true;
+    }
+
+    std::optional<PlatformCall> compute_site(const MainCall& main, Service service,
+                                             uint64_t pc, uint64_t sp) const {
+        if (!upload_sp || (service != Service::sh_upload && service != Service::compute_list &&
+                           service != Service::compute_dispatch)) return {};
+        const auto& calls = main.update_calls;
+        auto unique = [&](Service kind) -> const PlatformCall* {
+            if (std::ranges::count(calls, kind, &PlatformCall::service) != 1) return nullptr;
+            return &*std::ranges::find(calls, kind, &PlatformCall::service);
+        };
+        const auto* upload = unique(Service::sh_upload);
+        const auto* site = unique(service);
+        const auto offset = service == Service::sh_upload ? 0u : 32u;
+        if (!upload || !site || !upload->callers || upload->rsp > UINT64_MAX - 0xe8 ||
+            upload->callers->rbp != upload->rsp + 24 || upload->callers->parent != upload->rsp + 0xe8 ||
+            site->return_pc != pc || site->output != owner->dcb || sp != upload_sp + offset ||
+            site->rsp != upload->rsp + offset || site->parent_return != upload->parent_return ||
+            site->source != upload->source || site->length != upload->length) return {};
+        auto op = *site;
+        op.rsp = sp;
+        if (service == Service::sh_upload) {
+            op.callers->rbp = sp + 24;
+            op.callers->parent = sp + 0xe8;
+        }
+        return op;
+    }
+
+    void advanced(uint64_t up) { owner->cursor.end = up; }
 };
 }
