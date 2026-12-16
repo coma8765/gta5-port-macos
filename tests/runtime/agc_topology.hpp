@@ -1,6 +1,9 @@
 #pragma once
 #include "runtime/agc_topology.hpp"
 #include "runtime/agc_pixel_frame.hpp"
+#include "runtime/agc_draw_auto.hpp"
+#include "runtime/agc_uc_pair.hpp"
+#include "runtime/agc_compute_guard.hpp"
 
 inline void test_agc_topology() {
     using namespace ps5;
@@ -63,6 +66,67 @@ inline void test_agc_topology() {
     store(state + 0xd50, post.state);
     auto after = [&] { return runtime::valid_topology(*engine, sp, dcb, bias, nullptr, nullptr, &post, state); };
     if (!after() || valid()) throw std::runtime_error("post-draw topology rejected");
+    // Ordinary state and topology helpers reuse one context's temporary
+    // frame. This does not establish a successor for any stream operation.
+    {
+        constexpr uint64_t base = 0x1000000, bytes = 4 * 1024 * 1024;
+        constexpr uint64_t end = base + 512, tail = base + bytes - 16384;
+        constexpr uint64_t packet = base + 128, table = base + 256, source = base + 64;
+        constexpr uint64_t caller = bias + 0x100;
+        engine->map(base, bytes, 6);
+        engine->protect_data(base, bytes, 6);
+        store(dcb, std::array<uint64_t, 4>{base, base + bytes, end, tail});
+        store(base + 32, std::array<uint32_t, 2>{0x242, 0});
+        store(post.state + 16, 4u);
+        store(source, std::array<uint32_t, 2>{0x242, 4});
+        store(table, std::array<uint32_t, 2>{0x242, 4});
+        store(packet, runtime::indirect::Packet{runtime::indirect::uc, uint32_t(table), 0, 0x80000000u, 1});
+        runtime::PublishedList saved{runtime::indirect::uc};
+        runtime::RegisterList list{packet, table, 1, 0, 4};
+        if (!saved.extend(*engine, list)) throw std::runtime_error("missing durable UC fixture");
+        auto word = [&](uint64_t at) {
+            std::array<uint8_t, 8> data{};
+            engine->read(at, data);
+            return std::bit_cast<uint64_t>(data);
+        };
+        auto context = [&] { return post.matches(post.sp, caller, state, dcb, word); };
+        auto durable = [&] {
+            return post.selected(state, word) && saved.retained(*engine) &&
+                   runtime::valid_command_buffer(*engine, dcb, base, end, false, tail) &&
+                   runtime::valid_uc_pair(*engine, base + 32, post.state + 16, source, table, true) &&
+                   runtime::valid_uc_pair(*engine, base + 32, dcb + 0x41c, source, table, true);
+        };
+        std::array<uint8_t, 16384> topology_frame{};
+        engine->read(0x100000, topology_frame);
+        store(post.sp + 0x68, post.sp + 0xb8);
+        store(post.sp + 0x90, dcb);
+        store(post.sp + 0xa0, post.state);
+        store(post.sp + 0xb8, post.sp + 0xe8);
+        store(post.sp + 0xc0, caller);
+        store(post.sp + 0xd4, post.selector);
+        store(post.sp + 0xd8, state);
+        store(post.sp + 0xe8, post.sp + 0x158);
+        store(post.sp + 0xf0, post.resume);
+        store(post.sp + 0x138, state);
+        store(post.sp + 0x158, post.sp + 0x1d8);
+        if (!context() || after() || !durable())
+            throw std::runtime_error("ordinary state phase lost durable graphics state");
+        engine->write(0x100000, topology_frame);
+        if (context() || !after() || !durable())
+            throw std::runtime_error("topology frame reuse lost durable graphics state");
+        // The state helper saves the DCB where topology saves its return.
+        // Restoring that old local breaks topology, without changing graphics.
+        store(post.sp + 0x90, dcb);
+        if (after() || !durable()) throw std::runtime_error("old state local accepted by topology");
+        engine->write(0x100000, topology_frame);
+        for (auto at : {state + 0xd50, dcb + 16, dcb + 0x41c, packet + 16, table, post.state + 16}) {
+            const auto prior = word(at);
+            store(at, prior ^ 1);
+            if (durable()) throw std::runtime_error("changed durable graphics state accepted");
+            store(at, prior);
+        }
+        if (!after() || !durable()) throw std::runtime_error("durable negative control not restored");
+    }
     for (auto address : {sp + 0x1a8, sp + 0x1b0, sp + 0x1c0, sp + 0x1c8, sp + 0x1d4,
                          sp + 0x1d8, sp + 0x1e0, sp + 0x1f4, sp + 0x1f8, sp + 0x208,
                          sp + 0x210, sp + 0x258, sp + 0x278, state + 0xd48, state + 0xd50, dcb + 0x41c}) {
