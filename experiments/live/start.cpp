@@ -641,6 +641,20 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     image.bias + 0x2d76134, application_storage + 0x248110};
                                 startup.main_call->after_static = startup.main_call->post_clear_surface;
                                 startup.main_call->after_static.parent_resume = image.bias + 0x262b4e;
+                                startup.main_call->after_inputs = startup.main_call->after_static;
+                                startup.main_call->after_inputs.parent_resume = image.bias + 0x262c3a;
+                                startup.main_call->after_inputs.target = image.bias + 0x2d7635c;
+                                startup.main_call->samplers = {
+                                    .inputs = {{0x690, 0x2d75c2c, 0x262b7b, 0}, {0x6a0, 0x2d75d9c, 0x262b96, 1},
+                                               {0x6d0, 0x2d762a4, 0x262bb1, 2},
+                                               {0x6e8, 0x2d7663c, 0x262bcc, 4}, {0x6d8, 0x2d76134, 0x262be7, 7},
+                                               {0x698, 0x2d75ce4, 0x262c02, 8}, {0x6c0, 0x2d75fc4, 0x262c1d, 9}},
+                                    .copy_index = 2, .queue = 0x2d74368, .packed_base = 0x2d74300,
+                                    .surface_return = 0x261d85, .parent_return = 0x262b4e, .target = 0x2d76134,
+                                    .target_slot = 0x6d8, .state_slot = 0xd30, .state = 0x2d77320,
+                                    .writer_return = 0x256e3, .reserve_return = 0x1a33c, .acquire_return = 0x1a2f0,
+                                    .sync_return = 0x1a371, .bind_return = 0x35ca, .outer_return = 0x263b32,
+                                    .viewport_count = 11, .vertex_count = 144, .first_vertex = 2544};
                                 startup.main_call->surface_template = image.bias + 0x226f0e0;
                                 for (auto surface_sp : {main_sp - 0x598, startup.main_call->nested_surface.sp}) {
                                     for (const bool add : {false, true}) {
@@ -803,6 +817,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 sampled = direct_surface;
                                 sampled.parent_resume = image.bias + 0x2627bb;
                                 sampled.target = startup.main_call->next_state.target;
+                                startup.main_call->inputs_context = {
+                                    startup.main_call->after_inputs.sp + 16, image.bias + 0x261d95,
+                                    image.bias + 0x2d77248, 0x16, 0xc10};
                                 startup.main_call->static_context = {
                                     startup.main_call->after_static.sp + 16, image.bias + 0x261d95,
                                     image.bias + 0x2d77320, 0x1f};

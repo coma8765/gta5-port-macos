@@ -3,6 +3,7 @@
 #include "ps5/cpu.hpp"
 #include "ps5/loader.hpp"
 #include "runtime/agc_pair.hpp"
+#include "runtime/agc_sampler_profile.hpp"
 #include "runtime/agc_viewport.hpp"
 #include <functional>
 
@@ -143,8 +144,9 @@ struct MainCall {
     NestedSurface direct_surface{}, sampled_surface{}, post_clear_surface{};
     NestedContext direct_context{}, sampled_context{}, post_clear_context{};
 
-    NestedSurface after_static{};
-    NestedContext static_context{};
+    NestedSurface after_static{}, after_inputs{};
+    SamplerProfile samplers{};
+    NestedContext static_context{}, inputs_context{};
 
     // The next selector reuses the same target without the sampler sync
     // used by earlier static draws. It has a distinct update return.

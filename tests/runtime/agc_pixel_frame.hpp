@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_pixel_frame.hpp"
+#include "runtime/agc_sampler_profile.hpp"
 
 #include <map>
 
@@ -8,6 +9,17 @@ inline void test_static_sampler() {
     constexpr uint64_t sp = 0x710008, bias = 0x800000, owner = 0x52000000;
     constexpr uint64_t dcb = bias + 0x2d74368, input = bias + 0x2d75c2c;
     constexpr NestedSurface surface{sp, bias + 0x261d85, bias + 0x262b4e, bias + 0x2d76134, owner};
+    SamplerProfile profile{
+        .inputs = {{0x690, 0x2d75c2c, 0x262b7b, 0}, {0x6a0, 0x2d75d9c, 0x262b96, 1},
+                   {0x6d0, 0x2d762a4, 0x262bb1, 2},
+                   {0x6e8, 0x2d7663c, 0x262bcc, 4}, {0x6d8, 0x2d76134, 0x262be7, 7},
+                   {0x698, 0x2d75ce4, 0x262c02, 8}, {0x6c0, 0x2d75fc4, 0x262c1d, 9}},
+        .copy_index = 2, .queue = 0x2d74368, .packed_base = 0x2d74300,
+        .surface_return = 0x261d85, .parent_return = 0x262b4e, .target = 0x2d76134,
+        .target_slot = 0x6d8, .state_slot = 0xd30, .state = 0x2d77320,
+        .writer_return = 0x256e3, .reserve_return = 0x1a33c, .acquire_return = 0x1a2f0,
+        .sync_return = 0x1a371, .bind_return = 0x35ca, .outer_return = 0x263b32,
+        .viewport_count = 11, .vertex_count = 144, .first_vertex = 2544};
     std::map<uint64_t, uint64_t> saved{
         {owner + 0x690, input}, {owner + 0x6d8, surface.target},
         {owner + 0xd30, bias + 0x2d77320},
@@ -25,7 +37,7 @@ inline void test_static_sampler() {
         const auto it = saved.find(address);
         return it == saved.end() ? uint64_t{} : it->second;
     };
-    auto valid = [&] { return static_sampler(bias, dcb, surface, word); };
+    auto valid = [&] { return profile.matches(bias, dcb, surface, word); };
     if (!valid()) throw std::runtime_error("static sampler rejected");
     for (auto& [address, value] : saved) {
         ++value;
@@ -36,7 +48,7 @@ inline void test_static_sampler() {
                         &NestedSurface::storage, &NestedSurface::target}) {
         auto other = surface;
         other.*member += 8;
-        if (static_sampler(bias, dcb, other, word))
+        if (profile.matches(bias, dcb, other, word))
             throw std::runtime_error("substituted static sampler profile");
     }
     for (auto resume : {0x26279e, 0x2627d6, 0x262aa5}) {
@@ -45,7 +57,7 @@ inline void test_static_sampler() {
     }
     saved[sp + 0x130] = bias + 0x262b7b;
     saved[sp + 0x148] = 11;
-    if (!valid() || static_sampler(bias, dcb + 8, surface, word))
+    if (!valid() || profile.matches(bias, dcb + 8, surface, word))
         throw std::runtime_error("incorrect static sampler DCB or packed viewport count");
     saved[sp + 0x158] = (10ull << 32) | 2544;
     if (valid()) throw std::runtime_error("stale viewport index accepted");
@@ -54,7 +66,7 @@ inline void test_static_sampler() {
     // repeated first frame and a premature second frame must both fail.
     const auto first_frame = saved;
     constexpr uint64_t second = bias + 0x2d75d9c;
-    auto next = [&] { return static_sampler(bias, dcb, surface, word, 1); };
+    auto next = [&] { return profile.matches(bias, dcb, surface, word, 1); };
     if (next()) throw std::runtime_error("first static sampler accepted twice");
     saved[owner + 0x6a0] = second;
     saved[sp + 0x98] = input + 4;
@@ -94,13 +106,13 @@ inline void test_static_sampler() {
     if (next()) throw std::runtime_error("first sampler slot changed after acquire");
     saved[owner + 0x690] = input;
     if (!next()) throw std::runtime_error("failed checks consumed the second sampler");
-    auto third_sampler = [&] { return static_sampler(bias, dcb, surface, word, 2); };
+    auto third_sampler = [&] { return profile.matches(bias, dcb, surface, word, 2); };
     auto prior_only = [&](uint64_t address) {
         if (address == owner + 0x6d0)
             throw std::runtime_error("second sampler read future input");
         return word(address);
     };
-    if (third_sampler() || !static_sampler(bias, dcb, surface, prior_only, 1))
+    if (third_sampler() || !profile.matches(bias, dcb, surface, prior_only, 1))
         throw std::runtime_error("incorrect input prefix at second sampler");
 
     constexpr uint64_t third = bias + 0x2d762a4;
@@ -117,7 +129,7 @@ inline void test_static_sampler() {
     if (valid() || next() || !third_sampler())
         throw std::runtime_error("incorrect third static sampler frame");
     const auto third_frame = saved;
-    auto writer = [&] { return static_sampler(bias, dcb, surface, word, 2, true); };
+    auto writer = [&] { return profile.matches(bias, dcb, surface, word, 2, true); };
     if (writer()) throw std::runtime_error("sampler acquire reused for pixel writer");
     saved[sp + 0x48] = sp + 0x88;
     saved[sp + 0x50] = bias + 0x256e3;
@@ -136,7 +148,7 @@ inline void test_static_sampler() {
     }
     saved[sp + 0x98] = third + 4;
     for (unsigned index : {0u, 1u, 3u}) {
-        if (static_sampler(bias, dcb, surface, word, index, true))
+        if (profile.matches(bias, dcb, surface, word, index, true))
             throw std::runtime_error("unexpected writer index");
     }
     // The payload lookup repurposes the innermost reserve frame.
@@ -183,28 +195,51 @@ inline void test_static_sampler() {
         saved[owner + 0x6a0] = second;
         saved[owner + 0x6d0] = third;
         for (unsigned expected = 0; expected < frames.size(); ++expected) {
-            if (static_sampler(bias, dcb, surface, word, expected) != (current == expected))
+            if (profile.matches(bias, dcb, surface, word, expected) != (current == expected))
                 throw std::runtime_error("static sampler progression lost caller identity");
+        }
+    }
+
+    saved = third_frame;
+    for (unsigned i = 3; i < profile.inputs.size(); ++i) {
+        const auto& binding = profile.inputs[i];
+        const uint64_t packed = uint64_t(binding.sampler) << 32;
+        saved[owner + binding.slot] = bias + binding.target;
+        saved[sp + 0x98] = bias + profile.inputs[i - 1].target + 4;
+        for (auto offset : {0xa8, 0xb8, 0xe8, 0x110}) saved[sp + offset] = bias + binding.target;
+        saved[sp + 0x130] = bias + binding.resume;
+        saved[sp + 0xc0] = packed;
+        saved[sp + 0xf0] = packed | (bias + profile.packed_base);
+        saved[sp + 0x118] = packed | owner;
+        if (!profile.matches(bias, dcb, surface, word, i) ||
+            profile.matches(bias, dcb, surface, word, i - 1) ||
+            profile.matches(bias, dcb, surface, word, i, true))
+            throw std::runtime_error("wrong sparse sampler binding");
+        for (auto& [address, value] : saved) {
+            ++value;
+            if (profile.matches(bias, dcb, surface, word, i))
+                throw std::runtime_error("changed retained sampler frame");
+            --value;
         }
     }
 
     auto no_read = [](uint64_t) -> uint64_t {
         throw std::runtime_error("unsupported static sampler read");
     };
-    for (unsigned invalid : {3u, 4u, UINT32_MAX}) {
-        if (static_sampler(bias, dcb, surface, no_read, invalid))
+    for (unsigned invalid : {7u, 8u, UINT32_MAX}) {
+        if (profile.matches(bias, dcb, surface, no_read, invalid))
             throw std::runtime_error("unsupported static sampler index");
     }
     auto alias = surface;
     alias.storage |= 1ull << 32;
-    if (static_sampler(bias, dcb, alias, no_read, 1))
+    if (profile.matches(bias, dcb, alias, no_read, 1))
         throw std::runtime_error("wide owner aliased packed sampler index");
     constexpr uint64_t wide_bias = (1ull << 32) + bias;
     alias = surface;
     alias.target += 1ull << 32;
     alias.parent_resume += 1ull << 32;
     alias.resume += 1ull << 32;
-    if (static_sampler(wide_bias, dcb + (1ull << 32), alias, no_read, 1))
+    if (profile.matches(wide_bias, dcb + (1ull << 32), alias, no_read, 1))
         throw std::runtime_error("wide address overlapped packed sampler argument");
     saved = first_frame;
     // Neither index zero nor its validator should consume the next input.
@@ -213,7 +248,7 @@ inline void test_static_sampler() {
             throw std::runtime_error("first sampler read second-only input");
         return word(address);
     };
-    if (!static_sampler(bias, dcb, surface, only_first, 0))
+    if (!profile.matches(bias, dcb, surface, only_first, 0))
         throw std::runtime_error("explicit first static sampler rejected");
     // Scratch construction can change the entire inner frame. The
     // outer frame at +0x88 and its caller remain in place.
@@ -233,12 +268,12 @@ inline void test_static_sampler() {
     };
     auto bad = surface;
     bad.sp = UINT64_MAX - 0x217;
-    if (static_sampler(bias, dcb, bad, unreadable)) throw std::runtime_error("wrapped static frame");
+    if (profile.matches(bias, dcb, bad, unreadable)) throw std::runtime_error("wrapped static frame");
     bad = surface;
     bad.storage = UINT64_MAX - 0xd36;
-    if (static_sampler(bias, dcb, bad, unreadable) ||
-        static_sampler(UINT64_MAX - 0x2d7731f, dcb, surface, unreadable) ||
-        static_sampler(0, dcb, surface, unreadable))
+    if (profile.matches(bias, dcb, bad, unreadable) ||
+        profile.matches(UINT64_MAX - 0x2d7731f, dcb, surface, unreadable) ||
+        profile.matches(0, dcb, surface, unreadable))
         throw std::runtime_error("invalid static sampler owner range");
 }
 

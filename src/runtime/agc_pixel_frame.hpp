@@ -137,51 +137,6 @@ inline bool clear_sampler(uint64_t sp, uint64_t bias, uint64_t dcb, uint64_t sou
            word(sp + 0x158) == ((11ull << 32) | 2544);
 }
 
-// The samplers share the same outer frame. The guest packs the
-// sampler index above the owner and two other argument slots. Check
-// those fields independently of the inner event and scratch stack.
-inline bool static_sampler(uint64_t bias, uint64_t dcb, const NestedSurface& surface, auto word,
-                           unsigned index = 0, bool writer = false) {
-    struct Input {
-        uint32_t slot, target, resume;
-    };
-    constexpr std::array inputs{
-        Input{0x690, 0x2d75c2c, 0x262b7b},
-        Input{0x6a0, 0x2d75d9c, 0x262b96},
-        Input{0x6d0, 0x2d762a4, 0x262bb1},
-    };
-    const auto sp = surface.sp, owner = surface.storage;
-    if (index >= inputs.size() || !sp || sp > UINT64_MAX - 0x218 || !owner || owner > UINT32_MAX ||
-        !bias || bias > UINT32_MAX - 0x2d74300 || dcb != bias + 0x2d74368 ||
-        surface.resume != bias + 0x261d85 || surface.parent_resume != bias + 0x262b4e ||
-        surface.target != bias + 0x2d76134) return false;
-    // Every earlier binding remains installed. The frame itself retains
-    // a pointer into only the immediately preceding sampler input.
-    for (unsigned i = 0; i <= index; ++i)
-        if (word(owner + inputs[i].slot) != bias + inputs[i].target) return false;
-    if (writer) {
-        if (index != 2 || word(sp + 0x98) != bias + inputs[index].target + 4 ||
-            word(sp + 0x48) != sp + 0x88 || word(sp + 0x50) != bias + 0x256e3)
-            return false;
-    } else if (index && word(sp + 0x98) != bias + inputs[index - 1].target + 4) return false;
-    const auto input = bias + inputs[index].target;
-    const auto packed = uint64_t(index) << 32;
-    return word(owner + 0x6d8) == surface.target &&
-           word(owner + 0xd30) == bias + 0x2d77320 &&
-           word(sp + 0x88) == sp + 0xc8 && word(sp + 0x90) == bias + (writer ? 0x1a33c : 0x1a2f0) &&
-           word(sp + 0xa0) == dcb && word(sp + 0xa8) == input && word(sp + 0xb8) == input &&
-           word(sp + 0xc8) == sp + 0xf8 && word(sp + 0xd0) == bias + 0x1a371 &&
-           word(sp + 0xe8) == input && word(sp + 0xf8) == sp + 0x128 &&
-           word(sp + 0x100) == bias + 0x35ca && word(sp + 0x110) == input &&
-           word(sp + 0xc0) == packed && word(sp + 0xf0) == (packed | (bias + 0x2d74300)) &&
-           word(sp + 0x118) == (packed | owner) && word(sp + 0x128) == sp + 0x198 &&
-           word(sp + 0x130) == bias + inputs[index].resume &&
-           uint32_t(word(sp + 0x148)) == 11 && word(sp + 0x150) == (144ull << 32) &&
-           word(sp + 0x158) == ((11ull << 32) | 2544) &&
-           word(sp + 0x178) == owner && word(sp + 0x180) == owner &&
-           word(sp + 0x198) == sp + 0x218 && word(sp + 0x1a0) == bias + 0x263b32;
-}
-
 // The next acquire returns through the outer update, one frame shorter.
 inline bool outer_sample_owner(uint64_t sp, uint64_t bias, uint64_t dcb,
                                const NestedSurface& surface, auto word) {

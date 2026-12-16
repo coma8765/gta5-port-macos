@@ -483,7 +483,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     DispatchRestart target_dispatch{};
     OuterDrawSync draw_sync{};
     StaticDrawSync static_sync{};
-    StaticDispatch static_dispatch{};
+    StaticDispatch static_dispatch{}, retained_dispatch{};
     auto target_site = main.outer_sync.begin();
     bool viewport_pending{}, outer_writer{}, viewport_restart{};
     uint32_t tile{};
@@ -512,8 +512,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (nested_sample == SampleStep::writer && static_dispatch.packet)
             return direct_words == 20 && !surface_pass && !outer_sample &&
                    nested_target == &main.after_static && sp == nested_target->sp - 32 &&
-                   static_sampler(main.topology_bias, command_buffer, *nested_target,
-                       [&](uint64_t a) { return stack_word(engine, a); }, 2, true) &&
+                   main.samplers.matches(main.topology_bias, command_buffer, *nested_target,
+                       [&](uint64_t a) { return stack_word(engine, a); }, static_dispatch.sampler, true) &&
                    static_dispatch.writer_matches(engine, command_buffer, command_base,
                                                   pixel_cursor.end, pixel_cursor.table, direct_packet);
         if (nested_sample == SampleStep::writer)
@@ -568,6 +568,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         return command_base + 4 * 1024 * 1024 - SplitLayout::for_call(mapping_split()).new_page;
     };
     auto nested_profile = [&]() -> const NestedContext& {
+        if (nested_target == &main.after_inputs) return main.inputs_context;
         if (nested_target == &main.after_static) return main.static_context;
         if (nested_target == &main.post_clear_surface) return main.post_clear_context;
         if (nested_target == &main.sampled_surface) return main.sampled_context;
@@ -812,7 +813,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 next->rsp = args.rsp;
                 if (static_dispatch.packet) {
                     if (outer_sample || nested_target != &main.after_static || args.rsp != nested_target->sp ||
-                        !static_sampler(main.topology_bias, command_buffer, *nested_target, word, 2, true) ||
+                        !main.samplers.matches(main.topology_bias, command_buffer, *nested_target, word, static_dispatch.sampler, true) ||
                         !static_dispatch.writer_matches(engine, command_buffer, command_base, pixel_cursor.end,
                                                         pixel_cursor.table, static_copy.destination) ||
                         !static_copy.matches(engine, args, pixel_cursor.end, word)) return event;
@@ -1279,9 +1280,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             !main.primitive_copy || call.return_pc != main.primitive_copy->return_pc)) return event;
         if (nested_sample == SampleStep::writer &&
             call.service != (direct_packet ? Service::payload : Service::pixel_direct)) return event;
+        if (retained_dispatch.packet && !retained_dispatch.retained(engine, command_base)) return event;
         if (static_dispatch.packet && pixel_step == PixelStep::sampler &&
             (nested_target != &main.after_static ||
-             !static_sampler(main.topology_bias, command_buffer, main.after_static,
+             !main.samplers.matches(main.topology_bias, command_buffer, main.after_static,
                              [&](uint64_t a) { return stack_word(engine, a); }, static_dispatch.sampler))) return event;
         if (static_dispatch.packet && nested_sample == SampleStep::inactive &&
             !static_dispatch.matches(engine, command_buffer, command_base, pixel_cursor.end,
@@ -1315,7 +1317,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (pixel_step == PixelStep::upload) {
                 if (call.service != compute_next && call.service != Service::fill) return event;
             } else if (!pixel_order.accepts_profile(call,
-                           pixel_step == PixelStep::sampler ? ((direct_flush || static_dispatch.packet) ? 0x1a371u : 0x35fau) : 0x1c8c4u,
+                           pixel_step == PixelStep::sampler ? (static_dispatch.packet ? main.samplers.sync_return :
+                                                              direct_flush ? 0x1a371u : 0x35fau) : 0x1c8c4u,
                            pixel_step == PixelStep::sampler)) return event;
         }
         if (direct_writer_sp) {
@@ -1341,6 +1344,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
              !clear_config.accepts(call, main.nested_prim.front().rsp, config.pending))) return event;
         if (interpolants.end && call.service != (direct_packet ? Service::payload : Service::pixel_direct))
             return event;
+        // After global acquire the profiled state frame takes ownership.
+        if (restarting == &main.after_inputs && nested_target != restarting) {
+            const bool syncing = restarted_target.published.has_value();
+            if (nested_target != &main.after_static || pixel_cursor.table != static_sync.tail ||
+                !static_sync.accepts_restart(pixel_cursor.end, restart_end, context, shader_list, config, syncing) ||
+                !surface_cursor.matches(engine, command_buffer, command_base, restart_end, static_sync.tail) ||
+                !nested_restart_owner(*nested_target, *restarting, command_buffer, main.topology_bias, main.samplers,
+                                      main.inputs_context.selector, [&](uint64_t a) { return stack_word(engine, a); }, syncing))
+                return event;
+        }
         if (restarting == &main.after_static && nested_target != restarting) {
             // Only the 34 remaining pairs on the current CX page are
             // available after the 210-pair draw. SH and UC stay frozen.
@@ -1511,9 +1524,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (nested_sample == SampleStep::copy) {
                 nested_sample = SampleStep::inactive;
                 if (static_dispatch.packet) {
-                    if (!static_copy.copied(engine)) return event;
-                    static_dispatch = {};
+                    if (!static_dispatch.resume_after_copy(engine, pixel_cursor.end, static_copy)) return event;
                     restart_end = pixel_cursor.end;
+                    pixel_step = PixelStep::sampler;
                 } else if (outer_sample) {
                     outer_flush = true;
                     pixel_step = PixelStep::flush;
@@ -2306,20 +2319,30 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 if (restarted_target.published) {
                     nested_target = restarting;
-                    if (restarting == &main.after_static) pixel_cursor.end = sync_end;
+                    if (restarting == &main.after_static || restarting == &main.after_inputs)
+                        pixel_cursor.end = sync_end;
                     restart_end = sync_end;
                     restarted_target.end = sync_end;
                 }
                 if (pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler) {
                     if (static_dispatch.packet && pixel_step == PixelStep::sampler) {
-                        if (static_dispatch.sampler < 2) {
-                            if (!static_dispatch.next_sampler(sync_end)) return event;
-                            pixel_cursor.end = sync_end;
-                            break;
-                        }
                         if (surface_pass || outer_sample || nested_sample != SampleStep::inactive) return event;
-                        nested_sample = SampleStep::writer;
-                        pixel_step = PixelStep::inactive;
+                        using Next = StaticDispatch::Next;
+                        switch (static_dispatch.acquired(engine, sync_end, main.samplers.inputs.size(), main.samplers.copy_index)) {
+                        case Next::invalid: return event;
+                        case Next::writer:
+                            nested_sample = SampleStep::writer;
+                            pixel_step = PixelStep::inactive;
+                            break;
+                        case Next::complete:
+                            if (restarting || restarted_target.published) return event;
+                            retained_dispatch = static_dispatch;
+                            static_dispatch = {};
+                            restarting = &main.after_inputs;
+                            pixel_step = PixelStep::inactive;
+                            break;
+                        case Next::sampler: break;
+                        }
                         restart_end = pixel_cursor.end = sync_end;
                         break;
                     }

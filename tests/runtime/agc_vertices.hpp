@@ -8,6 +8,7 @@
 #include "gpu/vertex_views.hpp"
 
 #include <bit>
+#include <map>
 #include <stdexcept>
 
 inline void test_static_draw_sync() {
@@ -86,6 +87,7 @@ inline void test_static_draw_sync() {
     put(dcb + 128, 0x190u);
     const auto acquire = agc_acquire(*engine, {.rsp=dcb + 120, .rdi=dcb, .rdx=0x7fc0,
         .rcx=0xc3a1, .r8=0x100, .r9=UINT64_MAX}, 0);
+    cx.drawn = sh.drawn = uc.drawn = true;
     frozen.finish_flush(packet + 12, cx, sh, uc);
     auto upload = [&] {
         if (!frozen.retained(*engine, base)) return false;
@@ -146,10 +148,64 @@ inline void test_static_draw_sync() {
     if (!valid() || frozen.intact(*engine, base, packet + 16, cx, sh, uc) ||
         frozen.intact(*engine, UINT64_MAX - 4095, packet + 12, cx, sh, uc))
         throw std::runtime_error("wrong static draw bounds");
+
+    const auto cursor = acquire + 32 + 40, suffix = cx.table + cx.count * 8;
+    auto restart = [&](uint64_t end, bool syncing = false) {
+        return frozen.retained(*engine, base) && frozen.accepts_restart(cursor, end, cx, sh, uc, syncing);
+    };
+    if (!restart(cursor) || restart(cursor, true)) throw std::runtime_error("wrong closed context");
+    for (auto* list : {&cx, &sh, &uc}) {
+        for (auto field : {&RegisterList::packet, &RegisterList::table, &RegisterList::count,
+                           &RegisterList::capacity, &RegisterList::pending}) {
+            ++(list->*field);
+            if (restart(cursor)) throw std::runtime_error("changed restart metadata accepted");
+            --(list->*field);
+        }
+    }
+    cx.restart(*engine, {.rdi=dcb, .rsi=suffix}, indirect::cx, cursor);
+    const auto end = cursor + sizeof(indirect::Packet);
+    if (!restart(end) || restart(cursor) || restart(end + 4)) throw std::runtime_error("wrong CX restart extent");
+    cx.pending = 16;
+    put(suffix, uint32_t{0x318});
+    if (!restart(end) || restart(end, true)) throw std::runtime_error("wrong pending surface");
+    cx.pending = 15;
+    if (restart(end)) throw std::runtime_error("short surface accepted");
+    cx.pending = 0;
+    cx.count = 16;
+    indirect::add(*engine, {.rdi=cursor, .rsi=16}, indirect::cx);
+    if (restart(end) || !restart(end, true)) throw std::runtime_error("wrong published surface");
+    put(suffix - 1, uint8_t{1});
+    if (restart(end, true)) throw std::runtime_error("modified CX prefix accepted during sync");
+}
+
+inline void test_nested_restart_owner() {
+    using namespace ps5::runtime;
+    constexpr uint64_t bias = 0x800000, owner = 0x100000, sp = 0x200008, queue = bias + 0x1000;
+    constexpr NestedSurface before{sp, bias + 12, bias + 24, bias + 36, owner};
+    constexpr NestedSurface after{sp, before.resume, bias + 48, bias + 60, owner};
+    SamplerProfile profile{.queue=0x1000, .target_slot=0x340, .outer_return=0x300};
+    std::map<uint64_t, uint64_t> words{
+        {owner + profile.target_slot, before.target}, {sp + 0xd8, sp + 0xf8}, {sp + 0xe8, queue},
+        {sp + 0xf0, after.target}, {sp + 0xf8, sp + 0x128}, {sp + 0x100, after.resume},
+        {sp + 0x108, 0x16ull << 32}, {sp + 0x110, after.target}, {sp + 0x118, owner},
+        {sp + 0x128, sp + 0x198}, {sp + 0x130, after.parent_resume}, {sp + 0x178, owner},
+        {sp + 0x180, owner}, {sp + 0x198, sp + 0x218}, {sp + 0x1a0, bias + profile.outer_return}};
+    auto frame = [&](bool syncing) {
+        return nested_restart_owner(before, after, queue, bias, profile, 0x16,
+                                    [&](uint64_t a) { return words.at(a); }, syncing);
+    };
+    if (!frame(false) || !frame(true)) throw std::runtime_error("missing static target caller");
+    for (auto& [at, word] : words) {
+        word ^= at == sp + 0x108 ? 1ull << 32 : 1;
+        if (frame(false) || frame(true) != (at >= sp + 0xd8 && at <= sp + 0xf0))
+            throw std::runtime_error("wrong target frame lifetime");
+        word ^= at == sp + 0x108 ? 1ull << 32 : 1;
+    }
 }
 
 inline void test_agc_vertices() {
     test_static_draw_sync();
+    test_nested_restart_owner();
     using namespace ps5;
     using namespace ps5::gpu;
     constexpr Address scratch = 0x80000, base = services::DirectMemory::base;
