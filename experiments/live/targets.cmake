@@ -40,6 +40,11 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     add_test(NAME runtime.agc_draw_inputs COMMAND agc_draw_inputs_test)
     set_tests_properties(runtime.agc_draw_inputs PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(agc_stream_uc_test tests/runtime/agc_stream_uc.cpp)
+    target_link_libraries(agc_stream_uc_test PRIVATE ps5_runtime)
+    ps5_sign_cpu(agc_stream_uc_test)
+    add_test(NAME runtime.agc_stream_uc COMMAND agc_stream_uc_test)
+
     add_executable(live_texture_test tests/runtime/live_texture.cpp)
     target_link_libraries(live_texture_test PRIVATE live_session)
     ps5_sign_cpu(live_texture_test)
