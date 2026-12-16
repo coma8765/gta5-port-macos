@@ -120,8 +120,13 @@ static void init_env_checks() {
         if (test == Case::collision) startup.targets.emplace(trap + 1, &second);
         if (test != Case::denied) startup.init_env = InitEnv{trap, test == Case::stack ? 0x1007u : 0x1006u};
         Result result;
+        result.uc_copy_contract = "both";
+        result.restore_checks = {true, true, true, true, true};
         run_prepared(*engine, startup, result, limits,
                      std::chrono::steady_clock::now() + std::chrono::seconds(1));
+        const auto& checks = result.restore_checks;
+        require(!result.uc_copy_contract && !checks.stream_restore && !checks.next && !checks.pending &&
+                !checks.context && !checks.command_buffer, "reused stale UC evidence");
         Word bytes{};
         engine->read(0x3ff8, bytes);
         if (result.executed && !result.init_env_returned && test != Case::restore)

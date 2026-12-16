@@ -2,6 +2,7 @@
 #include "gpu/capture.hpp"
 #include "gpu/submission.hpp"
 #include "ps5/cpu.hpp"
+#include "runtime/restore_checks.hpp"
 #include "runtime/upload_slices.hpp"
 #include "runtime/agc_vertices.hpp"
 #include "services/read.hpp"
@@ -96,6 +97,8 @@ class Session {
     services::Dialogs dialogs;
     services::Uds uds;
     services::Agc agc;
+    const char* rejected_uc_copy{};
+    RestoreChecks rejected_restore{};
     services::DirectMemory direct_memory;
     std::optional<uint32_t> thread_result;
     bool playing{};
@@ -187,6 +190,8 @@ public:
         return returned_video_handle ? video_buffers.lookup(*returned_video_handle) : nullptr;
     }
     bool video_buffers_registered() const { return video_registration() != nullptr; }
+    RestoreChecks restore_checks() const { return rejected_restore; }
+    const char* uc_copy_contract() const { return rejected_uc_copy; }
     bool agc_initialized() const { return agc.initialized(); }
     bool uds_registered() const { return uds.registered(); }
     bool save_data_initialized() const { return dialogs.save_data_initialized(); }

@@ -122,6 +122,8 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         result.reverb_handle = session.reverb_handle();
         result.rack_info_returned = session.rack_info_returned();
         result.agc_initialized = session.agc_initialized();
+        result.uc_copy_contract = session.uc_copy_contract();
+        result.restore_checks = session.restore_checks();
         result.video_buffers_registered = session.video_buffers_registered();
         result.uds_registered = session.uds_registered();
         result.save_data_initialized = session.save_data_initialized();
@@ -280,6 +282,8 @@ void run_prepared(cpu::Engine& engine, const PreparedStartup& startup, Result& r
     result.graphics_error.reset();
     result.submission.reset();
     result.draw_inputs.reset();
+    result.uc_copy_contract = nullptr;
+    result.restore_checks = {};
     launch(engine, startup, result, limits, deadline, false);
 }
 

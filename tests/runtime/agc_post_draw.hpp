@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_builder.hpp"
+#include "runtime/agc_uc_contract.hpp"
 #include "runtime/agc_direct.hpp"
 #include "runtime/agc_pair.hpp"
 #include "runtime/native_startup.hpp"
@@ -1201,6 +1202,60 @@ inline void test_post_draw_list() {
             if (valid()) throw std::runtime_error("changed wrapped surface owner accepted");
             --value;
         }
+        // Reuse the complete restore fixture. Pass identity and the two
+        // retained-state checks are independent at a rejected copy.
+        using namespace ps5::runtime;
+        MainCall main{};
+        main.context_return = caller;
+        main.nested_surface.storage = owner;
+        main.stream_restore.context = wrapped;
+        const auto* restore = &main.stream_restore;
+        const auto* other = &main.next_state;
+        auto engine = ps5::cpu::unicorn();
+        constexpr uint64_t base = 0x800000, top = base + 4 * 1024 * 1024;
+        constexpr PixelCursor cursor{base + 256, top - 5 * 4096};
+        engine->map(base, top - base, 6);
+        engine->protect_data(base, top - base, 6);
+        auto check = [&](const MainCall::SurfacePass* active, const MainCall::SurfacePass* next = nullptr,
+                         const MainCall::SurfacePass* pending = nullptr, uint64_t end = 0) {
+            return compare_restore(*engine, main, active, next, pending, dcb, base, end ? end : cursor.end,
+                                   cursor, [&](uint64_t address) { return frame.at(address); });
+        };
+        auto missing = check(restore);
+        if (missing.command_buffer || missing.context != true)
+            throw std::runtime_error("unreadable command buffer classified");
+        engine->map(dcb, 16384, 6);
+        auto install = [&](uint64_t end) {
+            std::array<uint64_t, 4> header{base, top, end, cursor.table};
+            engine->write(dcb, std::bit_cast<std::array<uint8_t, sizeof(header)>>(header));
+        };
+        install(cursor.end);
+        auto exclusive = check(restore);
+        if (!exclusive.stream_restore || exclusive.next || exclusive.pending ||
+            exclusive.context != true || exclusive.command_buffer != true)
+            throw std::runtime_error("exclusive restore lost");
+        for (auto* active : {other, restore}) {
+            auto competing = check(active, other, restore);
+            if (competing.stream_restore != (active == restore) || !competing.next || !competing.pending ||
+                competing.context.has_value() != (active == restore))
+                throw std::runtime_error("wrong active or competing restore");
+        }
+        if (check(nullptr).stream_restore || check(other).context || check(restore, other).pending ||
+            check(restore, nullptr, other).next)
+            throw std::runtime_error("crossed surface passes");
+        auto it = frame.begin();
+        ++it->second;
+        if (check(restore).context != false) throw std::runtime_error("changed context retained");
+        --it->second;
+        auto absent = frame.extract(it);
+        if (check(restore).context) throw std::runtime_error("unavailable context classified");
+        frame.insert(std::move(absent));
+        if (check(restore, nullptr, nullptr, cursor.table).command_buffer != false)
+            throw std::runtime_error("stale restart accepted");
+        install(base);
+        auto stale = check(restore);
+        if (stale.command_buffer != false || stale.context != true)
+            throw std::runtime_error("stale command buffer retained");
         wrapped.wrapper = {};
         if (valid()) throw std::runtime_error("wrapped context accepted without parent");
     }
