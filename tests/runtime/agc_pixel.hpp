@@ -156,7 +156,7 @@ inline void test_agc_pixel() {
             throw std::runtime_error("wrong wrapped parent accepted");
         } catch (const std::runtime_error& e) {
             const auto reason = add ? "invalid_context_caller_frame_mismatch_uc_add_one"
-                                    : "invalid_context_caller_frame_mismatch_uc_copy_one_stream_restore_counts_differ_parent_unknown";
+                                    : "invalid_context_caller_frame_mismatch_uc_copy_one_stream_restore_counts_differ_parent_unknown_no_immediate_restore";
             if (std::string_view(e.what()) != reason) throw;
         }
         if (word(slot) != before || uc.count != 2 || uc.pending != add ||
@@ -217,16 +217,51 @@ inline void test_agc_pixel() {
     put(caller.rbp, caller.parent);
     put(caller.rbp + 8, caller.resume);
     put(caller.parent + 8, topology.parent_resume);
-    try {
-        require_context_caller(true, *copy, uc, false, {.rsp = nested_sp, .rbp = caller.rbp},
-                               main, published, word);
-        throw std::runtime_error("topology parent accepted as nested state");
-    } catch (const std::runtime_error& error) {
-        if (std::string_view(error.what()) !=
-            "invalid_context_caller_frame_mismatch_uc_copy_one_nested_primitive_counts_match_parent_topology") throw;
+    StreamHistory history;
+    auto rejected = [&](std::string_view suffix, std::stop_token cancel = {}) {
+        const auto previous = history.consume(cancel);
+        unsigned reads{};
+        try {
+            require_context_caller(true, *copy, uc, false, {.rsp = nested_sp, .rbp = caller.rbp},
+                                   main, published, [&](uint64_t at) { ++reads; return word(at); }, previous);
+            throw std::runtime_error("topology parent accepted as nested state");
+        } catch (const std::runtime_error& error) {
+            constexpr std::string_view reason =
+                "invalid_context_caller_frame_mismatch_uc_copy_one_nested_primitive_counts_match_parent_topology";
+            if (std::string_view(error.what()) != std::string(reason) + std::string(suffix)) throw;
+        }
+        if (reads != 3 || !published.ready(*engine, packet) || uc.pending || uc.count != 3 ||
+            published.context.list.table != cx.table || published.shader.list.table != sh.table ||
+            published.config.list.table != uc.table)
+            throw std::runtime_error("rejected copy changed reads or publication");
+    };
+    constexpr auto absent = "_no_immediate_restore";
+    rejected(absent); // counts alone
+    for (size_t verified = 1; verified < group->size(); ++verified) {
+        history.returned(main, *group, verified);
+        rejected(absent);
     }
-    if (!published.ready(*engine, packet) || uc.pending || uc.count != 3)
-        throw std::runtime_error("rejected copy changed publication");
+    history.returned(main, main.nested_prim, main.nested_prim.size());
+    rejected(absent);
+    auto completed = [&] { history.returned(main, *group, group->size()); };
+    completed();
+    rejected("_immediate_restore");
+    rejected(absent); // already consumed
+    completed();
+    history.consume({}); // intervening service
+    rejected(absent);
+    completed();
+    std::stop_source cancelled;
+    cancelled.request_stop();
+    rejected(absent, cancelled.get_token());
+    rejected(absent);
+    completed();
+    history = {}; // queue reset
+    rejected(absent);
+    std::swap(main.stream_prim[0], main.stream_prim[1]);
+    completed();
+    rejected(absent);
+    std::swap(main.stream_prim[0], main.stream_prim[1]);
 
     // A second registration with the same UC key cannot be resolved by
     // vector order. Exercise both orders for copy and count publication.
