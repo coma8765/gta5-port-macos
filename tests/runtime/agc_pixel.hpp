@@ -108,7 +108,7 @@ inline void test_agc_pixel() {
     sites(main.prim_update, update.rsp + 0x80);
     sites(main.stream_prim, update.rsp);
     RegisterList cx{packet, table, 114}, sh{packet + 32, table + 4096, 12},
-                 uc{packet + 64, table + 6144, 2, 0, 3};
+                 uc{packet + 64, table + 6144, 2, 0, 4};
     PublishedDraws published;
     auto seed = [&](PublishedList& saved, const RegisterList& list, uint32_t type) {
         put(list.packet, indirect::Packet{type, uint32_t(list.table), 0, 0x80000000u, uint32_t(list.count)});
@@ -127,6 +127,39 @@ inline void test_agc_pixel() {
     put(update.rbp + 8, bias + 0x2676ae);
     put(update.rsp + 0x170, 4ull << 32 | 0x242);
     const auto slot = uc.table + 16;
+    // Use the generated wrapped context from the post-draw controls.
+    // Keep a free UC entry after the restore so capacity cannot explain rejection.
+    const auto& primitive = *main.stream_prim.at(1).callers;
+    const auto dcb = main.stream_prim.front().output;
+    const auto restore_sp = update.rsp + 0x140;
+    const auto owner = stack;
+    main.nested_surface.storage = owner;
+    main.context_return = primitive.parent_resume;
+    auto& restore = main.stream_restore.context;
+    restore = {restore_sp, main.context_return + 256, gs + 4096, 0x20,
+               {owner + 512, 0x6e0, main.context_return + 264, main.context_return + 272}};
+    main.uc_template = ps + 4096;
+    put(main.uc_template, UcPair{0x242, 0});
+    put(restore.state + 16, 4u);
+    put(owner + 0xd50, restore.state);
+    put(restore_sp + 0x68, primitive.parent);
+    put(restore_sp + 0x90, dcb);
+    put(restore_sp + 0xa0, restore.state);
+    put(restore_sp + 0xb8, restore_sp + 0xe8);
+    put(restore_sp + 0xc0, main.context_return);
+    put(restore_sp + 0xd4, restore.selector);
+    put(restore_sp + 0xd8, owner);
+    put(restore_sp + 0xe8, restore_sp + 0x138);
+    put(restore_sp + 0xf0, restore.resume);
+    put(owner + restore.wrapper.slot, restore.wrapper.target);
+    put(restore_sp + 0x128, restore.wrapper.target);
+    for (auto offset : {0x130, 0x188, 0x190}) put(restore_sp + offset, owner);
+    put(restore_sp + 0x138, restore_sp + 0x1a8);
+    put(restore_sp + 0x140, restore.wrapper.resume);
+    put(restore_sp + 0x1a8, restore_sp + 0x228);
+    put(restore_sp + 0x1b0, restore.wrapper.outer);
+    auto restored = [&] { return restore.matches(restore_sp, main.context_return, owner, dcb, word); };
+    const UcOwner producer{UcOperation::state, &restore, &main.nested_surface, dcb};
     PendingUcPair pending;
     auto callback = [&](bool add) {
         const auto ret = bias + (add ? 0x32622 : 0x32612);
@@ -135,16 +168,17 @@ inline void test_agc_pixel() {
             !stream_config_call(*site, update.rsp + 0x140, uc, published.config.list))
             throw std::runtime_error("wrong wrapped UC callback");
         require_context_caller(true, *site, uc, add, update, main, published, word);
+        if (!restored()) throw std::runtime_error("changed restore context");
+        if (!valid_uc_pair(*engine, main.uc_template, restore.state + 16, site->source, slot, add))
+            throw std::runtime_error("invalid restore UC data");
         if (!add) {
             services::guest_memcpy(engine->memory(), slot, site->source, 8);
             uc.pending = 1;
-            pending.copied(site->rsp, site->source, word(site->source),
-                           {.operation = UcOperation::state, .command_buffer = bias}, uc);
+            pending.copied(site->rsp, site->source, word(site->source), producer, uc);
             if (!published.config.copied(*engine, uc)) throw std::runtime_error("UC copy failed");
         } else {
             if (pending.add(*engine, {.rsp = site->rsp, .rdi = uc.packet, .rsi = site->output},
-                            site->source, word(site->source),
-                            {.operation = UcOperation::state, .command_buffer = bias}, uc)) throw std::runtime_error("UC add failed");
+                            site->source, word(site->source), producer, uc)) throw std::runtime_error("UC add failed");
             uc.pending = 0;
             ++uc.count;
             if (!published.config.extend(*engine, uc)) throw std::runtime_error("UC publication failed");
@@ -166,6 +200,28 @@ inline void test_agc_pixel() {
             cx.count != 114 || sh.count != 12 || !published.lists_retained(*engine))
             throw std::runtime_error("rejected callback changed register lists");
         put(parent + 8, bias + 0x1d4b3);
+        put(restore_sp + 0x190, ps);
+        try {
+            callback(add);
+            throw std::runtime_error("stale wrapper advanced UC operation");
+        } catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) != "changed restore context") throw;
+        }
+        put(restore_sp + 0x190, owner);
+        if (add) {
+            auto foreign = restore;
+            auto other = producer;
+            other.context = &foreign;
+            try {
+                pending.add(*engine, {.rsp = update.rsp, .rdi = uc.packet, .rsi = 1},
+                            update.rsp + 0x170, word(slot), other, uc);
+                throw std::runtime_error("foreign context published restore");
+            } catch (const std::runtime_error& e) {
+                if (std::string_view(e.what()) != "invalid_uc_pair_add") throw;
+            }
+        }
+        if (word(slot) != before || !published.lists_retained(*engine) || uc.count != 2 || uc.pending != add)
+            throw std::runtime_error("rejected wrapper changed publication");
         callback(add);
     }
     const auto* group = select_primitive_group(main, update.rsp);
@@ -202,7 +258,8 @@ inline void test_agc_pixel() {
     ++cx.count;
     std::array<uint8_t,8> pair{};
     engine->read(dst_pair, pair);
-    if (cx.count != 115 || sh.count != 12 || uc.count != 3 || std::bit_cast<uint64_t>(pair) != (2ull << 32 | 0x29b) ||
+    if (!restored() || cx.count != 115 || sh.count != 12 || uc.count != 3 ||
+        std::bit_cast<uint64_t>(pair) != (2ull << 32 | 0x29b) ||
         !published.context.extend(*engine, cx) || !published.ready(*engine, packet))
         throw std::runtime_error("wrong wrapped primitive publication");
     // Reproduce the next boundary using generated registrations. The
@@ -219,6 +276,17 @@ inline void test_agc_pixel() {
     put(caller.rbp, caller.parent);
     put(caller.rbp + 8, caller.resume);
     put(caller.parent + 8, topology.parent_resume);
+    // The registered nested copy fails its parent check first. Even the
+    // ordinary topology outer-owner slot aliases a retained wrapper link.
+    const auto outer = nested_sp + 0x258;
+    if (!restore.wrapper_matches(owner, word) || outer != restore_sp + 0x138 ||
+        word(outer) != restore_sp + 0x1a8 || word(outer) == owner || uc.count >= uc.capacity ||
+        select_primitive_group(main, nested_sp) != &main.nested_prim)
+        throw std::runtime_error("missing wrapped topology counterexample");
+    const auto link = word(outer);
+    put(outer, owner);
+    if (restore.wrapper_matches(owner, word)) throw std::runtime_error("owner replaced wrapper link");
+    put(outer, link);
     StreamHistory history;
     auto rejected = [&](std::string_view suffix, std::stop_token cancel = {}) {
         const auto previous = history.consume(cancel);
