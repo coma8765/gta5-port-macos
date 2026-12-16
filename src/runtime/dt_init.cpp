@@ -31,6 +31,7 @@
 #include "runtime/texture_continuation.hpp"
 #include "runtime/stream_copy.hpp"
 #include "runtime/agc_copy_guard.hpp"
+#include "runtime/agc_stream_uc.hpp"
 #include "runtime/shader_upload.hpp"
 #include "services/strings.hpp"
 #include "runtime/sample_decoder.hpp"
@@ -441,7 +442,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::optional<VertexDescriptors> streamed_vertices;
     std::optional<PlatformCall> installed_stream;
     uint64_t vertex_entry{}, vertex_cursor{};
-    PendingUcPair uc_pair;
+    StreamUcSequence uc_pair;
     PendingContextPair cx_pair;
     RegisterList context{}, shader_list{}, config{};
     SyncBuilder sync_builder;
@@ -644,6 +645,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     for (;;) {
         // Consume before any early exit or continuation, even for non-graphics services.
         const auto previous_stream = stream_history.consume(cancel);
+        uc_pair.begin(cancel);
         std::optional<PlatformCall> next;
         const auto& rebind_calls = surface_pass == &main.stream_restore ? main.stream_rebind : main.rebind_calls;
         size_t rebind_site{};
@@ -3421,6 +3423,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (call.service == Service::cx_copy || call.service == Service::sh_copy ||
                        call.service == Service::uc_copy) {
                 if (!run(services::memcpy_binding, [&](const auto& args) {
+                    if (restore_config && !frame_step)
+                        return uc_pair.copy_stream(engine, args, call.source, uc_owner, active_list, saved_list, cancel);
                     indirect::verify_copy(engine, packet, header, table, count, pending);
                     uint64_t source{};
                     if (call.output) {
@@ -3455,8 +3459,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto status = context_pair
                     ? cx_pair.add(engine, args, call.length, call.source, stack_word(engine, call.source))
                     : uc && !frame_step
-                    ? uc_pair.add(engine, args, call.source, stack_word(engine, call.source), uc_owner, active_list)
+                    ? uc_pair.add(engine, args, call.source, stack_word(engine, call.source), uc_owner, active_list,
+                                  restore_config ? &saved_list : nullptr, cancel)
                     : (cx ? agc_cx_add : uc ? agc_uc_add : agc_sh_add)(engine, args);
+                if (restore_config && !frame_step) return status;
                 count += pending;
                 if (restarted_target.published && context_pair) {
                     if (restarting != &main.after_static) {
