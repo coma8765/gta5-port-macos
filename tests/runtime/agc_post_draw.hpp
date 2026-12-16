@@ -1221,6 +1221,30 @@ inline void test_post_draw_list() {
             return compare_restore(*engine, main, active, next, pending, dcb, base, end ? end : cursor.end,
                                    cursor, [&](uint64_t address) { return frame.at(address); });
         };
+        // A reused temporary frame and a changed target must remain
+        // distinguishable even when the selected state still agrees.
+        const PlatformCall copy{Service::uc_copy};
+        auto target_check = [&](std::optional<bool> expected_context) {
+            const auto before = frame;
+            auto result = check(restore);
+            auto read = [&](uint64_t address) { return frame.at(address); };
+            compare_uc_operation(result, *engine, main, copy, {}, dcb, read);
+            if (frame != before || !wrapped.selected(owner, read) || result.context != expected_context ||
+                result.source || result.topology)
+                throw std::runtime_error("target check affected independent evidence");
+            return result.target;
+        };
+        auto& temporary = frame.at(sp + 0x90);
+        ++temporary;
+        if (target_check(false) != true) throw std::runtime_error("temporary change lost retained target");
+        auto target = frame.extract(owner + wrapped.wrapper.slot);
+        if (target_check(std::nullopt)) throw std::runtime_error("missing target classified");
+        ++target.mapped();
+        frame.insert(std::move(target));
+        if (target_check(false) != false) throw std::runtime_error("selected state implied target retention");
+        --frame.at(owner + wrapped.wrapper.slot);
+        --temporary;
+        if (!valid()) throw std::runtime_error("restore fixture not recovered");
         auto missing = check(restore);
         if (missing.command_buffer || missing.context != true)
             throw std::runtime_error("unreadable command buffer classified");

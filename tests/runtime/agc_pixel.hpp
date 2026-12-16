@@ -2,7 +2,7 @@
 #include "runtime/agc_pixel.hpp"
 #include "runtime/agc_copy_guard.hpp"
 #include "runtime/agc_builder.hpp"
-#include "runtime/agc_uc_pair.hpp"
+#include "runtime/agc_uc_contract.hpp"
 #include "runtime/agc_draw_auto.hpp"
 #include "runtime/agc_prim.hpp"
 #include "services/memory.hpp"
@@ -228,6 +228,20 @@ inline void test_agc_pixel() {
                                    main, published, [&](uint64_t at) { ++reads; return word(at); }, previous);
             throw std::runtime_error("topology parent accepted as nested state");
         } catch (const std::runtime_error& error) {
+            if (previous == StreamEvent::restore_complete) {
+                MainCall profile{};
+                profile.nested_surface.storage = stack;
+                profile.stream_restore.context.wrapper = {gs, sizeof(uint64_t)};
+                RestoreChecks checks{.stream_restore = true};
+                bool attempted{};
+                compare_uc_operation(checks, *engine, profile, *copy,
+                    {.rsp = nested_sp, .rsi = copy->source}, 0, [&](uint64_t) -> uint64_t {
+                        attempted = true;
+                        throw std::runtime_error("unavailable target");
+                    });
+                if (!attempted || checks.target || checks.topology || checks.source != true)
+                    throw std::runtime_error("unavailable target affected other UC checks");
+            }
             constexpr std::string_view reason =
                 "invalid_context_caller_frame_mismatch_uc_copy_one_nested_primitive_counts_match_parent_topology";
             if (std::string_view(error.what()) != std::string(reason) + std::string(suffix)) throw;
