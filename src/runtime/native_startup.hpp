@@ -61,8 +61,15 @@ struct PlatformCall {
     struct Callers {
         uint64_t rbp, parent, resume, parent_resume;
         bool matches(const cpu::Registers& r, auto word) const {
-            return r.rbp == rbp && rbp <= UINT64_MAX - 15 && parent <= UINT64_MAX - 15 &&
-                   word(rbp) == parent && word(rbp + 8) == resume && word(parent + 8) == parent_resume;
+            return matches(r, word, [](uint64_t) {});
+        }
+        bool matches(const cpu::Registers& r, auto&& word, auto on_parent_mismatch) const {
+            if (r.rbp != rbp || rbp > UINT64_MAX - 15 || parent > UINT64_MAX - 15 ||
+                word(rbp) != parent || word(rbp + 8) != resume) return false;
+            const auto observed = word(parent + 8);
+            if (observed == parent_resume) return true;
+            on_parent_mismatch(observed);
+            return false;
         }
     };
     std::optional<Callers> callers{};

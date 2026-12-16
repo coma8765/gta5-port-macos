@@ -134,7 +134,7 @@ inline void test_agc_pixel() {
         if (site == main.update_calls.end() ||
             !stream_config_call(*site, update.rsp + 0x140, uc, published.config.list))
             throw std::runtime_error("wrong wrapped UC callback");
-        require_context_caller(true, *site, uc, add, update, main.update_calls, word);
+        require_context_caller(true, *site, uc, add, update, main, published, word);
         if (!add) {
             services::guest_memcpy(engine->memory(), slot, site->source, 8);
             pending.copied(site->rsp, site->source, word(site->source));
@@ -156,7 +156,7 @@ inline void test_agc_pixel() {
             throw std::runtime_error("wrong wrapped parent accepted");
         } catch (const std::runtime_error& e) {
             const auto reason = add ? "invalid_context_caller_frame_mismatch_uc_add_one"
-                                    : "invalid_context_caller_frame_mismatch_uc_copy_one";
+                                    : "invalid_context_caller_frame_mismatch_uc_copy_one_stream_restore_counts_differ_parent_unknown";
             if (std::string_view(e.what()) != reason) throw;
         }
         if (word(slot) != before || uc.count != 2 || uc.pending != add ||
@@ -185,7 +185,7 @@ inline void test_agc_pixel() {
     if (agc_prim(*engine, {.rsp = sp, .rdi = sp + 0x120, .rsi = sp + 8, .rcx = gs, .r8 = 4}))
         throw std::runtime_error("wrapped primitive generation failed");
     put(update.rbp + 8, bias + 0x267711);
-    require_context_caller(true, group->at(2), cx, false, update, main.update_calls, word);
+    require_context_caller(true, group->at(2), cx, false, update, main, published, word);
     const auto dst_pair = table + 8*cx.count;
     services::guest_memcpy(engine->memory(), dst_pair, group->at(2).source, 8);
     cx.pending = 1;
@@ -193,7 +193,7 @@ inline void test_agc_pixel() {
         throw std::runtime_error("unpublished CX pair accepted");
     if (!published.stream_primitive_lists(cx, sh, uc, true))
         throw std::runtime_error("wrong CX pending state");
-    require_context_caller(true, group->at(3), cx, true, update, main.update_calls, word);
+    require_context_caller(true, group->at(3), cx, true, update, main, published, word);
     if (agc_cx_add(*engine, {.rdi = packet, .rsi = group->at(3).output}))
         throw std::runtime_error("CX count update failed");
     cx.pending = 0;

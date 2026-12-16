@@ -3169,7 +3169,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto& list = config_pair ? config : context;
                 const bool add = call.service == Service::cx_add || call.service == Service::uc_add;
                 const bool selected = update_active && (config_pair || add || call.service == Service::cx_copy);
-                require_context_caller(selected, call, list, add, event.exit.state, main.update_calls,
+                require_context_caller(selected, call, list, add, event.exit.state, main, published_draws,
                                        [&](uint64_t a) { return stack_word(engine, a); });
                 const auto dst = list.table + list.count * 8;
                 const auto sp = call.rsp;

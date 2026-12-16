@@ -1,15 +1,47 @@
 #pragma once
 #include "runtime/native_startup.hpp"
 #include "runtime/agc_indirect.hpp"
+#include "runtime/agc_draw_auto.hpp"
 #include <algorithm>
-#include <span>
 #include <string>
+#include <string_view>
 
 namespace ps5::runtime {
-// Diagnose the static update registry only, after the frame check failed.
+// UC callbacks share the stack key of their registered primitive group.
+// This describes the selected profile, not the actual caller.
+inline const char* uc_copy_profile(const MainCall& main, const PlatformCall& call) {
+    const auto* group = select_primitive_group(main, call.rsp);
+    if (group == &main.nested_prim) return "_nested_primitive";
+    if (group == &main.stream_prim) return "_stream_restore";
+    if (group == &main.topology_update || group == &main.nested_topology ||
+        group == &main.target_topology || group == &main.direct_topology) return "_topology";
+    return "_other";
+}
+
+// append_uc_update takes the parent return from the group's interpolant.
+// Count distinct PrimitiveCaller families, not registrations or stack depths.
+inline std::string_view uc_parent_role(const MainCall& main, uint64_t observed) {
+    auto matches = [&](const auto& group) {
+        return group.size() == 4 && group.front().service == Service::interpolant &&
+               group.front().callers && group.front().callers->parent_resume == observed;
+    };
+    const bool state = matches(main.prim_update) || matches(main.nested_prim) || matches(main.stream_prim);
+    const bool topology = matches(main.topology_update) || matches(main.nested_topology);
+    const bool target = matches(main.target_topology);
+    const bool direct = matches(main.direct_topology);
+    if (state + topology + target + direct > 1) return "ambiguous";
+    if (state) return "state";
+    if (topology) return "topology";
+    if (target) return "target";
+    if (direct) return "direct";
+    return "unknown";
+}
+
+// Diagnose only after the frame check failed.
 // CX selection also compares the wrapper with site.length. Use the selected
 // metadata here so diagnostics never read the guest stack again.
-inline std::string context_frame_reason(const PlatformCall& call, std::span<const PlatformCall> updates) {
+inline std::string context_frame_reason(const PlatformCall& call, const MainCall& main,
+                                        const PublishedDraws& published, std::string_view parent_role) {
     const char* service;
     switch (call.service) {
     case Service::cx_copy: service = "cx_copy"; break;
@@ -19,21 +51,34 @@ inline std::string context_frame_reason(const PlatformCall& call, std::span<cons
     default: return "invalid_context_caller_frame";
     }
     const bool cx = call.service == Service::cx_copy || call.service == Service::cx_add;
-    const auto matches = std::ranges::count_if(updates, [&](const PlatformCall& site) {
+    const auto matches = std::ranges::count_if(main.update_calls, [&](const PlatformCall& site) {
         return site.service == call.service && site.return_pc == call.return_pc && site.rsp == call.rsp &&
                (!cx || site.length == call.length);
     });
-    return std::string("invalid_context_caller_frame_") + (call.callers ? "mismatch_" : "missing_") +
-           service + (matches == 0 ? "_none" : matches == 1 ? "_one" : "_multiple");
+    auto reason = std::string("invalid_context_caller_frame_") + (call.callers ? "mismatch_" : "missing_") +
+                  service + (matches == 0 ? "_none" : matches == 1 ? "_one" : "_multiple");
+    if (call.service == Service::uc_copy) {
+        // Final stream CX append after 114 pairs. Counts alone do not prove ordering or retention.
+        const bool counts = published.context.list.count == 115 && published.shader.list.count == 12 &&
+                            published.config.list.count == 3;
+        reason += uc_copy_profile(main, call);
+        reason += counts ? "_counts_match_parent_" : "_counts_differ_parent_";
+        reason += parent_role;
+    }
+    return reason;
 }
 
 // Preserve short-circuit order. A rejected service must not read a frame.
 inline void require_context_caller(bool selected, const PlatformCall& call, const RegisterList& list,
-                                   bool add, const cpu::Registers& state, std::span<const PlatformCall> updates,
-                                   auto word) {
+                                   bool add, const cpu::Registers& state, const MainCall& main,
+                                   const PublishedDraws& published, auto word) {
     if (!selected) throw std::runtime_error("invalid_context_caller_service");
-    if (!call.callers || !call.callers->matches(state, word))
-        throw std::runtime_error(context_frame_reason(call, updates));
+    std::string_view parent_role = "not_evaluated";
+    auto mismatch = [&](uint64_t observed) {
+        if (call.service == Service::uc_copy) parent_role = uc_parent_role(main, observed);
+    };
+    if (!call.callers || !call.callers->matches(state, word, mismatch))
+        throw std::runtime_error(context_frame_reason(call, main, published, parent_role));
     if (!list.table || list.drawn) throw std::runtime_error("invalid_context_caller_list");
     if (list.count > list.capacity || call.output > list.capacity - list.count)
         throw std::runtime_error("invalid_context_caller_capacity");

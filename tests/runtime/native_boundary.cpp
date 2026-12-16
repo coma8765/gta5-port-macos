@@ -38,7 +38,9 @@ void require(bool ok, const char* reason) {
 
 void context_diagnostics() {
     PlatformCall call{Service::cx_copy, 0, 0, 0, 2};
-    std::vector<PlatformCall> updates;
+    MainCall main{};
+    PublishedDraws published{};
+    auto& updates = main.update_calls;
     RegisterList list{};
     const cpu::Registers state{.rbp = 16};
     auto expect = [&](bool selected, bool add, unsigned reads, std::string_view reason) {
@@ -50,7 +52,7 @@ void context_diagnostics() {
             return values[seen++];
         };
         try {
-            require_context_caller(selected, call, list, add, state, updates, word);
+            require_context_caller(selected, call, list, add, state, main, published, word);
         } catch (const std::runtime_error& error) {
             if (reason.empty() || reason != error.what()) throw;
             require(seen == reads, "wrong failure precedence");
@@ -91,7 +93,63 @@ void context_diagnostics() {
     other = call;
     ++other.length; // UC selection does not inspect the CX wrapper key.
     updates.push_back(other);
-    expect(true, false, 2, "invalid_context_caller_frame_mismatch_uc_copy_multiple");
+    expect(true, false, 2, "invalid_context_caller_frame_mismatch_uc_copy_multiple_other_counts_differ_parent_not_evaluated");
+    published.context.list.count = 115;
+    published.shader.list.count = 12;
+    published.config.list.count = 3;
+    main.nested_prim.assign(4, call);
+    expect(true, false, 2, "invalid_context_caller_frame_mismatch_uc_copy_multiple_nested_primitive_counts_match_parent_not_evaluated");
+    for (auto* saved : {&published.context, &published.shader, &published.config}) {
+        --saved->list.count;
+        expect(true, false, 2, "invalid_context_caller_frame_mismatch_uc_copy_multiple_nested_primitive_counts_differ_parent_not_evaluated");
+        ++saved->list.count;
+    }
+    main.nested_prim.clear();
+    for (auto* group : {&main.topology_update, &main.nested_topology, &main.target_topology, &main.direct_topology}) {
+        group->assign(4, call);
+        expect(true, false, 2, "invalid_context_caller_frame_mismatch_uc_copy_multiple_topology_counts_match_parent_not_evaluated");
+        group->clear();
+    }
+    constexpr std::string_view prefix = "invalid_context_caller_frame_mismatch_uc_copy_multiple_other_counts_match_parent_";
+    auto parent = [&](unsigned reads, const char* role) {
+        expect(true, false, reads, std::string(prefix) + role);
+    };
+    call.callers = PlatformCall::Callers{0,32,1,3};
+    parent(0, "not_evaluated");
+    call.callers = PlatformCall::Callers{16,48,1,3};
+    parent(1, "not_evaluated");
+    call.callers = PlatformCall::Callers{16,32,1,3};
+    parent(3, "unknown");
+    // Different registered depths may share a family. Different families
+    // with the same parent return cannot be distinguished by this read.
+    auto profile = [&](auto& group) {
+        group.resize(4);
+        auto& site = group.front();
+        site.service = Service::interpolant;
+        site.rsp = call.rsp + 16;
+        site.callers = PlatformCall::Callers{32,48,1,2};
+    };
+    profile(main.prim_update);
+    profile(main.stream_prim);
+    profile(main.nested_prim);
+    parent(3, "state");
+    profile(main.topology_update);
+    parent(3, "ambiguous");
+    main.prim_update.clear();
+    main.stream_prim.clear();
+    main.nested_prim.clear();
+    profile(main.nested_topology);
+    parent(3, "topology");
+    main.nested_topology.clear();
+    main.topology_update.clear();
+    profile(main.target_topology);
+    parent(3, "target");
+    profile(main.direct_topology);
+    parent(3, "ambiguous");
+    main.target_topology.clear();
+    parent(3, "direct");
+    call.callers->parent_resume = 2;
+    expect(true, false, 3, "invalid_context_caller_list");
     call.service = Service::uc_add;
     updates.push_back(call);
     call.callers.reset();
