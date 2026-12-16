@@ -86,16 +86,23 @@ struct PostDrawContext {
                word(owner + slot) == state;
     }
 
-    bool matches(uint64_t frame, uint64_t caller, uint64_t owner, uint64_t dcb, auto word) const {
-        const bool wrapped = wrapper.resume != 0;
-        if (!sp || sp != frame || sp > UINT64_MAX - (wrapped ? 0x228 : 0x1d8) ||
-            !caller || !resume || !dcb || !selected(owner, word)) return false;
-        if (wrapped && (!wrapper.target || !wrapper.slot || !wrapper.outer ||
+    // The surface wrapper can outlive the state helper that used this frame.
+    bool wrapper_matches(uint64_t owner, auto&& word) const {
+        if (!wrapper.resume || !owner || !sp || sp > UINT64_MAX - 0x228) return false;
+        if (!wrapper.target || !wrapper.slot || !wrapper.outer ||
             owner > UINT64_MAX - wrapper.slot || owner + wrapper.slot > UINT64_MAX - 7 ||
             word(owner + wrapper.slot) != wrapper.target || word(sp + 0x128) != wrapper.target ||
             word(sp + 0x130) != owner || word(sp + 0x138) != sp + 0x1a8 ||
             word(sp + 0x140) != wrapper.resume || word(sp + 0x188) != owner || word(sp + 0x190) != owner ||
-            word(sp + 0x1a8) != sp + 0x228 || word(sp + 0x1b0) != wrapper.outer)) return false;
+            word(sp + 0x1a8) != sp + 0x228 || word(sp + 0x1b0) != wrapper.outer) return false;
+        return true;
+    }
+
+    bool matches(uint64_t frame, uint64_t caller, uint64_t owner, uint64_t dcb, auto word) const {
+        const bool wrapped = wrapper.resume != 0;
+        if (!sp || sp != frame || sp > UINT64_MAX - (wrapped ? 0x228 : 0x1d8) ||
+            !caller || !resume || !dcb || !selected(owner, word)) return false;
+        if (wrapped && !wrapper_matches(owner, word)) return false;
         return word(sp + 0x68) == sp + 0xb8 && word(sp + 0x90) == dcb &&
                word(sp + 0xa0) == state && word(sp + 0xb8) == sp + 0xe8 &&
                word(sp + 0xc0) == caller && uint32_t(word(sp + 0xd4)) == selector &&

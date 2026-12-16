@@ -2,6 +2,7 @@
 #include "runtime/agc_copy_guard.hpp"
 #include "runtime/agc_uc_pair.hpp"
 #include "runtime/agc_direct.hpp"
+#include "runtime/agc_topology.hpp"
 #include "runtime/restore_checks.hpp"
 
 namespace ps5::runtime {
@@ -22,6 +23,15 @@ inline RestoreChecks compare_restore(cpu::Engine& engine, const MainCall& main,
             // Unreadable context. Preserve the rejection and check the DCB independently.
         }
     }
+    const auto& wrapper = context.wrapper;
+    if (result.stream_restore && context.sp && main.nested_surface.storage &&
+        wrapper.resume && wrapper.target && wrapper.slot && wrapper.outer) {
+        try {
+            result.wrapper = context.wrapper_matches(main.nested_surface.storage, word);
+        } catch (...) {
+            // An unreadable wrapper does not change the original rejection.
+        }
+    }
     if (!dcb || !base || !restart_end || !cursor.end || !cursor.table) return result;
     try {
         if (cursor.end != restart_end) result.command_buffer = false;
@@ -37,6 +47,48 @@ inline RestoreChecks compare_restore(cpu::Engine& engine, const MainCall& main,
         // Diagnostic failures leave this check unavailable.
     }
     return result;
+}
+
+// Necessary conditions only. Unreadable inputs leave just that observation
+// unavailable. Never use these results to authorize a service.
+inline void compare_uc_operation(RestoreChecks& checks, cpu::Engine& engine, const MainCall& main,
+        const PlatformCall& call, const cpu::Registers& args, uint64_t dcb, auto&& word) noexcept {
+    checks.source.reset();
+    checks.target.reset();
+    checks.topology.reset();
+    if (call.service != Service::uc_copy) return;
+    if (call.output == 1 && call.source && args.rsi)
+        checks.source = args.rsi == call.source;
+    const auto owner = main.nested_surface.storage;
+    if (!checks.stream_restore || !owner) return;
+    const auto& post = main.stream_restore.context;
+    const auto& wrapper = post.wrapper;
+    if (wrapper.slot && wrapper.target && owner <= UINT64_MAX - wrapper.slot &&
+        owner + wrapper.slot <= UINT64_MAX - 7) {
+        try {
+            checks.target = word(owner + wrapper.slot) == wrapper.target;
+        } catch (...) {
+            // The topology data may still be readable.
+        }
+    }
+    const uint64_t slot = 0x948 + uint64_t(post.selector) * 32 + 8;
+    if (!post.state || !args.rsp || args.rsp > UINT64_MAX - 0x2a8 || !dcb ||
+        dcb > UINT64_MAX - 0x41c - 3 || owner > UINT64_MAX - slot - 7) return;
+    try {
+        bool available = true;
+        auto read = [&](uint64_t at, auto& value) {
+            available = engine.memory().read(at, {reinterpret_cast<uint8_t*>(&value), sizeof(value)})
+                        == cpu::CopyResult::ok;
+            return available;
+        };
+        const TopologyState data{args.rsp, dcb, post.selector, post.selector == 0x28};
+        uint64_t state{};
+        const bool matches = data.selected(read, owner, slot, post.state) &&
+                             data.inputs(read, state) && state == owner && data.mode(read, state);
+        if (available) checks.topology = matches;
+    } catch (...) {
+        // Preserve the original failure.
+    }
 }
 
 // Evidence only, after rejection. Read the actual memcpy arguments without

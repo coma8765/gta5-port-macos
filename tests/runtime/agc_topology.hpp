@@ -1,5 +1,7 @@
 #pragma once
 #include "runtime/agc_topology.hpp"
+#include "runtime/agc_uc_contract.hpp"
+#include "prim_update.hpp"
 #include "runtime/agc_pixel_frame.hpp"
 #include "runtime/agc_draw_auto.hpp"
 #include "runtime/agc_uc_pair.hpp"
@@ -114,6 +116,87 @@ inline void test_agc_topology() {
         engine->write(0x100000, topology_frame);
         if (context() || !after() || !durable())
             throw std::runtime_error("topology frame reuse lost durable graphics state");
+        // A topology parent and identical UC words do not establish the
+        // initiating operation. Compare the two ordinary producer contracts
+        // at one synthetic depth without registering either in the session.
+        using namespace runtime;
+        auto copy_site = [&](live_profile::PrimitiveCaller role) {
+            std::vector<PlatformCall> group, updates;
+            live_profile::append_prim_update(group, bias, sp, role);
+            live_profile::append_uc_update(updates, bias, sp, group.front().callers->parent_resume);
+            return updates.front();
+        };
+        const auto topology = copy_site(live_profile::PrimitiveCaller::topology);
+        const auto nested = copy_site(live_profile::PrimitiveCaller::state);
+        const auto& frame = *topology.callers;
+        store(frame.rbp, frame.parent);
+        store(frame.rbp + 8, frame.resume);
+        store(topology.source, UcPair{0x242, 4});
+        cpu::Registers request{.rsp = sp, .rdi = table + list.count * sizeof(UcPair),
+                               .rsi = topology.source, .rdx = sizeof(UcPair), .rbp = frame.rbp};
+        MainCall main{};
+        main.stream_restore.context = post;
+        main.nested_surface.storage = state;
+        auto snapshot = [&] {
+            std::array<uint8_t, 4 * 16384> pages{};
+            std::span<uint8_t> bytes = pages;
+            for (auto start : {uint64_t{0x100000}, state, dcb & ~uint64_t{16383}, base}) {
+                engine->read(start, bytes.first(16384));
+                bytes = bytes.subspan(16384);
+            }
+            return pages;
+        };
+        auto observe = [&] {
+            const auto before = snapshot();
+            RestoreChecks checks{.stream_restore = true};
+            compare_uc_operation(checks, *engine, main, nested, request, dcb, word);
+            if (snapshot() != before) throw std::runtime_error("UC observation changed guest data");
+            return checks;
+        };
+        auto check_operation = [&](bool same_source, bool same_state) {
+            // Every case preserves both pair calculations, the published
+            // list, the selected state and the topology-only parent match.
+            if (!durable() || context() || !frame.matches(request, word) ||
+                nested.callers->matches(request, word) ||
+                !valid_uc_pair(*engine, base + 32, post.state + 16, request.rsi, request.rdi, false) ||
+                !valid_uc_pair(*engine, base + 32, dcb + 0x41c, request.rsi, request.rdi, false))
+                throw std::runtime_error("ordinary UC comparison lost shared evidence");
+            const auto checks = observe();
+            if (checks.source != same_source || checks.topology != same_state || checks.target ||
+                after() != same_state || !saved.retained(*engine))
+                throw std::runtime_error("wrong initiating topology operation");
+        };
+        check_operation(true, true);
+        request.rsi = source; // identical pair at an unrelated source
+        check_operation(false, true);
+        request.rsi = topology.source;
+        for (auto address : {sp + 0x1c0, sp + 0x1c8, sp + 0x1d4, sp + 0x1f4, state + 0xd48}) {
+            std::array<uint8_t, 1> byte{};
+            engine->read(address, byte);
+            store(address, uint8_t(byte.front() ^ 1));
+            check_operation(true, false);
+            engine->write(address, byte);
+            check_operation(true, true);
+        }
+        store(dcb + 0x41c, 2u);
+        if (observe().topology != false || after()) throw std::runtime_error("changed topology mode retained");
+        store(dcb + 0x41c, 4u);
+        request.rsi = 0;
+        const auto no_source = observe();
+        if (no_source.source || no_source.topology != true)
+            throw std::runtime_error("missing source hid readable topology");
+        request.rsi = topology.source;
+        request.rsp = end + bytes; // outside the generated mappings
+        const auto unreadable = observe();
+        if (unreadable.source != true || unreadable.topology)
+            throw std::runtime_error("unavailable topology classified");
+        request.rsp = sp;
+        // Full validation must still reject a changed outer owner even
+        // when every measured graphics condition holds.
+        store(sp + 0x258, uint64_t{});
+        if (after() || observe().topology != true)
+            throw std::runtime_error("topology data substituted for full validation");
+        engine->write(0x100000, topology_frame);
         // The state helper saves the DCB where topology saves its return.
         // Restoring that old local breaks topology, without changing graphics.
         store(post.sp + 0x90, dcb);

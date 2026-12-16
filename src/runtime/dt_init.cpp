@@ -3180,10 +3180,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     rejected_uc_copy = rejected_uc_copy_contract(previous_stream, call.service, error.what(),
                         engine, event.exit.state, config, published_draws.config, main.uc_template, command_buffer,
                         active_context(), main.nested_surface.storage);
-                    if (rejected_uc_copy)
+                    if (rejected_uc_copy) {
+                        auto word = [&](uint64_t a) { return stack_word(engine, a); };
                         rejected_restore = compare_restore(engine, main, surface_pass, next_pass, pending_context,
-                            command_buffer, command_base, restart_end, pixel_cursor,
-                            [&](uint64_t a) { return stack_word(engine, a); });
+                            command_buffer, command_base, restart_end, pixel_cursor, word);
+                        compare_uc_operation(rejected_restore, engine, main, call, event.exit.state,
+                                             command_buffer, word);
+                    }
                     throw;
                 }
                 const auto dst = list.table + list.count * 8;
