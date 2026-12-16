@@ -1,0 +1,110 @@
+#pragma once
+#include "runtime/agc_direct.hpp"
+#include "runtime/agc_stream_uc.hpp"
+#include "runtime/agc_topology.hpp"
+
+namespace ps5::runtime {
+// Each verified return can arm one successor. The UC pair and following
+// primitive callbacks share the same live wrapper and list allocation.
+struct StreamTopology {
+    const NestedSurface* target;
+    uint64_t dcb, base;
+    PixelCursor cursor;
+    RegisterList cx, sh, uc;
+    enum class Phase { copy, add, primitive } phase{};
+
+    const std::vector<PlatformCall>* primitive_group(const MainCall& main) const {
+        const auto& group = main.stream_topology_prim;
+        constexpr std::array order{Service::interpolant, Service::prim, Service::cx_copy, Service::cx_add};
+        if (phase != Phase::primitive || main.stream_topology.size() != 2 ||
+            !std::ranges::equal(group, order, {}, &PlatformCall::service) ||
+            group.front().rsp != main.stream_topology.front().rsp || group.front().output != dcb ||
+            group[2].source != group[3].source || group[2].output != 1 || group[3].output != 1)
+            return nullptr;
+        return &group;
+    }
+
+    static const std::vector<PlatformCall>* entry(const MainCall& main, uint64_t sp,
+                                                   const std::optional<StreamTopology>& next) {
+        if (next && next->phase == Phase::primitive && !main.stream_topology.empty() &&
+            main.stream_topology.front().rsp == sp) return next->primitive_group(main);
+        return select_primitive_group(main, sp);
+    }
+
+    const PlatformCall* select(const MainCall& main, const PlatformCall& ordinary) const {
+        const auto& sites = main.stream_topology;
+        if (phase == Phase::primitive || sites.size() != 2 ||
+            main.stream_topology_prim.size() != 4 || !main.stream_topology_prim[1].callers ||
+            sites[0].service != Service::uc_copy || sites[1].service != Service::uc_add ||
+            sites[0].source != sites[1].source || sites[0].rsp != sites[1].rsp) return nullptr;
+        const auto& op = sites[phase == Phase::add];
+        if (op.service != ordinary.service || op.return_pc != ordinary.return_pc ||
+            op.trap_pc != ordinary.trap_pc || op.rsp != ordinary.rsp || op.source != ordinary.source ||
+            op.length != ordinary.length || op.options != ordinary.options || op.output != 1 ||
+            !op.callers || !ordinary.callers || op.callers->parent_resume == ordinary.callers->parent_resume ||
+            op.callers->parent_resume != main.stream_topology_prim[1].callers->resume ||
+            select_primitive_group(main, op.rsp) != &main.nested_prim) return nullptr;
+        return &op;
+    }
+
+    bool matches(cpu::Engine& engine, const MainCall& main, const PlatformCall& op,
+                 const NestedSurface* current, uint64_t command, uint64_t bottom, PixelCursor live,
+                 const RegisterList& context, const RegisterList& shader, const RegisterList& config,
+                 const PublishedDraws& published, auto&& word) const {
+        auto same = [&](const RegisterList& prior, const RegisterList& active, const RegisterList& saved,
+                       uint64_t pending) {
+            auto retained = [&](const RegisterList& list) {
+                return list.packet == prior.packet && list.table == prior.table && list.count == prior.count &&
+                       list.capacity == prior.capacity && list.pending == pending && !list.drawn;
+            };
+            const auto top = base + 4 * 1024 * 1024; // checked by valid_command_buffer
+            return prior.packet >= base && prior.packet <= cursor.end &&
+                   cursor.end - prior.packet >= sizeof(indirect::Packet) &&
+                   prior.table >= cursor.table && prior.table <= top &&
+                   prior.count <= prior.capacity && prior.capacity <= (top - prior.table) / sizeof(UcPair) &&
+                   !prior.pending && !prior.drawn && retained(active) && retained(saved);
+        };
+        const bool primitive = phase == Phase::primitive;
+        if (primitive && (!primitive_group(main) || cx.count >= cx.capacity)) return false;
+        auto expected_uc = uc;
+        if (primitive) ++expected_uc.count; // only the verified UC add advanced the list
+        if (!target || target != current || command != dcb || bottom != base || !cursor.end || !cursor.table ||
+            live.end != cursor.end || live.table != cursor.table ||
+            !valid_command_buffer(engine, dcb, base, cursor.end, false, cursor.table) ||
+            !same(cx, context, published.context.list, primitive && op.service == Service::cx_add) ||
+            !same(sh, shader, published.shader.list, 0) ||
+            !same(expected_uc, config, published.config.list, phase == Phase::add) || uc.count >= uc.capacity ||
+            uc.capacity > published.config.bytes.size() / sizeof(UcPair) ||
+            uc.table > UINT64_MAX - uc.capacity * sizeof(UcPair) || !published.lists_retained(engine))
+            return false;
+
+        const auto& post = main.stream_restore.context;
+        const auto owner = main.nested_surface.storage;
+        const auto& anchor = primitive ? main.stream_topology.front() : op;
+        const auto sp = anchor.rsp;
+        if (main.stream_topology_prim.size() != 4 || !main.stream_topology_prim[1].callers ||
+            !anchor.callers || !sp || sp > UINT64_MAX - 0x2a8 ||
+            post.sp != sp + 0x120 || !post.resume || post.resume != main.stream_restore.state_return ||
+            post.selector != 0x20 ||
+            dcb > UINT64_MAX - 0x41c - 3 || !post.wrapper_matches(owner, word) || !post.selected(owner, word))
+            return false;
+        const auto& inner = *main.stream_topology_prim[1].callers;
+        if (anchor.callers->parent != inner.rbp || word(inner.rbp) != inner.parent ||
+            word(inner.rbp + 8) != inner.resume || word(inner.parent) != post.sp + 0xe8 ||
+            word(inner.parent + 8) != inner.parent_resume || word(post.sp + 0xe8) != post.sp + 0x138 ||
+            word(post.sp + 0xf0) != post.resume) return false;
+        auto read = [&](uint64_t address, auto& value) {
+            return engine.memory().read(address, {reinterpret_cast<uint8_t*>(&value), sizeof(value)}) ==
+                   cpu::CopyResult::ok;
+        };
+        const TopologyState data{sp, dcb, post.selector, false};
+        uint64_t state{};
+        return data.selected(read, owner, data.selector_offset() + 8, post.state) &&
+               data.inputs(read, state) && state == owner && data.mode(read, state) &&
+               // After publication, lists_retained owns the UC bytes. The
+               // helper may now reuse its temporary source.
+               (primitive || valid_uc_pair(engine, main.uc_template, dcb + 0x41c, op.source,
+                                           uc.table + uc.count * sizeof(UcPair), phase == Phase::add));
+    }
+};
+}

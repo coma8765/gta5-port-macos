@@ -16,11 +16,12 @@ enum class StreamEvent { none, restore_complete };
 class StreamHistory {
     StreamEvent pending{};
 public:
-    void returned(const MainCall& main, const std::vector<PlatformCall>& group, size_t verified) {
+    bool returned(const MainCall& main, const std::vector<PlatformCall>& group, size_t verified) {
         constexpr std::array order{Service::interpolant, Service::prim, Service::cx_copy, Service::cx_add};
-        pending = &group == &main.stream_prim && verified == order.size() &&
-                  std::ranges::equal(group, order, {}, &PlatformCall::service)
-                  ? StreamEvent::restore_complete : StreamEvent::none;
+        const bool complete = &group == &main.stream_prim && verified == order.size() &&
+                              std::ranges::equal(group, order, {}, &PlatformCall::service);
+        pending = complete ? StreamEvent::restore_complete : StreamEvent::none;
+        return complete;
     }
 
     StreamEvent consume(const std::stop_token& cancel) {

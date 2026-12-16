@@ -31,7 +31,7 @@
 #include "runtime/texture_continuation.hpp"
 #include "runtime/stream_copy.hpp"
 #include "runtime/agc_copy_guard.hpp"
-#include "runtime/agc_stream_uc.hpp"
+#include "runtime/agc_stream_topology.hpp"
 #include "runtime/shader_upload.hpp"
 #include "services/strings.hpp"
 #include "runtime/sample_decoder.hpp"
@@ -449,6 +449,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     PixelSyncOrder pixel_order;
     StreamStep stream_step = StreamStep::inactive;
     StreamHistory stream_history;
+    std::optional<StreamTopology> stream_successor;
     OuterViewport stream_viewport{};
     RegisterSnapshot<128> stream_surface{};
     size_t stream_sync_index{};
@@ -646,6 +647,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         // Consume before any early exit or continuation, even for non-graphics services.
         const auto previous_stream = stream_history.consume(cancel);
         uc_pair.begin(cancel);
+        auto successor = std::exchange(stream_successor, std::nullopt);
+        bool topology_step = false;
+        bool stream_primitive = false;
         std::optional<PlatformCall> next;
         const auto& rebind_calls = surface_pass == &main.stream_restore ? main.stream_rebind : main.rebind_calls;
         size_t rebind_site{};
@@ -999,8 +1003,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 next->source = r.rdi;
             } else if (update_active && main.prim_update.size() == 4 && joined_workers == parked.size() &&
                        lookup == main.launch_calls.end() && (prim_index || ret == main.prim_update.front().return_pc)) {
-                if (!prim_index) prim_group = select_primitive_group(main, event.exit.state.rsp);
+                if (!prim_index) prim_group = StreamTopology::entry(main, event.exit.state.rsp, successor);
                 if (!prim_group) return event;
+                stream_primitive = prim_group == &main.stream_topology_prim;
                 auto op = (*prim_group)[prim_index];
                 if (line_list() && prim_group == &main.topology_update && op.callers) {
                     auto& caller = *op.callers;
@@ -1011,7 +1016,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (ret != op.return_pc || event.exit.state.rsp != op.rsp || !op.callers ||
                     !op.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
                     command_buffer != prim_group->front().output) return event;
-                if (prim_group == topology_group(sp)) {
+                if (stream_primitive) {
+                    if (!successor || successor->phase != StreamTopology::Phase::primitive ||
+                        cancel.stop_requested() || stream_step != StreamStep::inactive ||
+                        surface_pass != &main.stream_restore || next_pass || pending_context ||
+                        pixel_cursor.end != restart_end ||
+                        !successor->matches(engine, main, op, nested_target, command_buffer, command_base,
+                                            pixel_cursor, context, shader_list, config, published_draws,
+                                            [&](uint64_t a) { return stack_word(engine, a); })) return event;
+                } else if (prim_group == topology_group(sp)) {
                     if (!topology_owner(sp, prim_group)) return event;
                 } else if (stack_word(engine, sp + 0x1a8) != sp + 0x1f8 ||
                            stack_word(engine, sp + 0x200) != main.context_return ||
@@ -1108,7 +1121,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (callback->service == Service::copy &&
                     !matches_update_copy(*callback, event.exit.state, *main.continuation, heap))
                     return event;
-                if (callback->surface_sync && callback->callers && !main.surface_passes.empty() &&
+                if (successor && successor->phase != StreamTopology::Phase::primitive &&
+                    (callback->service == Service::uc_copy || callback->service == Service::uc_add) &&
+                    callback->rsp == main.stream_restore.context.sp - 0x120) {
+                    const auto* op = successor->select(main, *callback);
+                    if (!op || cancel.stop_requested()) return event;
+                    next = *op;
+                    topology_step = true;
+                } else if (callback->surface_sync && callback->callers && !main.surface_passes.empty() &&
                     callback->callers->parent_resume == main.surface_passes.front().surface_return &&
                     (callback->service == Service::event_write ||
                      (callback->service == Service::acquire && !callback->source))) {
@@ -1251,6 +1271,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
              !stream_config_call(call, restore_sp, config, published_draws.config.list) ||
              !valid_command_buffer(engine, command_buffer, command_base, restart_end, false, pixel_cursor.table)))
             return event;
+        if (topology_step && (frame_step || stream_step != StreamStep::inactive ||
+            surface_pass != &main.stream_restore || next_pass || pending_context ||
+            pixel_cursor.end != restart_end)) return event;
         if (restore_writer != (stream_step == StreamStep::writer)) return event;
         if (restore_writer &&
             (surface_pass != &main.stream_restore || context.count != 114 || shader_list.count != 12 ||
@@ -3197,6 +3220,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (call.output != 1 || !prim_pair || stack_word(engine, call.source) != prim_pair ||
                         (add && stack_word(engine, dst) != prim_pair))
                         throw std::runtime_error("invalid_primitive_pair");
+                } else if (topology_step) {
+                    if (!successor->matches(engine, main, call, nested_target, command_buffer, command_base,
+                                            pixel_cursor, context, shader_list, config, published_draws,
+                                            [&](uint64_t a) { return stack_word(engine, a); }))
+                        throw std::runtime_error("invalid_topology_pair");
+                    uc_owner.operation = UcOperation::topology;
                 } else if (const auto* group = topology_group(sp); config_pair && group) {
                     if (call.output != 1 || !topology_owner(sp, group) ||
                         !valid_uc_pair(engine, main.uc_template, command_buffer + 0x41c, call.source, dst, add))
@@ -3374,6 +3403,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 uc_owner.target = nested_target;
                 uc_owner.command_buffer = command_buffer;
             }
+            const bool stream_pair = (restore_config || topology_step) && !frame_step;
             auto& active_list = cx ? context : uc ? config : shader_list;
             auto& saved_list = cx ? published_context : uc ? published_draws.config : published_draws.shader;
             auto& [packet, table, count, pending, capacity, drawn] = active_list;
@@ -3423,7 +3453,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (call.service == Service::cx_copy || call.service == Service::sh_copy ||
                        call.service == Service::uc_copy) {
                 if (!run(services::memcpy_binding, [&](const auto& args) {
-                    if (restore_config && !frame_step)
+                    if (stream_pair)
                         return uc_pair.copy_stream(engine, args, call.source, uc_owner, active_list, saved_list, cancel);
                     indirect::verify_copy(engine, packet, header, table, count, pending);
                     uint64_t source{};
@@ -3449,6 +3479,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (uc && !frame_step) uc_pair.copied(args.rsp, source, stack_word(engine, source), uc_owner, active_list);
                     return result;
                 })) return event;
+                if (topology_step) {
+                    successor->phase = StreamTopology::Phase::add;
+                    stream_successor = *successor;
+                }
             } else if (!run(cx ? cx_add_binding : uc ? uc_add_binding : sh_add_binding, [&](const auto& args) {
                 indirect::verify_list(engine, packet, header, table, count);
                 if (args.rdi != packet || args.rsi != pending)
@@ -3460,9 +3494,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     ? cx_pair.add(engine, args, call.length, call.source, stack_word(engine, call.source))
                     : uc && !frame_step
                     ? uc_pair.add(engine, args, call.source, stack_word(engine, call.source), uc_owner, active_list,
-                                  restore_config ? &saved_list : nullptr, cancel)
+                                  stream_pair ? &saved_list : nullptr, cancel)
                     : (cx ? agc_cx_add : uc ? agc_uc_add : agc_sh_add)(engine, args);
-                if (restore_config && !frame_step) return status;
+                if (stream_pair) return status;
                 count += pending;
                 if (restarted_target.published && context_pair) {
                     if (restarting != &main.after_static) {
@@ -3481,6 +3515,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("changed_published_registers");
                 return status;
             })) return event;
+            if (topology_step && call.service == Service::uc_add) {
+                successor->phase = StreamTopology::Phase::primitive;
+                stream_successor = *successor;
+            }
             break;
         }
         case Service::reset_queue:
@@ -3774,9 +3812,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     pixel_cursor = {restart_end, interpolants.table};
                 }
             }
+            if (prim_step && stream_primitive && prim_index + 1 < prim_group->size())
+                stream_successor = *successor;
             if (prim_step && ++prim_index == prim_group->size()) {
                 if (restore_primitive) {
-                    stream_history.returned(main, *prim_group, prim_index);
+                    if (stream_history.returned(main, *prim_group, prim_index) &&
+                        !next_pass && !pending_context && !main.stream_topology.empty())
+                        stream_successor = StreamTopology{nested_target, command_buffer, command_base,
+                                                          pixel_cursor, context, shader_list, config};
                     stream_step = StreamStep::inactive;
                 }
                 if (surface_pass == &main.later_restore && prim_group == &main.topology_update) {

@@ -779,6 +779,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 restore.context.sp = stream_sp + 16;
                                 primitive_sites(startup.main_call->stream_prim, restore.context.sp - 0x140,
                                                 PrimitiveCaller::state);
+                                stream_topology_sites(*startup.main_call, image.bias);
                                 append_rebind_group(startup.main_call->stream_rebind, image.bias,
                                                     restore.context.sp - 0x110);
                                 restore.context.wrapper = {image.bias + 0x2d766f4, 0x6e0,
