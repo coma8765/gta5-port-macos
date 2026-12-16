@@ -9,7 +9,7 @@
 #include "runtime/agc_viewport.hpp"
 #include "runtime/agc_vertex_copy.hpp"
 #include "runtime/agc_pair.hpp"
-#include "runtime/agc_uc_pair.hpp"
+#include "runtime/agc_uc_contract.hpp"
 #include "runtime/agc_topology.hpp"
 #include "runtime/agc_rebind.hpp"
 #include "runtime/agc_pixel_frame.hpp"
@@ -3172,8 +3172,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto& list = config_pair ? config : context;
                 const bool add = call.service == Service::cx_add || call.service == Service::uc_add;
                 const bool selected = update_active && (config_pair || add || call.service == Service::cx_copy);
-                require_context_caller(selected, call, list, add, event.exit.state, main, published_draws,
-                                       [&](uint64_t a) { return stack_word(engine, a); }, previous_stream);
+                try {
+                    require_context_caller(selected, call, list, add, event.exit.state, main, published_draws,
+                                           [&](uint64_t a) { return stack_word(engine, a); }, previous_stream);
+                } catch (const std::runtime_error& error) {
+                    rejected_uc_copy = rejected_uc_copy_contract(previous_stream, call.service, error.what(),
+                        engine, event.exit.state, config, published_draws.config, main.uc_template, command_buffer,
+                        active_context(), main.nested_surface.storage);
+                    throw;
+                }
                 const auto dst = list.table + list.count * 8;
                 const auto sp = call.rsp;
                 if (prim_step) {

@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_uc_pair.hpp"
+#include "runtime/agc_uc_contract.hpp"
 #include "runtime/agc_builder.hpp"
 #include "runtime/agc_draw_auto.hpp"
 #include "prim_update.hpp"
@@ -141,6 +142,71 @@ inline void test_agc_uc_pair() {
     if (!saved.extend(*engine, active) || accepts(0) || accepts(1) || !published.ready(*engine, table) ||
         word(table + 8) != (36ull << 32 | 0x24a) || word(table + 24) != (9ull << 32 | 0x244))
         throw std::runtime_error("stream UC publication changed adjacent data");
+    // Compare a paused service without copying the pair or advancing its list.
+    constexpr auto rejection = "invalid_context_caller_frame_mismatch_uc_copy_one";
+    constexpr auto complete = StreamEvent::restore_complete;
+    constexpr uint64_t dcb = layout + 512, owner = layout + 4096;
+    PostDrawContext selected{sp, 1, layout + 128};
+    const auto slot = owner + 0x950 + 32 * selected.selector;
+    store(slot, uint32_t(selected.state), 0);
+    store(dcb + 0x41c, 4, 0);
+    store(selected.state + 16, 4, 0);
+    store(layout, 0x242, 0x1200001f);
+    store(other, 0x242, 0x12000004);
+    cpu::Registers args{.rdi = table + 24, .rsi = other, .rdx = 8};
+    auto compare = [&](StreamEvent prior, Service service, std::string_view reason) {
+        return rejected_uc_copy_contract(prior, service, reason, *engine, args, active, saved,
+                                         layout, dcb, &selected, owner);
+    };
+    if (compare(StreamEvent::none, Service::uc_copy, rejection) ||
+        compare(complete, Service::uc_add, rejection) ||
+        compare(complete, Service::uc_copy, "invalid_context_caller_capacity"))
+        throw std::runtime_error("unrelated UC evidence");
+    auto check = [&](std::string_view expected) {
+        std::array<uint8_t, 3 * 16384> before{}, after{};
+        engine->read(layout, std::span(before).first(16384));
+        engine->read(source, std::span(before).subspan(16384, 16384));
+        engine->read(table, std::span(before).last(16384));
+        const auto result = compare(complete, Service::uc_copy, rejection);
+        engine->read(layout, std::span(after).first(16384));
+        engine->read(source, std::span(after).subspan(16384, 16384));
+        engine->read(table, std::span(after).last(16384));
+        if (before != after || !result || expected != result)
+            throw std::runtime_error("wrong or mutating UC comparison");
+    };
+    check("full");
+    active.capacity = saved.list.capacity = 4;
+    check("both");
+    store(selected.state + 16, 2, 0);
+    check("topology_only");
+    store(other, 0x242, 0x12000002);
+    check("state_only");
+    store(other, 0x243, 0x12000004);
+    check("neither");
+    store(other, 0x242, 0x12000004);
+    args.rdx = 16;
+    check("wrong_size");
+    args.rdx = 8;
+    args.rdi += 8;
+    check("wrong_destination");
+    args.rdi -= 8;
+    args.rsi = args.rdi;
+    check("overlap");
+    args.rsi = source + 16380;
+    check("unavailable");
+    args.rsi = other;
+    active.pending = 1;
+    check("pending");
+    active.pending = 0;
+    for (auto field : {&active.packet, &active.table, &active.count, &active.capacity}) {
+        ++*field;
+        check("stale");
+        --*field;
+    }
+    store(slot, 0, 0);
+    check("topology_match_state_unavailable");
+    store(slot, uint32_t(selected.state), 0);
     store(table + 16, 0x242, 2);
+    check("stale");
     if (published.ready(*engine, table)) throw std::runtime_error("changed stream UC pair retained");
 }

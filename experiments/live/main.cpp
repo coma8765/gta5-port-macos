@@ -141,6 +141,8 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
     const char* status = r.graphics_error ? "rejected" : r.submission ? "decoded" : "not_reached";
     std::cout << R"(,"graphics_submission":)" << std::quoted(status)
               << R"(,"capture_file":)" << std::quoted(file_status);
+    if (r.uc_copy_contract)
+        std::cout << R"(,"uc_copy_contract":)" << std::quoted(r.uc_copy_contract);
     if (r.draw_inputs) {
         const auto& inputs = *r.draw_inputs;
         std::cout << R"(,"draw_input_capture":)" << std::quoted(inputs.enriched ? "captured" : "unavailable");
