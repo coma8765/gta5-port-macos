@@ -141,8 +141,18 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
     const char* status = r.graphics_error ? "rejected" : r.submission ? "decoded" : "not_reached";
     std::cout << R"(,"graphics_submission":)" << std::quoted(status)
               << R"(,"capture_file":)" << std::quoted(file_status);
-    if (r.uc_copy_contract)
-        std::cout << R"(,"uc_copy_contract":)" << std::quoted(r.uc_copy_contract);
+    if (r.uc_copy_contract) {
+        const auto& checks = r.restore_checks;
+        auto status_of = [](std::optional<bool> check) {
+            return !check ? "unavailable" : *check ? "match" : "mismatch";
+        };
+        std::cout << R"(,"uc_copy_contract":)" << std::quoted(r.uc_copy_contract)
+                  << R"(,"stream_restore_active":)" << checks.stream_restore
+                  << R"(,"next_pass_present":)" << checks.next
+                  << R"(,"pending_context_present":)" << checks.pending
+                  << R"(,"restore_context":)" << std::quoted(status_of(checks.context))
+                  << R"(,"restore_command_buffer":)" << std::quoted(status_of(checks.command_buffer));
+    }
     if (r.draw_inputs) {
         const auto& inputs = *r.draw_inputs;
         std::cout << R"(,"draw_input_capture":)" << std::quoted(inputs.enriched ? "captured" : "unavailable");

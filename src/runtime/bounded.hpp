@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps5/cpu.hpp"
+#include "runtime/restore_checks.hpp"
 #include "services/pad.hpp"
 #include "gpu/submission.hpp"
 #include "ps5/loader.hpp"
@@ -76,6 +77,7 @@ struct Result {
     std::optional<gpu::Error> graphics_error;
     std::optional<DrawInputRecording> draw_inputs;
     const char* uc_copy_contract{};
+    RestoreChecks restore_checks{};
 
     // Observers borrow the same original snapshot passed to submit_snapshot.
     void notify_submission(const Limits&, std::array<uint64_t, 2> addresses) const noexcept;
