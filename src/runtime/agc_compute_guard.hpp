@@ -180,6 +180,13 @@ public:
         return stage == Stage::dispatch && intact(engine, base);
     }
 
+    // Retained bytes can outlive the submitted command prefix. The pinned
+    // tail identifies the allocation even if the descriptor has been reused.
+    bool submitted(uint64_t dcb, uint64_t base, uint64_t up) const {
+        return stage == Stage::dispatch && buffer == dcb && tail >= base &&
+               tail - base == 0x400000 - TailOffset && start >= base && end <= up;
+    }
+
     // Check the allocation and every previously emitted packet before the
     // next writer can mutate the DCB. A complete dispatch cannot be reused.
     bool can_append(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t up, uint64_t down) const {

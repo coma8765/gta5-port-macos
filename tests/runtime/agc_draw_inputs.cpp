@@ -278,6 +278,59 @@ static void published_register_boundary(Paused& paused) {
         check(calls == 1 && observed && &result.submission_for_file() == &result.submission,
               "incorrect published draw observer delivery");
     }
+
+    // Keep every published byte resident while shortening both the submitted
+    // snapshot and its matching descriptor. Only the command extent changes.
+    constexpr Address stream_tail = top-0x8b00;
+    auto probe = [&](Address end, bool accepted, const char* why, Address descriptor = scratch) {
+        put(descriptor,std::array<Address,4>{dcb,top,end,stream_tail});
+        const runtime::SubmissionRanges submitted{23,{dcb,end-dcb},{},{},{}};
+        const auto raw = runtime::snapshot_submission(engine.memory(),Origin::live,0x10000,1,submitted);
+        auto capture = raw;
+        runtime::DrawInputRecording recording;
+        runtime::PausedRegisterCapture{engine,descriptor,dcb,draws,vertices,shaders,paused.direct}
+            .append(capture,&recording);
+        if (accepted) {
+            check(capture.resources.size() == 10 && recording.reason &&
+                  std::string_view(recording.reason) == "missing_registered_resources",why);
+        } else {
+            check(capture == raw && !recording.enriched && recording.reason &&
+                  std::string_view(recording.reason) == "unverified_dcb",why);
+        }
+    };
+    auto append = [&](runtime::StreamDispatch& dispatch, const auto& words) {
+        const auto at = cursor;
+        put(at,words);
+        cursor += sizeof(words);
+        put(scratch,std::array<Address,4>{dcb,top,cursor,stream_tail});
+        check(dispatch.pin(engine,scratch,dcb,at,stream_tail,17),"compute fixture pin failed");
+    };
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto begin = cursor;
+        auto& dispatch = i ? draws.cycle_compute.emplace() : draws.compute;
+        append(dispatch,std::array<Word,10>{0xc0087600,0x240,Word(base),Word(base >> 32) | (16u << 16),17});
+        probe(cursor,false,"partial compute upload enriched");
+        append(dispatch,std::array<Word,22>{
+            0xc0027600,0x20c,11,12,0xc0017600,0x212,13,0xc0017600,0x212,14,
+            0xc0027600,0x216,15,16,0xc0017600,0x21b,17,0xc0037600,0x220,18,19,20});
+        probe(cursor,false,"partial compute list enriched");
+        const auto packet = cursor;
+        append(dispatch,runtime::DispatchRestart::Packet{0xc0031500,17,1,1,0x61});
+        if (i) {
+            probe(cursor,false,"unpublished compute cycle enriched");
+            check(draws.finish_cycle(engine,dcb),"compute cycle did not publish");
+        }
+        check(draws.ready(engine,dcb),"generated compute bytes not retained");
+        probe(cursor,true,"exact dispatch end lost register resources");
+        probe(packet,false,"omitted dispatch enriched");
+        probe(cursor-4,false,"partial dispatch enriched");
+        probe(begin,false,"omitted compute group enriched");
+        probe(cursor,false,"foreign DCB descriptor enriched",scratch+128);
+    }
+    // Check cycle ownership independently of the initial dispatch.
+    draws.compute = {};
+    probe(cursor,false,"foreign cycle descriptor enriched",scratch+128);
+    probe(cursor,true,"restored cycle range lost resources");
 }
 
 static void save_only(Paused& paused, const SubmissionCapture& input, std::string_view failure,
