@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/post_join.hpp"
 
 #include "ps5/cpu.hpp"
 #include "ps5/loader.hpp"
@@ -82,6 +83,7 @@ struct PlatformCall {
     uint8_t embedded_type{};
     // Exact image-resident descriptor for a profiled update buffer.
     uint64_t image_descriptor{};
+    StatePhase state_phase{StatePhase::none};
 };
 struct TextureSites {
     PlatformCall allocate, label, map, clear, copy, release;

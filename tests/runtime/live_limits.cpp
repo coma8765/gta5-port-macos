@@ -2,6 +2,7 @@
 #include "profile.hpp"
 #include <algorithm>
 #include <iostream>
+#include <sstream>
 
 using namespace ps5::runtime;
 
@@ -91,7 +92,110 @@ void upload_slices() {
         throw std::logic_error("slice cap exceeded");
 }
 
+static void parent_clear_credit() {
+    using namespace std::chrono_literals;
+    using Clock = UploadSlices::Clock;
+    const Clock::time_point start{};
+    std::stop_source stopped;
+    stopped.request_stop();
+    for (auto budget : {5000ms, 20ms}) {
+        UploadSlices state{100, budget};
+        state.preserve_join_time = true;
+        auto until = start + budget;
+        unsigned limit = 100;
+        for (unsigned i = 1; i <= 3; ++i)
+            state.released(i, i, {}, limit, until, start);
+        for (unsigned i = 1; i < 16; ++i)
+            state.joined(i, i + 3, {}, limit, until, start);
+        const auto join = start + budget / 4;
+        state.joined(16, 51, {}, limit, until, join);
+        if (state.count != 3 || until != join + budget || limit != 151)
+            throw std::logic_error("missing final join renewal");
+        const auto clear = join + (budget == 5000ms ? 87ms : 1ms);
+        const auto original = until;
+        auto tighter = clear + 1ms;
+        state.state_cleared(52, {}, limit, tighter, clear);
+        state.state_cleared(52, stopped.get_token(), limit, until, clear);
+        state.state_cleared(52, {}, limit, until, until);
+        state.state_cleared(152, {}, limit, until, clear);
+        if (tighter != clear + 1ms || until != original || limit != 151 || state.count != 3 || state.state_clears)
+            throw std::logic_error("invalid carry changed limits");
+        state.state_cleared(52, {}, limit, until, clear);
+        state.state_cleared(53, {}, limit, until, clear + 1ms);
+        if (state.count != 4 || state.state_clears != 1 || until != original + budget ||
+            until > start + state.count * budget || limit != 152)
+            throw std::logic_error("incorrect parent time or dispatch credit");
+    }
+    // A later renewal replaces the slice witnessed at the join. Even
+    // with another earned credit, its unused time cannot be carried.
+    {
+        UploadSlices state{100, 5s};
+        state.preserve_join_time = true;
+        auto until = start + 5s;
+        unsigned limit = 100;
+        for (unsigned i = 1; i <= 3; ++i) state.released(i, i, {}, limit, until, start);
+        for (unsigned i = 1; i <= 16; ++i) state.joined(i, i + 3, {}, limit, until, start + 1s);
+        state.released(4, 51, {}, limit, until, start + 2s);
+        state.state_cleared(52, {}, limit, until, start + 3s);
+        if (state.count != 3 || until != start + 7s || limit != 151)
+            throw std::logic_error("carried an unrelated slice");
+    }
+    // The last join can leave an earlier slice active without renewing it.
+    for (unsigned uploads : {1u, 2u}) {
+        UploadSlices state{100, 5s};
+        state.preserve_join_time = true;
+        auto until = start + 5s;
+        unsigned limit = 100;
+        for (unsigned i = 1; i <= uploads; ++i) state.released(i, i, {}, limit, until, start);
+        for (unsigned i = 1; i <= 16; ++i) state.joined(i, i + uploads, {}, limit, until, start + 1s);
+        state.state_cleared(21, {}, limit, until, start + 2s);
+        if (state.count != 1 + uploads || limit != (uploads == 1 ? 101u : 121u) ||
+            until != start + uploads * 5s)
+            throw std::logic_error("unearned or discarded join balance");
+    }
+}
+
+static void post_join_timing() {
+    using namespace std::chrono_literals;
+    using Kind = PostJoinTiming::Class;
+    const PostJoinTiming::Clock::time_point start{};
+    auto report = [&](PostJoinTiming timing) {
+        timing.finish(20, 180, 8, start + 300us);
+        std::ostringstream out;
+        write_post_join(out, timing);
+        return out.str();
+    };
+    PostJoinTiming timing;
+    timing.returned(Kind::launch, 1, StatePhase::first_clear, 10, 1, start);
+    if (report(timing) != "null") throw std::logic_error("unverified join");
+    timing.begin(50, 100, 6, start);
+    auto joined = report(timing);
+    if (joined.find(R"("last_class":"join","last_index":50)") == joined.npos ||
+        joined.find(R"("since_last_us":300)") == joined.npos)
+        throw std::logic_error("deadline before first service");
+    timing.returned(Kind::launch, 51, StatePhase::first_clear, 110, 7, start + 5us);
+    timing.returned(Kind::libc, 52, StatePhase::first_copy, 115, 7, start + 17us);
+    timing.returned(Kind::launch, 52, StatePhase::first_copy, 116, 7, start + 18us);
+    auto partial = report(timing);
+    if (partial.find(R"("first_copy":null,"second_copy":null,"second_clear":null)") == partial.npos ||
+        partial.find(R"("last_class":"libc","last_index":52)") == partial.npos)
+        throw std::logic_error("unrelated or incomplete state copy");
+    timing.returned(Kind::launch, 53, StatePhase::first_copy, 120, 7, start + 20us);
+    timing.returned(Kind::launch, 54, StatePhase::second_copy, 130, 7, start + 70us);
+    timing.returned(Kind::launch, 55, StatePhase::none, 140, 7, start + 80us);
+    timing.returned(Kind::launch, 56, StatePhase::second_clear, 150, 7, start + 90us);
+    timing.returned(Kind::platform, 57, StatePhase::none, 160, 8, start + 110us);
+    if (report(timing) !=
+        R"({"joined":{"us":0,"ticks":120,"slices":6},"first_clear":{"us":5,"ticks":130,"slices":7},)"
+        R"("first_copy":{"us":20,"ticks":140,"slices":7},"second_copy":{"us":70,"ticks":150,"slices":7},)"
+        R"("second_clear":{"us":90,"ticks":170,"slices":7},"last_class":"platform","last_index":57,)"
+        R"("last":{"us":110,"ticks":180,"slices":8},"stop":{"us":300,"ticks":200,"slices":8},"since_last_us":190})")
+        throw std::logic_error("post-join timing report");
+}
+
 int main() {
+    parent_clear_credit();
+    post_join_timing();
     upload_slices();
     auto launch = [](bool executed, bool verified, unsigned count, unsigned ticks, bool released,
                      unsigned uploads, const char* reason, bool valid) {

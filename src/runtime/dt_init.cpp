@@ -452,7 +452,6 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     StreamHistory stream_history;
     std::optional<StreamTopology> stream_successor;
     CycleSync cycle_sync;
-    std::optional<StreamTopology> after_dispatch;
     OuterViewport stream_viewport{};
     RegisterSnapshot<128> stream_surface{};
     size_t stream_sync_index{};
@@ -653,8 +652,6 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         auto successor = std::exchange(stream_successor, std::nullopt);
         const bool continuing_restore = successor && successor->continuing();
         auto cycle_compute = cycle_sync.take_compute();
-        auto sync_owner = std::exchange(after_dispatch, std::nullopt);
-        if (!sync_owner) sync_owner = CycleSync::after_topology(successor);
         bool cycle_site = false, compute_site = false;
         bool topology_step = false;
         bool stream_primitive = false;
@@ -695,6 +692,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     slices.joined(++joined_workers, elapsed, cancel, max_ticks, deadline);
                     ++main_services;
                     ++platform_calls;
+                    if (slices.dispatches && joined_workers == parked.size())
+                        post_join.begin(main_services, elapsed, slices.count);
                     continue;
                 }
                 pending_boundary = true;
@@ -1100,11 +1099,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!update_active || joined_workers != parked.size() || lookup != main.launch_calls.end() ||
                     cancel.stop_requested()) return event;
                 compute_site = true;
-            } else if (cycle_sync.active() || cycle_sync.starts(main, sync_owner, ret, event.exit.state.rsp)) {
+            } else if (cycle_sync.active() || cycle_sync.starts(main, successor, ret, event.exit.state.rsp)) {
                 if (!update_active || joined_workers != parked.size() || lookup != main.launch_calls.end() ||
                     cancel.stop_requested()) return event;
                 auto word = [&](uint64_t a) { return stack_word(engine, a); };
-                if (!cycle_sync.active() && !cycle_sync.begin(main, init, sync_owner, ret, event.exit.state,
+                if (!cycle_sync.active() && !cycle_sync.begin(main, init, successor, ret, event.exit.state,
                         word, [&](uint64_t a, auto& bytes) { engine.read(a, bytes); })) return event;
                 next = cycle_sync.select(ret, event.exit.state.rsp, word);
                 if (!next) return event;
@@ -2138,6 +2137,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 else if (completed) ++repeated_fills;
                 ++completed;
                 ++main_services;
+                if (post_join.joined.slices)
+                    post_join.returned(PostJoinTiming::Class::libc, main_services, StatePhase::none, elapsed, slices.count);
             }
             break;
         }
@@ -2920,8 +2921,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     cycle_compute->advanced(pixel_cursor.end);
                     cycle_sync = *cycle_compute;
                 } else {
-                    after_dispatch = cycle_compute->after_dispatch(engine, *cycle_dispatch, pixel_cursor);
-                    if (!after_dispatch || !published_draws.finish_cycle(engine, command_base)) return event;
+                    stream_successor = cycle_compute->after_dispatch(engine, *cycle_dispatch, pixel_cursor);
+                    if (!stream_successor || !published_draws.finish_cycle(engine, command_base)) return event;
                 }
             } else if (stream_step == StreamStep::compute) {
                 if (!stream_dispatch.pin(engine, command_buffer, command_base, event.exit.state.rax,
@@ -3735,6 +3736,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         default: throw std::runtime_error("unsupported_platform_service");
         }
+        const auto prior_libc = continued_calls;
         sync_builder.returned(call);
         if (cycle_site) cycle_sync.returned(pixel_cursor.end);
         if (cycle_fill) cycle_sync = *cycle_compute;
@@ -4009,7 +4011,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else finish_continuation(next, launch_step, lookup, platform_calls, continued_calls);
             // Only the pinned launch call after the parent's checked RET qualifies.
             if (launch_step && call.service == Service::bulk_zero && active_fs == caller.fs &&
-                joined_workers == parked.size())
+                joined_workers == parked.size() &&
+                (!slices.preserve_join_time || call.state_phase == StatePhase::first_clear))
                 slices.state_cleared(elapsed, cancel, max_ticks, deadline);
         }
         // The pinned first upload checks all rows before free. Subsequent
@@ -4027,6 +4030,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 (call.batch_after_return != 4096 && call.batch_after_return != 16384))
                 throw std::runtime_error("invalid_batch_schedule");
             quantum = call.batch_after_return;
+        }
+        if (post_join.joined.slices && active_fs == caller.fs && main_services > post_join.last_index) {
+            using Kind = PostJoinTiming::Class;
+            auto kind = launch_step ? Kind::launch : texture ? Kind::texture : shader_step ? Kind::shader :
+                        continued_calls != prior_libc ? Kind::libc : Kind::platform;
+            post_join.returned(kind, main_services, call.state_phase, elapsed, slices.count);
         }
     }
     if (!stopped(main.return_pc)) return event;

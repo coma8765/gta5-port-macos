@@ -40,13 +40,16 @@ struct StreamTopology {
     void require_input(ContextInput input, bool add) {
         if (phase != Phase::context || !input.owner || !input.parent ||
             !input.data || input.data > UINT64_MAX - 8 ||
+            (published_input && (published_input->owner != input.owner || published_input->data != input.data)) ||
             (add ? pending_input != input : pending_input.has_value()))
             throw std::runtime_error("invalid_stream_context_data");
         if (!add) pending_input = input;
     }
 
-    // Called only after the primitive CX addition returned successfully.
+    // Both topology publications are complete. CX and sync now share
+    // the same current counts, including across compute dispatches.
     void primitive_returned() {
+        ++uc.count;
         ++cx.count;
         phase = Phase::context;
     }
@@ -60,7 +63,6 @@ struct StreamTopology {
         if (op.service != Service::cx_add) return false;
         ++cx.count;
         if (published_wrapper) {
-            ++uc.count; // include the topology UC publication in the new baseline
             phase = Phase::config_copy;
             published_input = pending_input;
         }
@@ -149,7 +151,7 @@ struct StreamTopology {
         if (primitive && !primitive_group(main)) return false;
         if ((primitive || pair || restoring) && cx.count >= cx.capacity) return reject("invalid_stream_context_capacity");
         auto expected_uc = uc;
-        if (primitive || pair || restoring) ++expected_uc.count; // only the verified UC add advanced the list
+        if (primitive || restoring) ++expected_uc.count; // only the verified UC add advanced the list
         if (!target || target != current) return reject("invalid_stream_context_target");
         if (command != dcb || bottom != base || !cursor.end || !cursor.table ||
             live.end != cursor.end || live.table != cursor.table ||
@@ -157,7 +159,8 @@ struct StreamTopology {
             return reject("invalid_stream_context_buffer");
         if (!same(cx, context, published.context.list, (primitive || pair || restoring) && op.service == Service::cx_add) ||
             !same(sh, shader, published.shader.list, 0) ||
-            !same(expected_uc, config, published.config.list, phase == Phase::add || phase == Phase::config_add) || uc.count >= uc.capacity ||
+            !same(expected_uc, config, published.config.list, phase == Phase::add || phase == Phase::config_add) ||
+            (!pair && uc.count >= uc.capacity) ||
             uc.capacity > published.config.bytes.size() / sizeof(UcPair) ||
             uc.table > UINT64_MAX - uc.capacity * sizeof(UcPair) || !published.lists_retained(engine))
             return reject("invalid_stream_context_lists");

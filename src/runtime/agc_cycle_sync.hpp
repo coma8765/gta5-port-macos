@@ -16,16 +16,6 @@ class CycleSync {
 public:
     bool active() const { return sites != nullptr; }
 
-    // The topology snapshot predates its UC add. Compute has no such
-    // increment and hands off the already current counts instead.
-    static std::optional<StreamTopology> after_topology(const std::optional<StreamTopology>& prior) {
-        if (!prior || prior->phase != StreamTopology::Phase::context || !prior->published_input ||
-            prior->pending_input || prior->published_wrapper || prior->uc.count >= prior->uc.capacity) return {};
-        auto entry = prior;
-        ++entry->uc.count;
-        return entry;
-    }
-
     std::optional<StreamTopology> after_dispatch(cpu::Engine& engine, const StreamDispatch& dispatch,
                                                  PixelCursor live) {
         if (!upload_sp || !owner || dispatch.packet != owner->cursor.end ||

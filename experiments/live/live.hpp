@@ -3,8 +3,34 @@
 #include "runtime/bounded.hpp"
 #include "runtime/upload_slices.hpp"
 #include <filesystem>
+#include <ostream>
 
 namespace ps5::runtime {
+inline void write_post_join(std::ostream& out, const PostJoinTiming& timing) {
+    if (!timing.stop.slices) {
+        out << "null";
+        return;
+    }
+    auto sample = [&](const PostJoinTiming::Point& p) {
+        if (!p.slices) out << "null";
+        else out << R"({"us":)" << p.us << R"(,"ticks":)" << p.ticks << R"(,"slices":)" << p.slices << '}';
+    };
+    constexpr const char* classes[]{"join", "launch", "libc", "platform", "texture", "shader"};
+    out << R"({"joined":)";
+    sample(timing.joined);
+    constexpr const char* phases[]{"first_clear", "first_copy", "second_copy", "second_clear"};
+    for (unsigned i = 0; i < timing.state.size(); ++i) {
+        out << ",\"" << phases[i] << "\":";
+        sample(timing.state[i]);
+    }
+    out << R"(,"last_class":")" << classes[unsigned(timing.last_class)]
+        << R"(","last_index":)" << timing.last_index << R"(,"last":)";
+    sample(timing.last);
+    out << R"(,"stop":)";
+    sample(timing.stop);
+    out << R"(,"since_last_us":)" << timing.stop.us - timing.last.us << '}';
+}
+
 // The CLI qualifies the local backend before requesting execution.
 struct LiveReport {
     Result result;

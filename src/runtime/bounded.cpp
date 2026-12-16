@@ -102,7 +102,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                         deadline);
         session.bind_pad(limits.pad_input);
         if (!result.in_initializer && limits.upload_slices)
-            session.enable_upload_slices(limits.max_dispatches, limits.timeout);
+            session.enable_upload_slices(limits.max_dispatches, limits.timeout, limits.preserve_join_time);
         try {
             if (!result.in_initializer && (startup.init_env || startup.atexit)) {
                 if (startup.init_env) session.register_init_env(startup);
@@ -113,6 +113,9 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         } catch (const std::exception& error) {
             result.exit = {cpu::Reason::fault, {}, error.what()};
         }
+        result.post_join = session.post_join_timing();
+        if (result.post_join.joined.slices)
+            result.post_join.finish(result.dispatches, session.ticks(), session.execution_slices());
         result.init_env_returned = session.init_env_returned();
         result.allocation = session.allocation();
         result.ngs2_handle = session.ngs2_handle();
@@ -284,6 +287,7 @@ void run_prepared(cpu::Engine& engine, const PreparedStartup& startup, Result& r
     result.draw_inputs.reset();
     result.uc_copy_contract = nullptr;
     result.restore_checks = {};
+    result.post_join = {};
     launch(engine, startup, result, limits, deadline, false);
 }
 

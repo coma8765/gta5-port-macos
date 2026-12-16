@@ -543,7 +543,7 @@ inline void test_agc_pixel() {
     direct(restore.resume, main.context_return);
     direct(alternate, main.context_return);
     direct(unrelated, main.context_return + 1);
-    for (auto index : {1u, 0u}) {
+    auto context_pair = [&](unsigned index, PixelCursor live_cursor) {
         const auto& profile = main.context_pairs[index];
         // Exercise a distinct in-image parent and the original return.
         const auto current = index ? restore.resume : alternate;
@@ -564,7 +564,8 @@ inline void test_agc_pixel() {
                 throw std::runtime_error("wrong selected context wrapper");
             auto op = *site;
             auto owned = [&]() -> bool {
-                if (!phase.matches(*engine, main, op, target, dcb, base, cursor, cx, sh, uc, published, word))
+                if (!published.cycles_retained(*engine, base) ||
+                    !phase.matches(*engine, main, op, target, dcb, base, live_cursor, cx, sh, uc, published, word))
                     return false;
                 try {
                     require_context_caller(true, op, cx, adding, regs, main, published, word);
@@ -583,6 +584,18 @@ inline void test_agc_pixel() {
                 }
             };
             if (!owned()) throw std::runtime_error("post-topology CX pair rejected");
+            if (phase.published_input) {
+                const auto saved = word(dst);
+                put(data + 64 + (profile.byte ? 8 : 4), word(value));
+                put(restore.state + 8, data + 64);
+                if (owned()) throw std::runtime_error("foreign CX data with identical bytes");
+                put(restore.state + 8, data);
+                const auto prior = published.completed_cycles.front().packet;
+                const auto command = word(prior);
+                put(prior, command ^ 1);
+                if (owned() || word(dst) != saved) throw std::runtime_error("stale dispatch authorized CX");
+                put(prior, command);
+            }
             main.update_calls.push_back(op);
             if (owned()) throw std::runtime_error("duplicate context callback accepted");
             main.update_calls.pop_back();
@@ -649,7 +662,8 @@ inline void test_agc_pixel() {
                 if (owned()) throw std::runtime_error("repeated CX wrapper accepted");
             }
         }
-    }
+    };
+    for (auto index : {1u, 0u}) context_pair(index, cursor);
     if (cx.count != 118 || sh.count != 12 || uc.count != 4 || !published.ready(*engine, packet))
         throw std::runtime_error("wrong context publication counts");
 
@@ -756,9 +770,11 @@ inline void test_agc_pixel() {
     builders.append_sampler(main.update_calls, restore_sp + 0x600);
     builders.append_cycle(main);
     CycleSync sync;
-    if (CycleSync::after_topology(phase)) throw std::runtime_error("premature cycle sync");
+    const auto& first_sync = main.stream_cycle_sync.front().front();
+    if (sync.starts(main, phase, first_sync.return_pc, first_sync.rsp))
+        throw std::runtime_error("premature cycle sync");
     run_topology();
-    auto entry = CycleSync::after_topology(phase);
+    std::optional<StreamTopology> entry{phase};
     uint64_t first_upload{};
     for (size_t cycle = 0; cycle < 2; ++cycle) {
         const auto cycle_cursor = PixelCursor{word(dcb + 16), cursor.table};
@@ -941,6 +957,22 @@ inline void test_agc_pixel() {
         if (published.ready(*engine, packet)) throw std::runtime_error("earlier compute packet forgotten");
         put(at, prior);
     }
+
+    // A dispatch offers one successor. An unrelated operation consumes
+    // its opportunity, while a fresh CX pair uses the current DCB cursor.
+    auto interrupted = entry;
+    const auto current = PixelCursor{word(dcb + 16), cursor.table};
+    if (!entry || std::exchange(interrupted, std::nullopt)->matches(
+            *engine, main, group->front(), target, dcb, base, current, cx, sh, uc, published, word) || interrupted)
+        throw std::runtime_error("unrelated operation retained CX ownership");
+    phase = *std::exchange(entry, std::nullopt);
+    put(restore_sp + 0xc0, main.context_return);
+    put(restore_sp + 0xd4, restore.selector);
+    const auto prior_cx = cx.count;
+    for (auto index : {1u, 0u}) context_pair(index, current);
+    if (cx.count != prior_cx + 2 || phase.phase != StreamTopology::Phase::config_copy ||
+        phase.uc.count != uc.count || phase.cx.count != cx.count || !published.ready(*engine, packet))
+        throw std::runtime_error("wrong post-compute CX continuation");
 
     // A second registration with the same UC key cannot be resolved by
     // vector order. Exercise both orders for copy and count publication.

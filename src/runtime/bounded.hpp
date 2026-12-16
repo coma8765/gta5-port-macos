@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/post_join.hpp"
 
 #include "ps5/cpu.hpp"
 #include "runtime/restore_checks.hpp"
@@ -18,6 +19,7 @@ struct Limits {
     std::chrono::milliseconds timeout{5000};
     std::stop_token cancel{};
     bool upload_slices{};
+    bool preserve_join_time{};
     services::Pad::Source pad_input{};
     // Synchronous, borrowed snapshot. Observers must not block guest execution.
     std::function<void(const gpu::SubmissionCapture&, std::array<uint64_t, 2>)> observe_submission{};
@@ -68,6 +70,7 @@ struct Result {
     unsigned atexit_returns{}, callbacks_returned{};
     std::string stage{"preflight"}, module, target, reason;
     unsigned dispatches{}, execution_slices{};
+    PostJoinTiming post_join{};
     cpu::Exit exit{cpu::Reason::stopped, {}, {}};
     uint64_t elapsed_us{};
     // Selected function at a service boundary, required import at an unresolved call.
