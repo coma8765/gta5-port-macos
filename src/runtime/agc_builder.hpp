@@ -94,14 +94,15 @@ public:
 // Keep that frame and the selected surface live through global acquire.
 enum class StreamStep { inactive, first, second, flush, compute, target, viewport, sample, surface, acquire, writer, config, primitive };
 
-// The wrapped restore appends one pair to the UC list published before
-// the compute dispatch. Neither a restart nor a second append belongs here.
+// The first restore starts at two. A completed context sequence instead
+// supplies its retained UC count. Neither operation restarts the list.
 inline bool stream_config_call(const PlatformCall& call, uint64_t restore_sp,
-                               const RegisterList& active, const RegisterList& published) {
+                               const RegisterList& active, const RegisterList& published,
+                               uint64_t expected_count = 2) {
     return restore_sp >= 0x140 && call.rsp == restore_sp - 0x140 &&
            call.output == 1 && call.source == call.rsp + 0x170 &&
            active.packet && active.packet == published.packet && active.table == published.table &&
-           active.capacity == published.capacity && active.count == 2 && published.count == active.count &&
+           active.capacity == published.capacity && active.count == expected_count && published.count == active.count &&
            !active.drawn && !published.drawn && active.count < active.capacity &&
            active.pending == published.pending && active.pending <= 1 &&
            call.service == (active.pending ? Service::uc_add : Service::uc_copy);

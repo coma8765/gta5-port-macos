@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_direct.hpp"
+#include "runtime/agc_builder.hpp"
 #include "runtime/agc_stream_uc.hpp"
 #include "runtime/agc_topology.hpp"
 
@@ -11,13 +12,30 @@ struct StreamTopology {
     uint64_t dcb, base;
     PixelCursor cursor;
     RegisterList cx, sh, uc;
-    enum class Phase { copy, add, primitive, context } phase{};
+    enum class Phase { copy, add, primitive, context, config_copy, config_add, restore_primitive } phase{};
     uint64_t published_wrapper{};
     struct ContextInput {
         uint64_t owner, parent, data;
         bool operator==(const ContextInput&) const = default;
     };
-    std::optional<ContextInput> pending_input{};
+    std::optional<ContextInput> pending_input{}, published_input{};
+
+    bool continuing() const {
+        return phase == Phase::config_copy || phase == Phase::config_add || phase == Phase::restore_primitive;
+    }
+
+    // The second distinct CX publication owns the current helper. Recheck
+    // the entire state frame with that verified return on each service.
+    bool restore_owner(const MainCall& main, auto&& word) const {
+        const auto& pass = main.stream_restore;
+        auto post = pass.context;
+        if (!continuing() || !published_input || pending_input || !post.wrapper.resume ||
+            !post.resume || pass.state_return != post.resume ||
+            published_input->owner != main.nested_surface.storage) return false;
+        post.resume = published_input->parent;
+        return post.matches(post.sp, main.context_return, published_input->owner, dcb, word) &&
+               word(post.state + 8) == published_input->data;
+    }
 
     void require_input(ContextInput input, bool add) {
         if (phase != Phase::context || !input.owner || !input.parent ||
@@ -36,12 +54,38 @@ struct StreamTopology {
     // A copy never predicts a second wrapper. Only an observed, distinct
     // registered wrapper can claim the next entry after publication.
     bool context_returned(const PlatformCall& op) {
+        if (phase != Phase::context || !pending_input || !op.length || op.length == published_wrapper)
+            return false;
         if (op.service == Service::cx_copy) return true;
-        if (op.service != Service::cx_add || published_wrapper) return false;
+        if (op.service != Service::cx_add) return false;
         ++cx.count;
+        if (published_wrapper) {
+            ++uc.count; // include the topology UC publication in the new baseline
+            phase = Phase::config_copy;
+            published_input = pending_input;
+        }
         published_wrapper = op.length;
         pending_input.reset();
         return true;
+    }
+
+    void config_returned() {
+        if (phase == Phase::config_copy) phase = Phase::config_add;
+        else if (phase == Phase::config_add) phase = Phase::restore_primitive;
+        else throw std::runtime_error("invalid_stream_context_phase");
+    }
+
+    // Re-arm from the actual published counts, carrying only the verified
+    // owner across the group boundary. No wrapper is pending in a new cycle.
+    StreamTopology next_cycle(const RegisterList& context, const RegisterList& shader,
+                              const RegisterList& config) const {
+        if (phase != Phase::restore_primitive || !published_input || pending_input ||
+            context.count != cx.count + 1 || config.count != uc.count + 1 || shader.count != sh.count ||
+            context.pending || config.pending || shader.pending)
+            throw std::runtime_error("invalid_stream_context_lists");
+        StreamTopology next{target, dcb, base, cursor, context, shader, config};
+        next.published_input = published_input;
+        return next;
     }
 
     const std::vector<PlatformCall>* primitive_group(const MainCall& main) const {
@@ -99,26 +143,42 @@ struct StreamTopology {
                    prior.count <= prior.capacity && prior.capacity <= (top - prior.table) / sizeof(UcPair) &&
                    !prior.pending && !prior.drawn && retained(active) && retained(saved);
         };
+        const bool restoring = phase == Phase::restore_primitive;
         const bool primitive = phase == Phase::primitive;
         const bool pair = phase == Phase::context;
         if (primitive && !primitive_group(main)) return false;
-        if ((primitive || pair) && cx.count >= cx.capacity) return reject("invalid_stream_context_capacity");
+        if ((primitive || pair || restoring) && cx.count >= cx.capacity) return reject("invalid_stream_context_capacity");
         auto expected_uc = uc;
-        if (primitive || pair) ++expected_uc.count; // only the verified UC add advanced the list
+        if (primitive || pair || restoring) ++expected_uc.count; // only the verified UC add advanced the list
         if (!target || target != current) return reject("invalid_stream_context_target");
         if (command != dcb || bottom != base || !cursor.end || !cursor.table ||
             live.end != cursor.end || live.table != cursor.table ||
             !valid_command_buffer(engine, dcb, base, cursor.end, false, cursor.table))
             return reject("invalid_stream_context_buffer");
-        if (!same(cx, context, published.context.list, (primitive || pair) && op.service == Service::cx_add) ||
+        if (!same(cx, context, published.context.list, (primitive || pair || restoring) && op.service == Service::cx_add) ||
             !same(sh, shader, published.shader.list, 0) ||
-            !same(expected_uc, config, published.config.list, phase == Phase::add) || uc.count >= uc.capacity ||
+            !same(expected_uc, config, published.config.list, phase == Phase::add || phase == Phase::config_add) || uc.count >= uc.capacity ||
             uc.capacity > published.config.bytes.size() / sizeof(UcPair) ||
             uc.table > UINT64_MAX - uc.capacity * sizeof(UcPair) || !published.lists_retained(engine))
             return reject("invalid_stream_context_lists");
 
         const auto& post = main.stream_restore.context;
         const auto owner = main.nested_surface.storage;
+        if (continuing()) {
+            if (!restore_owner(main, word) || post.sp < 0x140 ||
+                select_primitive_group(main, post.sp - 0x140) != &main.stream_prim) return false;
+            if (restoring) {
+                constexpr std::array order{Service::interpolant, Service::prim, Service::cx_copy, Service::cx_add};
+                return std::ranges::equal(main.stream_prim, order, {}, &PlatformCall::service) &&
+                       std::ranges::any_of(main.stream_prim, [&](const PlatformCall& site) {
+                           return site.service == op.service && site.rsp == op.rsp && site.return_pc == op.return_pc;
+                       });
+            }
+            return op.callers && main.stream_prim.front().callers &&
+                   op.callers->parent_resume == main.stream_prim.front().callers->parent_resume &&
+                   op.service == (phase == Phase::config_copy ? Service::uc_copy : Service::uc_add) &&
+                   stream_config_call(op, post.sp, config, published.config.list, uc.count);
+        }
         if (pair) {
             if ((op.service != Service::cx_copy && op.service != Service::cx_add) ||
                 op.rsp != post.sp || op.output != 1 || !op.callers || op.length == published_wrapper ||
@@ -141,11 +201,14 @@ struct StreamTopology {
             post.selector != 0x20 ||
             dcb > UINT64_MAX - 0x41c - 3 || !post.wrapper_matches(owner, word) || !post.selected(owner, word))
             return false;
+        if (published_input && (published_input->owner != owner || word(post.state + 8) != published_input->data))
+            return false;
+        const auto resume = published_input ? published_input->parent : post.resume;
         const auto& inner = *main.stream_topology_prim[1].callers;
         if (anchor.callers->parent != inner.rbp || word(inner.rbp) != inner.parent ||
             word(inner.rbp + 8) != inner.resume || word(inner.parent) != post.sp + 0xe8 ||
             word(inner.parent + 8) != inner.parent_resume || word(post.sp + 0xe8) != post.sp + 0x138 ||
-            word(post.sp + 0xf0) != post.resume) return false;
+            word(post.sp + 0xf0) != resume) return false;
         auto read = [&](uint64_t address, auto& value) {
             return engine.memory().read(address, {reinterpret_cast<uint8_t*>(&value), sizeof(value)}) ==
                    cpu::CopyResult::ok;

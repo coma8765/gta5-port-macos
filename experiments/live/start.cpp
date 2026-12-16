@@ -777,6 +777,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 auto& restore = startup.main_call->stream_restore;
                                 restore = state_pass(0x20, 0x26172a, 0x2d77338);
                                 restore.context.sp = stream_sp + 16;
+                                sync_sites.append_cycle(*startup.main_call);
                                 primitive_sites(startup.main_call->stream_prim, restore.context.sp - 0x140,
                                                 PrimitiveCaller::state);
                                 stream_topology_sites(*startup.main_call, image.bias);

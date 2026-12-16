@@ -40,6 +40,24 @@ public:
         append(calls, nested, nested + 0xb8, 0x1a2f0, 0x1a371, true);
     }
 
+    // The event helper is shared. Instantiate the existing caller layouts
+    // at the observed depth without adding any ordinary update callbacks.
+    void append_cycle(MainCall& main) const {
+        const auto sp = main.stream_restore.context.sp;
+        if (sp < 0x70 + 0x500 || sp > UINT64_MAX - 0x228 || !main.stream_cycle_sync.empty())
+            throw std::runtime_error("invalid_stream_sync_frame");
+        const auto event_sp = sp - 0x70;
+        for (const auto& site : main.update_calls) {
+            if (site.service != Service::event_write || site.source != 16 || !site.callers) continue;
+            const auto& frame = *site.callers;
+            if (frame.parent <= site.rsp || frame.parent - site.rsp > sp + 0x138 - event_sp ||
+                frame.resume <= bias || frame.parent_resume <= bias || site.output != dcb)
+                throw std::runtime_error("invalid_stream_sync_layout");
+            append(main.stream_cycle_sync.emplace_back(), event_sp, event_sp + (frame.parent - site.rsp),
+                   frame.resume - bias, frame.parent_resume - bias, site.surface_sync);
+        }
+    }
+
     void append(std::vector<PlatformCall>& calls, uint64_t event_sp, uint64_t parent,
                 uint64_t resume, uint64_t parent_resume, bool surface = false,
                 uint64_t outer_resume = 0) const {
