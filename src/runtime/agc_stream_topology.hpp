@@ -11,7 +11,38 @@ struct StreamTopology {
     uint64_t dcb, base;
     PixelCursor cursor;
     RegisterList cx, sh, uc;
-    enum class Phase { copy, add, primitive } phase{};
+    enum class Phase { copy, add, primitive, context } phase{};
+    uint64_t published_wrapper{};
+    struct ContextInput {
+        uint64_t owner, parent, data;
+        bool operator==(const ContextInput&) const = default;
+    };
+    std::optional<ContextInput> pending_input{};
+
+    void require_input(ContextInput input, bool add) {
+        if (phase != Phase::context || !input.owner || !input.parent ||
+            !input.data || input.data > UINT64_MAX - 8 ||
+            (add ? pending_input != input : pending_input.has_value()))
+            throw std::runtime_error("invalid_stream_context_data");
+        if (!add) pending_input = input;
+    }
+
+    // Called only after the primitive CX addition returned successfully.
+    void primitive_returned() {
+        ++cx.count;
+        phase = Phase::context;
+    }
+
+    // A copy never predicts a second wrapper. Only an observed, distinct
+    // registered wrapper can claim the next entry after publication.
+    bool context_returned(const PlatformCall& op) {
+        if (op.service == Service::cx_copy) return true;
+        if (op.service != Service::cx_add || published_wrapper) return false;
+        ++cx.count;
+        published_wrapper = op.length;
+        pending_input.reset();
+        return true;
+    }
 
     const std::vector<PlatformCall>* primitive_group(const MainCall& main) const {
         const auto& group = main.stream_topology_prim;
@@ -33,7 +64,7 @@ struct StreamTopology {
 
     const PlatformCall* select(const MainCall& main, const PlatformCall& ordinary) const {
         const auto& sites = main.stream_topology;
-        if (phase == Phase::primitive || sites.size() != 2 ||
+        if ((phase != Phase::copy && phase != Phase::add) || sites.size() != 2 ||
             main.stream_topology_prim.size() != 4 || !main.stream_topology_prim[1].callers ||
             sites[0].service != Service::uc_copy || sites[1].service != Service::uc_add ||
             sites[0].source != sites[1].source || sites[0].rsp != sites[1].rsp) return nullptr;
@@ -50,7 +81,11 @@ struct StreamTopology {
     bool matches(cpu::Engine& engine, const MainCall& main, const PlatformCall& op,
                  const NestedSurface* current, uint64_t command, uint64_t bottom, PixelCursor live,
                  const RegisterList& context, const RegisterList& shader, const RegisterList& config,
-                 const PublishedDraws& published, auto&& word) const {
+                 const PublishedDraws& published, auto&& word, const char** reason = nullptr) const {
+        auto reject = [&](const char* category) {
+            if (reason) *reason = category;
+            return false;
+        };
         auto same = [&](const RegisterList& prior, const RegisterList& active, const RegisterList& saved,
                        uint64_t pending) {
             auto retained = [&](const RegisterList& list) {
@@ -65,21 +100,39 @@ struct StreamTopology {
                    !prior.pending && !prior.drawn && retained(active) && retained(saved);
         };
         const bool primitive = phase == Phase::primitive;
-        if (primitive && (!primitive_group(main) || cx.count >= cx.capacity)) return false;
+        const bool pair = phase == Phase::context;
+        if (primitive && !primitive_group(main)) return false;
+        if ((primitive || pair) && cx.count >= cx.capacity) return reject("invalid_stream_context_capacity");
         auto expected_uc = uc;
-        if (primitive) ++expected_uc.count; // only the verified UC add advanced the list
-        if (!target || target != current || command != dcb || bottom != base || !cursor.end || !cursor.table ||
+        if (primitive || pair) ++expected_uc.count; // only the verified UC add advanced the list
+        if (!target || target != current) return reject("invalid_stream_context_target");
+        if (command != dcb || bottom != base || !cursor.end || !cursor.table ||
             live.end != cursor.end || live.table != cursor.table ||
-            !valid_command_buffer(engine, dcb, base, cursor.end, false, cursor.table) ||
-            !same(cx, context, published.context.list, primitive && op.service == Service::cx_add) ||
+            !valid_command_buffer(engine, dcb, base, cursor.end, false, cursor.table))
+            return reject("invalid_stream_context_buffer");
+        if (!same(cx, context, published.context.list, (primitive || pair) && op.service == Service::cx_add) ||
             !same(sh, shader, published.shader.list, 0) ||
             !same(expected_uc, config, published.config.list, phase == Phase::add) || uc.count >= uc.capacity ||
             uc.capacity > published.config.bytes.size() / sizeof(UcPair) ||
             uc.table > UINT64_MAX - uc.capacity * sizeof(UcPair) || !published.lists_retained(engine))
-            return false;
+            return reject("invalid_stream_context_lists");
 
         const auto& post = main.stream_restore.context;
         const auto owner = main.nested_surface.storage;
+        if (pair) {
+            if ((op.service != Service::cx_copy && op.service != Service::cx_add) ||
+                op.rsp != post.sp || op.output != 1 || !op.callers || op.length == published_wrapper ||
+                op.rsp > UINT64_MAX - 0x50 || op.source != op.rsp + 0x50 ||
+                main.context_pairs.size() != 2 || !post.wrapper.resume) return false;
+            const auto profile = std::ranges::find(main.context_pairs, op.length, &MainCall::ContextPair::wrapper);
+            return profile != main.context_pairs.end() && op.callers->resume == profile->wrapper &&
+                   op.callers->parent_resume == profile->caller &&
+                   std::ranges::count(main.context_pairs, op.length, &MainCall::ContextPair::wrapper) == 1 &&
+                   std::ranges::count_if(main.update_calls, [&](const PlatformCall& site) {
+                       return site.service == op.service && site.return_pc == op.return_pc &&
+                              site.rsp == op.rsp && site.length == op.length;
+                   }) == 1;
+        }
         const auto& anchor = primitive ? main.stream_topology.front() : op;
         const auto sp = anchor.rsp;
         if (main.stream_topology_prim.size() != 4 || !main.stream_topology_prim[1].callers ||

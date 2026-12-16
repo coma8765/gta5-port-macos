@@ -8,6 +8,7 @@
 #include "services/memory.hpp"
 #include "prim_update.hpp"
 #include "runtime/agc_stream_topology.hpp"
+#include "runtime/agc_context_rejection.hpp"
 
 #include <string_view>
 
@@ -490,6 +491,155 @@ inline void test_agc_pixel() {
     }
     if (cx.count != 116 || sh.count != 12 || uc.count != 4 || !published.ready(*engine, packet))
         throw std::runtime_error("wrong stream primitive list counts");
+
+    // The state helper returns on its original wrapped frame. Choose the
+    // byte wrapper first so the count cannot determine the observed service.
+    phase.primitive_returned();
+    // Only the current CX return is restored. The former DCB slot is
+    // still the topology helper return, not a live service argument.
+    put(restore_sp + 0xc0, main.context_return);
+    if (word(restore_sp + 0x90) != inner.resume || restored())
+        throw std::runtime_error("missing temporary frame reuse");
+    const auto data = gs + 8192;
+    put(restore.state + 8, data);
+    put(data + 4, 0x12345678u);
+    put(data + 8, 0x123456abu);
+    main.context_pairs = {{data + 16, bias + 64, bias + 72, false},
+                          {data + 24, bias + 80, bias + 88, true}};
+    for (const auto& profile : main.context_pairs) {
+        for (bool adding : {false, true}) {
+            auto site = continuation->at(adding ? 3 : 2);
+            site.rsp = restore_sp;
+            site.source = restore_sp + 0x50;
+            site.length = profile.wrapper;
+            site.callers = PlatformCall::Callers{restore_sp + 0x38, restore_sp + 0x68, profile.wrapper, profile.caller};
+            main.update_calls.push_back(site);
+        }
+    }
+    PendingContextPair pending_cx;
+    DtInit image{};
+    image.text_begin = bias;
+    image.text_end = restore.wrapper.outer + 1;
+    const auto code_page = restore.resume & ~uint64_t{16383};
+    engine->map(code_page, 16384, 5);
+    const auto alternate = restore.resume - 16;
+    const auto unrelated = restore.resume - 32;
+    auto direct = [&](uint64_t pc, uint64_t helper) {
+        put(pc - 5, uint8_t{0xe8});
+        put(pc - 4, uint32_t(helper - pc));
+    };
+    direct(restore.resume, main.context_return);
+    direct(alternate, main.context_return);
+    direct(unrelated, main.context_return + 1);
+    for (auto index : {1u, 0u}) {
+        const auto& profile = main.context_pairs[index];
+        // Exercise a distinct in-image parent and the original return.
+        const auto current = index ? alternate : restore.resume;
+        put(restore_sp + 0xf0, current);
+        const auto source = restore_sp + 0x50;
+        const auto dst = cx.table + cx.count * 8;
+        const auto value = data + (profile.byte ? 8 : 4);
+        put(profile.id, 0x100u + index);
+        put(source, UcPair{0x100u + index, profile.byte ? 0xabu : 0x12345678u});
+        const cpu::Registers regs{.rsp = restore_sp, .rdi = packet, .rsi = 1, .rbp = restore_sp + 0x38};
+        put(regs.rbp, restore_sp + 0x68);
+        put(regs.rbp + 8, profile.wrapper);
+        put(restore_sp + 0x70, profile.caller);
+        for (bool adding : {false, true}) {
+            const auto ret = continuation->at(adding ? 3 : 2).return_pc;
+            const auto site = select_update_callback(main, ret, restore_sp, word);
+            if (site == main.update_calls.end() || site->length != profile.wrapper)
+                throw std::runtime_error("wrong selected context wrapper");
+            auto op = *site;
+            auto owned = [&]() -> bool {
+                if (!phase.matches(*engine, main, op, target, dcb, base, cursor, cx, sh, uc, published, word))
+                    return false;
+                try {
+                    require_context_caller(true, op, cx, adding, regs, main, published, word);
+                    if (word(restore_sp + 0x68) != restore_sp + 0xb8 ||
+                        word(restore_sp + 0xc0) != main.context_return) return false;
+                    const auto selected = word(restore_sp + 0xa0);
+                    const auto parent_pc = require_stream_context(main, image, restore_sp, dcb, selected, word,
+                        [&](uint64_t at, auto& bytes) { engine->read(at, bytes); });
+                    const auto live = word(selected + 8);
+                    auto candidate = phase;
+                    candidate.require_input({main.nested_surface.storage, parent_pc, live}, adding);
+                    return valid_context_pair(*engine, profile.id, live + (profile.byte ? 8 : 4),
+                                              profile.byte, source, dst, adding);
+                } catch (const std::runtime_error&) {
+                    return false;
+                }
+            };
+            if (!owned()) throw std::runtime_error("post-topology CX pair rejected");
+            main.update_calls.push_back(op);
+            if (owned()) throw std::runtime_error("duplicate context callback accepted");
+            main.update_calls.pop_back();
+            auto& other = main.context_pairs[1 - index].wrapper;
+            const auto original = std::exchange(other, profile.wrapper);
+            if (owned()) throw std::runtime_error("ambiguous context profile accepted");
+            other = original;
+            const auto unchanged = word(dst);
+            for (auto at : {regs.rbp, regs.rbp + 8, restore_sp + 0x68, restore_sp + 0x70,
+                            restore_sp + 0xa0, restore_sp + 0xb8, restore_sp + 0xc0, restore_sp + 0xd4,
+                            restore_sp + 0xd8, restore_sp + 0xe8, restore_sp + 0x190,
+                            owner + restore.wrapper.slot, owner + 0xd50, restore.state + 8, profile.id, source, value,
+                            cx.table, sh.table, uc.table, dcb + 16}) {
+                const auto prior = word(at);
+                put(at, prior ^ 1);
+                if (owned()) throw std::runtime_error("changed post-topology CX owner accepted");
+                put(at, prior);
+            }
+            if (word(dst) != unchanged || !owned()) throw std::runtime_error("CX rejection changed state");
+            for (auto foreign : {uint64_t{}, image.text_begin - 1, image.text_end, UINT64_MAX, unrelated, alternate + 1}) {
+                put(restore_sp + 0xf0, foreign);
+                if (owned()) throw std::runtime_error("foreign CX parent accepted");
+            }
+            if (adding) {
+                put(restore_sp + 0xf0, index ? restore.resume : alternate);
+                if (owned()) throw std::runtime_error("changed in-image CX parent accepted");
+                ++phase.pending_input->owner;
+                put(restore_sp + 0xf0, current);
+                if (owned()) throw std::runtime_error("changed CX publication owner accepted");
+                --phase.pending_input->owner;
+            }
+            put(restore_sp + 0xf0, current);
+            if (!owned() || word(dst) != unchanged) throw std::runtime_error("parent rejection changed CX state");
+            phase.require_input({owner, current, word(restore.state + 8)}, adding);
+            if (!adding) {
+                services::guest_memcpy(engine->memory(), dst, source, 8);
+                cx.pending = 1;
+                if (!published.context.copied(*engine, cx)) throw std::runtime_error("CX suffix not retained");
+                pending_cx.copied(restore_sp, op.length, source, word(source));
+                if (!phase.context_returned(op)) throw std::runtime_error("CX copy lost its add");
+            } else {
+                put(value + 64, word(value));
+                put(restore.state + 8, data + 64);
+                if (owned()) throw std::runtime_error("redirected context data accepted");
+                put(restore.state + 8, data);
+                try {
+                    pending_cx.add(*engine, regs, other, source, word(source));
+                    throw std::runtime_error("foreign CX publication accepted");
+                } catch (const std::runtime_error& error) {
+                    if (std::string_view(error.what()) != "invalid_context_add") throw;
+                }
+                indirect::verify_list(*engine, packet, indirect::cx, table, cx.count);
+                put(dst, word(source) ^ 1);
+                if (owned()) throw std::runtime_error("changed CX destination accepted");
+                put(dst, word(source));
+                if (!owned() || pending_cx.add(*engine, regs, op.length, source, word(source)))
+                    throw std::runtime_error("CX publication failed");
+                ++cx.count;
+                cx.pending = 0;
+                if (!published.context.extend(*engine, cx) || phase.context_returned(op) != (index == 1))
+                    throw std::runtime_error("wrong CX continuation");
+                op.service = Service::cx_copy;
+                op.return_pc = continuation->at(2).return_pc;
+                if (owned()) throw std::runtime_error("repeated CX wrapper accepted");
+            }
+        }
+    }
+    if (cx.count != 118 || sh.count != 12 || uc.count != 4 || !published.ready(*engine, packet))
+        throw std::runtime_error("wrong context publication counts");
 
     // A second registration with the same UC key cannot be resolved by
     // vector order. Exercise both orders for copy and count publication.

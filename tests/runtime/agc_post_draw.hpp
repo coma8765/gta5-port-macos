@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/agc_builder.hpp"
+#include "runtime/agc_context_rejection.hpp"
 #include "runtime/agc_uc_contract.hpp"
 #include "runtime/agc_direct.hpp"
 #include "runtime/agc_pair.hpp"
@@ -1211,6 +1212,103 @@ inline void test_post_draw_list() {
         main.stream_restore.context = wrapped;
         const auto* restore = &main.stream_restore;
         const auto* other = &main.next_state;
+        const auto intact = frame;
+        main.stream_restore.state_return = wrapped.resume;
+        DtInit image{};
+        image.text_begin = caller;
+        image.text_end = wrapped.wrapper.outer + 1;
+        auto parent_rejected = [&](std::string_view suffix) {
+            const auto before = frame;
+            try {
+                require_stream_context(main, image, sp, dcb, frame.at(sp + 0xa0),
+                                       [&](uint64_t at) { return frame.at(at); },
+                                       [](uint64_t, auto&) { throw std::runtime_error("unexpected code read"); });
+                throw std::runtime_error("foreign stream parent accepted");
+            } catch (const std::runtime_error& error) {
+                if (error.what() != std::string("invalid_stream_context_parent_") + std::string(suffix)) throw;
+            }
+            if (frame != before) throw std::runtime_error("parent comparison changed context");
+        };
+        ++frame.at(sp + 0xb8);
+        parent_rejected("helper_link_registered_none");
+        ++frame.at(sp + 0x190);
+        parent_rejected("foreign_wrapper_helper_link_registered_none");
+        frame.erase(sp + 0x190);
+        parent_rejected("unavailable");
+        frame = intact;
+        ++frame.at(sp + 0xe8);
+        parent_rejected("wrapper_link_registered_none");
+        frame = intact;
+        frame.at(sp + 0xf0) = post.resume;
+        image.text_end = post.resume; // outside the loader-owned code range
+        parent_rejected("state_return_registered_none");
+        // A known return with the wrong depth or owner is insufficient.
+        main.post_pass = main.stream_restore;
+        main.post_pass.context.resume = main.post_pass.state_return = post.resume;
+        main.post_pass.context.sp += 8;
+        parent_rejected("state_return_registered_none");
+        main.post_pass.context.sp = sp;
+        ++main.post_pass.context.wrapper.target;
+        parent_rejected("state_return_registered_none");
+        --main.post_pass.context.wrapper.target;
+        image.text_end = wrapped.wrapper.outer + 1; // competing full owner inside the same image
+        parent_rejected("state_return_registered_post_draw");
+        main.third_draw_passes.front() = main.post_pass;
+        parent_rejected("state_return_registered_ambiguous");
+        main.post_pass = main.third_draw_passes.front() = {};
+        main.nested_context = {sp, post.resume, wrapped.state};
+        main.nested_surface = {sp - 16, caller, wrapped.wrapper.outer, wrapped.wrapper.target, owner};
+        frame.at(sp + 0xd4) = main.nested_context.selector;
+        frame[owner + 0x950 + main.nested_context.selector * 32] = wrapped.state;
+        frame.at(sp + 0xe8) = sp + 0x118;
+        frame[sp + 0x100] = main.nested_surface.target;
+        frame[sp + 0x108] = owner;
+        frame[sp + 0x118] = sp + 0x188;
+        frame[sp + 0x120] = main.nested_surface.parent_resume;
+        parent_rejected("wrapper_link_state_return_registered_nested");
+        ++frame.at(sp + 0x108);
+        parent_rejected("wrapper_link_state_return_registered_none");
+        main.nested_context = {};
+        main.nested_surface = {.storage = owner};
+        frame = intact;
+        auto rejected = [&](std::string_view suffix) {
+            const auto before = frame;
+            if (valid()) throw std::runtime_error("expected changed restore");
+            const auto reason = stream_context_rejection(main, sp, dcb, frame.at(sp + 0xa0),
+                [&](uint64_t at) { return frame.at(at); });
+            if (frame != before || reason != std::string("invalid_post_draw_state_") + std::string(suffix))
+                throw std::runtime_error("wrong context rejection");
+        };
+        ++frame.at(sp + 0x90);
+        rejected("temporary_changed_registered_identity_only");
+        --frame.at(sp + 0x90);
+        ++frame.at(sp + 0x190);
+        rejected("wrapper_changed_registered_identity_only");
+        ++frame.at(sp + 0xa0);
+        rejected("selection_and_wrapper_changed_registered_none");
+        --frame.at(sp + 0x190);
+        rejected("selection_changed_registered_none");
+        auto& candidate = main.next_state;
+        candidate.context = wrapped;
+        candidate.context.selector = 0x28;
+        candidate.context.state = owner + 64;
+        candidate.state_return = candidate.context.resume;
+        frame.at(sp + 0xd4) = candidate.context.selector;
+        frame.at(sp + 0xa0) = frame[owner + 0xe50] = candidate.context.state;
+        candidate.context.sp = sp + 8;
+        rejected("selection_changed_registered_identity_only");
+        candidate.context.sp = sp;
+        rejected("selection_changed_registered_full");
+        main.third_draw_passes.back() = candidate;
+        rejected("selection_changed_registered_ambiguous");
+        main.third_draw_passes.back() = {};
+        candidate = {};
+        frame = intact;
+        auto absent_owner = frame.extract(sp + 0x190);
+        if (stream_context_rejection(main, sp, dcb, wrapped.state,
+                [&](uint64_t at) { return frame.at(at); }) != "invalid_post_draw_state_unavailable")
+            throw std::runtime_error("unreadable wrapper classified");
+        frame.insert(std::move(absent_owner));
         auto engine = ps5::cpu::unicorn();
         constexpr uint64_t base = 0x800000, top = base + 4 * 1024 * 1024;
         constexpr PixelCursor cursor{base + 256, top - 5 * 4096};

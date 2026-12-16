@@ -32,6 +32,7 @@
 #include "runtime/stream_copy.hpp"
 #include "runtime/agc_copy_guard.hpp"
 #include "runtime/agc_stream_topology.hpp"
+#include "runtime/agc_context_rejection.hpp"
 #include "runtime/shader_upload.hpp"
 #include "services/strings.hpp"
 #include "runtime/sample_decoder.hpp"
@@ -1121,7 +1122,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (callback->service == Service::copy &&
                     !matches_update_copy(*callback, event.exit.state, *main.continuation, heap))
                     return event;
-                if (successor && successor->phase != StreamTopology::Phase::primitive &&
+                if (successor && (successor->phase == StreamTopology::Phase::copy ||
+                                  successor->phase == StreamTopology::Phase::add) &&
                     (callback->service == Service::uc_copy || callback->service == Service::uc_add) &&
                     callback->rsp == main.stream_restore.context.sp - 0x120) {
                     const auto* op = successor->select(main, *callback);
@@ -1251,7 +1253,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                       tile == gpu::outer_stream_limit)) return event;
         }
         const auto stream_sync = stream_sequence(stream_step);
-        if (!published_draws.lists_retained(engine)) return event;
+        const bool restore_pair = call.rsp == main.stream_restore.context.sp && call.output == 1 &&
+            (call.service == Service::cx_copy || call.service == Service::cx_add);
+        const bool stream_pair_step = restore_pair && successor && successor->phase == StreamTopology::Phase::context;
+        if (!published_draws.lists_retained(engine)) {
+            if (stream_pair_step) throw std::runtime_error("invalid_stream_context_lists");
+            return event;
+        }
         const auto restore_sp = main.stream_restore.context.sp;
         const bool restore_primitive = prim_step && prim_group == &main.stream_prim;
         if (restore_primitive != (stream_step == StreamStep::primitive)) return event;
@@ -1564,8 +1572,22 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end,
                                       direct_packet != 0, pixel_cursor.table)) return event;
         }
-        if (call.rsp == main.stream_restore.context.sp && call.output == 1 &&
-            (call.service == Service::cx_copy || call.service == Service::cx_add)) {
+        if (stream_pair_step) {
+            // The regular context path below still verifies both caller frames,
+            // the wrapped state, template bytes and pending copy identity.
+            if (cancel.stop_requested()) return event;
+            if (frame_step || prim_step || rebind_step || surface_pass != &main.stream_restore ||
+                pending_context || next_pass || stream_step != StreamStep::inactive)
+                throw std::runtime_error("invalid_stream_context_phase");
+            if (pixel_cursor.end != restart_end) throw std::runtime_error("invalid_stream_context_cursor");
+            if (cx_pair.pending() != (call.service == Service::cx_add))
+                throw std::runtime_error("invalid_stream_context_pending");
+            const char* reason = "invalid_stream_context_registration";
+            if (!successor->matches(engine, main, call, nested_target, command_buffer, command_base,
+                                    pixel_cursor, context, shader_list, config, published_draws,
+                                    [&](uint64_t a) { return stack_word(engine, a); }, &reason))
+                throw std::runtime_error(reason);
+        } else if (restore_pair) {
             if ((pending_context ? pending_context : surface_pass) != &main.stream_restore ||
                 context.count < 71 || context.count > 72 || main.context_pairs.size() != 2 ||
                 call.length != main.context_pairs[context.count - 71].wrapper ||
@@ -3304,10 +3326,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         stack_word(engine, sp + 0xc0) != main.context_return)
                         throw std::runtime_error("invalid_pair_caller");
                     const auto state = stack_word(engine, sp + 0xa0);
+                    uint64_t stream_parent{};
                     if (pending_context) {
                         if (!pending_context->context.matches(sp, main.context_return, main.nested_surface.storage,
                                 command_buffer, [&](uint64_t a) { return stack_word(engine, a); }))
                             throw std::runtime_error("invalid_context_transition");
+                    } else if (stream_pair_step) {
+                        stream_parent = require_stream_context(main, init, sp, command_buffer, state,
+                            [&](uint64_t a) { return stack_word(engine, a); },
+                            [&](uint64_t a, auto& bytes) { engine.read(a, bytes); });
                     } else if (active_context()) {
                         if (surface_pass->state_return != active_context()->resume || !post_draw_owner(sp))
                             throw std::runtime_error("invalid_post_draw_state");
@@ -3334,6 +3361,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         surface_pass = &*pass;
                     }
                     const auto data = stack_word(engine, state + 8);
+                    if (stream_pair_step)
+                        successor->require_input({main.nested_surface.storage, stream_parent, data}, add);
                     if (!data || data > UINT64_MAX - 8 ||
                         !valid_context_pair(engine, pair->id, data + (pair->byte ? 8 : 4), pair->byte, call.source, dst, add))
                         throw std::runtime_error("invalid_context_pair");
@@ -3812,8 +3841,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     pixel_cursor = {restart_end, interpolants.table};
                 }
             }
-            if (prim_step && stream_primitive && prim_index + 1 < prim_group->size())
+            if (stream_pair_step && successor->context_returned(call)) stream_successor = *successor;
+            if (prim_step && stream_primitive) {
+                if (prim_index + 1 == prim_group->size()) successor->primitive_returned();
                 stream_successor = *successor;
+            }
             if (prim_step && ++prim_index == prim_group->size()) {
                 if (restore_primitive) {
                     if (stream_history.returned(main, *prim_group, prim_index) &&
