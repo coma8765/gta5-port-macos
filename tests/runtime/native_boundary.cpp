@@ -93,26 +93,26 @@ void context_diagnostics() {
     other = call;
     ++other.length; // UC selection does not inspect the CX wrapper key.
     updates.push_back(other);
-    expect(true, false, 2, "invalid_context_caller_frame_mismatch_uc_copy_multiple_other_counts_differ_parent_not_evaluated");
+    expect(true, false, 2, "invalid_context_caller_frame_mismatch_uc_copy_multiple_other_counts_differ_parent_not_evaluated_no_immediate_restore");
     published.context.list.count = 115;
     published.shader.list.count = 12;
     published.config.list.count = 3;
     main.nested_prim.assign(4, call);
-    expect(true, false, 2, "invalid_context_caller_frame_mismatch_uc_copy_multiple_nested_primitive_counts_match_parent_not_evaluated");
+    expect(true, false, 2, "invalid_context_caller_frame_mismatch_uc_copy_multiple_nested_primitive_counts_match_parent_not_evaluated_no_immediate_restore");
     for (auto* saved : {&published.context, &published.shader, &published.config}) {
         --saved->list.count;
-        expect(true, false, 2, "invalid_context_caller_frame_mismatch_uc_copy_multiple_nested_primitive_counts_differ_parent_not_evaluated");
+        expect(true, false, 2, "invalid_context_caller_frame_mismatch_uc_copy_multiple_nested_primitive_counts_differ_parent_not_evaluated_no_immediate_restore");
         ++saved->list.count;
     }
     main.nested_prim.clear();
     for (auto* group : {&main.topology_update, &main.nested_topology, &main.target_topology, &main.direct_topology}) {
         group->assign(4, call);
-        expect(true, false, 2, "invalid_context_caller_frame_mismatch_uc_copy_multiple_topology_counts_match_parent_not_evaluated");
+        expect(true, false, 2, "invalid_context_caller_frame_mismatch_uc_copy_multiple_topology_counts_match_parent_not_evaluated_no_immediate_restore");
         group->clear();
     }
     constexpr std::string_view prefix = "invalid_context_caller_frame_mismatch_uc_copy_multiple_other_counts_match_parent_";
     auto parent = [&](unsigned reads, const char* role) {
-        expect(true, false, reads, std::string(prefix) + role);
+        expect(true, false, reads, std::string(prefix) + role + "_no_immediate_restore");
     };
     call.callers = PlatformCall::Callers{0,32,1,3};
     parent(0, "not_evaluated");

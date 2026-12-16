@@ -3,10 +3,32 @@
 #include "runtime/agc_indirect.hpp"
 #include "runtime/agc_draw_auto.hpp"
 #include <algorithm>
+#include <stop_token>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace ps5::runtime {
+// Diagnostic only. The session already verifies each callback and advances
+// its primitive index after successful return, including the CX publication.
+enum class StreamEvent { none, restore_complete };
+
+class StreamHistory {
+    StreamEvent pending{};
+public:
+    void returned(const MainCall& main, const std::vector<PlatformCall>& group, size_t verified) {
+        constexpr std::array order{Service::interpolant, Service::prim, Service::cx_copy, Service::cx_add};
+        pending = &group == &main.stream_prim && verified == order.size() &&
+                  std::ranges::equal(group, order, {}, &PlatformCall::service)
+                  ? StreamEvent::restore_complete : StreamEvent::none;
+    }
+
+    StreamEvent consume(const std::stop_token& cancel) {
+        const auto last = std::exchange(pending, StreamEvent::none);
+        return last != StreamEvent::none && cancel.stop_requested() ? StreamEvent::none : last;
+    }
+};
+
 // UC callbacks share the stack key of their registered primitive group.
 // This describes the selected profile, not the actual caller.
 inline const char* uc_copy_profile(const MainCall& main, const PlatformCall& call) {
@@ -41,7 +63,8 @@ inline std::string_view uc_parent_role(const MainCall& main, uint64_t observed) 
 // CX selection also compares the wrapper with site.length. Use the selected
 // metadata here so diagnostics never read the guest stack again.
 inline std::string context_frame_reason(const PlatformCall& call, const MainCall& main,
-                                        const PublishedDraws& published, std::string_view parent_role) {
+                                        const PublishedDraws& published, std::string_view parent_role,
+                                        StreamEvent previous) {
     const char* service;
     switch (call.service) {
     case Service::cx_copy: service = "cx_copy"; break;
@@ -64,6 +87,7 @@ inline std::string context_frame_reason(const PlatformCall& call, const MainCall
         reason += uc_copy_profile(main, call);
         reason += counts ? "_counts_match_parent_" : "_counts_differ_parent_";
         reason += parent_role;
+        reason += previous == StreamEvent::restore_complete ? "_immediate_restore" : "_no_immediate_restore";
     }
     return reason;
 }
@@ -71,14 +95,15 @@ inline std::string context_frame_reason(const PlatformCall& call, const MainCall
 // Preserve short-circuit order. A rejected service must not read a frame.
 inline void require_context_caller(bool selected, const PlatformCall& call, const RegisterList& list,
                                    bool add, const cpu::Registers& state, const MainCall& main,
-                                   const PublishedDraws& published, auto word) {
+                                   const PublishedDraws& published, auto word,
+                                   StreamEvent previous = StreamEvent::none) {
     if (!selected) throw std::runtime_error("invalid_context_caller_service");
     std::string_view parent_role = "not_evaluated";
     auto mismatch = [&](uint64_t observed) {
         if (call.service == Service::uc_copy) parent_role = uc_parent_role(main, observed);
     };
     if (!call.callers || !call.callers->matches(state, word, mismatch))
-        throw std::runtime_error(context_frame_reason(call, main, published, parent_role));
+        throw std::runtime_error(context_frame_reason(call, main, published, parent_role, previous));
     if (!list.table || list.drawn) throw std::runtime_error("invalid_context_caller_list");
     if (list.count > list.capacity || call.output > list.capacity - list.count)
         throw std::runtime_error("invalid_context_caller_capacity");

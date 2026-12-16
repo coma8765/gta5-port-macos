@@ -447,6 +447,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     SyncBuilder sync_builder;
     PixelSyncOrder pixel_order;
     StreamStep stream_step = StreamStep::inactive;
+    StreamHistory stream_history;
     OuterViewport stream_viewport{};
     RegisterSnapshot<128> stream_surface{};
     size_t stream_sync_index{};
@@ -641,6 +642,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     const TextureSites* sites = main.texture ? &*main.texture : nullptr;
     auto site = main.calls.begin();
     for (;;) {
+        // Consume before any early exit or continuation, even for non-graphics services.
+        const auto previous_stream = stream_history.consume(cancel);
         std::optional<PlatformCall> next;
         const auto& rebind_calls = surface_pass == &main.stream_restore ? main.stream_rebind : main.rebind_calls;
         size_t rebind_site{};
@@ -3170,7 +3173,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const bool add = call.service == Service::cx_add || call.service == Service::uc_add;
                 const bool selected = update_active && (config_pair || add || call.service == Service::cx_copy);
                 require_context_caller(selected, call, list, add, event.exit.state, main, published_draws,
-                                       [&](uint64_t a) { return stack_word(engine, a); });
+                                       [&](uint64_t a) { return stack_word(engine, a); }, previous_stream);
                 const auto dst = list.table + list.count * 8;
                 const auto sp = call.rsp;
                 if (prim_step) {
@@ -3454,6 +3457,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             vertex_capture = {};
             published_draws = {};
+            stream_history = {};
             command_buffer = call.output;
             command_base = event.exit.state.rax;
             break;
@@ -3733,7 +3737,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
             }
             if (prim_step && ++prim_index == prim_group->size()) {
-                if (restore_primitive) stream_step = StreamStep::inactive;
+                if (restore_primitive) {
+                    stream_history.returned(main, *prim_group, prim_index);
+                    stream_step = StreamStep::inactive;
+                }
                 if (surface_pass == &main.later_restore && prim_group == &main.topology_update) {
                     if (!main.repeated_lines.context.after_restore(main.later_lines.context,
                             surface_pass->context, main.third_draw_passes.back().context)) return event;
