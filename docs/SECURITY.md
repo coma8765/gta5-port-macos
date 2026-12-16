@@ -54,6 +54,9 @@ If support asks how you signed in, state the method only. Never include API
 keys, passwords, authentication codes, proprietary data or sensitive logs.
 Keep account details and incident identifiers out of repository documentation.
 
+See [openai/codex#68517](https://github.com/openai/codex/issues/68517) for the
+public report of suspected false positives during emulator development.
+
 For authorized cybersecurity work requiring broader access, individuals can
 [apply for Daybreak Blue](https://chatgpt.com/cyber). Workspace owners can
 [review organizational access](https://chatgpt.com/admin/status-and-access).
