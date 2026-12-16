@@ -203,6 +203,45 @@ inline void test_agc_pixel() {
     if (cx.count != 115 || sh.count != 12 || uc.count != 3 || std::bit_cast<uint64_t>(pair) != (2ull << 32 | 0x29b) ||
         !published.context.extend(*engine, cx) || !published.ready(*engine, packet))
         throw std::runtime_error("wrong wrapped primitive publication");
+    // Reproduce the next boundary using generated registrations. The
+    // completed lists do not authorize a different parent at this depth.
+    const auto nested_sp = update.rsp + 32;
+    sites(main.nested_prim, nested_sp);
+    live_profile::append_prim_update(main.topology_update, bias, nested_sp + 64,
+                                     live_profile::PrimitiveCaller::topology);
+    const auto& topology = *main.topology_update.front().callers;
+    const auto copy = select_update_callback(main, main.update_calls.front().return_pc, nested_sp, word);
+    if (copy == main.update_calls.end() || !copy->callers || copy->service != Service::uc_copy)
+        throw std::runtime_error("missing nested configuration copy");
+    const auto caller = *copy->callers;
+    put(caller.rbp, caller.parent);
+    put(caller.rbp + 8, caller.resume);
+    put(caller.parent + 8, topology.parent_resume);
+    try {
+        require_context_caller(true, *copy, uc, false, {.rsp = nested_sp, .rbp = caller.rbp},
+                               main, published, word);
+        throw std::runtime_error("topology parent accepted as nested state");
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()) !=
+            "invalid_context_caller_frame_mismatch_uc_copy_one_nested_primitive_counts_match_parent_topology") throw;
+    }
+    if (!published.ready(*engine, packet) || uc.pending || uc.count != 3)
+        throw std::runtime_error("rejected copy changed publication");
+
+    // A second registration with the same UC key cannot be resolved by
+    // vector order. Exercise both orders for copy and count publication.
+    live_profile::append_uc_update(main.update_calls, bias, nested_sp, topology.parent_resume);
+    for (unsigned order = 0; order < 2; ++order) {
+        for (auto ret : {main.update_calls[0].return_pc, main.update_calls[1].return_pc}) {
+            try {
+                select_update_callback(main, ret, nested_sp, word);
+                throw std::runtime_error("ambiguous UC callback selected");
+            } catch (const std::runtime_error& error) {
+                if (std::string_view(error.what()) != "ambiguous_uc_callback") throw;
+            }
+        }
+        std::ranges::reverse(main.update_calls);
+    }
     put(dst_pair + 4, 1u);
     if (published.ready(*engine, packet)) throw std::runtime_error("changed primitive pair accepted");
 }

@@ -2,16 +2,25 @@
 #include "gpu/commands.hpp"
 #include "runtime/native_startup.hpp"
 #include <algorithm>
+#include <stdexcept>
 
 namespace ps5::runtime {
 inline auto select_update_callback(const MainCall& main, uint64_t ret, uint64_t rsp, auto word) {
-    return std::ranges::find_if(main.update_calls, [&](const auto& site) {
+    const auto selected = std::ranges::find_if(main.update_calls, [&](const auto& site) {
         if (site.return_pc != ret || (site.service != Service::copy && site.rsp != rsp))
             return false;
         // The two state wrappers use the same stack depth and import.
         return (site.service != Service::cx_copy && site.service != Service::cx_add) ||
                word(site.rsp + 64) == site.length;
     });
+    // UC copy and publication have no wrapper discriminator. A shared
+    // key needs an explicit phase owner before dispatch, never list order.
+    const auto end = main.update_calls.end();
+    if (selected != end && (selected->service == Service::uc_copy || selected->service == Service::uc_add) &&
+        std::any_of(selected + 1, end, [&](const auto& site) {
+            return site.return_pc == ret && site.rsp == rsp && site.service == selected->service;
+        })) throw std::runtime_error("ambiguous_uc_callback");
+    return selected;
 }
 
 // Keep the frame above the sync builder live across its nested callbacks.
