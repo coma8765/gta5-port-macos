@@ -151,6 +151,7 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
                   << R"(,"next_pass_present":)" << checks.next
                   << R"(,"pending_context_present":)" << checks.pending
                   << R"(,"restore_context":)" << std::quoted(status_of(checks.context))
+                  << R"(,"restore_wrapper":)" << std::quoted(status_of(checks.wrapper))
                   << R"(,"restore_command_buffer":)" << std::quoted(status_of(checks.command_buffer))
                   << R"(,"uc_copy_source":)" << std::quoted(status_of(checks.source))
                   << R"(,"restore_target":)" << std::quoted(status_of(checks.target))

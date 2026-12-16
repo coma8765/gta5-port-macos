@@ -6,6 +6,6 @@ namespace ps5::runtime {
 struct RestoreChecks {
     bool stream_restore{}, next{}, pending{};
     std::optional<bool> context, command_buffer;
-    std::optional<bool> source, target, topology;
+    std::optional<bool> source, target, topology, wrapper;
 };
 }

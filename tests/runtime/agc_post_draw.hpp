@@ -1221,6 +1221,26 @@ inline void test_post_draw_list() {
             return compare_restore(*engine, main, active, next, pending, dcb, base, end ? end : cursor.end,
                                    cursor, [&](uint64_t address) { return frame.at(address); });
         };
+        // Reuse the inner helper with a different generated caller. Its
+        // own context is valid while the original full match must fail.
+        const auto original = frame;
+        frame.at(sp + 0xc0) = post.resume;
+        auto reused = check(restore);
+        if (!wrapped.matches(sp, post.resume, owner, dcb, [&](auto a) { return frame.at(a); }) ||
+            reused.context != false || reused.wrapper != true)
+            throw std::runtime_error("helper reuse confused with wrapper loss");
+        for (auto key : {owner + wrapped.wrapper.slot, sp + 0x128, sp + 0x130, sp + 0x138,
+                         sp + 0x140, sp + 0x188, sp + 0x190, sp + 0x1a8, sp + 0x1b0}) {
+            ++frame.at(key);
+            if (check(restore).wrapper != false) throw std::runtime_error("changed wrapper retained");
+            --frame.at(key);
+        }
+        auto outer = frame.extract(sp + 0x190);
+        if (check(restore).wrapper) throw std::runtime_error("unreadable wrapper classified");
+        frame.insert(std::move(outer));
+        frame.at(sp + 0xc0) = caller;
+        if (frame != original || !valid() || check(restore).wrapper != true || check(other).wrapper)
+            throw std::runtime_error("wrapper observation changed restore fixture");
         // A reused temporary frame and a changed target must remain
         // distinguishable even when the selected state still agrees.
         const PlatformCall copy{Service::uc_copy};

@@ -23,6 +23,15 @@ inline RestoreChecks compare_restore(cpu::Engine& engine, const MainCall& main,
             // Unreadable context. Preserve the rejection and check the DCB independently.
         }
     }
+    const auto& wrapper = context.wrapper;
+    if (result.stream_restore && context.sp && main.nested_surface.storage &&
+        wrapper.resume && wrapper.target && wrapper.slot && wrapper.outer) {
+        try {
+            result.wrapper = context.wrapper_matches(main.nested_surface.storage, word);
+        } catch (...) {
+            // An unreadable wrapper does not change the original rejection.
+        }
+    }
     if (!dcb || !base || !restart_end || !cursor.end || !cursor.table) return result;
     try {
         if (cursor.end != restart_end) result.command_buffer = false;
