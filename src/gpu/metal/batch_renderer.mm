@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <map>
 #include <set>
@@ -275,6 +276,10 @@ struct BatchRenderer::Resources {
     };
     std::map<Key, Variant> shaders;
     std::map<Address, id<MTLTexture>> textures;
+    // Large uploads are live together until the command buffer completes.
+    // A renderer lease prevents reuse across in-flight batches.
+    std::vector<id<MTLBuffer>> vertex_buffers;
+    uint64_t vertex_allocations{}, vertex_hits{};
     unsigned translations{}, pipelines{}, allocations{};
     uint64_t texture_hits{}, shader_hits{}, render_hits{};
     uint64_t completion_us{};
@@ -291,6 +296,7 @@ struct BatchRenderer::Resources {
         FillEncoder encoder;
         if (batch)
             if (int rc = encoder.prepare(fills, commands, *batch)) return rc;
+        size_t next_vertex_buffer = 0;
         auto group = plan.groups.begin();
         for (size_t i = 0; i <= draws.size(); ++i) {
             if (group != plan.groups.end() && group->prior_draws == i) {
@@ -298,7 +304,20 @@ struct BatchRenderer::Resources {
                 ++group;
             }
             if (i == draws.size()) break; // Include clears after the last pass.
-            if (int rc = draw(commands, plan.keys[i], draws[i])) return rc;
+            const auto vertices = draws[i].vertices;
+            id<MTLBuffer> buffer = nil;
+            if (vertices.size() >= 4096) {
+                if (next_vertex_buffer == vertex_buffers.size()) vertex_buffers.push_back(nil);
+                auto& slot = vertex_buffers[next_vertex_buffer++];
+                if (!slot || slot.length < vertices.size()) {
+                    slot = [device newBufferWithLength:vertices.size() options:MTLResourceStorageModeShared];
+                    if (!slot) return fail("batch_vertex_buffer");
+                    ++vertex_allocations;
+                } else ++vertex_hits;
+                buffer = slot;
+                std::memcpy(buffer.contents, vertices.data(), vertices.size());
+            }
+            if (int rc = draw(commands, plan.keys[i], draws[i], buffer)) return rc;
         }
         return 0;
     }
@@ -477,7 +496,7 @@ struct BatchRenderer::Resources {
         return 0;
     }
 
-    int draw(id<MTLCommandBuffer> commands, const Key& key, const BatchDraw& d) {
+    int draw(id<MTLCommandBuffer> commands, const Key& key, const BatchDraw& d, id<MTLBuffer> buffer) {
         // A new pass per draw with tracked textures allows each stored
         // target to be sampled or loaded by subsequent passes on the GPU.
         auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -491,7 +510,8 @@ struct BatchRenderer::Resources {
         [encoder setRenderPipelineState:shaders.at(key).pipelines[attachment_index(d)]];
         [encoder setViewport:MTLViewport{r.x,r.y,r.width,r.height,0,1}];
         [encoder setScissorRect:MTLScissorRect{r.left,r.top,r.scissor_width,r.scissor_height}];
-        [encoder setVertexBytes:d.vertices.data() length:d.vertices.size() atIndex:0];
+        if (buffer) [encoder setVertexBuffer:buffer offset:0 atIndex:0];
+        else [encoder setVertexBytes:d.vertices.data() length:d.vertices.size() atIndex:0];
         struct Uniforms {
             std::array<float,2> viewport;
             std::array<int32_t,2> dimensions;
@@ -532,6 +552,10 @@ uint64_t BatchRenderer::completion_us() const { return resources->completion_us;
 
 ps5::gpu::metal::CacheStats BatchRenderer::stats() const {
     auto result = resources->fills.stats();
+    result.buffers += resources->vertex_allocations;
+    result.buffer_hits += resources->vertex_hits;
+    for (auto buffer : resources->vertex_buffers)
+        result.retained_bytes += buffer.allocatedSize;
     result.textures = resources->allocations;
     result.translations = resources->translations;
     result.render_pipelines = resources->pipelines;

@@ -10,16 +10,22 @@ namespace ps5::runtime {
 // triangle state. Recheck both slots against the pinned profile.
 inline bool valid_post_clear_selection(cpu::Engine& engine, uint64_t bias, const NestedSurface& surface,
                                        uint32_t selector = 0x1d) {
-    const bool next = selector == 0x1f;
-    if ((!next && selector != 0x1d) || bias > UINT64_MAX - 0x2d77320 || !surface.storage ||
-        surface.storage > UINT64_MAX - (next ? 0xd37 : 0xcf7) || surface.resume != bias + 0x261d85 ||
-        surface.parent_resume != bias + (next ? 0x262b4e : 0x262ac2) || surface.target != bias + 0x2d76134)
-        return false;
     auto matches = [&](uint64_t offset, auto value) {
         std::array<uint8_t, sizeof(value)> bytes{};
         return engine.memory().read(surface.storage + offset, bytes) == cpu::CopyResult::ok &&
                std::bit_cast<decltype(value)>(bytes) == value;
     };
+    if (selector == 0x16) {
+        return bias && bias <= UINT64_MAX - 0x2d77248 && surface.storage &&
+               surface.storage <= UINT64_MAX - 0xc17 && surface.resume == bias + 0x261d85 &&
+               surface.parent_resume == bias + 0x262c3a && surface.target == bias + 0x2d7635c &&
+               matches(0x6f0, surface.target) && matches(0xc08, 0u) && matches(0xc10, bias + 0x2d77248);
+    }
+    const bool next = selector == 0x1f;
+    if ((!next && selector != 0x1d) || bias > UINT64_MAX - 0x2d77320 || !surface.storage ||
+        surface.storage > UINT64_MAX - (next ? 0xd37 : 0xcf7) || surface.resume != bias + 0x261d85 ||
+        surface.parent_resume != bias + (next ? 0x262b4e : 0x262ac2) || surface.target != bias + 0x2d76134)
+        return false;
     return matches(0x6d8, surface.target) && matches(next ? 0xd28 : 0xce8, 0u) &&
            matches(next ? 0xd30 : 0xcf0, bias + (next ? 0x2d77320 : 0x2d772f0));
 }
@@ -45,11 +51,14 @@ inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint6
     if (!frame(0x1a8, 0x1d8, lines ? 0x1c826 : 0x1c839) || !frame(0x1d8, 0x208, 0x26165a)) return false;
     if (nested) {
         uint64_t target{}, selected{};
-        if (nested->selector == 0x1d || nested->selector == 0x1f) {
+        const bool inputs = nested->selector == 0x16;
+        if (inputs || nested->selector == 0x1d || nested->selector == 0x1f) {
             uint32_t index{};
             uint64_t saved{}, owner_a{}, owner_b{};
-            if (!valid_post_clear_selection(engine, bias, *surface, nested->selector) ||
-                nested->state != bias + (nested->selector == 0x1f ? 0x2d77320 : 0x2d772f0) || nested->resume != bias + 0x261d95 ||
+            const auto record = inputs ? 0x2d77248 : nested->selector == 0x1f ? 0x2d77320 : 0x2d772f0;
+            if ((inputs && nested->selector_slot != 0xc10) ||
+                !valid_post_clear_selection(engine, bias, *surface, nested->selector) ||
+                nested->state != bias + record || nested->resume != bias + 0x261d95 ||
                 sp > UINT64_MAX - 0x328 || !frame(0x2a8, 0x328, 0x263b32) ||
                 !read(sp + 0x1c0, saved) || saved != nested->state ||
                 !read(sp + 0x21c, index) || index != nested->selector ||
@@ -78,13 +87,16 @@ inline bool valid_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint6
         case 0x22: if (resume != 0x2623e8) return false; break;
         case 0x23: if (resume != 0x262408) return false; break;
         case 0x24: if (resume != 0x2623c8 && resume != 0x262830) return false; break;
+        case 0x16:
         case 0x21:
         case 0x27: {
             uint64_t exit{}, count{}, range{};
             uint32_t input{};
             if (post->selector == 0x21 && (!read(sp + 0x1f0, input) || input != bias + 0x2d74c5c))
                 return false;
-            if (resume != (post->selector == 0x21 ? 0x262a32 : 0x26299d) ||
+            if (post->selector == 0x16 && post->state != bias + 0x2d77248) return false;
+            if ((post->selector == 0x16 ? resume != 0x262c84 :
+                 post->selector == 0x21 ? resume != 0x262a32 && resume != 0x262c64 : resume != 0x26299d) ||
                 !read(sp + 0x228, exit) || uint32_t(exit) != 11 ||
                 !read(sp + 0x230, count) || count != (144ull << 32) ||
                 !read(sp + 0x238, range) || range != ((11ull << 32) | 2544)) return false;
@@ -168,7 +180,7 @@ inline bool valid_target_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb
     if (!sp || sp > UINT64_MAX - 0x268 || bias > UINT64_MAX - 0x2d74787 ||
         dcb != bias + 0x2d74368 || surface.sp != sp + 0xd0 || !surface.storage ||
         !surface.target || !surface.parent_resume) return false;
-    if (selector == 0x1d || selector == 0x1f) {
+    if (selector == 0x16 || selector == 0x1d || selector == 0x1f) {
         // Both the topology call and the SH writer retain the same update
         // frame. The selector helper has already returned at this point.
         if ((caller != DirectReturn::topology && caller != DirectReturn::views &&
@@ -198,7 +210,7 @@ inline bool valid_target_topology(cpu::Engine& engine, uint64_t sp, uint64_t dcb
 
 inline bool valid_nested_writer(cpu::Engine& engine, uint64_t sp, uint64_t dcb, uint64_t bias,
                                 const NestedSurface& target, uint32_t selector = 0x17) {
-    if (sp <= 0x110 || (selector != 0x17 && selector != 0x18 && selector != 0x1d && selector != 0x1f) ||
+    if (sp <= 0x110 || (selector != 0x16 && selector != 0x17 && selector != 0x18 && selector != 0x1d && selector != 0x1f) ||
         !valid_target_topology(engine, sp - 0x110, dcb, bias, target, selector, DirectReturn::views))
         return false;
     std::array<uint8_t, 16> bytes{};

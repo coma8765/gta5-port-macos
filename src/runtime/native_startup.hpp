@@ -116,7 +116,7 @@ struct MainCall {
     struct StreamLayout { uint64_t root, pool_offset; };
     StreamLayout stream_layout{};
     std::optional<PlatformCall> stream_upload{}, vertex_copy{}, primitive_copy{}, tail_copy{}, stream_views{};
-    std::vector<PlatformCall> rebind_calls{}, prim_update{}, topology_update{}, nested_prim{}, nested_topology{};
+    std::vector<PlatformCall> rebind_calls{}, stream_rebind{}, prim_update{}, topology_update{}, stream_prim{}, nested_prim{}, nested_topology{};
     std::vector<PlatformCall> target_topology{}, direct_topology{};
     uint64_t topology_bias{};
     uint64_t viewport_template{}, uc_template{}, surface_template{};
@@ -137,7 +137,7 @@ struct MainCall {
     SurfacePass later_lines{}, later_restore{}, repeated_lines{}, sampler_pass{};
     SamplerRestore sampler_restore{}, pixel_sampler{};
     SurfacePass compute_lines{}, compute_restore{}, repeated_triangles{};
-    SurfacePass next_state{}, pixel_restore{}, pixel_follow{}, after_six{}, after_tiles{}, after_sample{}, after_clear{};
+    SurfacePass input_restore{}, after_stream{}, stream_restore{}, next_state{}, pixel_restore{}, pixel_follow{}, after_six{}, after_tiles{}, after_sample{}, after_clear{};
 
     std::array<SamplerRestore, 3> direct_samplers{};
     uint64_t direct_sample_return{};
@@ -146,6 +146,7 @@ struct MainCall {
 
     NestedSurface after_static{}, after_inputs{};
     SamplerProfile samplers{};
+    PixelWriterSite inputs_writer{};
     NestedContext static_context{}, inputs_context{};
 
     // The next selector reuses the same target without the sampler sync
@@ -256,15 +257,16 @@ struct MainCall {
     uint64_t worker_lock_depth{};
     std::optional<std::array<SampleDecoder, 7>> decoder{};
     PlatformCall viewport_restart{}, outer_config_restart{};
-    std::array<PlatformCall, 2> outer_viewport{}, outer_config{};
-    std::vector<PlatformCall> outer_sync{};
+    std::array<PlatformCall, 2> outer_viewport{}, stream_viewport{}, outer_config{};
+    std::vector<PlatformCall> outer_sync{}, stream_surface_sync{};
     std::vector<PlatformCall> frame_calls{}, update_gains{}, update_upload{}, update_calls{};
     std::optional<PlatformCall> gain{}, post_join_gain{}, nested_gain{}, nested_mixer{}, mixer_gain{}, master_gain{}, pitch{}, join{}, worker_sort{}, stack_sort{}, worker_delete{};
     bool (*unsigned_comparator)(cpu::Engine&, uint64_t, uint64_t, bool){};
 };
 
 inline const std::vector<PlatformCall>* select_primitive_group(const MainCall& main, uint64_t sp) {
-    for (const auto* group : {&main.prim_update, &main.topology_update, &main.nested_prim, &main.nested_topology, &main.target_topology, &main.direct_topology})
+    for (const auto* group : {&main.prim_update, &main.topology_update, &main.nested_prim, &main.stream_prim,
+                              &main.nested_topology, &main.target_topology, &main.direct_topology})
         if (group->size() == 4 && group->front().rsp == sp) return group;
     return nullptr;
 }

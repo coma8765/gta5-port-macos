@@ -100,7 +100,8 @@ struct DispatchRestart {
 // The flush after the static draw writes a descriptor, six SH runs and
 // a dispatch. Freeze each append before the guest resumes. The sampler
 // may advance the DCB, but cannot replace any of these commands.
-class StaticDispatch {
+template<uint64_t TailOffset>
+class PublishedDispatch {
     bool writing{};
     std::optional<StaticSampleCopy> copied;
     static constexpr uint64_t reservation_bytes = 22 * sizeof(uint32_t);
@@ -140,7 +141,7 @@ public:
     bool writer_matches(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t up,
                         uint64_t down, uint64_t reservation) const {
         if (stage != Stage::dispatch || !writing || buffer != dcb || down != tail ||
-            up < end || base > UINT64_MAX - 0x400000 || tail != base + 0x400000 - 0x8600)
+            up < end || base > UINT64_MAX - 0x400000 || tail != base + 0x400000 - TailOffset)
             return false;
         const auto completed = (sampler + 1) * sampler_bytes;
         if (reservation && (reservation < end || reservation - end != completed)) return false;
@@ -184,7 +185,7 @@ public:
         const auto bytes = stage == Stage::empty ? sizeof(Upload) :
                            stage == Stage::upload ? sizeof(List) : sizeof(DispatchRestart::Packet);
         if (stage == Stage::dispatch || !count || base > UINT64_MAX - size ||
-            down != base + size - 0x8600 || at < base || at > down - bytes ||
+            down != base + size - TailOffset || at < base || at > down - bytes ||
             !valid_command_buffer(engine, dcb, base, at + bytes, false, down)) return false;
         if (stage == Stage::empty) {
             Upload data{};
@@ -225,12 +226,15 @@ public:
                  const auto& cursor) const {
         return packet && buffer == dcb && up >= end && !writing && tail == down &&
                up - end == sampler * sampler_bytes + (copied ? reservation_bytes : 0) &&
-               base <= UINT64_MAX - 0x400000 && tail == base + 0x400000 - 0x8600 &&
+               base <= UINT64_MAX - 0x400000 && tail == base + 0x400000 - TailOffset &&
                cursor.matches(engine, dcb, base, up, tail) &&
                (stage == Stage::dispatch || valid_command_buffer(engine, dcb, base, end, false, tail)) &&
                intact(engine, base);
     }
 };
+
+using StaticDispatch = PublishedDispatch<0x8600>;
+using StreamDispatch = PublishedDispatch<0x8b00>;
 
 struct DispatchedSurface {
     using Dispatch = DispatchRestart::Packet;

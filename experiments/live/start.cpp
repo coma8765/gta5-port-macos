@@ -628,6 +628,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 const auto outer_sp = main_sp - 0x598;
                                 sync_sites.append(startup.main_call->outer_sync, outer_sp, outer_sp + 0xf8,
                                                   0x1cffe, 0x2628fb);
+                                const auto stream_sp = main_sp - 0x5e8;
+                                sync_sites.append(updates, stream_sp, stream_sp + 0xf8, 0x1cffe, 0x2616d2);
+                                sync_sites.append(startup.main_call->stream_surface_sync, stream_sp + 0x60,
+                                                  stream_sp + 0xf8, 0x1c945, 0x26170e, true);
+                                const auto stream_sample_sp = main_sp - 0x608;
+                                sync_sites.append(updates, stream_sample_sp, stream_sample_sp + 0xb8,
+                                                  0x1a2f0, 0x1a371, true, 0x2616ed);
                                 const auto target_sp = main_sp - 0x5f8;
                                 sync_sites.append(updates, target_sp, target_sp + 0x138, 0x1d527, 0x1c8c4);
                                 startup.main_call->surface_passes = {
@@ -656,7 +663,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     .sync_return = 0x1a371, .bind_return = 0x35ca, .outer_return = 0x263b32,
                                     .viewport_count = 11, .vertex_count = 144, .first_vertex = 2544};
                                 startup.main_call->surface_template = image.bias + 0x226f0e0;
-                                for (auto surface_sp : {main_sp - 0x598, startup.main_call->nested_surface.sp}) {
+                                for (auto surface_sp : {main_sp - 0x598, startup.main_call->nested_surface.sp, stream_sp}) {
                                     for (const bool add : {false, true}) {
                                         PlatformCall site{add ? Service::cx_add : Service::cx_copy,
                                             user_trap + (add ? 162 : 10), image.bias + (add ? 0x32382 : 0x32372),
@@ -686,6 +693,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     site.callers->parent = site.rsp + 184;
                                     site.parent_return = image.bias + 0x2628fb;
                                     startup.main_call->outer_viewport[add] = site;
+                                    site.rsp = stream_sp - 0x40;
+                                    site.source = site.rsp + 72;
+                                    site.callers->rbp = site.rsp + 56;
+                                    site.callers->parent = site.rsp + 184;
+                                    site.parent_return = image.bias + 0x2616d2;
+                                    startup.main_call->stream_viewport[add] = site;
                                 }
                                 auto& viewport_restart = startup.main_call->viewport_restart;
                                 viewport_restart = startup.main_call->outer_viewport.front();
@@ -708,7 +721,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->tail_copy = PlatformCall{
                                     Service::copy, user_trap + 10, image.bias + 0x24958, primitive_sp + 64,
                                     services::DirectMemory::base + 0x3fcc00, services::DirectMemory::base + 0x3fce00, 512};
-                                for (const auto reserve_sp : {main_sp - 0x5c8, main_sp - 0x5f8, main_sp - 0x5e8, main_sp - 0x5b8}) {
+                                for (const auto reserve_sp : {main_sp - 0x5c8, main_sp - 0x5f8, main_sp - 0x5e8, main_sp - 0x5b8,
+                                                              main_sp - 0x618}) {
                                     updates.push_back({Service::pixel_direct, user_trap + 180, image.bias + 0x22db2,
                                                        reserve_sp, dcb, image.bias + 0x24793, image.bias, image.bias + 0x23010});
                                     updates.push_back({Service::payload, user_trap + 182, image.bias + 0x247a0,
@@ -718,14 +732,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->topology_bias = image.bias;
                                 auto primitive_sites = [&](auto& group, uint64_t uc_sp, PrimitiveCaller caller) {
                                     append_prim_update(group, image.bias, uc_sp, caller);
-                                    for (bool add : {false, true}) {
-                                        PlatformCall site{add ? Service::uc_add : Service::uc_copy,
-                                            user_trap + (add ? 176 : 10), image.bias + (add ? 0x32622 : 0x32612),
-                                            uc_sp, 1, uc_sp + 0x170, image.bias + 0x2676ae, add ? image.bias + 0x27d30 : 0};
-                                        site.callers = PlatformCall::Callers{uc_sp + 0x38, uc_sp + 0x1a8,
-                                                                             site.length, group.front().callers->parent_resume};
-                                        updates.push_back(site);
-                                    }
+                                    append_uc_update(updates, image.bias, uc_sp, group.front().callers->parent_resume);
                                 };
                                 primitive_sites(startup.main_call->prim_update, main_sp - 0x6c8, PrimitiveCaller::state);
                                 primitive_sites(startup.main_call->topology_update, main_sp - 0x6a8, PrimitiveCaller::topology);
@@ -739,7 +746,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->context_pairs = {
                                     {image.bias + 0x226eea0, image.bias + 0x266c99, image.bias + 0x1d3ac, false},
                                     {image.bias + 0x226ebb8, image.bias + 0x266be0, image.bias + 0x1d3c1, true}};
-                                for (auto pair_sp : {main_sp - 0x588, startup.main_call->nested_context.sp}) {
+                                for (auto pair_sp : {main_sp - 0x588, startup.main_call->nested_context.sp, stream_sp + 16}) {
                                     for (const auto& pair : startup.main_call->context_pairs) {
                                         for (const bool add : {false, true}) {
                                             PlatformCall site{add ? Service::cx_add : Service::cx_copy,
@@ -765,6 +772,17 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 startup.main_call->restored_pass =
                                     state_pass(0x20, 0x2623a1, 0x2d77338, 0x2623b6, 0x2d75ce4, 0x698);
                                 startup.main_call->following_pass = state_pass(0x24, 0x2623c8, 0x2d77398);
+                                startup.main_call->input_restore = state_pass(0x21, 0x262c64, 0x2d77350);
+                                startup.main_call->after_stream = state_pass(0x16, 0x262c84, 0x2d77248);
+                                auto& restore = startup.main_call->stream_restore;
+                                restore = state_pass(0x20, 0x26172a, 0x2d77338);
+                                restore.context.sp = stream_sp + 16;
+                                primitive_sites(startup.main_call->stream_prim, restore.context.sp - 0x140,
+                                                PrimitiveCaller::state);
+                                append_rebind_group(startup.main_call->stream_rebind, image.bias,
+                                                    restore.context.sp - 0x110);
+                                restore.context.wrapper = {image.bias + 0x2d766f4, 0x6e0,
+                                                           image.bias + 0x262d09, image.bias + 0x263b32};
                                 startup.main_call->after_sample =
                                     state_pass(0x21, 0x262a32, 0x2d77350, 0x262a47, 0x2d75f0c, 0x6b0);
                                 startup.main_call->after_clear =
@@ -817,6 +835,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 sampled = direct_surface;
                                 sampled.parent_resume = image.bias + 0x2627bb;
                                 sampled.target = startup.main_call->next_state.target;
+                                startup.main_call->inputs_writer = {30, 0x25b76, 0x1d434};
                                 startup.main_call->inputs_context = {
                                     startup.main_call->after_inputs.sp + 16, image.bias + 0x261d95,
                                     image.bias + 0x2d77248, 0x16, 0xc10};

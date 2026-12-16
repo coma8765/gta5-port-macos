@@ -306,6 +306,18 @@ inline void test_agc_pixel_frame() {
                 throw std::runtime_error("pixel resource caller mismatch");
         }
     }
+    const runtime::PixelWriterSite site{30, 0x1430, 0x1920};
+    auto profiled = [&] (uint64_t expected) {
+        return runtime::valid_pixel_frame(*engine, sp, bias, expected, &site);
+    };
+    if (profiled(0)) throw std::runtime_error("legacy writer accepted for profiled site");
+    store(0x70, bias + site.inner);
+    store(0xb0, bias + site.outer);
+    if (!profiled(0) || !profiled(bias + site.outer) || profiled(bias + outer[0]) || valid())
+        throw std::runtime_error("profiled pixel writer mismatch");
+    store(0x70, bias + inner[2]);
+    if (profiled(0)) throw std::runtime_error("changed inner writer accepted");
+    store(0xb0, bias + outer[2]);
     for (auto offset : {0x68, 0xa8, 0xf8, 0x100}) {
         std::array<uint8_t, 8> saved{};
         engine->read(sp + offset, saved);

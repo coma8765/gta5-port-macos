@@ -122,6 +122,30 @@ void test_stream_tail() {
     reject(read, "buffer_overflow");
 }
 
+void test_restored_stream() {
+    constexpr Address base = 0x1234ffffff00;
+    constexpr Address start = base + 36 * 32;
+    auto words = descriptors(base);
+    words[2] = words[6] = 76800;
+    words[3] = 0x0004dfac;
+    words[7] = 0x00038fac;
+    std::array<uint8_t, 948 * 32> vertices{};
+    Snapshot resources[]{{start, vertices}};
+    auto read = [&](Word count, Word first) {
+        return resolve_vertex_attributes(words, resources, count, first);
+    };
+    const auto view = read(948, 36);
+    if (!ordered_draw_range(948, 36) || view.address != start || view.records != 948 ||
+        view.bytes.size() != vertices.size() || view.bytes.data() != vertices.data())
+        throw std::runtime_error("wrong restored vertex range");
+    for (Word first : {0u, 35u, 37u, UINT32_MAX})
+        reject([&]{ read(948, first); }, "invalid_vertex_shape");
+    for (Word count : {144u, 947u, 949u, UINT32_MAX})
+        reject([&]{ read(count, 36); }, "invalid_vertex_shape");
+    resources[0].data = std::span(vertices).first(vertices.size() - 1);
+    reject([&]{ read(948, 36); }, "missing_range");
+}
+
 void test_attributes() {
     constexpr Address base = 0xabba00000010;
     auto words = descriptors(base);
@@ -224,4 +248,5 @@ int main() {
     test_attributes();
     test_stream();
     test_stream_tail();
+    test_restored_stream();
 }

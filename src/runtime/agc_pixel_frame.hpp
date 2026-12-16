@@ -8,7 +8,8 @@
 namespace ps5::runtime {
 // The primitive writer runs inside the next target preparation. Its
 // reservation and lookup share five outer frames with the same returns.
-inline bool valid_primitive_frame(cpu::Engine& engine, uint64_t sp, uint64_t bias, bool following = false) {
+inline bool valid_primitive_frame(cpu::Engine& engine, uint64_t sp, uint64_t bias, bool following = false,
+                                  bool restored = false) {
     if (!sp || sp > UINT64_MAX - 0x1f8 || !bias || bias > UINT64_MAX - 0x263b32) return false;
     auto matches = [&](uint64_t offset, uint64_t parent, uint64_t resume) {
         std::array<uint8_t, 16> data{};
@@ -16,8 +17,10 @@ inline bool valid_primitive_frame(cpu::Engine& engine, uint64_t sp, uint64_t bia
                std::bit_cast<std::array<uint64_t, 2>>(data) ==
                    std::array<uint64_t, 2>{sp + parent, bias + resume};
     };
+    if (restored && !following) return false;
+    const auto parent = restored ? 0x262c72 : following ? 0x2623d6 : 0x26236f;
     return matches(0x68, 0x98, 0x24edd) && matches(0x98, 0xd8, 0x1a242) &&
-           matches(0xd8, 0x108, 0x261d56) && matches(0x108, 0x178, following ? 0x2623d6 : 0x26236f) &&
+           matches(0xd8, 0x108, 0x261d56) && matches(0x108, 0x178, parent) &&
            matches(0x178, 0x1f8, 0x263b32);
 }
 
@@ -46,7 +49,7 @@ inline bool valid_primitive_copy(cpu::Engine& engine, const cpu::Registers& r, u
                                  uint64_t owner, uint64_t dcb, uint64_t first, uint64_t packet,
                                  bool following = false, bool direct = false,
                                  const NestedSurface* nested = nullptr, uint32_t selector = 0x17,
-                                 bool outer = false) {
+                                 bool outer = false, bool restored = false) {
     constexpr uint64_t header = (uint64_t{0x8c} << 32) | 0xc00c7600;
     auto matches = [&](uint64_t address, uint64_t value) {
         std::array<uint8_t, 8> bytes{};
@@ -56,6 +59,7 @@ inline bool valid_primitive_copy(cpu::Engine& engine, const cpu::Registers& r, u
     if (!dcb || dcb > UINT64_MAX - 23 || !owner || !first || first >= packet ||
         packet - first < 56 || packet > UINT64_MAX - 56 || ((first | packet) & 3) ||
         r.rsp < 32) return false;
+    if (restored && (direct || nested || outer)) return false;
     if (outer) {
         if (!direct || nested || !valid_outer_writer(engine, r.rsp - 32, dcb, bias, owner))
             return false;
@@ -64,7 +68,7 @@ inline bool valid_primitive_copy(cpu::Engine& engine, const cpu::Registers& r, u
             !valid_nested_writer(engine, r.rsp - 32, dcb, bias, *nested, selector)) return false;
     } else if (direct) {
         if (!valid_direct_writer(engine, r.rsp - 32, dcb, bias, owner)) return false;
-    } else if (!valid_primitive_frame(engine, r.rsp - 32, bias, following) ||
+    } else if (!valid_primitive_frame(engine, r.rsp - 32, bias, following, restored) ||
                !matches(r.rsp + 0x90, following ? bias + 0x1c839 : dcb) ||
                !matches(r.rsp + 0x98, dcb) || !matches(r.rsp + 0x138, owner) ||
                !matches(r.rsp + 0x140, owner)) return false;
@@ -76,7 +80,8 @@ inline bool valid_primitive_copy(cpu::Engine& engine, const cpu::Registers& r, u
 
 // Both the SH reservation and its payload lookup retain these three frames.
 // Only pair each direct resource writer with its own enclosing call site.
-inline bool valid_pixel_frame(cpu::Engine& engine, uint64_t sp, uint64_t bias, uint64_t expected_outer = 0) {
+inline bool valid_pixel_frame(cpu::Engine& engine, uint64_t sp, uint64_t bias, uint64_t expected_outer = 0,
+                              const PixelWriterSite* site = nullptr) {
     static_assert(std::endian::native == std::endian::little);
     if (!sp || sp > UINT64_MAX - 0x128 || bias > UINT64_MAX - 0x261637) return false;
     auto matches = [&](uint64_t offset, uint64_t parent, uint64_t resume) {
@@ -90,6 +95,8 @@ inline bool valid_pixel_frame(cpu::Engine& engine, uint64_t sp, uint64_t bias, u
                matches(0x68, sp + 0xa8, bias + inner) &&
                matches(0xa8, sp + 0xf8, bias + outer);
     };
+    if (site) return site->inner && site->outer && bias <= UINT64_MAX - UINT32_MAX &&
+                     writer(site->inner, site->outer);
     return writer(0x25ae3, 0x1d434) || writer(0x256e3, 0x1d46d) || writer(0x255e3, 0x1d4a3);
 }
 
@@ -138,7 +145,7 @@ inline bool clear_sampler(uint64_t sp, uint64_t bias, uint64_t dcb, uint64_t sou
 }
 
 // The next acquire returns through the outer update, one frame shorter.
-inline bool outer_sample_owner(uint64_t sp, uint64_t bias, uint64_t dcb,
+inline bool outer_sample_frame(uint64_t sp, uint64_t bias, uint64_t dcb,
                                const NestedSurface& surface, auto word) {
     if (!surface.sp || surface.sp > UINT64_MAX - 0x198 || sp != surface.sp + 0x30 ||
         !dcb || !surface.storage || !bias || bias > UINT64_MAX - 0x2d74c60) return false;
@@ -146,28 +153,50 @@ inline bool outer_sample_owner(uint64_t sp, uint64_t bias, uint64_t dcb,
     return word(sp + 0xa0) == dcb && word(sp + 0xa8) == target && word(sp + 0xb8) == target &&
            word(sp + 0xc8) == sp + 0xf8 && word(sp + 0xd0) == bias + 0x35fa &&
            word(sp + 0xe0) == target && word(sp + 0xe8) == surface.storage &&
-           word(sp + 0xf8) == sp + 0x168 && word(sp + 0x100) == bias + 0x2627f8;
+           word(sp + 0xf8) == sp + 0x168;
+}
+
+inline bool outer_sample_owner(uint64_t sp, uint64_t bias, uint64_t dcb,
+                               const NestedSurface& surface, auto word) {
+    return outer_sample_frame(sp, bias, dcb, surface, word) && word(sp + 0x100) == bias + 0x2627f8;
+}
+
+// The input pass samples the same resource after drawing to a different target.
+inline bool input_sample_owner(uint64_t sp, uint64_t bias, uint64_t dcb,
+                               const NestedSurface& surface, auto word) {
+    const auto owner = surface.storage;
+    return sp <= UINT64_MAX - 0x1e8 && bias <= UINT64_MAX - 0x2d7635c &&
+           owner <= UINT64_MAX - 0x6f7 && surface.resume == bias + 0x261d85 &&
+           surface.parent_resume == bias + 0x262c3a && surface.target == bias + 0x2d7635c &&
+           outer_sample_frame(sp, bias, dcb, surface, word) && word(owner + 0x6f0) == surface.target &&
+           word(sp + 0x100) == bias + 0x262c52 && word(sp + 0x148) == owner &&
+           word(sp + 0x150) == owner && word(sp + 0x168) == sp + 0x1e8 &&
+           word(sp + 0x170) == bias + 0x263b32;
 }
 
 inline bool nested_sample_writer(uint64_t sp, uint64_t bias, uint64_t dcb,
-                                 const NestedSurface& surface, auto word, bool outer = false) {
+                                 const NestedSurface& surface, auto word, bool outer = false, bool inputs = false) {
     return sp && sp <= UINT64_MAX - 32 &&
-           (outer ? outer_sample_owner(sp + 32, bias, dcb, surface, word)
+           (inputs ? outer && input_sample_owner(sp + 32, bias, dcb, surface, word) :
+            outer ? outer_sample_owner(sp + 32, bias, dcb, surface, word)
                   : nested_sample_owner(sp + 32, bias, dcb, surface, word)) &&
            word(sp + 0x68) == sp + 0xa8 && word(sp + 0x70) == bias + 0x256e3 &&
            word(sp + 0xa8) == sp + 0xe8 && word(sp + 0xb0) == bias + 0x1a33c &&
            word(sp + 0xb8) == (outer ? bias + 0x2d74c60 : surface.target + 4);
 }
 
-struct SampleCopy {
+template<size_t Words>
+struct SamplerPayload {
+    static_assert(Words == 16 || Words == 30);
+    static constexpr size_t size = (Words + 2) * 4;
     uint64_t source{}, destination{};
-    std::array<uint8_t, 64> data{};
+    std::array<uint8_t, Words * 4> data{};
     uint64_t pinned{};
 
     bool pin(cpu::Engine& engine, uint64_t base, uint64_t end) {
         pinned = 0;
-        if (!source || source < base || source % 4 || end < source || end - source < 72 ||
-            !engine.gpu_readable(source, 72)) return false;
+        if (!source || source < base || source % 4 || end < source || end - source < size ||
+            !engine.gpu_readable(source, size)) return false;
         if (engine.memory().read(source + 8, data) != cpu::CopyResult::ok) return false;
         pinned = source;
         return true;
@@ -175,16 +204,17 @@ struct SampleCopy {
 
     bool matches(cpu::Engine& engine, const cpu::Registers& args, uint64_t bias, uint64_t dcb,
                  const NestedSurface& target, uint64_t cursor, auto word, bool outer = false) const {
-        constexpr auto header = (12ull << 32) | 0xc0107600;
+        constexpr auto header = (12ull << 32) | 0xc0007600 | (Words << 16);
         decltype(data) live{};
-        return source && source == pinned && destination && destination <= UINT64_MAX - 72 &&
-               source < destination && destination - source >= 72 && cursor == destination + 72 &&
+        return source && source == pinned && destination && destination <= UINT64_MAX - size &&
+               source < destination && destination - source >= size && cursor == destination + size &&
                args.rsp >= 32 && args.rbp == args.rsp + 0x48 && args.rdi == destination + 8 &&
                args.rsi == source + 8 && args.rdx == data.size() &&
-               nested_sample_writer(args.rsp - 32, bias, dcb, target, word, outer) &&
+               nested_sample_writer(args.rsp - 32, bias, dcb, target, word, outer, Words == 30) &&
                word(args.rsp + 8) == destination && word(args.rsp + 16) == args.rdi &&
                word(source) == header && word(destination) == header &&
                engine.memory().read(source + 8, live) == cpu::CopyResult::ok && live == data;
     }
 };
+using SampleCopy = SamplerPayload<16>;
 }

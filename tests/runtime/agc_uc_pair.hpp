@@ -1,5 +1,8 @@
 #pragma once
 #include "runtime/agc_uc_pair.hpp"
+#include "runtime/agc_builder.hpp"
+#include "runtime/agc_draw_auto.hpp"
+#include "prim_update.hpp"
 #include "services/memory.hpp"
 
 #include <string_view>
@@ -95,4 +98,49 @@ inline void test_agc_uc_pair() {
         runtime::indirect::verify_list(*engine, packet, runtime::indirect::uc, table, 1);
         reject(first, first, 1);
     }
+
+    // The wrapped state helper appends to the two published UC entries.
+    using namespace runtime;
+    constexpr uint64_t bias = 0x800000, restore = source - 0x30, sp = restore - 0x140;
+    std::vector<PlatformCall> calls;
+    live_profile::append_uc_update(calls, bias, sp, bias + 0x1d4b3);
+    const indirect::Packet header{indirect::uc, uint32_t(table), 0, 0x80000000u, 2};
+    engine->write(packet, std::bit_cast<std::array<uint8_t, sizeof(header)>>(header));
+    store(table, 0x242, 4);
+    store(table + 8, 0x24a, 36);
+    store(table + 24, 0x244, 9);
+    store(source, 0x242, 4);
+    RegisterList active{packet, table, 2, 0, 3};
+    PublishedDraws published;
+    auto& saved = published.config;
+    auto accepts = [&](size_t i) { return stream_config_call(calls.at(i), restore, active, saved.list); };
+    if (calls.size() != 2 || calls[0].return_pc != bias + 0x32612 || calls[1].return_pc != bias + 0x32622 ||
+        calls[0].source != source || calls[1].source != source ||
+        !saved.extend(*engine, active) || !accepts(0) || accepts(1) ||
+        stream_config_call(calls[0], restore + 8, active, saved.list))
+        throw std::runtime_error("wrong stream UC copy site");
+    auto full = active;
+    full.capacity = full.count;
+    if (stream_config_call(calls[0], restore, full, full))
+        throw std::runtime_error("full stream UC list accepted");
+    for (auto field : {&active.packet, &active.table, &active.count, &active.capacity, &active.pending}) {
+        ++*field;
+        if (accepts(0) || accepts(1)) throw std::runtime_error("changed stream UC list accepted");
+        --*field;
+    }
+    PendingUcPair pending;
+    services::guest_memcpy(engine->memory(), table + 16, source, 8);
+    pending.copied(sp, source, word(source));
+    active.pending = 1;
+    if (!saved.copied(*engine, active) || accepts(0) || !accepts(1) || published.ready(*engine, table))
+        throw std::runtime_error("wrong pending stream UC pair");
+    if (pending.add(*engine, {.rsp = sp, .rdi = packet, .rsi = 1}, source, word(source)))
+        throw std::runtime_error("stream UC add failed");
+    active.pending = 0;
+    ++active.count;
+    if (!saved.extend(*engine, active) || accepts(0) || accepts(1) || !published.ready(*engine, table) ||
+        word(table + 8) != (36ull << 32 | 0x24a) || word(table + 24) != (9ull << 32 | 0x244))
+        throw std::runtime_error("stream UC publication changed adjacent data");
+    store(table + 16, 0x242, 2);
+    if (published.ready(*engine, table)) throw std::runtime_error("changed stream UC pair retained");
 }

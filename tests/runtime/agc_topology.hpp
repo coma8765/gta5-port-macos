@@ -265,6 +265,35 @@ inline void test_agc_topology() {
         engine->write(address, byte);
     }
 
+    auto restored_input = sampled_state;
+    restored_input.resume = bias + 0x262c64;
+    if (selected(restored_input)) throw std::runtime_error("stale input restore return");
+    store(sp + 0x210, restored_input.resume);
+    if (!selected(restored_input) || selected(sampled_state))
+        throw std::runtime_error("wrong input restore topology");
+    for (auto at : {sp + 0x1f0, sp + 0x1f4, sp + 0x210, sp + 0x238, state + 0xd70}) {
+        std::array<uint8_t, 1> saved{};
+        engine->read(at, saved);
+        store(at, uint8_t(saved[0] ^ 1));
+        if (selected(restored_input)) throw std::runtime_error("changed input restore topology");
+        engine->write(at, saved);
+    }
+
+    constexpr runtime::PostDrawContext stream_input{sp + 0x120, bias + 0x262c84, bias + 0x2d77248, 0x16};
+    store(sp + 0x1c0, stream_input.state);
+    store(sp + 0x1f4, stream_input.selector);
+    store(sp + 0x210, stream_input.resume);
+    store(state + 0xc08, 0u);
+    store(state + 0xc10, stream_input.state);
+    if (!selected(stream_input) || selected(restored_input)) throw std::runtime_error("wrong streamed topology");
+    for (auto at : {sp + 0x1c0, sp + 0x1f4, sp + 0x210, sp + 0x238, state + 0xc08, state + 0xc10}) {
+        std::array<uint8_t, 1> saved{};
+        engine->read(at, saved);
+        store(at, uint8_t(saved[0] ^ 1));
+        if (selected(stream_input)) throw std::runtime_error("changed streamed topology accepted");
+        engine->write(at, saved);
+    }
+
     // Three consecutive triangle states share the same list after the
     // third draw. The third selection restores the original state.
     constexpr std::array chain{
@@ -562,6 +591,38 @@ inline void test_agc_topology() {
     store(state + 0xd30, next_state.state);
     if (!next_topology()) throw std::runtime_error("static topology not restored");
 
+    // The input pass retains the outer frame but replaces both live slots.
+    auto inputs = next_surface;
+    runtime::NestedContext input_state{sp + 0x120, nested.resume, bias + 0x2d77248, 0x16, 0xc10};
+    auto input_topology = [&] {
+        return runtime::valid_topology(*engine, sp, dcb, bias, &input_state, &inputs);
+    };
+    auto bind_inputs = [&](uint64_t parent, uint64_t target, uint64_t record) {
+        store(sp + 0x240, inputs.parent_resume = parent);
+        store(sp + 0x220, inputs.target = target);
+        store(state + 0x6f0, target);
+        store(sp + 0x1c0, input_state.state = record);
+        store(state + 0xc10, record);
+    };
+    store(sp + 0x1f4, input_state.selector);
+    store(sp + 0x21c, input_state.selector);
+    store(state + 0xc08, 0u);
+    constexpr auto parent_pc = bias + 0x262c3a, input_target = bias + 0x2d7635c, input_record = bias + 0x2d77248;
+    bind_inputs(parent_pc, input_target, input_record);
+    if (!input_topology() || next_topology()) throw std::runtime_error("wrong input topology route");
+    reject_change(input_topology, {sp + 0x1c0, sp + 0x1f4, sp + 0x21c, sp + 0x220, sp + 0x240,
+        sp + 0x288, sp + 0x290, sp + 0x2a8, sp + 0x2b0, state + 0x6f0,
+        state + 0xc08, state + 0xc10, dcb + 0x41c});
+    input_state.selector_slot = 0xd30;
+    if (input_topology()) throw std::runtime_error("stale input topology slot accepted");
+    input_state.selector_slot = 0xc10;
+    bind_inputs(next_surface.parent_resume, input_target, input_record);
+    if (input_topology()) throw std::runtime_error("static parent accepted for input topology");
+    bind_inputs(parent_pc, next_surface.target, input_record);
+    if (input_topology()) throw std::runtime_error("static target accepted for input topology");
+    bind_inputs(parent_pc, input_target, next_state.state);
+    if (input_topology()) throw std::runtime_error("static state accepted for input topology");
+
     // The direct target caller uses one fewer frame. Both saved storage
     // pointers and the target must agree with the nested surface.
     constexpr runtime::NestedSurface target{sp + 0xd0, bias + 0x261d85, bias + 0x262322,
@@ -776,11 +837,11 @@ inline void test_agc_topology() {
     store(writer + 0x160, bias + 0x263b32);
     if (!clear_target() || clear_writer() || clear_copy() || sampled_copy() || new_target())
         throw std::runtime_error("post-clear target return confused with writer");
-    auto check_target = [&](auto check) {
+    auto check_target = [&](auto check, uint64_t target_slot = 0x6d8, uint64_t state_slot = 0xcf0) {
         reject_change(check, {writer + 0x98, writer + 0xa0, writer + 0xa8, writer + 0xb0,
             writer + 0xb8, writer + 0xc0, writer + 0xcc, writer + 0xd0, writer + 0xd8,
             writer + 0xe8, writer + 0xf0, writer + 0x138, writer + 0x140, writer + 0x158,
-            writer + 0x160, state + 0x6d8, state + 0xce8, state + 0xcf0, dcb + 0x41c});
+            writer + 0x160, state + target_slot, state + state_slot - 8, state + state_slot, dcb + 0x41c});
     };
     check_target(clear_target);
     store(writer + 0xa0, bias + 0x1c87c);
@@ -803,7 +864,34 @@ inline void test_agc_topology() {
             throw std::runtime_error("wrong post-clear descriptor stage");
         check_target(valid_stage);
     }
+
+    // The input target uses the same outer frames through the views writer.
+    inputs.sp = target.sp;
+    auto input_direct = [&] {
+        return runtime::valid_target_topology(*engine, sp, dcb, bias, inputs, 0x16);
+    };
+    auto input_writer = [&] {
+        return runtime::valid_nested_writer(*engine, writer, dcb, bias, inputs, 0x16);
+    };
+    store(writer + 0xa0, bias + 0x1c85f);
+    store(writer + 0xcc, 0x16u);
+    store(writer + 0xd0, inputs.target);
+    store(writer + 0xf0, inputs.parent_resume);
+    store(state + 0x6f0, inputs.target);
+    store(state + 0xc08, 0u);
+    store(state + 0xc10, next_state.state);
+    if (input_direct()) throw std::runtime_error("static state reused for input target");
+    store(state + 0xc10, input_record);
+    if (!input_direct() || input_writer() || clear_target())
+        throw std::runtime_error("wrong input target return");
+    check_target(input_direct, 0x6f0, 0xc10);
+    store(writer + 0xa0, bias + 0x1c87c);
+    if (input_direct() || !input_writer() || clear_writer())
+        throw std::runtime_error("wrong input views return");
+    check_target(input_writer, 0x6f0, 0xc10);
+    reject_change(input_writer, {writer + 0x68, writer + 0x70});
     store(writer + 0xa0, bias + 0x1c887);
+    if (input_direct() || input_writer()) throw std::runtime_error("input configuration accepted as views");
 
     // The viewport writer takes the short path back to the update.
     // A nested frame cannot authorize it, even with a valid packet pair.

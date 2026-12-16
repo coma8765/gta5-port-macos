@@ -117,4 +117,30 @@ inline SubmissionCapture fixture(bool warm = false) {
     words.insert(words.end(), {0xc0012d00, 12, 2});
     return c;
 }
+
+constexpr Address restored = stream + 36*32;
+
+inline SubmissionCapture restored_fixture(bool warm = false) {
+    auto c = fixture(warm);
+    // 79 columns by two rows. Each half of a quad has its own triangle
+    // number in RG, so even skipping the last three records is visible.
+    constexpr Word other = 0x3000000;
+    c.resources.push_back(bytes(0x18000, {other, 0x200000, 76800, 0x4dfac,
+                                         other+16, 0x200000, 76800, 0x38fac}));
+    for (Word band = 0; band < 2; ++band) {
+        Words records;
+        for (Word cell = 0; cell < 158; ++cell) {
+            const Word color = (warm ? 0xffd00000 : 0xff500000) + 2*cell;
+            quad(records, 4*(cell%79), 12+16*band+8*(cell/79), 4, 8, color);
+            for (Word i = 3; i < 6; ++i)
+                records[(6*cell+i)*8+4] = color+1;
+        }
+        c.resources.push_back(bytes(band ? other+36*32 : restored, records));
+        acquire(c);
+        if (band) table(c, 0xc0036300, 0x4d200, {0x94, 0x18000});
+        else table(c, 0xc0036400, 0x4d100, {0x24a, 36});
+        c.commands.words.insert(c.commands.words.end(), {0xc0012d00, 948, 2});
+    }
+    return c;
+}
 }

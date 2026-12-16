@@ -95,6 +95,30 @@ normalized V plus absolute phase to 256 turns. With zero phase and a
 frequency of 2,000, V up to 0.25 gives at most 500 radians. V of 1 exceeds
 the supported range.
 
+## Export one verified offline target
+
+Build `gpu_draw_audit` and `gpu_observed_metal` as below. With an authorized,
+self-contained PS5S v1 submission and a new output path outside the checkout, run
+
+```sh
+python3 tools/export_frame.py --bin-dir build/experiments/gpu "$run/first.ps5s" "$run/first.png"
+```
+
+The command audits a private copy and requires a checked dependency report.
+An incomplete audit stops export even if the audit process exits successfully.
+The renderer verifies two passes, including the dimensions of the last draw’s
+target. The PNG preserves raw RGBA8 channels and Metal row order, starting
+at the top left. Publication requires a filesystem supporting hard links.
+Existing destinations are preserved. To investigate a failure, run the
+individual probes below locally with the same submission.
+
+A generated tag yields `evidence=generated_control`. A live tag yields only
+`evidence=offline_replay`. Both report `presented=false`. To attribute a
+submission to a game, retain independent same-session records linking the
+snapshot digest to the guest submit, queue and sequence. Window presentation
+additionally requires matching buffer generation, GPU completion, flip and
+presentation records. Keep captures, images and identifying records private.
+
 ## Reproduce the generated checks
 
 Run from the repository root on Apple Silicon. The fixture below uses
@@ -108,7 +132,7 @@ cmake --build build --parallel 6 --target gpu_observed_test gpu_draw_audit \
     gpu_draw_profiles_fixture gpu_fill_metal gpu_observed_metal \
     gpu_mixed_sequence_metal_test gpu_mixed_color_test
 ctest --test-dir build --output-on-failure \
-    -R '^gpu\.(draw\.(audit|profiles)|observed\.(batch|replay)|metal\.(mixed_sequence|mixed_color))$'
+    -R '^gpu\.(draw\.(audit|profiles)|observed\.(batch|replay|export)|metal\.(mixed_sequence|mixed_color))$'
 tools=build/experiments/gpu
 "$tools/gpu_observed_test" --fixture > build/control.ps5s
 "$tools/gpu_draw_audit" --submission build/control.ps5s

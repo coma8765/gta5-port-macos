@@ -53,6 +53,10 @@ static int replay(const SubmissionCapture& capture, bool verify) {
 
         std::vector<uint8_t> rgba;
         if (int rc = render(batch, rgba)) return rc;
+        const auto dimensions = batch.final_dimensions();
+        const auto [width, height] = dimensions;
+        if (rgba.size() != size_t(width) * height * 4)
+            throw Error{"invalid_output_size", 0, 0, 0, "verification"};
         if (verify) {
             // Rebuild the command graph, including its initial clears and
             // surface history. Only the Metal renderer stays warm.
@@ -60,13 +64,15 @@ static int replay(const SubmissionCapture& capture, bool verify) {
             const ObservedBatch again(capture);
             std::vector<uint8_t> repeated;
             if (int rc = render(again, repeated)) return rc;
-            if (repeated != rgba) throw Error{"replay_mismatch", 0, 0, 0, "verification"};
+            if (again.final_dimensions() != dimensions || repeated != rgba)
+                throw Error{"replay_mismatch", 0, 0, 0, "verification"};
         }
 
         // No pixels reach stdout before every requested pass has succeeded.
         std::cout.write(reinterpret_cast<const char*>(rgba.data()), rgba.size());
         if (!std::cout.flush()) throw Error{"output_failed", 0, 0, 0, "output"};
         std::cerr << "offscreen draws=" << batch.draw_count() << " images=" << batch.image_count()
+                  << " width=" << width << " height=" << height
                   << " bytes=" << rgba.size() << " presented=false";
         identity(capture);
         std::cerr << (verify ? " passes=2 verified=true\n" : " passes=1 verified=false\n");

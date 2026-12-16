@@ -2,6 +2,7 @@
 #include "alpha_submission.hpp"
 #include "color_submission.hpp"
 #include "filter_submission.hpp"
+#include "mixed_sequence.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -161,6 +162,46 @@ void append_fill(SubmissionCapture& c, Address address, Word records = 64, Word 
         0xc0027600, 0x20c, Word(kernel >> 8), Word(kernel >> 40),
         0xc0087600, 0x240, Word(address), Word(address >> 32) | 0x100000, records, control,
         1, 1, 1, 1, 0xc0031500, records, 1, 1, 0x61});
+}
+
+void mixed_roundtrip() {
+    // Release the original resources and the encoded file before auditing
+    // the decoded frame, including the compute overwrite after draw 19.
+    auto staged = [] {
+        auto c = mixed_sequence::color_frame(false);
+        auto color = mixed_sequence::resource(c, 0x154e0);
+        std::erase(c.resources, color);
+        unsigned reads = 0;
+        auto result = capture_draw_inputs(c, [&](Address address, std::size_t size) {
+            check(address == color.address && size == color.bytes.size());
+            ++reads;
+            return color;
+        });
+        check(reads == 1 && mixed_sequence::resource(result, color.address) == color);
+        return result;
+    }();
+    const auto restored = decode_submission(encode_submission(staged));
+    check(restored == staged);
+    staged = {};
+    const auto plan = draw_requirements(restored);
+    check(plan.draws.size() == 19 && plan.draws.back().color);
+    for (const auto& range : plan.ranges) check(range.captured);
+    Source source;
+    check(capture_draw_inputs(restored, source) == restored && source.calls.empty());
+
+    auto unchanged = [](auto&){};
+    reject("missing_fill_header", 0, [](auto& c) {
+        const auto start = c.commands.words.size();
+        append_fill(c, 0x500000000);
+        c.commands.words[start+2] = Word(0x600000000ull >> 8);
+        check(draw_requirements(c).draws.size() == 3);
+    }, unchanged);
+    reject("invalid_fill_code", 0, [](auto& c) {
+        mixed_sequence::resource(c, 0x300000000).bytes.pop_back();
+    }, unchanged);
+    reject("invalid_fill_index", 0, [](auto& c) {
+        mixed_sequence::resource(c, 0x300000000).bytes[3] ^= 1;
+    }, unchanged);
 }
 
 void interleaved() {
@@ -428,6 +469,7 @@ void filter_inputs() {
 int main() try {
     alpha_inputs();
     restore();
+    mixed_roundtrip();
     interleaved();
     partial();
     fill_aliases();

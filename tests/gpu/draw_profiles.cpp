@@ -3,6 +3,7 @@
 #include "color_submission.hpp"
 #include "filter_submission.hpp"
 #include "procedural_submission.hpp"
+#include "streamed_viewports.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -39,7 +40,11 @@ int main(int argc, char** argv) {
     auto drop = [&](Address base) {
         std::erase_if(c.resources, [&](const auto& r){ return r.address == base; });
     };
-    if (mode.starts_with("color")) {
+    if (mode == "restored" || mode == "restored_short" || mode == "restored_missing") {
+        c = streamed_viewports::restored_fixture();
+        if (mode == "restored_short") bytes(streamed_viewports::restored).pop_back();
+        if (mode == "restored_missing") drop(streamed_viewports::restored);
+    } else if (mode.starts_with("color")) {
         set_color_submission(c);
         if (mode == "color_zero") std::fill_n(bytes(0x16000).begin()+4, 4, 0);
         if (mode == "color_phase") std::ranges::fill(bytes(0x15570), 0xff);
@@ -149,6 +154,12 @@ int main(int argc, char** argv) {
         c.sequence = 93;
         if (mode == "second_mask") set(0x34000, 0x8f, 14);
         if (mode == "second_shader") bytes(0x300060000)[42 * sizeof(Word)] ^= 1;
+    } else if (mode == "frame" || mode == "frame_tagged") {
+        // Red top-left rectangle over translucent blue. Changing only the
+        // origin field cannot turn this generated control into live evidence.
+        set(0x37000, 0x95, (71u << 16) | 137u);
+        std::ranges::replace(c.commands.words, 0xffff0000u, 0x7fff0000u);
+        if (mode == "frame_tagged") c.origin = Origin::live;
     } else if (mode == "fill_overflow") {
         // First destination ends above the 48-bit address limit.
         c.commands.words.at(23) = 0xfffffffc;

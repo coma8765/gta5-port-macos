@@ -3,6 +3,32 @@
 #include "gpu/fill_dispatch.hpp"
 
 namespace ps5::gpu {
+namespace draw_detail {
+inline void validate_fill_program(const SubmissionCapture& capture, const FillDispatch& dispatch,
+                                  std::size_t offset) {
+    // Register layout alone cannot establish a full overwrite. Resolve
+    // the bound entry against the original snapshots before provider reads.
+    const auto entry = dispatch.entry();
+    const fragment_resource::Binding binding{Word(entry >> 8), Word(entry >> 40), offset};
+    std::optional<fragment_resource::Allocation> allocation;
+    for (const auto& r : capture.resources) {
+        const auto match = fragment_resource::match(r, binding, fragment_resource::Stage::compute);
+        if (!match) continue;
+        if (allocation) throw Error{"ambiguous_fill_header", offset, entry};
+        allocation = match;
+    }
+    if (!allocation) throw Error{"missing_fill_header", offset, entry};
+    const auto [base, size] = *allocation;
+    const auto code = std::ranges::find(capture.resources, base, &Resource::address);
+    constexpr auto required = fill_words * sizeof(Word);
+    if (code == capture.resources.end() || code->bytes.size() != size ||
+        entry < base || size < required || entry - base > size - required)
+        throw Error{"invalid_fill_code", offset, base, size, "resource"};
+    const Snapshot program{base, code->bytes};
+    dispatch.code(std::span{&program, 1});
+}
+}
+
 // Call synchronously while the submission and input allocations are frozen
 // at the same observation boundary. The provider verifies ownership, read
 // permission and visibility. It returns an owned Resource for exactly the
@@ -20,7 +46,9 @@ SubmissionCapture capture_draw_inputs(const SubmissionCapture& capture, Provider
     std::vector<Write> writes;
     const auto plan = draw_detail::collect(capture, [&](const CommandEvent& cmd) {
         if (writes.size() == max_fill_steps) throw Error{"fill_batch_limit", cmd.offset};
-        const auto dst = FillDispatch(cmd).destination();
+        const FillDispatch dispatch(cmd);
+        draw_detail::validate_fill_program(capture, dispatch, cmd.offset);
+        const auto dst = dispatch.destination();
         // Apply the same full-overwrite rule across draws as within a
         // prefix. Each dispatch counts toward the step limit, including
         // repeats of the same destination with different fill values.

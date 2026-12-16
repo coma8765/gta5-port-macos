@@ -148,6 +148,28 @@ inline void test_stream_views() {
         if (following()) throw std::runtime_error("changed following view accepted");
         engine->write(address, before);
     }
+    auto restored_site = next;
+    constexpr auto input_tail = base + 0x3f7780;
+    restored_site.output = input_tail - 512;
+    r.rdi = restored_site.output;
+    engine->write(r.rdi, installed);
+    put(dcb + 24, r.rdi);
+    auto restored = [&] {
+        return runtime::valid_stream_views(*engine, r, restored_site, upload, dcb, base,
+                                           base + 128, bias, owner, installed, true, nullptr, input_tail);
+    };
+    if (restored()) throw std::runtime_error("stale restored view caller accepted");
+    put(sp + 0xa0, bias + 0x262c72);
+    if (!restored() || following()) throw std::runtime_error("restored stream view rejected");
+    for (auto address : {sp + 0xa0, r.rdi, r.rdi + 31, dcb + 16, dcb + 24}) {
+        std::array<uint8_t, 1> before{};
+        engine->read(address, before);
+        engine->write(address, std::array{uint8_t(before[0] ^ 1)});
+        if (restored()) throw std::runtime_error("changed restored view accepted");
+        engine->write(address, before);
+    }
+    r.rdi = next.output;
+    put(dcb + 24, r.rdi);
     put(sp + 0xa0, bias + 0x26236f);
     if (following()) throw std::runtime_error("first caller reused for following view");
 
@@ -177,6 +199,34 @@ inline void test_stream_views() {
         if (check_next(true, true)) throw std::runtime_error("changed stream range accepted");
         engine->write(address, before);
     }
+
+    put(dcb + 24, restored_site.output);
+    put(anchor + 0xe0, bias + 0x262c72);
+    put(anchor + 0x70, bias + 0x1a25b);
+    put(anchor + 0x80, 36ull << 32);
+    put(anchor + 0x98, 36);
+    put(anchor + 0xc8, (7ull << 32) | 948);
+    put(id, 0x24a);
+    constexpr auto restored_pair = (36ull << 32) | 0x24a;
+    put(anchor + 0x50, restored_pair);
+    auto restored_config = [&](bool copied, bool drawing) {
+        return runtime::valid_stream_config(*engine, anchor, id, entry, copied, restored_site, dcb,
+            base, base + 128, bias, owner, installed, drawing, true, input_tail);
+    };
+    if (!restored_config(false, false) || restored_config(true, false))
+        throw std::runtime_error("wrong restored stream publication");
+    put(entry, restored_pair);
+    if (!restored_config(true, false)) throw std::runtime_error("missing restored stream pair");
+    put(anchor + 0x70, bias + 0x1a27a);
+    if (!restored_config(true, true)) throw std::runtime_error("wrong restored stream draw");
+    for (auto at : {anchor + 0x98, anchor + 0xc8, anchor + 0xe0, entry + 4, restored_site.output, dcb + 24}) {
+        std::array<uint8_t, 1> before{};
+        engine->read(at, before);
+        engine->write(at, std::array{uint8_t(before[0] ^ 1)});
+        if (restored_config(true, true)) throw std::runtime_error("changed restored stream draw accepted");
+        engine->write(at, before);
+    }
+    put(id, 0x18a);
 
     // The outer writer replaces a cloned static descriptor with the
     // same stream views, but has no intervening target wrapper.

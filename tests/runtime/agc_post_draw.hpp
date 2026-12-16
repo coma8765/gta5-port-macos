@@ -220,7 +220,78 @@ inline void test_static_interpolants() {
     if (matches(end, true)) throw std::runtime_error("changed static allocation accepted");
 }
 
+inline void test_continued_interpolants() {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    constexpr uint64_t base = 0x100400000, top = base + 4 * 1024 * 1024, dcb = 0x180000;
+    constexpr auto page = top - 0x8400, tail = page - 512, cursor = base + 0x1000;
+    auto engine = cpu::unicorn();
+    engine->map(dcb, 16384, 6);
+    engine->map(base, top - base, 6);
+    engine->protect_data(base, top - base, 6);
+    auto put = [&](uint64_t at, const auto& value) {
+        engine->write(at, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    RegisterList prior_cx{base + 20, page, 35, 0, 512, true};
+    RegisterList prior_sh{base, top - 8192 + 144 * 8, 6, 0, 368, true};
+    RegisterList cx{base + 0x100, page + 35 * 8, 59, 0, 477};
+    RegisterList sh{cursor - 20, prior_sh.table + 6 * 8, 6, 0, 362};
+    auto install = [&](const RegisterList& list, uint32_t type) {
+        put(list.packet, indirect::Packet{type, uint32_t(list.table), uint32_t(list.table >> 32),
+                                          0x80000000, uint32_t(list.count)});
+    };
+    install(cx, indirect::cx);
+    install(sh, indirect::sh);
+    put(dcb, std::array<uint64_t, 7>{base, top, cursor, tail});
+    InterpolantPage saved;
+    auto publish = [&] {
+        return saved.publish_continuation(*engine, cx, sh, cursor, page, tail, prior_cx, prior_sh);
+    };
+    for (auto* list : {&prior_cx, &prior_sh, &cx, &sh}) {
+        for (auto field : {&RegisterList::table, &RegisterList::pending, &RegisterList::capacity}) {
+            ++(list->*field);
+            if (publish()) throw std::runtime_error("shifted register continuation");
+            --(list->*field);
+        }
+        list->drawn = !list->drawn;
+        if (publish()) throw std::runtime_error("wrong register publication phase");
+        list->drawn = !list->drawn;
+    }
+    if (!publish() || publish() || saved.accepts_payload(12) || saved.accepts_payload(0x100000014ull))
+        throw std::runtime_error("wrong continuation publication");
+    auto matches = [&](uint64_t at, bool reserved) {
+        return saved.matches(*engine, cx, dcb, base, at, reserved, &sh);
+    };
+    for (auto words : {16u, 20u, 28u, 30u}) {
+        put(dcb + 16, cursor);
+        if (!matches(cursor, false) || matches(cursor, true) || !saved.accepts_payload(words))
+            throw std::runtime_error("invalid continuation before reservation");
+        PixelCursor writer{cursor, tail};
+        writer.reserve(*engine, {.rdi=dcb, .rsi=12, .rcx=words}, base, words);
+        if (!matches(writer.end, true)) throw std::runtime_error("rejected continued writer");
+        for (auto at : {cursor, cursor + 4, cx.table, cx.table + cx.count * 8 - 1,
+                        sh.table, sh.table + sh.count * 8 - 1, dcb + 16, dcb + 24}) {
+            std::array<uint8_t, 1> old{};
+            engine->read(at, old);
+            put(at, uint8_t(old[0] ^ 1));
+            if (matches(writer.end, true)) throw std::runtime_error("changed continued writer");
+            put(at, old);
+        }
+        for (auto* list : {&cx, &sh}) {
+            for (auto field : {&RegisterList::packet, &RegisterList::table, &RegisterList::count,
+                               &RegisterList::capacity, &RegisterList::pending}) {
+                ++(list->*field);
+                if (matches(writer.end, true)) throw std::runtime_error("substituted continued list");
+                --(list->*field);
+            }
+            put(list->table + list->count * 8, uint8_t{1});
+        }
+        if (!matches(writer.end, true)) throw std::runtime_error("continued range exceeds active pairs");
+    }
+}
+
 inline void test_post_clear_interpolants() {
+    test_continued_interpolants();
     test_static_interpolants();
     using namespace ps5;
     using namespace ps5::runtime;
@@ -844,7 +915,83 @@ inline void test_final_sync() {
         throw std::runtime_error("invalid final sync profile");
 }
 
+inline void test_stream_sync_frame() {
+    using namespace ps5::runtime;
+    constexpr uint64_t frame = 0x100008, owner = 0x200000, dcb = 0x300000, bias = 0x400000;
+    for (auto step : {StreamStep::first, StreamStep::second, StreamStep::flush, StreamStep::target,
+                      StreamStep::viewport, StreamStep::sample, StreamStep::surface}) {
+        std::map<uint64_t, uint64_t> saved{
+            {frame + 0x178, owner}, {frame + 0x180, owner}, {frame + 0x198, frame + 0x218},
+            {frame + 0x1a0, bias + 0x263b32}, {frame + 0x128, frame + 0x198}};
+        if (step == StreamStep::first || step == StreamStep::second) {
+            const bool first = step == StreamStep::first;
+            const auto target = bias + (first ? 0x2d75d9c : 0x2d76134);
+            saved[owner + (first ? 0x6a0 : 0x6d8)] = target;
+            saved[frame + 0xa0] = dcb;
+            saved[frame + 0xa8] = saved[frame + 0xb8] = saved[frame + 0x110] = target;
+            saved[frame + 0x118] = first ? 1ull << 32 : 2ull << 32;
+            saved[frame + 0x130] = bias + (first ? 0x262cad : 0x262cc8);
+        } else {
+            saved[owner + 0x6e0] = bias + 0x2d766f4;
+            saved[frame + 0x90] = bias + 0x2d7679c;
+            if (step == StreamStep::flush) {
+                saved[frame + 0x88] = dcb;
+                saved[frame + 0x120] = bias + 0x2d766f4;
+                saved[frame + 0x130] = bias + 0x262cdd;
+            } else {
+                saved[frame + 0xa0] = dcb;
+                if (step == StreamStep::surface) {
+                    saved.erase(frame + 0x90);
+                    saved.erase(frame + 0xa0);
+                    saved[frame + 0xb8] = frame + 0xd8;
+                    saved[frame + 0xc8] = dcb;
+                    saved[frame + 0xd0] = bias + 0x2d76b44;
+                    saved[frame + 0xd8] = frame + 0x128;
+                    saved[frame + 0xe0] = bias + 0x26170e;
+                } else if (step == StreamStep::sample) {
+                    saved.erase(frame + 0x90);
+                    saved[owner + 0x6e8] = saved[frame + 0x58] = saved[frame + 0x68] =
+                        saved[frame + 0x98] = saved[frame + 0xc0] = bias + 0x2d7663c;
+                    saved[frame + 0x50] = dcb;
+                    saved[frame + 0x70] = (6ull << 32) | 180;
+                    saved[frame + 0xa0] = dcb | (6ull << 32);
+                    saved[frame + 0xa8] = frame + 0xd8;
+                    saved[frame + 0xb0] = bias + 0x35ca;
+                    saved[frame + 0xd8] = frame + 0x128;
+                    saved[frame + 0xe0] = bias + 0x2616ed;
+                } else if (step == StreamStep::viewport) {
+                    saved[frame + 0x68] = saved[frame + 0x88] = 320;
+                    saved[frame + 0x70] = 180;
+                    saved[frame + 0x90] = 0x3f80000000000000;
+                    saved[frame + 0xd8] = frame + 0x128;
+                    saved[frame + 0xe0] = bias + 0x2616d2;
+                } else {
+                    saved[frame + 0x70] = dcb;
+                    saved[frame + 0x78] = saved[frame + 0x98] = bias + 0x2d7671c;
+                }
+                saved[frame + 0x118] = bias + 0x2d766f4;
+                saved[frame + 0x120] = owner;
+                saved[frame + 0x130] = bias + 0x262d09;
+            }
+        }
+        auto word = [&](uint64_t at) { return saved.contains(at) ? saved.at(at) : 0; };
+        auto valid = [&](StreamStep candidate) { return stream_sync_frame(candidate, frame, bias, dcb, owner, word); };
+        if (valid(StreamStep::acquire) != (step == StreamStep::surface))
+            throw std::runtime_error("wrong surface acquire frame");
+        for (auto candidate : {StreamStep::first, StreamStep::second, StreamStep::flush, StreamStep::target,
+                               StreamStep::compute, StreamStep::inactive, StreamStep::viewport, StreamStep::sample, StreamStep::surface})
+            if (valid(candidate) != (step == candidate)) throw std::runtime_error("wrong stream sync phase");
+        for (auto& [address, value] : saved) {
+            const uint64_t delta = step == StreamStep::sample && address == frame + 0x70 ? 1ull << 32 : 1;
+            value ^= delta;
+            if (valid(step)) throw std::runtime_error("changed stream sync owner accepted");
+            value ^= delta;
+        }
+    }
+}
+
 inline void test_outer_sync_frame() {
+    test_stream_sync_frame();
     test_final_sync();
     using namespace ps5::runtime;
     constexpr uint64_t sp = 0x100008, bias = 0x400000, dcb = 0x200000, owner = 0x300000;
@@ -1013,6 +1160,49 @@ inline void test_post_draw_list() {
         ++value;
         if (matches()) throw std::runtime_error("changed post-draw owner accepted");
         --value;
+    }
+    {
+        auto saved = slots;
+        constexpr ps5::runtime::PostDrawContext input{sp, caller + 240, owner + 480, 0x16};
+        slots[sp + 0xd4] = input.selector;
+        slots[sp + 0xf0] = input.resume;
+        slots[sp + 0xa0] = slots[owner + 0xc10] = input.state;
+        auto selected = [&] {
+            return input.matches(sp, caller, owner, dcb, [&](auto address) { return slots.at(address); });
+        };
+        if (!selected() || matches()) throw std::runtime_error("post-stream owner rejected");
+        for (auto key : {sp + 0xd4, sp + 0xf0, sp + 0xa0, owner + 0xc10, sp + 0xd8, sp + 0x90}) {
+            ++slots[key];
+            if (selected()) throw std::runtime_error("stale post-stream owner accepted");
+            --slots[key];
+        }
+        slots = saved;
+    }
+    {
+        auto wrapped = post;
+        wrapped.resume = caller + 256;
+        wrapped.wrapper = {owner + 512, 0x6e0, caller + 264, caller + 272};
+        auto frame = slots;
+        frame[sp + 0xe8] = sp + 0x138;
+        frame[sp + 0xf0] = wrapped.resume;
+        frame[owner + 0x6e0] = frame[sp + 0x128] = wrapped.wrapper.target;
+        frame[sp + 0x130] = frame[sp + 0x188] = frame[sp + 0x190] = owner;
+        frame[sp + 0x138] = sp + 0x1a8;
+        frame[sp + 0x140] = wrapped.wrapper.resume;
+        frame[sp + 0x1a8] = sp + 0x228;
+        frame[sp + 0x1b0] = wrapped.wrapper.outer;
+        frame.erase(sp + 0x158);
+        auto valid = [&] {
+            return wrapped.matches(sp, caller, owner, dcb, [&](auto a) { return frame.at(a); });
+        };
+        if (!valid()) throw std::runtime_error("wrapped surface context rejected");
+        for (auto& [_, value] : frame) {
+            ++value;
+            if (valid()) throw std::runtime_error("changed wrapped surface owner accepted");
+            --value;
+        }
+        wrapped.wrapper = {};
+        if (valid()) throw std::runtime_error("wrapped context accepted without parent");
     }
     // The second draw returns to the same frame depth with a different
     // selector and state. A stale first-pass slot must not authorize it.

@@ -5,6 +5,19 @@
 namespace ps5::runtime::live_profile {
 enum class PrimitiveCaller { state, topology, target, direct };
 
+// The state and topology helpers copy one UC pair, then publish its count.
+inline void append_uc_update(std::vector<PlatformCall>& updates, uint64_t bias, uint64_t uc_sp,
+                             uint64_t resume) {
+    for (bool add : {false, true}) {
+        PlatformCall site{add ? Service::uc_add : Service::uc_copy,
+            user_trap + (add ? 176 : 10), bias + (add ? 0x32622 : 0x32612),
+            uc_sp, 1, uc_sp + 0x170, bias + 0x2676ae, add ? bias + 0x27d30 : 0};
+        site.callers = PlatformCall::Callers{uc_sp + 0x38, uc_sp + 0x1a8,
+                                             site.length, resume};
+        updates.push_back(site);
+    }
+}
+
 inline void append_prim_update(std::vector<PlatformCall>& calls, uint64_t bias, uint64_t sp,
                                PrimitiveCaller caller) {
     const auto frame = sp + 0x1a8;

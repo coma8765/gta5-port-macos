@@ -98,6 +98,7 @@ struct DirectTail {
                uint32_t(word(sp + 0xc8)) == first && word(sp + 0x100) == (144ull << 32) &&
                word(sp + 0x108) == ((uint64_t(index) << 32) | first);
     }
+    bool after_inputs() const { return nested && selector == 0x16; }
     bool after_static() const { return nested && selector == 0x1f; }
     bool post_clear() const { return nested && selector == 0x1d; }
     bool adjacent() const { return nested && (selector == 0x18 || post_clear()); }
@@ -109,11 +110,11 @@ struct DirectTail {
         // The last static descriptor sits just above the relocated
         // interpolant page, which the next clone must skip entirely.
         if (after_static()) return register_page() + 4096;
-        if (adjacent()) return register_page() - 512;
+        if (adjacent() || after_inputs()) return register_page() - 512;
         return nested ? slot : previous;
     }
     uint64_t register_page() const {
-        if (after_static()) {
+        if (after_static() || after_inputs()) {
             constexpr auto layout = SplitLayout::for_call(ListSplit::after_static);
             return 4 * 1024 * 1024 - layout.new_page;
         }
@@ -122,14 +123,18 @@ struct DirectTail {
     uint64_t register_table() const {
         if (post_clear()) return register_page() + 268 * 8;
         const auto prior_pairs = tile ? 168 + 10 * (tile - 1) : 97;
-        return register_page() + (outer ? prior_pairs : adjacent() ? 35 : 0) * 8;
+        return register_page() + (outer ? prior_pairs : (adjacent() || after_inputs()) ? 35 : 0) * 8;
     }
-    uint64_t destination_slot() const { return source_slot() - (outer || adjacent() ? 512 : 4096 + 512); }
+    uint64_t destination_slot() const {
+        // The input pass allocates its pixel block between the two descriptors.
+        if (after_inputs()) return source_slot() - 128 - 512;
+        return source_slot() - (outer || adjacent() ? 512 : 4096 + 512);
+    }
 
     bool owner_matches(cpu::Engine& engine, uint64_t dcb, uint64_t bias, uint64_t owner,
                        DirectReturn caller) const {
         if (outer || tile || writer <= 0x110) return false;
-        if (nested) return (selector == 0x17 || adjacent() || after_static()) && nested->storage == owner &&
+        if (nested) return (selector == 0x17 || adjacent() || after_static() || after_inputs()) && nested->storage == owner &&
             valid_target_topology(engine, writer - 0x110, dcb, bias, *nested, selector, caller);
         return valid_direct_topology(engine, writer - 0x110, dcb, bias, owner, caller);
     }
@@ -196,13 +201,18 @@ struct DirectTail {
 // the adjacent downward allocation. Neither block may touch commands.
 inline bool valid_tail_copy(cpu::Engine& engine, const cpu::Registers& r, uint64_t bias,
                             uint64_t dcb, uint64_t base, uint64_t cursor, const VertexDescriptors& staged,
-                            bool following = false) {
+                            bool following = false, uint64_t restored_tail = 0) {
     constexpr uint64_t tail = 4 * 1024 * 1024 - 3 * 4096;
     const auto sp = r.rsp;
     if (!sp || sp > UINT64_MAX - 0x1b8 || !bias || bias > UINT64_MAX - 0x263b32 ||
         !cursor || !valid_command_buffer(engine, dcb, base, cursor, true) ||
-        r.rbp != sp + 0x28 || r.rdx != 512 ||
-        r.rsi != base + tail - (following ? 1024 : 512) || r.rdi != r.rsi - 512) return false;
+        r.rbp != sp + 0x28 || r.rdx != 512 || r.rdi != r.rsi - 512) return false;
+    // After the input draw the previous descriptor is below the relocated CX page.
+    if (restored_tail) {
+        if (!following || restored_tail != base + 4 * 1024 * 1024 - 0x8880 || r.rsi != restored_tail)
+            return false;
+    } else if (r.rsi != base + tail - (following ? 1024 : 512)) return false;
+    const auto parent = restored_tail ? 0x262c72 : following ? 0x2623d6 : 0x26236f;
     auto frame = [&](uint64_t offset, uint64_t parent, uint64_t resume) {
         std::array<uint8_t, 16> data{};
         return engine.memory().read(sp + offset, data) == cpu::CopyResult::ok &&
@@ -212,7 +222,7 @@ inline bool valid_tail_copy(cpu::Engine& engine, const cpu::Registers& r, uint64
     std::array<uint8_t, 8> down{};
     VertexDescriptors source{};
     return frame(0x28, 0x58, 0x24ee9) && frame(0x58, 0x98, 0x1a242) &&
-           frame(0x98, 0xc8, 0x261d56) && frame(0xc8, 0x138, following ? 0x2623d6 : 0x26236f) &&
+           frame(0x98, 0xc8, 0x261d56) && frame(0xc8, 0x138, parent) &&
            frame(0x138, 0x1b8, 0x263b32) &&
            engine.memory().read(dcb + 24, down) == cpu::CopyResult::ok &&
            std::bit_cast<uint64_t>(down) == r.rdi &&
@@ -222,14 +232,18 @@ inline bool valid_tail_copy(cpu::Engine& engine, const cpu::Registers& r, uint64
 inline bool valid_stream_views(cpu::Engine& engine, const cpu::Registers& r, const PlatformCall& site,
                                const PlatformCall& upload, uint64_t dcb, uint64_t base, uint64_t cursor,
                                uint64_t bias, uint64_t owner, const VertexDescriptors& previous,
-                               bool following = false, const DirectTail* outer = nullptr) {
+                               bool following = false, const DirectTail* outer = nullptr,
+                               uint64_t restored_tail = 0) {
     constexpr uint64_t capacity = 300 * 0x2000, mapping = 38 * 65536;
     const auto sp = r.rsp, stream = upload.output;
+    if (restored_tail && (outer || !following || restored_tail != base + 0x3f7780)) return false;
+    const auto slot = restored_tail ? restored_tail - 512 :
+                      base + (outer ? outer->destination_slot() : following ? 0x3fca00 : 0x3fcc00);
     if (!sp || sp > UINT64_MAX - 0x188 || sp != site.rsp || r.rbp != sp + 0x28 ||
         !bias || bias > UINT64_MAX - 0x263b32 || !owner || !cursor || dcb < 68 ||
         !stream || stream > (1ull << 48) - mapping || !upload.options || upload.length != mapping ||
         !engine.gpu_readable(stream, mapping) || !valid_command_buffer(engine, dcb, base, cursor, true) ||
-        site.options != stream || r.rdi != site.output || r.rdi != base + (outer ? outer->destination_slot() : following ? 0x3fca00 : 0x3fcc00) ||
+        site.options != stream || r.rdi != site.output || r.rdi != slot ||
         r.rsi != site.source || r.rsi != dcb - 68 || r.rdx != site.length || r.rdx != 32) return false;
 
     auto word = [&](uint64_t address) {
@@ -252,7 +266,7 @@ inline bool valid_stream_views(cpu::Engine& engine, const cpu::Registers& r, con
             word(sp + 0xe0) != bias + 0x263b32) return false;
     } else if (word(sp + 0x40) != (following ? bias + 0x1c839 : dcb) ||
                word(sp + 0x68) != sp + 0x98 || word(sp + 0x70) != bias + 0x261d56 ||
-               word(sp + 0x98) != sp + 0x108 || word(sp + 0xa0) != bias + (following ? 0x2623d6 : 0x26236f) ||
+               word(sp + 0x98) != sp + 0x108 || word(sp + 0xa0) != bias + (restored_tail ? 0x262c72 : following ? 0x2623d6 : 0x26236f) ||
                word(sp + 0xe8) != owner || word(sp + 0xf0) != owner ||
                word(sp + 0x108) != sp + 0x188 || word(sp + 0x110) != bias + 0x263b32) return false;
     // Capacity excludes the final 32 KiB of alignment padding. This is
@@ -308,11 +322,13 @@ inline bool valid_outer_config(cpu::Engine& engine, uint64_t sp, uint64_t id, ui
 inline bool valid_stream_config(cpu::Engine& engine, uint64_t sp, uint64_t id, uint64_t dst,
                                 bool copied, const PlatformCall& views, uint64_t dcb, uint64_t base,
                                 uint64_t cursor, uint64_t bias, uint64_t owner, const VertexDescriptors& staged,
-                                bool drawing = false, bool following = false) {
+                                bool drawing = false, bool following = false, uint64_t restored_tail = 0) {
     constexpr uint64_t tail = 4 * 1024 * 1024 - 3 * 4096;
+    const auto destination = restored_tail ? restored_tail - 512 : base + tail - (following ? 1536 : 1024);
+    if (restored_tail && (!following || restored_tail != base + 0x3f7780)) return false;
     if (!sp || sp > UINT64_MAX - 0x1c8 || sp + 64 != views.rsp || !id || !owner || !cursor ||
         !bias || bias > UINT64_MAX - 0x263b32 || dcb < 68 || views.source != dcb - 68 ||
-        !valid_command_buffer(engine, dcb, base, cursor, true) || views.output != base + tail - (following ? 1536 : 1024) ||
+        !valid_command_buffer(engine, dcb, base, cursor, true) || views.output != destination ||
         dst < base + tail || dst > base + tail + 4088 || (dst & 7) || !engine.gpu_readable(dst, 8))
         return false;
     auto word = [&](uint64_t address) {
@@ -323,7 +339,7 @@ inline bool valid_stream_config(cpu::Engine& engine, uint64_t sp, uint64_t id, u
     if (word(dcb + 24) != views.output || word(sp + 0x68) != sp + 0xa8 ||
         word(sp + 0x70) != bias + (drawing ? 0x1a27a : 0x1a25b) || word(sp + 0x88) != dcb ||
         word(sp + 0xa8) != sp + 0xd8 || word(sp + 0xb0) != bias + 0x261d56 ||
-        word(sp + 0xd8) != sp + 0x148 || word(sp + 0xe0) != bias + (following ? 0x2623d6 : 0x26236f) ||
+        word(sp + 0xd8) != sp + 0x148 || word(sp + 0xe0) != bias + (restored_tail ? 0x262c72 : following ? 0x2623d6 : 0x26236f) ||
         word(sp + 0x128) != owner || word(sp + 0x130) != owner ||
         word(sp + 0x148) != sp + 0x1c8 || word(sp + 0x150) != bias + 0x263b32) return false;
     VertexDescriptors current{};
@@ -332,12 +348,15 @@ inline bool valid_stream_config(cpu::Engine& engine, uint64_t sp, uint64_t id, u
     std::array<uint8_t, 4> reg{};
     if (engine.memory().read(id, reg) != cpu::CopyResult::ok) return false;
     const auto index = std::bit_cast<uint32_t>(reg);
-    if (!index || (following && (word(sp + 0x98) != 24 || uint32_t(word(sp + 0xc8)) != 12 ||
-                                  (!drawing && word(sp + 0x80) != (24ull << 32))))) return false;
-    const uint64_t pair = index | (following ? 24ull << 32 : 0);
+    const uint64_t first = restored_tail ? gpu::restored_stream_first : following ? 24 : 0;
+    const auto count = restored_tail ? gpu::restored_stream_count : following ? 12u : 24u;
+    if (!index || (restored_tail && index != 0x24a) ||
+        (following && (word(sp + 0x98) != first || uint32_t(word(sp + 0xc8)) != count ||
+                       (!drawing && word(sp + 0x80) != (first << 32))))) return false;
+    const uint64_t pair = index | (first << 32);
     // The draw wrapper reuses the pair's old stack slot. Its outer
     // caller retains the requested vertex count in the low dword.
-    if (drawing) return copied && pair && word(dst) == pair && uint32_t(word(sp + 0xc8)) == (following ? 12u : 24u);
+    if (drawing) return copied && pair && word(dst) == pair && uint32_t(word(sp + 0xc8)) == count;
     return pair && word(sp + 0x50) == pair && (!copied || word(dst) == pair);
 }
 }

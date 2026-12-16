@@ -1,5 +1,9 @@
 #pragma once
 #include "runtime/agc_pixel.hpp"
+#include "runtime/agc_draw_auto.hpp"
+#include "runtime/agc_prim.hpp"
+#include "services/memory.hpp"
+#include "prim_update.hpp"
 
 #include <string_view>
 
@@ -91,4 +95,42 @@ inline void test_agc_pixel() {
     if (runtime::agc_pixel(*engine, update, runtime::PixelFrame::update))
         throw std::runtime_error("pixel update mapping failed");
     verify(update.rdi);
+
+    // Continue the update on the same stack. Its primitive output follows
+    // the 256-byte interpolant array and supplies the final CX pair.
+    using namespace runtime;
+    MainCall main{};
+    live_profile::append_prim_update(main.stream_prim, 0x800000, update.rsp, live_profile::PrimitiveCaller::state);
+    const auto* group = select_primitive_group(main, update.rsp);
+    if (!group || group->front().service != Service::interpolant)
+        throw std::runtime_error("missing update mapping");
+    put(gs, 0x34333231u);
+    put(gs + 4, 0x18u);
+    put(gs + 40, gs + 312);
+    put(gs + 88, uint16_t{48});
+    put(gs + 312, std::array<uint32_t,12>{0x25b, 0x100, 0x2d5, 0x2412010, 0,0,0,0, 0x2ce,7,0x25c,9});
+    const auto sp = group->at(1).rsp;
+    if (agc_prim(*engine, {.rsp = sp, .rdi = sp + 0x120, .rsi = sp + 8, .rcx = gs, .r8 = 4}))
+        throw std::runtime_error("wrapped primitive generation failed");
+    constexpr uint64_t packet = stack + 0x1000, table = stack + 0x2000;
+    RegisterList cx{packet, table, 114};
+    put(packet, indirect::Packet{indirect::cx, uint32_t(table), 0, 0x80000000u, 114});
+    PublishedDraws published;
+    if (!published.context.extend(*engine, cx)) throw std::runtime_error("missing CX prefix");
+    const auto dst_pair = table + 8*cx.count;
+    services::guest_memcpy(engine->memory(), dst_pair, group->at(2).source, 8);
+    cx.pending = 1;
+    if (!published.context.copied(*engine, cx) || published.ready(*engine, packet))
+        throw std::runtime_error("unpublished CX pair accepted");
+    if (agc_cx_add(*engine, {.rdi = packet, .rsi = group->at(3).output}))
+        throw std::runtime_error("CX count update failed");
+    cx.pending = 0;
+    ++cx.count;
+    std::array<uint8_t,8> pair{};
+    engine->read(dst_pair, pair);
+    if (std::bit_cast<uint64_t>(pair) != (2ull << 32 | 0x29b) ||
+        !published.context.extend(*engine, cx) || !published.ready(*engine, packet))
+        throw std::runtime_error("wrong wrapped primitive publication");
+    put(dst_pair + 4, 1u);
+    if (published.ready(*engine, packet)) throw std::runtime_error("changed primitive pair accepted");
 }

@@ -70,6 +70,96 @@ public:
     }
 };
 
+// Both sampler wrappers and the two flushes share an outer update frame.
+// Keep that frame and the selected surface live through global acquire.
+enum class StreamStep { inactive, first, second, flush, compute, target, viewport, sample, surface, acquire, writer, config, primitive };
+
+// The wrapped restore appends one pair to the UC list published before
+// the compute dispatch. Neither a restart nor a second append belongs here.
+inline bool stream_config_call(const PlatformCall& call, uint64_t restore_sp,
+                               const RegisterList& active, const RegisterList& published) {
+    return restore_sp >= 0x140 && call.rsp == restore_sp - 0x140 &&
+           call.output == 1 && call.source == call.rsp + 0x170 &&
+           active.packet && active.packet == published.packet && active.table == published.table &&
+           active.capacity == published.capacity && active.count == 2 && published.count == active.count &&
+           !active.drawn && !published.drawn && active.count < active.capacity &&
+           active.pending == published.pending && active.pending <= 1 &&
+           call.service == (active.pending ? Service::uc_add : Service::uc_copy);
+}
+
+struct StreamSync {
+    uint64_t profile{};
+    bool surface{};
+    StreamStep next{};
+    explicit operator bool() const { return profile != 0; }
+};
+
+// Advance only after the global acquire. Scratch and range callbacks
+// remain owned by the current phase, even at a shared return address.
+inline constexpr StreamSync stream_sequence(StreamStep step) {
+    using enum StreamStep;
+    switch (step) {
+    case first: return {0x1a371, true, second};
+    case second: return {0x1a371, true, flush};
+    case flush: return {0x1c8c4, false, compute};
+    case target: return {0x2616d2, false, viewport};
+    case sample: return {0x2616ed, true, surface};
+    case acquire: return {0x26170e, true, inactive};
+    default: return {};
+    }
+}
+
+inline bool stream_sync_frame(StreamStep step, uint64_t frame, uint64_t bias,
+                              uint64_t dcb, uint64_t owner, auto word) {
+    if (frame < 0x30 || frame > UINT64_MAX - 0x218 || !bias || bias > UINT64_MAX - 0x2d76b44 ||
+        !dcb || !owner || owner > UINT64_MAX - 0x6ef ||
+        word(frame + 0x178) != owner || word(frame + 0x180) != owner ||
+        word(frame + 0x198) != frame + 0x218 || word(frame + 0x1a0) != bias + 0x263b32) return false;
+    if (step == StreamStep::first || step == StreamStep::second) {
+        const bool first = step == StreamStep::first;
+        const auto target = bias + (first ? 0x2d75d9c : 0x2d76134);
+        return word(owner + (first ? 0x6a0 : 0x6d8)) == target &&
+               word(frame + 0xa0) == dcb && word(frame + 0xa8) == target &&
+               word(frame + 0xb8) == target && word(frame + 0x110) == target &&
+               word(frame + 0x118) == (uint64_t(first ? 1 : 2) << 32) &&
+               word(frame + 0x128) == frame + 0x198 &&
+               word(frame + 0x130) == bias + (first ? 0x262cad : 0x262cc8);
+    }
+    if (step != StreamStep::flush && step != StreamStep::target &&
+        step != StreamStep::viewport && step != StreamStep::sample && step != StreamStep::surface &&
+        step != StreamStep::acquire) return false;
+    const auto target = bias + 0x2d766f4;
+    if (word(owner + 0x6e0) != target || word(frame + 0x128) != frame + 0x198) return false;
+    if (step == StreamStep::flush)
+        return word(frame + 0x88) == dcb && word(frame + 0x90) == target + 0xa8 &&
+               word(frame + 0x120) == target && word(frame + 0x130) == bias + 0x262cdd;
+    if (step == StreamStep::sample) {
+        const auto source = bias + 0x2d7663c;
+        return frame >= 0x40 && word(owner + 0x6e8) == source && word(frame + 0x50) == dcb &&
+               word(frame + 0x58) == source && word(frame + 0x68) == source &&
+               word(frame + 0x98) == source && word(frame + 0xc0) == source &&
+               word(frame + 0x70) >> 32 == 6 && word(frame + 0xa0) == (dcb | (6ull << 32)) &&
+               word(frame + 0xa8) == frame + 0xd8 && word(frame + 0xb0) == bias + 0x35ca &&
+               word(frame + 0xd8) == frame + 0x128 && word(frame + 0xe0) == bias + 0x2616ed &&
+               word(frame + 0x118) == target && word(frame + 0x120) == owner && word(frame + 0x130) == bias + 0x262d09;
+    }
+    if (step == StreamStep::surface || step == StreamStep::acquire) {
+        return word(frame + 0xb8) == frame + 0xd8 && word(frame + 0xc8) == dcb &&
+               word(frame + 0xd0) == bias + 0x2d76b44 && word(frame + 0xd8) == frame + 0x128 &&
+               word(frame + 0xe0) == bias + 0x26170e && word(frame + 0x118) == target &&
+               word(frame + 0x120) == owner && word(frame + 0x130) == bias + 0x262d09;
+    }
+    if (word(frame + 0xa0) != dcb || word(frame + 0x118) != target ||
+        word(frame + 0x120) != owner || word(frame + 0x130) != bias + 0x262d09) return false;
+    // The viewport reuses the completed event builder's scratch area.
+    if (step == StreamStep::viewport)
+        return frame >= 0x60 && word(frame + 0x68) == 320 && word(frame + 0x70) == 180 &&
+               word(frame + 0x88) == 320 && !uint32_t(word(frame + 0x90)) &&
+               word(frame + 0xd8) == frame + 0x128 && word(frame + 0xe0) == bias + 0x2616d2;
+    return word(frame + 0x70) == dcb && word(frame + 0x78) == target + 0x28 &&
+           word(frame + 0x90) == target + 0xa8 && word(frame + 0x98) == target + 0x28;
+}
+
 // The copy wrapper's parent is the patch and range-acquire frame. The
 // global acquire runs in its caller, 0x80 bytes above that builder.
 class SyncBuilder {

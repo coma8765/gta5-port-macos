@@ -183,3 +183,14 @@ for mode, field in (("color_no_viewport", "viewport"), ("procedural_no_vertices"
     assert "graph" not in first and first["parameters"] == "ok"
     if mode == "color_partial":
         assert first["phase"] == "invalid_color_phase" and first["vertex_bounds"] == "ok"
+
+
+for mode in ("restored", "restored_short", "restored_missing"):
+    *draws, summary = audit(mode)
+    assert len(draws) == 16 and summary["dispatches"] == "4"
+    assert summary["status"] == ("checked" if mode == "restored" else "incomplete")
+    assert draws[14]["vertices"] == ("ok" if mode == "restored" else "missing_range")
+    assert draws[15]["vertices"] == draws[15]["vertex_bounds"] == "ok"
+    for draw in draws[14:]:
+        assert draw["ordering"] == draw["selectors"] == draw["raster"] == "ok"
+        assert draw["target_source"] == "prior_target"

@@ -308,7 +308,10 @@ if(APPLE)
         add_test(NAME gpu.observed.replay COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/gpu/observed_replay.py" "$<TARGET_FILE:gpu_observed_metal>"
             "$<TARGET_FILE:gpu_draw_profiles_fixture>")
-        set_tests_properties(gpu.observed.batch gpu.observed.replay PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+        add_test(NAME gpu.observed.export COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/gpu/frame_export.py" "${PROJECT_SOURCE_DIR}/tools/export_frame.py"
+            "$<TARGET_FILE_DIR:gpu_observed_metal>" "$<TARGET_FILE:gpu_draw_profiles_fixture>")
+        set_tests_properties(gpu.observed.batch gpu.observed.replay gpu.observed.export PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     endif()
 endif()
 

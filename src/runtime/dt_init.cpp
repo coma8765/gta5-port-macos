@@ -446,6 +446,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     RegisterList context{}, shader_list{}, config{};
     SyncBuilder sync_builder;
     PixelSyncOrder pixel_order;
+    StreamStep stream_step = StreamStep::inactive;
+    OuterViewport stream_viewport{};
+    RegisterSnapshot<128> stream_surface{};
+    size_t stream_sync_index{};
     SurfaceSyncCursor surface_cursor;
     uint64_t scratch_ready{}, relocated{}, acquire_label{};
     uint64_t acquire_builder{};
@@ -460,17 +464,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     PixelPublication next_payload{};
     InterpolantPage interpolants{};
     NestedPublication nested_payload{};
+    PixelAllocation input_pixels{};
     ClearConfig clear_config{};
     RegisterSnapshot<256> generated_pairs{};
     RegisterSnapshot<48> prior_primitive{};
     ClearStatePair clear_pairs{};
     StaticStatePairs static_pairs{};
     size_t sampled_targets{};
-    PixelPublication follow_payload{};
+    PixelPublication follow_payload{}, stream_payload{};
     SurfaceUpload pixel_surface{};
     enum class PixelStep { inactive, flush, upload, sampler, restore };
     auto pixel_step = PixelStep::inactive;
     SampleCopy sample_copy{};
+    SamplerPayload<30> input_copy{};
     StaticSampleCopy static_copy{};
     bool outer_sample{}, outer_flush{};
     DispatchRestart outer_dispatch{};
@@ -482,7 +488,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     bool target_upload{};
     DispatchRestart target_dispatch{};
     OuterDrawSync draw_sync{};
-    StaticDrawSync static_sync{};
+    auto& static_sync = published_draws.fixed;
+    auto& input_sync = published_draws.input;
+    auto& restored_sync = published_draws.stream;
+    auto& stream_dispatch = published_draws.compute;
+    auto& published_context = published_draws.context;
     StaticDispatch static_dispatch{}, retained_dispatch{};
     auto target_site = main.outer_sync.begin();
     bool viewport_pending{}, outer_writer{}, viewport_restart{};
@@ -504,7 +514,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     const MainCall::SurfacePass* surface_pass{};
     const MainCall::SurfacePass* next_pass{};
     const MainCall::SurfacePass* pending_context{};
-    bool following_primitive{};
+    bool following_primitive{}, restored_primitive{};
     auto active_context = [&]() -> const PostDrawContext* {
         return surface_pass && surface_pass->context.sp ? &surface_pass->context : nullptr;
     };
@@ -516,15 +526,27 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                        [&](uint64_t a) { return stack_word(engine, a); }, static_dispatch.sampler, true) &&
                    static_dispatch.writer_matches(engine, command_buffer, command_base,
                                                   pixel_cursor.end, pixel_cursor.table, direct_packet);
-        if (nested_sample == SampleStep::writer)
-            return direct_words == 16 && !surface_pass &&
-                   nested_target == (outer_sample ? &main.sampled_surface : &main.direct_surface) &&
+        if (nested_sample == SampleStep::writer) {
+            const bool inputs = nested_target == &main.after_inputs;
+            return direct_words == (inputs ? 30 : 16) && !surface_pass &&
+                   (inputs ? input_sync.packet && input_pixels.retained(engine) :
+                    nested_target == (outer_sample ? &main.sampled_surface : &main.direct_surface)) &&
                    nested_sample_writer(sp, main.topology_bias, command_buffer, *nested_target,
-                       [&](uint64_t a) { return stack_word(engine, a); }, outer_sample) &&
+                       [&](uint64_t a) { return stack_word(engine, a); }, outer_sample, inputs) &&
                    valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end,
                                         direct_packet != 0, pixel_cursor.table);
+        }
+        if (surface_pass == &main.after_stream) {
+            return direct_words == main.inputs_writer.words && sp <= UINT64_MAX - 0x40 &&
+                   main.after_stream.context.matches(sp + 0x40, main.context_return, main.nested_surface.storage,
+                       command_buffer, [&](uint64_t a) { return stack_word(engine, a); }) &&
+                   interpolants.layout == InterpolantPage::Layout::continuation &&
+                   interpolants.matches(engine, context, command_buffer, command_base,
+                                        pixel_cursor.end, direct_packet != 0, &shader_list);
+        }
         if (interpolants.end) {
             using Layout = InterpolantPage::Layout;
+            const bool continuation = interpolants.layout == Layout::continuation;
             const bool cleared = interpolants.layout == Layout::post_clear;
             const bool after_static = interpolants.layout == Layout::after_static;
             const bool sampled = interpolants.layout == Layout::sampled;
@@ -533,13 +555,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     shader_list.pending || shader_list.drawn || !shader_list.count) return false;
                 indirect::verify_list(engine, shader_list.packet, indirect::sh, shader_list.table, shader_list.count);
             }
-            const auto& state = after_static ? main.static_context :
+            const auto& state = continuation ? main.inputs_context : after_static ? main.static_context :
                                 cleared ? main.post_clear_context : sampled ? main.sampled_context : main.direct_context;
-            const auto* target = after_static ? &main.after_static :
+            const auto* target = continuation ? &main.after_inputs : after_static ? &main.after_static :
                                  cleared ? &main.post_clear_surface : sampled ? &main.sampled_surface : &main.direct_surface;
+            if (continuation && direct_words != main.inputs_writer.words) return false;
             if ((cleared || after_static) && (!main.topology_bias || main.topology_bias > UINT64_MAX - 0x1d434 ||
                 !valid_pixel_frame(engine, sp, main.topology_bias, main.topology_bias + 0x1d434))) return false;
-            return !surface_pass && direct_words == InterpolantPage::extent(interpolants.layout).payload_words &&
+            return !surface_pass && interpolants.accepts_payload(direct_words) &&
                    sp <= UINT64_MAX - 0x40 &&
                    nested_target == target && pixel_cursor.table == interpolants.table &&
                    state.matches(sp + 0x40, *nested_target, command_buffer,
@@ -619,6 +642,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     auto site = main.calls.begin();
     for (;;) {
         std::optional<PlatformCall> next;
+        const auto& rebind_calls = surface_pass == &main.stream_restore ? main.stream_rebind : main.rebind_calls;
         size_t rebind_site{};
         bool frame_step = false, gain_step = false, rebind_step = false, prim_step = false;
         bool decoded_step = false, texture = false, shader_step = false, launch_step = false, sampler_step = false, sample_step = false;
@@ -798,8 +822,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     next->output = command_base + direct_tail.destination_slot();
                 } else if (tail->rsp != event.exit.state.rsp ||
                            !valid_tail_copy(engine, event.exit.state, main.topology_bias, command_buffer,
-                                            command_base, tail_cursor, *drawn_vertices, following_primitive)) return event;
-                else if (following_primitive) {
+                                            command_base, tail_cursor, *drawn_vertices, following_primitive,
+                                            restored_primitive ? input_sync.tail : 0)) return event;
+                else if (restored_primitive) {
+                    next->source = input_sync.tail;
+                    next->output = input_sync.tail - tail->length;
+                } else if (following_primitive) {
                     next->source = tail->output;
                     next->output = tail->output - tail->length;
                 }
@@ -820,6 +848,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     next->source = static_copy.source + 8;
                     next->output = static_copy.destination + 8;
                     next->length = static_copy.data.size();
+                } else if (nested_target == &main.after_inputs) {
+                    if (!valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end, true, pixel_cursor.table) ||
+                        !input_copy.matches(engine, args, main.topology_bias, command_buffer, *nested_target,
+                                            pixel_cursor.end, word, outer_sample)) return event;
+                    next->source = input_copy.source + 8;
+                    next->output = input_copy.destination + 8;
+                    next->length = input_copy.data.size();
                 } else {
                     if (!valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end, true, pixel_cursor.table) ||
                         !sample_copy.matches(engine, args, main.topology_bias, command_buffer, *nested_target,
@@ -832,14 +867,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
                     lookup != main.launch_calls.end() ||
                     (direct_writer_sp ? direct_writer_sp + 32 : copy->rsp) != event.exit.state.rsp ||
-                    !valid_command_buffer(engine, command_buffer, command_base, primitive_destination + 56, true) ||
+                    !valid_command_buffer(engine, command_buffer, command_base, primitive_destination + 56, true,
+                                          restored_primitive ? input_sync.tail : 0) ||
                     ((nested_target == &main.sampled_surface || nested_target == &main.post_clear_surface ||
-                      nested_target == &main.after_static) &&
+                      nested_target == &main.after_static || restored_primitive) &&
                      !prior_primitive.matches(engine, previous_primitive + 8)) ||
                     !valid_primitive_copy(engine, event.exit.state, main.topology_bias, main.nested_surface.storage,
                                           command_buffer, previous_primitive, primitive_destination, following_primitive,
                                           direct_writer_sp != 0, nested_target != &main.nested_surface
-                                              ? nested_target : nullptr, nested_profile().selector, outer_writer)) return event;
+                                              ? nested_target : nullptr, nested_profile().selector, outer_writer, restored_primitive)) return event;
                 next = *copy;
                 if (direct_writer_sp) next->rsp = direct_writer_sp + 32;
                 next->source = previous_primitive + 8;
@@ -867,6 +903,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (direct_tail.outer) {
                     next->rsp = direct_tail.writer + 0x70;
                     next->output = command_base + direct_tail.destination_slot();
+                } else if (restored_primitive) {
+                    next->output = pixel_cursor.table;
                 } else if (following_primitive) {
                     if (!main.tail_copy || views->output != main.tail_copy->output ||
                         main.tail_copy->length != 512 || views->output < 512) return event;
@@ -877,7 +915,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     !direct_memory.mapped(views->options, main.stream_upload->length) ||
                     !valid_stream_views(engine, event.exit.state, *next, *main.stream_upload, command_buffer,
                                         command_base, views_cursor, main.topology_bias, main.nested_surface.storage,
-                                        *drawn_vertices, following_primitive, direct_tail.outer ? &direct_tail : nullptr)) return event;
+                                        *drawn_vertices, following_primitive, direct_tail.outer ? &direct_tail : nullptr,
+                                        restored_primitive ? input_sync.tail : 0)) return event;
                 installed_stream = *next;
                 if (streamed_vertices || engine.memory().read(views->source, streamed_vertices.emplace()) != cpu::CopyResult::ok)
                     return event;
@@ -973,7 +1012,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                            stack_word(engine, sp + 0x200) != main.context_return ||
                            stack_word(engine, sp + 0x1d0) != command_buffer)
                     return event;
-                if (active_context() && prim_group == &main.prim_update &&
+                if (active_context() && (prim_group == &main.prim_update || prim_group == &main.stream_prim) &&
                     !active_context()->matches(sp + 0x140, main.context_return, main.nested_surface.storage,
                         command_buffer, [&](uint64_t a) { return stack_word(engine, a); })) return event;
                 if (prim_group == &main.nested_prim &&
@@ -982,16 +1021,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         [&](uint64_t a) { return stack_word(engine, a); }))) return event;
                 next = op;
                 prim_step = true;
-            } else if (auto bind = std::ranges::find_if(main.rebind_calls, [&](const auto& site) {
+            } else if (auto bind = std::ranges::find_if(rebind_calls, [&](const auto& site) {
                            return site.return_pc == ret && site.rsp == event.exit.state.rsp && site.callers &&
                                   site.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); });
-                       }); bind != main.rebind_calls.end() && update_active && lookup == main.launch_calls.end() &&
+                       }); bind != rebind_calls.end() && update_active && lookup == main.launch_calls.end() &&
                            joined_workers == parked.size()) {
-                rebind_site = bind - main.rebind_calls.begin();
+                rebind_site = bind - rebind_calls.begin();
                 if (!rebind.accepts(rebind_site, bind->service, bind->output)) return event;
+                if (surface_pass == &main.stream_restore &&
+                    (published_context.list.packet != context.packet || published_context.list.count != context.count ||
+                     (!rebind_site && context.count != 73) || shader_list.drawn || config.drawn ||
+                     !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end, false, pixel_cursor.table)))
+                    return event;
                 const auto group = PixelRebind::group_start(rebind_site);
-                const auto sp = main.rebind_calls[group].rsp;
-                const auto pixel = main.rebind_calls[group].source;
+                const auto sp = rebind_calls[group].rsp;
+                const auto pixel = rebind_calls[group].source;
                 if (active_context() &&
                     !active_context()->matches(sp + 0x110, main.context_return, main.nested_surface.storage,
                         command_buffer, [&](uint64_t a) { return stack_word(engine, a); })) return event;
@@ -1024,6 +1068,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto& site = main.viewport_restart;
                 if (!update_active || ret != site.return_pc || event.exit.state.rsp != site.rsp)
                     return event;
+                next = site;
+            } else if (stream_step == StreamStep::acquire) {
+                if (!update_active || stream_sync_index >= main.stream_surface_sync.size()) return event;
+                const auto& site = main.stream_surface_sync[stream_sync_index];
+                if (site.return_pc != ret || site.rsp != event.exit.state.rsp) return event;
+                next = site;
+            } else if (stream_step == StreamStep::viewport) {
+                const auto& site = main.stream_viewport[context.pending != 0];
+                if (!update_active || site.return_pc != ret || site.rsp != event.exit.state.rsp ||
+                    context.count != 45 || context.drawn || !stream_dispatch.packet ||
+                    !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end, false, pixel_cursor.table) ||
+                    !stream_sync_frame(StreamStep::viewport, main.nested_surface.sp, main.topology_bias, command_buffer,
+                        main.nested_surface.storage, [&](uint64_t a) { return stack_word(engine, a); })) return event;
                 next = site;
             } else if (viewport_pending) {
                 const auto& viewport = main.outer_viewport[context.pending != 0];
@@ -1172,6 +1229,68 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                       [&](uint64_t a) { return stack_word(engine, a); },
                                       tile == gpu::outer_stream_limit)) return event;
         }
+        const auto stream_sync = stream_sequence(stream_step);
+        if (!published_draws.lists_retained(engine)) return event;
+        const auto restore_sp = main.stream_restore.context.sp;
+        const bool restore_primitive = prim_step && prim_group == &main.stream_prim;
+        if (restore_primitive != (stream_step == StreamStep::primitive)) return event;
+        if (restore_primitive &&
+            (surface_pass != &main.stream_restore || pixel_cursor.end != restart_end ||
+             !published_draws.stream_primitive_lists(context, shader_list, config, call.service == Service::cx_add) ||
+             !valid_command_buffer(engine, command_buffer, command_base, restart_end, false, pixel_cursor.table)))
+            return event;
+        const bool restore_writer = restore_sp >= 64 &&
+            ((call.service == Service::pixel_direct && call.rsp == restore_sp - 64) ||
+             (call.service == Service::payload && call.rsp == restore_sp - 32));
+        const bool restore_config = restore_sp >= 0x140 && call.rsp == restore_sp - 0x140 &&
+            (call.service == Service::uc_copy || call.service == Service::uc_add);
+        if (restore_config != (stream_step == StreamStep::config)) return event;
+        if (restore_config &&
+            (surface_pass != &main.stream_restore || pixel_cursor.end != restart_end ||
+             !stream_config_call(call, restore_sp, config, published_draws.config.list) ||
+             !valid_command_buffer(engine, command_buffer, command_base, restart_end, false, pixel_cursor.table)))
+            return event;
+        if (restore_writer != (stream_step == StreamStep::writer)) return event;
+        if (restore_writer &&
+            (surface_pass != &main.stream_restore || context.count != 114 || shader_list.count != 12 ||
+             call.service != (direct_packet ? Service::payload : Service::pixel_direct) ||
+             !main.stream_restore.context.matches(restore_sp, main.context_return, main.nested_surface.storage,
+                 command_buffer, [&](uint64_t a) { return stack_word(engine, a); }) ||
+             stack_word(engine, restore_sp - 48) != 12 ||
+             !valid_pixel_frame(engine, restore_sp - 64, main.topology_bias, main.topology_bias + 0x1d46d)))
+            return event;
+        if (stream_step == StreamStep::viewport) {
+            const auto& site = main.stream_viewport[context.pending != 0];
+            if (call.service != (context.pending ? Service::cx_add : Service::cx_copy) ||
+                call.rsp != site.rsp || call.return_pc != site.return_pc ||
+                call.source != site.source || call.output != 10) return event;
+        }
+        const bool stream_surface_site = (call.service == Service::cx_copy || call.service == Service::cx_add) &&
+                                         call.output == 16 && call.rsp + 32 == main.nested_surface.sp;
+        if (stream_surface_site != (stream_step == StreamStep::surface)) return event;
+        if (stream_surface_site &&
+            (call.service != (context.pending ? Service::cx_add : Service::cx_copy) || context.count != 55 ||
+             (context.pending && context.pending != 16) || !published_context.list.packet ||
+             !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end, false, pixel_cursor.table) ||
+             !stream_sync_frame(stream_step, main.nested_surface.sp, main.topology_bias, command_buffer,
+                 main.nested_surface.storage, [&](uint64_t a) { return stack_word(engine, a); }))) return event;
+        if (call.sync_profile == 0x2616ed && stream_step != StreamStep::sample) return event;
+        if (call.sync_profile == 0x2616d2 && stream_step != StreamStep::target) return event;
+        if (stream_sync) {
+            if (stream_step == StreamStep::acquire &&
+                (stream_sync_index >= main.stream_surface_sync.size() ||
+                 call.return_pc != main.stream_surface_sync[stream_sync_index].return_pc ||
+                 context.pending || context.count != 71)) return event;
+            if (!pixel_order.accepts_profile(call, stream_sync.profile, stream_sync.surface) ||
+                !surface_cursor.matches(engine, command_buffer, command_base, pixel_cursor.end, pixel_cursor.table) ||
+                !stream_sync_frame(stream_step, main.nested_surface.sp, main.topology_bias, command_buffer,
+                    main.nested_surface.storage, [&](uint64_t a) { return stack_word(engine, a); })) return event;
+        } else if (stream_step == StreamStep::compute &&
+                   ((call.service != compute_next && call.service != Service::fill) ||
+                    !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end, false, pixel_cursor.table)))
+            return event;
+        if (stream_dispatch.packet && stream_step != StreamStep::compute &&
+            !stream_dispatch.retained(engine, command_base)) return event;
         const bool target_sync = target_dispatch.packet || draw_sync.packet;
         if (target_sync) {
             if (draw_sync.packet)
@@ -1268,6 +1387,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                               context.table, context.count, true, surface_cursor)) return event;
             indirect::verify_list(engine, context.packet, indirect::cx, context.table, context.count);
         }
+        if (restored_sync.packet && !restored_sync.retained(engine, command_base)) return event;
+        const auto restarting_draw = [&](const auto& draw) {
+            return call.service == Service::cx_indirect && context.drawn && pixel_cursor.table == draw.tail &&
+                   draw.accepts_restart(pixel_cursor.end, restart_end, context, shader_list, config, false) &&
+                   valid_command_buffer(engine, command_buffer, command_base, restart_end, false, draw.tail);
+        };
+        if (next_pass == &main.after_stream && !restarting_draw(restored_sync))
+            throw std::runtime_error("invalid_stream_context_restart");
+        if (next_pass == &main.input_restore && !restarting_draw(input_sync))
+            throw std::runtime_error("invalid_input_context_restart");
         if (next_pass == &main.after_six && (call.service != Service::cx_indirect ||
             outer_dispatch.tail != pixel_cursor.table || pixel_cursor.end != restart_end ||
             !outer_dispatch.matches(engine, command_buffer, command_base, restart_end)))
@@ -1280,6 +1409,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             !main.primitive_copy || call.return_pc != main.primitive_copy->return_pc)) return event;
         if (nested_sample == SampleStep::writer &&
             call.service != (direct_packet ? Service::payload : Service::pixel_direct)) return event;
+        if (input_sync.packet && !input_sync.retained(engine, command_base)) return event;
+        if (!vertex_capture.pixels_retained(engine)) return event;
+        if (input_pixels.packet.source && !input_pixels.retained(engine)) return event;
         if (retained_dispatch.packet && !retained_dispatch.retained(engine, command_base)) return event;
         if (static_dispatch.packet && pixel_step == PixelStep::sampler &&
             (nested_target != &main.after_static ||
@@ -1342,6 +1474,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (clear_config.end &&
             (nested_target != &main.post_clear_surface || main.nested_prim.empty() ||
              !clear_config.accepts(call, main.nested_prim.front().rsp, config.pending))) return event;
+        if (surface_pass == &main.after_stream && call.service == Service::pixel_direct &&
+            (!interpolants.end || !stream_payload.can_reserve())) return event;
         if (interpolants.end && call.service != (direct_packet ? Service::payload : Service::pixel_direct))
             return event;
         // After global acquire the profiled state frame takes ownership.
@@ -1406,6 +1540,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end,
                                       direct_packet != 0, pixel_cursor.table)) return event;
         }
+        if (call.rsp == main.stream_restore.context.sp && call.output == 1 &&
+            (call.service == Service::cx_copy || call.service == Service::cx_add)) {
+            if ((pending_context ? pending_context : surface_pass) != &main.stream_restore ||
+                context.count < 71 || context.count > 72 || main.context_pairs.size() != 2 ||
+                call.length != main.context_pairs[context.count - 71].wrapper ||
+                !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end, false, pixel_cursor.table))
+                return event;
+        }
         if (pending_context == &main.after_tiles || (!prim_step && !rebind_step && surface_pass == &main.after_tiles &&
             (call.service == Service::cx_copy || call.service == Service::cx_add) && call.output == 1)) {
             if (context.count < 10 || !outer_viewport.closes(engine, context.table, 10, context.table + 80, tile) ||
@@ -1430,7 +1572,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (vertex_entry && call.service != Service::draw_auto) return event;
         if (compute_next != Service::sh_upload && compute_next != call.service) return event;
         const bool restart_shader = !frame_step && call.service == Service::sh_indirect;
-        if (restart_shader && !rebind.shader_restart(call, main.rebind_calls, event.exit.state, command_buffer,
+        if (restart_shader && !rebind.shader_restart(call, rebind_calls, event.exit.state, command_buffer,
                 [&](uint64_t a) { return stack_word(engine, a); })) return event;
         const bool static_mapping = nested_target == &main.after_static;
         const bool mapped_split = (nested_target == &main.direct_surface || static_mapping) &&
@@ -1527,6 +1669,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (!static_dispatch.resume_after_copy(engine, pixel_cursor.end, static_copy)) return event;
                     restart_end = pixel_cursor.end;
                     pixel_step = PixelStep::sampler;
+                } else if (nested_target == &main.after_inputs) {
+                    if (!outer_sample || !input_sync.draw_end || next_pass || surface_pass ||
+                        !input_pixels.packet.matches(engine, input_copy.source, input_copy.destination))
+                        throw std::runtime_error("invalid_input_sampler_copy");
+                    restart_end = pixel_cursor.end;
+                    nested_target = &main.nested_surface;
+                    next_pass = &main.input_restore;
                 } else if (outer_sample) {
                     outer_flush = true;
                     pixel_step = PixelStep::flush;
@@ -1539,6 +1688,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 views_cursor = 0;
             }
             if (tail_cursor) {
+                if (restored_primitive) {
+                    pixel_cursor = {tail_cursor, call.output};
+                }
                 views_cursor = tail_cursor;
                 tail_cursor = 0;
             }
@@ -2196,7 +2348,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 acquire_buffer.pin(engine, command_buffer);
                 return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
-            if (call.surface_sync || pixel_step == PixelStep::flush || target_sync)
+            if (call.surface_sync || pixel_step == PixelStep::flush || target_sync || stream_sync)
                 surface_cursor.scratch_copied();
             scratch_ready = 0;
             relocated = event.exit.state.rax;
@@ -2262,7 +2414,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_direct_sample");
                 if (nested_sample == SampleStep::sync && !call.source) {
                     auto word = [&](uint64_t a) { return stack_word(engine, a); };
-                    if (outer_sample
+                    if (nested_target == &main.after_inputs
+                        ? !input_sample_owner(args.rsp, main.topology_bias, command_buffer, *nested_target, word)
+                        : outer_sample
                         ? !outer_sample_owner(args.rsp, main.topology_bias, command_buffer, *nested_target, word)
                         : !nested_sample_owner(args.rsp, main.topology_bias, command_buffer, *nested_target,
                                                word, nested_target == &main.sampled_surface))
@@ -2279,18 +2433,24 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_restored_sampler");
                 return agc_acquire(engine, args, call.source ? acquire_label : 0, call.surface_sync);
             })) return event;
-            if (sampling_clear || sampling_restored || target_sync || nested_sample == SampleStep::sync || restarted_target.published ||
+            if (sampling_clear || sampling_restored || target_sync || stream_sync || nested_sample == SampleStep::sync || restarted_target.published ||
                 pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
                 ((surface_pass == &main.pixel_follow || surface_pass == &main.after_six ||
                   post_loop) && call.surface_sync))
                 pixel_order.returned(call);
-            if (call.surface_sync || pixel_step == PixelStep::flush || target_sync)
+            if (call.surface_sync || pixel_step == PixelStep::flush || target_sync || stream_sync)
                 surface_cursor.acquired(call.source != 0);
             acquire_buffer.appended(call.source != 0);
             acquire_label = 0;
             global_pending = call.source != 0;
             if (!global_pending) {
                 acquire_builder = 0;
+                if (stream_sync) {
+                    restart_end = pixel_cursor.end = stack_word(engine, command_buffer + 16);
+                    if (stream_step == StreamStep::acquire) pending_context = &main.stream_restore;
+                    stream_step = stream_sync.next;
+                    break;
+                }
                 if (call.surface_sync) sync_end = stack_word(engine, command_buffer + 16);
                 if (installing_clear_target) {
                     if (!post_clear_upload.published || !call.surface_sync ||
@@ -2426,7 +2586,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     } else if (streamed) {
                         if (!valid_stream_config(engine, args.rsp - 0x30, main.vertex_config_template, vertex_entry,
                                                  true, *installed_stream, command_buffer, command_base, vertex_cursor,
-                                                 main.topology_bias, main.nested_surface.storage, *streamed_vertices, true, following_primitive))
+                                                 main.topology_bias, main.nested_surface.storage, *streamed_vertices, true, following_primitive,
+                                                 restored_primitive ? input_sync.tail : 0))
                             throw std::runtime_error("invalid_stream_draw_owner");
                     } else if (direct_tail.writer) {
                         if (!direct_tail.config(engine, args.rsp - 0x50, command_buffer, command_base,
@@ -2444,6 +2605,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                                 {config.packet, context.packet, shader_list.packet}))
                         throw std::runtime_error("invalid_draw_cursor");
                     const auto source = direct_tail.outer ? DrawSource::outer : !streamed ? DrawSource::initial :
+                                        restored_primitive ? DrawSource::restored :
                                         following_primitive ? DrawSource::following : DrawSource::streamed;
                     if (direct_tail.after_static()) {
                         if (nested_target != &main.after_static || !staged_vertices || static_sync.packet ||
@@ -2457,6 +2619,23 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         if (!static_copy.pin(engine, command_base, sample_copy.source, vertex_cursor))
                             throw std::runtime_error("invalid_static_pixel_source");
                         static_sync = pending;
+                    } else if (direct_tail.after_inputs()) {
+                        if (nested_target != &main.after_inputs || input_sync.packet || !staged_vertices ||
+                            nested_sample != SampleStep::inactive || outer_sample ||
+                            !prior_primitive.pin(engine, previous_primitive + 8))
+                            throw std::runtime_error("invalid_input_draw_state");
+                        input_sync = {vertex_cursor, vertex_entry, command_base + direct_tail.destination_slot(),
+                                      *staged_vertices};
+                        input_copy.source = input_pixels.packet.source;
+                        if (!input_sync.pin(engine, command_base, context, shader_list, config) ||
+                            !input_copy.pin(engine, command_base, vertex_cursor))
+                            throw std::runtime_error("invalid_input_draw_registers");
+                    } else if (restored_primitive) {
+                        if (!streamed_vertices || !installed_stream || restored_sync.packet)
+                            throw std::runtime_error("invalid_restored_draw_state");
+                        restored_sync = {vertex_cursor, vertex_entry, installed_stream->output, *streamed_vertices};
+                        if (!restored_sync.pin(engine, command_base, context, shader_list, config))
+                            throw std::runtime_error("invalid_restored_draw_registers");
                     }
                     const auto packet = agc_draw_auto(engine, args, vertex_cursor, source);
                     // Pin the bytes at packet publication, before guest execution resumes.
@@ -2466,13 +2645,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     } else if (direct_tail.writer) {
                         vertex_capture.remember_direct(engine, direct_memory, command_base, packet,
                             command_base + direct_tail.destination_slot(), main.vertex_copy->options, *staged_vertices, vertex_entry);
+                        if (direct_tail.after_inputs()) vertex_capture.remember_pixels(engine, input_pixels);
                     } else {
                         vertex_capture.remember(engine, direct_memory, command_base, packet,
                             main.vertex_copy->output, main.vertex_copy->options, *staged_vertices);
                     }
                     return packet;
                 })) return event;
-            next_pass = direct_tail.writer ? nullptr : !streamed ? &main.post_pass :
+            next_pass = direct_tail.writer ? nullptr : restored_primitive ? &main.after_stream :
+                        !streamed ? &main.post_pass :
                         following_primitive ? &main.third_draw_passes.front() : &main.stream_pass;
             context.drawn = config.drawn = shader_list.drawn = true;
             if (direct_tail.outer) {
@@ -2491,6 +2672,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (direct_tail.after_static()) {
                 pixel_cursor = {vertex_cursor + 12, static_sync.tail};
                 pixel_step = PixelStep::flush;
+            } else if (direct_tail.after_inputs()) {
+                pixel_cursor = {vertex_cursor + 12, input_sync.tail};
+                input_sync.finish_flush(pixel_cursor.end, context, shader_list, config);
+                outer_sample = true;
+                nested_sample = SampleStep::sync;
             } else if (direct_tail.nested) {
                 if (!prior_primitive.pin(engine, previous_primitive + 8) ||
                     !sample_copy.pin(engine, command_base, vertex_cursor)) return event;
@@ -2500,6 +2686,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 direct_flush = true;
                 pixel_cursor = {vertex_cursor + 12, command_base + direct_tail.destination_slot()};
                 pixel_step = PixelStep::flush;
+            }
+            if (restored_primitive) {
+                pixel_cursor.end = vertex_cursor + 12;
+                restored_sync.finish_flush(pixel_cursor.end, context, shader_list, config);
+                restored_primitive = false;
             }
             direct_tail = {};
             restart_end = vertex_cursor + 12;
@@ -2518,12 +2709,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_event_caller");
                 return agc_event_write(engine, args);
             })) return event;
-            if (sampling_clear || sampling_restored || target_sync || nested_sample == SampleStep::sync || restarted_target.published ||
+            if (sampling_clear || sampling_restored || target_sync || stream_sync || nested_sample == SampleStep::sync || restarted_target.published ||
                 pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
                 ((surface_pass == &main.pixel_follow || surface_pass == &main.after_six ||
                   post_loop) && call.surface_sync))
                 pixel_order.returned(call);
-            if (call.surface_sync || pixel_step == PixelStep::flush || target_sync)
+            if (call.surface_sync || pixel_step == PixelStep::flush || target_sync || stream_sync)
                 surface_cursor.event_written();
             break;
         case Service::pad_vibration:
@@ -2617,7 +2808,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 dispatched_surface = {event.exit.state.rax, context.table, context.count, compute_records};
             // Both writers return the address of the just-published packet.
             compute_cursor = upload_data ? event.exit.state.rax + 40 : list ? event.exit.state.rax + 88 : 0;
-            if (pixel_step == PixelStep::upload) {
+            if (stream_step == StreamStep::compute) {
+                if (!stream_dispatch.pin(engine, command_buffer, command_base, event.exit.state.rax,
+                                         pixel_cursor.table, compute_records)) return event;
+                pixel_cursor.end = compute_cursor ? compute_cursor : event.exit.state.rax + 20;
+                if (!compute_cursor) stream_step = StreamStep::target;
+            } else if (pixel_step == PixelStep::upload) {
                 if (nested_target == &main.after_static &&
                     !static_dispatch.pin(engine, command_buffer, command_base, event.exit.state.rax,
                                          pixel_cursor.table, compute_records)) return event;
@@ -2668,11 +2864,17 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const bool selected_pixel = ps && !frame_step &&
                     (nested_sample == SampleStep::writer || interpolants.end ||
                      surface_pass == &main.next_state || surface_pass == &main.pixel_follow);
+                const bool continuation = interpolants.end &&
+                    interpolants.layout == InterpolantPage::Layout::continuation;
+                if (continuation && (!interpolants.accepts_payload(args.r9) || args.r9 != main.inputs_writer.words))
+                    throw std::runtime_error("invalid_pixel_reservation");
                 const bool wide_writer = interpolants.end &&
-                    (interpolants.layout == InterpolantPage::Layout::post_clear ||
+                    (continuation || interpolants.layout == InterpolantPage::Layout::post_clear ||
                      interpolants.layout == InterpolantPage::Layout::after_static);
-                direct_words = interpolants.end ? InterpolantPage::extent(interpolants.layout).payload_words :
+                direct_words = continuation ? main.inputs_writer.words :
+                               interpolants.end ? InterpolantPage::extent(interpolants.layout).payload_words :
                                nested_sample == SampleStep::writer && static_dispatch.packet ? 20 :
+                               nested_sample == SampleStep::writer && nested_target == &main.after_inputs ? 30 :
                                selected_pixel ? (surface_pass == &main.pixel_follow ? 28 : 16) :
                                wide_pixel ? 20 : 12;
                 direct_sp = args.rsp;
@@ -2687,11 +2889,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                             !main.nested_context.matches(args.rsp + 0x40, main.nested_surface, command_buffer,
                                 [&](uint64_t a) { return stack_word(engine, a); }))) ||
                         args.rbp != args.rsp + 24 || stack_word(engine, args.rbp) != args.rsp + 0x68 ||
-                        (ps ? (nested_sample != SampleStep::writer && !valid_pixel_frame(engine, args.rsp, call.length)) :
+                        (ps ? (nested_sample != SampleStep::writer && !valid_pixel_frame(engine, args.rsp, call.length, 0,
+                              continuation ? &main.inputs_writer : nullptr)) :
                               direct_writer_sp ? (sync_end != pixel_cursor.end ||
                                   stack_word(engine, args.rsp + 16) != 12) :
                               (wide_pixel || surface_pass || context.capacity == 512 ||
-                               !valid_primitive_frame(engine, args.rsp, call.length, following_primitive))) ||
+                               !valid_primitive_frame(engine, args.rsp, call.length, following_primitive, restored_primitive))) ||
                         !valid_command_buffer(engine, command_buffer, command_base, 0))
                         throw std::runtime_error("invalid_pixel_reservation");
                     direct_outer = stack_word(engine, args.rsp + (ps ? 176 : 160));
@@ -2707,6 +2910,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     !valid_command_buffer(engine, command_buffer, command_base, restart_end))
                     throw std::runtime_error("changed_restart_cursor");
                 if (!frame_step && !ps) {
+                    if (restored_primitive && !valid_command_buffer(engine, command_buffer, command_base,
+                                                                    sync_end, false, input_sync.tail))
+                        throw std::runtime_error("changed_restored_primitive_cursor");
                     direct_packet = agc_primitive_reserve(engine, args, sync_end);
                     if (direct_writer_sp) pixel_cursor.end = direct_packet + 56;
                     sync_end = 0;
@@ -2726,10 +2932,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     args.rsp < 32 || args.rsp - 32 != direct_sp ||
                     (direct_offset == 0x8c ?
                         (direct_writer_sp ? direct_sp != direct_writer_sp :
-                        (surface_pass || !valid_primitive_frame(engine, direct_sp, call.length, following_primitive) ||
+                        (surface_pass || !valid_primitive_frame(engine, direct_sp, call.length, following_primitive, restored_primitive) ||
                          stack_word(engine, direct_sp + 160) != direct_outer)) :
-                        (nested_sample != SampleStep::writer && !valid_pixel_frame(engine, direct_sp, call.length, direct_outer))) ||
-                    !valid_command_buffer(engine, command_buffer, command_base, direct_packet + (direct_words + 2) * 4, true)))
+                        (nested_sample != SampleStep::writer && !valid_pixel_frame(engine, direct_sp, call.length, direct_outer,
+                            interpolants.end && interpolants.layout == InterpolantPage::Layout::continuation
+                                ? &main.inputs_writer : nullptr))) ||
+                    !valid_command_buffer(engine, command_buffer, command_base, direct_packet + (direct_words + 2) * 4, true,
+                                          restored_primitive ? input_sync.tail : 0)))
                     throw std::runtime_error("invalid_pixel_payload");
                 if (!frame_step && direct_offset == 12 && pixel_cursor.end &&
                     !pixel_cursor.owns_payload(engine, command_buffer, command_base, direct_packet, direct_words))
@@ -2737,9 +2946,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!direct_packet || args.rsi != direct_packet || args.rdi != call.output ||
                     args.rbp != args.rsp + 72 || stack_word(engine, args.rsp + 8) != direct_packet)
                     throw std::runtime_error("invalid_payload_caller");
-                if (interpolants.end || direct_words == 16 || direct_words == 28 || static_dispatch.packet) {
+                if (interpolants.end || direct_words == 16 || direct_words == 28 || direct_words == 30 || static_dispatch.packet) {
                     if (!pixel_owner(direct_sp)) throw std::runtime_error("changed_pixel_owner");
                     if (direct_words == 20) return agc_payload<20>(engine, args, direct_offset);
+                    if (direct_words == 30) return agc_payload<30>(engine, args, direct_offset);
                     if (direct_words == 28) return agc_payload<28>(engine, args, direct_offset);
                     return agc_payload<16>(engine, args, direct_offset);
                 }
@@ -2749,6 +2959,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                                 [&](uint64_t a) { return stack_word(engine, a); });
                 return agc_payload(engine, args, direct_offset);
             })) return event;
+            if (restore_writer) {
+                if (direct_words != 12 || direct_offset != 12 || pixel_cursor.end != direct_packet + 56)
+                    return event;
+                restart_end = pixel_cursor.end;
+                stream_step = StreamStep::config;
+            }
             if (direct_words == 16 && surface_pass == &main.next_state) next_payload.ready = true;
             if (direct_words == 28 && surface_pass == &main.pixel_follow) follow_payload.ready = true;
             if (direct_offset == 0x8c) {
@@ -2756,7 +2972,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 else primitive_destination = direct_packet;
             }
             if (interpolants.end) {
-                if (nested_target == &main.post_clear_surface) {
+                if (surface_pass == &main.after_stream) {
+                    if (restart_end != pixel_cursor.end || !stream_payload.can_reserve()) return event;
+                    stream_payload.ready = true;
+                } else if (nested_target == &main.post_clear_surface) {
                     if (config.drawn || config.pending || nested_payload.end ||
                         !clear_config.completed(restart_end, direct_packet, pixel_cursor.end, direct_words))
                         return event;
@@ -2767,6 +2986,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             if (nested_sample == SampleStep::writer) {
                 if (static_dispatch.packet) static_copy.destination = direct_packet;
+                else if (nested_target == &main.after_inputs) input_copy.destination = direct_packet;
                 else sample_copy.destination = direct_packet;
                 nested_sample = SampleStep::copy;
             }
@@ -2849,12 +3069,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!update_active || surface_pass || next_pass || !call.callers || call.output != command_buffer ||
                     !call.callers->matches(event.exit.state, word) || sp > UINT64_MAX - 0x1d7 ||
                     word(sp + 0x178) != sp + 0x1c8 || word(sp + 0x1d0) != main.context_return ||
-                    word(sp + 0x1a8) != word(rebind.pixel_source(main.rebind_calls)) ||
+                    word(sp + 0x1a8) != word(rebind.pixel_source(rebind_calls)) ||
                     !nested_profile().matches(sp + 0x110, *nested_target, command_buffer, word) ||
                     !valid_command_buffer(engine, command_buffer, command_base, restart_end, false,
                         mapping_page() + (relocate ? 0 : 4096)))
                     throw std::runtime_error("invalid_interpolant_split");
-                pixel_bind.select(engine.memory(), shaders, rebind.pixel_source(main.rebind_calls));
+                pixel_bind.select(engine.memory(), shaders, rebind.pixel_source(rebind_calls));
             } else if (viewport_restart && restart) {
                 auto word = [&](uint64_t a) { return stack_word(engine, a); };
                 if (!context.drawn || !shader_list.drawn || !config.drawn || surface_pass || next_pass ||
@@ -2902,6 +3122,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!nested_payload.consume(restart_end, pixel_cursor.end))
                     throw std::runtime_error("missing_nested_payload");
                 auto word = [&](uint64_t a) { return stack_word(engine, a); };
+                if (nested_target == &main.after_inputs) {
+                    if (pixel_cursor.table != static_sync.tail ||
+                        !input_pixels.pin(engine, command_buffer, command_base, sample_copy.source,
+                                          restart_end, pixel_cursor.table))
+                        throw std::runtime_error("invalid_input_pixel_allocation");
+                    pixel_cursor.table = input_pixels.block.source;
+                }
                 if (!update_active || surface_pass || next_pass || !config.drawn ||
                     !call.callers || !call.callers->matches(event.exit.state, word) || call.output != command_buffer ||
                     !nested_profile().config_owner(call.rsp, *nested_target, main.context_return, command_buffer, word) ||
@@ -2909,6 +3136,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     !valid_uc_pair(engine, main.uc_template, nested_profile().state + 16, call.rsp + 0x170,
                                    event.exit.state.rsi, false))
                     throw std::runtime_error("invalid_nested_uc_restart");
+            } else if (restart_shader && surface_pass == &main.input_restore) {
+                if (!update_active || !call.callers || call.output != command_buffer ||
+                    !call.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
+                    call.rsp > UINT64_MAX - 0x110 || !post_draw_owner(call.rsp + 0x110) || !input_sync.accepts_shader_restart(
+                        pixel_cursor.end, restart_end, context, shader_list, config))
+                    throw std::runtime_error("invalid_input_shader_restart");
+                pixel_bind.select(engine.memory(), shaders, rebind.pixel_source(rebind_calls));
             } else if (restart_shader && nested_target != &main.nested_surface) {
                 if (!update_active || surface_pass || next_pass || !shader_list.drawn ||
                     call.rsp > UINT64_MAX - 0x110 ||
@@ -2918,8 +3152,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     !valid_command_buffer(engine, command_buffer, command_base, restart_end, false,
                                           pixel_cursor.table))
                     throw std::runtime_error("invalid_nested_shader_restart");
-                pixel_bind.select(engine.memory(), shaders, rebind.pixel_source(main.rebind_calls));
+                pixel_bind.select(engine.memory(), shaders, rebind.pixel_source(rebind_calls));
             } else if (restart) {
+                if (restart_config && surface_pass == &main.after_stream) {
+                    if (!stream_payload.can_sample() || !config.drawn || config.pending ||
+                        pixel_cursor.table != restored_sync.tail || pixel_cursor.end != restart_end ||
+                        !vertex_capture.pin_stream_pixels(engine, command_buffer, sample_copy.source,
+                                                          restart_end, restored_sync.tail))
+                        throw std::runtime_error("invalid_stream_pixel_allocation");
+                    pixel_cursor.table -= input_pixels.block.bytes.size();
+                }
                 const auto depth = restart_shader ? 0x110u : restart_config ? 0x140u : 0u;
                 if (!update_active || !call.callers || call.output != command_buffer ||
                     !call.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
@@ -2930,11 +3172,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const bool config_pair = call.service == Service::uc_copy || call.service == Service::uc_add;
                 const auto& list = config_pair ? config : context;
                 const bool add = call.service == Service::cx_add || call.service == Service::uc_add;
-                if (!update_active || (!config_pair && !add && call.service != Service::cx_copy) ||
-                    !call.callers || !call.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
-                    !list.table || list.drawn || list.count > list.capacity || call.output > list.capacity - list.count ||
-                    list.pending != (add ? call.output : 0))
-                    throw std::runtime_error("invalid_context_caller");
+                const bool selected = update_active && (config_pair || add || call.service == Service::cx_copy);
+                require_context_caller(selected, call, list, add, event.exit.state,
+                                       [&](uint64_t a) { return stack_word(engine, a); });
                 const auto dst = list.table + list.count * 8;
                 const auto sp = call.rsp;
                 if (prim_step) {
@@ -2965,7 +3205,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (!streamed_vertices || !installed_stream || surface_pass || call.output != 1 || call.source != sp + 0x50 ||
                         !valid_stream_config(engine, sp, main.vertex_config_template, dst, add, *installed_stream,
                                              command_buffer, command_base, stream_cursor, main.topology_bias,
-                                             main.nested_surface.storage, *streamed_vertices, false, following_primitive))
+                                             main.nested_surface.storage, *streamed_vertices, false, following_primitive,
+                                             restored_primitive ? input_sync.tail : 0))
                         throw std::runtime_error("invalid_stream_configuration");
                 } else if (config_pair && main.vertex_copy && sp + 64 == main.vertex_copy->rsp) {
                     if (!staged_vertices || surface_pass || call.output != 1 || call.source != sp + 0x50 ||
@@ -3042,6 +3283,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (!data || data > UINT64_MAX - 8 ||
                         !valid_context_pair(engine, pair->id, data + (pair->byte ? 8 : 4), pair->byte, call.source, dst, add))
                         throw std::runtime_error("invalid_context_pair");
+                } else if (stream_surface_site) {
+                    if (!valid_viewport<16>(engine, main.surface_template, call.source, dst, add) ||
+                        (add ? !stream_surface.matches(engine, call.source, dst)
+                             : !stream_surface.pin(engine, call.source)))
+                        throw std::runtime_error("invalid_stream_surface");
                 } else if (call.output == 16) {
                     if (surface_pass == &main.sampler_pass &&
                         !dispatched_surface.matches(engine, command_buffer, command_base,
@@ -3092,18 +3338,23 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 } else if (call.output != 10 || stack_word(engine, sp + 184) != sp + 312 ||
                            stack_word(engine, sp + 320) != call.parent_return ||
                            !valid_viewport(engine, main.viewport_template, call.source, dst, add) ||
+                           (stream_step == StreamStep::viewport && !stream_viewport.check(engine, call.source, dst, add)) ||
                            (viewport_pending && !outer_viewport.check(engine, call.source, dst, add)))
                     throw std::runtime_error("invalid_viewport_caller");
             }
             const bool cx = call.service <= Service::cx_add, uc = call.service >= Service::uc_indirect;
-            auto& [packet, table, count, pending, capacity, drawn] = cx ? context : uc ? config : shader_list;
+            auto& active_list = cx ? context : uc ? config : shader_list;
+            auto& saved_list = cx ? published_context : uc ? published_draws.config : published_draws.shader;
+            auto& [packet, table, count, pending, capacity, drawn] = active_list;
             const auto header = cx ? indirect::cx : uc ? indirect::uc : indirect::sh;
             const auto dcb = call.output;
             if (call.service == Service::cx_indirect || call.service == Service::sh_indirect ||
                 call.service == Service::uc_indirect) {
                 if (!run(cx ? cx_indirect_binding : uc ? uc_indirect_binding : sh_indirect_binding, [&](const auto& args) {
                     if (restart && args.rdi == dcb) {
-                        const bool outer = next_pass == &main.after_six || surface_pass == &main.after_six ||
+                        const bool outer = next_pass == &main.after_stream || surface_pass == &main.after_stream ||
+                                           next_pass == &main.input_restore || surface_pass == &main.input_restore ||
+                                           next_pass == &main.after_six || surface_pass == &main.after_six ||
                                            post_loop;
                         if (outer && (pixel_cursor.end != restart_end ||
                             !valid_command_buffer(engine, dcb, command_base, restart_end, false, pixel_cursor.table)))
@@ -3158,6 +3409,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (rebind_step && cx && pending == 32 && !generated_pairs.matches(engine, source))
                         throw std::runtime_error("changed_interpolant_source");
                     const auto result = services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+                    if (saved_list.list.packet == packet && !saved_list.copied(engine, active_list))
+                        throw std::runtime_error("changed_register_copy");
                     if (context_pair) cx_pair.copied(args.rsp, call.length, source, stack_word(engine, source));
                     if (uc && !frame_step) uc_pair.copied(args.rsp, source, stack_word(engine, source));
                     return result;
@@ -3188,6 +3441,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (publication && !publication->commit(engine, table, count))
                     throw std::runtime_error("invalid_surface_commit");
                 pending = 0;
+                if (saved_list.list.packet == packet && !saved_list.extend(engine, active_list))
+                    throw std::runtime_error("changed_published_registers");
                 return status;
             })) return event;
             break;
@@ -3202,6 +3457,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return agc_reset_queue(engine, args);
             })) return event;
             vertex_capture = {};
+            published_draws = {};
             command_buffer = call.output;
             command_base = event.exit.state.rax;
             break;
@@ -3360,6 +3616,23 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 pixel_cursor.end = restart_end;
                 outer_viewport = {};
             }
+            if (stream_sync && call.sync_profile == 0x26170e) {
+                if ((++stream_sync_index == main.stream_surface_sync.size()) !=
+                    (call.service == Service::acquire && !call.source)) return event;
+            }
+            if (stream_surface_site && call.service == Service::cx_add) {
+                if (context.pending || context.count != 71 || published_context.list.count != context.count ||
+                    !std::ranges::equal(stream_surface.bytes, published_context.data().last(128))) return event;
+                stream_step = StreamStep::acquire;
+            }
+            if (stream_step == StreamStep::viewport && call.service == Service::cx_add) {
+                if (context.pending || context.count != 55 || !stream_viewport.destination) return event;
+                if (published_context.list.count != context.count ||
+                    stream_viewport.destination != context.table + 45 * 8 ||
+                    !std::ranges::equal(stream_viewport.snapshot, published_context.data().last(80)))
+                    return event;
+                stream_step = StreamStep::sample;
+            }
             if (viewport_pending && call.service == Service::cx_add) {
                 if (context.pending || !outer_viewport.destination || direct_writer_sp ||
                     call.rsp > UINT64_MAX - 0x60 || nested_target != &main.nested_surface) return event;
@@ -3393,6 +3666,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             if (call.service == Service::uc_indirect && direct_tail.tile && stream_cursor)
                 stream_cursor = pixel_cursor.end = restart_end;
+            if (restore_config && call.service == Service::uc_add) stream_step = StreamStep::primitive;
             if (call.service == Service::uc_add && clear_config.end) clear_config = {};
             if (call.service == Service::uc_add && stream_cursor) {
                 vertex_entry = config.table + (config.count - 1) * 8;
@@ -3421,7 +3695,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             if (rebind_step) {
                 rebind.advance(rebind_site);
-                if (!rebind.pending() && nested_target != &main.nested_surface) {
+                if (!rebind.pending() && surface_pass == &main.stream_restore) {
+                    if (stream_step != StreamStep::inactive || context.pending || shader_list.pending ||
+                        context.count != 114 || shader_list.count != 12 || pixel_cursor.end != restart_end)
+                        return event;
+                    stream_step = StreamStep::writer;
+                } else if (!rebind.pending() && surface_pass == &main.after_stream) {
+                    if (!restored_sync.draw_end || nested_sample != SampleStep::inactive ||
+                        config.pending || !config.drawn || pixel_cursor.table != restored_sync.tail ||
+                        pixel_cursor.end != restart_end || context.count != 43 || shader_list.count != 6 ||
+                        !interpolants.publish_continuation(engine, context, shader_list, restart_end,
+                            static_sync.published_cx.table, restored_sync.tail,
+                            restored_sync.published_cx, restored_sync.published_sh) ||
+                        !published_context.extend(engine, context) || !published_draws.shader.extend(engine, shader_list))
+                        throw std::runtime_error("invalid_stream_interpolants");
+                } else if (!rebind.pending() && nested_target != &main.nested_surface) {
                     const bool sampled = nested_target == &main.sampled_surface;
                     if (sampled && (shader_list.packet + sizeof(indirect::Packet) != restart_end ||
                         shader_list.drawn || shader_list.pending || !shader_list.count))
@@ -3437,14 +3725,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     }
                     const auto layout = static_mapping ? Layout::after_static :
                                         cleared ? Layout::post_clear : sampled ? Layout::sampled : Layout::fresh;
-                    if (!interpolants.publish(engine, context, restart_end, mapping_page(),
-                                               layout, &shader_list) ||
-                        (cleared && pixel_cursor.table != interpolants.table))
+                    const bool published = nested_target == &main.after_inputs
+                        ? static_sync.draw_end && pixel_cursor.table == static_sync.tail &&
+                          interpolants.publish_continuation(engine, context, shader_list, restart_end,
+                              static_sync.published_cx.table, static_sync.tail,
+                              static_sync.published_cx, static_sync.published_sh)
+                        : interpolants.publish(engine, context, restart_end, mapping_page(), layout, &shader_list);
+                    if (!published || (cleared && pixel_cursor.table != interpolants.table))
                         throw std::runtime_error("invalid_interpolant_page");
                     pixel_cursor = {restart_end, interpolants.table};
                 }
             }
             if (prim_step && ++prim_index == prim_group->size()) {
+                if (restore_primitive) stream_step = StreamStep::inactive;
                 if (surface_pass == &main.later_restore && prim_group == &main.topology_update) {
                     if (!main.repeated_lines.context.after_restore(main.later_lines.context,
                             surface_pass->context, main.third_draw_passes.back().context)) return event;
@@ -3489,6 +3782,23 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                               false, pixel_cursor.table)) return event;
                     *post_loop = {restart_end, context.table, context.count};
                     post_loop->descriptor_tail = pixel_cursor.table;
+                }
+                if (surface_pass == &main.after_stream && prim_group == &main.topology_update) {
+                    if (!stream_payload.can_sample() || stream_step != StreamStep::inactive || stream_dispatch.packet ||
+                        context.count != 45 || config.count != 2 || context.pending || config.pending ||
+                        pixel_cursor.end != restart_end) return event;
+                    if (!published_draws.config.extend(engine, config)) return event;
+                    stream_step = StreamStep::first;
+                    surface_pass = nullptr;
+                }
+                if (surface_pass == &main.input_restore && prim_group == &main.topology_update) {
+                    if (!following_primitive || !input_sync.draw_end || restored_primitive ||
+                        pixel_cursor.end != restart_end || !prior_primitive.matches(engine, previous_primitive + 8) ||
+                        !valid_command_buffer(engine, command_buffer, command_base, restart_end, false, pixel_cursor.table))
+                        throw std::runtime_error("invalid_restored_primitive");
+                    restored_primitive = true;
+                    sync_end = pixel_cursor.end;
+                    surface_pass = nullptr;
                 }
                 if (surface_pass == &main.following_pass && prim_group == &main.topology_update) {
                     following_primitive = true;

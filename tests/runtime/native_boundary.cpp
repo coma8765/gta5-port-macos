@@ -1,4 +1,5 @@
 #include "runtime/bounded.hpp"
+#include "runtime/agc_copy_guard.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/native_startup.hpp"
 #include "services/defaults.hpp"
@@ -33,6 +34,53 @@ constexpr uint64_t callbacks = first + 4096, lazy = 0x71000000;
 
 void require(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
+}
+
+void context_diagnostics() {
+    PlatformCall call{Service::cx_copy, 0, 0, 0, 2};
+    RegisterList list{};
+    const cpu::Registers state{.rbp = 16};
+    auto expect = [&](bool selected, bool add, unsigned reads, std::string_view reason) {
+        unsigned seen{};
+        auto word = [&](uint64_t at) -> uint64_t {
+            require(seen < reads, "unexpected caller read");
+            constexpr std::array<uint64_t,3> offsets{16,24,40}, values{32,1,2};
+            require(at == offsets[seen], "caller read order");
+            return values[seen++];
+        };
+        try {
+            require_context_caller(selected, call, list, add, state, word);
+        } catch (const std::runtime_error& error) {
+            if (reason.empty() || reason != error.what()) throw;
+            require(seen == reads, "wrong failure precedence");
+            return;
+        }
+        require(reason.empty() && seen == reads, "missing context diagnostic");
+    };
+    expect(true, false, 0, "invalid_context_caller_frame");
+    call.callers = PlatformCall::Callers{16,32,9,2};
+    expect(false, false, 0, "invalid_context_caller_service");
+    expect(true, false, 2, "invalid_context_caller_frame");
+    call.callers->resume = 1;
+    list.count = 5;
+    list.capacity = 4;
+    list.pending = 1;
+    expect(true, false, 3, "invalid_context_caller_list");
+    list.table = 64;
+    list.drawn = true;
+    expect(true, false, 3, "invalid_context_caller_list");
+    list.drawn = false;
+    expect(true, false, 3, "invalid_context_caller_capacity");
+    list.count = 3;
+    expect(true, false, 3, "invalid_context_caller_capacity");
+    list.count = 2;
+    expect(true, false, 3, "invalid_context_caller_pending");
+    list.pending = 0;
+    expect(true, false, 3, {});
+    call.service = Service::cx_add;
+    expect(true, true, 3, "invalid_context_caller_pending");
+    list.pending = 2;
+    expect(true, true, 3, {});
 }
 
 template<class Verify>
@@ -3138,6 +3186,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
 
 int main(int argc, char** argv) try {
     if (argc != 2 && argc != 3) return 2;
+    context_diagnostics();
     std::ifstream input(argv[1], std::ios::binary);
     const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(input), {}};
     if (argc == 3 && std::string_view(argv[2]) == "--pad") {

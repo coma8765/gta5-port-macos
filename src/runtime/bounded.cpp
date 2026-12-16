@@ -44,12 +44,19 @@ void DrawInputRecording::stage(cpu::Engine& engine, const services::DirectMemory
 // command words available for diagnosis. No command execution is implied.
 void Session::capture_register_resources(gpu::SubmissionCapture& capture,
                                          DrawInputRecording* recording) const {
+    PausedRegisterCapture{engine, command_buffer, command_base, published_draws, vertex_capture,
+                          shaders, direct_memory}.append(capture, recording);
+}
+
+void PausedRegisterCapture::append(gpu::SubmissionCapture& capture, DrawInputRecording* recording) const {
     if (capture.origin != gpu::Origin::live || !command_buffer || capture.commands.address != command_base)
         return;
     std::array<uint64_t, 4> descriptor{};
     if (engine.memory().read(command_buffer,
             {reinterpret_cast<uint8_t*>(descriptor.data()), sizeof(descriptor)}) != cpu::CopyResult::ok)
         return;
+    // The submit call may follow the last draw without another checked callback.
+    if (!published_draws.ready(engine, command_base) || !vertex_capture.pixels_retained(engine)) return;
     const auto [bottom, top, up, down] = descriptor;
     if (bottom != command_base || bottom >= top || top - bottom != 4 * 1024 * 1024 ||
         up < bottom || up > down || down > top || top - down < 3 * 4096 ||
@@ -267,6 +274,11 @@ void attempt(Result& result, const loader::Reader& read, const loader::LinkOptio
 
 void run_prepared(cpu::Engine& engine, const PreparedStartup& startup, Result& result,
                   Limits limits, Clock::time_point deadline) {
+    // A previous submission must never qualify a new caller or supply its diagnostics.
+    result.return_pc.reset();
+    result.caller_word.reset();
+    result.graphics_error.reset();
+    result.submission.reset();
     result.draw_inputs.reset();
     launch(engine, startup, result, limits, deadline, false);
 }
