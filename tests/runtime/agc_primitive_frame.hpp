@@ -133,6 +133,21 @@ inline void test_primitive_frame() {
     if (latest()) throw std::runtime_error("stale primitive packet reused");
     copy.rsi = base + 64;
     if (!latest()) throw std::runtime_error("previous primitive packet rejected");
+    auto restored = [&] {
+        return runtime::valid_primitive_copy(*engine, copy, bias, bias, dcb, base + 56, base + 112,
+                                             true, false, nullptr, 0x17, false, true);
+    };
+    if (restored()) throw std::runtime_error("early primitive owner accepted after inputs");
+    put(0x110, bias + 0x262c72);
+    if (!restored() || latest() || runtime::valid_primitive_frame(*engine, sp, bias, false, true))
+        throw std::runtime_error("wrong restored primitive route");
+    for (auto offset : {0xb0, 0xb8, 0x110, 0x158, 0x160, 0x180}) {
+        std::array<uint8_t, 1> original{};
+        engine->read(sp + offset, original);
+        engine->write(sp + offset, std::array{uint8_t(original[0] ^ 1)});
+        if (restored()) throw std::runtime_error("changed restored primitive owner accepted");
+        engine->write(sp + offset, original);
+    }
     // A completed surface synchronization pins the next reservation.
     // A rewind still leaves enough writable room to overwrite the draw.
     constexpr std::array<uint32_t, 3> draw{0xc0012d00, 6, 2};

@@ -141,12 +141,80 @@ inline void test_nested_sample_writer() {
         if (acquired()) throw std::runtime_error("changed outer sample frame");
         --value;
     }
+    const auto prior = words;
+    NestedSurface inputs{sp, bias + 0x261d85, bias + 0x262c3a, bias + 0x2d7635c, storage};
+    auto input_owner = [&] { return input_sample_owner(outer, bias, dcb, inputs, word); };
+    words[storage + 0x6f0] = inputs.target;
+    words[outer + 0x148] = words[outer + 0x150] = storage;
+    words[outer + 0x168] = outer + 0x1e8;
+    words[outer + 0x170] = bias + 0x263b32;
+    if (input_owner()) throw std::runtime_error("input sampler reused earlier return");
+    words[outer + 0x100] = bias + 0x262c52;
+    if (!input_owner() || acquired()) throw std::runtime_error("wrong input sampler route");
+    for (auto& [address, value] : words) {
+        ++value;
+        if (input_owner()) throw std::runtime_error("changed input sampler frame accepted");
+        --value;
+    }
+    for (auto field : {&NestedSurface::sp, &NestedSurface::storage, &NestedSurface::resume,
+                       &NestedSurface::parent_resume}) {
+        ++(inputs.*field);
+        if (input_owner()) throw std::runtime_error("changed input sampler profile accepted");
+        --(inputs.*field);
+    }
     constexpr auto frame = outer - 32;
-    words[frame + 0x68] = frame + 0xa8;
-    words[frame + 0x70] = bias + 0x256e3;
-    words[frame + 0xa8] = frame + 0xe8;
-    words[frame + 0xb0] = bias + 0x1a33c;
-    words[frame + 0xb8] = resource + 4;
+    auto install_writer = [&] {
+        words[frame + 0x68] = frame + 0xa8;
+        words[frame + 0x70] = bias + 0x256e3;
+        words[frame + 0xa8] = frame + 0xe8;
+        words[frame + 0xb0] = bias + 0x1a33c;
+        words[frame + 0xb8] = resource + 4;
+    };
+    auto input_writer = [&] { return nested_sample_writer(frame, bias, dcb, inputs, word, true, true); };
+    if (input_writer()) throw std::runtime_error("input acquire accepted without writer");
+    install_writer();
+    if (!input_writer() || nested_sample_writer(frame, bias, dcb, inputs, word, true))
+        throw std::runtime_error("wrong input sample writer route");
+    for (auto& [address, value] : words) {
+        value ^= 8;
+        if (input_writer()) throw std::runtime_error("changed input writer frame accepted");
+        value ^= 8;
+    }
+    constexpr auto input_src = base + 512, input_dst = base + 640;
+    SamplerPayload<30> payload{input_src, input_dst};
+    std::array<uint8_t, 120> bytes{};
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = uint8_t(i + 1);
+    engine->write(input_src + 8, bytes);
+    words[input_src] = words[input_dst] = (12ull << 32) | 0xc01e7600;
+    words[outer + 8] = input_dst;
+    words[outer + 16] = input_dst + 8;
+    cpu::Registers input_args{.rsp = outer, .rdi = input_dst + 8, .rsi = input_src + 8,
+                              .rdx = 120, .rbp = outer + 0x48};
+    auto input_copy = [&] {
+        return payload.matches(*engine, input_args, bias, dcb, inputs, input_dst + 128, word, true);
+    };
+    if (input_copy() || payload.pin(*engine, base, input_src + 127) ||
+        !payload.pin(*engine, base, input_src + 128) || payload.data != bytes || !input_copy())
+        throw std::runtime_error("wrong input sampler payload extent");
+    for (auto address : {input_src, input_dst}) {
+        words[address] = (12ull << 32) | 0xc0107600;
+        if (input_copy()) throw std::runtime_error("short sampler header accepted for inputs");
+        words[address] = (12ull << 32) | 0xc01e7600;
+    }
+    input_args.rdx = 119;
+    if (input_copy()) throw std::runtime_error("short input sampler copy accepted");
+    input_args.rdx = 120;
+    engine->write(input_src + 127, std::array<uint8_t, 1>{0});
+    if (input_copy()) throw std::runtime_error("changed final input sampler byte accepted");
+    engine->write(input_src + 8, bytes);
+    if (!input_copy()) throw std::runtime_error("restored input sampler payload rejected");
+    words[outer + 0x100] = bias + 0x2627f8;
+    if (input_writer() || input_copy()) throw std::runtime_error("earlier outer writer accepted for inputs");
+    words[outer + 0x100] = bias + 0x262c52;
+    words[storage + 0x6f0] = inputs.target = bias + 0x2d76134;
+    if (input_owner() || input_writer()) throw std::runtime_error("static target reused for input sampler");
+    words = prior;
+    install_writer();
     auto outer_writer = [&] { return nested_sample_writer(frame, bias, dcb, surface, word, true); };
     if (!outer_writer() || nested_sample_writer(frame, bias, dcb, surface, word))
         throw std::runtime_error("outer sample writer rejected");
@@ -316,11 +384,13 @@ inline void test_pixel_cursor() {
         throw std::runtime_error("lost tracked pixel payload");
 }
 
+template<uint32_t Count>
 inline void test_pixel_follow_reservation() {
     using namespace ps5;
     constexpr uint64_t base = 0x200000, dcb = 0x100000, size = 4 * 1024 * 1024;
     constexpr uint64_t table = base + size - 4 * 4096 - 3 * 512;
-    constexpr uint64_t packet = table - 120, out = dcb + 64;
+    constexpr uint32_t other = Count == 28 ? 30 : 28;
+    constexpr uint64_t packet = table - (Count + 2) * 4, out = dcb + 64;
     auto engine = cpu::unicorn();
     engine->map(dcb, 16384, 6);
     engine->map(base, size, 6);
@@ -334,18 +404,18 @@ inline void test_pixel_follow_reservation() {
         if (data != std::bit_cast<decltype(data)>(expected))
             throw std::runtime_error("unexpected pixel packet mutation");
     };
-    std::array<uint32_t, 31> words{};
+    std::array<uint32_t, Count + 4> words{};
     words.fill(0xfedcba98);
     put(packet - 4, words);
     put(out, UINT64_MAX);
     std::array<uint64_t, 7> buffer{base, base + size, packet, table, 0, 0, 0};
     runtime::PixelCursor cursor{packet, table};
-    cpu::Registers args{.rdi = dcb, .rsi = 12, .rcx = 28};
+    cpu::Registers args{.rdi = dcb, .rsi = 12, .rcx = Count};
     auto reject = [&](std::string_view expected) {
         put(dcb, buffer);
         try {
-            cursor.reserve(*engine, args, base, 28);
-            throw std::runtime_error("invalid 28-word pixel reservation accepted");
+            cursor.reserve(*engine, args, base, Count);
+            throw std::runtime_error("invalid pixel reservation accepted");
         } catch (const std::runtime_error& e) {
             if (std::string_view(e.what()) != expected) throw;
         }
@@ -361,32 +431,47 @@ inline void test_pixel_follow_reservation() {
     buffer[6] = 0;
     args.rcx = 16;
     reject("unsupported_agc_sh_direct");
-    args.rcx = 28;
-    if (cursor.reserve(*engine, args, base, 28) != packet || cursor.end != table)
-        throw std::runtime_error("wrong 28-word pixel extent");
-    words[1] = 0xc01c7600;
+    args.rcx = Count;
+    if (cursor.reserve(*engine, args, base, Count) != packet || cursor.end != table)
+        throw std::runtime_error("wrong pixel extent");
+    words[1] = Count == 30 ? 0xc01e7600u : 0xc01c7600u;
     words[2] = 12;
     buffer[2] = table;
     verify(dcb, buffer);
     verify(packet - 4, words);
     const cpu::Registers lookup{.rdi = out, .rsi = packet, .rdx = 1};
     put(dcb + 24, table + 4096);
-    if (cursor.owns_payload(*engine, dcb, base, packet, 28))
-        throw std::runtime_error("released page accepted at 28-word lookup");
+    if (cursor.owns_payload(*engine, dcb, base, packet, Count))
+        throw std::runtime_error("released page accepted at payload lookup");
     verify(out, UINT64_MAX);
     put(dcb + 24, table);
-    if (!cursor.owns_payload(*engine, dcb, base, packet, 28))
-        throw std::runtime_error("valid 120-byte extent rejected");
-    put(packet, 0xc0107600u);
-    try {
-        runtime::agc_payload<28>(*engine, lookup, 12);
-        throw std::runtime_error("accepted stale 16-word header");
-    } catch (const std::runtime_error& e) {
-        if (std::string_view(e.what()) != "unsupported_agc_payload_packet") throw;
-    }
-    verify(out, UINT64_MAX);
-    put(packet, words[1]);
-    if (runtime::agc_payload<28>(*engine, lookup, 12)) throw std::runtime_error("pixel lookup failed");
+    if (!cursor.owns_payload(*engine, dcb, base, packet, Count))
+        throw std::runtime_error("valid packet extent rejected");
+    if (cursor.owns_payload(*engine, dcb, base, packet, other))
+        throw std::runtime_error("mismatched pixel width accepted");
+    auto reject_lookup = [&](uint32_t offset) {
+        put(packet - 4, words);
+        try {
+            runtime::agc_payload<Count>(*engine, lookup, offset);
+            throw std::runtime_error("substituted pixel packet accepted");
+        } catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) != "unsupported_agc_payload_packet") throw;
+        }
+        verify(out, UINT64_MAX);
+        verify(dcb, buffer);
+        verify(packet - 4, words);
+    };
+    const auto header = words[1];
+    words[1] = 0xc0107600u;
+    reject_lookup(12);
+    words[1] = 0xc0007600u | (other << 16);
+    reject_lookup(12);
+    words[1] = header;
+    words[2] = 0x8c;
+    reject_lookup(0x8c);
+    words[2] = 12;
+    put(packet - 4, words);
+    if (runtime::agc_payload<Count>(*engine, lookup, 12)) throw std::runtime_error("pixel lookup failed");
     verify(out, packet + 8);
     verify(packet - 4, words);
 }
@@ -467,7 +552,8 @@ inline void test_static_sample_copy() {
 
 inline void test_pixel_reservation() {
     test_static_sample_copy();
-    test_pixel_follow_reservation();
+    test_pixel_follow_reservation<28>();
+    test_pixel_follow_reservation<30>();
     test_pixel_cursor();
     test_sixteen_word_pixel();
     using namespace ps5;

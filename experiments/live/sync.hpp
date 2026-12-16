@@ -41,7 +41,8 @@ public:
     }
 
     void append(std::vector<PlatformCall>& calls, uint64_t event_sp, uint64_t parent,
-                uint64_t resume, uint64_t parent_resume, bool surface = false) const {
+                uint64_t resume, uint64_t parent_resume, bool surface = false,
+                uint64_t outer_resume = 0) const {
         const auto first = calls.size();
         const PlatformCall::Callers outer{event_sp + 0x78, parent, bias + resume, bias + parent_resume};
         auto record_event = [&](uint64_t ret, uint64_t type) {
@@ -83,7 +84,9 @@ public:
         calls.back().callers = outer;
         for (auto i = first; i < calls.size(); ++i) {
             calls[i].surface_sync = surface;
-            calls[i].sync_profile = parent_resume;
+            // Some nested samplers have the same immediate callers. Their
+            // outer update return identifies the sequence through acquire.
+            calls[i].sync_profile = outer_resume ? outer_resume : parent_resume;
         }
     }
 };

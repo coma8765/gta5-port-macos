@@ -1,6 +1,9 @@
 #include "runtime/agc_draw_inputs.hpp"
+#include "runtime/agc_tables.hpp"
+#include "gpu/raster.hpp"
 #include "runtime/bounded.hpp"
 #include "runtime/generated_startup.hpp"
+#include "runtime/session.hpp"
 #include "../gpu/color_submission.hpp"
 #include "../gpu/filter_submission.hpp"
 #include "../gpu/ordered_fixture.hpp"
@@ -186,6 +189,97 @@ static void boundary(Origin origin, bool opt_in, bool match) {
         check(std::string_view(result.draw_inputs->reason) == "unverified_dcb","missing fallback reason");
 }
 
+// A submit can immediately follow the final checked draw. Build the CX
+// relocation chain so the restored control really captures indirect tables.
+static void published_register_boundary(Paused& paused) {
+    namespace indirect = runtime::indirect;
+    auto& engine = *paused.engine;
+    auto put = [&](Address at, const auto& value) {
+        engine.write(at,std::bit_cast<std::array<uint8_t,sizeof(value)>>(value));
+    };
+    Address cursor = dcb;
+    auto list = [&](Word header, Address table, Word count) {
+        runtime::RegisterList result{cursor,table,count};
+        put(cursor,indirect::Packet{header,Word(table),Word(table >> 32),0x80000000u,count});
+        cursor += sizeof(indirect::Packet);
+        return result;
+    };
+    list(indirect::cx,cx,506);
+    list(indirect::cx,top-0x4600,458);
+    list(indirect::cx,top-0x4600+458*8,27);
+    list(indirect::cx,top-0x5800,478);
+    list(indirect::cx,top-0x5800+478*8,27);
+    const auto context = list(indirect::cx,top-0x8400,35);
+    const auto shader = list(indirect::sh,sh,6);
+    constexpr Address entry = top-0x2d78, tail = top-0x8600;
+    list(indirect::uc,top-0x3000,78);
+    const auto config = list(indirect::uc,entry-24,4);
+    runtime::PublishedDraws draws{};
+    auto& draw = draws.fixed;
+    draw = runtime::StaticDrawSync{cursor,entry,tail};
+    put(cursor,std::array<Word,3>{0xc0012d00,6,2});
+    cursor += 12;
+    put(scratch,std::array<Address,4>{dcb,top,cursor,tail});
+    put(entry,uint64_t{0x24a});
+    draw.views.fill(0x31);
+    put(tail,draw.views);
+    put(tail+512+4096,draw.views);
+    put(context.table,std::array<Word,2>{0x240,7});
+    check(draw.pin(engine,dcb,context,shader,config),"could not pin generated draw");
+    draw.finish_flush(cursor,context,shader,config);
+    auto active = list(indirect::cx,context.table+35*8,71);
+    active.capacity = 512-35;
+    put(scratch+16,cursor);
+    check(draws.context.extend(engine,active),"surface prefix not published");
+    const auto last = active.table+active.count*8;
+    put(last,std::array<Word,2>{0x241,9});
+    active.pending = 1;
+    check(draws.context.copied(engine,active),"last pair not copied");
+    active.pending = 0;
+    put(active.packet+16,Word(++active.count));
+    check(draws.context.extend(engine,active),"last pair not published");
+
+    runtime::AgcVertices vertices{};
+    services::Shader shaders{};
+    runtime::PausedRegisterCapture gate{engine,scratch,dcb,draws,vertices,shaders,paused.direct};
+    const runtime::SubmissionRanges ranges{23,{dcb,cursor-dcb},{},{},{}};
+    const auto original = runtime::snapshot_submission(engine.memory(),Origin::live,0x10000,1,ranges);
+    for (unsigned edit : {1u,2u,0u}) {
+        const bool changed = edit != 0;
+        put(context.table+4,Word(edit == 1 ? 8 : 7));
+        put(last+4,Word(edit == 2 ? 10 : 9));
+        runtime::Result result;
+        result.submission = runtime::snapshot_submission(engine.memory(),Origin::live,0x10000,1,ranges);
+        check(result.submission == original,"register edit changed command snapshot");
+        auto& record = result.draw_inputs.emplace();
+        gate.append(*result.submission,&record);
+        if (changed) {
+            check(result.submission == original && !record.enriched && record.reason &&
+                  std::string_view(record.reason) == "unverified_dcb","stale register reached capture");
+        } else {
+            const auto& resources = result.submission->resources;
+            const auto it = std::ranges::find(resources,context.table,&Resource::address);
+            const auto appended = std::ranges::find(resources,active.table,&Resource::address);
+            check(resources.size() == 10 && it != resources.end() && appended != resources.end() &&
+                  std::ranges::equal(appended->bytes,draws.context.data()) &&
+                  std::ranges::equal(it->bytes,draw.context.bytes) && !record.enriched && record.reason &&
+                  std::string_view(record.reason) == "missing_registered_resources",
+                  "restored register tables missing");
+        }
+        const auto expected = *result.submission;
+        runtime::Limits limits;
+        unsigned calls{};
+        bool observed{};
+        limits.observe_submission = [&](const SubmissionCapture& c, auto) {
+            ++calls;
+            observed = &c == &*result.submission && c == expected;
+        };
+        result.notify_submission(limits,{});
+        check(calls == 1 && observed && &result.submission_for_file() == &result.submission,
+              "incorrect published draw observer delivery");
+    }
+}
+
 static void save_only(Paused& paused, const SubmissionCapture& input, std::string_view failure,
                       bool registered = true, Address end = top) {
     runtime::Result result;
@@ -208,6 +302,73 @@ static void save_only(Paused& paused, const SubmissionCapture& input, std::strin
               "failure leaked partial file capture");
         check(encode_submission(*file) == encode_submission(input),"fallback bytes changed");
     }
+}
+
+// Rebuild the first generated draw from the paused DCB and its three
+// indirect tables. Supply the fixture's program and vertex snapshots separately.
+static void texture_state(Paused& paused, std::optional<Word> window, bool valid_dimensions) {
+    auto& engine = *paused.engine;
+    auto c = paused.strip(fixture(false));
+    auto& words = c.commands.words;
+    const auto first = std::ranges::find(words,0xc0012d00u);
+    check(words.end()-first >= 3 && first-words.begin() >= 15 && first[-5] == 0xc0036400,
+          "unexpected first draw layout");
+    constexpr Address uc = top-3*4096;
+    first[-4] = uc;
+    words.erase(first+3,words.end());
+    for (auto address : {sh,cx,Address{0x32000}}) {
+        auto it = std::ranges::find(c.resources,address,&Resource::address);
+        check(it != c.resources.end(),"missing register fixture");
+        if (address == cx) {
+            bool found = false;
+            for (size_t i = 0; i+8 <= it->bytes.size(); i += 8) {
+                Word reg;
+                std::memcpy(&reg,it->bytes.data()+i,4);
+                if (reg != 0x80) continue;
+                // Keep packet lengths fixed while omitting the window write.
+                const std::array<Word,2> pair{window ? 0x80u : 0x81u,window.value_or(0)};
+                std::memcpy(it->bytes.data()+i,pair.data(),8);
+                found = true;
+            }
+            check(found,"missing window fixture");
+        }
+        engine.write(address == 0x32000 ? uc : address,it->bytes);
+        c.resources.erase(it);
+    }
+    const auto size = words.size()*sizeof(Word);
+    engine.write(dcb,{reinterpret_cast<const uint8_t*>(words.data()),size});
+    const std::array<int32_t,2> dims = valid_dimensions ? std::array{257,113} : std::array{0,0};
+    engine.write(base+16,std::bit_cast<std::array<uint8_t,8>>(dims));
+    runtime::Result result;
+    result.submission = runtime::snapshot_submission(engine.memory(),c.origin,c.submit_pc,c.sequence,
+        {c.queue_id,{dcb,size},{},{},{}});
+    auto& original = *result.submission;
+    check(runtime::capture_agc_tables(engine,original,uc,top),"table capture failed");
+    original.resources.insert(original.resources.end(),c.resources.begin(),c.resources.end());
+    auto& recording = result.draw_inputs.emplace();
+    recording.stage(engine,paused.direct,original,top,true);
+    check(recording.enriched && !recording.reason,"texture input capture failed");
+    engine.write(base+16,std::array<uint8_t,8>{});
+    const auto saved = decode_submission(encode_submission(*result.submission_for_file()));
+    const auto plan = draw_requirements(saved);
+    check(plan.draws.size() == 1 && plan.draws[0].missing_window_offset == !window,
+          "window presence changed");
+    std::vector<Snapshot> memory;
+    for (const auto& r : saved.resources) memory.push_back({r.address,r.bytes});
+    const auto frame = CommandReducer{}.reduce_frame({saved.commands.words,memory},dcb);
+    const auto& draw = std::get<CommandEvent>(frame.events.back());
+    check(draw.get(0xa080) == window,"window value changed");
+    const auto raw = PrimitiveViews(draw,memory).dimensions_buffer().load<2>(0,memory);
+    check(std::bit_cast<std::array<int32_t,2>>(raw) == dims,"dimension bytes changed");
+    auto expect = [](auto read, std::string_view reason) {
+        try { read(); }
+        catch (const Error& e) { if (reason == e.reason) return; throw; }
+        check(reason.empty(),"missing texture state diagnostic");
+    };
+    expect([&] { check(PrimitiveViews(draw,memory).dimensions() == dims,"wrong texture dimensions"); },
+           valid_dimensions ? "" : "invalid_primitive_dimensions");
+    expect([&] { resolve_raster(draw,320,180); },
+           !window ? "unknown_window_offset" : *window ? "unsupported_window_offset" : "");
 }
 
 // The phase and color addresses share a V#. Move it so the 16-byte
@@ -395,6 +556,12 @@ int main() try {
         paused.reject(result,"stale_draw_input",active);
     }
     color_inputs(paused);
+    for (bool valid : {false,true}) {
+        texture_state(paused,0,valid);
+        texture_state(paused,3,valid);
+        texture_state(paused,std::nullopt,valid);
+    }
+    published_register_boundary(paused);
     check(!engine.began_execution(),"capture ran guest code");
 } catch (const Error& e) {
     std::cerr << e.reason << " at " << e.offset << '\n';

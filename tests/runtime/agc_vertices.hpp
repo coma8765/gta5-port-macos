@@ -5,6 +5,7 @@
 #include "runtime/agc_vertices.hpp"
 #include "runtime/agc_buffers.hpp"
 #include "runtime/agc_draw_auto.hpp"
+#include "runtime/agc_update_guards.hpp"
 #include "gpu/vertex_views.hpp"
 
 #include <bit>
@@ -25,6 +26,45 @@ inline void test_static_draw_sync() {
     auto put = [&](uint64_t at, const auto& value) {
         engine->write(at, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
     };
+    {
+        constexpr uint64_t end = packet + 128, down = tail - 128;
+        auto cursors = [&](uint64_t up, uint64_t low) {
+            put(dcb, std::array<uint64_t, 4>{base, top, up, low});
+        };
+        PixelAllocation allocation{};
+        auto pin = [&] { return allocation.pin(*engine, dcb, base, packet, end, tail); };
+        cursors(end, down);
+        put(end - 8, down);
+        put(packet, std::array<uint32_t, 2>{0xc01d7600, 12});
+        if (pin()) throw std::runtime_error("short pixel packet accepted");
+        put(packet, 0xc01e7600u);
+        cursors(end + 4, down);
+        if (pin()) throw std::runtime_error("advanced pixel command cursor accepted");
+        cursors(end, down - 4);
+        if (pin()) throw std::runtime_error("shifted pixel allocation accepted");
+        for (uint64_t room : {16u, 20u}) {
+            cursors(end, end + room);
+            put(end - 8, end + room);
+            PixelAllocation tight{};
+            if (tight.pin(*engine, dcb, base, packet, end, end + room + 128) != (room == 20))
+                throw std::runtime_error("wrong pixel command space check");
+        }
+        cursors(end, down);
+        if (pin()) throw std::runtime_error("stale pixel allocation pointer accepted");
+        put(end - 8, down);
+        put(down, uint8_t{0x53});
+        if (allocation.pin(*engine, dcb, base, packet, end - 4, tail) ||
+            !pin() || pin() || !allocation.retained(*engine))
+            throw std::runtime_error("wrong pixel allocation lifetime");
+        for (auto at : {packet, end - 1, down, tail - 1}) {
+            std::array<uint8_t, 1> prior{};
+            engine->read(at, prior);
+            put(at, uint8_t(prior[0] ^ 1));
+            if (allocation.retained(*engine)) throw std::runtime_error("changed pixel bytes accepted");
+            put(at, prior);
+            if (!allocation.retained(*engine)) throw std::runtime_error("restored pixel bytes rejected");
+        }
+    }
     StaticDrawSync frozen{packet, entry, tail};
     frozen.views.fill(0x31);
     put(packet, std::array<uint32_t, 3>{0xc0012d00, 6, 2});
@@ -37,8 +77,185 @@ inline void test_static_draw_sync() {
         for (uint64_t i = 0; i < list.count; ++i)
             if (list.table + 8 * i != entry) put(list.table + 8 * i, (i << 32) | (0x240 + i));
     };
-    install(cx, indirect::cx);
     install(sh, indirect::sh);
+    {
+        constexpr uint64_t input_tail = top - 0x8880, input_entry = entry + 32;
+        static_assert(input_tail + 640 == tail);
+        InputDrawSync input{packet, input_entry, input_tail};
+        input.views = frozen.views;
+        put(input_tail, input.views);
+        RegisterList context{base, top - 0x8400 + 35 * 8, 62};
+        RegisterList shader = sh, config{base + 40, input_entry - 24, 4};
+        install(context, indirect::cx);
+        install(config, indirect::uc);
+        put(input_entry, uint64_t{0x24a});
+        if (input.pin(*engine, base, cx, shader, config) ||
+            !input.pin(*engine, base, context, shader, config))
+            throw std::runtime_error("wrong input draw context range");
+        context.drawn = shader.drawn = config.drawn = true;
+        input.finish_flush(packet + 12, context, shader, config);
+        if (!input.retained(*engine, base)) throw std::runtime_error("input draw flush rejected");
+        const auto end = packet + 512;
+        if (!input.accepts_restart(end, end, context, shader, config, false) ||
+            input.accepts_restart(end - 4, end, context, shader, config, false))
+            throw std::runtime_error("wrong input restart cursor");
+        RegisterList suffix{end - sizeof(indirect::Packet), context.table + 62 * 8, 11};
+        suffix.capacity = context.capacity - context.count;
+        auto restart = [&] { return input.accepts_shader_restart(end, end, suffix, shader, config); };
+        if (!restart()) throw std::runtime_error("valid shader restart rejected");
+        for (auto field : {&suffix.packet, &suffix.table, &suffix.count, &suffix.pending,
+                           &suffix.capacity, &shader.table, &config.count}) {
+            ++*field;
+            if (restart()) throw std::runtime_error("changed shader restart accepted");
+            --*field;
+        }
+        auto changed = context;
+        changed.table += 8;
+        if (input.accepts_restart(end, end, changed, shader, config, false))
+            throw std::runtime_error("changed input list accepted");
+        for (auto at : {context.table + 62 * 8 - 1, shader.table + 4, input_entry + 4,
+                        input_tail + 31, tail + 31}) {
+            std::array<uint8_t, 1> prior{};
+            engine->read(at, prior);
+            put(at, uint8_t(prior[0] ^ 1));
+            if (input.retained(*engine, base)) throw std::runtime_error("changed input draw retained");
+            put(at, prior);
+            if (!input.retained(*engine, base)) throw std::runtime_error("restored input draw rejected");
+        }
+
+        // The stream replaces the cloned views but keeps the source draw live.
+        constexpr auto restored_tail = top - 0x8a80, restored_entry = input_entry + 24;
+        RestoredDrawSync restored{end + 60, restored_entry, restored_tail};
+        restored.views.fill(0x72);
+        put(restored_tail, restored.views);
+        RegisterList rcx{end, top - 0x8400 + 97 * 8, 45, 0, 512 - 97};
+        RegisterList rsh{end + 20, shader.table + 6 * 8, 6};
+        RegisterList ruc{end + 40, input_entry + 8, 3};
+        install(rcx, indirect::cx);
+        install(rsh, indirect::sh);
+        install(ruc, indirect::uc);
+        put(restored_entry, uint64_t{36} << 32 | 0x24a);
+        if (restored.pin(*engine, base, context, rsh, ruc) ||
+            restored.pin(*engine, base, rcx, rsh, config) ||
+            !restored.pin(*engine, base, rcx, rsh, ruc))
+            throw std::runtime_error("wrong restored draw ranges");
+        put(restored.packet, std::array<uint32_t, 3>{0xc0012d00, 948, 2});
+        rcx.drawn = rsh.drawn = ruc.drawn = true;
+        const auto cursor = restored.packet + 12;
+        restored.finish_flush(cursor, rcx, rsh, ruc);
+        if (!restored.accepts_restart(cursor, cursor, rcx, rsh, ruc, false) ||
+            restored.accepts_restart(cursor, cursor, rcx, shader, ruc, false) ||
+            restored.accepts_restart(cursor, cursor, rcx, rsh, config, false))
+            throw std::runtime_error("wrong restored restart ownership");
+        put(dcb, std::array<uint64_t, 7>{base, top, cursor, restored_tail, 0, 0, 0});
+        const auto unused = rcx.table + 45 * 8;
+        rcx.restart(*engine, {.rdi = dcb, .rsi = unused}, indirect::cx, cursor);
+        put(unused, uint64_t{0x240});
+        if (!input.retained(*engine, base) || !restored.retained(*engine, base))
+            throw std::runtime_error("restart lost a published draw");
+        for (auto at : {unused - 1, rsh.table + 47, ruc.table, restored_entry + 4,
+                        restored_tail + 31, restored.packet + 4}) {
+            std::array<uint8_t, 1> prior{};
+            engine->read(at, prior);
+            put(at, uint8_t(prior[0] ^ 1));
+            if (restored.retained(*engine, base) || !input.retained(*engine, base))
+                throw std::runtime_error("restored draw mutation crossed ranges");
+            put(at, prior);
+        }
+        PublishedDraws published{{}, input, restored};
+        if (!published.ready(*engine, base)) throw std::runtime_error("unchanged draws rejected at submit");
+        put(end, uint32_t{0});
+        if (published.ready(*engine, base)) throw std::runtime_error("bad submit header accepted");
+        put(end, indirect::cx);
+        put(input_tail, uint8_t{0});
+        if (published.ready(*engine, base)) throw std::runtime_error("stale input at submit");
+        if (input.retained(*engine, base)) throw std::runtime_error("lost earlier descriptor guard");
+        put(input_tail, input.views);
+        auto stage = [&](PublishedList& active, const RegisterList& updated) {
+            auto pending = updated;
+            pending.count = active.list.count;
+            pending.pending = updated.count - pending.count;
+            put(updated.packet + 16, uint32_t(pending.count));
+            auto wrong = pending;
+            wrong.table += 8;
+            if (active.copied(*engine, wrong)) throw std::runtime_error("redirected copy accepted");
+            wrong = pending;
+            wrong.pending = wrong.capacity - wrong.count + 1;
+            if (active.copied(*engine, wrong)) throw std::runtime_error("copy beyond capacity accepted");
+            if (!active.copied(*engine, pending) || active.copied(*engine, pending) ||
+                !active.retained(*engine)) throw std::runtime_error("wrong pending register copy");
+            const auto suffix = updated.table + pending.count * 8;
+            std::array<uint8_t, 1> original{};
+            engine->read(suffix, original);
+            put(suffix, uint8_t(original[0] ^ 1));
+            if (active.retained(*engine)) throw std::runtime_error("changed copy retained before add");
+            put(suffix, original);
+            if (&active == &published.context && published.ready(*engine, base))
+                throw std::runtime_error("uncommitted register copy reached capture");
+            put(updated.packet + 16, uint32_t(updated.count));
+        };
+        for (const auto header : {indirect::cx, indirect::sh, indirect::uc}) {
+            PublishedList active(header);
+            RegisterList registers{base + 0x800, top - 0x1000, 2, 0, 4};
+            install(registers, header);
+            if (!active.extend(*engine, registers) || !active.retained(*engine))
+                throw std::runtime_error("active register list rejected");
+            registers.count = 4;
+            install(registers, header);
+            if (active.extend(*engine, registers)) throw std::runtime_error("add without copy");
+            stage(active, registers);
+            put(registers.table + 31, uint8_t{0x91});
+            if (active.extend(*engine, registers)) throw std::runtime_error("changed suffix published at add");
+            put(registers.table + 31, uint8_t{0});
+            if (active.retained(*engine) || !active.extend(*engine, registers))
+                throw std::runtime_error("register add did not publish");
+            put(registers.table + 31, uint8_t{0x91});
+            if (active.retained(*engine)) throw std::runtime_error("modified register suffix accepted");
+        }
+        rcx.count = 55;
+        install(rcx, indirect::cx);
+        if (!published.context.extend(*engine, rcx) || !published.ready(*engine, base))
+            throw std::runtime_error("published viewport rejected");
+        for (uint32_t count : {45u, 54u, 55u, 56u, 371u}) {
+            put(rcx.packet + 16, count);
+            if (published.ready(*engine, base) != (count == 55))
+                throw std::runtime_error("wrong published viewport extent");
+        }
+        put(rcx.packet + 16, 55u);
+        put(rcx.packet + 4, uint32_t(rcx.table + 8));
+        if (published.ready(*engine, base)) throw std::runtime_error("redirected viewport accepted");
+        put(rcx.packet + 4, uint32_t(rcx.table));
+        put(rcx.table + 55 * 8 - 1, uint8_t{0xff});
+        if (published.ready(*engine, base)) throw std::runtime_error("changed viewport accepted");
+        rcx.count = 71;
+        put(rcx.packet + 16, 71u);
+        if (published.context.extend(*engine, rcx)) throw std::runtime_error("replaced prefix on extension");
+        install(rcx, indirect::cx);
+        stage(published.context, rcx);
+        if (!published.context.extend(*engine, rcx) || !published.ready(*engine, base) ||
+            published.context.extend(*engine, rcx)) throw std::runtime_error("surface prefix extension");
+        put(rcx.packet + 16, 70u);
+        if (published.ready(*engine, base)) throw std::runtime_error("truncated surface accepted");
+        put(rcx.packet + 16, 71u);
+        put(rcx.table + 71 * 8 - 1, uint8_t{0xff});
+        if (published.ready(*engine, base)) throw std::runtime_error("changed surface accepted");
+        install(rcx, indirect::cx);
+        for (uint64_t count : {72u, 73u, 370u}) {
+            rcx.count = count;
+            install(rcx, indirect::cx);
+            stage(published.context, rcx);
+            if (published.ready(*engine, base) || !published.context.extend(*engine, rcx) ||
+                !published.ready(*engine, base)) throw std::runtime_error("unverified context growth");
+            const auto last = rcx.table + 8 * count - 1;
+            put(last, uint8_t{0xff});
+            if (published.ready(*engine, base)) throw std::runtime_error("changed final pair at submit");
+            put(last, uint8_t{0});
+            if (!published.ready(*engine, base)) throw std::runtime_error("restored final pair rejected");
+        }
+        ++rcx.count;
+        if (published.context.extend(*engine, rcx)) throw std::runtime_error("context capacity exceeded");
+    }
+    install(cx, indirect::cx);
     install(uc, indirect::uc);
     auto valid = [&] { return frozen.intact(*engine, base, packet + 12, cx, sh, uc); };
     if (valid()) throw std::runtime_error("unpublished register lists accepted");
@@ -847,6 +1064,162 @@ inline void test_agc_vertices() {
     changed = nineteen;
     changed.commands.words[changed.commands.words.size() - 2] = 24;
     reject(changed, relocated_tail);
+    {
+        const auto after_nineteen = pending;
+        constexpr Address next_tail = top - 0x8880, next_entry = relocated_entry + 8;
+        static_assert(next_tail + 512 + 128 == relocated_tail);
+        constexpr Address block = relocated_tail - 128;
+        engine->write(scratch + 24, std::bit_cast<std::array<uint8_t, 8>>(block));
+        std::array<uint8_t, 128> contents{};
+        contents.fill(0x37);
+        engine->write(block, contents);
+        const auto ps = runtime::append_agc_packet(*engine, scratch, std::array<Word, 32>{0xc01e7600, 12});
+        engine->write(ps + 120, std::bit_cast<std::array<uint8_t, 8>>(block));
+        runtime::PixelAllocation pixels{};
+        if (!runtime::valid_command_buffer(*engine, scratch, base, ps + 128, false, block)) throw std::runtime_error("bad fixture DCB");
+        if (!pixels.pin(*engine, scratch, base, ps, ps + 128, relocated_tail))
+            throw std::runtime_error("missing input pixel allocation");
+        engine->write(next_tail, typed);
+        const auto last_list = emit_base(next_tail, next_entry, 0);
+        const auto last_draw = runtime::agc_draw_auto(*engine, args, last_list + 20);
+        SubmissionCapture twenty{Origin::live, 1, 1, 0x2000};
+        twenty.commands = {base, std::vector<Word>((last_draw + 12 - base) / 4)};
+        engine->read(base, {reinterpret_cast<uint8_t*>(twenty.commands.words.data()), last_draw + 12 - base});
+        runtime::capture_agc_resources(*engine, shaders, twenty, next_tail, top);
+        reject(twenty, next_tail);
+        bind_relocated(last_draw, next_tail, next_entry);
+        reject(twenty, next_tail);
+        const auto before_pixels = pending;
+        auto wrong_block = pixels;
+        wrong_block.block.source += 4;
+        pending.remember_pixels(*engine, wrong_block);
+        reject(twenty, next_tail);
+        pending = before_pixels;
+        pending.remember_pixels(*engine, pixels);
+        reject(nineteen, next_tail);
+        changed = twenty;
+        changed.commands.words[(ps - base) / 4 + 31] ^= 1;
+        reject(changed, next_tail);
+        changed = twenty;
+        changed.resources.push_back({block + 127, {0x37}});
+        reject(changed, next_tail);
+        for (auto at : {block, block + 127, ps + 127}) {
+            std::array<uint8_t, 1> prior{};
+            engine->read(at, prior);
+            engine->write(at, std::array{uint8_t(prior.front() ^ 1)});
+            reject(twenty, next_tail);
+            engine->write(at, prior);
+        }
+        auto last_capture = twenty;
+        if (!pending.append(*engine, direct, last_capture, next_tail, top) ||
+            last_capture.resources.size() != complete_static.resources.size() + 3 ||
+            last_capture.resources.back().address != next_tail ||
+            last_capture.resources.back().bytes != complete_static.resources.back().bytes ||
+            decode_submission(encode_submission(last_capture)) != last_capture)
+            throw std::runtime_error("third static snapshot changed");
+        const auto saved_pixels = std::ranges::find(last_capture.resources, block, &Resource::address);
+        if (saved_pixels == last_capture.resources.end() || !std::ranges::equal(saved_pixels->bytes, contents))
+            throw std::runtime_error("wrong input pixel allocation captured");
+        const auto after_twenty = pending;
+        constexpr Address restored_tail = top - 0x8a80, restored_entry = next_entry + 8;
+        constexpr Address restored_data = stream + 36 * 32;
+        std::vector<uint8_t> restored_bytes(948 * 32, 0x6b);
+        engine->write(restored_data, restored_bytes);
+        engine->write(restored_tail, views);
+        const auto restored_list = emit_base(restored_tail, restored_entry, 36);
+        args.rsi = 948;
+        const auto restored_draw = runtime::agc_draw_auto(*engine, args, restored_list + 20,
+                                                           runtime::DrawSource::restored);
+        args.rsi = 6;
+        SubmissionCapture resumed{Origin::live, 1, 1, 0x2000};
+        resumed.commands = {base, std::vector<Word>((restored_draw + 12 - base) / 4)};
+        engine->read(base, {reinterpret_cast<uint8_t*>(resumed.commands.words.data()), restored_draw + 12 - base});
+        runtime::capture_agc_resources(*engine, shaders, resumed, restored_tail, top);
+        auto bind_restored = [&] {
+            pending.remember_stream(*engine, direct, base, restored_draw, restored_tail, stream, views,
+                                    runtime::DrawSource::restored, restored_entry);
+        };
+        reject(resumed, restored_tail);
+        pending = before_pixels;
+        bind_restored();
+        reject(resumed, restored_tail);
+        pending = after_twenty;
+        bind_restored();
+        reject(twenty, restored_tail);
+        reject(resumed, restored_tail + 4);
+        changed = resumed;
+        changed.resources.push_back({restored_data + restored_bytes.size() - 1, {0x6b}});
+        reject(changed, restored_tail);
+        changed = resumed;
+        changed.commands.words[changed.commands.words.size() - 2] = 947;
+        reject(changed, restored_tail);
+        for (auto at : {restored_data, restored_data + 948 * 32 - 1, restored_tail + 31, restored_entry + 4,
+                        block, next_tail, next_entry + 4}) {
+            std::array<uint8_t, 1> prior{};
+            engine->read(at, prior);
+            engine->write(at, std::array{uint8_t(prior.front() ^ 1)});
+            reject(resumed, restored_tail);
+            pending = after_twenty;
+            bind_restored();
+            engine->write(at, prior);
+            reject(resumed, restored_tail);
+            pending = after_twenty;
+            bind_restored();
+        }
+        {
+            const auto before = pending;
+            const auto low = restored_tail - contents.size();
+            engine->write(scratch + 24, std::bit_cast<std::array<uint8_t, 8>>(low));
+            contents.fill(0x62);
+            engine->write(low, contents);
+            const auto start = runtime::append_agc_packet(*engine, scratch, std::array<Word, 32>{0xc01e7600, 12});
+            engine->write(start + 120, std::bit_cast<std::array<uint8_t, 8>>(low));
+            auto pin = [&](Address tail) {
+                return pending.pin_stream_pixels(*engine, scratch, start, start + 128, tail);
+            };
+            if (pin(restored_tail + 8) || !pin(restored_tail) || pin(restored_tail))
+                throw std::runtime_error("stream pixel ownership");
+            reject(resumed, low);
+            auto rebound = resumed;
+            rebound.commands.words.resize((start + 128 - base) / 4);
+            engine->read(base, {reinterpret_cast<uint8_t*>(rebound.commands.words.data()), start + 128 - base});
+            reject(rebound, low + 4);
+            rebound.commands.words.back() ^= 1;
+            reject(rebound, low);
+            rebound.commands.words.back() ^= 1;
+            for (auto at : {start + 8, low + 127, block}) {
+                std::array<uint8_t, 1> prior{};
+                engine->read(at, prior);
+                engine->write(at, std::array{uint8_t(prior[0] ^ 1)});
+                if (pending.pixels_retained(*engine)) throw std::runtime_error("stale pixel publication");
+                reject(rebound, low);
+                engine->write(at, prior);
+            }
+            if (!pending.append(*engine, direct, rebound, low, top) ||
+                decode_submission(encode_submission(rebound)) != rebound)
+                throw std::runtime_error("stream pixel snapshot rejected");
+            const auto saved = std::ranges::find(rebound.resources, low, &Resource::address);
+            if (saved == rebound.resources.end() || !std::ranges::equal(saved->bytes, contents))
+                throw std::runtime_error("stream pixel allocation changed");
+            pending = before;
+        }
+        if (!pending.append(*engine, direct, resumed, restored_tail, top) ||
+            resumed.resources.size() != last_capture.resources.size() + 3 ||
+            resumed.resources.back().address != restored_data || resumed.resources.back().bytes != restored_bytes ||
+            decode_submission(encode_submission(resumed)) != resumed)
+            throw std::runtime_error("restored stream capture changed");
+        for (auto at : {relocated_tail + 31, relocated_entry + 4}) {
+            std::array<uint8_t, 1> prior{};
+            engine->read(at, prior);
+            pending = after_nineteen;
+            engine->write(at, std::array{uint8_t(prior.front() ^ 1)});
+            bind_relocated(last_draw, next_tail, next_entry);
+            engine->write(at, prior);
+            pending.remember_pixels(*engine, pixels);
+            reject(twenty, next_tail);
+        }
+        pending = after_nineteen;
+    }
     bind_relocated(relocated_draw, relocated_tail, relocated_entry);
     reject(nineteen, relocated_tail);
     pending = after_tiles;

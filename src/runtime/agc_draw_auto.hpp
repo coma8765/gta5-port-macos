@@ -43,15 +43,18 @@ struct OuterDrawSync {
     }
 };
 
-// The descriptor below the relocated CX page and its clone source
-// above the page must stay identical while the guest flushes draw 19.
-struct StaticDrawSync {
+// Each draw owns a suffix of the same register pages. Static draws clone
+// the prior views. A streamed draw replaces them with its own bindings.
+template<size_t Pairs, size_t Prefix, size_t TailOffset, size_t SourceOffset, size_t EntryOffset,
+         size_t ConfigPairs = 4, uint32_t First = 0, uint32_t Count = 6>
+struct PublishedDraw {
+
     uint64_t packet{}, entry{}, tail{};
     std::array<uint8_t, 32> views{};
 
-    RegisterSnapshot<35 * 8> context{};
+    RegisterSnapshot<Pairs * 8> context{};
     RegisterSnapshot<6 * 8> shader{};
-    RegisterSnapshot<4 * 8> config{};
+    RegisterSnapshot<ConfigPairs * 8> config{};
 
     // Global acquire advances the write cursor, but the draw still references
     // its original indirect packets even after new lists become active.
@@ -92,16 +95,28 @@ struct StaticDrawSync {
                (syncing ? cx.count == pairs && !cx.pending : !cx.count && (!cx.pending || cx.pending == pairs));
     }
 
+    // The state pair and pixel shader append two and nine entries before
+    // the SH restart. The old SH and UC lists must still own their ranges.
+    bool accepts_shader_restart(uint64_t cursor, uint64_t end, const RegisterList& cx,
+                                const RegisterList& sh, const RegisterList& uc) const {
+        return end >= sizeof(indirect::Packet) && cursor == end &&
+               accepts_restart(cursor, end, published_cx, sh, uc, false) &&
+               !cx.drawn && !cx.pending && cx.count == 11 && cx.count <= cx.capacity &&
+               cx.table == published_cx.table + context.bytes.size() &&
+               cx.capacity == published_cx.capacity - published_cx.count &&
+               cx.packet == end - sizeof(indirect::Packet);
+    }
+
     // Freeze the active ranges while the checked draw is still paused.
     // Headers alone cannot detect edits to a value between two callbacks.
     bool pin(cpu::Engine& engine, uint64_t base, const RegisterList& cx,
              const RegisterList& sh, const RegisterList& uc) {
         if (!base || base > UINT64_MAX - 0x400000 || context.source ||
-            cx.pending || sh.pending || uc.pending || cx.count != 35 || sh.count != 6 || uc.count != 4)
+            cx.pending || sh.pending || uc.pending || cx.count != Pairs || sh.count != 6 || uc.count != ConfigPairs)
             return false;
         const auto top = base + 0x400000;
-        if (tail != top - 0x8600 || entry != top - 0x2d78 || cx.table != tail + 512 ||
-            uc.table != entry - 3 * 8 || sh.table < top - 8192 ||
+        if (tail != top - TailOffset || entry != top - EntryOffset || cx.table != top - 0x8400 + Prefix * 8 ||
+            uc.table != entry - (ConfigPairs - 1) * 8 || sh.table < top - 8192 ||
             sh.table > top - 4096 - shader.bytes.size() || sh.table % 8) return false;
         return context.pin(engine, cx.table) && shader.pin(engine, sh.table) && config.pin(engine, uc.table);
     }
@@ -110,8 +125,8 @@ struct StaticDrawSync {
                 const RegisterList& sh, const RegisterList& uc) const {
         if (!base || base > UINT64_MAX - 0x400000 || packet < base || packet % 4 ||
             end < packet || end - packet != 12 || end > tail ||
-            tail != base + 0x400000 - 0x8600 || entry != base + 0x400000 - 0x2d78 ||
-            cx.count != 35 || sh.count != 6 || uc.count != 4 || cx.pending || sh.pending || uc.pending ||
+            tail != base + 0x400000 - TailOffset || entry != base + 0x400000 - EntryOffset ||
+            cx.count != Pairs || sh.count != 6 || uc.count != ConfigPairs || cx.pending || sh.pending || uc.pending ||
             !context.matches(engine, cx.table) || !shader.matches(engine, sh.table) ||
             !config.matches(engine, uc.table)) return false;
         std::array<uint8_t, 12> draw{};
@@ -120,11 +135,119 @@ struct StaticDrawSync {
         auto& memory = engine.memory();
         return memory.read(packet, draw) == cpu::CopyResult::ok &&
                std::bit_cast<std::array<uint32_t, 3>>(draw) ==
-                   std::array<uint32_t, 3>{0xc0012d00, 6, 2} &&
+                   std::array<uint32_t, 3>{0xc0012d00, Count, 2} &&
                memory.read(entry, pair) == cpu::CopyResult::ok &&
-               std::bit_cast<uint64_t>(pair) == 0x24a &&
+               std::bit_cast<uint64_t>(pair) == ((uint64_t{First} << 32) | 0x24a) &&
                memory.read(tail, current) == cpu::CopyResult::ok && current == views &&
-               memory.read(tail + 512 + 4096, current) == cpu::CopyResult::ok && current == views;
+               (!SourceOffset || (memory.read(tail + SourceOffset, current) == cpu::CopyResult::ok && current == views));
+    }
+};
+
+using StaticDrawSync = PublishedDraw<35, 0, 0x8600, 512 + 4096, 0x2d78>;
+using InputDrawSync = PublishedDraw<62, 35, 0x8880, 512 + 128, 0x2d78 - 4 * 8>;
+using RestoredDrawSync = PublishedDraw<45, 97, 0x8a80, 0, 0x2d78 - 7 * 8, 3,
+                                       gpu::restored_stream_first, gpu::restored_stream_count>;
+
+// Only a checked register add may extend a published list. Compare the
+// entire old range before accepting its new suffix, including at submit.
+struct PublishedList {
+    explicit PublishedList(uint32_t type) : header(type) {}
+    RegisterList list{};
+    std::array<uint8_t, RegisterList{}.capacity * 8> bytes{};
+
+    auto data() const { return std::span(bytes).first(list.count * 8); }
+
+    // A memcpy and its count update are separate guest callbacks. Save
+    // the destination before resuming and keep the old header authoritative.
+    bool copied(cpu::Engine& engine, const RegisterList& active) {
+        if (!list.packet || list.pending || !active.pending || active.drawn ||
+            !same_storage(active) || active.count != list.count || active.count > active.capacity ||
+            active.pending > active.capacity - active.count || !retained(engine)) return false;
+        const auto offset = list.count * 8;
+        auto suffix = std::span(bytes).subspan(offset, active.pending * 8);
+        if (engine.memory().read(list.table + offset, suffix) != cpu::CopyResult::ok) return false;
+        list.pending = active.pending;
+        return true;
+    }
+
+    bool extend(cpu::Engine& engine, const RegisterList& active) {
+        if (!active.packet || !active.table || active.pending || active.drawn ||
+            active.count <= list.count || active.capacity < active.count ||
+            active.capacity > bytes.size() / 8 || active.table > UINT64_MAX - active.capacity * 8)
+            return false;
+        if (list.packet && (!same_storage(active) || active.count - list.count != list.pending ||
+                            !unchanged(engine))) return false;
+        indirect::verify_list(engine, active.packet, header, active.table, active.count);
+        if (!list.packet && engine.memory().read(active.table, std::span(bytes).first(active.count * 8))
+                                != cpu::CopyResult::ok) return false;
+        list = active;
+        return true;
+    }
+
+    bool retained(cpu::Engine& engine) const {
+        const auto words = indirect::checked_packet(engine, list.packet, header);
+        return (uint64_t(words[2]) << 32 | words[1]) == list.table &&
+               words[4] == list.count && unchanged(engine);
+    }
+
+private:
+    uint32_t header;
+
+    bool same_storage(const RegisterList& active) const {
+        return active.packet == list.packet && active.table == list.table && active.capacity == list.capacity &&
+               active.capacity <= bytes.size() / 8;
+    }
+
+    bool unchanged(cpu::Engine& engine) const {
+        decltype(bytes) current;
+        if (!list.count || list.count > bytes.size() / 8 || list.pending > bytes.size() / 8 - list.count)
+            return false;
+        auto live = std::span(current).first((list.count + list.pending) * 8);
+        return engine.memory().read(list.table, live) == cpu::CopyResult::ok &&
+               std::ranges::equal(std::span(bytes).first(live.size()), live);
+    }
+};
+
+// The submit service can be the very next boundary. Keep the same
+// snapshots alive until the DCB is reset, even after the update returns.
+struct PublishedDraws {
+    StaticDrawSync fixed{};
+    InputDrawSync input{};
+    RestoredDrawSync stream{};
+    StreamDispatch compute{};
+    PublishedList context{indirect::cx}, shader{indirect::sh}, config{indirect::uc};
+
+    // Only the final count update may see a copied, unpublished CX pair.
+    // The underlying packet and bytes are rechecked by lists_retained.
+    bool stream_primitive_lists(const RegisterList& cx, const RegisterList& sh,
+                                const RegisterList& uc, bool adding) const {
+        auto owns = [](const RegisterList& active, const RegisterList& saved,
+                       uint64_t count, uint64_t pending) {
+            return active.packet && active.packet == saved.packet && active.table == saved.table &&
+                   active.capacity == saved.capacity && !active.drawn && !saved.drawn &&
+                   active.count == count && saved.count == count &&
+                   active.pending == pending && saved.pending == pending;
+        };
+        return cx.capacity > 114 && owns(cx, context.list, 114, adding) &&
+               owns(sh, shader.list, 12, 0) && owns(uc, config.list, 3, 0);
+    }
+
+    bool lists_retained(cpu::Engine& engine) const {
+        return (!context.list.packet || context.retained(engine)) &&
+               (!shader.list.packet || shader.retained(engine)) &&
+               (!config.list.packet || config.retained(engine));
+    }
+
+    bool ready(cpu::Engine& engine, uint64_t base) const try {
+        return !context.list.pending && !shader.list.pending && !config.list.pending &&
+               (!fixed.packet || fixed.retained(engine, base)) &&
+               (!input.packet || input.retained(engine, base)) &&
+               (!stream.packet || stream.retained(engine, base)) &&
+               (!compute.packet || compute.retained(engine, base)) &&
+               lists_retained(engine);
+    } catch (const std::runtime_error&) {
+        // Bad indirect headers leave only the diagnostic command snapshot.
+        return false;
     }
 };
 
@@ -147,7 +270,7 @@ inline bool nested_restart_owner(const NestedSurface& prior, const NestedSurface
            word(sp + 0x128) == sp + 0x198 && word(sp + 0x130) == next.parent_resume;
 }
 
-enum class DrawSource { initial, streamed, following, outer };
+enum class DrawSource { initial, streamed, following, outer, restored };
 
 inline uint64_t agc_draw_auto(cpu::Engine& engine, const cpu::Registers& args, uint64_t committed_cursor,
                               DrawSource source = DrawSource::initial) {
@@ -157,7 +280,7 @@ inline uint64_t agc_draw_auto(cpu::Engine& engine, const cpu::Registers& args, u
         std::bit_cast<uint64_t>(cursor) != committed_cursor)
         throw std::runtime_error("changed_draw_cursor");
     const uint64_t count = source == DrawSource::initial ? 6 : source == DrawSource::streamed ? 24 :
-                           source == DrawSource::outer ? 144 : 12;
+                           source == DrawSource::outer ? 144 : source == DrawSource::restored ? gpu::restored_stream_count : 12;
     if (args.rsi != count || args.rdx != 0x40000000)
         throw std::runtime_error("unsupported_agc_auto_draw");
     // This modifier selects automatic indices with no initiator flags.

@@ -69,7 +69,7 @@ for options, passes, verified in (((), "1", "false"), (("--verify",), "2", "true
     tag, *fields = result.stderr.decode().split()
     assert tag == "offscreen"
     assert dict(field.split("=", 1) for field in fields) == dict(
-        draws="3", images="4", bytes=str(len(expected)), presented="false",
+        draws="3", images="4", width="320", height="180", bytes=str(len(expected)), presented="false",
         passes=passes, verified=verified, origin="generated", queue="17", sequence="93")
 
 for mode in ("mod_nan", "mod_tiny", "mod_huge", "mod_frequency", "mod_phase", "mod_angle", "mod_uv"):

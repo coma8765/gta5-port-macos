@@ -35,6 +35,11 @@ public:
 struct PostDrawContext {
     uint64_t sp{}, resume{}, state{};
     uint32_t selector{0x20};
+    // A surface wrapper inserts one extra caller between the state helper
+    // and the update frame. Bind it to the same selected target.
+    struct Wrapper {
+        uint64_t target{}, slot{}, resume{}, outer{};
+    } wrapper{};
 
     // After the new surface is synchronized, the same line state is
     // selected on this stack through a distinct return.
@@ -74,7 +79,7 @@ struct PostDrawContext {
     }
 
     bool selected(uint64_t owner, auto word) const {
-        if (selector != 0x20 && selector != 0x21 && selector != 0x22 && selector != 0x23 &&
+        if (selector != 0x16 && selector != 0x20 && selector != 0x21 && selector != 0x22 && selector != 0x23 &&
             selector != 0x24 && selector != 0x27 && selector != 0x28 && selector != 0x31 && selector != 0x32) return false;
         const uint64_t slot = 0x948 + selector * 32 + 8;
         return owner && owner <= UINT64_MAX - slot - 7 && state && state <= UINT64_MAX - 19 &&
@@ -82,14 +87,21 @@ struct PostDrawContext {
     }
 
     bool matches(uint64_t frame, uint64_t caller, uint64_t owner, uint64_t dcb, auto word) const {
-        return sp && sp == frame && sp <= UINT64_MAX - 0x1d8 && caller && resume && dcb &&
-               selected(owner, word) &&
-               word(sp + 0x68) == sp + 0xb8 && word(sp + 0x90) == dcb &&
+        const bool wrapped = wrapper.resume != 0;
+        if (!sp || sp != frame || sp > UINT64_MAX - (wrapped ? 0x228 : 0x1d8) ||
+            !caller || !resume || !dcb || !selected(owner, word)) return false;
+        if (wrapped && (!wrapper.target || !wrapper.slot || !wrapper.outer ||
+            owner > UINT64_MAX - wrapper.slot || owner + wrapper.slot > UINT64_MAX - 7 ||
+            word(owner + wrapper.slot) != wrapper.target || word(sp + 0x128) != wrapper.target ||
+            word(sp + 0x130) != owner || word(sp + 0x138) != sp + 0x1a8 ||
+            word(sp + 0x140) != wrapper.resume || word(sp + 0x188) != owner || word(sp + 0x190) != owner ||
+            word(sp + 0x1a8) != sp + 0x228 || word(sp + 0x1b0) != wrapper.outer)) return false;
+        return word(sp + 0x68) == sp + 0xb8 && word(sp + 0x90) == dcb &&
                word(sp + 0xa0) == state && word(sp + 0xb8) == sp + 0xe8 &&
                word(sp + 0xc0) == caller && uint32_t(word(sp + 0xd4)) == selector &&
-               word(sp + 0xd8) == owner && word(sp + 0xe8) == sp + 0x158 &&
-               word(sp + 0xf0) == resume && word(sp + 0x138) == owner &&
-               word(sp + 0x158) == sp + 0x1d8;
+               word(sp + 0xd8) == owner && word(sp + 0xe8) == sp + (wrapped ? 0x138 : 0x158) &&
+               word(sp + 0xf0) == resume &&
+               (wrapped || (word(sp + 0x138) == owner && word(sp + 0x158) == sp + 0x1d8));
     }
 };
 
@@ -150,6 +162,10 @@ inline bool restored_sampler(uint64_t sp, uint64_t bias, uint64_t dcb, uint64_t 
            word(sp + 0x150) == owner && word(sp + 0x168) == sp + 0x1e8;
 }
 
+struct PixelWriterSite {
+    uint32_t words{}, inner{}, outer{};
+};
+
 struct NestedContext {
     uint64_t sp{}, resume{}, state{};
     uint32_t selector{0x25};
@@ -157,17 +173,19 @@ struct NestedContext {
 
     bool config_owner(uint64_t frame, const NestedSurface& surface, uint64_t caller,
                       uint64_t dcb, auto word) const {
-        if (selector == 0x1f) {
-            // The earlier 0x1d caller uses the same target but appends
-            // without restarting. Pin the new parent and state together.
+        if (selector == 0x1f || selector == 0x16) {
+            // Both restarts use the same wrapper. Pin the parent, target
+            // and state to the selected pass before accepting its UC pair.
             if (dcb <= 0x2d74368) return false;
             const auto bias = dcb - 0x2d74368;
+            const bool inputs = selector == 0x16;
             return bias <= UINT64_MAX - 0x2d77320 &&
-                   surface.parent_resume == bias + 0x262b4e && surface.resume == bias + 0x261d85 &&
-                   surface.target == bias + 0x2d76134 && state == bias + 0x2d77320 &&
+                   surface.parent_resume == bias + (inputs ? 0x262c3a : 0x262b4e) &&
+                   surface.target == bias + (inputs ? 0x2d7635c : 0x2d76134) &&
+                   state == bias + (inputs ? 0x2d77248 : 0x2d77320) && surface.resume == bias + 0x261d85 &&
                    resume == bias + 0x261d95 && caller == bias + 0x261637 &&
                    config_frame(frame, surface, caller, dcb, word) &&
-                   word(surface.storage + 0x6d8) == surface.target;
+                   word(surface.storage + (inputs ? 0x6f0 : 0x6d8)) == surface.target;
         }
         return (selector == 0x17 || selector == 0x18) && config_frame(frame, surface, caller, dcb, word);
     }

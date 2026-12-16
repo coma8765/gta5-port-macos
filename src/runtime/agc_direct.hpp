@@ -33,7 +33,7 @@ inline uint64_t agc_primitive_reserve(cpu::Engine& engine, const cpu::Registers&
 
 template<uint32_t Count = 20>
 inline uint64_t agc_pixel_reserve(cpu::Engine& engine, const cpu::Registers& args) {
-    static_assert(Count == 16 || Count == 20 || Count == 28);
+    static_assert(Count == 16 || Count == 20 || Count == 28 || Count == 30);
     if (args.rsi != 12 || args.rdx || args.rcx != Count)
         throw std::runtime_error("unsupported_agc_sh_direct");
     return append_agc_packet<2, Count>(engine, args.rdi, std::array{0xc0007600u | (Count << 16), 12u});
@@ -73,6 +73,7 @@ struct PixelCursor {
         case 16: packet = agc_pixel_reserve<16>(engine, args); break;
         case 20: packet = agc_pixel_reserve<20>(engine, args); break;
         case 28: packet = agc_pixel_reserve<28>(engine, args); break;
+        case 30: packet = agc_pixel_reserve<30>(engine, args); break;
         default: throw std::runtime_error("unsupported_agc_sh_direct");
         }
         end += (words + 2) * sizeof(uint32_t);

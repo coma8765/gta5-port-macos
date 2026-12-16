@@ -232,6 +232,11 @@ public:
         return versions.at(draw_index);
     }
     size_t image_count() const { return images.size(); }
+    std::array<Word, 2> final_dimensions() const {
+        const auto target = std::ranges::find(images, draws.back().target, &BatchImage::id);
+        if (target == images.end()) throw ps5::gpu::Error{"missing_final_target", 0};
+        return {target->width, target->height};
+    }
 #ifdef __OBJC__
 private:
     friend class ps5::gpu::metal::Executor;

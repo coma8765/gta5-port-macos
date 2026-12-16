@@ -1,4 +1,5 @@
 #include "runtime/bounded.hpp"
+#include "runtime/agc_copy_guard.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/native_startup.hpp"
 #include "services/defaults.hpp"
@@ -33,6 +34,147 @@ constexpr uint64_t callbacks = first + 4096, lazy = 0x71000000;
 
 void require(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
+}
+
+void context_diagnostics() {
+    PlatformCall call{Service::cx_copy, 0, 0, 0, 2};
+    MainCall main{};
+    PublishedDraws published{};
+    auto& updates = main.update_calls;
+    RegisterList list{};
+    const cpu::Registers state{.rbp = 16};
+    auto expect = [&](bool selected, bool add, unsigned reads, std::string_view reason) {
+        unsigned seen{};
+        auto word = [&](uint64_t at) -> uint64_t {
+            require(seen < reads, "unexpected caller read");
+            constexpr std::array<uint64_t,3> offsets{16,24,40}, values{32,1,2};
+            require(at == offsets[seen], "caller read order");
+            return values[seen++];
+        };
+        try {
+            require_context_caller(selected, call, list, add, state, main, published, word);
+        } catch (const std::runtime_error& error) {
+            if (reason.empty() || reason != error.what()) throw;
+            require(seen == reads, "wrong failure precedence");
+            return;
+        }
+        require(reason.empty() && seen == reads, "missing context diagnostic");
+    };
+    expect(true, false, 0, "invalid_context_caller_frame_missing_cx_copy_none");
+    call.callers = PlatformCall::Callers{16,32,9,2};
+    expect(false, false, 0, "invalid_context_caller_service");
+    expect(true, false, 2, "invalid_context_caller_frame_mismatch_cx_copy_none");
+    auto other = call;
+    other.service = Service::cx_add;
+    updates.push_back(other);
+    other = call;
+    ++other.return_pc;
+    updates.push_back(other);
+    other = call;
+    ++other.rsp;
+    updates.push_back(other);
+    other = call;
+    ++other.length;
+    updates.push_back(other);
+    expect(true, false, 2, "invalid_context_caller_frame_mismatch_cx_copy_none");
+    updates.push_back(call);
+    expect(true, false, 2, "invalid_context_caller_frame_mismatch_cx_copy_one");
+    auto alternative = call;
+    alternative.callers->resume = 1;
+    updates.push_back(alternative);
+    // A matching alternative must never replace the selected callback.
+    expect(true, false, 2, "invalid_context_caller_frame_mismatch_cx_copy_multiple");
+    std::ranges::reverse(updates);
+    expect(true, false, 2, "invalid_context_caller_frame_mismatch_cx_copy_multiple");
+    call.service = Service::cx_add;
+    expect(true, true, 2, "invalid_context_caller_frame_mismatch_cx_add_one");
+    call.service = Service::uc_copy;
+    updates = {call};
+    other = call;
+    ++other.length; // UC selection does not inspect the CX wrapper key.
+    updates.push_back(other);
+    expect(true, false, 2, "invalid_context_caller_frame_mismatch_uc_copy_multiple_other_counts_differ_parent_not_evaluated");
+    published.context.list.count = 115;
+    published.shader.list.count = 12;
+    published.config.list.count = 3;
+    main.nested_prim.assign(4, call);
+    expect(true, false, 2, "invalid_context_caller_frame_mismatch_uc_copy_multiple_nested_primitive_counts_match_parent_not_evaluated");
+    for (auto* saved : {&published.context, &published.shader, &published.config}) {
+        --saved->list.count;
+        expect(true, false, 2, "invalid_context_caller_frame_mismatch_uc_copy_multiple_nested_primitive_counts_differ_parent_not_evaluated");
+        ++saved->list.count;
+    }
+    main.nested_prim.clear();
+    for (auto* group : {&main.topology_update, &main.nested_topology, &main.target_topology, &main.direct_topology}) {
+        group->assign(4, call);
+        expect(true, false, 2, "invalid_context_caller_frame_mismatch_uc_copy_multiple_topology_counts_match_parent_not_evaluated");
+        group->clear();
+    }
+    constexpr std::string_view prefix = "invalid_context_caller_frame_mismatch_uc_copy_multiple_other_counts_match_parent_";
+    auto parent = [&](unsigned reads, const char* role) {
+        expect(true, false, reads, std::string(prefix) + role);
+    };
+    call.callers = PlatformCall::Callers{0,32,1,3};
+    parent(0, "not_evaluated");
+    call.callers = PlatformCall::Callers{16,48,1,3};
+    parent(1, "not_evaluated");
+    call.callers = PlatformCall::Callers{16,32,1,3};
+    parent(3, "unknown");
+    // Different registered depths may share a family. Different families
+    // with the same parent return cannot be distinguished by this read.
+    auto profile = [&](auto& group) {
+        group.resize(4);
+        auto& site = group.front();
+        site.service = Service::interpolant;
+        site.rsp = call.rsp + 16;
+        site.callers = PlatformCall::Callers{32,48,1,2};
+    };
+    profile(main.prim_update);
+    profile(main.stream_prim);
+    profile(main.nested_prim);
+    parent(3, "state");
+    profile(main.topology_update);
+    parent(3, "ambiguous");
+    main.prim_update.clear();
+    main.stream_prim.clear();
+    main.nested_prim.clear();
+    profile(main.nested_topology);
+    parent(3, "topology");
+    main.nested_topology.clear();
+    main.topology_update.clear();
+    profile(main.target_topology);
+    parent(3, "target");
+    profile(main.direct_topology);
+    parent(3, "ambiguous");
+    main.target_topology.clear();
+    parent(3, "direct");
+    call.callers->parent_resume = 2;
+    expect(true, false, 3, "invalid_context_caller_list");
+    call.service = Service::uc_add;
+    updates.push_back(call);
+    call.callers.reset();
+    expect(true, true, 0, "invalid_context_caller_frame_missing_uc_add_one");
+    call.service = Service::cx_copy;
+    call.callers = PlatformCall::Callers{16,32,1,2};
+    list.count = 5;
+    list.capacity = 4;
+    list.pending = 1;
+    expect(true, false, 3, "invalid_context_caller_list");
+    list.table = 64;
+    list.drawn = true;
+    expect(true, false, 3, "invalid_context_caller_list");
+    list.drawn = false;
+    expect(true, false, 3, "invalid_context_caller_capacity");
+    list.count = 3;
+    expect(true, false, 3, "invalid_context_caller_capacity");
+    list.count = 2;
+    expect(true, false, 3, "invalid_context_caller_pending");
+    list.pending = 0;
+    expect(true, false, 3, {});
+    call.service = Service::cx_add;
+    expect(true, true, 3, "invalid_context_caller_pending");
+    list.pending = 2;
+    expect(true, true, 3, {});
 }
 
 template<class Verify>
@@ -3138,6 +3280,7 @@ unsigned check(const std::vector<uint8_t>& bytes, Mode mode, Limits limits = {},
 
 int main(int argc, char** argv) try {
     if (argc != 2 && argc != 3) return 2;
+    context_diagnostics();
     std::ifstream input(argv[1], std::ios::binary);
     const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(input), {}};
     if (argc == 3 && std::string_view(argv[2]) == "--pad") {

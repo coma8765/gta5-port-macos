@@ -23,6 +23,31 @@ inline void test_static_dispatch() {
         0xc0027600, 0x20c, 11, 12, 0xc0017600, 0x212, 13, 0xc0017600, 0x212, 14,
         0xc0027600, 0x216, 15, 16, 0xc0017600, 0x21b, 17, 0xc0037600, 0x220, 18, 19, 20});
     put(packet, DispatchRestart::Packet{0xc0031500, 17, 1, 1, 0x61});
+    {
+        // The restored stream uses the same compute sequence below a new allocation.
+        constexpr uint64_t stream_tail = top - 0x8b00;
+        StreamDispatch stream{};
+        auto retained = [&] { return stream.retained(*engine, base); };
+        auto publish = [&](uint64_t at, uint64_t up) {
+            put(dcb, std::array<uint64_t, 4>{base, top, up, stream_tail});
+            return stream.pin(*engine, dcb, base, at, stream_tail, 17);
+        };
+        put(dcb, std::array<uint64_t, 4>{base, top, list, tail});
+        if (stream.pin(*engine, dcb, base, upload, tail, 17) || retained())
+            throw std::runtime_error("static allocation accepted for stream dispatch");
+        if (!publish(upload, list) || retained() || !publish(list, packet) || retained() ||
+            !publish(packet, end) || !retained() || publish(packet, end))
+            throw std::runtime_error("wrong stream dispatch publication");
+        put(dcb + 16, end + 16);
+        for (auto at : {upload + 36, list + 84, packet + 4}) {
+            std::array<uint8_t, 1> byte{};
+            engine->read(at, byte);
+            put(at, uint8_t(byte[0] ^ 1));
+            if (retained()) throw std::runtime_error("changed stream dispatch retained");
+            engine->write(at, byte);
+            if (!retained()) throw std::runtime_error("restored stream dispatch rejected");
+        }
+    }
     SurfaceSyncCursor cursor;
     StaticDispatch saved{};
     auto matches = [&](uint64_t at) { return saved.matches(*engine, dcb, base, at, tail, cursor); };

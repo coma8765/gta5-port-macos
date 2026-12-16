@@ -172,22 +172,76 @@ inline void test_post_clear_tail_copy() {
     put(id, 0x24au);
     put(config_sp + 0x50, uint64_t{0x24a});
     put(dst, uint64_t{0x24a});
-    auto configured = [&](bool draw) {
-        return next.config(*engine, config_sp, dcb, base, cursor, bias, owner,
+    auto configured = [&](const DirectTail& tail, bool draw) {
+        return tail.config(*engine, config_sp, dcb, base, cursor, bias, owner,
                            first, staged, id, dst, true, draw);
     };
-    if (configured(false) || configured(true)) throw std::runtime_error("clone frame reused for config");
+    if (configured(next, false) || configured(next, true)) throw std::runtime_error("clone frame reused for config");
     put(writer + 0xa0, bias + 0x1c887);
-    if (!configured(false) || configured(true)) throw std::runtime_error("static config return crossed");
+    if (!configured(next, false) || configured(next, true)) throw std::runtime_error("static config return crossed");
     put(writer + 0xa0, bias + 0x1c895);
-    if (configured(false) || !configured(true)) throw std::runtime_error("static draw return crossed");
+    if (configured(next, false) || !configured(next, true)) throw std::runtime_error("static draw return crossed");
     for (auto address : {new_slot, new_slot + 31, first.source, dst, id, writer + 0xcc, dcb + 24}) {
         std::array<uint8_t, 1> byte{};
         engine->read(address, byte);
         put(address, uint8_t(byte[0] ^ 1));
-        if (configured(true)) throw std::runtime_error("changed static successor accepted for draw");
+        if (configured(next, true)) throw std::runtime_error("changed static successor accepted for draw");
         engine->write(address, byte);
     }
+
+    // The input pass keeps the published CX prefix and skips the intervening allocation.
+    const NestedSurface input_target{writer - 0x40, bias + 0x261d85, bias + 0x262c3a, bias + 0x2d7635c, owner};
+    const DirectTail inputs{writer, &input_target, 0x16};
+    constexpr auto input_slot = new_slot - 128 - 512;
+    if (base + inputs.register_page() != new_page || base + inputs.register_table() != new_page + 35 * 8 ||
+        base + inputs.source_slot() != new_slot || base + inputs.destination_slot() != input_slot)
+        throw std::runtime_error("wrong input descriptor allocation");
+    put(writer + 0xa0, bias + 0x1c87c);
+    put(writer + 0xcc, 0x16u);
+    put(writer + 0xd0, input_target.target);
+    put(writer + 0xf0, input_target.parent_resume);
+    put(owner + 0x6f0, input_target.target);
+    put(owner + 0xc10, bias + 0x2d77248);
+    args.rsi = new_slot;
+    args.rdi = new_slot - 512;
+    put(dcb + 24, args.rdi);
+    auto input_clone = [&] { return inputs.matches(*engine, args, bias, dcb, base, cursor, owner, staged); };
+    if (input_clone()) throw std::runtime_error("input clone overlaps intervening allocation");
+    args.rdi = input_slot;
+    put(dcb + 24, input_slot);
+    args.rsi = destination;
+    if (input_clone()) throw std::runtime_error("input clone reused identical older source");
+    args.rsi = new_slot;
+    for (auto address : {writer + 0xcc, writer + 0xd0, writer + 0xf0, owner + 0x6f0, owner + 0xc10,
+                         dcb + 16, dcb + 24, new_slot, new_slot + 31}) {
+        std::array<uint8_t, 1> byte{};
+        engine->read(address, byte);
+        put(address, uint8_t(byte[0] ^ 1));
+        if (input_clone()) throw std::runtime_error("changed input clone accepted");
+        engine->write(address, byte);
+    }
+    std::array<uint8_t, 128> gap{}, after{};
+    gap.fill(0xa7);
+    engine->write(input_slot + 512, gap);
+    put(input_slot + 511, uint8_t{0xff});
+    put(input_slot - 1, uint8_t{0x83});
+    if (!input_clone() || services::guest_memcpy(engine->memory(), args.rdi, args.rsi, args.rdx) != input_slot)
+        throw std::runtime_error("input descriptor clone rejected");
+    engine->read(input_slot - 1, canary);
+    engine->read(input_slot + 512, after);
+    engine->read(new_page, checked);
+    if (canary.front() != 0x83 || after != gap || checked != registers)
+        throw std::runtime_error("input clone escaped its allocation");
+    for (auto address : {new_slot, input_slot}) {
+        engine->read(address, actual);
+        if (actual != block) throw std::runtime_error("wrong input clone bytes");
+    }
+    put(writer + 0xa0, bias + 0x1c887);
+    if (!configured(inputs, false) || configured(inputs, true)) throw std::runtime_error("input config return crossed");
+    put(writer + 0xa0, bias + 0x1c895);
+    if (configured(inputs, false) || !configured(inputs, true)) throw std::runtime_error("input draw return crossed");
+    put(input_slot + 31, uint8_t(block[31] ^ 1));
+    if (configured(inputs, true)) throw std::runtime_error("input draw ignored modified clone");
 }
 
 inline void test_direct_tail_copy() {
@@ -534,5 +588,41 @@ inline void test_tail_copy() {
     for (auto address : {copy.rdi, copy.rsi}) {
         engine->read(address, after);
         if (after != block) throw std::runtime_error("wrong streamed tail contents");
+    }
+
+    // Identical bytes in an earlier descriptor cannot authorize the restored caller.
+    constexpr auto input_tail = top - 0x8880;
+    auto restored = [&] {
+        return runtime::valid_tail_copy(*engine, copy, bias, dcb, base, base + 1024, streamed, true, input_tail);
+    };
+    put(frame + 0xd0, bias + 0x262c72);
+    if (restored() || following() ||
+        runtime::valid_tail_copy(*engine, copy, bias, dcb, base, base + 1024, streamed, true, copy.rsi))
+        throw std::runtime_error("stale streamed allocation accepted for restored clone");
+    copy.rsi = input_tail;
+    copy.rdi = input_tail - 512;
+    put(dcb + 24, copy.rdi);
+    engine->write(input_tail, block);
+    if (!restored() || following() ||
+        runtime::valid_tail_copy(*engine, copy, bias, dcb, base, base + 1024, streamed, false, input_tail))
+        throw std::runtime_error("wrong restored tail route");
+    for (auto address : {input_tail, input_tail + 31, frame + 0xd0, dcb + 16, dcb + 24}) {
+        std::array<uint8_t, 1> before{};
+        engine->read(address, before);
+        engine->write(address, std::array{uint8_t(before[0] ^ 1)});
+        if (restored()) throw std::runtime_error("changed restored tail accepted");
+        engine->write(address, before);
+    }
+    for (auto address : {copy.rdi - 8, input_tail + 512}) put(address, 0xa537);
+    if (!restored() || services::guest_memcpy(engine->memory(), copy.rdi, copy.rsi, copy.rdx) != copy.rdi)
+        throw std::runtime_error("restored descriptor clone failed");
+    for (auto address : {copy.rdi, copy.rsi}) {
+        engine->read(address, after);
+        if (after != block) throw std::runtime_error("wrong restored tail contents");
+    }
+    for (auto address : {copy.rdi - 8, input_tail + 512}) {
+        std::array<uint8_t, 8> guard{};
+        engine->read(address, guard);
+        if (std::bit_cast<uint64_t>(guard) != 0xa537) throw std::runtime_error("restored clone escaped allocation");
     }
 }

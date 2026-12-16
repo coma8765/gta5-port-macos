@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/native_startup.hpp"
+#include "runtime/agc_compute_guard.hpp"
 #include <cstring>
 
 namespace ps5::runtime {
@@ -22,6 +23,32 @@ struct RegisterSnapshot {
             return engine.memory().read(at, live) == cpu::CopyResult::ok && live == bytes;
         };
         return source && source == address && same(source) && (!destination || same(destination));
+    }
+};
+
+// Between payload lookup and the UC restart the guest fills the direct
+// packet and allocates a block from the opposite end of the same DCB.
+struct PixelAllocation {
+    RegisterSnapshot<128> packet{}, block{};
+
+    bool pin(cpu::Engine& engine, uint64_t dcb, uint64_t base, uint64_t start,
+             uint64_t end, uint64_t prior_tail) {
+        constexpr uint64_t size = 4 * 1024 * 1024;
+        if (packet.source || start < base || start > end || end - start != packet.bytes.size() ||
+            prior_tail < end || prior_tail - end < block.bytes.size() + 20 ||
+            base > UINT64_MAX - size || prior_tail > base + size - 3 * 4096) return false;
+        const auto tail = prior_tail - block.bytes.size();
+        PixelAllocation next;
+        if (!valid_command_buffer(engine, dcb, base, end, false, tail) ||
+            !next.packet.pin(engine, start) || !next.block.pin(engine, tail)) return false;
+        const auto words = std::bit_cast<std::array<uint64_t, 16>>(next.packet.bytes);
+        if (words.front() != (12ull << 32 | 0xc01e7600u) || words.back() != tail) return false;
+        *this = next;
+        return true;
+    }
+
+    bool retained(cpu::Engine& engine) const {
+        return packet.matches(engine, packet.source) && block.matches(engine, block.source);
     }
 };
 

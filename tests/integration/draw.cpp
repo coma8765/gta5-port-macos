@@ -287,6 +287,40 @@ static void check_submit_dcb() {
           result.submission->resources.empty() && result.submission->queue_id == 1 &&
           result.reason == "unsupported_operation" && result.exit.state.rip == trap + 1,
           "wrong command-only DCB capture");
+
+    // Reuse the result with both DCBs still readable. Only the new packet
+    // may be observed, before the decoder reports its unsupported operation.
+    descriptor(buffer, 2);
+    engine->write(buffer, std::array<uint8_t, 8>{0, 0xff, 0, 0xc0, 2, 0, 0, 0});
+    runtime::Limits limits;
+    unsigned observed{};
+    bool selected{};
+    limits.observe_submission = [&](const auto& capture, auto) {
+        ++observed;
+        selected = result.submission && &capture == &*result.submission && !result.graphics_error &&
+                   capture.commands.address == buffer &&
+                   capture.commands.words == std::vector<gpu::Word>{0xc000ff00, 2};
+    };
+    runtime::run_prepared(*engine, startup, result, limits, std::chrono::steady_clock::now() + 5s);
+    check(observed == 1 && selected && result.reason == "unsupported_operation" &&
+          result.graphics_error && result.graphics_error->word_address == buffer,
+          "wrong DCB or stale error during observation");
+
+    startup.entry.rdi = stack + 4088;
+    runtime::run_prepared(*engine, startup, result, limits, std::chrono::steady_clock::now() + 5s);
+    check(observed == 1 && !result.submission_for_file() && result.reason == "invalid_dcb_descriptor" &&
+          result.graphics_error && result.graphics_error->address == stack + 4088 &&
+          result.graphics_error->bytes == 16 && result.graphics_error->queue_id == 1 &&
+          result.graphics_error->draw_index == 0 && result.graphics_error->submit_pc == trap,
+          "rejected DCB retained a capture or lost descriptor diagnostics");
+
+    // The previous caller cannot qualify a new trap with an unreadable stack.
+    startup.entry.rdi = packet;
+    startup.entry.rsp = stack + 4096;
+    runtime::run_prepared(*engine, startup, result, limits, std::chrono::steady_clock::now() + 5s);
+    check(observed == 1 && !result.return_pc && !result.caller_word && !result.submission &&
+          !result.graphics_error && result.reason == "service_boundary",
+          "unreadable caller reused a previous submit continuation");
 }
 
 static void check_boundary(const std::filesystem::path& directory) {

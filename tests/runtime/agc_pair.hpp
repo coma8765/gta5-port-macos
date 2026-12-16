@@ -276,11 +276,14 @@ inline void test_static_config_owner() {
     auto valid = [&] { return profile.config_owner(frame, surface, caller, dcb, word); };
     if (!valid() || profile.clear_config_owner(frame, surface, caller, dcb, word))
         throw std::runtime_error("wrong static UC route");
-    for (auto& [at, value] : saved) {
-        ++value;
-        if (valid()) throw std::runtime_error("changed static UC frame accepted");
-        --value;
-    }
+    auto check_frame = [&] {
+        for (auto& [at, value] : saved) {
+            ++value;
+            if (valid()) throw std::runtime_error("changed UC restart frame accepted");
+            --value;
+        }
+    };
+    check_frame();
     saved[sp + 0x120] = surface.parent_resume = bias + 0x262ac2;
     if (valid()) throw std::runtime_error("stale static UC parent accepted");
     saved[sp + 0x120] = surface.parent_resume = bias + 0x262b4e;
@@ -289,6 +292,30 @@ inline void test_static_config_owner() {
     saved[owner + 0xd30] = saved[sp + 0xa0] = profile.state = bias + 0x2d77320;
     if (!valid() || profile.config_owner(frame, surface, caller, UINT64_MAX, word))
         throw std::runtime_error("invalid static UC image bounds");
+
+    // The input pass reuses the UC wrapper with a different target and state.
+    constexpr auto input_target = owner + 0x6f0;
+    saved.erase(owner + 0xd30);
+    saved.erase(owner + 0x6d8);
+    profile = {sp, bias + 0x261d95, bias + 0x2d77248, 0x16, 0xc10};
+    saved[sp + 0xd4] = profile.selector;
+    saved[sp + 0xa0] = saved[owner + 0xc10] = profile.state;
+    saved[sp + 0x120] = surface.parent_resume = bias + 0x262c3a;
+    saved[sp + 0x100] = saved[input_target] = surface.target = bias + 0x2d7635c;
+    if (!valid() || profile.clear_config_owner(frame, surface, caller, dcb, word))
+        throw std::runtime_error("wrong input UC route");
+    check_frame();
+    profile.selector_slot = 0xd30;
+    if (valid()) throw std::runtime_error("stale input UC selector slot accepted");
+    profile.selector_slot = 0xc10;
+    saved[sp + 0x120] = surface.parent_resume = bias + 0x262b4e;
+    if (valid()) throw std::runtime_error("static UC parent accepted for inputs");
+    saved[sp + 0x120] = surface.parent_resume = bias + 0x262c3a;
+    saved[sp + 0x100] = saved[input_target] = surface.target = bias + 0x2d76134;
+    if (valid()) throw std::runtime_error("static UC target accepted for inputs");
+    saved[sp + 0x100] = saved[input_target] = surface.target = bias + 0x2d7635c;
+    saved[sp + 0xa0] = saved[owner + 0xc10] = profile.state = bias + 0x2d77320;
+    if (valid()) throw std::runtime_error("static UC state accepted for inputs");
 }
 
 inline void test_post_clear_context() {

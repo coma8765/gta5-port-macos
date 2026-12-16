@@ -42,6 +42,18 @@ struct PreparedStartup;
 struct DrawInputRecording;
 struct AtexitSite;
 
+// Borrowed only while the guest is paused at the submission boundary.
+struct PausedRegisterCapture {
+    cpu::Engine& engine;
+    uint64_t command_buffer, command_base;
+    const PublishedDraws& published_draws;
+    const AgcVertices& vertex_capture;
+    const services::Shader& shaders;
+    const services::DirectMemory& direct_memory;
+
+    void append(gpu::SubmissionCapture&, DrawInputRecording*) const;
+};
+
 struct Trap {
     uint64_t pc, resume_pc;
 };
@@ -119,6 +131,7 @@ class Session {
     // Only a DCB that returned from the checked queue reset is eligible.
     uint64_t command_buffer{}, command_base{};
     AgcVertices vertex_capture;
+    PublishedDraws published_draws;
     services::Counter counter;
     services::SystemStatus system_status;
     services::ThreadPad thread_pad;

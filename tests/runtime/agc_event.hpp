@@ -22,6 +22,26 @@ inline void test_sync_event_owner(uint64_t expected, uint64_t foreign, bool targ
     engine->write(buffer, sentinel);
     live_profile::SyncSites sites(bias, dcb, [](auto, auto address, auto) { return address; });
     std::vector<PlatformCall> calls;
+    const auto sample = stream_sequence(StreamStep::sample);
+    const auto acquire = stream_sequence(StreamStep::acquire);
+    if (!sample.surface || sample.next != StreamStep::surface || !acquire.surface ||
+        acquire.next != StreamStep::inactive || stream_sequence(StreamStep::viewport))
+        throw std::runtime_error("wrong stream sync progression");
+    sites.append(calls, 0x100000 - 0x608, 0x100000 - 0x550, 0x1a2f0, 0x1a371, true, 0x2616ed);
+    PixelSyncOrder stream;
+    for (const auto& call : calls) {
+        if (stream.accepts_profile(call, 0x1a371, true) || !stream.accepts_profile(call, sample.profile, sample.surface))
+            throw std::runtime_error("crossed nested sampler sequence");
+        stream.returned(call);
+    }
+    calls.clear();
+    sites.append(calls, 0x100000 - 0x588, 0x100000 - 0x4f0, 0x1c945, 0x26170e, true);
+    for (const auto& call : calls) {
+        if (stream.accepts_profile(call, 0x35fa, true) || !stream.accepts_profile(call, acquire.profile, true))
+            throw std::runtime_error("shared event frame accepted a sampler instead of a surface");
+        stream.returned(call);
+    }
+    calls.clear();
     sites.append_sampler(calls, 0x100000);
     sites.append_surfaces(calls, 0x100000, NestedSurface{0x100000 - 0x5c8, bias + 0x261d85});
     PixelSyncOrder order;
