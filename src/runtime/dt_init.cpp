@@ -3046,6 +3046,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::uc_add: {
             if (!agc.initialized() || stack_word(engine, call.rsp + 64) != call.length)
                 throw std::runtime_error("invalid_register_caller");
+            UcOwner uc_owner{};
             const bool context_pair = !frame_step && !rebind_step && !prim_step && call.output == 1 &&
                                       (call.service == Service::cx_copy || call.service == Service::cx_add);
             const bool restart_config = !frame_step && call.service == Service::uc_indirect;
@@ -3195,6 +3196,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (call.output != 1 || !topology_owner(sp, group) ||
                         !valid_uc_pair(engine, main.uc_template, command_buffer + 0x41c, call.source, dst, add))
                         throw std::runtime_error("invalid_topology_pair");
+                    uc_owner.operation = group == &main.nested_topology ? UcOperation::nested_topology :
+                        group == &main.target_topology ? UcOperation::target_topology :
+                        group == &main.direct_topology ? UcOperation::direct_topology : UcOperation::topology;
                 } else if (config_pair && direct_tail.outer && stream_cursor) {
                     if (surface_pass || !installed_stream || !streamed_vertices ||
                         call.output != 1 || call.source != sp + 0x50 ||
@@ -3202,6 +3206,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                             command_buffer, command_base, stream_cursor, main.topology_bias,
                                             main.nested_surface.storage, *streamed_vertices, direct_tail))
                         throw std::runtime_error("invalid_outer_config");
+                    uc_owner.operation = UcOperation::outer_vertices;
                 } else if (config_pair && main.vertex_copy && !direct_config_ready(
                                sp, main.vertex_copy->rsp, direct_tail.writer, stream_cursor)) {
                     throw std::runtime_error("missing_direct_upload");
@@ -3211,6 +3216,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                             stream_cursor, main.topology_bias, main.nested_surface.storage, *main.vertex_copy,
                             *staged_vertices, main.vertex_config_template, dst, add))
                         throw std::runtime_error("invalid_direct_config");
+                    uc_owner.operation = UcOperation::direct_vertices;
                 } else if (config_pair && main.stream_views && sp + 64 == main.stream_views->rsp) {
                     if (!streamed_vertices || !installed_stream || surface_pass || call.output != 1 || call.source != sp + 0x50 ||
                         !valid_stream_config(engine, sp, main.vertex_config_template, dst, add, *installed_stream,
@@ -3218,11 +3224,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                              main.nested_surface.storage, *streamed_vertices, false, following_primitive,
                                              restored_primitive ? input_sync.tail : 0))
                         throw std::runtime_error("invalid_stream_configuration");
+                    uc_owner.operation = UcOperation::stream_vertices;
                 } else if (config_pair && main.vertex_copy && sp + 64 == main.vertex_copy->rsp) {
                     if (!staged_vertices || surface_pass || call.output != 1 || call.source != sp + 0x50 ||
                         !valid_vertex_config(engine, sp, main.vertex_config_template, dst, add, *main.vertex_copy,
                                              main.nested_surface, command_buffer, command_base, *staged_vertices))
                         throw std::runtime_error("invalid_vertex_configuration");
+                    uc_owner.operation = UcOperation::vertices;
                 } else if (config_pair) {
                     if (nested_target == &main.post_clear_surface && !main.nested_prim.empty() &&
                         sp == main.nested_prim.front().rsp) {
@@ -3254,6 +3262,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         !valid_uc_pair(engine, main.uc_template, state + 16, call.source, dst, add,
                                        line_list()))
                         throw std::runtime_error("invalid_config_pair");
+                    uc_owner.operation = !main.nested_prim.empty() && sp == main.nested_prim.front().rsp
+                        ? UcOperation::nested_state : UcOperation::state;
                 } else if (call.output == 1) {
                     const auto pair = std::ranges::find(main.context_pairs, call.length, &MainCall::ContextPair::wrapper);
                     if (pair == main.context_pairs.end() || stack_word(engine, sp + 0x68) != sp + 0xb8 ||
@@ -3353,6 +3363,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_viewport_caller");
             }
             const bool cx = call.service <= Service::cx_add, uc = call.service >= Service::uc_indirect;
+            if (uc && !frame_step && (call.service == Service::uc_copy || call.service == Service::uc_add)) {
+                if (uc_owner.operation == UcOperation::none) throw std::runtime_error("invalid_uc_pair_copy");
+                uc_owner.context = surface_pass ? &surface_pass->context : nullptr;
+                uc_owner.target = nested_target;
+                uc_owner.command_buffer = command_buffer;
+            }
             auto& active_list = cx ? context : uc ? config : shader_list;
             auto& saved_list = cx ? published_context : uc ? published_draws.config : published_draws.shader;
             auto& [packet, table, count, pending, capacity, drawn] = active_list;
@@ -3381,6 +3397,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     capacity = 512;
                     drawn = false;
                     packet = (cx ? agc_cx_indirect : uc ? agc_uc_indirect : agc_sh_indirect)(engine, args);
+                    if (uc) uc_pair = {};
                     return packet;
                 })) return event;
             } else if (call.service == Service::cx_address || call.service == Service::sh_address ||
@@ -3422,7 +3439,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (saved_list.list.packet == packet && !saved_list.copied(engine, active_list))
                         throw std::runtime_error("changed_register_copy");
                     if (context_pair) cx_pair.copied(args.rsp, call.length, source, stack_word(engine, source));
-                    if (uc && !frame_step) uc_pair.copied(args.rsp, source, stack_word(engine, source));
+                    if (uc && !frame_step) uc_pair.copied(args.rsp, source, stack_word(engine, source), uc_owner, active_list);
                     return result;
                 })) return event;
             } else if (!run(cx ? cx_add_binding : uc ? uc_add_binding : sh_add_binding, [&](const auto& args) {
@@ -3435,7 +3452,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto status = context_pair
                     ? cx_pair.add(engine, args, call.length, call.source, stack_word(engine, call.source))
                     : uc && !frame_step
-                    ? uc_pair.add(engine, args, call.source, stack_word(engine, call.source))
+                    ? uc_pair.add(engine, args, call.source, stack_word(engine, call.source), uc_owner, active_list)
                     : (cx ? agc_cx_add : uc ? agc_uc_add : agc_sh_add)(engine, args);
                 count += pending;
                 if (restarted_target.published && context_pair) {
@@ -3468,6 +3485,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             vertex_capture = {};
             published_draws = {};
+            uc_pair = {};
             stream_history = {};
             command_buffer = call.output;
             command_base = event.exit.state.rax;

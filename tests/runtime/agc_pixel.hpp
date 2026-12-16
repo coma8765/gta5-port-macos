@@ -137,12 +137,14 @@ inline void test_agc_pixel() {
         require_context_caller(true, *site, uc, add, update, main, published, word);
         if (!add) {
             services::guest_memcpy(engine->memory(), slot, site->source, 8);
-            pending.copied(site->rsp, site->source, word(site->source));
             uc.pending = 1;
+            pending.copied(site->rsp, site->source, word(site->source),
+                           {.operation = UcOperation::state, .command_buffer = bias}, uc);
             if (!published.config.copied(*engine, uc)) throw std::runtime_error("UC copy failed");
         } else {
             if (pending.add(*engine, {.rsp = site->rsp, .rdi = uc.packet, .rsi = site->output},
-                            site->source, word(site->source))) throw std::runtime_error("UC add failed");
+                            site->source, word(site->source),
+                            {.operation = UcOperation::state, .command_buffer = bias}, uc)) throw std::runtime_error("UC add failed");
             uc.pending = 0;
             ++uc.count;
             if (!published.config.extend(*engine, uc)) throw std::runtime_error("UC publication failed");

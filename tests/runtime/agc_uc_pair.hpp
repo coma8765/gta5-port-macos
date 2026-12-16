@@ -73,9 +73,11 @@ inline void test_agc_uc_pair() {
         engine->write(packet, std::bit_cast<std::array<uint8_t, sizeof(initial)>>(initial));
         runtime::PendingUcPair pending;
         services::guest_memcpy(engine->memory(), table, first, 8);
-        pending.copied(first - 0x170, first, word(first));
+        runtime::RegisterList active{packet, table, 0, 1, 4};
+        const runtime::UcOwner owner{.operation = runtime::UcOperation::state, .command_buffer = layout};
+        pending.copied(first - 0x170, first, word(first), owner, active);
         auto add = [&](uint64_t site, uint64_t address) {
-            return pending.add(*engine, {.rsp = site - 0x170, .rdi = packet, .rsi = 1}, address, word(address));
+            return pending.add(*engine, {.rsp = site - 0x170, .rdi = packet, .rsi = 1}, address, word(address), owner, active);
         };
         auto reject = [&](uint64_t site, uint64_t address, uint64_t count) {
             try {
@@ -98,6 +100,57 @@ inline void test_agc_uc_pair() {
         if (add(first, first)) throw std::runtime_error("matched UC add failed");
         runtime::indirect::verify_list(*engine, packet, runtime::indirect::uc, table, 1);
         reject(first, first, 1);
+    }
+
+    // Identical stack, source and bytes cannot transfer operation ownership.
+    {
+        using namespace runtime;
+        PostDrawContext first{}, second{};
+        NestedSurface target{}, replaced_target{};
+        const UcOwner owner{UcOperation::state, &first, &target, layout};
+        const UcOwner topology{UcOperation::topology, &first, &target, layout};
+        RegisterList active{packet, table, 0, 1, 4};
+        const indirect::Packet initial{indirect::uc, uint32_t(table), 0, 0x80000000u, 0};
+        engine->write(packet, std::bit_cast<std::array<uint8_t, sizeof(initial)>>(initial));
+        store(source, 0x123, 4);
+        services::guest_memcpy(engine->memory(), table, source, 8);
+        PendingUcPair pending;
+        pending.copied(source - 0x170, source, word(source), owner, active);
+        auto add = [&](UcOwner role, const RegisterList& list) {
+            return pending.add(*engine, {.rsp = source - 0x170, .rdi = list.packet, .rsi = 1},
+                               source, word(source), role, list);
+        };
+        auto reject = [&](UcOwner role, const RegisterList& list) {
+            try {
+                add(role, list);
+                throw std::runtime_error("crossed UC operation accepted");
+            } catch (const std::runtime_error& error) {
+                if (std::string_view(error.what()) != "invalid_uc_pair_add") throw;
+            }
+            indirect::verify_list(*engine, packet, indirect::uc, table, 0);
+        };
+        reject(topology, active);
+        reject({UcOperation::state, &second, &target, layout}, active);
+        reject({UcOperation::state, &first, &replaced_target, layout}, active);
+        reject({UcOperation::state, &first, &target, layout + 8}, active);
+        for (auto field : {&RegisterList::packet, &RegisterList::table, &RegisterList::count,
+                           &RegisterList::capacity, &RegisterList::pending}) {
+            auto replaced = active;
+            ++(replaced.*field);
+            reject(owner, replaced);
+        }
+        auto drawn = active;
+        drawn.drawn = true;
+        reject(owner, drawn);
+        if (add(owner, active)) throw std::runtime_error("matching UC owner rejected");
+        indirect::verify_list(*engine, packet, indirect::uc, table, 1);
+        engine->write(packet, std::bit_cast<std::array<uint8_t, sizeof(initial)>>(initial));
+        pending.copied(source - 0x170, source, word(source), owner, active);
+        pending = {}; // Queue/list reset cannot retain permission to publish.
+        reject(owner, active);
+        pending.copied(source - 0x170, source, word(source), topology, active);
+        if (add(topology, active)) throw std::runtime_error("fresh UC operation after reset rejected");
+        indirect::verify_list(*engine, packet, indirect::uc, table, 1);
     }
 
     // The wrapped state helper appends to the two published UC entries.
@@ -131,11 +184,12 @@ inline void test_agc_uc_pair() {
     }
     PendingUcPair pending;
     services::guest_memcpy(engine->memory(), table + 16, source, 8);
-    pending.copied(sp, source, word(source));
     active.pending = 1;
+    const UcOwner owner_role{.operation = UcOperation::state, .command_buffer = layout};
+    pending.copied(sp, source, word(source), owner_role, active);
     if (!saved.copied(*engine, active) || accepts(0) || !accepts(1) || published.ready(*engine, table))
         throw std::runtime_error("wrong pending stream UC pair");
-    if (pending.add(*engine, {.rsp = sp, .rdi = packet, .rsi = 1}, source, word(source)))
+    if (pending.add(*engine, {.rsp = sp, .rdi = packet, .rsi = 1}, source, word(source), owner_role, active))
         throw std::runtime_error("stream UC add failed");
     active.pending = 0;
     ++active.count;
