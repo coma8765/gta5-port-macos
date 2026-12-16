@@ -125,6 +125,8 @@ struct MainCall {
     std::optional<PlatformCall> stream_upload{}, vertex_copy{}, primitive_copy{}, tail_copy{}, stream_views{};
     std::vector<PlatformCall> rebind_calls{}, stream_rebind{}, prim_update{}, topology_update{}, stream_prim{}, nested_prim{}, nested_topology{};
     std::vector<PlatformCall> target_topology{}, direct_topology{};
+    std::vector<PlatformCall> stream_topology{};
+    std::vector<PlatformCall> stream_topology_prim{};
     uint64_t topology_bias{};
     uint64_t viewport_template{}, uc_template{}, surface_template{};
     struct ContextPair { uint64_t id, wrapper, caller; bool byte; };

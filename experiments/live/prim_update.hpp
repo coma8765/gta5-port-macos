@@ -44,4 +44,14 @@ inline void append_prim_update(std::vector<PlatformCall>& calls, uint64_t bias, 
     calls.push_back({Service::cx_add, user_trap + 162, bias + 0x32382, sp, 1, sp + 0x168, callers.resume, bias + 0x27d00});
     calls.back().callers = callers;
 }
+
+// This pair belongs only to the immediate successor of the wrapped restore.
+// Its stack key overlaps nested state, so never add it to update_calls.
+inline void stream_topology_sites(MainCall& main, uint64_t bias) {
+    const auto sp = main.stream_restore.context.sp;
+    if (sp < 0x120 || !main.stream_topology.empty()) throw std::runtime_error("invalid_stream_topology_sites");
+    auto& topology = main.stream_topology_prim;
+    append_prim_update(topology, bias, sp - 0x120, PrimitiveCaller::topology);
+    append_uc_update(main.stream_topology, bias, topology.front().rsp, topology.front().callers->parent_resume);
+}
 }
