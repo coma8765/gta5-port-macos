@@ -6,6 +6,7 @@
 #include "runtime/agc_topology.hpp"
 #include "runtime/agc_rebind.hpp"
 #include "runtime/agc_update_guards.hpp"
+#include "runtime/agc_surface_append.hpp"
 
 namespace ps5::runtime {
 // Each verified return can arm one successor. The UC pair and following
@@ -15,7 +16,8 @@ struct StreamTopology {
     uint64_t dcb, base;
     PixelCursor cursor;
     RegisterList cx, sh, uc;
-    enum class Phase { copy, add, primitive, context, config_copy, config_add, restore_primitive, rebind, pixel_writer, pixel_payload } phase{};
+    enum class Phase { copy, add, primitive, context, config_copy, config_add, restore_primitive,
+                       rebind, pixel_writer, pixel_payload, color_copy, color_add } phase{};
     uint64_t published_wrapper{}, completed_dispatch{};
     struct ContextInput {
         uint64_t owner, parent, data, compute_state{};
@@ -26,6 +28,7 @@ struct StreamTopology {
     static constexpr uint32_t pixel_words = PublishedDraws::pixel_words;
     static constexpr size_t pixel_bytes = PublishedDraws::pixel_bytes;
     std::optional<RegisterSnapshot<pixel_bytes>> pixel{};
+    uint64_t color_generation{};
 
     // The lookup publishes a pointer. Only the guest can fill the payload.
     bool payload_returned(PixelCursor live, uint64_t packet) {
@@ -52,6 +55,36 @@ struct StreamTopology {
     }
 
     bool writing_pixel() const { return phase == Phase::pixel_writer || phase == Phase::pixel_payload; }
+    bool color_append() const { return phase == Phase::color_copy || phase == Phase::color_add; }
+
+    // Only the final checked topology CX add can hand off the retained lists.
+    bool begin_color_append(const MainCall& main, const std::vector<PlatformCall>& group,
+                            size_t index, uint64_t generation) {
+        if (phase != Phase::primitive || !pixel || !pixel->source || !compute_input || !completed_dispatch ||
+            &group != &main.stream_topology_prim || group.size() != 4 ||
+            index != 3 || group[index].service != Service::cx_add || !generation)
+            return false;
+        ++cx.count;
+        ++uc.count;
+        color_generation = generation;
+        phase = Phase::color_copy;
+        return true;
+    }
+
+    bool registered_color_call(const MainCall& main, const PlatformCall& call) const {
+        if (!color_append() || call.service != (phase == Phase::color_add ? Service::cx_add : Service::cx_copy) ||
+            !call.callers || call.output != SurfaceAppend::pairs || main.nested_surface.sp < 32 ||
+            call.rsp != main.nested_surface.sp - 32 || call.rsp > UINT64_MAX - 72 ||
+            call.source != call.rsp + 72) return false;
+        return std::ranges::count_if(main.update_calls, [&](const PlatformCall& site) {
+            return site.service == call.service && site.rsp == call.rsp &&
+                   site.return_pc == call.return_pc && site.trap_pc == call.trap_pc &&
+                   site.source == call.source && site.output == call.output && site.length == call.length &&
+                   site.callers && site.callers->rbp == call.callers->rbp &&
+                   site.callers->parent == call.callers->parent && site.callers->resume == call.callers->resume &&
+                   site.callers->parent_resume == call.callers->parent_resume;
+        }) == 1;
+    }
 
     bool continuing() const {
         return phase == Phase::config_copy || phase == Phase::config_add || phase == Phase::restore_primitive;
@@ -259,10 +292,12 @@ struct StreamTopology {
             (lookup ? !live.owns_payload(engine, dcb, base, cursor.end, pixel_words) :
                       live.end != cursor.end || !valid_command_buffer(engine, dcb, base, cursor.end, false, cursor.table)))
             return reject("invalid_stream_context_buffer");
-        if (!same(cx, context, published.context.list, binding ? cx.pending : (primitive || pair || restoring) && op.service == Service::cx_add) ||
+        const auto pending_cx = binding ? cx.pending : phase == Phase::color_add ? SurfaceAppend::pairs :
+                                uint64_t((primitive || pair || restoring) && op.service == Service::cx_add);
+        if (!same(cx, context, published.context.list, pending_cx) ||
             !same(sh, shader, published.shader.list, binding ? sh.pending : 0) ||
             !same(expected_uc, config, published.config.list, phase == Phase::add || phase == Phase::config_add) ||
-            (!pair && !binding && !writing_pixel() && uc.count >= uc.capacity) ||
+            (!pair && !binding && !writing_pixel() && !color_append() && uc.count >= uc.capacity) ||
             uc.capacity > published.config.bytes.size() / sizeof(UcPair) ||
             uc.table > UINT64_MAX - uc.capacity * sizeof(UcPair) || !published.lists_retained(engine))
             return reject("invalid_stream_context_lists");
@@ -292,6 +327,9 @@ struct StreamTopology {
             published.completed_cycles.back().packet != completed_dispatch ||
             dispatch_end < completed_dispatch || dispatch_end - completed_dispatch != sizeof(DispatchRestart::Packet)))
             return reject("invalid_stream_context_dispatch");
+        // The registered builder supplies CX bytes. The target encoded by
+        // those bytes will be resolved by graphics consumption.
+        if (color_append()) return committed_pixel && registered_color_call(main, op);
         if (writing_pixel()) {
             if (!compute_input || post.sp < 64 || !restore_owner(main, word))
                 return reject("invalid_stream_pixel_owner");

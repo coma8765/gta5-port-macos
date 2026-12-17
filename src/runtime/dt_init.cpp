@@ -653,6 +653,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         uc_pair.begin(cancel);
         auto successor = std::exchange(stream_successor, std::nullopt);
         const bool continuing_restore = successor && successor->continuing();
+        const bool post_pixel_color = successor && successor->color_append();
         auto cycle_compute = cycle_sync.take_compute();
         bool cycle_site = false, compute_site = false;
         bool topology_step = false;
@@ -665,6 +666,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         bool decoded_step = false, texture = false, shader_step = false, launch_step = false, sampler_step = false, sample_step = false;
         if (site == main.calls.end()) {
             if (!main.continuation) break;
+            if (post_pixel_color && (joining || active_fs != caller.fs || !update_active ||
+                                     joined_workers != parked.size() || lookup != main.launch_calls.end() ||
+                                     successor->color_generation != queue_generation || cancel.stop_requested()))
+                return event;
             const auto* decoder = joining && main.decoder ? &main.decoder->at(stream.index()) : nullptr;
             if (stopped(main.return_pc, decoder ? decoder->entry : 0)) {
                 if (joining) {
@@ -728,11 +733,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 event.exit.state.rsp >= regs.rsp) return event;
             const auto& binding = *startup.targets.at(event.exit.trap_pc);
             const auto ret = stack_word(engine, event.exit.state.rsp);
-            shader_step = !joining && !upload.active() && shader_upload.accepts(main.shader_upload, event.exit, ret);
-            texture = !joining && !shader_step && main.texture && (upload.active() || ret == main.texture->allocate.return_pc);
+            shader_step = !post_pixel_color && !joining && !upload.active() && shader_upload.accepts(main.shader_upload, event.exit, ret);
+            texture = !post_pixel_color && !joining && !shader_step && main.texture && (upload.active() || ret == main.texture->allocate.return_pc);
             if (joining && (event.thread != joined_worker->thread || active_fs != joined_worker->state.fs))
                 throw std::runtime_error("invalid_join_worker");
-            if (!texture && !shader_step && sample != main.sample_upload.end() && ret == sample->return_pc) {
+            if (post_pixel_color) {
+                auto word = [&](uint64_t at) { return stack_word(engine, at); };
+                const auto registered = select_update_callback(main, ret, event.exit.state.rsp, word);
+                if (registered == main.update_calls.end() || registered->trap_pc != event.exit.trap_pc ||
+                    !successor->registered_color_call(main, *registered) ||
+                    !registered->callers->matches(event.exit.state, word)) return event;
+                next = *registered;
+            } else if (!texture && !shader_step && sample != main.sample_upload.end() && ret == sample->return_pc) {
                 const auto& r = event.exit.state;
 
                 sample_step = true;
@@ -1400,8 +1412,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         }
         const bool stream_surface_site = (call.service == Service::cx_copy || call.service == Service::cx_add) &&
                                          call.output == 16 && call.rsp + 32 == main.nested_surface.sp;
-        if (stream_surface_site != (stream_step == StreamStep::surface)) return event;
-        if (stream_surface_site &&
+        if (post_pixel_color) {
+            if (!next || !stream_surface_site || cancel.stop_requested() || frame_step || prim_step || rebind_step ||
+                next_pass || pending_context || surface_pass != &main.stream_restore ||
+                stream_step != StreamStep::inactive || pixel_cursor.end != restart_end ||
+                !successor->matches(engine, main, call, nested_target, command_buffer, command_base,
+                                    pixel_cursor, context, shader_list, config, published_draws,
+                                    [&](uint64_t a) { return stack_word(engine, a); })) return event;
+            pixel_bind.select(engine.memory(), shaders, main.stream_rebind.front().source);
+        } else if (stream_surface_site != (stream_step == StreamStep::surface)) return event;
+        if (stream_surface_site && !post_pixel_color &&
             (call.service != (context.pending ? Service::cx_add : Service::cx_copy) || context.count != 55 ||
              (context.pending && context.pending != 16) || !published_context.list.packet ||
              !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end, false, pixel_cursor.table) ||
@@ -3635,6 +3655,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (uc && !frame_step) uc_pair.copied(args.rsp, source, stack_word(engine, source), uc_owner, active_list);
                     return result;
                 })) return event;
+                if (post_pixel_color) {
+                    successor->phase = StreamTopology::Phase::color_add;
+                    stream_successor = *successor;
+                }
                 if (topology_step) {
                     successor->phase = StreamTopology::Phase::add;
                     stream_successor = *successor;
@@ -3861,7 +3885,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if ((++stream_sync_index == main.stream_surface_sync.size()) !=
                     (call.service == Service::acquire && !call.source)) return event;
             }
-            if (stream_surface_site && call.service == Service::cx_add) {
+            if (stream_surface_site && !post_pixel_color && call.service == Service::cx_add) {
                 if (context.pending || context.count != 71 || published_context.list.count != context.count) return event;
                 stream_step = StreamStep::acquire;
             }
@@ -3988,6 +4012,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (prim_index + 1 < prim_group->size()) stream_successor = *successor;
                 else if (!successor->pixel) {
                     successor->primitive_returned();
+                    stream_successor = *successor;
+                } else if (successor->begin_color_append(main, *prim_group, prim_index, queue_generation)) {
                     stream_successor = *successor;
                 }
             }
