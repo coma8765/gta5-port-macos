@@ -36,6 +36,7 @@
 #include "runtime/agc_post_surface_sampler.hpp"
 #include "runtime/agc_post_sampler_copy.hpp"
 #include "runtime/agc_post_sampler_uc_origin.hpp"
+#include "runtime/agc_post_sampler_primitive.hpp"
 #include "runtime/dt_init_checkpoint.hpp"
 #include "runtime/agc_sampler_handoff.hpp"
 #include "runtime/agc_stream_topology.hpp"
@@ -464,6 +465,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::optional<PostPixelSurfaceSync::Completion> post_surface_sampler_done;
     PostSamplerUc post_sampler_uc;
     std::optional<PostSamplerUcPin> post_sampler_uc_origin;
+    std::optional<PostSamplerPrimitive> post_sampler_primitive;
     uint64_t queue_generation{};
     size_t stream_sync_index{};
     SurfaceSyncCursor surface_cursor;
@@ -815,6 +817,20 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 diagnose_sampler(completed_post_pixel_sync);
                 return event;
             }
+            // Once the post-sampler successor is armed, its first return is an
+            // exclusive handoff. Do not let an unrelated callback consume the
+            // pinned producer before the owned group gets its chance.
+            if (post_sampler_primitive && post_sampler_primitive->pending() &&
+                (!post_sampler_primitive->selects(prim_index, event.exit.state, event.exit.trap_pc, ret,
+                    command_buffer, command_base, queue_generation,
+                    [&](uint64_t a) { return stack_word(engine, a); }) ||
+                 (!prim_index && !post_sampler_primitive->origin_matches(event.exit.state,
+                    [&](uint64_t a) { return stack_word(engine, a); })) || cancel.stop_requested() ||
+                 event.thread != main_thread || event.exit.state.fs != active_fs ||
+                 !startup.targets.contains(event.exit.trap_pc) ||
+                 !startup.targets.at(event.exit.trap_pc)->selected ||
+                 startup.targets.at(event.exit.trap_pc)->selected->address != event.exit.trap_pc))
+                return event;
             if (post_sampler_uc_origin && main.post_sampler_uc && main.post_pixel_surface_sync) {
                 const auto& sites = *main.post_sampler_uc;
                 const auto& expected = post_sampler_uc.pending() ? sites.add : sites.copy;
@@ -1178,8 +1194,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     stack_word(engine, r.rsi) != 0x3000000400000010ull) return event;
                 next->source = r.rdi;
             } else if (update_active && main.prim_update.size() == 4 && joined_workers == parked.size() &&
-                       lookup == main.launch_calls.end() && (prim_index || ret == main.prim_update.front().return_pc)) {
-                if (!prim_index) prim_group = StreamTopology::entry(main, event.exit.state.rsp, successor);
+                       lookup == main.launch_calls.end() && (prim_index || ret == main.prim_update.front().return_pc ||
+                       (post_sampler_primitive && post_sampler_primitive->pending() &&
+                        ret == post_sampler_primitive->calls.front().return_pc))) {
+                const bool owned_candidate = !prim_index && post_sampler_primitive &&
+                    post_sampler_primitive->pending() &&
+                    ret == post_sampler_primitive->calls.front().return_pc;
+                if (owned_candidate) {
+                    if (!post_sampler_primitive->selects(prim_index, event.exit.state, event.exit.trap_pc, ret, command_buffer,
+                        command_base, queue_generation, [&](uint64_t a) { return stack_word(engine, a); }))
+                        return event;
+                    prim_group = &post_sampler_primitive->calls;
+                } else if (!prim_index) prim_group = StreamTopology::entry(main, event.exit.state.rsp, successor);
                 if (!prim_group) return event;
                 stream_primitive = prim_group == &main.stream_topology_prim;
                 auto op = (*prim_group)[prim_index];
@@ -1189,6 +1215,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         main.topology_bias + 0x1c826;
                 }
                 const auto sp = prim_group->front().rsp;
+                const bool owned_primitive = post_sampler_primitive &&
+                    prim_group == &post_sampler_primitive->calls;
+                if (owned_primitive && (post_sampler_primitive->index != prim_index ||
+                    post_sampler_primitive->generation != queue_generation ||
+                    cancel.stop_requested() ||
+                    post_sampler_primitive->pin.origin.allocation.descriptor != command_buffer ||
+                    post_sampler_primitive->pin.origin.allocation.base != command_base ||
+                    post_sampler_primitive->pin.origin.allocation.end != pixel_cursor.end ||
+                    post_sampler_primitive->pin.origin.allocation.tail != pixel_cursor.table)) return event;
                 if (ret != op.return_pc || event.exit.state.rsp != op.rsp || !op.callers ||
                     !op.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
                     command_buffer != prim_group->front().output) return event;
@@ -1201,6 +1236,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                             pixel_cursor, context, shader_list, config, published_draws,
                                             [&](uint64_t a) { return stack_word(engine, a); })) return event;
                     if (successor->pixel) pixel_bind.select(engine.memory(), shaders, main.stream_rebind.front().source);
+                } else if (owned_primitive) {
+                    const auto expected_service = std::array{Service::interpolant, Service::prim,
+                        Service::cx_copy, Service::cx_add}[prim_index];
+                    const auto expected_parent = prim_index == 1
+                        ? post_sampler_primitive->pin.intermediary_frame
+                        : post_sampler_primitive->pin.producer_frame;
+                    if (!post_sampler_primitive->service_matches(prim_index, expected_service) ||
+                        op.callers->parent != expected_parent ||
+                        (prim_index >= 2 && op.source != op.rsp + 0x168)) return event;
+                    if (command_buffer != prim_group->front().output ||
+                        !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end, false,
+                                              pixel_cursor.table) ||
+                        context.pending != post_sampler_primitive->expects_context_pending() ||
+                        shader_list.pending || config.pending ||
+                        !published_draws.lists_retained(engine)) return event;
                 } else if (prim_group == topology_group(sp)) {
                     if (!topology_owner(sp, prim_group)) return event;
                 } else if (stack_word(engine, sp + 0x1a8) != sp + 0x1f8 ||
@@ -3464,6 +3514,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     }
                     const auto result = post_sampler_uc.add(engine, args, post_sampler_uc_origin->origin, allocation,
                         config, published_draws.config, cancel);
+                    post_sampler_primitive = PostSamplerPrimitive::rebase(
+                        main.target_topology, *post_sampler_uc_origin, main.post_sampler_uc->profile, args.rsp,
+                        allocation.generation, main.post_pixel_surface_sync->update_return);
                     post_sampler_uc_origin.reset();
                     return result;
                 };
@@ -3950,6 +4003,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             stream_surface = {};
             post_sampler_uc.reset();
             post_sampler_uc_origin.reset();
+            post_sampler_primitive.reset();
             post_surface_sampler_done.reset();
             break;
         case Service::set_flip:
@@ -4265,6 +4319,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
             }
             if (cycle_primitive && prim_index + 1 < prim_group->size()) stream_successor = *successor;
+            if (prim_step && post_sampler_primitive && prim_group == &post_sampler_primitive->calls)
+                post_sampler_primitive->advance();
             if (prim_step && ++prim_index == prim_group->size()) {
                 if (restore_primitive) {
                     if (stream_history.returned(main, *prim_group, prim_index) &&
@@ -4342,7 +4398,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     following_primitive = true;
                     surface_pass = nullptr;
                 }
+                const bool finished_post_sampler = post_sampler_primitive &&
+                    prim_group == &post_sampler_primitive->calls;
                 prim_group = nullptr;
+                if (finished_post_sampler) post_sampler_primitive.reset();
                 prim_index = 0;
                 prim_pair = 0;
             }
