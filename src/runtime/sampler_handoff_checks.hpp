@@ -1,11 +1,33 @@
 #pragma once
 
 namespace ps5::runtime {
+struct SamplerHandoffFields {
+    const char* owner_identity{"not_checked"};
+    const char* target_identity{"not_checked"};
+    const char* source_copies{"not_checked"};
+    const char* legacy_source_identity{"not_checked"};
+    const char* owner_source_relation{"not_checked"};
+    const char* dcb_copy{"not_checked"};
+    const char* legacy_selector{"not_checked"};
+    const char* packed_dcb_selector{"not_checked"};
+    const char* selector_zero_candidate{"not_checked"};
+    const char* bind_frame_link{"not_checked"};
+    const char* bind_return{"not_checked"};
+    const char* sampler_frame_link{"not_checked"};
+    const char* sampler_return{"not_checked"};
+    const char* update_frame_link{"not_checked"};
+    const char* update_return{"not_checked"};
+    const char* enclosing_frame_link{"not_checked"};
+    const char* enclosing_return{"not_checked"};
+    const char* sampler_helper_candidate{"not_checked"};
+};
+
 struct SamplerHandoffChecks {
     const char* completion{"not_checked"};
     const char* key{"not_checked"};
     const char* frame{"not_checked"};
     const char* owner_relation{"not_checked"};
     const char* outer_update_link{"not_checked"};
+    SamplerHandoffFields fields{};
 };
 }

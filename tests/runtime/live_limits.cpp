@@ -208,9 +208,17 @@ int main() {
     write_sampler_handoff(sampler_json, event_report.result);
     if (!sampler_json.str().empty()) throw std::logic_error("absent sampler check was serialized");
     event_report.result.sampler_handoff = SamplerHandoffChecks{"match", "match", "match", "mismatch", "unreadable"};
+    event_report.result.sampler_handoff->fields.source_copies = "match";
+    event_report.result.sampler_handoff->fields.owner_source_relation = "mismatch";
     write_sampler_handoff(sampler_json, event_report.result);
     if (sampler_json.str() != R"(,"sampler_handoff":{"completion":"match","key":"match","frame":"match",)"
-                             R"("owner_relation":"mismatch","outer_update_link":"unreadable"})")
+                             R"("owner_relation":"mismatch","outer_update_link":"unreadable","comparisons":{)"
+                             R"("owner_identity":"not_checked","target_identity":"not_checked","source_copies":"match",)"
+                             R"("legacy_source_identity":"not_checked","owner_source_relation":"mismatch","dcb_copy":"not_checked",)"
+                             R"("legacy_selector":"not_checked","packed_dcb_selector":"not_checked","selector_zero_candidate":"not_checked",)"
+                             R"("bind_frame_link":"not_checked","bind_return":"not_checked","sampler_frame_link":"not_checked",)"
+                             R"("sampler_return":"not_checked","update_frame_link":"not_checked","update_return":"not_checked",)"
+                             R"("enclosing_frame_link":"not_checked","enclosing_return":"not_checked","sampler_helper_candidate":"not_checked"}})")
         throw std::logic_error("sampler check did not propagate through the live report");
     parent_clear_credit();
     post_join_timing();

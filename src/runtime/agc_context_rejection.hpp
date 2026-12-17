@@ -124,19 +124,20 @@ inline std::string stream_parent_rejection(const MainCall& main, uint64_t sp, ui
 
 // Use the same direct CALL form as service_call. Only the verified helper
 // may be reached from a different return site in the main image.
+inline std::optional<uint64_t> direct_call_return_target(const DtInit& init, uint64_t pc, auto&& read) {
+    if (pc < init.text_begin || pc >= init.text_end || pc - init.text_begin < 5) return {};
+    std::array<uint8_t, 5> call{};
+    read(pc - call.size(), call);
+    if (call[0] != 0xe8) return {};
+    const int64_t delta = std::bit_cast<int32_t>(std::array{call[1], call[2], call[3], call[4]});
+    if (delta < 0 ? uint64_t(-delta) > pc - init.text_begin : uint64_t(delta) >= init.text_end - pc)
+        return {};
+    return pc + delta;
+}
+
 inline bool same_context_helper(const DtInit& init, uint64_t prior, uint64_t current, auto&& read) try {
-    auto target = [&](uint64_t pc) -> std::optional<uint64_t> {
-        if (pc < init.text_begin || pc >= init.text_end || pc - init.text_begin < 5) return {};
-        std::array<uint8_t, 5> call{};
-        read(pc - call.size(), call);
-        if (call[0] != 0xe8) return {};
-        const int64_t delta = std::bit_cast<int32_t>(std::array{call[1], call[2], call[3], call[4]});
-        if (delta < 0 ? uint64_t(-delta) > pc - init.text_begin : uint64_t(delta) >= init.text_end - pc)
-            return {};
-        return pc + delta;
-    };
-    const auto expected = target(prior);
-    return expected && target(current) == expected;
+    const auto expected = direct_call_return_target(init, prior, read);
+    return expected && direct_call_return_target(init, current, read) == expected;
 } catch (...) {
     return false;
 }

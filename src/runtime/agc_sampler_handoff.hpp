@@ -1,12 +1,14 @@
 #pragma once
+#include "runtime/agc_context_rejection.hpp"
 #include "runtime/agc_post_pixel_sync.hpp"
 #include "runtime/sampler_handoff_checks.hpp"
 
 namespace ps5::runtime {
 // Diagnostic only, at the existing bounded stop. No callback is selected for dispatch.
 inline SamplerHandoffChecks compare_sampler_handoff(std::optional<PostPixelSurfaceSync::Completion>& pending,
-        cpu::Engine& engine, const MainCall& main, const cpu::Exit& exit, CommandAllocation current,
-        const RegisterList& active, const PublishedList& saved, std::stop_token cancel, auto word) {
+        cpu::Engine& engine, const MainCall& main, const DtInit& init, const cpu::Exit& exit,
+        CommandAllocation current, const RegisterList& active, const PublishedList& saved,
+        std::stop_token cancel, auto word, auto read_text) {
     auto completion = std::exchange(pending, std::nullopt);
     SamplerHandoffChecks out;
     if (!completion || exit.reason != cpu::Reason::service) return out;
@@ -66,6 +68,54 @@ inline SamplerHandoffChecks compare_sampler_handoff(std::optional<PostPixelSurfa
                word(frame + 0x130) == bias + 0x262d09 && word(frame + 0x198) == frame + 0x218 &&
                word(frame + 0x1a0) == bias + 0x263b32;
     });
+
+    // Keep the aggregates above in their legacy short-circuit order. These
+    // additional checks are independent so one failed comparison cannot hide another.
+    auto& fields = out.fields;
+    const auto target = bias + 0x2d766f4;
+    const auto equal = [&](uint64_t at, uint64_t expected) {
+        return check([&] { return word(at) == expected; });
+    };
+    const auto matches_field = [](std::string_view field) { return field == "match"; };
+    fields.owner_identity = check([&] {
+        return word(frame + 0x120) == owner && word(frame + 0x178) == owner && word(frame + 0x180) == owner;
+    });
+    fields.target_identity = check([&] {
+        return word(owner + 0x6e0) == target && word(frame + 0x118) == target;
+    });
+    std::optional<uint64_t> source;
+    fields.source_copies = check([&] {
+        source = word(frame + 0x58);
+        return *source && word(frame + 0x68) == *source && word(frame + 0x98) == *source &&
+               word(frame + 0xc0) == *source;
+    });
+    if (source) fields.legacy_source_identity = check([&] { return *source == bias + 0x2d7663c; });
+    if (matches_field(fields.source_copies) && matches_field(fields.owner_identity))
+        fields.owner_source_relation = equal(owner + 0x6e8, *source);
+    fields.dcb_copy = equal(frame + 0x50, current.descriptor);
+    std::optional<uint64_t> selector;
+    fields.legacy_selector = check([&] { return (selector = word(frame + 0x70) >> 32) == 6; });
+    fields.selector_zero_candidate = selector ? (*selector == 0 ? "match" : "mismatch") : "unreadable";
+    fields.packed_dcb_selector = equal(frame + 0xa0, current.descriptor | (6ull << 32));
+    fields.bind_frame_link = equal(frame + 0xa8, frame + 0xd8);
+    fields.bind_return = equal(frame + 0xb0, bias + 0x35ca);
+    fields.sampler_frame_link = equal(frame + 0xd8, frame + 0x128);
+    const auto registered_return = bias + stream_sequence(StreamStep::sample).profile;
+    std::optional<uint64_t> sampler_return;
+    fields.sampler_return = check([&] { return (sampler_return = word(frame + 0xe0)) == registered_return; });
+    fields.update_frame_link = equal(frame + 0x128, frame + 0x198);
+    fields.update_return = equal(frame + 0x130, bias + 0x262d09);
+    fields.enclosing_frame_link = equal(frame + 0x198, frame + 0x218);
+    fields.enclosing_return = equal(frame + 0x1a0, bias + 0x263b32);
+    if (sampler_return && matches_field(fields.bind_frame_link) && matches_field(fields.sampler_frame_link) &&
+        matches_field(fields.update_frame_link) && matches_field(fields.enclosing_frame_link)) {
+        fields.sampler_helper_candidate = check([&]() -> std::optional<bool> {
+            const auto registered = direct_call_return_target(init, registered_return, read_text);
+            const auto observed = direct_call_return_target(init, *sampler_return, read_text);
+            if (!registered || !observed) return false;
+            return registered == observed;
+        });
+    }
     return out;
 }
 }

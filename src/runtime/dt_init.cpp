@@ -716,9 +716,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             // Leave the first service after this verified sync at the boundary.
             if (completed_post_pixel_sync) {
                 if (event.exit.reason == cpu::Reason::service)
-                    sampler_handoff = compare_sampler_handoff(completed_post_pixel_sync, engine, main, event.exit,
+                    sampler_handoff = compare_sampler_handoff(completed_post_pixel_sync, engine, main, init, event.exit,
                         {command_buffer, command_base, queue_generation, pixel_cursor.end, pixel_cursor.table},
-                        context, published_context, cancel, [&](uint64_t a) { return stack_word(engine, a); });
+                        context, published_context, cancel, [&](uint64_t a) { return stack_word(engine, a); },
+                        [&](uint64_t address, auto& bytes) { engine.read(address, bytes); });
                 return event;
             }
             if (decoder && event.exit.reason == cpu::Reason::stopped && event.exit.state.rip == decoder->entry) {

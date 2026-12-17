@@ -13,12 +13,31 @@ inline void write_event_caller_rejection(std::ostream& out, const Result& result
 }
 
 inline void write_sampler_handoff(std::ostream& out, const Result& result) {
-    if (const auto& check = result.sampler_handoff)
-        out << R"(,"sampler_handoff":{"completion":)" << std::quoted(check->completion)
-            << R"(,"key":)" << std::quoted(check->key)
-            << R"(,"frame":)" << std::quoted(check->frame)
-            << R"(,"owner_relation":)" << std::quoted(check->owner_relation)
-            << R"(,"outer_update_link":)" << std::quoted(check->outer_update_link) << '}';
+    if (!result.sampler_handoff) return;
+    const auto& check = *result.sampler_handoff;
+    out << R"(,"sampler_handoff":{"completion":)" << std::quoted(check.completion)
+        << R"(,"key":)" << std::quoted(check.key)
+        << R"(,"frame":)" << std::quoted(check.frame)
+        << R"(,"owner_relation":)" << std::quoted(check.owner_relation)
+        << R"(,"outer_update_link":)" << std::quoted(check.outer_update_link) << R"(,"comparisons":{)";
+    const auto& field = check.fields;
+    const std::pair<const char*, const char*> comparisons[]{
+        {"owner_identity", field.owner_identity}, {"target_identity", field.target_identity},
+        {"source_copies", field.source_copies}, {"legacy_source_identity", field.legacy_source_identity},
+        {"owner_source_relation", field.owner_source_relation}, {"dcb_copy", field.dcb_copy},
+        {"legacy_selector", field.legacy_selector}, {"packed_dcb_selector", field.packed_dcb_selector},
+        {"selector_zero_candidate", field.selector_zero_candidate}, {"bind_frame_link", field.bind_frame_link},
+        {"bind_return", field.bind_return}, {"sampler_frame_link", field.sampler_frame_link},
+        {"sampler_return", field.sampler_return}, {"update_frame_link", field.update_frame_link},
+        {"update_return", field.update_return}, {"enclosing_frame_link", field.enclosing_frame_link},
+        {"enclosing_return", field.enclosing_return}, {"sampler_helper_candidate", field.sampler_helper_candidate},
+    };
+    const char* separator = "";
+    for (const auto& [name, status] : comparisons) {
+        out << separator << std::quoted(name) << ':' << std::quoted(status);
+        separator = ",";
+    }
+    out << "}}";
 }
 
 inline void write_post_join(std::ostream& out, const PostJoinTiming& timing) {
