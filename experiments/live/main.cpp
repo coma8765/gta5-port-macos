@@ -147,6 +147,7 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
         std::cout << R"(,"pixel_writer_rejection":)" << std::quoted(r.pixel_writer_rejection);
     ps5::runtime::write_event_caller_rejection(std::cout, r);
     ps5::runtime::write_sampler_handoff(std::cout, r);
+    ps5::runtime::write_post_sampler_copy(std::cout, r);
     if (r.uc_copy_contract) {
         const auto& checks = r.restore_checks;
         auto status_of = [](std::optional<bool> check) {

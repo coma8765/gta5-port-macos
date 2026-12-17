@@ -103,6 +103,7 @@ class Session {
     const char* rejected_pixel_writer{};
     const char* rejected_event_caller{};
     std::optional<SamplerHandoffChecks> sampler_handoff;
+    std::optional<PostSamplerCopyChecks> post_sampler_copy;
     const char* rejected_uc_copy{};
     RestoreChecks rejected_restore{};
     services::DirectMemory direct_memory;
@@ -199,6 +200,7 @@ public:
     const char* pixel_writer_rejection() const { return rejected_pixel_writer; }
     const char* event_caller_check() const { return rejected_event_caller; }
     auto sampler_handoff_checks() const { return sampler_handoff; }
+    auto post_sampler_copy_checks() const { return post_sampler_copy; }
     RestoreChecks restore_checks() const { return rejected_restore; }
     const char* uc_copy_contract() const { return rejected_uc_copy; }
     bool agc_initialized() const { return agc.initialized(); }

@@ -33,4 +33,18 @@ struct SamplerHandoffChecks {
     const char* outer_update_link{"not_checked"};
     SamplerHandoffFields fields{};
 };
+
+struct PostSamplerCopyChecks {
+    const char* completion{"not_checked"};
+    const char* binding{"not_checked"};
+    const char* helper{"not_checked"};
+    const char* caller_depth{"not_checked"};
+    const char* size{"not_checked"};
+    const char* list_state{"not_checked"};
+    const char* list{"not_checked"};
+    const char* destination{"not_checked"};
+    const char* source_frame{"not_checked"};
+    const char* source{"not_checked"};
+    const char* dcb_template{"not_checked"};
+};
 }

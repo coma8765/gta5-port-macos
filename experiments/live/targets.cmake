@@ -34,6 +34,11 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     target_link_libraries(live_limits_test PRIVATE live_session)
     add_test(NAME runtime.live_limits COMMAND live_limits_test)
 
+    add_executable(post_sampler_terminal_test tests/runtime/post_sampler_terminal.cpp)
+    target_include_directories(post_sampler_terminal_test PRIVATE experiments/live)
+    target_link_libraries(post_sampler_terminal_test PRIVATE ps5_runtime)
+    add_test(NAME runtime.post_sampler_terminal COMMAND post_sampler_terminal_test)
+
     add_executable(agc_draw_inputs_test tests/runtime/agc_draw_inputs.cpp)
     target_link_libraries(agc_draw_inputs_test PRIVATE ps5_runtime ps5_gpu_metal)
     ps5_sign_cpu(agc_draw_inputs_test)

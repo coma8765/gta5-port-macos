@@ -1,6 +1,7 @@
 #pragma once
 #include "agc_cycle_sync.hpp"
 #include "runtime/agc_post_surface_sampler.hpp"
+#include "runtime/agc_post_sampler_copy.hpp"
 
 inline void test_post_surface_sampler(ps5::cpu::Engine& engine,
         const ps5::runtime::PostPixelSurfaceSync::Completion& completed,
@@ -160,6 +161,91 @@ inline void test_post_surface_sampler(ps5::cpu::Engine& engine,
         done->matches(engine, done->allocation, active, saved) != true ||
         completed.matches_retained(engine, current, active, saved) != true)
         throw std::runtime_error("sampler failed to retain its predecessor and final packets");
+
+    MainCall main{};
+    constexpr uint64_t copy_sp = frame + 0x440, copy_return = bias + 0x900, copy_trap = 0x900;
+    main.update_calls.push_back({Service::uc_copy, copy_trap, copy_return, copy_sp - 0x20, 1});
+    main.uc_template = frame + 0x680;
+    put(copy_sp, copy_return);
+    const UcPair layout{0x242, 0x20};
+    put(main.uc_template, layout);
+    const auto old_state = uint32_t(word(dcb + 0x41c));
+    put(dcb + 0x41c, 3u);
+    put(copy_sp + 0x170, expected_uc_pair(layout, 3));
+    const RegisterList uc{current.base + 32, current.base + 4 * 1024 * 1024 - 256, 1, 0, 3};
+    std::array<uint8_t, sizeof(indirect::Packet)> old_header{};
+    UcPair old_pair{};
+    engine.read(uc.packet, old_header);
+    engine.read(uc.table, {reinterpret_cast<uint8_t*>(&old_pair), sizeof(old_pair)});
+    put(uc.packet, indirect::Packet{indirect::uc, uint32_t(uc.table), uint32_t(uc.table >> 32),
+                                  0x80000000u, 1});
+    put(uc.table, layout);
+    PublishedList uc_saved{indirect::uc};
+    if (!uc_saved.extend(engine, uc)) throw std::runtime_error("unpublished generated UC list");
+    const cpu::Exit uc_exit{.reason = cpu::Reason::service,
+        .state = {.rsp = copy_sp, .rdi = uc.table + sizeof(UcPair), .rsi = copy_sp + 0x170, .rdx = sizeof(UcPair)},
+        .trap_pc = copy_trap};
+    const auto diagnose = [&](const cpu::Exit& exit, RegisterList list, CommandAllocation allocation,
+                              bool binding = true, std::stop_token cancel = {}, const PublishedList* other = nullptr) {
+        auto pending = done;
+        const auto before = observation();
+        const auto old_suffix = word(uc_exit.state.rdi);
+        const auto status = compare_post_sampler_copy(pending, engine, main, exit, allocation,
+            active, saved, list, other ? *other : uc_saved, cancel, word, [&] { return binding; });
+        if (!status || pending || observation() != before || word(uc_exit.state.rdi) != old_suffix ||
+            !uc_saved.retained(engine))
+            throw std::runtime_error("UC diagnosis mutated state or retained its input");
+        return *status;
+    };
+    const auto observed = diagnose(uc_exit, uc, done->allocation);
+    auto text = [](const char* value) { return std::string_view(value); };
+    if (text(observed.completion) != "match" || text(observed.helper) != "match" ||
+        text(observed.caller_depth) != "none" || text(observed.size) != "one_pair" ||
+        text(observed.list) != "match" || text(observed.destination) != "match" ||
+        text(observed.source) != "match" || text(observed.source_frame) != "state_or_topology_candidate" ||
+        text(observed.dcb_template) != "match")
+        throw std::runtime_error("UC diagnosis lost the generated candidate");
+    main.outer_config.front() = {Service::uc_copy, copy_trap, copy_return, copy_sp, 1};
+    if (text(diagnose(uc_exit, uc, done->allocation).caller_depth) != "single")
+        throw std::runtime_error("UC diagnosis omitted the outer vertex registration");
+    auto foreign_uc = uc;
+    foreign_uc.packet = current.base + 0x30000;
+    auto foreign_saved = PublishedList{indirect::uc};
+    std::array<uint8_t, sizeof(indirect::Packet)> old_foreign_header{};
+    engine.read(foreign_uc.packet, old_foreign_header);
+    put(foreign_uc.packet, indirect::Packet{indirect::uc, uint32_t(uc.table), uint32_t(uc.table >> 32),
+                                          0x80000000u, 1});
+    if (!foreign_saved.extend(engine, foreign_uc) ||
+        text(diagnose(uc_exit, foreign_uc, done->allocation, true, {}, &foreign_saved).list) != "mismatch")
+        throw std::runtime_error("UC diagnosis accepted a packet beyond the submitted cursor");
+    auto different = uc_exit;
+    different.state.rdx *= 2;
+    const auto multi = diagnose(different, uc, done->allocation);
+    if (text(multi.size) != "multiple_pairs" || text(multi.destination) != "match" ||
+        text(multi.dcb_template) != "not_checked")
+        throw std::runtime_error("UC diagnosis treated a multi-pair copy as a single pair");
+    different = uc_exit;
+    different.state.rdi -= sizeof(UcPair);
+    if (text(diagnose(different, uc, done->allocation).destination) != "mismatch")
+        throw std::runtime_error("UC diagnosis matched a published slot");
+    different = uc_exit;
+    different.state.rsi = 0x9000;
+    if (text(diagnose(different, uc, done->allocation).source) != "unreadable")
+        throw std::runtime_error("UC diagnosis accepted unreadable memory");
+    auto pending_uc = uc;
+    pending_uc.pending = 1;
+    const auto pending_copy = diagnose(uc_exit, pending_uc, done->allocation);
+    auto other_generation = done->allocation;
+    ++other_generation.generation;
+    if (text(pending_copy.list_state) != "pending" || text(pending_copy.list) != "mismatch" ||
+        text(diagnose(uc_exit, uc, done->allocation, false).helper) != "not_checked" ||
+        text(diagnose(uc_exit, uc, other_generation).completion) != "mismatch" ||
+        text(diagnose(uc_exit, uc, done->allocation, true, stop.get_token()).completion) != "cancelled")
+        throw std::runtime_error("UC diagnosis ignored rejected evidence");
+    put(dcb + 0x41c, old_state);
+    put(uc.packet, old_header);
+    put(uc.table, old_pair);
+    put(foreign_uc.packet, old_foreign_header);
     put(current.end, original);
     put(dcb + 16, current.end);
 }

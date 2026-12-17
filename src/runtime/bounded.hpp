@@ -83,6 +83,7 @@ struct Result {
     const char* pixel_writer_rejection{};
     const char* event_caller_rejection{};
     std::optional<SamplerHandoffChecks> sampler_handoff{};
+    std::optional<PostSamplerCopyChecks> post_sampler_copy{};
     const char* uc_copy_contract{};
     RestoreChecks restore_checks{};
 

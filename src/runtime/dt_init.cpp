@@ -34,6 +34,7 @@
 #include "runtime/agc_surface_append.hpp"
 #include "runtime/agc_post_pixel_sync.hpp"
 #include "runtime/agc_post_surface_sampler.hpp"
+#include "runtime/agc_post_sampler_copy.hpp"
 #include "runtime/agc_sampler_handoff.hpp"
 #include "runtime/agc_stream_topology.hpp"
 #include "runtime/agc_cycle_sync.hpp"
@@ -462,7 +463,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::optional<PostPixelSurfaceSync::Completion> completed_post_pixel_sync;
     PostSurfaceSamplerSync post_surface_sampler;
     std::optional<IndexedSamplerBinding> post_surface_binding;
-    bool post_surface_sampler_done{};
+    std::optional<PostPixelSurfaceSync::Completion> post_surface_sampler_done;
     uint64_t queue_generation{};
     size_t stream_sync_index{};
     SurfaceSyncCursor surface_cursor;
@@ -719,7 +720,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 pending_boundary = true;
                 break;
             }
-            if (post_surface_sampler_done || (completed_post_pixel_sync && event.exit.reason != cpu::Reason::service))
+            if (post_surface_sampler_done) {
+                post_sampler_copy = compare_post_sampler_copy(post_surface_sampler_done, engine, main, event.exit,
+                    {command_buffer, command_base, queue_generation, pixel_cursor.end, pixel_cursor.table},
+                    context, published_context, config, published_draws.config, cancel,
+                    [&](uint64_t a) { return stack_word(engine, a); },
+                    [&] {
+                        const auto binding = startup.targets.find(event.exit.trap_pc);
+                        return binding != startup.targets.end() &&
+                               services::memcpy_binding(*binding->second, event.exit.trap_pc);
+                    });
+                return event;
+            }
+            if (completed_post_pixel_sync && event.exit.reason != cpu::Reason::service)
                 return event;
             if (decoder && event.exit.reason == cpu::Reason::stopped && event.exit.state.rip == decoder->entry) {
                 const auto r = event.exit.state;
@@ -3951,7 +3964,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (auto done = sampler_sync.returned(engine, *main.post_surface_sampler_sync, call.service, cancel)) {
                 restart_end = pixel_cursor.end = done->allocation.end;
                 post_surface_binding.reset();
-                post_surface_sampler_done = true;
+                post_surface_sampler_done = std::move(done);
             } else post_surface_sampler = std::move(sampler_sync);
         }
         if (cycle_site) cycle_sync.returned(pixel_cursor.end);
