@@ -79,6 +79,7 @@ struct Result {
     std::optional<gpu::SubmissionCapture> submission;
     std::optional<gpu::Error> graphics_error;
     std::optional<DrawInputRecording> draw_inputs;
+    const char* pixel_writer_rejection{};
     const char* uc_copy_contract{};
     RestoreChecks restore_checks{};
 

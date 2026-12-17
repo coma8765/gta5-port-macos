@@ -1,5 +1,7 @@
 #pragma once
 #include "runtime/agc_pixel.hpp"
+#include "runtime/agc_payload.hpp"
+#include "runtime/agc_pixel_frame.hpp"
 #include "runtime/agc_copy_guard.hpp"
 #include "runtime/agc_builder.hpp"
 #include "runtime/agc_uc_contract.hpp"
@@ -11,6 +13,8 @@
 #include "agc_cycle_sync.hpp"
 #include "runtime/agc_compute.hpp"
 #include "sync.hpp"
+#include "rebind.hpp"
+#include "runtime/agc_update_guards.hpp"
 
 #include <string_view>
 
@@ -1022,6 +1026,150 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
         context_pair(1 - *slot_seven_pair, current, true);
         if (cx.count != prior_cx + 2 || !phase.continuing() || !published.ready(*engine, packet))
             throw std::runtime_error("slot seven second publication missing");
+        if (*slot_seven_pair == 0) {
+            const auto bind_sp = restore_sp - 0x110;
+            live_profile::append_rebind_group(main.stream_rebind, bias, bind_sp);
+            PixelRebind bind;
+            RegisterSnapshot<256> generated_map;
+            put(restore_sp + 0x90, dcb);
+            put(bind_sp + 0x1a8, ps);
+            put(dcb + 0xa8, ps);
+            put(main.stream_rebind.front().source, ps);
+            put(ps + 0x18, ps + 512);
+            put(ps + 0x20, ps + 640);
+            put(ps + 0x58 + 3, uint8_t{9});
+            put(ps + 0x58 + 4, uint8_t{6});
+            put(ps + 512, std::array<uint64_t, 9>{1,2,3,4,5,6,7,8,9});
+            put(ps + 640, std::array<uint64_t, 6>{10,11,12,13,14,15});
+            const auto old_cx = cx.count, old_sh = sh.count;
+            for (size_t i = 0; i < main.stream_rebind.size(); ++i) {
+                const auto& op = main.stream_rebind[i];
+                const auto& frame = *op.callers;
+                cpu::Registers regs{.rsp = op.rsp, .rdi = op.rsp + 8, .rsi = gs, .rdx = ps, .rbp = frame.rbp};
+                put(frame.rbp, frame.parent);
+                put(frame.rbp + 8, frame.resume);
+                put(frame.parent + 8, frame.parent_resume);
+                auto valid = [&] {
+                    auto candidate = phase;
+                    return op.callers->matches(regs, word) && candidate.select_rebind(main, bind, i) &&
+                           candidate.matches(*engine, main, op, target, dcb, base, current, cx, sh, uc, published, word);
+                };
+                if (!valid()) throw std::runtime_error("slot seven rebind rejected");
+                for (auto at : {frame.rbp + 8, seven_slot, seven_state + 8, restore.state + 8,
+                                restore_sp + 0xf0, restore_sp + 0x190, cx.table, sh.table, uc.table, dcb + 16}) {
+                    const auto saved = word(at);
+                    put(at, saved ^ 1);
+                    if (valid()) throw std::runtime_error("stale rebind owner");
+                    put(at, saved);
+                }
+                ++published.shader.list.count;
+                if (valid()) throw std::runtime_error("stale rebind list");
+                --published.shader.list.count;
+                if (phase.select_rebind(main, bind, (i + 1) % 7) || !phase.select_rebind(main, bind, i))
+                    throw std::runtime_error("wrong rebind order");
+                if (op.service == Service::interpolant) {
+                    if (regs.rdx != word(op.output + 0xa8) || regs.rdx != word(op.length) ||
+                        agc_pixel(*engine, regs) || !generated_map.pin(*engine, regs.rdi))
+                        throw std::runtime_error("rebind interpolation failed");
+                } else {
+                    const bool context = op.service == Service::cx_copy || op.service == Service::cx_add;
+                    auto& list = context ? cx : sh;
+                    auto& saved = context ? published.context : published.shader;
+                    const auto dest = list.table + list.count * 8;
+                    if (op.service == Service::cx_copy || op.service == Service::sh_copy) {
+                        const auto src = op.output ? op.source : word(ps + (context ? 0x18 : 0x20));
+                        list.pending = op.output ? op.output : (word(ps + 0x58) >> (context ? 24 : 32)) & 255;
+                        if (op.output && !generated_map.matches(*engine, src))
+                            throw std::runtime_error("wrong generated mapping");
+                        services::guest_memcpy(engine->memory(), dest, src, list.pending * 8);
+                        if (!saved.copied(*engine, list)) throw std::runtime_error("rebind copy");
+                    } else {
+                        if (i == 6 && !generated_map.matches(*engine, generated_map.source, dest))
+                            throw std::runtime_error("wrong mapping publication");
+                        if ((context ? agc_cx_add : agc_sh_add)(*engine, {.rdi = list.packet, .rsi = list.pending}))
+                            throw std::runtime_error("rebind add");
+                        list.count += std::exchange(list.pending, 0);
+                        if (!saved.extend(*engine, list)) throw std::runtime_error("rebind publication");
+                    }
+                }
+                if (!phase.rebind_returned(op.service, cx, sh)) throw std::runtime_error("rebind list progress");
+                bind.advance(i);
+                if (valid()) throw std::runtime_error("duplicate rebind callback");
+            }
+            if (bind.pending() || cx.count != old_cx + 41 || sh.count != old_sh + 6 ||
+                !published.ready(*engine, packet)) throw std::runtime_error("rebind counts");
+
+            const auto writer = restore_sp - 64;
+            main.update_calls.push_back({Service::pixel_direct, 1, bias + 0x22db2, writer, dcb});
+            main.update_calls.push_back({Service::payload, 3, bias + 0x247a0, writer + 32, writer + 48, dcb});
+            const auto direct = select_update_callback(main, bias + 0x22db2, writer, word);
+            const auto payload = select_update_callback(main, bias + 0x247a0, writer + 32, word);
+            if (direct == main.update_calls.end() || direct->service != Service::pixel_direct ||
+                payload == main.update_calls.end() || payload->service != Service::payload)
+                throw std::runtime_error("missing registered pixel callback");
+            const auto& reserve = *direct;
+            const auto& lookup = *payload;
+            main.topology_bias = bias;
+            put(writer + 16, uint64_t{24});
+            put(writer + 0x68, writer + 0xa8);
+            put(writer + 0x70, bias + 0x25ae3);
+            put(writer + 0xb0, bias + 0x1d434);
+            auto live = current;
+            const char* reason{};
+            auto valid = [&](const PlatformCall& call) {
+                reason = "";
+                return phase.matches(*engine, main, call, target, dcb, base, live, cx, sh, uc, published, word, &reason);
+            };
+            if (valid(reserve)) throw std::runtime_error("writer before completed rebind");
+            phase.phase = StreamTopology::Phase::pixel_writer;
+            for (const auto& op : {reserve, lookup}) {
+                const bool query = op.service == Service::payload;
+                if (!valid(op) || valid(query ? reserve : lookup) || valid(group->front()))
+                    throw std::runtime_error("wrong slot seven writer order");
+                const auto end = word(dcb + 16);
+                auto reject_other = [&](uint64_t inner, uint64_t outer, bool registered) {
+                    put(writer + 0x70, bias + inner);
+                    put(writer + 0xb0, bias + outer);
+                    if (valid_pixel_frame(*engine, writer, bias) != registered || valid(op) ||
+                        std::string_view(reason) != "invalid_stream_pixel_frame" || word(dcb + 16) != end)
+                        throw std::runtime_error("foreign pixel writer");
+                };
+                reject_other(0x256e3, 0x1d46d, true);
+                reject_other(0x255e3, 0x1d4a3, true);
+                reject_other(0x255e3, 0x1d434, false);
+                reject_other(0x25ae3, 0x1d46d, false);
+                put(writer + 0x70, bias + 0x25ae3);
+                put(writer + 0xb0, bias + 0x1d434);
+                for (auto at : {writer + 16, writer + 0x70, seven_slot, seven_state + 8, restore_sp + 0x190,
+                                main.stream_rebind.front().source, dcb + 0xa8,
+                                cx.table, sh.table, uc.table, dcb + 16, dcb + 24}) {
+                    const auto prior = word(at);
+                    put(at, prior ^ 1);
+                    const std::string_view expected =
+                        at == writer + 16 ? "invalid_stream_pixel_words" :
+                        at == writer + 0x70 ? "invalid_stream_pixel_frame" :
+                        at == seven_slot || at == seven_state + 8 || at == restore_sp + 0x190 ? "invalid_stream_pixel_owner" :
+                        at == main.stream_rebind.front().source || at == dcb + 0xa8 ? "invalid_stream_pixel_active_shader" :
+                        at == dcb + 16 || at == dcb + 24 ? "invalid_stream_context_buffer" : "invalid_stream_context_lists";
+                    if (valid(op) || expected != reason) throw std::runtime_error("wrong pixel rejection");
+                    put(at, prior);
+                }
+                if (!valid(op) || word(dcb + 16) != end) throw std::runtime_error("pixel rejection changed cursor");
+                if (!query) {
+                    if (live.reserve(*engine, {.rdi = dcb, .rsi = 12, .rcx = 24}, base, 24) != current.end ||
+                        live.end != current.end + 104) throw std::runtime_error("slot seven reservation");
+                    phase.phase = StreamTopology::Phase::pixel_payload;
+                    auto pending = std::optional{phase};
+                    auto interrupted = std::exchange(pending, std::nullopt);
+                    if (pending || interrupted->matches(*engine, main, reserve, target, dcb, base, live,
+                                                        cx, sh, uc, published, word))
+                        throw std::runtime_error("interrupted payload reused");
+                } else if (agc_payload<24>(*engine, {.rdi = op.output, .rsi = current.end, .rdx = 1}, 12) ||
+                           word(op.output) != current.end + 8 || word(dcb + 16) != end)
+                    throw std::runtime_error("slot seven lookup");
+            }
+            return;
+        }
         put(seven_state + 16, 4u);
         state_group(current, seven_state, seven_slot);
         return;

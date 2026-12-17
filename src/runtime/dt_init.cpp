@@ -658,6 +658,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         std::optional<PlatformCall> next;
         const auto& rebind_calls = surface_pass == &main.stream_restore ? main.stream_rebind : main.rebind_calls;
         size_t rebind_site{};
+        bool compute_rebind = false;
         bool frame_step = false, gain_step = false, rebind_step = false, prim_step = false;
         bool decoded_step = false, texture = false, shader_step = false, launch_step = false, sampler_step = false, sample_step = false;
         if (site == main.calls.end()) {
@@ -1054,7 +1055,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                            joined_workers == parked.size()) {
                 rebind_site = bind - rebind_calls.begin();
                 if (!rebind.accepts(rebind_site, bind->service, bind->output)) return event;
-                if (surface_pass == &main.stream_restore &&
+                compute_rebind = successor && successor->compute_input && surface_pass == &main.stream_restore;
+                if (compute_rebind) {
+                    if (cancel.stop_requested() || next_pass || pending_context || stream_step != StreamStep::inactive ||
+                        pixel_cursor.end != restart_end || !successor->select_rebind(main, rebind, rebind_site) ||
+                        !successor->matches(engine, main, *bind, nested_target, command_buffer, command_base,
+                                            pixel_cursor, context, shader_list, config, published_draws,
+                                            [&](uint64_t a) { return stack_word(engine, a); })) return event;
+                } else if (surface_pass == &main.stream_restore &&
                     (published_context.list.packet != context.packet || published_context.list.count != context.count ||
                      (!rebind_site && context.count != 73) || shader_list.drawn || config.drawn ||
                      !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end, false, pixel_cursor.table)))
@@ -1062,7 +1070,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto group = PixelRebind::group_start(rebind_site);
                 const auto sp = rebind_calls[group].rsp;
                 const auto pixel = rebind_calls[group].source;
-                if (active_context() &&
+                if (!compute_rebind && active_context() &&
                     !active_context()->matches(sp + 0x110, main.context_return, main.nested_surface.storage,
                         command_buffer, [&](uint64_t a) { return stack_word(engine, a); })) return event;
                 const auto& nested = nested_profile();
@@ -1213,18 +1221,25 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else {
                 next = next_libc_call(*main.continuation, heap, binding, event.exit, ret, main.update_calls);
             }
-            if (!next) return event;
+            if (!next) {
+                if (successor && successor->writing_pixel()) rejected_pixel_writer = "invalid_stream_pixel_callback";
+                return event;
+            }
             if (next->service == Service::callback_allocate) {
                 if (!allocator_callback(engine, startup, *next, event.exit.state)) return event;
             } else {
                 const auto thunk = next->service == Service::default_owner ||
                                    next->service == Service::max_name_length || shader_service(next->service)
                                    ? next->options : 0;
-                if (!service_call(engine, init, ret, binding.target, thunk, shader_service(next->service), &*next)) return event;
+                if (!service_call(engine, init, ret, binding.target, thunk, shader_service(next->service), &*next)) {
+                    if (successor && successor->writing_pixel()) rejected_pixel_writer = "invalid_stream_pixel_service";
+                    return event;
+                }
             }
             pending_boundary = true;
         }
         const auto& call = next ? *next : *site++;
+        if (successor && successor->phase == StreamTopology::Phase::rebind && !compute_rebind) return event;
         const bool cycle_fill = cycle_compute && call.service == Service::fill && compute_next == Service::sh_upload &&
                                 cycle_compute->allow_fill(call);
         auto& cycle_dispatch = published_draws.cycle_compute;
@@ -1301,6 +1316,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         const bool stream_pair_step = restore_pair && successor && successor->phase == StreamTopology::Phase::context;
         if (!published_draws.lists_retained(engine)) {
             if (stream_pair_step) throw std::runtime_error("invalid_stream_context_lists");
+            if (successor && successor->writing_pixel()) rejected_pixel_writer = "invalid_stream_context_lists";
             return event;
         }
         const auto restore_sp = main.stream_restore.context.sp;
@@ -1335,8 +1351,33 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (topology_step && (frame_step || stream_step != StreamStep::inactive ||
             surface_pass != &main.stream_restore || next_pass || pending_context ||
             pixel_cursor.end != restart_end)) return event;
-        if (restore_writer != (stream_step == StreamStep::writer)) return event;
-        if (restore_writer &&
+        const bool compute_writer = successor && successor->writing_pixel();
+        if (compute_writer) {
+            const bool lookup = successor->phase == StreamTopology::Phase::pixel_payload;
+            auto reject_writer = [&](const char* category) {
+                rejected_pixel_writer = category;
+                return event;
+            };
+            if (!restore_writer || frame_step) return reject_writer("invalid_stream_pixel_site");
+            if (cancel.stop_requested()) return event;
+            if (stream_step != StreamStep::inactive || surface_pass != &main.stream_restore || next_pass ||
+                pending_context || interpolants.end || nested_sample != SampleStep::inactive ||
+                rebind.pending() || main.stream_rebind.empty())
+                return reject_writer("invalid_stream_pixel_phase");
+            if (restart_end != successor->cursor.end) return reject_writer("invalid_stream_pixel_cursor");
+            if (direct_packet != (lookup ? restart_end : 0) ||
+                (lookup && (direct_words != StreamTopology::pixel_words || direct_offset != 12)))
+                return reject_writer("invalid_stream_pixel_pending");
+            const char* reason = "invalid_stream_pixel_registration";
+            if (!successor->matches(engine, main, call, nested_target, command_buffer, command_base,
+                                    pixel_cursor, context, shader_list, config, published_draws,
+                                    [&](uint64_t a) { return stack_word(engine, a); }, &reason))
+                return reject_writer(reason);
+            if (pixel_bind.select(engine.memory(), shaders, main.stream_rebind.front().source) !=
+                stack_word(engine, command_buffer + 0xa8))
+                return reject_writer("invalid_stream_pixel_bind");
+        } else if (restore_writer != (stream_step == StreamStep::writer)) return event;
+        if (restore_writer && !compute_writer &&
             (surface_pass != &main.stream_restore || context.count != 114 || shader_list.count != 12 ||
              call.service != (direct_packet ? Service::payload : Service::pixel_direct) ||
              !main.stream_restore.context.matches(restore_sp, main.context_return, main.nested_surface.storage,
@@ -2987,7 +3028,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const bool wide_writer = interpolants.end &&
                     (continuation || interpolants.layout == InterpolantPage::Layout::post_clear ||
                      interpolants.layout == InterpolantPage::Layout::after_static);
-                direct_words = continuation ? main.inputs_writer.words :
+                direct_words = compute_writer ? StreamTopology::pixel_words :
+                               continuation ? main.inputs_writer.words :
                                interpolants.end ? InterpolantPage::extent(interpolants.layout).payload_words :
                                nested_sample == SampleStep::writer && static_dispatch.packet ? 20 :
                                nested_sample == SampleStep::writer && nested_target == &main.after_inputs ? 30 :
@@ -3041,6 +3083,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 direct_offset = uint32_t(args.rsi);
                 return direct_packet;
             })) return event;
+            if (compute_writer) {
+                successor->phase = StreamTopology::Phase::pixel_payload;
+                stream_successor = *successor;
+            }
             break;
         case Service::payload:
             if (!run(payload_binding, [&](const auto& args) {
@@ -3062,6 +3108,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!direct_packet || args.rsi != direct_packet || args.rdi != call.output ||
                     args.rbp != args.rsp + 72 || stack_word(engine, args.rsp + 8) != direct_packet)
                     throw std::runtime_error("invalid_payload_caller");
+                if (compute_writer) return agc_payload<StreamTopology::pixel_words>(engine, args, direct_offset);
                 if (interpolants.end || direct_words == 16 || direct_words == 28 || direct_words == 30 || static_dispatch.packet) {
                     if (!pixel_owner(direct_sp)) throw std::runtime_error("changed_pixel_owner");
                     if (direct_words == 20) return agc_payload<20>(engine, args, direct_offset);
@@ -3075,7 +3122,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                                 [&](uint64_t a) { return stack_word(engine, a); });
                 return agc_payload(engine, args, direct_offset);
             })) return event;
-            if (restore_writer) {
+            if (compute_writer) {
+                restart_end = pixel_cursor.end;
+            } else if (restore_writer) {
                 if (direct_words != 12 || direct_offset != 12 || pixel_cursor.end != direct_packet + 56)
                     return event;
                 restart_end = pixel_cursor.end;
@@ -3877,7 +3926,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             if (rebind_step) {
                 rebind.advance(rebind_site);
-                if (!rebind.pending() && surface_pass == &main.stream_restore) {
+                if (compute_rebind) {
+                    if (!successor->rebind_returned(call.service, context, shader_list)) return event;
+                    if (!rebind.pending()) successor->phase = StreamTopology::Phase::pixel_writer;
+                    stream_successor = *successor;
+                } else if (!rebind.pending() && surface_pass == &main.stream_restore) {
                     if (stream_step != StreamStep::inactive || context.pending || shader_list.pending ||
                         context.count != 114 || shader_list.count != 12 || pixel_cursor.end != restart_end)
                         return event;
