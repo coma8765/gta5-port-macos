@@ -40,6 +40,29 @@ public:
         append(calls, nested, nested + 0xb8, 0x1a2f0, 0x1a371, true);
     }
 
+    void register_post_pixel_event(MainCall& main, std::span<const uint8_t> text) const {
+        // The later indexed surface bind is reached after stream restore.
+        // The pinned image and offline instruction decode establish its
+        // distance from that existing profile and its two-byte CALL rax.
+        constexpr uint64_t after_restore = 310;
+        const auto& restore = main.stream_restore;
+        if (main.stream_surface_sync.empty() || restore.state_return < bias ||
+            restore.state_return > UINT64_MAX - after_restore || !restore.context.wrapper.resume ||
+            !main.nested_surface.sp || main.nested_surface.sp > UINT64_MAX - 0x137)
+            throw std::runtime_error("invalid_post_pixel_event_profile");
+        auto call = main.stream_surface_sync.front();
+        const auto resume = restore.state_return + after_restore;
+        const auto offset = resume - bias;
+        if (call.service != Service::event_write || call.source != 16 || !call.callers || offset >= text.size() ||
+            text[offset - 2] != 0xff || text[offset - 1] != 0xd0)
+            throw std::runtime_error("invalid_post_pixel_surface_call");
+        call.callers->parent_resume = resume;
+        call.surface_sync = false;
+        call.sync_profile = 0;
+        main.post_pixel_surface_event = PostPixelSurfaceEventSite{
+            call, main.nested_surface.sp + 0x128, restore.context.wrapper.resume};
+    }
+
     // The event helper is shared. Instantiate the existing caller layouts
     // at the observed depth without adding any ordinary update callbacks.
     void append_cycle(MainCall& main) const {

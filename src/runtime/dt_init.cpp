@@ -32,6 +32,7 @@
 #include "runtime/stream_copy.hpp"
 #include "runtime/agc_copy_guard.hpp"
 #include "runtime/agc_surface_append.hpp"
+#include "runtime/agc_post_pixel_event.hpp"
 #include "runtime/agc_stream_topology.hpp"
 #include "runtime/agc_cycle_sync.hpp"
 #include "runtime/shader_upload.hpp"
@@ -455,6 +456,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     CycleSync cycle_sync;
     OuterViewport stream_viewport{};
     SurfaceAppend stream_surface;
+    PostPixelSurfaceEvent post_pixel_event;
+    bool stop_after_post_pixel_event{};
     uint64_t queue_generation{};
     size_t stream_sync_index{};
     SurfaceSyncCursor surface_cursor;
@@ -652,6 +655,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         const auto previous_stream = stream_history.consume(cancel);
         uc_pair.begin(cancel);
         auto successor = std::exchange(stream_successor, std::nullopt);
+        auto event_predecessor = std::exchange(post_pixel_event, {});
         const bool continuing_restore = successor && successor->continuing();
         const bool post_pixel_color = successor && successor->color_append();
         auto cycle_compute = cycle_sync.take_compute();
@@ -659,6 +663,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         bool topology_step = false;
         bool stream_primitive = false;
         std::optional<PlatformCall> next;
+        const PostPixelSurfaceEventSite* post_pixel_event_site{};
         const auto& rebind_calls = surface_pass == &main.stream_restore ? main.stream_rebind : main.rebind_calls;
         size_t rebind_site{};
         bool compute_rebind = false;
@@ -707,6 +712,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 pending_boundary = true;
                 break;
             }
+            // Only the first addressless event has a verified owner in this
+            // handoff. Leave its next service at the bounded dispatch boundary.
+            if (stop_after_post_pixel_event) return event;
             if (decoder && event.exit.reason == cpu::Reason::stopped && event.exit.state.rip == decoder->entry) {
                 const auto r = event.exit.state;
                 if (event.thread != joined_worker->thread || sample != main.sample_upload.begin() ||
@@ -744,6 +752,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     !successor->registered_color_call(main, *registered) ||
                     !registered->callers->matches(event.exit.state, word)) return event;
                 next = *registered;
+            } else if (const auto* surface_event = event_predecessor.select(
+                           main, event.exit.trap_pc, ret, event.exit.state.rsp)) {
+                if (joining || active_fs != caller.fs || !update_active || joined_workers != parked.size() ||
+                    lookup != main.launch_calls.end() || shader_step || texture || successor ||
+                    cycle_sync.active() || cycle_compute ||
+                    stream_step != StreamStep::inactive || pixel_step != PixelStep::inactive ||
+                    target_dispatch.packet || draw_sync.packet || next_pass || pending_context ||
+                    surface_pass != &main.stream_restore || pixel_cursor.end != restart_end ||
+                    !surface_cursor.matches(engine, command_buffer, command_base, pixel_cursor.end, pixel_cursor.table))
+                    return event;
+                post_pixel_event_site = surface_event;
+                next = surface_event->call;
             } else if (!texture && !shader_step && sample != main.sample_upload.end() && ret == sample->return_pc) {
                 const auto& r = event.exit.state;
 
@@ -2875,6 +2895,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         }
         case Service::event_write:
+            if (post_pixel_event_site) {
+                if (!run(event_write_binding, [&](const auto& args) {
+                    return event_predecessor.apply(engine, *post_pixel_event_site, args, agc.initialized(),
+                        {command_buffer, command_base, queue_generation, pixel_cursor.end, pixel_cursor.table},
+                        context, published_context, cancel, rejected_event_caller,
+                        [&](uint64_t a) { return stack_word(engine, a); });
+                })) return event;
+                stop_after_post_pixel_event = true;
+                break;
+            }
             if (!update_active || !run(event_write_binding, [&](const auto& args) {
                 rejected_event_caller = event_caller_rejection(agc.initialized(), command_buffer, call, args,
                     [&](uint64_t a) { return stack_word(engine, a); });
@@ -3699,6 +3729,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("changed_published_registers");
                 return status;
             })) return event;
+            if (post_pixel_color && stream_surface_site && call.service == Service::cx_add)
+                post_pixel_event.published({command_buffer, command_base, queue_generation, pixel_cursor.end, pixel_cursor.table},
+                                           published_context.list, call.callers->parent);
             if (topology_step && call.service == Service::uc_add) {
                 successor->phase = StreamTopology::Phase::primitive;
                 stream_successor = *successor;
