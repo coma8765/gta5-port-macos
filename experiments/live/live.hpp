@@ -31,6 +31,8 @@ inline void write_sampler_handoff(std::ostream& out, const Result& result) {
         {"sampler_return", field.sampler_return}, {"update_frame_link", field.update_frame_link},
         {"update_return", field.update_return}, {"enclosing_frame_link", field.enclosing_frame_link},
         {"enclosing_return", field.enclosing_return}, {"sampler_helper_candidate", field.sampler_helper_candidate},
+        {"indexed_edge", field.indexed_edge}, {"indexed_selector", field.indexed_selector},
+        {"indexed_source", field.indexed_source},
     };
     const char* separator = "";
     for (const auto& [name, status] : comparisons) {

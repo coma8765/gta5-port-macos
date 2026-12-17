@@ -4,11 +4,51 @@
 #include "runtime/sampler_handoff_checks.hpp"
 
 namespace ps5::runtime {
+inline uint32_t sampler_owner_index(cpu::Engine& engine, uint64_t address) {
+    std::array<uint8_t, sizeof(uint32_t)> bytes{};
+    if (engine.memory().read(address, bytes) != cpu::CopyResult::ok)
+        throw std::runtime_error("unreadable_sampler_index");
+    return std::bit_cast<uint32_t>(bytes);
+}
+
+struct IndexedSamplerBinding {
+    uint64_t owner, slot, source;
+    bool operator==(const IndexedSamplerBinding&) const = default;
+};
+
+inline std::optional<IndexedSamplerBinding> indexed_sampler_binding(const MainCall& main, uint64_t dcb,
+                                                                    auto word, auto read_index) try {
+    if (!main.post_pixel_surface_sync || !main.post_pixel_surface_sync->sampler_successor) return {};
+    const auto& site = *main.post_pixel_surface_sync->sampler_successor;
+    const auto frame = main.nested_surface.sp, owner = main.nested_surface.storage, bias = main.topology_bias;
+    if (frame < 0x40 || frame > UINT64_MAX - 0x218 || !owner || owner > UINT64_MAX - 0x6e7 ||
+        !bias || bias > UINT64_MAX - 0x2d766f4)
+        return {};
+    const auto target = bias + 0x2d766f4;
+    if (word(frame + 0xa8) != frame + 0xd8 || word(frame + 0xb0) != bias + 0x35ca ||
+        word(frame + 0xd8) != frame + 0x128 || word(frame + 0xe0) != site.resume ||
+        word(frame + 0x128) != frame + 0x198 || word(frame + 0x130) != bias + 0x262d09 ||
+        word(frame + 0x198) != frame + 0x218 || word(frame + 0x1a0) != bias + 0x263b32 ||
+        word(frame + 0x118) != target || word(owner + 0x6e0) != target ||
+        word(frame + 0x120) != owner || word(frame + 0x178) != owner || word(frame + 0x180) != owner ||
+        word(frame + 0x50) != dcb || word(frame + 0x70) >> 32 != site.selector)
+        return {};
+    const auto source = word(frame + 0x58);
+    if (!source || word(frame + 0x68) != source || word(frame + 0x98) != source ||
+        word(frame + 0xc0) != source)
+        return {};
+    const auto slot = site.source_slot(owner, read_index);
+    if (!slot || word(*slot) != source) return {};
+    return IndexedSamplerBinding{owner, *slot, source};
+} catch (...) {
+    return {};
+}
+
 // Diagnostic only, at the existing bounded stop. No callback is selected for dispatch.
 inline SamplerHandoffChecks compare_sampler_handoff(std::optional<PostPixelSurfaceSync::Completion>& pending,
         cpu::Engine& engine, const MainCall& main, const DtInit& init, const cpu::Exit& exit,
         CommandAllocation current, const RegisterList& active, const PublishedList& saved,
-        std::stop_token cancel, auto word, auto read_text) {
+        std::stop_token cancel, auto word, auto read_text, auto read_index) {
     auto completion = std::exchange(pending, std::nullopt);
     SamplerHandoffChecks out;
     if (!completion || exit.reason != cpu::Reason::service) return out;
@@ -107,13 +147,31 @@ inline SamplerHandoffChecks compare_sampler_handoff(std::optional<PostPixelSurfa
     fields.update_return = equal(frame + 0x130, bias + 0x262d09);
     fields.enclosing_frame_link = equal(frame + 0x198, frame + 0x218);
     fields.enclosing_return = equal(frame + 0x1a0, bias + 0x263b32);
-    if (sampler_return && matches_field(fields.bind_frame_link) && matches_field(fields.sampler_frame_link) &&
-        matches_field(fields.update_frame_link) && matches_field(fields.enclosing_frame_link)) {
+    const bool links_match = matches_field(fields.bind_frame_link) && matches_field(fields.sampler_frame_link) &&
+        matches_field(fields.update_frame_link) && matches_field(fields.enclosing_frame_link);
+    if (sampler_return && links_match) {
         fields.sampler_helper_candidate = check([&]() -> std::optional<bool> {
             const auto registered = direct_call_return_target(init, registered_return, read_text);
             const auto observed = direct_call_return_target(init, *sampler_return, read_text);
             if (!registered || !observed) return false;
             return registered == observed;
+        });
+    }
+    if (!main.post_pixel_surface_sync || !main.post_pixel_surface_sync->sampler_successor || !links_match ||
+        !matches_field(fields.bind_return) || !matches_field(fields.update_return) ||
+        !matches_field(fields.enclosing_return))
+        return out;
+    const auto& indexed = *main.post_pixel_surface_sync->sampler_successor;
+    fields.indexed_edge = sampler_return ? (*sampler_return == indexed.resume ? "match" : "mismatch") : "unreadable";
+    if (!matches_field(fields.indexed_edge)) return out;
+    fields.indexed_selector = selector ? (*selector == indexed.selector ? "match" : "mismatch") : "unreadable";
+    if (matches_field(fields.indexed_selector) && matches_field(fields.owner_identity) &&
+        matches_field(fields.target_identity) && matches_field(fields.dcb_copy)) {
+        fields.indexed_source = check([&]() -> std::optional<bool> {
+            if (std::string_view(fields.source_copies) == "unreadable") return std::nullopt;
+            if (!matches_field(fields.source_copies)) return false;
+            const auto slot = indexed.source_slot(owner, read_index);
+            return slot && word(*slot) == *source;
         });
     }
     return out;

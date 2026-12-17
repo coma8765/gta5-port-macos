@@ -128,11 +128,7 @@ inline std::optional<uint64_t> direct_call_return_target(const DtInit& init, uin
     if (pc < init.text_begin || pc >= init.text_end || pc - init.text_begin < 5) return {};
     std::array<uint8_t, 5> call{};
     read(pc - call.size(), call);
-    if (call[0] != 0xe8) return {};
-    const int64_t delta = std::bit_cast<int32_t>(std::array{call[1], call[2], call[3], call[4]});
-    if (delta < 0 ? uint64_t(-delta) > pc - init.text_begin : uint64_t(delta) >= init.text_end - pc)
-        return {};
-    return pc + delta;
+    return relative_call_target(init.text_begin, init.text_end, pc, call);
 }
 
 inline bool same_context_helper(const DtInit& init, uint64_t prior, uint64_t current, auto&& read) try {

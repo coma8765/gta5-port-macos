@@ -33,6 +33,7 @@
 #include "runtime/agc_copy_guard.hpp"
 #include "runtime/agc_surface_append.hpp"
 #include "runtime/agc_post_pixel_sync.hpp"
+#include "runtime/agc_post_surface_sampler.hpp"
 #include "runtime/agc_sampler_handoff.hpp"
 #include "runtime/agc_stream_topology.hpp"
 #include "runtime/agc_cycle_sync.hpp"
@@ -459,6 +460,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     SurfaceAppend stream_surface;
     PostPixelSurfaceSync post_pixel_sync;
     std::optional<PostPixelSurfaceSync::Completion> completed_post_pixel_sync;
+    PostSurfaceSamplerSync post_surface_sampler;
+    std::optional<IndexedSamplerBinding> post_surface_binding;
+    bool post_surface_sampler_done{};
     uint64_t queue_generation{};
     size_t stream_sync_index{};
     SurfaceSyncCursor surface_cursor;
@@ -657,6 +661,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         uc_pair.begin(cancel);
         auto successor = std::exchange(stream_successor, std::nullopt);
         auto sync_predecessor = std::exchange(post_pixel_sync, {});
+        auto sampler_sync = std::exchange(post_surface_sampler, {});
         const bool continuing_restore = successor && successor->continuing();
         const bool post_pixel_color = successor && successor->color_append();
         auto cycle_compute = cycle_sync.take_compute();
@@ -665,6 +670,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         bool stream_primitive = false;
         std::optional<PlatformCall> next;
         bool post_pixel_sync_step{};
+        bool post_surface_sampler_step{};
         const auto& rebind_calls = surface_pass == &main.stream_restore ? main.stream_rebind : main.rebind_calls;
         size_t rebind_site{};
         bool compute_rebind = false;
@@ -713,15 +719,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 pending_boundary = true;
                 break;
             }
-            // Leave the first service after this verified sync at the boundary.
-            if (completed_post_pixel_sync) {
-                if (event.exit.reason == cpu::Reason::service)
-                    sampler_handoff = compare_sampler_handoff(completed_post_pixel_sync, engine, main, init, event.exit,
-                        {command_buffer, command_base, queue_generation, pixel_cursor.end, pixel_cursor.table},
-                        context, published_context, cancel, [&](uint64_t a) { return stack_word(engine, a); },
-                        [&](uint64_t address, auto& bytes) { engine.read(address, bytes); });
+            if (post_surface_sampler_done || (completed_post_pixel_sync && event.exit.reason != cpu::Reason::service))
                 return event;
-            }
             if (decoder && event.exit.reason == cpu::Reason::stopped && event.exit.state.rip == decoder->entry) {
                 const auto r = event.exit.state;
                 if (event.thread != joined_worker->thread || sample != main.sample_upload.begin() ||
@@ -744,15 +743,75 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 engine.set_service_stop(event.thread, main.decoder->at(stream.index()).entry);
                 continue;
             }
+            auto diagnose_sampler = [&](std::optional<PostPixelSurfaceSync::Completion>& pending) {
+                sampler_handoff = compare_sampler_handoff(pending, engine, main, init, event.exit,
+                    {command_buffer, command_base, queue_generation, pixel_cursor.end, pixel_cursor.table},
+                    context, published_context, cancel, [&](uint64_t a) { return stack_word(engine, a); },
+                    [&](uint64_t address, auto& bytes) { engine.read(address, bytes); },
+                    [&](uint64_t a) { return sampler_owner_index(engine, a); });
+            };
             if (event.exit.reason != cpu::Reason::service || event.exit.state.fs != active_fs ||
-                event.exit.state.rsp >= regs.rsp) return event;
+                event.exit.state.rsp >= regs.rsp ||
+                ((completed_post_pixel_sync || sampler_sync.pending()) && !startup.targets.contains(event.exit.trap_pc))) {
+                if (completed_post_pixel_sync) diagnose_sampler(completed_post_pixel_sync);
+                return event;
+            }
             const auto& binding = *startup.targets.at(event.exit.trap_pc);
-            const auto ret = stack_word(engine, event.exit.state.rsp);
+            uint64_t ret{};
+            try {
+                ret = stack_word(engine, event.exit.state.rsp);
+            } catch (...) {
+                if (!completed_post_pixel_sync) throw;
+                diagnose_sampler(completed_post_pixel_sync);
+                return event;
+            }
             shader_step = !post_pixel_color && !joining && !upload.active() && shader_upload.accepts(main.shader_upload, event.exit, ret);
             texture = !post_pixel_color && !joining && !shader_step && main.texture && (upload.active() || ret == main.texture->allocate.return_pc);
             if (joining && (event.thread != joined_worker->thread || active_fs != joined_worker->state.fs))
                 throw std::runtime_error("invalid_join_worker");
-            if (post_pixel_color) {
+            const auto standalone_sync_ready = [&] {
+                return !joining && active_fs == caller.fs && update_active && joined_workers == parked.size() &&
+                       lookup == main.launch_calls.end() && !shader_step && !texture && !successor &&
+                       !cycle_sync.active() && !cycle_compute && stream_step == StreamStep::inactive &&
+                       pixel_step == PixelStep::inactive && !target_dispatch.packet && !draw_sync.packet &&
+                       !next_pass && !pending_context && surface_pass == &main.stream_restore &&
+                       pixel_cursor.end == restart_end && surface_cursor.idle();
+            };
+            if (completed_post_pixel_sync) {
+                const CommandAllocation allocation{command_buffer, command_base, queue_generation,
+                                                   pixel_cursor.end, pixel_cursor.table};
+                auto word = [&](uint64_t a) { return stack_word(engine, a); };
+                auto read_index = [&](uint64_t a) { return sampler_owner_index(engine, a); };
+                auto diagnostic = completed_post_pixel_sync;
+                const auto* site = main.post_surface_sampler_sync ? &*main.post_surface_sampler_sync : nullptr;
+                const auto* first = site && !site->calls.empty() ? &site->calls.front() : nullptr;
+                const auto& args = event.exit.state;
+                try {
+                    if (first && standalone_sync_ready() && !scratch_ready && !relocated && !acquire_label &&
+                        !acquire_builder && !global_pending && !cancel.stop_requested() &&
+                        first->service == Service::event_write && first->trap_pc == event.exit.trap_pc &&
+                        first->return_pc == ret && first->rsp == args.rsp && first->output == args.rdi &&
+                        first->source == 16 && args.rsi == 16 && !args.rdx && first->callers &&
+                        first->callers->matches(args, word))
+                        post_surface_binding = indexed_sampler_binding(main, command_buffer, word, read_index);
+                    if (site && post_surface_binding && sampler_sync.begin(engine, completed_post_pixel_sync, *site,
+                            allocation, context, published_context, cancel, true))
+                        diagnostic.reset();
+                } catch (...) {
+                    // Leave an unreadable candidate at the original terminal trap.
+                }
+                if (diagnostic) {
+                    diagnose_sampler(diagnostic);
+                    return event;
+                }
+            }
+            if (sampler_sync.pending()) {
+                const auto* op = sampler_sync.select(*main.post_surface_sampler_sync, event.exit.trap_pc,
+                                                     ret, event.exit.state.rsp);
+                if (!standalone_sync_ready() || !op || cancel.stop_requested()) return event;
+                post_surface_sampler_step = true;
+                next = *op;
+            } else if (post_pixel_color) {
                 auto word = [&](uint64_t at) { return stack_word(engine, at); };
                 const auto registered = select_update_callback(main, ret, event.exit.state.rsp, word);
                 if (registered == main.update_calls.end() || registered->trap_pc != event.exit.trap_pc ||
@@ -761,13 +820,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 next = *registered;
             } else if (sync_predecessor.pending()) {
                 const auto* surface_sync = sync_predecessor.select(main, event.exit.trap_pc, ret, event.exit.state.rsp);
-                if (joining || active_fs != caller.fs || !update_active || joined_workers != parked.size() ||
-                    lookup != main.launch_calls.end() || shader_step || texture || successor ||
-                    cycle_sync.active() || cycle_compute ||
-                    stream_step != StreamStep::inactive || pixel_step != PixelStep::inactive ||
-                    target_dispatch.packet || draw_sync.packet || next_pass || pending_context ||
-                    surface_pass != &main.stream_restore || pixel_cursor.end != restart_end ||
-                    !surface_cursor.idle() || !surface_sync ||
+                if (!standalone_sync_ready() || !surface_sync ||
                     (sync_predecessor.first() && (scratch_ready || relocated || acquire_label || acquire_builder || global_pending)))
                     return event;
                 post_pixel_sync_step = true;
@@ -1782,13 +1835,27 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (direct_outer && (frame_step || call.service != Service::payload)) return event;
 
         if (!returned_user_service) throw std::runtime_error("invalid_platform_setup");
+        const bool standalone_sync_step = post_pixel_sync_step || post_surface_sampler_step;
         auto run = [&](auto matches, auto invoke) {
             return platform_call(call, matches, [&](const auto& args) {
+                auto word = [&](uint64_t a) { return stack_word(engine, a); };
+                const CommandAllocation allocation{command_buffer, command_base, queue_generation,
+                                                   pixel_cursor.end, pixel_cursor.table};
                 if (post_pixel_sync_step)
                     sync_predecessor.authorize(engine, *main.post_pixel_surface_sync, call, args, agc.initialized(),
-                        {command_buffer, command_base, queue_generation, pixel_cursor.end, pixel_cursor.table},
-                        context, published_context, cancel, rejected_event_caller,
-                        [&](uint64_t a) { return stack_word(engine, a); });
+                        allocation, context, published_context, cancel, rejected_event_caller, word);
+                if (post_surface_sampler_step)
+                    sampler_sync.authorize(engine, *main.post_surface_sampler_sync, call, args, agc.initialized(),
+                        allocation, context, published_context, cancel, rejected_event_caller, word,
+                        [&](uint64_t parent) {
+                            const auto& frame = *main.post_surface_sampler_sync->calls.front().callers;
+                            return parent == frame.rbp && frame.rbp <= UINT64_MAX - 15 &&
+                                   frame.parent <= UINT64_MAX - 15 && word(frame.rbp) == frame.parent &&
+                                   word(frame.rbp + 8) == frame.resume && word(frame.parent + 8) == frame.parent_resume &&
+                                   post_surface_binding &&
+                                   indexed_sampler_binding(main, command_buffer, word,
+                                       [&](uint64_t a) { return sampler_owner_index(engine, a); }) == post_surface_binding;
+                        });
                 return invoke(args);
             }, "invalid_platform_call", "invalid_platform_return",
                                  (call.service == Service::registration_query || call.service == Service::default_owner ||
@@ -2552,7 +2619,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 acquire_buffer.pin(engine, command_buffer);
                 return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
             })) return event;
-            if (!post_pixel_sync_step &&
+            if (!standalone_sync_step &&
                 (cycle_site || call.surface_sync || pixel_step == PixelStep::flush || target_sync || stream_sync))
                 surface_cursor.scratch_copied();
             scratch_ready = 0;
@@ -2638,13 +2705,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("invalid_restored_sampler");
                 return agc_acquire(engine, args, call.source ? acquire_label : 0, call.surface_sync);
             })) return event;
-            if (!post_pixel_sync_step &&
+            if (!standalone_sync_step &&
                 (cycle_site || sampling_clear || sampling_restored || target_sync || stream_sync || nested_sample == SampleStep::sync || restarted_target.published ||
                 pixel_step == PixelStep::flush || pixel_step == PixelStep::sampler ||
                 ((surface_pass == &main.pixel_follow || surface_pass == &main.after_six ||
                   post_loop) && call.surface_sync)))
                 pixel_order.returned(call);
-            if (!post_pixel_sync_step &&
+            if (!standalone_sync_step &&
                 (cycle_site || call.surface_sync || pixel_step == PixelStep::flush || target_sync || stream_sync))
                 surface_cursor.acquired(call.source != 0);
             acquire_buffer.appended(call.source != 0);
@@ -2652,7 +2719,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             global_pending = call.source != 0;
             if (!global_pending) {
                 acquire_builder = 0;
-                if (post_pixel_sync_step) break;
+                if (standalone_sync_step) break;
                 if (cycle_site) {
                     restart_end = pixel_cursor.end = stack_word(engine, command_buffer + 16);
                     break;
@@ -2914,7 +2981,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         }
         case Service::event_write:
-            if (post_pixel_sync_step) {
+            if (standalone_sync_step) {
                 if (!run(event_write_binding, [&](const auto& args) { return agc_event_write(engine, args); })) return event;
                 break;
             }
@@ -3879,6 +3946,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 restart_end = pixel_cursor.end = end;
                 completed_post_pixel_sync = std::move(done);
             } else post_pixel_sync = std::move(sync_predecessor);
+        }
+        if (post_surface_sampler_step) {
+            if (auto done = sampler_sync.returned(engine, *main.post_surface_sampler_sync, call.service, cancel)) {
+                restart_end = pixel_cursor.end = done->allocation.end;
+                post_surface_binding.reset();
+                post_surface_sampler_done = true;
+            } else post_surface_sampler = std::move(sampler_sync);
         }
         if (cycle_site) cycle_sync.returned(pixel_cursor.end);
         if (cycle_fill) cycle_sync = *cycle_compute;
