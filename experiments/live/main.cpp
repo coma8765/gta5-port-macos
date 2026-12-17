@@ -159,7 +159,11 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
                   << R"(,"restore_command_buffer":)" << std::quoted(status_of(checks.command_buffer))
                   << R"(,"uc_copy_source":)" << std::quoted(status_of(checks.source))
                   << R"(,"restore_target":)" << std::quoted(status_of(checks.target))
-                  << R"(,"uc_topology_state":)" << std::quoted(status_of(checks.topology));
+                  << R"(,"uc_topology_state":)" << std::quoted(status_of(checks.topology))
+                  << R"(,"uc_pixel_topology_state":)" << std::quoted(status_of(checks.pixel_topology))
+                  << R"(,"uc_pixel_helper_return":)" << std::quoted(status_of(checks.pixel_helper_return))
+                  << R"(,"uc_pixel_packet_bytes":)" << std::quoted(status_of(checks.pixel_packet_bytes))
+                  << R"(,"uc_pixel_packet_end":)" << std::quoted(status_of(checks.pixel_packet_end));
     }
     if (r.draw_inputs) {
         const auto& inputs = *r.draw_inputs;

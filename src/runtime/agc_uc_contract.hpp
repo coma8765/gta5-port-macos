@@ -52,10 +52,15 @@ inline RestoreChecks compare_restore(cpu::Engine& engine, const MainCall& main,
 // Necessary conditions only. Unreadable inputs leave just that observation
 // unavailable. Never use these results to authorize a service.
 inline void compare_uc_operation(RestoreChecks& checks, cpu::Engine& engine, const MainCall& main,
-        const PlatformCall& call, const cpu::Registers& args, uint64_t dcb, auto&& word) noexcept {
+        const PlatformCall& call, const cpu::Registers& args, uint64_t dcb, auto&& word,
+        const PublishedDraws* published = nullptr, uint64_t cursor_end = 0) noexcept {
     checks.source.reset();
     checks.target.reset();
     checks.topology.reset();
+    checks.pixel_topology.reset();
+    checks.pixel_helper_return.reset();
+    checks.pixel_packet_bytes.reset();
+    checks.pixel_packet_end.reset();
     if (call.service != Service::uc_copy) return;
     if (call.output == 1 && call.source && args.rsi)
         checks.source = args.rsi == call.source;
@@ -71,23 +76,51 @@ inline void compare_uc_operation(RestoreChecks& checks, cpu::Engine& engine, con
             // The topology data may still be readable.
         }
     }
-    const uint64_t slot = 0x948 + uint64_t(post.selector) * 32 + 8;
-    if (!post.state || !args.rsp || args.rsp > UINT64_MAX - 0x2a8 || !dcb ||
-        dcb > UINT64_MAX - 0x41c - 3 || owner > UINT64_MAX - slot - 7) return;
-    try {
-        bool available = true;
-        auto read = [&](uint64_t at, auto& value) {
-            available = engine.memory().read(at, {reinterpret_cast<uint8_t*>(&value), sizeof(value)})
-                        == cpu::CopyResult::ok;
-            return available;
-        };
-        const TopologyState data{args.rsp, dcb, post.selector, post.selector == 0x28};
-        uint64_t state{};
-        const bool matches = data.selected(read, owner, slot, post.state) &&
-                             data.inputs(read, state) && state == owner && data.mode(read, state);
-        if (available) checks.topology = matches;
-    } catch (...) {
-        // Preserve the original failure.
+    if (!args.rsp || args.rsp > UINT64_MAX - 0x2a8 || !dcb || dcb > UINT64_MAX - 0x41c - 3) return;
+    auto compare = [&](uint32_t selector, uint64_t record) -> std::optional<bool> {
+        const uint64_t slot = 0x948 + uint64_t(selector) * 32 + 8;
+        if (!record || owner > UINT64_MAX - slot - 7) return {};
+        try {
+            bool available = true;
+            auto read = [&](uint64_t at, auto& value) {
+                available = engine.memory().read(at, {reinterpret_cast<uint8_t*>(&value), sizeof(value)})
+                            == cpu::CopyResult::ok;
+                return available;
+            };
+            const TopologyState data{args.rsp, dcb, selector, selector == 0x28};
+            uint64_t state{};
+            const bool matches = data.selected(read, owner, slot, record) &&
+                                 data.inputs(read, state) && state == owner && data.mode(read, state);
+            if (available) return matches;
+        } catch (...) {
+            // Preserve the rejection and the independent comparison.
+        }
+        return {};
+    };
+    checks.topology = compare(post.selector, post.state);
+    if (published && !published->pixels.empty()) {
+        const auto& last = published->pixels.back();
+        if (last.buffer != dcb || last.owner != owner) return;
+        checks.pixel_topology = compare(7, last.record);
+        if (last.helper_return && post.sp && post.sp <= UINT64_MAX - 0xf7) {
+            try {
+                checks.pixel_helper_return = word(post.sp + 0xf0) == last.helper_return;
+            } catch (...) {
+                // The former helper frame may no longer be readable.
+            }
+        }
+        const auto& packet = last.snapshot;
+        if (!packet.source) return;
+        if (cursor_end)
+            checks.pixel_packet_end = cursor_end >= packet.source &&
+                                      cursor_end - packet.source == packet.bytes.size();
+        try {
+            std::array<uint8_t, PublishedDraws::pixel_bytes> bytes{};
+            if (engine.memory().read(packet.source, bytes) == cpu::CopyResult::ok)
+                checks.pixel_packet_bytes = bytes == packet.bytes;
+        } catch (...) {
+            // Packet contents and cursor extent are independent observations.
+        }
     }
 }
 

@@ -3357,7 +3357,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         rejected_restore = compare_restore(engine, main, surface_pass, next_pass, pending_context,
                             command_buffer, command_base, restart_end, pixel_cursor, word);
                         compare_uc_operation(rejected_restore, engine, main, call, event.exit.state,
-                                             command_buffer, word);
+                                             command_buffer, word, &published_draws, pixel_cursor.end);
                     }
                     throw;
                 }

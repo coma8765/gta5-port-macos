@@ -160,7 +160,10 @@ struct StreamTopology {
     void config_returned(PublishedDraws& published) {
         if (phase == Phase::config_copy) {
             // Only a successful UC copy commits the previously pinned packet.
-            if (pixel) published.pixels.push_back({dcb, *pixel});
+            if (pixel) {
+                const auto input = compute_input.value_or(ContextInput{});
+                published.pixels.push_back({dcb, *pixel, input.owner, input.compute_state, input.parent});
+            }
             phase = Phase::config_add;
         } else if (phase == Phase::config_add) phase = Phase::restore_primitive;
         else throw std::runtime_error("invalid_stream_context_phase");
