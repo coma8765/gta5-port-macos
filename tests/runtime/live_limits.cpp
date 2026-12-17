@@ -221,6 +221,17 @@ int main() {
                              R"("enclosing_frame_link":"not_checked","enclosing_return":"not_checked","sampler_helper_candidate":"not_checked",)"
                              R"("indexed_edge":"not_checked","indexed_selector":"not_checked","indexed_source":"not_checked"}})")
         throw std::logic_error("sampler check did not propagate through the live report");
+    std::ostringstream copy_json;
+    write_post_sampler_copy(copy_json, event_report.result);
+    if (!copy_json.str().empty()) throw std::logic_error("absent post-sampler copy check was serialized");
+    event_report.result.post_sampler_copy = PostSamplerCopyChecks{"match", "match", "match", "none", "one_pair",
+        "available", "match", "match", "state_or_topology_candidate", "match", "mismatch"};
+    write_post_sampler_copy(copy_json, event_report.result);
+    if (copy_json.str() != R"(,"post_sampler_copy":{"completion":"match","binding":"match","helper":"match",)"
+                           R"("caller_depth":"none","size":"one_pair","list_state":"available","list":"match",)"
+                           R"("destination":"match","source_frame":"state_or_topology_candidate","source":"match",)"
+                           R"("dcb_template":"mismatch"})")
+        throw std::logic_error("post-sampler copy check serialized incorrectly");
     parent_clear_credit();
     post_join_timing();
     upload_slices();

@@ -42,6 +42,24 @@ inline void write_sampler_handoff(std::ostream& out, const Result& result) {
     out << "}}";
 }
 
+inline void write_post_sampler_copy(std::ostream& out, const Result& result) {
+    if (!result.post_sampler_copy) return;
+    const auto& checks = *result.post_sampler_copy;
+    const std::pair<const char*, const char*> fields[]{
+        {"completion", checks.completion}, {"binding", checks.binding}, {"helper", checks.helper},
+        {"caller_depth", checks.caller_depth}, {"size", checks.size}, {"list_state", checks.list_state},
+        {"list", checks.list}, {"destination", checks.destination}, {"source_frame", checks.source_frame},
+        {"source", checks.source}, {"dcb_template", checks.dcb_template},
+    };
+    out << R"(,"post_sampler_copy":{)";
+    const char* separator = "";
+    for (const auto& [key, status] : fields) {
+        out << separator << std::quoted(key) << ':' << std::quoted(status);
+        separator = ",";
+    }
+    out << '}';
+}
+
 inline void write_post_join(std::ostream& out, const PostJoinTiming& timing) {
     if (!timing.stop.slices) {
         out << "null";
