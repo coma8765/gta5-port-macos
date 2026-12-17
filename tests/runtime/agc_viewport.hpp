@@ -3,6 +3,7 @@
 #include "runtime/agc_pair.hpp"
 #include "runtime/agc_builder.hpp"
 #include "runtime/agc_copy_guard.hpp"
+#include "runtime/agc_surface_append.hpp"
 #include "runtime/agc_compute_guard.hpp"
 #include "runtime/agc_event.hpp"
 #include "services/memory.hpp"
@@ -521,6 +522,112 @@ inline void test_surface_frame_matrix() {
     }
 }
 
+inline void test_surface_append() {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    constexpr uint64_t base = 0x600000, packet = base + 32, table = base + 16384;
+    constexpr uint64_t descriptor = 0xb00000, source = descriptor + 512, layout = descriptor + 1024;
+    constexpr uint64_t allocation_size = 4 * 1024 * 1024, end = base + 512;
+    auto engine = cpu::unicorn();
+    engine->map(base, allocation_size, 6);
+    engine->protect_data(base, allocation_size, 6);
+    engine->map(descriptor, 16384, 6);
+    auto put = [&](uint64_t address, const auto& data) {
+        engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(data)>>(data));
+    };
+    std::array<uint32_t, 32> words{};
+    for (unsigned i = 0; i < words.size(); ++i) words[i] = i + 1;
+    put(source, words);
+    put(layout, words);
+    put(layout + sizeof(words), words);
+    put(descriptor, std::array{base, base + allocation_size, end, table});
+
+    for (uint64_t depth : {0u, 32u}) {
+        const auto sp = descriptor + 0x808 + depth;
+        PlatformCall copy{Service::cx_copy, 1, 0x410000, sp, 16, source, 0x411000};
+        copy.callers = PlatformCall::Callers{sp + 56, sp + 216, copy.length, 0x412000 + depth};
+        auto add = copy;
+        add.service = Service::cx_add;
+        add.return_pc += 16;
+        MainCall main;
+        main.update_calls = {copy, add};
+        const auto& callers = *copy.callers;
+        auto parent_resume = callers.parent_resume;
+        auto word = [&](uint64_t at) {
+            if (at == callers.rbp) return callers.parent;
+            if (at == callers.rbp + 8) return callers.resume;
+            return parent_resume;
+        };
+        RegisterList active{packet, table, 1, 0, 17};
+        PublishedList saved{indirect::cx};
+        put(packet, indirect::Packet{indirect::cx, uint32_t(table), 0, 0x80000000u, 1});
+        std::array<uint32_t, 32> sentinel{};
+        put(table + 8, sentinel);
+        if (!saved.extend(*engine, active)) throw std::runtime_error("surface prefix missing");
+        SurfaceAppend append;
+        const CommandAllocation allocation{descriptor, base, 1, end, table};
+        const cpu::Registers transfer{.rsp = sp, .rdi = table + 8, .rsi = source,
+                                      .rdx = sizeof(words), .rbp = callers.rbp};
+        const cpu::Registers publish{.rsp = sp, .rdi = packet, .rsi = 16, .rbp = callers.rbp};
+        auto apply = [&](CommandAllocation current, const PlatformCall& site, const cpu::Registers& regs,
+                         uint64_t source_layout) {
+            const auto selected = select_update_callback(main, site.return_pc, regs.rsp, word);
+            if (selected == main.update_calls.end()) throw std::runtime_error("unregistered surface callback");
+            require_context_caller(true, *selected, active, site.service == Service::cx_add,
+                                   regs, main, {}, word);
+            return append.apply(*engine, current, *selected, regs, source_layout, active, saved);
+        };
+        auto reject = [&](auto&& operation) {
+            const auto before = active;
+            const auto prior = saved;
+            std::array<uint8_t, sizeof(words)> destination{}, after{};
+            auto& memory = engine->memory();
+            if (memory.read(table + 8, destination) != cpu::CopyResult::ok)
+                throw std::runtime_error("unreadable surface fixture");
+            try { operation(); }
+            catch (const std::runtime_error&) {
+                indirect::verify_list(*engine, packet, indirect::cx, table, before.count);
+                if (active.count == before.count && active.pending == before.pending &&
+                    saved.list.count == prior.list.count && saved.list.pending == prior.list.pending &&
+                    saved.bytes == prior.bytes &&
+                    memory.read(table + 8, after) == cpu::CopyResult::ok && destination == after) return;
+                throw std::runtime_error("surface rejection changed publication");
+            }
+            throw std::runtime_error("invalid surface append accepted");
+        };
+        reject([&] { apply(allocation, add, publish, layout); });
+        auto bad_copy = transfer;
+        bad_copy.rdi += 8;
+        reject([&] { apply(allocation, copy, bad_copy, layout); });
+        reject([&] { apply({descriptor, base, 1, end + 4, table}, copy, transfer, layout); });
+        engine->protect_data(table, 16384, 4);
+        reject([&] { apply(allocation, copy, transfer, layout); });
+        engine->protect_data(table, 16384, 6);
+        if (apply(allocation, copy, transfer, layout) != transfer.rdi ||
+            active.count != 1 || active.pending != 16 || saved.list.pending != 16)
+            throw std::runtime_error("surface copy published count early");
+        reject([&] { apply(allocation, copy, transfer, layout); });
+        reject([&] { apply({descriptor, base, 2, end, table}, add, publish, layout); });
+        reject([&] { apply(allocation, add, publish, layout + sizeof(words)); });
+        auto foreign = add;
+        foreign.callers->parent_resume = ++parent_resume;
+        main.update_calls[1] = foreign;
+        reject([&] { apply(allocation, foreign, publish, layout); });
+        main.update_calls[1] = add;
+        parent_resume = callers.parent_resume;
+        auto wrong_list = publish;
+        wrong_list.rdi += 4;
+        reject([&] { apply(allocation, add, wrong_list, layout); });
+        put(table + 8, uint32_t{0});
+        reject([&] { apply(allocation, add, publish, layout); });
+        put(table + 8, words);
+        if (apply(allocation, add, publish, layout) || active.count != 17 || active.pending ||
+            !saved.retained(*engine))
+            throw std::runtime_error("surface count publication failed");
+        reject([&] { apply(allocation, add, publish, layout); });
+    }
+}
+
 inline void test_restored_sampler() {
     using namespace ps5::runtime;
     constexpr uint64_t bias = 0x400000, sp = 0x100008, dcb = 0x200000, owner = 0x300000;
@@ -809,6 +916,7 @@ inline void test_agc_viewport() {
     test_restored_viewport();
     test_surface_frame();
     test_surface_frame_matrix();
+    test_surface_append();
     test_viewport_pairs<10>();
     test_viewport_pairs<16>();
 }
