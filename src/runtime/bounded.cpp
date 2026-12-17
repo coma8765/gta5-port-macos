@@ -61,6 +61,12 @@ void PausedRegisterCapture::append(gpu::SubmissionCapture& capture, DrawInputRec
     if (bottom != command_base || bottom >= top || top - bottom != 4 * 1024 * 1024 ||
         up < bottom || up > down || down > top || top - down < 3 * 4096 ||
         up - bottom != capture.commands.words.size() * sizeof(gpu::Word)) return;
+    auto submitted = [&](const StreamDispatch& dispatch) {
+        return dispatch.submitted(command_buffer, bottom, up);
+    };
+    if ((published_draws.compute.packet && !submitted(published_draws.compute)) ||
+        !std::ranges::all_of(published_draws.completed_cycles, submitted) ||
+        !published_draws.pixels_submitted(engine, command_buffer, bottom, capture.commands.words)) return;
     const bool registered = capture_agc_resources(engine, shaders, capture, down, top);
     vertex_capture.append(engine, direct_memory, capture, down, top);
     if (recording) recording->stage(engine, direct_memory, capture, top, registered);
@@ -102,7 +108,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                         deadline);
         session.bind_pad(limits.pad_input);
         if (!result.in_initializer && limits.upload_slices)
-            session.enable_upload_slices(limits.max_dispatches, limits.timeout);
+            session.enable_upload_slices(limits.max_dispatches, limits.timeout, limits.preserve_join_time);
         try {
             if (!result.in_initializer && (startup.init_env || startup.atexit)) {
                 if (startup.init_env) session.register_init_env(startup);
@@ -113,6 +119,9 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         } catch (const std::exception& error) {
             result.exit = {cpu::Reason::fault, {}, error.what()};
         }
+        result.post_join = session.post_join_timing();
+        if (result.post_join.joined.slices)
+            result.post_join.finish(result.dispatches, session.ticks(), session.execution_slices());
         result.init_env_returned = session.init_env_returned();
         result.allocation = session.allocation();
         result.ngs2_handle = session.ngs2_handle();
@@ -122,6 +131,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         result.reverb_handle = session.reverb_handle();
         result.rack_info_returned = session.rack_info_returned();
         result.agc_initialized = session.agc_initialized();
+        result.pixel_writer_rejection = session.pixel_writer_rejection();
         result.uc_copy_contract = session.uc_copy_contract();
         result.restore_checks = session.restore_checks();
         result.video_buffers_registered = session.video_buffers_registered();
@@ -282,8 +292,10 @@ void run_prepared(cpu::Engine& engine, const PreparedStartup& startup, Result& r
     result.graphics_error.reset();
     result.submission.reset();
     result.draw_inputs.reset();
+    result.pixel_writer_rejection = nullptr;
     result.uc_copy_contract = nullptr;
     result.restore_checks = {};
+    result.post_join = {};
     launch(engine, startup, result, limits, deadline, false);
 }
 

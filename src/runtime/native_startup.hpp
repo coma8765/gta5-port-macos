@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/post_join.hpp"
 
 #include "ps5/cpu.hpp"
 #include "ps5/loader.hpp"
@@ -82,6 +83,7 @@ struct PlatformCall {
     uint8_t embedded_type{};
     // Exact image-resident descriptor for a profiled update buffer.
     uint64_t image_descriptor{};
+    StatePhase state_phase{StatePhase::none};
 };
 struct TextureSites {
     PlatformCall allocate, label, map, clear, copy, release;
@@ -268,6 +270,7 @@ struct MainCall {
     PlatformCall viewport_restart{}, outer_config_restart{};
     std::array<PlatformCall, 2> outer_viewport{}, stream_viewport{}, outer_config{};
     std::vector<PlatformCall> outer_sync{}, stream_surface_sync{};
+    std::vector<std::vector<PlatformCall>> stream_cycle_sync{};
     std::vector<PlatformCall> frame_calls{}, update_gains{}, update_upload{}, update_calls{};
     std::optional<PlatformCall> gain{}, post_join_gain{}, nested_gain{}, nested_mixer{}, mixer_gain{}, master_gain{}, pitch{}, join{}, worker_sort{}, stack_sort{}, worker_delete{};
     bool (*unsigned_comparator)(cpu::Engine&, uint64_t, uint64_t, bool){};
