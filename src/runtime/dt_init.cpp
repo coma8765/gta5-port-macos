@@ -37,6 +37,7 @@
 #include "runtime/agc_post_sampler_copy.hpp"
 #include "runtime/agc_post_sampler_uc_origin.hpp"
 #include "runtime/agc_post_sampler_primitive.hpp"
+#include "runtime/agc_post_sampler_writer.hpp"
 #include "runtime/dt_init_checkpoint.hpp"
 #include "runtime/agc_sampler_handoff.hpp"
 #include "runtime/agc_stream_topology.hpp"
@@ -466,6 +467,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     PostSamplerUc post_sampler_uc;
     std::optional<PostSamplerUcPin> post_sampler_uc_origin;
     std::optional<PostSamplerPrimitive> post_sampler_primitive;
+    std::optional<PostSamplerWriter> post_sampler_writer;
     uint64_t queue_generation{};
     size_t stream_sync_index{};
     SurfaceSyncCursor surface_cursor;
@@ -675,6 +677,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         bool post_pixel_sync_step{};
         bool post_surface_sampler_step{};
         bool post_sampler_uc_step{};
+        bool post_sampler_writer_step{};
         std::optional<PlatformCall> owned_post_sampler_uc;
         const auto& rebind_calls = surface_pass == &main.stream_restore ? main.stream_rebind : main.rebind_calls;
         size_t rebind_site{};
@@ -831,6 +834,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                  !startup.targets.at(event.exit.trap_pc)->selected ||
                  startup.targets.at(event.exit.trap_pc)->selected->address != event.exit.trap_pc))
                 return event;
+            if (post_sampler_writer && post_sampler_writer->pending()) {
+                const auto& expected = *post_sampler_writer->current();
+                if (!post_sampler_writer->selects(post_sampler_writer->index, event.exit.state,
+                        event.exit.trap_pc, ret, command_buffer, command_base, queue_generation,
+                        pixel_cursor.end, pixel_cursor.table, cancel.stop_requested(),
+                        [&](uint64_t a) { return stack_word(engine, a); }) ||
+                    !post_sampler_writer->owner_matches(post_sampler_writer->profile,
+                        post_sampler_writer->calls.front().rsp, main.topology_bias,
+                        [&](uint64_t a) { return stack_word(engine, a); }) ||
+                    !binding.selected || binding.selected->address != expected.trap_pc ||
+                    event.thread != main_thread || event.exit.state.fs != active_fs)
+                    return event;
+                next = expected;
+                post_sampler_writer_step = true;
+            }
             if (post_sampler_uc_origin && main.post_sampler_uc && main.post_pixel_surface_sync) {
                 const auto& sites = *main.post_sampler_uc;
                 const auto& expected = post_sampler_uc.pending() ? sites.add : sites.copy;
@@ -891,7 +909,29 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     return event;
                 }
             }
-            if (owned_post_sampler_uc) {
+            if (post_sampler_writer_step) {
+                if (!post_sampler_writer || !post_sampler_writer->current() ||
+                    !post_sampler_writer->selects(post_sampler_writer->index, event.exit.state,
+                        event.exit.trap_pc, ret, command_buffer, command_base, queue_generation,
+                        pixel_cursor.end, pixel_cursor.table, cancel.stop_requested(),
+                        [&](uint64_t a) { return stack_word(engine, a); }) ||
+                    !post_sampler_writer->owner_matches(post_sampler_writer->profile,
+                        post_sampler_writer->calls.front().rsp, main.topology_bias,
+                        [&](uint64_t a) { return stack_word(engine, a); }) ||
+                    !binding.selected || binding.selected->address != event.exit.trap_pc ||
+                    event.thread != main_thread || event.exit.state.fs != active_fs)
+                    return event;
+                next = *post_sampler_writer->current();
+                if (next->service == Service::copy) {
+                    if (!update_active || joined_workers != parked.size() ||
+                        lookup != main.launch_calls.end() || !previous_primitive || !primitive_destination ||
+                        !post_sampler_writer->copy_matches(engine, event.exit.state, post_sampler_writer->profile,
+                            main.topology_bias, command_buffer, previous_primitive, primitive_destination,
+                            pixel_cursor.end, [&](uint64_t a) { return stack_word(engine, a); })) return event;
+                    next->source = previous_primitive + 8;
+                    next->output = primitive_destination + 8;
+                }
+            } else if (owned_post_sampler_uc) {
                 post_sampler_uc_step = true;
                 next = *owned_post_sampler_uc;
             } else if (sampler_sync.pending()) {
@@ -1811,20 +1851,32 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                            pixel_step == PixelStep::sampler)) return event;
         }
         if (direct_writer_sp) {
-            if (outer_writer && tile &&
+            if (post_sampler_writer_step) {
+                const auto topology_sp = direct_writer_sp - 0x110;
+                if (direct_writer_sp < 0x110 || topology_sp > UINT64_MAX - 0x1c8 ||
+                    stack_word(engine, topology_sp + 0x1a8) != topology_sp + 0x1c8 ||
+                    stack_word(engine, direct_writer_sp + 0x68) != direct_writer_sp + 0x98 ||
+                    stack_word(engine, direct_writer_sp + 0x70) != main.topology_bias + 0x24edd ||
+                    !post_sampler_writer->owner_matches(post_sampler_writer->profile,
+                        direct_writer_sp, main.topology_bias,
+                        [&](uint64_t a) { return stack_word(engine, a); }) ||
+                    !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end, false,
+                                          pixel_cursor.table)) return event;
+            } else if (outer_writer && tile &&
                 !direct_tail.tile_owner(direct_writer_sp, [&](uint64_t a) { return stack_word(engine, a); }, tile))
                 return event;
-            const auto expected = primitive_destination ? Service::copy :
+            const auto expected = post_sampler_writer_step ? call.service : primitive_destination ? Service::copy :
                                   direct_packet ? Service::payload : Service::sh_direct;
-            if (call.service != expected || call.rsp != direct_writer_sp + (expected == Service::sh_direct ? 0 : 32) ||
-                !(outer_writer
+            if (call.service != expected || (!post_sampler_writer_step &&
+                call.rsp != direct_writer_sp + (expected == Service::sh_direct ? 0 : 32)) ||
+                !(post_sampler_writer_step || (outer_writer
                     ? valid_outer_writer(engine, direct_writer_sp, command_buffer, main.topology_bias,
                                          main.nested_surface.storage)
                     : nested_target != &main.nested_surface
                     ? valid_nested_writer(engine, direct_writer_sp, command_buffer, main.topology_bias,
                                           *nested_target, nested_profile().selector)
                     : valid_direct_writer(engine, direct_writer_sp, command_buffer, main.topology_bias,
-                                          main.nested_surface.storage)) ||
+                                          main.nested_surface.storage))) ||
                 !valid_command_buffer(engine, command_buffer, command_base, pixel_cursor.end,
                                       expected != Service::sh_direct, pixel_cursor.table)) return event;
         }
@@ -1993,6 +2045,19 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             const auto expected_service = post_sampler_uc.pending() ? Service::uc_add : Service::uc_copy;
             if (call.service != expected_service)
                 throw std::runtime_error("invalid_post_sampler_uc_owned_service");
+        }
+        if (post_sampler_writer_step) {
+            if (!post_sampler_writer || !post_sampler_writer->current() ||
+                call.service != post_sampler_writer->current()->service ||
+                call.trap_pc != post_sampler_writer->current()->trap_pc ||
+                call.return_pc != post_sampler_writer->current()->return_pc ||
+                call.rsp != post_sampler_writer->current()->rsp ||
+                ((!post_sampler_writer_step || post_sampler_writer->current()->service != Service::copy) &&
+                 (call.output != post_sampler_writer->current()->output ||
+                  call.source != post_sampler_writer->current()->source)) ||
+                call.length != post_sampler_writer->current()->length ||
+                call.options != post_sampler_writer->current()->options)
+                throw std::runtime_error("invalid_post_sampler_writer_owned_call");
         }
         switch (call.service) {
         case Service::pad_init:
@@ -4004,6 +4069,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             post_sampler_uc.reset();
             post_sampler_uc_origin.reset();
             post_sampler_primitive.reset();
+            post_sampler_writer.reset();
             post_surface_sampler_done.reset();
             break;
         case Service::set_flip:
@@ -4400,6 +4466,35 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 const bool finished_post_sampler = post_sampler_primitive &&
                     prim_group == &post_sampler_primitive->calls;
+                if (finished_post_sampler) {
+                    if (main.target_topology.empty() || !main.primitive_copy || context.pending || config.pending ||
+                        pixel_cursor.end != restart_end ||
+                        !valid_command_buffer(engine, command_buffer, command_base, restart_end, false, pixel_cursor.table))
+                        return event;
+                    const auto writer_rsp = main.target_topology.front().rsp + 0x110;
+                    const auto sh_matches = [&](const auto& site) {
+                        return site.service == Service::sh_direct && site.rsp == writer_rsp &&
+                            site.trap_pc && site.return_pc == main.topology_bias + 0x22db2 &&
+                            site.output == command_buffer && site.source == main.topology_bias + 0x24793 &&
+                            site.length == main.topology_bias && site.options == main.topology_bias + 0x23010;
+                    };
+                    const auto payload_matches = [&](const auto& site) {
+                        return site.service == Service::payload && site.rsp == writer_rsp + 32 &&
+                            site.trap_pc && site.return_pc == main.topology_bias + 0x247a0 &&
+                            site.output == writer_rsp + 48 && site.source == command_buffer &&
+                            site.length == main.topology_bias && site.options == main.topology_bias + 0x27e00;
+                    };
+                    if (std::ranges::count_if(main.update_calls, sh_matches) != 1 ||
+                        std::ranges::count_if(main.update_calls, payload_matches) != 1) return event;
+                    const auto sh = std::ranges::find_if(main.update_calls, sh_matches);
+                    const auto payload = std::ranges::find_if(main.update_calls, payload_matches);
+                    post_sampler_writer = PostSamplerWriter::rebase(
+                        *sh, *payload, *main.primitive_copy, *post_sampler_primitive,
+                        writer_rsp, {command_buffer, command_base, queue_generation,
+                                     pixel_cursor.end, pixel_cursor.table});
+                    direct_writer_sp = post_sampler_writer->calls.front().rsp;
+                    sync_end = pixel_cursor.end = restart_end;
+                }
                 prim_group = nullptr;
                 if (finished_post_sampler) post_sampler_primitive.reset();
                 prim_index = 0;
@@ -4411,6 +4506,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 update_active = ++frame_site == main.frame_calls.end();
                 if (update_active) frame_site = main.frame_calls.begin();
             } else finish_continuation(next, launch_step, lookup, platform_calls, continued_calls);
+            if (post_sampler_writer_step && post_sampler_writer) {
+                post_sampler_writer->advance();
+                if (!post_sampler_writer->pending()) {
+                    post_sampler_writer.reset();
+                    direct_writer_sp = 0;
+                    sync_end = 0;
+                }
+            }
             // Only the pinned launch call after the parent's checked RET qualifies.
             if (launch_step && call.service == Service::bulk_zero && active_fs == caller.fs &&
                 joined_workers == parked.size() &&
