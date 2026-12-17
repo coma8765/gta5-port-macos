@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/post_join.hpp"
 #include "gpu/capture.hpp"
 #include "gpu/submission.hpp"
 #include "ps5/cpu.hpp"
@@ -72,6 +73,7 @@ class Session {
     uint64_t quantum;
     unsigned max_ticks;
     UploadSlices slices;
+    PostJoinTiming post_join;
     std::chrono::steady_clock::time_point deadline;
     std::size_t next{};
     std::optional<unsigned> previous;
@@ -97,6 +99,7 @@ class Session {
     services::Dialogs dialogs;
     services::Uds uds;
     services::Agc agc;
+    const char* rejected_pixel_writer{};
     const char* rejected_uc_copy{};
     RestoreChecks rejected_restore{};
     services::DirectMemory direct_memory;
@@ -190,6 +193,7 @@ public:
         return returned_video_handle ? video_buffers.lookup(*returned_video_handle) : nullptr;
     }
     bool video_buffers_registered() const { return video_registration() != nullptr; }
+    const char* pixel_writer_rejection() const { return rejected_pixel_writer; }
     RestoreChecks restore_checks() const { return rejected_restore; }
     const char* uc_copy_contract() const { return rejected_uc_copy; }
     bool agc_initialized() const { return agc.initialized(); }
@@ -237,10 +241,12 @@ public:
     void retire(unsigned thread);
     unsigned switches() const { return changes; }
     unsigned ticks() const { return elapsed; }
-    void enable_upload_slices(unsigned dispatches, std::chrono::milliseconds timeout) {
+    void enable_upload_slices(unsigned dispatches, std::chrono::milliseconds timeout, bool preserve_join_time) {
         if (elapsed) throw std::logic_error("session_already_running");
         slices = {dispatches, timeout};
+        slices.preserve_join_time = preserve_join_time;
     }
+    PostJoinTiming post_join_timing() const { return post_join; }
     unsigned execution_slices() const { return slices.count; }
     auto current_deadline() const { return deadline; }
 };

@@ -1,5 +1,7 @@
 #pragma once
 #include "runtime/agc_pixel.hpp"
+#include "runtime/agc_payload.hpp"
+#include "runtime/agc_pixel_frame.hpp"
 #include "runtime/agc_copy_guard.hpp"
 #include "runtime/agc_builder.hpp"
 #include "runtime/agc_uc_contract.hpp"
@@ -8,10 +10,15 @@
 #include "services/memory.hpp"
 #include "prim_update.hpp"
 #include "runtime/agc_stream_topology.hpp"
+#include "agc_cycle_sync.hpp"
+#include "runtime/agc_compute.hpp"
+#include "sync.hpp"
+#include "rebind.hpp"
+#include "runtime/agc_update_guards.hpp"
 
 #include <string_view>
 
-inline void test_agc_pixel() {
+inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
     using namespace ps5;
     constexpr uint64_t gs = 0x100020000ull, ps = 0x100030000ull, stack = 0x40000;
     constexpr uint64_t rsp = stack + 8, dst = rsp + 8;
@@ -57,7 +64,10 @@ inline void test_agc_pixel() {
     wrong.rbp += 16;
     reject(wrong, "invalid_interpolant_frame");
     auto update = args;
-    update.rsp += 512;
+    // The sync builder requires a CPU-only stack. Keep it off the page
+    // made GPU-readable by the interpolant protection control below.
+    engine->map(stack - 16384, 16384, 6);
+    update.rsp -= 8192;
     update.rbp = update.rsp + 0x38;
     update.rdi = update.rsp + 0x60;
     put(update.rdi - 4, expected);
@@ -112,7 +122,7 @@ inline void test_agc_pixel() {
     sites(main.prim_update, update.rsp + 0x80);
     sites(main.stream_prim, update.rsp);
     RegisterList cx{packet, table, 114}, sh{packet + 32, table + 4096, 12},
-                 uc{packet + 64, table + 8192, 2, 0, 4};
+                 uc{packet + 64, table + 8192, 2, 0, slot_seven_pair ? 7u : 6u};
     PublishedDraws published;
     auto seed = [&](PublishedList& saved, const RegisterList& list, uint32_t type) {
         put(list.packet, indirect::Packet{type, uint32_t(list.table), 0, 0x80000000u, uint32_t(list.count)});
@@ -376,120 +386,840 @@ inline void test_agc_pixel() {
     put(phase_sites[0].source, UcPair{0x242, 4});
     engine->map(dcb & ~uint64_t{16383}, 16384, 6);
     put(dcb + 0x41c, 4u);
-    constexpr PixelCursor cursor{base + 512, table};
+    constexpr PixelCursor cursor{base + 512, base + size - 0x8b00};
     main.stream_restore.state_return = restore.resume;
     put(dcb, std::array<uint64_t, 4>{base, base + size, cursor.end, cursor.table});
-    const auto destination = uc.table + uc.count * sizeof(UcPair);
     const auto* target = &main.nested_surface;
     StreamUcSequence flow;
     if (!history.returned(main, *group, group->size())) throw std::runtime_error("restore did not complete");
     StreamTopology phase{target, dcb, base, cursor, cx, sh, uc};
     const UcOwner operation{UcOperation::topology, &restore, target, dcb};
-    for (bool adding : {false, true}) {
-        flow.begin({});
-        const auto& op = phase_sites[adding];
-        const auto ordinary = select_update_callback(main, op.return_pc, nested_sp, word);
-        if (ordinary == main.update_calls.end() || phase.select(main, *ordinary) != &op)
-            throw std::runtime_error("wrong topology phase");
-        cpu::Registers regs{.rsp = nested_sp, .rdi = adding ? uc.packet : destination,
-            .rsi = adding ? 1 : op.source, .rdx = adding ? 0u : 8u, .rbp = caller.rbp};
-        require_context_caller(true, op, uc, adding, regs, main, published, word);
-        auto valid = [&] {
-            return phase.matches(*engine, main, op, target, dcb, base, cursor, cx, sh, uc, published, word);
-        };
-        if (!valid()) throw std::runtime_error("intact stream topology rejected");
-        const auto wrong = select_update_callback(main, phase_sites[!adding].return_pc, nested_sp, word);
-        if (wrong == main.update_calls.end() || phase.select(main, *wrong))
-            throw std::runtime_error("out-of-order UC callback selected");
-        auto detached = phase;
-        detached.cursor.end = packet;
-        put(dcb + 16, packet);
-        if (detached.matches(*engine, main, op, target, dcb, base, detached.cursor, cx, sh, uc, published, word))
-            throw std::runtime_error("accepted packet beyond command cursor");
-        put(dcb + 16, cursor.end);
-        const auto original = word(destination);
-        for (auto at : {inner.rbp, inner.rbp + 8, inner.parent, inner.parent + 8,
-                        restore.sp + 0xe8, restore.sp + 0xf0, restore.sp + 0x190, owner + restore.wrapper.slot,
-                        nested_sp + 0x1c8, dcb + 0x41c, uc.table, op.source}) {
-            auto saved = word(at);
-            put(at, saved ^ 1);
-            if (valid()) throw std::runtime_error("detached stream topology accepted");
-            put(at, saved);
-        }
-        ++uc.capacity;
-        if (valid()) throw std::runtime_error("stale UC identity accepted");
-        --uc.capacity;
-        if (!valid() || word(destination) != original || uc.count != 3)
-            throw std::runtime_error("rejected stream event changed list");
-        if (!adding) {
-            flow.copy_stream(*engine, regs, op.source, operation, uc, published.config, {});
-            phase.phase = StreamTopology::Phase::add;
-        } else if (flow.add(*engine, regs, op.source, word(op.source), operation, uc, &published.config, {}))
-            throw std::runtime_error("stream topology publication failed");
-    }
-    if (uc.count != 4 || uc.pending || !published.ready(*engine, packet))
-        throw std::runtime_error("wrong stream topology publication");
-
-    // Only the successfully published UC pair exposes the next four sites.
-    if (phase.primitive_group(main)) throw std::runtime_error("premature stream primitive");
-    phase.phase = StreamTopology::Phase::primitive;
-    std::optional<StreamTopology> armed{phase};
-    const auto* continuation = StreamTopology::entry(main, nested_sp, armed);
-    if (StreamTopology::entry(main, main.prim_update.front().rsp, std::exchange(armed, std::nullopt)) != &main.prim_update ||
-        StreamTopology::entry(main, nested_sp, armed) != &main.nested_prim)
-        throw std::runtime_error("interruption retained stream primitive");
-    if (continuation != &main.stream_topology_prim || select_primitive_group(main, nested_sp) != &main.nested_prim)
-        throw std::runtime_error("stream primitive displaced ordinary nested state");
-    std::swap(main.stream_topology_prim[2], main.stream_topology_prim[3]);
-    if (phase.primitive_group(main)) throw std::runtime_error("reordered stream primitive selected");
-    std::swap(main.stream_topology_prim[2], main.stream_topology_prim[3]);
-    put(phase_sites[0].source, uint64_t{}); // no longer authoritative
-    const auto cx_dst = cx.table + cx.count * sizeof(UcPair);
+    const auto* continuation = &main.stream_topology_prim;
     uint64_t generated{};
-    for (const auto& op : *continuation) {
-        auto regs = update;
-        regs.rsp = op.rsp;
-        regs.rbp = op.callers->rbp;
-        put(regs.rbp, op.callers->parent);
-        put(regs.rbp + 8, op.callers->resume);
-        auto owned = [&] {
-            return op.callers->matches(regs, word) &&
-                   phase.matches(*engine, main, op, target, dcb, base, cursor, cx, sh, uc, published, word);
-        };
-        if (!owned()) throw std::runtime_error("stream primitive owner lost");
-        for (auto address : {regs.rbp + 8, restore.sp + 0x190, inner.parent, destination,
-                             cx.table, sh.table, dcb + 16, nested_sp + 0x1c8}) {
-            const auto prior = word(address);
-            put(address, prior ^ 1);
-            if (owned()) throw std::runtime_error("stale primitive owner accepted");
-            put(address, prior);
-        }
-        if (op.service == Service::interpolant) {
-            regs.rdi = nested_sp + 0x60;
-            if (agc_pixel(*engine, regs, PixelFrame::update)) throw std::runtime_error("stream pixel failed");
-        } else if (op.service == Service::prim) {
-            if (agc_prim(*engine, {.rsp = op.rsp, .rdi = op.rsp + 0x120, .rsi = op.rsp + 8,
-                                   .rcx = gs, .r8 = 4})) throw std::runtime_error("stream primitive failed");
-            generated = word(op.rsp + 0x128);
-        } else {
-            const bool adding = op.service == Service::cx_add;
-            require_context_caller(true, op, cx, adding, regs, main, published, word);
-            if (!generated || word(op.source) != generated) throw std::runtime_error("wrong primitive output");
+    auto run_topology = [&] {
+        const auto before_uc = uc.count;
+        const auto destination = uc.table + before_uc * sizeof(UcPair);
+        put(caller.rbp, caller.parent);
+        put(caller.rbp + 8, caller.resume);
+        for (bool adding : {false, true}) {
+            flow.begin({});
+            const auto& op = phase_sites[adding];
+            const auto ordinary = select_update_callback(main, op.return_pc, nested_sp, word);
+            if (ordinary == main.update_calls.end() || phase.select(main, *ordinary) != &op)
+                throw std::runtime_error("wrong topology phase");
+            cpu::Registers regs{.rsp = nested_sp, .rdi = adding ? uc.packet : destination,
+                .rsi = adding ? 1 : op.source, .rdx = adding ? 0u : 8u, .rbp = caller.rbp};
+            require_context_caller(true, op, uc, adding, regs, main, published, word);
+            auto valid = [&] {
+                return phase.matches(*engine, main, op, target, dcb, base, cursor, cx, sh, uc, published, word);
+            };
+            if (!valid()) throw std::runtime_error("intact stream topology rejected");
+            const auto wrong = select_update_callback(main, phase_sites[!adding].return_pc, nested_sp, word);
+            if (wrong == main.update_calls.end() || phase.select(main, *wrong))
+                throw std::runtime_error("out-of-order UC callback selected");
+            auto detached = phase;
+            detached.cursor.end = packet;
+            put(dcb + 16, packet);
+            if (detached.matches(*engine, main, op, target, dcb, base, detached.cursor, cx, sh, uc, published, word))
+                throw std::runtime_error("accepted packet beyond command cursor");
+            put(dcb + 16, cursor.end);
+            const auto original = word(destination);
+            for (auto at : {inner.rbp, inner.rbp + 8, inner.parent, inner.parent + 8,
+                            restore.sp + 0xe8, restore.sp + 0xf0, restore.sp + 0x190, owner + restore.wrapper.slot,
+                            nested_sp + 0x1c8, dcb + 0x41c, uc.table, op.source}) {
+                auto saved = word(at);
+                put(at, saved ^ 1);
+                if (valid()) throw std::runtime_error("detached stream topology accepted");
+                put(at, saved);
+            }
+            ++uc.capacity;
+            if (valid()) throw std::runtime_error("stale UC identity accepted");
+            --uc.capacity;
+            if (!valid() || word(destination) != original || uc.count != before_uc)
+                throw std::runtime_error("rejected stream event changed list");
             if (!adding) {
-                services::guest_memcpy(engine->memory(), cx_dst, op.source, sizeof(UcPair));
-                cx.pending = 1;
-                if (!published.context.copied(*engine, cx)) throw std::runtime_error("CX copy lost");
+                flow.copy_stream(*engine, regs, op.source, operation, uc, published.config, {});
+                phase.phase = StreamTopology::Phase::add;
+            } else if (flow.add(*engine, regs, op.source, word(op.source), operation, uc, &published.config, {}))
+                throw std::runtime_error("stream topology publication failed");
+        }
+        if (uc.count != before_uc + 1 || uc.pending || !published.ready(*engine, packet))
+            throw std::runtime_error("wrong stream topology publication");
+
+        // Only the successfully published UC pair exposes the next four sites.
+        if (phase.primitive_group(main)) throw std::runtime_error("premature stream primitive");
+        phase.phase = StreamTopology::Phase::primitive;
+        std::optional<StreamTopology> armed{phase};
+        const auto* selected_group = StreamTopology::entry(main, nested_sp, armed);
+        if (StreamTopology::entry(main, main.prim_update.front().rsp, std::exchange(armed, std::nullopt)) != &main.prim_update ||
+            StreamTopology::entry(main, nested_sp, armed) != &main.nested_prim)
+            throw std::runtime_error("interruption retained stream primitive");
+        if (selected_group != continuation || select_primitive_group(main, nested_sp) != &main.nested_prim)
+            throw std::runtime_error("stream primitive displaced ordinary nested state");
+        std::swap(main.stream_topology_prim[2], main.stream_topology_prim[3]);
+        if (phase.primitive_group(main)) throw std::runtime_error("reordered stream primitive selected");
+        std::swap(main.stream_topology_prim[2], main.stream_topology_prim[3]);
+        put(phase_sites[0].source, uint64_t{}); // no longer authoritative
+        const auto cx_dst = cx.table + cx.count * sizeof(UcPair);
+        for (const auto& op : *continuation) {
+            auto regs = update;
+            regs.rsp = op.rsp;
+            regs.rbp = op.callers->rbp;
+            put(regs.rbp, op.callers->parent);
+            put(regs.rbp + 8, op.callers->resume);
+            auto owned = [&] {
+                return op.callers->matches(regs, word) &&
+                       phase.matches(*engine, main, op, target, dcb, base, cursor, cx, sh, uc, published, word);
+            };
+            if (!owned()) throw std::runtime_error("stream primitive owner lost");
+            for (auto address : {regs.rbp + 8, restore.sp + 0x190, inner.parent, destination,
+                                 cx.table, sh.table, dcb + 16, nested_sp + 0x1c8}) {
+                const auto prior = word(address);
+                put(address, prior ^ 1);
+                if (owned()) throw std::runtime_error("stale primitive owner accepted");
+                put(address, prior);
+            }
+            if (op.service == Service::interpolant) {
+                regs.rdi = nested_sp + 0x60;
+                if (agc_pixel(*engine, regs, PixelFrame::update)) throw std::runtime_error("stream pixel failed");
+            } else if (op.service == Service::prim) {
+                if (agc_prim(*engine, {.rsp = op.rsp, .rdi = op.rsp + 0x120, .rsi = op.rsp + 8,
+                                       .rcx = gs, .r8 = 4})) throw std::runtime_error("stream primitive failed");
+                generated = word(op.rsp + 0x128);
             } else {
-                if (word(cx_dst) != generated || agc_cx_add(*engine, {.rdi = packet, .rsi = 1}))
-                    throw std::runtime_error("wrong CX add");
-                ++cx.count;
-                cx.pending = 0;
-                if (!published.context.extend(*engine, cx)) throw std::runtime_error("CX publication lost");
+                const bool adding = op.service == Service::cx_add;
+                require_context_caller(true, op, cx, adding, regs, main, published, word);
+                if (!generated || word(op.source) != generated) throw std::runtime_error("wrong primitive output");
+                if (!adding) {
+                    services::guest_memcpy(engine->memory(), cx_dst, op.source, sizeof(UcPair));
+                    cx.pending = 1;
+                    if (!published.context.copied(*engine, cx)) throw std::runtime_error("CX copy lost");
+                } else {
+                    if (word(cx_dst) != generated || agc_cx_add(*engine, {.rdi = packet, .rsi = 1}))
+                        throw std::runtime_error("wrong CX add");
+                    ++cx.count;
+                    cx.pending = 0;
+                    if (!published.context.extend(*engine, cx)) throw std::runtime_error("CX publication lost");
+                }
             }
         }
-    }
+        phase.primitive_returned();
+    };
+    run_topology();
     if (cx.count != 116 || sh.count != 12 || uc.count != 4 || !published.ready(*engine, packet))
         throw std::runtime_error("wrong stream primitive list counts");
+
+    // The state helper returns on its original wrapped frame. Choose the
+    // byte wrapper first so the count cannot determine the observed service.
+    // Only the current CX return is restored. The former DCB slot is
+    // still the topology helper return, not a live service argument.
+    put(restore_sp + 0xc0, main.context_return);
+    if (word(restore_sp + 0x90) != inner.resume || restored())
+        throw std::runtime_error("missing temporary frame reuse");
+    const auto data = gs + 8192;
+    put(restore.state + 8, data);
+    put(data + 4, 0x12345678u);
+    put(data + 8, 0x123456abu);
+    main.context_pairs = {{data + 16, bias + 64, bias + 72, false},
+                          {data + 24, bias + 80, bias + 88, true}};
+    for (const auto& profile : main.context_pairs) {
+        for (bool adding : {false, true}) {
+            auto site = continuation->at(adding ? 3 : 2);
+            site.rsp = restore_sp;
+            site.source = restore_sp + 0x50;
+            site.length = profile.wrapper;
+            site.callers = PlatformCall::Callers{restore_sp + 0x38, restore_sp + 0x68, profile.wrapper, profile.caller};
+            main.update_calls.push_back(site);
+        }
+    }
+    PendingContextPair pending_cx;
+    DtInit image{};
+    image.text_begin = bias;
+    image.text_end = restore.wrapper.outer + 1;
+    const auto code_page = restore.resume & ~uint64_t{16383};
+    engine->map(code_page, 16384, 5);
+    const auto alternate = restore.resume - 16;
+    const auto unrelated = restore.resume - 32;
+    auto direct = [&](uint64_t pc, uint64_t helper) {
+        put(pc - 5, uint8_t{0xe8});
+        put(pc - 4, uint32_t(helper - pc));
+    };
+    direct(restore.resume, main.context_return);
+    direct(alternate, main.context_return);
+    direct(unrelated, main.context_return + 1);
+    constexpr uint64_t seven_slot = owner + 0xa30;
+    const auto seven_state = restore.state + 128;
+    auto context_pair = [&](unsigned index, PixelCursor live_cursor, bool seven = false) {
+        const auto selected_state = seven ? seven_state : restore.state;
+        const auto selected_data = seven ? data + 128 : data;
+        const auto& profile = main.context_pairs[index];
+        // Exercise a distinct in-image parent and the original return.
+        const auto current = index ? restore.resume : alternate;
+        put(restore_sp + 0xf0, current);
+        const auto source = restore_sp + 0x50;
+        const auto dst = cx.table + cx.count * 8;
+        const auto value = selected_data + (profile.byte ? 8 : 4);
+        put(profile.id, 0x100u + index);
+        put(source, UcPair{0x100u + index, profile.byte ? 0xabu : 0x12345678u});
+        const cpu::Registers regs{.rsp = restore_sp, .rdi = packet, .rsi = 1, .rbp = restore_sp + 0x38};
+        put(regs.rbp, restore_sp + 0x68);
+        put(regs.rbp + 8, profile.wrapper);
+        put(restore_sp + 0x70, profile.caller);
+        for (bool adding : {false, true}) {
+            const auto ret = continuation->at(adding ? 3 : 2).return_pc;
+            const auto site = select_update_callback(main, ret, restore_sp, word);
+            if (site == main.update_calls.end() || site->length != profile.wrapper)
+                throw std::runtime_error("wrong selected context wrapper");
+            auto op = *site;
+            auto owned = [&]() -> bool {
+                if (!published.cycles_retained(*engine, base) ||
+                    !phase.matches(*engine, main, op, target, dcb, base, live_cursor, cx, sh, uc, published, word))
+                    return false;
+                try {
+                    require_context_caller(true, op, cx, adding, regs, main, published, word);
+                    if (word(restore_sp + 0x68) != restore_sp + 0xb8 ||
+                        word(restore_sp + 0xc0) != main.context_return) return false;
+                    const auto selected = word(restore_sp + 0xa0);
+                    const auto parent_pc = require_stream_context(main, image, restore_sp, dcb, selected, word,
+                        [&](uint64_t at, auto& bytes) { engine->read(at, bytes); }, phase.prior_compute_data());
+                    const auto live = word(selected + 8);
+                    auto candidate = phase;
+                    candidate.require_input({main.nested_surface.storage, parent_pc.resume, live, parent_pc.compute_state}, adding);
+                    return valid_context_pair(*engine, profile.id, live + (profile.byte ? 8 : 4),
+                                              profile.byte, source, dst, adding);
+                } catch (const std::runtime_error&) {
+                    return false;
+                }
+            };
+            if (!owned()) throw std::runtime_error("post-topology CX pair rejected");
+            if (seven) {
+                const auto packet = std::exchange(phase.completed_dispatch, 0);
+                if (owned()) throw std::runtime_error("slot seven accepted before dispatch");
+                phase.completed_dispatch = packet - 4;
+                if (owned()) throw std::runtime_error("stale dispatch authorized slot seven");
+                phase.completed_dispatch = packet;
+                put(seven_slot, restore.state);
+                if (owned()) throw std::runtime_error("wrong slot seven record");
+                if (adding || phase.compute_input) {
+                    put(restore_sp + 0xa0, restore.state);
+                    put(restore_sp + 0xd4, restore.selector);
+                    if (owned()) throw std::runtime_error("selection changed during publication");
+                    put(restore_sp + 0xd4, 7u);
+                    put(restore.state + 64 + 8, selected_data);
+                    put(seven_slot, restore.state + 64);
+                    put(restore_sp + 0xa0, restore.state + 64);
+                    if (owned()) throw std::runtime_error("substituted record with identical data");
+                    put(restore_sp + 0xa0, selected_state);
+                }
+                put(seven_slot, selected_state);
+            }
+            if (phase.published_input) {
+                const auto saved = word(dst);
+                put(data + 64 + (profile.byte ? 8 : 4), word(value));
+                put(restore.state + 8, data + 64);
+                if (owned()) throw std::runtime_error("foreign CX data with identical bytes");
+                put(restore.state + 8, data);
+                const auto prior = published.completed_cycles.front().packet;
+                const auto command = word(prior);
+                put(prior, command ^ 1);
+                if (owned() || word(dst) != saved) throw std::runtime_error("stale dispatch authorized CX");
+                put(prior, command);
+            }
+            main.update_calls.push_back(op);
+            if (owned()) throw std::runtime_error("duplicate context callback accepted");
+            main.update_calls.pop_back();
+            auto& other = main.context_pairs[1 - index].wrapper;
+            const auto original = std::exchange(other, profile.wrapper);
+            if (owned()) throw std::runtime_error("ambiguous context profile accepted");
+            other = original;
+            const auto unchanged = word(dst);
+            for (auto at : {regs.rbp, regs.rbp + 8, restore_sp + 0x68, restore_sp + 0x70,
+                            restore_sp + 0xa0, restore_sp + 0xb8, restore_sp + 0xc0, restore_sp + 0xd4,
+                            restore_sp + 0xd8, restore_sp + 0xe8, restore_sp + 0x190,
+                            owner + restore.wrapper.slot, owner + 0xd50, restore.state + 8, profile.id, source, value,
+                            cx.table, sh.table, uc.table, dcb + 16}) {
+                const auto prior = word(at);
+                put(at, prior ^ 1);
+                if (owned()) throw std::runtime_error("changed post-topology CX owner accepted");
+                put(at, prior);
+            }
+            if (word(dst) != unchanged || !owned()) throw std::runtime_error("CX rejection changed state");
+            for (auto foreign : {uint64_t{}, image.text_begin - 1, image.text_end, UINT64_MAX, unrelated, alternate + 1}) {
+                put(restore_sp + 0xf0, foreign);
+                if (owned()) throw std::runtime_error("foreign CX parent accepted");
+            }
+            if (adding) {
+                put(restore_sp + 0xf0, index ? alternate : restore.resume);
+                if (owned()) throw std::runtime_error("changed in-image CX parent accepted");
+                ++phase.pending_input->owner;
+                put(restore_sp + 0xf0, current);
+                if (owned()) throw std::runtime_error("changed CX publication owner accepted");
+                --phase.pending_input->owner;
+            }
+            put(restore_sp + 0xf0, current);
+            if (!owned() || word(dst) != unchanged) throw std::runtime_error("parent rejection changed CX state");
+            phase.require_input({owner, current, selected_data, seven ? selected_state : 0}, adding);
+            if (!adding) {
+                services::guest_memcpy(engine->memory(), dst, source, 8);
+                cx.pending = 1;
+                if (!published.context.copied(*engine, cx)) throw std::runtime_error("CX suffix not retained");
+                pending_cx.copied(restore_sp, op.length, source, word(source));
+                if (!phase.context_returned(op)) throw std::runtime_error("CX copy lost its add");
+            } else {
+                put(value + 64, word(value));
+                put(selected_state + 8, selected_data + 64);
+                if (owned()) throw std::runtime_error("redirected context data accepted");
+                put(selected_state + 8, selected_data);
+                try {
+                    pending_cx.add(*engine, regs, other, source, word(source));
+                    throw std::runtime_error("foreign CX publication accepted");
+                } catch (const std::runtime_error& error) {
+                    if (std::string_view(error.what()) != "invalid_context_add") throw;
+                }
+                indirect::verify_list(*engine, packet, indirect::cx, table, cx.count);
+                put(dst, word(source) ^ 1);
+                if (owned()) throw std::runtime_error("changed CX destination accepted");
+                put(dst, word(source));
+                if (!owned() || pending_cx.add(*engine, regs, op.length, source, word(source)))
+                    throw std::runtime_error("CX publication failed");
+                ++cx.count;
+                cx.pending = 0;
+                if (!published.context.extend(*engine, cx)) throw std::runtime_error("missing CX publication");
+                const bool second = phase.published_wrapper != 0;
+                if (!phase.context_returned(op) || phase.continuing() != second ||
+                    phase.pending_input || pending_cx.pending() || phase.context_returned(op))
+                    throw std::runtime_error("wrong CX continuation");
+                op.service = Service::cx_copy;
+                op.return_pc = continuation->at(2).return_pc;
+                if (owned()) throw std::runtime_error("repeated CX wrapper accepted");
+            }
+        }
+    };
+    for (auto index : {1u, 0u}) context_pair(index, cursor);
+    if (cx.count != 118 || sh.count != 12 || uc.count != 4 || !published.ready(*engine, packet))
+        throw std::runtime_error("wrong context publication counts");
+
+    // Re-enter the registered state group at the retained count, with
+    // the current helper return and the DCB restored in its state frame.
+    auto state_group = [&](PixelCursor cursor, uint64_t record, uint64_t slot_address) {
+        const auto initial_uc = uc.count, initial_cx = cx.count;
+        const auto helper = word(restore_sp + 0xf0);
+        put(restore_sp + 0x90, dcb);
+        put(update.rsp + 0x170, UcPair{0x242, 4});
+        const auto next_uc = uc.table + uc.count * sizeof(UcPair);
+        auto retained = [&](const PlatformCall& op) {
+            return phase.matches(*engine, main, op, target, dcb, base, cursor, cx, sh, uc, published, word);
+        };
+        auto check_pixel = [&](const PlatformCall& op) {
+            if (!phase.pixel) return;
+            for (auto at : {cursor.end - 104, cursor.end - 96, cursor.end - 8,
+                            main.stream_rebind.front().source, dcb + 0xa8}) {
+                const auto saved = word(at);
+                put(at, saved ^ 1);
+                if (retained(op)) throw std::runtime_error("changed post-compute payload");
+                put(at, saved);
+            }
+            ++sh.count;
+            if (retained(op)) throw std::runtime_error("changed active shader list");
+            --sh.count;
+            phase.completed_dispatch -= 4;
+            if (retained(op)) throw std::runtime_error("detached compute dispatch");
+            phase.completed_dispatch += 4;
+            if (!retained(op) || word(dcb + 16) != cursor.end)
+                throw std::runtime_error("lost pixel packet after rejection");
+        };
+        for (bool add : {false, true}) {
+            flow.begin({});
+            const auto site = select_update_callback(main, bias + (add ? 0x32622 : 0x32612), update.rsp, word);
+            if (site == main.update_calls.end()) throw std::runtime_error("missing repeat UC site");
+            put(update.rbp, site->callers->parent);
+            put(update.rbp + 8, site->callers->resume);
+            put(parent + 8, site->callers->parent_resume);
+            require_context_caller(true, *site, uc, add, update, main, published, word);
+            if (stream_config_call(*site, restore_sp, uc, published.config.list) ||
+                !retained(*site) || retained(group->front()) ||
+                !valid_uc_pair(*engine, main.uc_template, record + 16, site->source, next_uc, add))
+                throw std::runtime_error("invalid repeat UC operation");
+            check_pixel(*site);
+            const auto before = word(next_uc);
+            for (auto at : {restore_sp + 0xf0, restore_sp + 0x90, restore_sp + 0x190, restore.state + 8,
+                            owner + 0xd50, slot_address, record + 8, restore_sp + 0xd4, restore_sp + 0xa0, cx.table, sh.table, uc.table, dcb + 16}) {
+                const auto saved = word(at);
+                put(at, saved ^ 1);
+                if (retained(*site)) throw std::runtime_error("stale repeat UC owner");
+                put(at, saved);
+            }
+            auto interrupted = std::optional{phase};
+            auto unrelated = std::exchange(interrupted, std::nullopt);
+            if (interrupted || unrelated->matches(*engine, main, phase_sites[add], target, dcb, base,
+                    cursor, cx, sh, uc, published, word)) throw std::runtime_error("unrelated UC continuation");
+            ++published.context.list.count;
+            if (retained(*site)) throw std::runtime_error("stale repeat CX count");
+            --published.context.list.count;
+            if (!retained(*site) || word(next_uc) != before) throw std::runtime_error("repeat rejection wrote data");
+            if (!add)
+                flow.copy_stream(*engine, {.rsp = update.rsp, .rdi = next_uc, .rsi = site->source, .rdx = 8},
+                                 site->source, producer, uc, published.config, {});
+            else if (flow.add(*engine, {.rsp = update.rsp, .rdi = uc.packet, .rsi = 1}, site->source,
+                              word(site->source), producer, uc, &published.config, {}))
+                throw std::runtime_error("repeat UC publication failed");
+            phase.config_returned(published);
+            if (retained(*site)) throw std::runtime_error("duplicate repeat UC accepted");
+        }
+        const auto next_cx = cx.table + cx.count * sizeof(UcPair);
+        for (const auto& op : *group) {
+            auto regs = update;
+            regs.rsp = op.rsp;
+            regs.rbp = op.callers->rbp;
+            put(regs.rbp, op.callers->parent);
+            put(regs.rbp + 8, op.callers->resume);
+            if (!op.callers->matches(regs, word) || !retained(op))
+                throw std::runtime_error("repeat primitive owner lost");
+            check_pixel(op);
+            put(restore_sp + 0xf0, helper == alternate ? restore.resume : alternate);
+            if (retained(op)) throw std::runtime_error("previous state return reclaimed primitive");
+            put(restore_sp + 0xf0, helper);
+            if (op.service == Service::interpolant) {
+                if (agc_pixel(*engine, regs, PixelFrame::update)) throw std::runtime_error("repeat interpolant");
+            } else if (op.service == Service::prim) {
+                if (agc_prim(*engine, {.rsp = op.rsp, .rdi = op.rsp + 0x120, .rsi = op.rsp + 8,
+                                       .rcx = gs, .r8 = 4})) throw std::runtime_error("repeat primitive");
+                generated = word(op.rsp + 0x128);
+            } else {
+                const bool add = op.service == Service::cx_add;
+                require_context_caller(true, op, cx, add, regs, main, published, word);
+                if (!generated || word(op.source) != generated) throw std::runtime_error("repeat primitive bytes");
+                if (!add) {
+                    services::guest_memcpy(engine->memory(), next_cx, op.source, sizeof(UcPair));
+                    cx.pending = 1;
+                    if (!published.context.copied(*engine, cx)) throw std::runtime_error("repeat CX copy");
+                } else {
+                    if (word(next_cx) != generated || agc_cx_add(*engine, {.rdi = packet, .rsi = 1}))
+                        throw std::runtime_error("repeat CX publication");
+                    ++cx.count;
+                    cx.pending = 0;
+                    if (!published.context.extend(*engine, cx)) throw std::runtime_error("repeat CX retention");
+                }
+            }
+        }
+        if (uc.count != initial_uc + 1 || cx.count != initial_cx + 1 || !published.ready(*engine, packet) ||
+            !history.returned(main, *group, group->size())) throw std::runtime_error("incomplete repeat restore");
+    };
+    state_group(cursor, restore.state, owner + 0xd50);
+    auto retained = [&](const PlatformCall& op) {
+        return phase.matches(*engine, main, op, target, dcb, base, cursor, cx, sh, uc, published, word);
+    };
+    phase = phase.next_cycle(cx, sh, uc);
+    put(inner.rbp, inner.parent);
+    put(inner.rbp + 8, inner.resume);
+    put(inner.parent, restore.sp + 0xe8);
+    put(inner.parent + 8, inner.parent_resume);
+    put(nested_sp + 0x1c0, restore.state);
+    put(nested_sp + 0x1c8, dcb);
+    put(nested_sp + 0x1d4, 0u);
+    put(phase_sites[0].source, UcPair{0x242, 4});
+    if (!retained(phase_sites[0])) throw std::runtime_error("lost helper across restore cycle");
+    put(restore_sp + 0xf0, restore.resume);
+    if (retained(phase_sites[0])) throw std::runtime_error("stale parent reclaimed topology");
+    put(restore_sp + 0xf0, alternate);
+
+    live_profile::SyncSites builders(bias, dcb, [](auto, auto address, auto) { return address; });
+    builders.append(main.update_calls, restore_sp, restore_sp + 0xf8, 0x1cffe, 0x261efd);
+    builders.append(main.update_calls, restore_sp, restore_sp + 0x138, 0x1d527, 0x1c8c4);
+    builders.append_sampler(main.update_calls, restore_sp + 0x600);
+    builders.append_cycle(main);
+    CycleSync sync;
+    const auto& first_sync = main.stream_cycle_sync.front().front();
+    if (sync.starts(main, phase, first_sync.return_pc, first_sync.rsp))
+        throw std::runtime_error("premature cycle sync");
+    run_topology();
+    std::optional<StreamTopology> entry{phase};
+    uint64_t first_upload{};
+    for (size_t cycle = 0; cycle < 2; ++cycle) {
+        const auto cycle_cursor = PixelCursor{word(dcb + 16), cursor.table};
+        const auto& events = main.stream_cycle_sync[cycle];
+        const auto& first_event = events.front();
+        const auto frame = *first_event.callers;
+        put(frame.rbp, frame.parent);
+        put(frame.rbp + 8, frame.resume);
+        put(frame.parent + 8, frame.parent_resume);
+        cpu::Registers event_args{.rsp = restore_sp - 0x70, .rdi = dcb, .rsi = 16, .rbp = frame.rbp};
+        auto begin = [&] {
+            return sync.begin(main, image, entry, first_event.return_pc, event_args, word,
+                              [&](uint64_t a, auto& bytes) { engine->read(a, bytes); });
+        };
+        event_args.rsi = 46;
+        if (begin()) throw std::runtime_error("sync skipped event 16");
+        event_args.rsi = 16;
+        put(frame.parent + 8, uint64_t{});
+        if (begin()) throw std::runtime_error("foreign sync caller");
+        put(frame.parent + 8, frame.parent_resume);
+        if (!begin() || begin()) throw std::runtime_error("wrong cycle sync entry");
+        if (entry->uc.count != uc.count || entry->cx.count != cx.count || entry->sh.count != sh.count)
+            throw std::runtime_error("sync recounted published lists");
+        entry.reset();
+        CycleFlushFixture flush;
+        SurfaceSyncCursor written;
+        PixelSyncOrder order;
+        SyncBuilder builder;
+        auto live = [&] {
+            return published.cycles_retained(*engine, base) &&
+                   sync.retained(*engine, main, target, dcb, base, cycle_cursor, written, cx, sh, uc, published, word);
+        };
+        if (cycle) {
+            const auto before = word(dcb + 16);
+            const auto original = word(first_upload);
+            put(first_upload, original ^ 1);
+            if (live() || published.ready(*engine, packet)) throw std::runtime_error("changed earlier upload retained");
+            put(first_upload, original);
+            if (!live() || word(dcb + 16) != before) throw std::runtime_error("stale sync changed cursor");
+        }
+        for (size_t i = 0; i < events.size(); ++i) {
+            const auto& expected_site = events[i];
+            if (i + 1 < events.size() && sync.select(events[i + 1].return_pc, events[i + 1].rsp, word))
+                throw std::runtime_error("out-of-order cycle service");
+            put(frame.parent + 8, frame.parent_resume + 1);
+            if (sync.select(expected_site.return_pc, expected_site.rsp, word))
+                throw std::runtime_error("changed cycle caller");
+            put(frame.parent + 8, frame.parent_resume);
+            const auto request = sync.select(expected_site.return_pc, expected_site.rsp, word);
+            if (!request || !order.accepts(*request, false) || !builder.accepts(*request))
+                throw std::runtime_error("wrong cycle service");
+            if (request->service == Service::event_write) {
+                const auto before = word(dcb + 16);
+                for (auto at : {cx.table, sh.table, uc.table, dcb + 16, restore_sp + 0x190, owner + restore.wrapper.slot}) {
+                    const auto prior = word(at);
+                    put(at, prior ^ 1);
+                    if (live()) throw std::runtime_error("stale cycle event owner");
+                    put(at, prior);
+                }
+                if (!live() || word(dcb + 16) != before) throw std::runtime_error("cycle rejection changed cursor");
+                event_args.rsi = request->source;
+                if (!request->callers->matches(event_args, word) || agc_event_write(*engine, event_args) != before ||
+                    word(before) != ((request->source == 16 ? 0x410ull : request->source) << 32 | 0xc0004600u))
+                    throw std::runtime_error("wrong cycle event packet");
+                written.event_written();
+            } else {
+                if (!live()) throw std::runtime_error("sync lost list or command cursor");
+                flush.invoke(*engine, *request, base, dcb, written, put, word);
+            }
+            builder.returned(*request);
+            order.returned(*request);
+            sync.returned(word(dcb + 16));
+        }
+        if (sync.active() || word(dcb + 16) != cycle_cursor.end + 24 + sizeof(scratch_words) + 64 || !published.ready(*engine, packet))
+            throw std::runtime_error("cycle events lost register publication");
+
+        // Replay the same registered compute trio at the completed flush's
+        // depth. No ordinary callback is added at the new stack location.
+        const auto upload_sp = first_event.rsp - 1808;
+        const auto original_sp = upload_sp + 64;
+        const auto registered = main.update_calls.size();
+        for (auto service : {Service::sh_upload, Service::compute_list, Service::compute_dispatch}) {
+            PlatformCall op{service, bias + 4, bias + main.update_calls.size(),
+                            original_sp + (service == Service::sh_upload ? 0 : 32), dcb, bias + 32, bias + 48};
+            op.parent_return = bias + 64;
+            if (service == Service::sh_upload)
+                op.callers = PlatformCall::Callers{original_sp + 24, original_sp + 0xe8, bias + 80, 0};
+            main.update_calls.push_back(op);
+        }
+        const auto source_list = ps + 4096 + 64;
+        put(source_list, std::array<uint32_t, 20>{0x20c, 11, 0x20d, 12, 0x212, 13, 0x212, 14,
+            0x216, 15, 0x217, 16, 0x21b, 17, 0x220, 18, 0x221, 19, 0x222, 20});
+        const auto surface = base + 8192;
+        put(upload_sp + 136, std::array<uint32_t, 8>{uint32_t(surface), 16u << 16, 17, 0x4bfac, 1, 2, 3, 4});
+        const auto begin_compute = word(dcb + 16);
+        if (!cycle) first_upload = begin_compute;
+        PixelCursor current_cursor{begin_compute, cursor.table};
+        auto pending_compute = sync.take_compute();
+        const PlatformCall fill{Service::fill, bias, bias + 16, upload_sp + 32, upload_sp + 136, 0, 32};
+        if (!pending_compute || sync.take_compute()) throw std::runtime_error("compute ownership consumed twice");
+        for (auto out : {dcb, cx.table, upload_sp, first_event.rsp - 16, UINT64_MAX}) {
+            auto unrelated = fill;
+            unrelated.output = out;
+            if (pending_compute->allow_fill(unrelated)) throw std::runtime_error("foreign compute fill");
+        }
+        if (!pending_compute->allow_fill(fill) || pending_compute->allow_fill(fill))
+            throw std::runtime_error("unbounded compute fill");
+        auto& saved_dispatch = published.cycle_compute.emplace();
+        if (published.ready(*engine, packet)) throw std::runtime_error("unverified upload captured");
+        for (size_t i = 0; i < 3; ++i) {
+            const auto ordinary = main.update_calls[registered + i];
+            const auto current_sp = upload_sp + (i ? 32 : 0);
+            auto select = [&] {
+                return pending_compute->compute_site(main, ordinary.service, ordinary.return_pc, current_sp);
+            };
+            auto valid = [&] {
+                return pending_compute->retained(*engine, main, target, dcb, base, current_cursor, written,
+                                                 cx, sh, uc, published, word) &&
+                       saved_dispatch.can_append(*engine, dcb, base, current_cursor.end, cursor.table);
+            };
+            const auto op = select();
+            if (!op || op->rsp != current_sp || op->return_pc != ordinary.return_pc ||
+                (!i && (!op->callers || op->callers->rbp != upload_sp + 24 ||
+                        op->callers->parent != upload_sp + 0xe8)) ||
+                pending_compute->compute_site(main, ordinary.service, ordinary.return_pc, current_sp + 8) ||
+                pending_compute->compute_site(main, ordinary.service, ordinary.return_pc + 1, current_sp))
+                throw std::runtime_error("wrong cycle compute site");
+            main.update_calls.push_back(ordinary);
+            if (select()) throw std::runtime_error("ambiguous compute callback");
+            main.update_calls.pop_back();
+            for (auto at : {dcb + 16, dcb + 24, cx.table, sh.table, uc.table, restore_sp + 0x190,
+                            i ? begin_compute : dcb, i == 2 ? begin_compute + 40 : dcb}) {
+                const auto prior = word(at);
+                put(at, prior ^ 1);
+                if (valid()) throw std::runtime_error("changed cycle compute owner");
+                put(at, prior);
+            }
+            if (!valid() || (i && published.ready(*engine, packet)))
+                throw std::runtime_error("wrong partial compute publication");
+            const auto at = !i ? agc_sh_upload(*engine, {.rsp = current_sp, .rdi = dcb, .rsi = 0x240,
+                                                          .rdx = current_sp + 136, .rcx = 8}) :
+                            i == 1 ? agc_compute_list(*engine, {.rdi = dcb, .rsi = source_list, .rdx = 10}) :
+                            agc_compute_dispatch(*engine, {.rdi = dcb, .rsi = 17, .rdx = 1, .rcx = 1, .r8 = 0x21});
+            if (!i && (saved_dispatch.pin(*engine, dcb, base, at, cursor.table, 18) ||
+                       published.ready(*engine, packet))) throw std::runtime_error("failed first pin captured");
+            if (at != current_cursor.end || !saved_dispatch.pin(*engine, dcb, base, at, cursor.table, 17))
+                throw std::runtime_error("lost cycle compute packet");
+            current_cursor.end = word(dcb + 16);
+            if (i < 2) {
+                if (pending_compute->after_dispatch(*engine, saved_dispatch, current_cursor) ||
+                    published.finish_cycle(*engine, base)) throw std::runtime_error("partial dispatch rearmed sync");
+                pending_compute->advanced(current_cursor.end);
+                sync = *pending_compute;
+                pending_compute = sync.take_compute();
+            }
+        }
+        auto stale = current_cursor;
+        stale.end -= 4;
+        if (pending_compute->after_dispatch(*engine, saved_dispatch, stale))
+            throw std::runtime_error("stale dispatch cursor rearmed sync");
+        entry = pending_compute->after_dispatch(*engine, saved_dispatch, current_cursor);
+        if (!entry || pending_compute->after_dispatch(*engine, saved_dispatch, current_cursor) ||
+            current_cursor.end != begin_compute + 148 || published.ready(*engine, packet) ||
+            saved_dispatch.can_append(*engine, dcb, base, current_cursor.end, cursor.table) ||
+            !published.finish_cycle(*engine, base) || !published.ready(*engine, packet) ||
+            published.completed_cycles.size() != cycle + 1)
+            throw std::runtime_error("wrong completed compute publication");
+        for (auto at : {begin_compute + 32, begin_compute + 120, begin_compute + 132}) {
+            const auto prior = word(at);
+            put(at, prior ^ 1);
+            if (published.ready(*engine, packet)) throw std::runtime_error("changed cycle dispatch captured");
+            put(at, prior);
+        }
+        main.update_calls.resize(registered);
+    }
+    // A later dispatch must not displace the first at capture time.
+    for (auto at : {first_upload + 32, first_upload + 120, first_upload + 132}) {
+        const auto prior = word(at);
+        put(at, prior ^ 1);
+        if (published.ready(*engine, packet)) throw std::runtime_error("earlier compute packet forgotten");
+        put(at, prior);
+    }
+
+    // A dispatch offers one successor. An unrelated operation consumes
+    // its opportunity, while a fresh CX pair uses the current DCB cursor.
+    auto interrupted = entry;
+    const auto current = PixelCursor{word(dcb + 16), cursor.table};
+    if (!entry || std::exchange(interrupted, std::nullopt)->matches(
+            *engine, main, group->front(), target, dcb, base, current, cx, sh, uc, published, word) || interrupted)
+        throw std::runtime_error("unrelated operation retained CX ownership");
+    phase = *std::exchange(entry, std::nullopt);
+    put(restore_sp + 0xc0, main.context_return);
+    put(restore_sp + 0xd4, restore.selector);
+    const auto prior_cx = cx.count;
+    if (slot_seven_pair) {
+        put(restore_sp + 0xd4, 7u);
+        put(restore_sp + 0xa0, seven_state);
+        put(seven_slot, seven_state);
+        put(seven_state + 8, data + 128);
+        put(data + 132, 0x12345678u);
+        put(data + 136, 0x123456abu);
+        context_pair(*slot_seven_pair, current, true);
+        if (cx.count != prior_cx + 1 || PostDrawContext::supports_selector(7) || !published.ready(*engine, packet))
+            throw std::runtime_error("slot seven publication changed ordinary state");
+        auto pending = std::optional{phase};
+        auto consumed = std::exchange(pending, std::nullopt);
+        if (pending || consumed->matches(*engine, main, group->front(), target, dcb, base, current,
+                                         cx, sh, uc, published, word))
+            throw std::runtime_error("interrupted slot seven advanced");
+        context_pair(1 - *slot_seven_pair, current, true);
+        if (cx.count != prior_cx + 2 || !phase.continuing() || !published.ready(*engine, packet))
+            throw std::runtime_error("slot seven second publication missing");
+        if (*slot_seven_pair == 0) {
+            const auto bind_sp = restore_sp - 0x110;
+            live_profile::append_rebind_group(main.stream_rebind, bias, bind_sp);
+            PixelRebind bind;
+            RegisterSnapshot<256> generated_map;
+            put(restore_sp + 0x90, dcb);
+            put(bind_sp + 0x1a8, ps);
+            put(dcb + 0xa8, ps);
+            put(main.stream_rebind.front().source, ps);
+            put(ps + 0x18, ps + 512);
+            put(ps + 0x20, ps + 640);
+            put(ps + 0x58 + 3, uint8_t{9});
+            put(ps + 0x58 + 4, uint8_t{6});
+            put(ps + 512, std::array<uint64_t, 9>{1,2,3,4,5,6,7,8,9});
+            put(ps + 640, std::array<uint64_t, 6>{10,11,12,13,14,15});
+            const auto old_cx = cx.count, old_sh = sh.count;
+            for (size_t i = 0; i < main.stream_rebind.size(); ++i) {
+                const auto& op = main.stream_rebind[i];
+                const auto& frame = *op.callers;
+                cpu::Registers regs{.rsp = op.rsp, .rdi = op.rsp + 8, .rsi = gs, .rdx = ps, .rbp = frame.rbp};
+                put(frame.rbp, frame.parent);
+                put(frame.rbp + 8, frame.resume);
+                put(frame.parent + 8, frame.parent_resume);
+                auto valid = [&] {
+                    auto candidate = phase;
+                    return op.callers->matches(regs, word) && candidate.select_rebind(main, bind, i) &&
+                           candidate.matches(*engine, main, op, target, dcb, base, current, cx, sh, uc, published, word);
+                };
+                if (!valid()) throw std::runtime_error("slot seven rebind rejected");
+                for (auto at : {frame.rbp + 8, seven_slot, seven_state + 8, restore.state + 8,
+                                restore_sp + 0xf0, restore_sp + 0x190, cx.table, sh.table, uc.table, dcb + 16}) {
+                    const auto saved = word(at);
+                    put(at, saved ^ 1);
+                    if (valid()) throw std::runtime_error("stale rebind owner");
+                    put(at, saved);
+                }
+                ++published.shader.list.count;
+                if (valid()) throw std::runtime_error("stale rebind list");
+                --published.shader.list.count;
+                if (phase.select_rebind(main, bind, (i + 1) % 7) || !phase.select_rebind(main, bind, i))
+                    throw std::runtime_error("wrong rebind order");
+                if (op.service == Service::interpolant) {
+                    if (regs.rdx != word(op.output + 0xa8) || regs.rdx != word(op.length) ||
+                        agc_pixel(*engine, regs) || !generated_map.pin(*engine, regs.rdi))
+                        throw std::runtime_error("rebind interpolation failed");
+                } else {
+                    const bool context = op.service == Service::cx_copy || op.service == Service::cx_add;
+                    auto& list = context ? cx : sh;
+                    auto& saved = context ? published.context : published.shader;
+                    const auto dest = list.table + list.count * 8;
+                    if (op.service == Service::cx_copy || op.service == Service::sh_copy) {
+                        const auto src = op.output ? op.source : word(ps + (context ? 0x18 : 0x20));
+                        list.pending = op.output ? op.output : (word(ps + 0x58) >> (context ? 24 : 32)) & 255;
+                        if (op.output && !generated_map.matches(*engine, src))
+                            throw std::runtime_error("wrong generated mapping");
+                        services::guest_memcpy(engine->memory(), dest, src, list.pending * 8);
+                        if (!saved.copied(*engine, list)) throw std::runtime_error("rebind copy");
+                    } else {
+                        if (i == 6 && !generated_map.matches(*engine, generated_map.source, dest))
+                            throw std::runtime_error("wrong mapping publication");
+                        if ((context ? agc_cx_add : agc_sh_add)(*engine, {.rdi = list.packet, .rsi = list.pending}))
+                            throw std::runtime_error("rebind add");
+                        list.count += std::exchange(list.pending, 0);
+                        if (!saved.extend(*engine, list)) throw std::runtime_error("rebind publication");
+                    }
+                }
+                if (!phase.rebind_returned(op.service, cx, sh)) throw std::runtime_error("rebind list progress");
+                bind.advance(i);
+                if (valid()) throw std::runtime_error("duplicate rebind callback");
+            }
+            if (bind.pending() || cx.count != old_cx + 41 || sh.count != old_sh + 6 ||
+                !published.ready(*engine, packet)) throw std::runtime_error("rebind counts");
+
+            const auto writer = restore_sp - 64;
+            main.update_calls.push_back({Service::pixel_direct, 1, bias + 0x22db2, writer, dcb});
+            main.update_calls.push_back({Service::payload, 3, bias + 0x247a0, writer + 32, writer + 48, dcb});
+            const auto direct = select_update_callback(main, bias + 0x22db2, writer, word);
+            const auto payload = select_update_callback(main, bias + 0x247a0, writer + 32, word);
+            if (direct == main.update_calls.end() || direct->service != Service::pixel_direct ||
+                payload == main.update_calls.end() || payload->service != Service::payload)
+                throw std::runtime_error("missing registered pixel callback");
+            const auto& reserve = *direct;
+            const auto& lookup = *payload;
+            main.topology_bias = bias;
+            put(writer + 16, uint64_t{24});
+            put(writer + 0x68, writer + 0xa8);
+            put(writer + 0x70, bias + 0x25ae3);
+            put(writer + 0xb0, bias + 0x1d434);
+            auto live = current;
+            const char* reason{};
+            auto valid = [&](const PlatformCall& call) {
+                reason = "";
+                return phase.matches(*engine, main, call, target, dcb, base, live, cx, sh, uc, published, word, &reason);
+            };
+            if (valid(reserve)) throw std::runtime_error("writer before completed rebind");
+            phase.phase = StreamTopology::Phase::pixel_writer;
+            for (const auto& op : {reserve, lookup}) {
+                const bool query = op.service == Service::payload;
+                if (!valid(op) || valid(query ? reserve : lookup) || valid(group->front()))
+                    throw std::runtime_error("wrong slot seven writer order");
+                const auto end = word(dcb + 16);
+                auto reject_other = [&](uint64_t inner, uint64_t outer, bool registered) {
+                    put(writer + 0x70, bias + inner);
+                    put(writer + 0xb0, bias + outer);
+                    if (valid_pixel_frame(*engine, writer, bias) != registered || valid(op) ||
+                        std::string_view(reason) != "invalid_stream_pixel_frame" || word(dcb + 16) != end)
+                        throw std::runtime_error("foreign pixel writer");
+                };
+                reject_other(0x256e3, 0x1d46d, true);
+                reject_other(0x255e3, 0x1d4a3, true);
+                reject_other(0x255e3, 0x1d434, false);
+                reject_other(0x25ae3, 0x1d46d, false);
+                put(writer + 0x70, bias + 0x25ae3);
+                put(writer + 0xb0, bias + 0x1d434);
+                for (auto at : {writer + 16, writer + 0x70, seven_slot, seven_state + 8, restore_sp + 0x190,
+                                main.stream_rebind.front().source, dcb + 0xa8,
+                                cx.table, sh.table, uc.table, dcb + 16, dcb + 24}) {
+                    const auto prior = word(at);
+                    put(at, prior ^ 1);
+                    const std::string_view expected =
+                        at == writer + 16 ? "invalid_stream_pixel_words" :
+                        at == writer + 0x70 ? "invalid_stream_pixel_frame" :
+                        at == seven_slot || at == seven_state + 8 || at == restore_sp + 0x190 ? "invalid_stream_pixel_owner" :
+                        at == main.stream_rebind.front().source || at == dcb + 0xa8 ? "invalid_stream_pixel_active_shader" :
+                        at == dcb + 16 || at == dcb + 24 ? "invalid_stream_context_buffer" : "invalid_stream_context_lists";
+                    if (valid(op) || expected != reason) throw std::runtime_error("wrong pixel rejection");
+                    put(at, prior);
+                }
+                if (!valid(op) || word(dcb + 16) != end) throw std::runtime_error("pixel rejection changed cursor");
+                if (!query) {
+                    if (live.reserve(*engine, {.rdi = dcb, .rsi = 12, .rcx = 24}, base, 24) != current.end ||
+                        live.end != current.end + 104) throw std::runtime_error("slot seven reservation");
+                    phase.phase = StreamTopology::Phase::pixel_payload;
+                    auto pending = std::optional{phase};
+                    auto interrupted = std::exchange(pending, std::nullopt);
+                    if (pending || interrupted->matches(*engine, main, reserve, target, dcb, base, live,
+                                                        cx, sh, uc, published, word))
+                        throw std::runtime_error("interrupted payload reused");
+                } else if (agc_payload<24>(*engine, {.rdi = op.output, .rsi = current.end, .rdx = 1}, 12) ||
+                           word(op.output) != current.end + 8 || word(dcb + 16) != end)
+                    throw std::runtime_error("slot seven lookup");
+            }
+            auto wrong = live;
+            wrong.end -= 4;
+            if (phase.payload_returned(wrong, current.end) || phase.payload_returned(live, current.end + 4) ||
+                !phase.payload_returned(live, current.end) || phase.payload_returned(live, current.end) ||
+                phase.select_rebind(main, bind, 0))
+                throw std::runtime_error("invalid slot seven payload transition");
+            // The guest writes after lookup. Neither header word may change.
+            put(current.end + 8, uint64_t{42});
+            put(live.end - 8, uint64_t{17});
+            const auto header = word(current.end);
+            for (auto bit : {1ull, 1ull << 32}) {
+                put(current.end, header ^ bit);
+                if (phase.pin_pixel(*engine)) throw std::runtime_error("changed slot seven header");
+            }
+            put(current.end, header);
+            if (!phase.pin_pixel(*engine) || phase.pin_pixel(*engine))
+                throw std::runtime_error("slot seven payload pin");
+            put(seven_state + 16, 4u);
+            state_group(live, seven_state, seven_slot);
+            if (published.pixels.size() != 1 || published.pixels.front().snapshot.source != current.end ||
+                !published.cycles_retained(*engine, base) || word(dcb + 16) != live.end)
+                throw std::runtime_error("lost compute history after pixel packet");
+            return;
+        }
+        put(seven_state + 16, 4u);
+        state_group(current, seven_state, seven_slot);
+        return;
+    }
+    for (auto index : {1u, 0u}) context_pair(index, current);
+    if (cx.count != prior_cx + 2 || phase.phase != StreamTopology::Phase::config_copy ||
+        phase.uc.count != uc.count || phase.cx.count != cx.count || !published.ready(*engine, packet))
+        throw std::runtime_error("wrong post-compute CX continuation");
 
     // A second registration with the same UC key cannot be resolved by
     // vector order. Exercise both orders for copy and count publication.

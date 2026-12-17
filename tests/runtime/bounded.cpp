@@ -120,12 +120,17 @@ static void init_env_checks() {
         if (test == Case::collision) startup.targets.emplace(trap + 1, &second);
         if (test != Case::denied) startup.init_env = InitEnv{trap, test == Case::stack ? 0x1007u : 0x1006u};
         Result result;
+        result.post_join.begin(1, 10, 2);
+        result.post_join.finish(0, 20, 2);
+        result.pixel_writer_rejection = "invalid_stream_pixel_frame";
         result.uc_copy_contract = "both";
         result.restore_checks = {true, true, true, true, true, true, true, true, true};
         run_prepared(*engine, startup, result, limits,
                      std::chrono::steady_clock::now() + std::chrono::seconds(1));
+        require(!result.post_join.joined.slices && !result.post_join.stop.slices, "reused stale join timing");
         const auto& checks = result.restore_checks;
-        require(!result.uc_copy_contract && !checks.stream_restore && !checks.next && !checks.pending &&
+        require(!result.pixel_writer_rejection && !result.uc_copy_contract &&
+                !checks.stream_restore && !checks.next && !checks.pending &&
                 !checks.context && !checks.command_buffer && !checks.source && !checks.target &&
                 !checks.topology && !checks.wrapper, "reused stale UC evidence");
         Word bytes{};

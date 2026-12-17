@@ -3,8 +3,8 @@
 #include <stop_token>
 
 namespace ps5::runtime {
-// A fresh slice discards the unused part of the previous one. Dispatch
-// counts remain cumulative across the same guest session.
+// Renewals normally discard unused time. Only a qualified parent clear
+// may retain the balance of the slice active at the final worker join.
 struct UploadSlices {
     using Clock = std::chrono::steady_clock;
     static constexpr unsigned cap = 8;
@@ -12,12 +12,17 @@ struct UploadSlices {
     std::chrono::milliseconds timeout{};
     unsigned count{1}, start_tick{}, releases{}, joins{}, last_tick{}, state_clears{};
 
+    bool preserve_join_time{};
+    Clock::time_point issued_deadline{};
+    unsigned join_slice{};
+
     // An upload earns at most one renewal. Keep unused renewals for
     // later verified progress instead of burning a slice on every row set.
     void joined(unsigned workers, unsigned elapsed, std::stop_token cancel,
                 unsigned& max_ticks, Clock::time_point& deadline, Clock::time_point now = Clock::now()) {
         if (!releases || workers != joins + 1 || workers > 16) return;
         progress(joins, elapsed, cancel, max_ticks, deadline, now);
+        if (joins == 16) join_slice = count;
     }
 
     void released(unsigned uploads, unsigned elapsed, std::stop_token cancel,
@@ -42,6 +47,12 @@ private:
             timeout > std::chrono::seconds(5) || count >= cap ||
             elapsed <= last_tick || elapsed > max_ticks || elapsed > count * dispatches ||
             cancel.stop_requested() || now >= deadline) return;
+        // A shortened caller deadline is authoritative. Never carry a
+        // different slice across the join or bank unused dispatches.
+        const bool carry = state_clear && preserve_join_time;
+        if (preserve_join_time && count > 1 && deadline != issued_deadline) return;
+        if (carry && (count != join_slice || count == 1 || deadline > Clock::time_point::max() - timeout))
+            return;
         last_tick = elapsed;
         ++counter;
         if (releases < count) return;
@@ -49,7 +60,8 @@ private:
         ++count;
         start_tick = elapsed;
         max_ticks = elapsed + dispatches;
-        deadline = now + timeout;
+        deadline = (carry ? deadline : now) + timeout;
+        issued_deadline = deadline;
     }
 };
 }

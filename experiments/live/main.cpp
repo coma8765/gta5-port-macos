@@ -120,7 +120,9 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
               << R"(,"plt":)" << report.lazy << R"(,"deferred":)" << report.deferred
               << R"(,"dispatch_count":)" << r.dispatches
               << R"(,"execution_slices":)" << r.execution_slices
-              << R"(,"elapsed_us":)" << r.elapsed_us
+              << R"(,"elapsed_us":)" << r.elapsed_us << R"(,"post_join":)";
+    ps5::runtime::write_post_join(std::cout, r.post_join);
+    std::cout
               << R"(,"source_unchanged":)" << (report.unchanged ? (*report.unchanged ? "true" : "false") : "null")
               << R"(,"fault_address":)" << number(r.exit.fault_address)
               << R"(,"guest_pc":)" << (r.executed ? std::to_string(r.exit.trap_pc ?
@@ -141,6 +143,8 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
     const char* status = r.graphics_error ? "rejected" : r.submission ? "decoded" : "not_reached";
     std::cout << R"(,"graphics_submission":)" << std::quoted(status)
               << R"(,"capture_file":)" << std::quoted(file_status);
+    if (r.pixel_writer_rejection)
+        std::cout << R"(,"pixel_writer_rejection":)" << std::quoted(r.pixel_writer_rejection);
     if (r.uc_copy_contract) {
         const auto& checks = r.restore_checks;
         auto status_of = [](std::optional<bool> check) {
@@ -243,6 +247,7 @@ int main(int argc, char** argv) {
         (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
         user_initiated = qos_class_self() == QOS_CLASS_USER_INITIATED;
     }
+    limits.preserve_join_time = execute && mode == LiveMode::launch;
     limits.max_dispatches = budget;
     limits.timeout = 5s;
     limits.cancel = cancel.get_token();

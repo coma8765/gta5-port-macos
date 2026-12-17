@@ -429,12 +429,19 @@ inline void test_pixel_follow_reservation() {
     buffer[6] = 1;
     reject("unsupported_agc_command_capacity");
     buffer[6] = 0;
+    args.rdx = out;
+    reject("unsupported_agc_sh_direct");
+    args.rdx = 0;
+    args.rcx = Count - 1;
+    reject("unsupported_agc_sh_direct");
+    args.rcx = Count + 1;
+    reject("unsupported_agc_sh_direct");
     args.rcx = 16;
     reject("unsupported_agc_sh_direct");
     args.rcx = Count;
     if (cursor.reserve(*engine, args, base, Count) != packet || cursor.end != table)
         throw std::runtime_error("wrong pixel extent");
-    words[1] = Count == 30 ? 0xc01e7600u : 0xc01c7600u;
+    words[1] = Count == 24 ? 0xc0187600u : Count == 30 ? 0xc01e7600u : 0xc01c7600u;
     words[2] = 12;
     buffer[2] = table;
     verify(dcb, buffer);
@@ -552,6 +559,7 @@ inline void test_static_sample_copy() {
 
 inline void test_pixel_reservation() {
     test_static_sample_copy();
+    test_pixel_follow_reservation<24>();
     test_pixel_follow_reservation<28>();
     test_pixel_follow_reservation<30>();
     test_pixel_cursor();

@@ -483,11 +483,15 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                                   application_storage + 0x75448, inner_frame + 300, 36});
                                 launch.push_back({Service::bulk_zero, service_base + 2, image.bias + 0x1186b3,
                                                   inner_frame - 440, application_storage + 691648, 0, 1700688});
-                                const auto records = state_copy_sites(image.bias, inner_frame);
+                                launch.back().state_phase = StatePhase::first_clear;
+                                auto records = state_copy_sites(image.bias, inner_frame);
+                                records.front().state_phase = StatePhase::first_copy;
+                                records.back().state_phase = StatePhase::second_copy;
                                 launch.insert(launch.end(), records.begin(), records.end());
                                 append_save_lookup(launch, image.bias, inner_frame - 195152);
                                 launch.push_back({Service::bulk_zero, service_base + 2, image.bias + 0x11d70c,
                                                   records.back().rsp - 32, records.back().output, 0, records.back().length});
+                                launch.back().state_phase = StatePhase::second_clear;
                                 launch.push_back({Service::copy, user_trap + 10, image.bias + 0x11d7de,
                                                   records.back().rsp - 32, records.back().output + 159407,
                                                   image.bias + 0x220b870, 200});
@@ -777,6 +781,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 auto& restore = startup.main_call->stream_restore;
                                 restore = state_pass(0x20, 0x26172a, 0x2d77338);
                                 restore.context.sp = stream_sp + 16;
+                                sync_sites.append_cycle(*startup.main_call);
                                 primitive_sites(startup.main_call->stream_prim, restore.context.sp - 0x140,
                                                 PrimitiveCaller::state);
                                 stream_topology_sites(*startup.main_call, image.bias);
