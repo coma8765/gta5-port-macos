@@ -2876,9 +2876,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         }
         case Service::event_write:
             if (!update_active || !run(event_write_binding, [&](const auto& args) {
-                if (!agc.initialized() || args.rdi != command_buffer || args.rdi != call.output ||
-                    args.rsi != call.source || !call.callers ||
-                    !call.callers->matches(args, [&](uint64_t a) { return stack_word(engine, a); }))
+                rejected_event_caller = event_caller_rejection(agc.initialized(), command_buffer, call, args,
+                    [&](uint64_t a) { return stack_word(engine, a); });
+                if (rejected_event_caller)
                     throw std::runtime_error("invalid_event_caller");
                 return agc_event_write(engine, args);
             })) return event;

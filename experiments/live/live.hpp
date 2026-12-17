@@ -3,9 +3,15 @@
 #include "runtime/bounded.hpp"
 #include "runtime/upload_slices.hpp"
 #include <filesystem>
+#include <iomanip>
 #include <ostream>
 
 namespace ps5::runtime {
+inline void write_event_caller_rejection(std::ostream& out, const Result& result) {
+    if (result.event_caller_rejection)
+        out << R"(,"event_caller_rejection":)" << std::quoted(result.event_caller_rejection);
+}
+
 inline void write_post_join(std::ostream& out, const PostJoinTiming& timing) {
     if (!timing.stop.slices) {
         out << "null";
