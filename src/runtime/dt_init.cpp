@@ -1032,6 +1032,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         !successor->matches(engine, main, op, nested_target, command_buffer, command_base,
                                             pixel_cursor, context, shader_list, config, published_draws,
                                             [&](uint64_t a) { return stack_word(engine, a); })) return event;
+                    if (successor->pixel) pixel_bind.select(engine.memory(), shaders, main.stream_rebind.front().source);
                 } else if (prim_group == topology_group(sp)) {
                     if (!topology_owner(sp, prim_group)) return event;
                 } else if (stack_word(engine, sp + 0x1a8) != sp + 0x1f8 ||
@@ -3372,6 +3373,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                             pixel_cursor, context, shader_list, config, published_draws,
                                             [&](uint64_t a) { return stack_word(engine, a); }))
                         throw std::runtime_error("invalid_topology_pair");
+                    if (successor->pixel) pixel_bind.select(engine.memory(), shaders, main.stream_rebind.front().source);
                     uc_owner.operation = UcOperation::topology;
                 } else if (const auto* group = topology_group(sp); config_pair && group) {
                     if (call.output != 1 || !topology_owner(sp, group) ||
@@ -3979,15 +3981,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             if (stream_pair_step && successor->context_returned(call)) stream_successor = *successor;
             if (prim_step && stream_primitive) {
-                if (prim_index + 1 == prim_group->size()) successor->primitive_returned();
-                stream_successor = *successor;
+                if (prim_index + 1 < prim_group->size()) stream_successor = *successor;
+                else if (!successor->pixel) {
+                    successor->primitive_returned();
+                    stream_successor = *successor;
+                }
             }
             if (cycle_primitive && prim_index + 1 < prim_group->size()) stream_successor = *successor;
             if (prim_step && ++prim_index == prim_group->size()) {
                 if (restore_primitive) {
                     if (stream_history.returned(main, *prim_group, prim_index) &&
                         !next_pass && !pending_context && !main.stream_topology.empty() &&
-                        !(cycle_primitive && successor->compute_input))
+                        (!cycle_primitive || !successor->compute_input || successor->pixel))
                         stream_successor = cycle_primitive
                             ? successor->next_cycle(context, shader_list, config)
                             : StreamTopology{nested_target, command_buffer, command_base,
