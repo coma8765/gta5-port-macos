@@ -24,6 +24,7 @@ public:
             !dispatch.matches(engine, owner->dcb, owner->base, live.end, live.table, SurfaceSyncCursor{}))
             return {};
         owner->cursor = live;
+        owner->completed_dispatch = dispatch.packet;
         upload_sp = 0;
         return std::exchange(owner, {});
     }

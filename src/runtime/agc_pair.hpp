@@ -78,9 +78,13 @@ struct PostDrawContext {
                word(sp + 0x118) == ((11ull << 32) | 2544);
     }
 
+    static constexpr bool supports_selector(uint32_t value) {
+        return value == 0x16 || value == 0x20 || value == 0x21 || value == 0x22 || value == 0x23 ||
+               value == 0x24 || value == 0x27 || value == 0x28 || value == 0x31 || value == 0x32;
+    }
+
     bool selected(uint64_t owner, auto word) const {
-        if (selector != 0x16 && selector != 0x20 && selector != 0x21 && selector != 0x22 && selector != 0x23 &&
-            selector != 0x24 && selector != 0x27 && selector != 0x28 && selector != 0x31 && selector != 0x32) return false;
+        if (!supports_selector(selector)) return false;
         const uint64_t slot = 0x948 + selector * 32 + 8;
         return owner && owner <= UINT64_MAX - slot - 7 && state && state <= UINT64_MAX - 19 &&
                word(owner + slot) == state;
@@ -98,14 +102,31 @@ struct PostDrawContext {
         return true;
     }
 
+    static bool compute_selected(uint64_t owner, uint64_t record, auto&& word) {
+        constexpr uint64_t slot = 0x950 + 7 * 32;
+        return owner && owner <= UINT64_MAX - slot - 7 && record && record <= UINT64_MAX - 19 &&
+               word(owner + slot) == record;
+    }
+
     bool matches(uint64_t frame, uint64_t caller, uint64_t owner, uint64_t dcb, auto word) const {
+        return matches_frame(frame, caller, owner, dcb, state, selector, word);
+    }
+
+    bool matches_compute(uint64_t caller, uint64_t owner, uint64_t dcb, uint64_t record, auto&& word) const {
+        return wrapper.resume && compute_selected(owner, record, word) &&
+               matches_frame(sp, caller, owner, dcb, record, 7, word);
+    }
+
+private:
+    bool matches_frame(uint64_t frame, uint64_t caller, uint64_t owner, uint64_t dcb,
+                       uint64_t record, uint32_t index, auto&& word) const {
         const bool wrapped = wrapper.resume != 0;
         if (!sp || sp != frame || sp > UINT64_MAX - (wrapped ? 0x228 : 0x1d8) ||
             !caller || !resume || !dcb || !selected(owner, word)) return false;
         if (wrapped && !wrapper_matches(owner, word)) return false;
         return word(sp + 0x68) == sp + 0xb8 && word(sp + 0x90) == dcb &&
-               word(sp + 0xa0) == state && word(sp + 0xb8) == sp + 0xe8 &&
-               word(sp + 0xc0) == caller && uint32_t(word(sp + 0xd4)) == selector &&
+               word(sp + 0xa0) == record && word(sp + 0xb8) == sp + 0xe8 &&
+               word(sp + 0xc0) == caller && uint32_t(word(sp + 0xd4)) == index &&
                word(sp + 0xd8) == owner && word(sp + 0xe8) == sp + (wrapped ? 0x138 : 0x158) &&
                word(sp + 0xf0) == resume &&
                (wrapped || (word(sp + 0x138) == owner && word(sp + 0x158) == sp + 0x1d8));

@@ -3396,7 +3396,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         stack_word(engine, sp + 0xc0) != main.context_return)
                         throw std::runtime_error("invalid_pair_caller");
                     const auto state = stack_word(engine, sp + 0xa0);
-                    uint64_t stream_parent{};
+                    StreamCxParent stream_parent{};
                     if (pending_context) {
                         if (!pending_context->context.matches(sp, main.context_return, main.nested_surface.storage,
                                 command_buffer, [&](uint64_t a) { return stack_word(engine, a); }))
@@ -3404,7 +3404,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     } else if (stream_pair_step) {
                         stream_parent = require_stream_context(main, init, sp, command_buffer, state,
                             [&](uint64_t a) { return stack_word(engine, a); },
-                            [&](uint64_t a, auto& bytes) { engine.read(a, bytes); });
+                            [&](uint64_t a, auto& bytes) { engine.read(a, bytes); }, successor->prior_compute_data());
                     } else if (active_context()) {
                         if (surface_pass->state_return != active_context()->resume || !post_draw_owner(sp))
                             throw std::runtime_error("invalid_post_draw_state");
@@ -3432,7 +3432,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     }
                     const auto data = stack_word(engine, state + 8);
                     if (stream_pair_step)
-                        successor->require_input({main.nested_surface.storage, stream_parent, data}, add);
+                        successor->require_input({main.nested_surface.storage, stream_parent.resume, data,
+                                                  stream_parent.compute_state}, add);
                     if (!data || data > UINT64_MAX - 8 ||
                         !valid_context_pair(engine, pair->id, data + (pair->byte ? 8 : 4), pair->byte, call.source, dst, add))
                         throw std::runtime_error("invalid_context_pair");
@@ -3926,7 +3927,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (prim_step && ++prim_index == prim_group->size()) {
                 if (restore_primitive) {
                     if (stream_history.returned(main, *prim_group, prim_index) &&
-                        !next_pass && !pending_context && !main.stream_topology.empty())
+                        !next_pass && !pending_context && !main.stream_topology.empty() &&
+                        !(cycle_primitive && successor->compute_input))
                         stream_successor = cycle_primitive
                             ? successor->next_cycle(context, shader_list, config)
                             : StreamTopology{nested_target, command_buffer, command_base,

@@ -1868,6 +1868,7 @@ int main(int argc, char** argv) try {
     test_agc_prim();
     test_primitive_groups();
     test_agc_pixel();
+    for (unsigned pair : {0u, 1u}) test_agc_pixel(pair);
     test_agc_prim_tail();
     test_agc_direct();
     test_draw_auto();

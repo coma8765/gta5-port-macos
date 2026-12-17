@@ -13,12 +13,12 @@ struct StreamTopology {
     PixelCursor cursor;
     RegisterList cx, sh, uc;
     enum class Phase { copy, add, primitive, context, config_copy, config_add, restore_primitive } phase{};
-    uint64_t published_wrapper{};
+    uint64_t published_wrapper{}, completed_dispatch{};
     struct ContextInput {
-        uint64_t owner, parent, data;
+        uint64_t owner, parent, data, compute_state{};
         bool operator==(const ContextInput&) const = default;
     };
-    std::optional<ContextInput> pending_input{}, published_input{};
+    std::optional<ContextInput> pending_input{}, published_input{}, compute_input{};
 
     bool continuing() const {
         return phase == Phase::config_copy || phase == Phase::config_add || phase == Phase::restore_primitive;
@@ -32,15 +32,31 @@ struct StreamTopology {
         if (!continuing() || !published_input || pending_input || !post.wrapper.resume ||
             !post.resume || pass.state_return != post.resume ||
             published_input->owner != main.nested_surface.storage) return false;
+        if (compute_input) {
+            const auto& input = *compute_input;
+            post.resume = input.parent;
+            return completed_dispatch && input.owner == published_input->owner &&
+                   post.matches_compute(main.context_return, input.owner, dcb, input.compute_state, word) &&
+                   word(post.state + 8) == published_input->data && word(input.compute_state + 8) == input.data;
+        }
         post.resume = published_input->parent;
         return post.matches(post.sp, main.context_return, published_input->owner, dcb, word) &&
                word(post.state + 8) == published_input->data;
     }
 
+    uint64_t prior_compute_data() const {
+        return phase == Phase::context && completed_dispatch && published_input && (!published_wrapper || compute_input)
+            ? published_input->data : 0;
+    }
+
     void require_input(ContextInput input, bool add) {
         if (phase != Phase::context || !input.owner || !input.parent ||
             !input.data || input.data > UINT64_MAX - 8 ||
-            (published_input && (published_input->owner != input.owner || published_input->data != input.data)) ||
+            (input.compute_state && !prior_compute_data()) ||
+            (compute_input && (input.compute_state != compute_input->compute_state ||
+                               input.data != compute_input->data || input.owner != compute_input->owner)) ||
+            (published_input && (published_input->owner != input.owner ||
+                                 (!input.compute_state && published_input->data != input.data))) ||
             (add ? pending_input != input : pending_input.has_value()))
             throw std::runtime_error("invalid_stream_context_data");
         if (!add) pending_input = input;
@@ -62,10 +78,14 @@ struct StreamTopology {
         if (op.service == Service::cx_copy) return true;
         if (op.service != Service::cx_add) return false;
         ++cx.count;
-        if (published_wrapper) {
-            phase = Phase::config_copy;
-            published_input = pending_input;
+        // The two registered wrappers can have distinct helper returns.
+        // Keep the original restore and bind each pair to the same slot.
+        if (pending_input->compute_state) compute_input = pending_input;
+        else {
+            completed_dispatch = 0;
+            if (published_wrapper) published_input = pending_input;
         }
+        if (published_wrapper) phase = Phase::config_copy;
         published_wrapper = op.length;
         pending_input.reset();
         return true;
@@ -81,7 +101,7 @@ struct StreamTopology {
     // owner across the group boundary. No wrapper is pending in a new cycle.
     StreamTopology next_cycle(const RegisterList& context, const RegisterList& shader,
                               const RegisterList& config) const {
-        if (phase != Phase::restore_primitive || !published_input || pending_input ||
+        if (phase != Phase::restore_primitive || compute_input || !published_input || pending_input ||
             context.count != cx.count + 1 || config.count != uc.count + 1 || shader.count != sh.count ||
             context.pending || config.pending || shader.pending)
             throw std::runtime_error("invalid_stream_context_lists");
@@ -167,6 +187,10 @@ struct StreamTopology {
 
         const auto& post = main.stream_restore.context;
         const auto owner = main.nested_surface.storage;
+        if (completed_dispatch && (published.cycle_compute || published.completed_cycles.empty() ||
+            published.completed_cycles.back().packet != completed_dispatch ||
+            cursor.end < completed_dispatch || cursor.end - completed_dispatch != sizeof(DispatchRestart::Packet)))
+            return reject("invalid_stream_context_dispatch");
         if (continuing()) {
             if (!restore_owner(main, word) || post.sp < 0x140 ||
                 select_primitive_group(main, post.sp - 0x140) != &main.stream_prim) return false;

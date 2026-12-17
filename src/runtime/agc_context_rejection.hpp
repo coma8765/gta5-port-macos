@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime/generated_startup.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <string>
 
@@ -13,6 +14,33 @@ inline void each_registered_pass(const MainCall& main, auto&& compare) {
             &main.after_six, &main.after_tiles, &main.after_sample, &main.after_clear}) compare(*pass);
     for (const auto& pass : main.third_draw_passes) compare(pass);
     for (const auto& pass : main.surface_passes) compare(pass);
+}
+
+// Metadata comparison only. Never use the rejected selector to form a slot
+// address. An identity here describes a registered state, not a caller.
+inline std::string unsupported_selection(const MainCall& main, uint32_t selector, uint64_t state) {
+    std::string label = "_unsupported_selector";
+    // Highest index in PostDrawContext::supports_selector.
+    if (selector > 0x32) return label;
+    label += "_index_" + std::to_string(selector);
+    auto compare = [&](const NestedContext& context, const NestedSurface& surface, const char* family) {
+        if (!context.sp || !context.resume || !context.state || context.selector != selector ||
+            !surface.storage) return;
+        label += family;
+        label += surface.storage == main.nested_surface.storage && context.state == state ? "_identity" : "_selector_only";
+    };
+    compare(main.nested_context, main.nested_surface, "_nested");
+    compare(main.direct_context, main.direct_surface, "_direct");
+    compare(main.sampled_context, main.sampled_surface, "_sampled");
+    compare(main.post_clear_context, main.post_clear_surface, "_post_clear");
+    compare(main.static_context, main.after_static, "_static");
+    compare(main.inputs_context, main.after_inputs, "_inputs");
+    // Initial surface registrations carry return sites only. Their state
+    // pointer would require an additional guest read.
+    if (selector == 0x26 && std::ranges::any_of(main.surface_passes, [](const auto& pass) {
+            return pass.state_return && pass.surface_return;
+        })) label += "_initial_surface_selector_only";
+    return label;
 }
 
 // Called only after the active restore failed its full predicate. An
@@ -45,6 +73,15 @@ inline std::string stream_context_rejection(const MainCall& main, uint64_t sp, u
         if (candidate.matches(sp, main.context_return, owner, dcb, word)) ++matches;
     };
     each_registered_pass(main, compare);
+    // Classify the observed selector only. A known selector says nothing
+    // about whether its owner slot or the corresponding record is valid.
+    if (!selection && wrapper && !identity) {
+        reason += "_registered_none";
+        if (!PostDrawContext::supports_selector(selector)) return reason + unsupported_selection(main, selector, state);
+        if (selector != post.selector) return reason + "_known_selector_changed";
+        if (state != post.state) return reason + "_same_selector_state_changed";
+        return reason + "_same_selector_slot_unverified";
+    }
     return reason + (matches > 1 ? "_registered_ambiguous" : matches == 1 ? "_registered_full" :
                      identity ? "_registered_identity_only" : "_registered_none");
 } catch (...) {
@@ -104,11 +141,16 @@ inline bool same_context_helper(const DtInit& init, uint64_t prior, uint64_t cur
     return false;
 }
 
-// Only for a CX request immediately following the verified topology group.
+struct StreamCxParent {
+    uint64_t resume{}, compute_state{};
+};
+
+// Only for a CX request following a verified topology group or dispatch.
 // The former helper's saved DCB overlaps the topology return. The phase
 // checks the live command buffer, both cursors and all three lists instead.
-inline uint64_t require_stream_context(const MainCall& main, const DtInit& init, uint64_t sp,
-                                       uint64_t dcb, uint64_t state, auto&& word, auto&& read) {
+inline StreamCxParent require_stream_context(const MainCall& main, const DtInit& init, uint64_t sp,
+                                             uint64_t dcb, uint64_t state, auto&& word, auto&& read,
+                                             uint64_t prior_compute_data = 0) {
     const auto& pass = main.stream_restore;
     const auto& post = pass.context;
     const auto owner = main.nested_surface.storage;
@@ -123,8 +165,15 @@ inline uint64_t require_stream_context(const MainCall& main, const DtInit& init,
     if (word(sp + 0xb8) != sp + 0xe8 || word(sp + 0xe8) != sp + 0x138 ||
         !in_text(main.context_return) || !in_text(post.wrapper.resume) || !in_text(parent))
         throw std::runtime_error(stream_parent_rejection(main, sp, dcb, word));
-    if (state != post.state || uint32_t(word(sp + 0xd4)) != post.selector ||
-        !post.selected(owner, word) || !post.wrapper_matches(owner, word))
+    const auto selector = uint32_t(word(sp + 0xd4));
+    const bool compute = prior_compute_data && selector == 7;
+    // Slot seven is local to the immediate post-dispatch pair. Require
+    // both the original published record and the newly selected slot.
+    const bool selected = compute
+        ? post.compute_selected(owner, state, word) && post.selected(owner, word) &&
+          word(post.state + 8) == prior_compute_data
+        : state == post.state && selector == post.selector && post.selected(owner, word);
+    if (!selected || !post.wrapper_matches(owner, word))
         throw std::runtime_error(stream_context_rejection(main, sp, dcb, state, word));
     // A complete competing post-draw owner is never a stream continuation.
     // Nested owners already require a different second link.
@@ -135,7 +184,7 @@ inline uint64_t require_stream_context(const MainCall& main, const DtInit& init,
     });
     if (parent != post.resume && !same_context_helper(init, post.resume, parent, read))
         throw std::runtime_error("invalid_stream_context_helper");
-    return parent;
+    return {parent, compute ? state : 0};
 }
 
 }

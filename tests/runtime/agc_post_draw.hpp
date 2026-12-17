@@ -1287,7 +1287,54 @@ inline void test_post_draw_list() {
         ++frame.at(sp + 0xa0);
         rejected("selection_and_wrapper_changed_registered_none");
         --frame.at(sp + 0x190);
-        rejected("selection_changed_registered_none");
+        rejected("selection_changed_registered_none_same_selector_state_changed");
+        frame = intact;
+        ++frame.at(owner + 0xd50);
+        rejected("selection_changed_registered_none_same_selector_slot_unverified");
+        frame = intact;
+        frame.at(sp + 0xd4) = UINT32_MAX;
+        rejected("selection_changed_registered_none_unsupported_selector");
+        // The only reads for an unsupported selection are the original
+        // selector and wrapper checks, even when another family matches.
+        auto classify = [&](uint32_t selector, std::string_view suffix) {
+            frame.at(sp + 0xd4) = selector;
+            const auto before = frame;
+            std::vector<uint64_t> reads, expected{sp + 0xd4};
+            if (!wrapped.wrapper_matches(owner, [&](uint64_t at) {
+                    expected.push_back(at);
+                    return frame.at(at);
+                })) throw std::runtime_error("invalid rejection fixture");
+            const auto reason = stream_context_rejection(main, sp, dcb, frame.at(sp + 0xa0),
+                [&](uint64_t at) { reads.push_back(at); return frame.at(at); });
+            if (reads != expected || frame != before || valid() ||
+                reason != std::string("invalid_post_draw_state_selection_changed_registered_none_unsupported_selector") +
+                          std::string(suffix))
+                throw std::runtime_error("wrong unsupported selector classification");
+        };
+        classify(UINT32_MAX, "");
+        classify(0x33, "");
+        classify(0x30, "_index_48");
+        classify(0x25, "_index_37");
+        main.nested_context = {sp, caller, wrapped.state};
+        classify(0x25, "_index_37_nested_identity");
+        ++main.nested_context.state;
+        classify(0x25, "_index_37_nested_selector_only");
+        main.direct_surface.storage = owner;
+        main.direct_context = {sp, caller, wrapped.state, 0x17};
+        classify(0x17, "_index_23_direct_identity");
+        ++main.direct_surface.storage;
+        classify(0x17, "_index_23_direct_selector_only");
+        main.direct_context = {};
+        main.direct_surface = {};
+        main.nested_context = {};
+        classify(0x26, "_index_38");
+        main.surface_passes.push_back({caller, wrapped.resume});
+        classify(0x26, "_index_38_initial_surface_selector_only");
+        main.surface_passes.clear();
+        frame.at(sp + 0xd4) = 0x28;
+        rejected("selection_changed_registered_none_known_selector_changed");
+        frame.at(sp + 0xa0) = frame[owner + 0xe50] = owner + 64;
+        rejected("selection_changed_registered_none_known_selector_changed");
         auto& candidate = main.next_state;
         candidate.context = wrapped;
         candidate.context.selector = 0x28;
