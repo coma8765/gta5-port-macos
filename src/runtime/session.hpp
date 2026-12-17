@@ -4,6 +4,7 @@
 #include "gpu/submission.hpp"
 #include "ps5/cpu.hpp"
 #include "runtime/restore_checks.hpp"
+#include "runtime/sampler_handoff_checks.hpp"
 #include "runtime/upload_slices.hpp"
 #include "runtime/agc_vertices.hpp"
 #include "services/read.hpp"
@@ -101,6 +102,7 @@ class Session {
     services::Agc agc;
     const char* rejected_pixel_writer{};
     const char* rejected_event_caller{};
+    std::optional<SamplerHandoffChecks> sampler_handoff;
     const char* rejected_uc_copy{};
     RestoreChecks rejected_restore{};
     services::DirectMemory direct_memory;
@@ -196,6 +198,7 @@ public:
     bool video_buffers_registered() const { return video_registration() != nullptr; }
     const char* pixel_writer_rejection() const { return rejected_pixel_writer; }
     const char* event_caller_check() const { return rejected_event_caller; }
+    auto sampler_handoff_checks() const { return sampler_handoff; }
     RestoreChecks restore_checks() const { return rejected_restore; }
     const char* uc_copy_contract() const { return rejected_uc_copy; }
     bool agc_initialized() const { return agc.initialized(); }

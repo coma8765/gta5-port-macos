@@ -10,7 +10,13 @@ class PostPixelSurfaceSync {
     static constexpr auto packet_bytes = sizeof(addressless_event_packet(16));
     static constexpr auto acquire_bytes = 8 * sizeof(uint32_t);
     static constexpr auto sequence_bytes = 2 * packet_bytes + sizeof(scratch_words) + 2 * acquire_bytes;
-    using RetainedCommands = std::array<uint8_t, sizeof(scratch_words) + acquire_bytes>;
+    using RetainedCommands = std::array<uint8_t, sizeof(scratch_words) + 2 * acquire_bytes>;
+
+    static bool same_publication(const RegisterList& expected, const RegisterList& live) {
+        return expected.packet && expected.table && expected.count && expected.count <= expected.capacity &&
+               live.packet == expected.packet && live.table == expected.table && live.count == expected.count &&
+               live.capacity == expected.capacity && !live.pending && !live.drawn;
+    }
 
     struct Producer {
         CommandAllocation allocation;
@@ -24,6 +30,28 @@ class PostPixelSurfaceSync {
     std::optional<Producer> producer, in_flight;
 
 public:
+    struct Completion {
+        CommandAllocation allocation;
+        RegisterList published;
+        uint64_t start;
+        std::optional<RetainedCommands> retained;
+
+        std::optional<bool> matches(cpu::Engine& engine, CommandAllocation current, const RegisterList& active,
+                                    const PublishedList& saved) const {
+            if (allocation != current || !current.generation || !same_publication(published, active) ||
+                !same_publication(published, saved.list) || !saved.retained(engine) ||
+                !valid_command_buffer(engine, current.descriptor, current.base, current.end, false, current.tail))
+                return false;
+            if (!retained) return std::nullopt;
+            std::array<uint8_t, sequence_bytes> read{};
+            if (engine.memory().read(start, read) != cpu::CopyResult::ok) return std::nullopt;
+            const auto prefix = std::bit_cast<std::array<uint8_t, 2 * packet_bytes>>(
+                std::array{addressless_event_packet(16), addressless_event_packet(46)});
+            return std::ranges::equal(prefix, std::span(read).first(prefix.size())) &&
+                   std::ranges::equal(*retained, std::span(read).subspan(prefix.size()));
+        }
+    };
+
     void published(CommandAllocation allocation, const RegisterList& list, uint64_t parent) {
         producer = Producer{allocation, list, parent};
     }
@@ -51,14 +79,9 @@ public:
         };
         if (!prior || in_flight || cancel.stop_requested()) reject("post_pixel_sync_unavailable");
         if (!initialized) reject("agc_not_initialized");
-        const auto same = [&](const RegisterList& live) {
-            const auto& expected = prior->published;
-            return expected.packet && expected.table && expected.count && expected.count <= expected.capacity &&
-                   live.packet == expected.packet && live.table == expected.table && live.count == expected.count &&
-                   live.capacity == expected.capacity && !live.pending && !live.drawn;
-        };
-        if (prior->allocation != current || !current.generation || !same(active) || !same(saved.list) ||
-            !saved.retained(engine)) reject("post_pixel_sync_publication");
+        if (prior->allocation != current || !current.generation || !same_publication(prior->published, active) ||
+            !same_publication(prior->published, saved.list) || !saved.retained(engine))
+            reject("post_pixel_sync_publication");
         if (!current.end || !current.tail || current.end > UINT64_MAX - sequence_bytes ||
             !valid_command_buffer(engine, current.descriptor, current.base, current.end + prior->bytes, false, current.tail))
             reject("post_pixel_sync_cursor");
@@ -99,7 +122,7 @@ public:
     }
 
     // Only the service dispatcher calls this after the checked guest RET.
-    std::optional<uint64_t> returned(cpu::Engine& engine, const PostPixelSurfaceSyncSite& site, Service service) {
+    std::optional<Completion> returned(cpu::Engine& engine, const PostPixelSurfaceSyncSite& site, Service service) {
         auto prior = std::exchange(in_flight, std::nullopt);
         if (!prior || prior->completed >= site.calls.size() || site.calls[prior->completed].service != service)
             throw std::runtime_error("invalid_post_pixel_sync_return");
@@ -110,7 +133,7 @@ public:
         else if (service == Service::acquire && returned.source)
             retained_bytes = acquire_bytes;
         if (retained_bytes) {
-            if (prior->retained_size > prior->retained.size() - retained_bytes)
+            if (prior->retained_size > prior->retained.size() - acquire_bytes - retained_bytes)
                 throw std::runtime_error("post_pixel_sync_retained_size");
             auto bytes = std::span(prior->retained).subspan(prior->retained_size, retained_bytes);
             if (engine.memory().read(prior->allocation.end + 2 * packet_bytes + prior->retained_size, bytes)
@@ -123,7 +146,20 @@ public:
         else if (service == Service::acquire) prior->bytes += acquire_bytes;
         if (++prior->completed == site.calls.size()) {
             if (prior->bytes != sequence_bytes) throw std::runtime_error("invalid_post_pixel_sync_size");
-            return prior->allocation.end + prior->bytes;
+            Completion done{prior->allocation, prior->published, prior->allocation.end, {}};
+            done.allocation.end += prior->bytes;
+            // The earlier ranges keep their original snapshots. Read only the
+            // just-returned global acquire, and leave the stop unchanged on failure.
+            if (prior->retained_size == prior->retained.size() - acquire_bytes) {
+                try {
+                    if (engine.memory().read(done.allocation.end - acquire_bytes,
+                            std::span(prior->retained).last(acquire_bytes)) == cpu::CopyResult::ok)
+                        done.retained = prior->retained;
+                } catch (...) {
+                    // Completion evidence is unavailable for this observation.
+                }
+            }
+            return done;
         }
         producer = *prior;
         return {};

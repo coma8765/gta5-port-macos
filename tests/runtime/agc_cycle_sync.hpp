@@ -3,6 +3,9 @@
 #include "runtime/agc_acquire.hpp"
 #include "runtime/agc_patch.hpp"
 #include "runtime/agc_relocate.hpp"
+#include "runtime/agc_sampler_handoff.hpp"
+#include "sync.hpp"
+#include <map>
 
 // Generated guest inputs for the normal flush following EVENT_WRITE(44).
 // Execute each operation separately so the next callback sees the real DCB.
@@ -103,3 +106,104 @@ struct CycleFlushFixture {
         } else throw std::runtime_error("unrelated cycle service");
     }
 };
+
+inline void test_sampler_handoff(ps5::cpu::Engine& engine, const ps5::runtime::PostPixelSurfaceSync::Completion& completed,
+                                const ps5::runtime::RegisterList& active, const ps5::runtime::PublishedList& saved,
+                                auto put, auto word) {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    constexpr uint64_t bias = 0x800000, frame = 0xb0008, owner = 0xc0000;
+    const auto allocation = completed.allocation;
+    const auto dcb = allocation.descriptor;
+    MainCall main{};
+    main.topology_bias = bias;
+    main.nested_surface.sp = frame;
+    main.nested_surface.storage = owner;
+    live_profile::SyncSites profile(bias, dcb, [](auto, auto trap, auto) { return trap; });
+    profile.append(main.update_calls, frame - 0x40, frame + 0x78, 0x1a2f0, 0x1a371, true, 0x2616ed);
+    const auto& call = main.update_calls.front();
+    const auto& callers = *call.callers;
+    cpu::Exit exit{.reason = cpu::Reason::service,
+                   .state = {.rsp = call.rsp, .rdi = dcb, .rsi = 16, .rbp = callers.rbp},
+                   .trap_pc = call.trap_pc};
+    const auto source = bias + 0x2d7663c, target = bias + 0x2d766f4;
+    std::map<uint64_t, uint64_t> stack{
+        {call.rsp, call.return_pc}, {callers.rbp, callers.parent},
+        {callers.rbp + 8, callers.resume}, {callers.parent + 8, callers.parent_resume},
+        {owner + 0x6e0, target}, {owner + 0x6e8, source}, {frame + 0x118, target},
+        {frame + 0x120, owner}, {frame + 0x178, owner}, {frame + 0x180, owner},
+        {frame + 0x50, dcb}, {frame + 0x58, source}, {frame + 0x68, source}, {frame + 0x98, source},
+        {frame + 0xc0, source}, {frame + 0x70, 6ull << 32}, {frame + 0xa0, dcb | (6ull << 32)},
+        {frame + 0xa8, frame + 0xd8}, {frame + 0xb0, bias + 0x35ca}, {frame + 0xd8, frame + 0x128},
+        {frame + 0xe0, bias + 0x2616ed}, {frame + 0x128, frame + 0x198}, {frame + 0x130, bias + 0x262d09},
+        {frame + 0x198, frame + 0x218}, {frame + 0x1a0, bias + 0x263b32}
+    };
+    auto snapshot = [&] {
+        std::array<uint64_t, 7> descriptor{};
+        std::array<uint8_t, 2 * sizeof(addressless_event_packet(16)) + sizeof(scratch_words) + 64 + 8> packets{};
+        engine.read(dcb, {reinterpret_cast<uint8_t*>(descriptor.data()), sizeof(descriptor)});
+        engine.read(completed.start, packets);
+        return std::pair{descriptor, packets};
+    };
+    auto observe = [&](CommandAllocation current, const RegisterList& list, std::stop_token cancel = {}) {
+        std::optional pending{completed};
+        const auto before = snapshot();
+        const auto call = [&] {
+            return compare_sampler_handoff(pending, engine, main, exit, current, list, saved, cancel,
+                                           [&](uint64_t at) { return stack.at(at); });
+        };
+        const auto check = call();
+        if (pending || std::string_view(call().completion) != "not_checked" || snapshot() != before ||
+            !saved.retained(engine)) throw std::runtime_error("sampler observation changed state or could be reused");
+        return check;
+    };
+    auto statuses = [](SamplerHandoffChecks value) {
+        return std::array<std::string_view, 5>{value.completion, value.key, value.frame,
+                                               value.owner_relation, value.outer_update_link};
+    };
+    const std::array<std::string_view, 5> all_match{"match", "match", "match", "match", "match"};
+    if (statuses(observe(allocation, active)) != all_match)
+        throw std::runtime_error("registered sampler frame evidence did not agree");
+
+    for (auto at : {completed.start, allocation.end - 32}) {
+        const auto original = word(at);
+        put(at, original ^ 1);
+        const auto result = observe(allocation, active);
+        put(at, original);
+        if (std::string_view(result.completion) != "mismatch" || std::string_view(result.key) != "not_checked")
+            throw std::runtime_error("sampler observation accepted altered completed synchronization");
+    }
+    auto stale = allocation;
+    ++stale.generation;
+    auto stale_list = active;
+    --stale_list.count;
+    put(dcb + 16, allocation.end + 8);
+    const auto wrong_cursor = observe(allocation, active);
+    put(dcb + 16, allocation.end);
+    if (std::string_view(wrong_cursor.completion) != "mismatch" ||
+        std::string_view(observe(stale, active).completion) != "mismatch" ||
+        std::string_view(observe(allocation, stale_list).completion) != "mismatch")
+        throw std::runtime_error("sampler observation used a stale owner or cursor");
+    ++exit.trap_pc;
+    if (std::string_view(observe(allocation, active).key) != "mismatch")
+        throw std::runtime_error("sampler observation matched another trap");
+    --exit.trap_pc;
+    ++exit.state.rbp;
+    if (std::string_view(observe(allocation, active).frame) != "mismatch")
+        throw std::runtime_error("sampler observation matched an unrelated frame");
+    --exit.state.rbp;
+    stack[owner + 0x6e8] ^= 1;
+    if (std::string_view(observe(allocation, active).owner_relation) != "mismatch")
+        throw std::runtime_error("sampler observation matched a foreign source owner");
+    stack[owner + 0x6e8] ^= 1;
+    stack.erase(frame + 0xe0);
+    const auto unreadable = observe(allocation, active);
+    if (std::string_view(unreadable.outer_update_link) != "unreadable" ||
+        std::string_view(unreadable.owner_relation) != "match")
+        throw std::runtime_error("sampler observation lost the readable owner evidence");
+    std::stop_source cancelled;
+    cancelled.request_stop();
+    const auto stopped = observe(allocation, active, cancelled.get_token());
+    if (std::string_view(stopped.completion) != "cancelled" || std::string_view(stopped.key) != "not_checked")
+        throw std::runtime_error("cancelled sampler observation examined the caller");
+}

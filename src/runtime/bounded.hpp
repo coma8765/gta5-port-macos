@@ -3,6 +3,7 @@
 
 #include "ps5/cpu.hpp"
 #include "runtime/restore_checks.hpp"
+#include "runtime/sampler_handoff_checks.hpp"
 #include "services/pad.hpp"
 #include "gpu/submission.hpp"
 #include "ps5/loader.hpp"
@@ -81,6 +82,7 @@ struct Result {
     std::optional<DrawInputRecording> draw_inputs;
     const char* pixel_writer_rejection{};
     const char* event_caller_rejection{};
+    std::optional<SamplerHandoffChecks> sampler_handoff{};
     const char* uc_copy_contract{};
     RestoreChecks restore_checks{};
 

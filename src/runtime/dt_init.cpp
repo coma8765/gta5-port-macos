@@ -33,6 +33,7 @@
 #include "runtime/agc_copy_guard.hpp"
 #include "runtime/agc_surface_append.hpp"
 #include "runtime/agc_post_pixel_sync.hpp"
+#include "runtime/agc_sampler_handoff.hpp"
 #include "runtime/agc_stream_topology.hpp"
 #include "runtime/agc_cycle_sync.hpp"
 #include "runtime/shader_upload.hpp"
@@ -457,7 +458,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     OuterViewport stream_viewport{};
     SurfaceAppend stream_surface;
     PostPixelSurfaceSync post_pixel_sync;
-    bool stop_after_post_pixel_sync{};
+    std::optional<PostPixelSurfaceSync::Completion> completed_post_pixel_sync;
     uint64_t queue_generation{};
     size_t stream_sync_index{};
     SurfaceSyncCursor surface_cursor;
@@ -713,7 +714,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 break;
             }
             // Leave the first service after this verified sync at the boundary.
-            if (stop_after_post_pixel_sync) return event;
+            if (completed_post_pixel_sync) {
+                if (event.exit.reason == cpu::Reason::service)
+                    sampler_handoff = compare_sampler_handoff(completed_post_pixel_sync, engine, main, event.exit,
+                        {command_buffer, command_base, queue_generation, pixel_cursor.end, pixel_cursor.table},
+                        context, published_context, cancel, [&](uint64_t a) { return stack_word(engine, a); });
+                return event;
+            }
             if (decoder && event.exit.reason == cpu::Reason::stopped && event.exit.state.rip == decoder->entry) {
                 const auto r = event.exit.state;
                 if (event.thread != joined_worker->thread || sample != main.sample_upload.begin() ||
@@ -3864,11 +3871,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         const auto prior_libc = continued_calls;
         sync_builder.returned(call);
         if (post_pixel_sync_step) {
-            if (const auto end = sync_predecessor.returned(engine, *main.post_pixel_surface_sync, call.service)) {
-                if (!valid_command_buffer(engine, command_buffer, command_base, *end, false, pixel_cursor.table))
+            if (auto done = sync_predecessor.returned(engine, *main.post_pixel_surface_sync, call.service)) {
+                const auto end = done->allocation.end;
+                if (!valid_command_buffer(engine, command_buffer, command_base, end, false, pixel_cursor.table))
                     throw std::runtime_error("post_pixel_sync_final_cursor");
-                restart_end = pixel_cursor.end = *end;
-                stop_after_post_pixel_sync = true;
+                restart_end = pixel_cursor.end = end;
+                completed_post_pixel_sync = std::move(done);
             } else post_pixel_sync = std::move(sync_predecessor);
         }
         if (cycle_site) cycle_sync.returned(pixel_cursor.end);

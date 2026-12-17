@@ -1,0 +1,71 @@
+#pragma once
+#include "runtime/agc_post_pixel_sync.hpp"
+#include "runtime/sampler_handoff_checks.hpp"
+
+namespace ps5::runtime {
+// Diagnostic only, at the existing bounded stop. No callback is selected for dispatch.
+inline SamplerHandoffChecks compare_sampler_handoff(std::optional<PostPixelSurfaceSync::Completion>& pending,
+        cpu::Engine& engine, const MainCall& main, const cpu::Exit& exit, CommandAllocation current,
+        const RegisterList& active, const PublishedList& saved, std::stop_token cancel, auto word) {
+    auto completion = std::exchange(pending, std::nullopt);
+    SamplerHandoffChecks out;
+    if (!completion || exit.reason != cpu::Reason::service) return out;
+    if (cancel.stop_requested()) {
+        out.completion = "cancelled";
+        return out;
+    }
+    auto check = [](auto&& compare) -> const char* {
+        try {
+            const std::optional<bool> match = compare();
+            return match ? (*match ? "match" : "mismatch") : "unreadable";
+        } catch (...) {
+            return "unreadable";
+        }
+    };
+    std::optional<bool> retained;
+    out.completion = check([&] { return retained = completion->matches(engine, current, active, saved); });
+    if (retained != true) return out;
+
+    const auto& args = exit.state;
+    unsigned matches{};
+    const PlatformCall* candidate{};
+    out.key = check([&] {
+        if (args.rdx || args.rsi != 16 || args.rdi != current.descriptor ||
+            (args.rsp & 15) != 8 || args.rsp > UINT64_MAX - 7) return false;
+        std::optional<uint64_t> ret;
+        for (const auto& call : main.update_calls) {
+            if (call.service != Service::event_write || call.sync_profile != stream_sequence(StreamStep::sample).profile ||
+                call.trap_pc != exit.trap_pc || call.rsp != args.rsp || call.output != args.rdi || call.source != args.rsi)
+                continue;
+            if (!ret) ret = word(args.rsp);
+            if (*ret == call.return_pc) {
+                candidate = &call;
+                ++matches;
+            }
+        }
+        return matches == 1;
+    });
+    if (matches != 1) return out;
+    bool frame_matches{};
+    out.frame = check([&] { return frame_matches = candidate->callers && candidate->callers->matches(args, word); });
+    if (!frame_matches) return out;
+
+    const auto frame = main.nested_surface.sp;
+    const auto owner = main.nested_surface.storage;
+    const auto bias = main.topology_bias;
+    if (frame < 0x40 || frame > UINT64_MAX - 0x218 || !owner || owner > UINT64_MAX - 0x6ef ||
+        !bias || bias > UINT64_MAX - 0x2d76b44) return out;
+    out.owner_relation = check([&] {
+        const auto target = bias + 0x2d766f4;
+        return word(owner + 0x6e0) == target && word(frame + 0x118) == target && word(frame + 0x120) == owner &&
+               word(frame + 0x178) == owner && word(frame + 0x180) == owner &&
+               stream_sampler_source(frame, bias, current.descriptor, owner, word);
+    });
+    out.outer_update_link = check([&] {
+        return stream_sampler_link(frame, bias, word) && word(frame + 0x128) == frame + 0x198 &&
+               word(frame + 0x130) == bias + 0x262d09 && word(frame + 0x198) == frame + 0x218 &&
+               word(frame + 0x1a0) == bias + 0x263b32;
+    });
+    return out;
+}
+}

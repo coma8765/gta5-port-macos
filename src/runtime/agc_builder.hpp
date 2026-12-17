@@ -142,6 +142,19 @@ inline constexpr StreamSync stream_sequence(StreamStep step) {
     }
 }
 
+inline bool stream_sampler_source(uint64_t frame, uint64_t bias, uint64_t dcb, uint64_t owner, auto& word) {
+    const auto source = bias + 0x2d7663c;
+    return frame >= 0x40 && word(owner + 0x6e8) == source && word(frame + 0x50) == dcb &&
+           word(frame + 0x58) == source && word(frame + 0x68) == source &&
+           word(frame + 0x98) == source && word(frame + 0xc0) == source &&
+           word(frame + 0x70) >> 32 == 6 && word(frame + 0xa0) == (dcb | (6ull << 32));
+}
+
+inline bool stream_sampler_link(uint64_t frame, uint64_t bias, auto& word) {
+    return word(frame + 0xa8) == frame + 0xd8 && word(frame + 0xb0) == bias + 0x35ca &&
+           word(frame + 0xd8) == frame + 0x128 && word(frame + 0xe0) == bias + 0x2616ed;
+}
+
 inline bool stream_sync_frame(StreamStep step, uint64_t frame, uint64_t bias,
                               uint64_t dcb, uint64_t owner, auto word) {
     if (frame < 0x30 || frame > UINT64_MAX - 0x218 || !bias || bias > UINT64_MAX - 0x2d76b44 ||
@@ -166,16 +179,9 @@ inline bool stream_sync_frame(StreamStep step, uint64_t frame, uint64_t bias,
     if (step == StreamStep::flush)
         return word(frame + 0x88) == dcb && word(frame + 0x90) == target + 0xa8 &&
                word(frame + 0x120) == target && word(frame + 0x130) == bias + 0x262cdd;
-    if (step == StreamStep::sample) {
-        const auto source = bias + 0x2d7663c;
-        return frame >= 0x40 && word(owner + 0x6e8) == source && word(frame + 0x50) == dcb &&
-               word(frame + 0x58) == source && word(frame + 0x68) == source &&
-               word(frame + 0x98) == source && word(frame + 0xc0) == source &&
-               word(frame + 0x70) >> 32 == 6 && word(frame + 0xa0) == (dcb | (6ull << 32)) &&
-               word(frame + 0xa8) == frame + 0xd8 && word(frame + 0xb0) == bias + 0x35ca &&
-               word(frame + 0xd8) == frame + 0x128 && word(frame + 0xe0) == bias + 0x2616ed &&
+    if (step == StreamStep::sample)
+        return stream_sampler_source(frame, bias, dcb, owner, word) && stream_sampler_link(frame, bias, word) &&
                word(frame + 0x118) == target && word(frame + 0x120) == owner && word(frame + 0x130) == bias + 0x262d09;
-    }
     if (step == StreamStep::surface || step == StreamStep::acquire) {
         return word(frame + 0xb8) == frame + 0xd8 && word(frame + 0xc8) == dcb &&
                word(frame + 0xd0) == bias + 0x2d76b44 && word(frame + 0xd8) == frame + 0x128 &&
