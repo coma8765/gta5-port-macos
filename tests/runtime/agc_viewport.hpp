@@ -1,6 +1,8 @@
 #pragma once
 #include "runtime/agc_viewport.hpp"
 #include "runtime/agc_pair.hpp"
+#include "runtime/agc_builder.hpp"
+#include "runtime/agc_copy_guard.hpp"
 #include "runtime/agc_compute_guard.hpp"
 #include "runtime/agc_event.hpp"
 #include "services/memory.hpp"
@@ -406,6 +408,119 @@ inline void test_surface_frame() {
     if (valid(old_return, other)) throw std::runtime_error("changed surface target");
 }
 
+// Keep a valid restore beside each current frame. Matching its caller,
+// owner and DCB cannot choose the current surface layout.
+inline void test_surface_frame_matrix() {
+    using namespace ps5;
+    using namespace ps5::runtime;
+    constexpr uint64_t owner = 0x300000, dcb = 0x200000, restore_sp = 0x140008;
+    constexpr uint64_t restore_target = 0x513000, state_return = 0x404000, state_caller = 0x405000;
+    const PostDrawContext restore{restore_sp, state_return, 0x520000, 0x20,
+                                  {restore_target, 0x6e0, 0x406000, 0x407000}};
+    const std::map<uint64_t, uint64_t> stale{
+        {owner + 0x6e0, restore_target}, {owner + 0xd50, restore.state},
+        {restore_sp + 0x68, restore_sp + 0xb8}, {restore_sp + 0x90, dcb},
+        {restore_sp + 0xa0, restore.state}, {restore_sp + 0xb8, restore_sp + 0xe8},
+        {restore_sp + 0xc0, state_caller}, {restore_sp + 0xd4, restore.selector},
+        {restore_sp + 0xd8, owner}, {restore_sp + 0xe8, restore_sp + 0x138},
+        {restore_sp + 0xf0, restore.resume}, {restore_sp + 0x128, restore_target},
+        {restore_sp + 0x130, owner}, {restore_sp + 0x138, restore_sp + 0x1a8},
+        {restore_sp + 0x140, restore.wrapper.resume}, {restore_sp + 0x188, owner},
+        {restore_sp + 0x190, owner}, {restore_sp + 0x1a8, restore_sp + 0x228},
+        {restore_sp + 0x1b0, restore.wrapper.outer},
+    };
+
+    constexpr NestedSurface nested{0x100008, 0x402000, 0x403000, 0x501000, owner};
+    constexpr NestedSurface direct{nested.sp, nested.resume, 0x403100, 0x502000, owner};
+    struct Profile {
+        uint64_t sp, pass, owner, target, slot;
+        NestedSurface direct;
+    };
+    constexpr std::array profiles{
+        Profile{nested.sp, 0, 0, nested.target, 0, nested},
+        Profile{direct.sp, 0, 0, direct.target, 0, direct},
+        Profile{0x110008, 0x408000, 0, 0x503000, 0x680, nested},
+        Profile{0x110008, 0x409000, owner, 0x504000, 0x698, nested},
+    };
+    for (const auto& current : profiles) {
+        auto saved = stale;
+        const auto sp = current.sp;
+        saved[sp + 0xd8] = sp + 0xf8;
+        saved[sp + 0xe8] = dcb;
+        saved[sp + 0xf0] = current.target;
+        if (!current.pass) {
+            saved[sp + 0xf8] = sp + 0x128;
+            saved[sp + 0x100] = current.direct.resume;
+            saved[sp + 0x110] = current.target;
+            saved[sp + 0x118] = owner;
+            saved[sp + 0x128] = sp + 0x198;
+            saved[sp + 0x130] = current.direct.parent_resume;
+        } else {
+            saved[sp + 0xf8] = sp + 0x168;
+            saved[sp + 0x100] = current.pass;
+            saved[sp + 0x148] = owner;
+            saved[sp + 0x150] = owner;
+            saved[sp + 0x168] = sp + 0x1e8;
+            saved[owner + current.slot] = current.target;
+        }
+        auto word = [&](uint64_t at) {
+            const auto it = saved.find(at);
+            return it == saved.end() ? uint64_t{} : it->second;
+        };
+        auto matches = [&](const Profile& profile) {
+            return valid_surface_frame(sp, dcb, profile.pass, profile.direct, word,
+                                       profile.owner, profile.owner ? profile.target : 0, profile.slot);
+        };
+        if (!restore.matches(restore_sp, state_caller, owner, dcb, word))
+            throw std::runtime_error("invalid retained surface restore fixture");
+        for (const auto& candidate : profiles)
+            if (matches(candidate) != (&candidate == &current))
+                throw std::runtime_error("ambiguous generated surface layout");
+
+        MainCall main;
+        PlatformCall copy{Service::cx_copy, 1, 0x410000, sp, 16, sp + 72, 0x411000};
+        auto add = copy;
+        add.service = Service::cx_add;
+        add.return_pc += 0x10;
+        copy.callers = add.callers = PlatformCall::Callers{sp + 56, sp + 0xd8, copy.length, 0x412000};
+        saved[sp + 56] = sp + 0xd8;
+        saved[sp + 64] = copy.length;
+        saved[sp + 0xe0] = copy.callers->parent_resume;
+        main.update_calls = {copy, add};
+        const cpu::Registers request{.rsp = sp, .rbp = sp + 56};
+        RegisterList list{0x600000, 0x610000, 17, 0, 33};
+        PublishedDraws published;
+        auto accepts = [&](const PlatformCall& op, bool adding) {
+            const auto site = select_update_callback(main, op.return_pc, request.rsp, word);
+            if (site == main.update_calls.end()) return false;
+            try {
+                require_context_caller(true, *site, list, adding, request, main, published, word);
+            } catch (const std::runtime_error&) {
+                return false;
+            }
+            return matches(current);
+        };
+        if (!accepts(copy, false) || accepts(add, true))
+            throw std::runtime_error("surface add admitted before its copy");
+        list.pending = 16;
+        if (accepts(copy, false) || !accepts(add, true))
+            throw std::runtime_error("surface copy admitted twice");
+
+        saved[sp + 0xe0] = restore.resume;
+        if (select_update_callback(main, add.return_pc, sp, word) == main.update_calls.end() || accepts(add, true))
+            throw std::runtime_error("registered surface callback accepted a stale parent");
+        saved[sp + 0xe0] = copy.callers->parent_resume;
+
+        saved[sp + 0xf0] = restore_target;
+        saved[current.pass ? owner + current.slot : sp + 0x110] = restore_target;
+        // The initial pass sources its target from the default slot. Its
+        // frame check alone does not pin a stable target identity.
+        if (accepts(add, true) != (current.pass && !current.owner) ||
+            !restore.matches(restore_sp, state_caller, owner, dcb, word))
+            throw std::runtime_error("wrong surface ownership after target replacement");
+    }
+}
+
 inline void test_restored_sampler() {
     using namespace ps5::runtime;
     constexpr uint64_t bias = 0x400000, sp = 0x100008, dcb = 0x200000, owner = 0x300000;
@@ -693,6 +808,7 @@ inline void test_agc_viewport() {
     test_second_viewport();
     test_restored_viewport();
     test_surface_frame();
+    test_surface_frame_matrix();
     test_viewport_pairs<10>();
     test_viewport_pairs<16>();
 }
