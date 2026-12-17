@@ -1,6 +1,6 @@
 #pragma once
 #include "profile.hpp"
-#include "runtime/native_startup.hpp"
+#include "runtime/agc_builder.hpp"
 
 namespace ps5::runtime::live_profile {
 // Activate the shared imports once per launch. Each caller retains its own
@@ -40,7 +40,7 @@ public:
         append(calls, nested, nested + 0xb8, 0x1a2f0, 0x1a371, true);
     }
 
-    void register_post_pixel_sync(MainCall& main, std::span<const uint8_t> text) const {
+    void register_post_pixel_sync(MainCall& main, std::span<const uint8_t> text, uint64_t owner_extent = 0) const {
         // The later indexed surface bind is reached after stream restore.
         // The pinned image and offline instruction decode establish its
         // distance from that existing profile and its two-byte CALL rax.
@@ -69,8 +69,23 @@ public:
             global.service != Service::acquire || global.source || !global.callers)
             throw std::runtime_error("invalid_post_pixel_sync_profile");
         global.callers->parent_resume = resume;
+        const auto ordinary_sampler = stream_sequence(StreamStep::sample).profile;
+        const auto sampler = ordinary_sampler <= UINT64_MAX - bias
+            ? verify_indexed_sampler_site(text, bias, resume, bias + ordinary_sampler, owner_extent)
+            : std::nullopt;
         main.post_pixel_surface_sync = PostPixelSurfaceSyncSite{
-            std::move(calls), main.nested_surface.sp + 0x128, restore.context.wrapper.resume};
+            std::move(calls), main.nested_surface.sp + 0x128, restore.context.wrapper.resume, sampler};
+        main.post_surface_sampler_sync.reset();
+        if (sampler) {
+            std::vector<PlatformCall> sampler_calls;
+            for (auto call : main.update_calls) {
+                if (call.sync_profile != ordinary_sampler) continue;
+                call.sync_profile = 0;
+                sampler_calls.push_back(call);
+            }
+            if (!sampler_calls.empty())
+                main.post_surface_sampler_sync = PostPixelSurfaceSyncSite{std::move(sampler_calls), 0, 0};
+        }
     }
 
     // The event helper is shared. Instantiate the existing caller layouts

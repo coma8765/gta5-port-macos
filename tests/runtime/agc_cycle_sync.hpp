@@ -107,6 +107,52 @@ struct CycleFlushFixture {
     }
 };
 
+inline ps5::runtime::IndexedSamplerSite test_indexed_sampler_site(uint64_t ordinary_return, uint64_t alternate_return,
+                                                                 uint64_t helper) {
+    using namespace ps5::runtime;
+    const auto base = ordinary_return - 25;
+    constexpr std::array<uint8_t, 41> setup{
+        0x48,0x8b,0x7d,0xe0, 0x48,0x8b,0x45,0xf8, 0x48,0x8b,0x55,0xf8,
+        0xb9,1,0,0,0, 0x2b,0x8a,0x28,7,0,0, 0x48,0x63,0xc9,
+        0x48,0x8b,0x94,0xc8,8,7,0,0, 0x31,0xf6, 0xb9,1,0,0,0,
+    };
+    std::array<uint8_t, 384> text{};
+    const auto start = alternate_return - setup.size() - 5;
+    const auto put_call = [&](uint64_t next, uint64_t target) {
+        const auto displacement = std::bit_cast<std::array<uint8_t, 4>>(int32_t(int64_t(target) - int64_t(next)));
+        text.at(next - base - 5) = 0xe8;
+        std::ranges::copy(displacement, text.begin() + (next - base - 4));
+    };
+    std::ranges::copy(setup, text.begin() + (start - base));
+    put_call(ordinary_return, helper);
+    put_call(alternate_return, helper);
+    put_call(alternate_return + 12, helper);  // A different edge to the same helper.
+    constexpr uint64_t owner_extent = 0x800;
+    const auto site = verify_indexed_sampler_site(text, base, start, ordinary_return, owner_extent);
+    if (!site || site->resume != alternate_return)
+        throw std::runtime_error("indexed sampler did not derive the exact edge");
+    if (verify_indexed_sampler_site(text, base, alternate_return + 7, ordinary_return, owner_extent) ||
+        verify_indexed_sampler_site(text, base, start, ordinary_return, 0x72b) ||
+        verify_indexed_sampler_site(text, UINT64_MAX - 10, start, ordinary_return, owner_extent))
+        throw std::runtime_error("indexed sampler accepted a decoy or unbounded profile");
+    for (size_t i = 0; i < setup.size(); ++i) {
+        text[start - base + i] ^= 1;
+        if (verify_indexed_sampler_site(text, base, start, ordinary_return, owner_extent))
+            throw std::runtime_error("indexed sampler ignored a changed instruction operand");
+        text[start - base + i] ^= 1;
+    }
+    for (auto size = start - base; size <= alternate_return - base; ++size) {
+        if (verify_indexed_sampler_site(std::span(text).first(size), base, start, ordinary_return, owner_extent))
+            throw std::runtime_error("indexed sampler accepted truncated text");
+    }
+    for (auto target : {helper + 8, base - 1, base + text.size()}) {
+        put_call(alternate_return, target);
+        if (verify_indexed_sampler_site(text, base, start, ordinary_return, owner_extent))
+            throw std::runtime_error("indexed sampler accepted a wrong or out-of-range target");
+    }
+    return *site;
+}
+
 inline void test_sampler_handoff(ps5::cpu::Engine& engine, const ps5::runtime::PostPixelSurfaceSync::Completion& completed,
                                 const ps5::runtime::RegisterList& active, const ps5::runtime::PublishedList& saved,
                                 auto put, auto word) {
@@ -130,10 +176,13 @@ inline void test_sampler_handoff(ps5::cpu::Engine& engine, const ps5::runtime::P
     const uint64_t registered_return = bias + stream_sequence(StreamStep::sample).profile;
     const uint64_t alternate_return = registered_return + 0x40, unrelated_return = registered_return + 0x80;
     const uint64_t helper = registered_return + 0x100;
+    main.post_pixel_surface_sync.emplace().sampler_successor =
+        test_indexed_sampler_site(registered_return, alternate_return, helper);
     const DtInit init{.text_begin = registered_return - 32, .text_end = registered_return + 0x400};
     auto text = [&](uint64_t address, auto& bytes) {
         const auto next = address + bytes.size();
-        if (next != registered_return && next != alternate_return && next != unrelated_return)
+        if (next != registered_return && next != alternate_return && next != unrelated_return &&
+            next != alternate_return + 12)
             throw std::runtime_error("unreadable generated sampler call");
         bytes[0] = 0xe8;
         const auto displacement = std::bit_cast<std::array<uint8_t, 4>>(
@@ -165,7 +214,8 @@ inline void test_sampler_handoff(ps5::cpu::Engine& engine, const ps5::runtime::P
         const auto before = snapshot();
         const auto call = [&] {
             return compare_sampler_handoff(pending, engine, main, init, exit, current, list, saved, cancel,
-                                           [&](uint64_t at) { return stack.at(at); }, text);
+                                           [&](uint64_t at) { return stack.at(at); }, text,
+                                           [&](uint64_t at) { return uint32_t(stack.at(at)); });
         };
         const auto check = call();
         if (pending || std::string_view(call().completion) != "not_checked" || snapshot() != before ||
@@ -221,6 +271,13 @@ inline void test_sampler_handoff(ps5::cpu::Engine& engine, const ps5::runtime::P
     for (const auto at : {0x58, 0x68, 0x98, 0xc0}) stack[frame + at] = source + 8;
     stack[frame + 0x70] = 0;
     stack[frame + 0xe0] = alternate_return;
+    stack[owner + 0x728] = 0;
+    stack[owner + 0x710] = source;
+    stack[owner + 0x708] = source;
+    const auto bind_indexed = [&] {
+        return indexed_sampler_binding(main, dcb, [&](uint64_t at) { return stack.at(at); },
+                                        [&](uint64_t at) { return uint32_t(stack.at(at)); });
+    };
     const auto alternate = observe(allocation, active);
     if (std::string_view(alternate.fields.source_copies) != "match" ||
         std::string_view(alternate.fields.legacy_source_identity) != "mismatch" ||
@@ -229,8 +286,41 @@ inline void test_sampler_handoff(ps5::cpu::Engine& engine, const ps5::runtime::P
         std::string_view(alternate.fields.sampler_return) != "mismatch" ||
         std::string_view(alternate.fields.sampler_helper_candidate) != "match" ||
         std::string_view(alternate.owner_relation) != "mismatch" ||
-        std::string_view(alternate.outer_update_link) != "mismatch")
+        std::string_view(alternate.outer_update_link) != "mismatch" ||
+        std::string_view(alternate.fields.indexed_edge) != "match" ||
+        std::string_view(alternate.fields.indexed_selector) != "match" ||
+        std::string_view(alternate.fields.indexed_source) != "mismatch" || bind_indexed())
         throw std::runtime_error("sampler observation mistook a coherent alternate for a registered caller");
+    stack[owner + 0x710] = source + 8;
+    if (std::string_view(observe(allocation, active).fields.indexed_source) != "match" ||
+        bind_indexed() != IndexedSamplerBinding{owner, owner + 0x710, source + 8})
+        throw std::runtime_error("indexed sampler did not match the selected owner slot");
+    stack[frame + 0xe0] = alternate_return + 12;
+    const auto decoy = observe(allocation, active);
+    if (std::string_view(decoy.fields.sampler_helper_candidate) != "match" ||
+        std::string_view(decoy.fields.indexed_edge) != "mismatch" ||
+        std::string_view(decoy.fields.indexed_source) != "not_checked" || bind_indexed())
+        throw std::runtime_error("indexed sampler accepted a different edge to the same helper");
+    stack[frame + 0xe0] = alternate_return;
+    stack[owner + 0x728] = 1;
+    if (std::string_view(observe(allocation, active).fields.indexed_source) != "mismatch")
+        throw std::runtime_error("indexed sampler read the wrong slot");
+    stack[owner + 0x708] = source + 8;
+    if (std::string_view(observe(allocation, active).fields.indexed_source) != "match" ||
+        bind_indexed() != IndexedSamplerBinding{owner, owner + 0x708, source + 8})
+        throw std::runtime_error("indexed sampler lost the complementary slot");
+    for (auto invalid : {2u, UINT32_MAX}) {
+        stack[owner + 0x728] = invalid;
+        if (std::string_view(observe(allocation, active).fields.indexed_source) != "mismatch" || bind_indexed())
+            throw std::runtime_error("indexed sampler accepted an index outside the diagnostic domain");
+    }
+    stack.erase(owner + 0x728);
+    if (std::string_view(observe(allocation, active).fields.indexed_source) != "unreadable" || bind_indexed())
+        throw std::runtime_error("indexed sampler reported an unreadable field as a mismatch");
+    stack[owner + 0x728] = 1;
+    stack.erase(owner + 0x708);
+    if (std::string_view(observe(allocation, active).fields.indexed_source) != "unreadable" || bind_indexed())
+        throw std::runtime_error("indexed sampler reported an unreadable slot as a mismatch");
     stack[owner + 0x6e8] = source + 8;
     const auto bound = observe(allocation, active);
     if (std::string_view(bound.fields.owner_source_relation) != "match" ||

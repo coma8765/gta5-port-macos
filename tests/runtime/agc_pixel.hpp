@@ -12,6 +12,7 @@
 #include "prim_update.hpp"
 #include "runtime/agc_stream_topology.hpp"
 #include "agc_cycle_sync.hpp"
+#include "agc_post_surface_sampler.hpp"
 #include "runtime/agc_compute.hpp"
 #include "sync.hpp"
 #include "rebind.hpp"
@@ -1584,6 +1585,7 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
                 throw std::runtime_error("post-pixel sync did not retain its publication and complete its exact packets");
             require_rejected(pending, allocation, second_call, second_args, {}, "post_pixel_sync_unavailable");
             test_sampler_handoff(*engine, *sync_end, cx, published.context, put, word);
+            test_post_surface_sampler(*engine, *sync_end, cx, published.context, put, word);
             return;
         }
         put(seven_state + 16, 4u);

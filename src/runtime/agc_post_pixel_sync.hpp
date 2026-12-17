@@ -36,11 +36,13 @@ public:
         uint64_t start;
         std::optional<RetainedCommands> retained;
 
-        std::optional<bool> matches(cpu::Engine& engine, CommandAllocation current, const RegisterList& active,
-                                    const PublishedList& saved) const {
+    private:
+        std::optional<bool> validate(cpu::Engine& engine, CommandAllocation current, const RegisterList& active,
+                                     const PublishedList& saved, bool require_cursor) const {
             if (allocation != current || !current.generation || !same_publication(published, active) ||
                 !same_publication(published, saved.list) || !saved.retained(engine) ||
-                !valid_command_buffer(engine, current.descriptor, current.base, current.end, false, current.tail))
+                (require_cursor && !valid_command_buffer(engine, current.descriptor, current.base, current.end,
+                                                         false, current.tail)))
                 return false;
             if (!retained) return std::nullopt;
             std::array<uint8_t, sequence_bytes> read{};
@@ -49,6 +51,17 @@ public:
                 std::array{addressless_event_packet(16), addressless_event_packet(46)});
             return std::ranges::equal(prefix, std::span(read).first(prefix.size())) &&
                    std::ranges::equal(*retained, std::span(read).subspan(prefix.size()));
+        }
+
+    public:
+        std::optional<bool> matches_retained(cpu::Engine& engine, CommandAllocation current,
+                                             const RegisterList& active, const PublishedList& saved) const {
+            return validate(engine, current, active, saved, false);
+        }
+
+        std::optional<bool> matches(cpu::Engine& engine, CommandAllocation current, const RegisterList& active,
+                                    const PublishedList& saved) const {
+            return validate(engine, current, active, saved, true);
         }
     };
 
@@ -59,18 +72,38 @@ public:
     bool pending() const { return producer.has_value(); }
     bool first() const { return producer && !producer->completed; }
 
-    const PlatformCall* select(const MainCall& main, uint64_t trap, uint64_t ret, uint64_t sp) const {
-        if (!producer || !main.post_pixel_surface_sync) return nullptr;
-        const auto& calls = main.post_pixel_surface_sync->calls;
+    const PlatformCall* select(const PostPixelSurfaceSyncSite& site, uint64_t trap, uint64_t ret, uint64_t sp) const {
+        if (!producer) return nullptr;
+        const auto& calls = site.calls;
         if (producer->completed >= calls.size()) return nullptr;
         const auto& call = calls[producer->completed];
         return call.trap_pc == trap && call.return_pc == ret && call.rsp == sp ? &call : nullptr;
+    }
+
+    const PlatformCall* select(const MainCall& main, uint64_t trap, uint64_t ret, uint64_t sp) const {
+        return main.post_pixel_surface_sync ? select(*main.post_pixel_surface_sync, trap, ret, sp) : nullptr;
     }
 
     void authorize(cpu::Engine& engine, const PostPixelSurfaceSyncSite& site, const PlatformCall& call,
                    const cpu::Registers& args, bool initialized, CommandAllocation current,
                    const RegisterList& active, const PublishedList& saved, std::stop_token cancel,
                    const char*& rejection, auto&& word) {
+        authorize(engine, site, call, args, initialized, current, active, saved, cancel, rejection, word,
+            [&](uint64_t parent) {
+                if (!site.calls.front().callers) return false;
+                const auto& frame = *site.calls.front().callers;
+                return frame.rbp == parent && frame.rbp <= UINT64_MAX - 15 && frame.parent <= UINT64_MAX - 15 &&
+                       site.update_frame && site.update_frame <= UINT64_MAX - 15 && site.update_return &&
+                       word(frame.rbp) == frame.parent && word(frame.rbp + 8) == frame.resume &&
+                       word(frame.parent) == site.update_frame && word(frame.parent + 8) == frame.parent_resume &&
+                       word(site.update_frame + 8) == site.update_return;
+            });
+    }
+
+    void authorize(cpu::Engine& engine, const PostPixelSurfaceSyncSite& site, const PlatformCall& call,
+                   const cpu::Registers& args, bool initialized, CommandAllocation current,
+                   const RegisterList& active, const PublishedList& saved, std::stop_token cancel,
+                   const char*& rejection, auto&& word, auto&& outer_matches) {
         const auto prior = std::exchange(producer, std::nullopt);
         const auto reject = [&](const char* reason) {
             if (call.service != Service::event_write) throw std::runtime_error(reason);
@@ -110,12 +143,7 @@ public:
                 reject(reason);
         }
         if (!site.calls.front().callers) reject("missing_caller_profile");
-        const auto& frame = *site.calls.front().callers;
-        if (frame.rbp != prior->parent || frame.rbp > UINT64_MAX - 15 || frame.parent > UINT64_MAX - 15 ||
-            !site.update_frame || site.update_frame > UINT64_MAX - 15 || !site.update_return ||
-            word(frame.rbp) != frame.parent || word(frame.rbp + 8) != frame.resume ||
-            word(frame.parent) != site.update_frame || word(frame.parent + 8) != frame.parent_resume ||
-            word(site.update_frame + 8) != site.update_return)
+        if (!outer_matches(prior->parent))
             reject("post_pixel_sync_update_caller");
         if (cancel.stop_requested()) reject("post_pixel_sync_unavailable");
         in_flight = *prior;

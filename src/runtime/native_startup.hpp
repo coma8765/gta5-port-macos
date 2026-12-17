@@ -5,6 +5,7 @@
 #include "ps5/loader.hpp"
 #include "runtime/agc_pair.hpp"
 #include "runtime/agc_sampler_profile.hpp"
+#include "runtime/agc_sampler_site.hpp"
 #include "runtime/agc_viewport.hpp"
 #include <functional>
 
@@ -88,6 +89,7 @@ struct PlatformCall {
 struct PostPixelSurfaceSyncSite {
     std::vector<PlatformCall> calls;
     uint64_t update_frame, update_return;
+    std::optional<IndexedSamplerSite> sampler_successor{};
 };
 struct TextureSites {
     PlatformCall allocate, label, map, clear, copy, release;
@@ -134,6 +136,7 @@ struct MainCall {
     std::vector<PlatformCall> stream_topology{};
     std::vector<PlatformCall> stream_topology_prim{};
     std::optional<PostPixelSurfaceSyncSite> post_pixel_surface_sync{};
+    std::optional<PostPixelSurfaceSyncSite> post_surface_sampler_sync{};
     uint64_t topology_bias{};
     uint64_t viewport_template{}, uc_template{}, surface_template{};
     struct ContextPair { uint64_t id, wrapper, caller; bool byte; };

@@ -218,7 +218,8 @@ int main() {
                              R"("legacy_selector":"not_checked","packed_dcb_selector":"not_checked","selector_zero_candidate":"not_checked",)"
                              R"("bind_frame_link":"not_checked","bind_return":"not_checked","sampler_frame_link":"not_checked",)"
                              R"("sampler_return":"not_checked","update_frame_link":"not_checked","update_return":"not_checked",)"
-                             R"("enclosing_frame_link":"not_checked","enclosing_return":"not_checked","sampler_helper_candidate":"not_checked"}})")
+                             R"("enclosing_frame_link":"not_checked","enclosing_return":"not_checked","sampler_helper_candidate":"not_checked",)"
+                             R"("indexed_edge":"not_checked","indexed_selector":"not_checked","indexed_source":"not_checked"}})")
         throw std::logic_error("sampler check did not propagate through the live report");
     parent_clear_credit();
     post_join_timing();

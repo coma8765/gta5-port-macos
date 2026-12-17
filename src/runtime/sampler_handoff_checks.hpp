@@ -20,6 +20,9 @@ struct SamplerHandoffFields {
     const char* enclosing_frame_link{"not_checked"};
     const char* enclosing_return{"not_checked"};
     const char* sampler_helper_candidate{"not_checked"};
+    const char* indexed_edge{"not_checked"};
+    const char* indexed_selector{"not_checked"};
+    const char* indexed_source{"not_checked"};
 };
 
 struct SamplerHandoffChecks {
