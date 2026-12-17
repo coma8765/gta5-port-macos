@@ -124,7 +124,7 @@ static void init_env_checks() {
         result.post_join.finish(0, 20, 2);
         result.pixel_writer_rejection = "invalid_stream_pixel_frame";
         result.uc_copy_contract = "both";
-        result.restore_checks = {true, true, true, true, true, true, true, true, true};
+        result.restore_checks = {true, true, true, true, true, true, true, true, true, true, true, true, true};
         run_prepared(*engine, startup, result, limits,
                      std::chrono::steady_clock::now() + std::chrono::seconds(1));
         require(!result.post_join.joined.slices && !result.post_join.stop.slices, "reused stale join timing");
@@ -132,7 +132,8 @@ static void init_env_checks() {
         require(!result.pixel_writer_rejection && !result.uc_copy_contract &&
                 !checks.stream_restore && !checks.next && !checks.pending &&
                 !checks.context && !checks.command_buffer && !checks.source && !checks.target &&
-                !checks.topology && !checks.wrapper, "reused stale UC evidence");
+                !checks.topology && !checks.wrapper && !checks.pixel_topology && !checks.pixel_helper_return &&
+                !checks.pixel_packet_bytes && !checks.pixel_packet_end, "reused stale UC evidence");
         Word bytes{};
         engine->read(0x3ff8, bytes);
         if (result.executed && !result.init_env_returned && test != Case::restore)

@@ -228,14 +228,17 @@ struct PublishedDraws {
     struct PixelPacket {
         uint64_t buffer;
         RegisterSnapshot<pixel_bytes> snapshot;
+        // Reporting only. Preserve the verified slot-seven selection with this packet.
+        uint64_t owner{}, record{}, helper_return{};
     };
     std::vector<PixelPacket> pixels{};
 
     bool pixels_submitted(cpu::Engine& engine, uint64_t buffer, uint64_t base,
                           std::span<const gpu::Word> commands) const {
         const auto bytes = std::as_bytes(commands);
-        for (const auto& [owner, packet] : pixels) {
-            if (buffer != owner || packet.source < base) return false;
+        for (const auto& pixel : pixels) {
+            const auto& packet = pixel.snapshot;
+            if (buffer != pixel.buffer || packet.source < base) return false;
             const auto offset = packet.source - base;
             if (offset % sizeof(gpu::Word) || offset > bytes.size() || pixel_bytes > bytes.size() - offset ||
                 !packet.matches(engine, packet.source) ||

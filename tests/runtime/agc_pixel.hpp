@@ -1210,6 +1210,87 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
             if (published.pixels.size() != 1 || published.pixels.front().snapshot.source != current.end ||
                 !published.cycles_retained(*engine, base) || word(dcb + 16) != live.end)
                 throw std::runtime_error("lost compute history after pixel packet");
+            // Same generated topology inputs, two different prior selections.
+            put(nested_sp + 0x1c0, seven_state);
+            put(nested_sp + 0x1c8, dcb);
+            put(nested_sp + 0x1d4, 0u);
+            put(nested_sp + 0x1f4, 7u);
+            put(nested_sp + 0x1f8, owner);
+            put(seven_slot - 8, 0u);
+            put(dcb + 0x41c, 4u);
+            const auto& op = phase_sites.front();
+            const auto& topology_caller = *op.callers;
+            put(topology_caller.rbp, topology_caller.parent);
+            put(topology_caller.rbp + 8, topology_caller.resume);
+            put(topology_caller.parent + 8, topology_caller.parent_resume);
+            const cpu::Registers request{.rsp = nested_sp, .rsi = op.source, .rbp = topology_caller.rbp};
+            RestoreChecks checks{.stream_restore = true};
+            auto observe = [&](std::optional<bool> original, std::optional<bool> pixel,
+                               std::optional<bool> helper = true, std::optional<bool> bytes = true,
+                               std::optional<bool> end = true, bool shorten = false, bool unreadable = false) {
+                auto read = [&](uint64_t address) {
+                    if (unreadable && address == restore_sp + 0xf0)
+                        throw std::runtime_error("unreadable generated helper");
+                    return word(address);
+                };
+                compare_uc_operation(checks, *engine, main, op, request, dcb, read, &published,
+                                     live.end - (shorten ? 4 : 0));
+                if (checks.pixel_helper_return != helper || checks.pixel_packet_bytes != bytes ||
+                    checks.pixel_packet_end != end)
+                    throw std::runtime_error("wrong committed pixel lifetime comparison");
+                if (checks.topology != original || checks.pixel_topology != pixel ||
+                    checks.source != true || checks.target != true || word(dcb + 16) != live.end)
+                    throw std::runtime_error("wrong committed pixel comparison");
+            };
+            observe(false, true);
+            const auto& snapshot = published.pixels.back().snapshot;
+            const auto packet_words = std::bit_cast<std::array<gpu::Word, PublishedDraws::pixel_words + 2>>(
+                snapshot.bytes);
+            if (!topology_caller.matches(request, word) || !restore.wrapper_matches(owner, word) ||
+                !published.pixels_submitted(*engine, dcb, snapshot.source, packet_words))
+                throw std::runtime_error("invalid controls for committed pixel comparison");
+            // Selection evidence can outlive the caller that owns this request.
+            put(topology_caller.parent + 8, topology_caller.parent_resume ^ 1);
+            if (topology_caller.matches(request, word) || !restore.wrapper_matches(owner, word))
+                throw std::runtime_error("detached topology caller was not isolated");
+            observe(false, true);
+            put(topology_caller.parent + 8, topology_caller.parent_resume);
+            const auto helper_return = word(restore_sp + 0xf0);
+            put(restore_sp + 0xf0, helper_return ^ 1);
+            observe(false, true, false);
+            put(restore_sp + 0xf0, helper_return);
+            observe(false, true, true, true, false, true);
+            observe(false, true, {}, true, true, false, true);
+            const auto saved_payload_word = word(snapshot.source + 8);
+            put(snapshot.source + 8, saved_payload_word ^ 1);
+            if (published.pixels_submitted(*engine, dcb, snapshot.source, packet_words))
+                throw std::runtime_error("changed pixel packet passed capture validation");
+            observe(false, true, true, false);
+            put(snapshot.source + 8, saved_payload_word);
+            for (auto at : {seven_slot, nested_sp + 0x1c8, nested_sp + 0x1f4, nested_sp + 0x1f8,
+                            seven_slot - 8, dcb + 0x41c}) {
+                const auto prior = word(at);
+                put(at, prior ^ 1);
+                observe(false, false);
+                put(at, prior);
+            }
+            auto unreadable_packet = published.pixels.back();
+            unreadable_packet.snapshot.source = 0x1000;
+            unreadable_packet.record ^= 8;
+            published.pixels.push_back(unreadable_packet);
+            observe(false, false, true, {}, false);
+            published.pixels.back().buffer ^= 8;
+            observe(false, {}, {}, {}, {});
+            published.pixels.back().buffer ^= 8;
+            published.pixels.back().owner ^= 8;
+            observe(false, {}, {}, {}, {});
+            published.pixels.pop_back();
+            observe(false, true);
+            put(nested_sp + 0x1c0, restore.state);
+            put(nested_sp + 0x1f4, restore.selector);
+            observe(true, false);
+            published.pixels.clear();
+            observe(true, {}, {}, {}, {});
             return;
         }
         put(seven_state + 16, 4u);
