@@ -1,4 +1,5 @@
 #include "runtime/agc_post_sampler_writer.hpp"
+#include "runtime/agc_post_sampler_tail.hpp"
 #include "runtime/agc_direct.hpp"
 #include "runtime/agc_payload.hpp"
 #include "services/memory.hpp"
@@ -155,6 +156,71 @@ int main() {
                        allocation.descriptor, allocation.base, allocation.generation,
                        writer.reserved_end, allocation.tail, true, word)) return 8;
     if (exercise_operation(writer, allocation) != 0) return 9;
+    // The tail token is prepared while the writer still has its 0x24edd
+    // inner return, then authorizes the post-return 0x24ee9 frame without
+    // rereading the old frame. This models the production timing boundary.
+    auto owner = writer;
+    constexpr uint64_t tail_base = 0x400000, tail_end = tail_base + 0x200;
+    owner.index = 2;
+    owner.generation = 7;
+    owner.allocation = {0x100, tail_base, 7, tail_end, tail_base + 0x3f7500};
+    owner.reserved_end = tail_end;
+    owner.profile.intermediary = 0x750000;
+    owner.profile.call_return = 0x200100;
+    owner.profile.intermediary_return = 0x200000 + 0x1c85f;
+    owner.pin.target = owner.profile.intermediary;
+    owner.pin.receiver = 0x710000;
+    owner.pin.origin.invocation = 0x720000;
+    owner.pin.producer_frame = 0x730000;
+    owner.pin.intermediary_frame = 0x740000;
+    owner.update_return = 0x200200;
+    owner.calls[0].rsp = 0x500000;
+    const auto restored_tail = tail_base + 0x400000 - 0x8a80;
+    RestoredDrawSync published{};
+    published.tail = restored_tail;
+    const uint64_t old_return = 0x200000 + 0x1c87c;
+    const uint64_t new_return = 0x200000 + 0x24ee9;
+    bool post_return = false;
+    auto tail_word = [&](uint64_t at) {
+        if (at == owner.pin.intermediary_frame) return owner.pin.origin.invocation;
+        if (at == owner.pin.intermediary_frame + 8) return owner.profile.call_return;
+        if (at == owner.pin.origin.invocation + 8) return owner.update_return;
+        if (at == owner.pin.origin.invocation - 0x20) return owner.pin.receiver;
+        if (at == owner.pin.producer_frame) return owner.pin.intermediary_frame;
+        if (at == owner.pin.producer_frame + 8) return old_return;
+        if (at == owner.calls[0].rsp + 0x68) return owner.calls[0].rsp + 0x98;
+        if (at == owner.calls[0].rsp + 0x70) return post_return ? new_return : 0x200000 + 0x24edd;
+        if (at == owner.calls[0].rsp + 0x98) return new_return;
+        return uint64_t{};
+    };
+    auto tail = PostSamplerTail::seed(owner, published, owner.allocation, tail_end,
+                                      owner.calls[0].rsp, 0x200000, tail_word);
+    post_return = true;
+    ps5::cpu::Registers tail_state{};
+    tail_state.rsp = owner.calls[0].rsp + 64;
+    tail_state.rbp = tail_state.rsp + 0x28;
+    tail_state.rdx = 512;
+    tail_state.rsi = tail.source;
+    tail_state.rdi = tail.destination;
+    if (!tail.matches(tail_state, owner.allocation.descriptor, 7, tail_end,
+                      tail.destination, tail_word) ||
+        tail.matches(tail_state, owner.allocation.descriptor, 7, tail_end,
+                     owner.allocation.tail, tail_word)) return 10;
+    tail.tail_returned();
+    tail.descriptor_vertices = {};
+    tail.descriptor_valid = true;
+    tail.descriptor_selected(PostSamplerTail::Alternative::stream_views, tail.destination);
+    tail.descriptor_returned();
+    if (!tail.owns(PostSamplerTail::Alternative::stream_views) ||
+        tail.owns(PostSamplerTail::Alternative::vertex_copy)) return 11;
+    if (!tail.permits_config(Service::uc_copy) || tail.permits_config(Service::uc_add)) return 12;
+    tail.config_copied();
+    if (tail.permits_config(Service::uc_copy) || !tail.permits_config(Service::uc_add)) return 13;
+    tail.config_added();
+    tail.published_draw();
+    if (!tail.published || tail.phase != 4 || tail.permits_config(Service::uc_add)) return 14;
+    tail.complete();
+    if (tail.pending) return 15;
     bool rejected = false;
     try { PostSamplerWriter::rebase(sh, payload, copy, primitive, 0x5110,
                                     {0x100, 0x2000, 8, 0x9000, 0x8800}); }

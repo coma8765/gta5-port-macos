@@ -38,6 +38,7 @@
 #include "runtime/agc_post_sampler_uc_origin.hpp"
 #include "runtime/agc_post_sampler_primitive.hpp"
 #include "runtime/agc_post_sampler_writer.hpp"
+#include "runtime/agc_post_sampler_tail.hpp"
 #include "runtime/dt_init_checkpoint.hpp"
 #include "runtime/agc_sampler_handoff.hpp"
 #include "runtime/agc_stream_topology.hpp"
@@ -468,6 +469,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::optional<PostSamplerUcPin> post_sampler_uc_origin;
     std::optional<PostSamplerPrimitive> post_sampler_primitive;
     std::optional<PostSamplerWriter> post_sampler_writer;
+    std::optional<PostSamplerTail> post_sampler_tail;
     uint64_t queue_generation{};
     size_t stream_sync_index{};
     SurfaceSyncCursor surface_cursor;
@@ -661,6 +663,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     const TextureSites* sites = main.texture ? &*main.texture : nullptr;
     auto site = main.calls.begin();
     for (;;) {
+        if (cancel.stop_requested() && post_sampler_tail)
+            post_sampler_tail.reset();
         // Consume before any early exit or continuation, even for non-graphics services.
         const auto previous_stream = stream_history.consume(cancel);
         uc_pair.begin(cancel);
@@ -678,6 +682,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         bool post_surface_sampler_step{};
         bool post_sampler_uc_step{};
         bool post_sampler_writer_step{};
+        bool post_sampler_tail_step{};
+        bool post_sampler_tail_descriptor_step{};
         std::optional<PlatformCall> owned_post_sampler_uc;
         const auto& rebind_calls = surface_pass == &main.stream_restore ? main.stream_rebind : main.rebind_calls;
         size_t rebind_site{};
@@ -931,6 +937,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     next->source = previous_primitive + 8;
                     next->output = primitive_destination + 8;
                 }
+                if (post_sampler_writer->index == 2 && !post_sampler_tail) {
+                    // Arm only after the writer copy's complete owner/cursor/source
+                    // proof has succeeded, while its old inner frame is still live.
+                    post_sampler_tail = PostSamplerTail::seed(
+                        *post_sampler_writer, restored_sync,
+                        {command_buffer, command_base, queue_generation,
+                         pixel_cursor.end, pixel_cursor.table}, pixel_cursor.end,
+                        post_sampler_writer->calls.front().rsp, main.topology_bias,
+                        [&](uint64_t a) { return stack_word(engine, a); });
+                }
             } else if (owned_post_sampler_uc) {
                 post_sampler_uc_step = true;
                 next = *owned_post_sampler_uc;
@@ -1049,6 +1065,25 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     (!last_allocation || *last_allocation < main.continuation->temporary_begin)) return event;
                 next = upload.dispatch(*sites, engine, heap, direct_memory,
                                        last_allocation.value_or(0), allocation_size, event.exit, ret, cancel, deadline);
+            } else if (post_sampler_tail && post_sampler_tail->pending && post_sampler_tail->phase == 0 && main.tail_copy &&
+                       ret == main.tail_copy->return_pc) {
+                const auto& args = event.exit.state;
+                const auto destination = post_sampler_tail->destination;
+                VertexDescriptors live_descriptor{};
+                if (!update_active || !surface_pass || !following_primitive ||
+                    joined_workers != parked.size() || lookup != main.launch_calls.end() ||
+                    !drawn_vertices || !restored_sync.retained(engine, command_base) ||
+                    !valid_command_buffer(engine, command_buffer, command_base, tail_cursor, true, destination) ||
+                    !post_sampler_tail->matches(args, command_buffer, queue_generation, tail_cursor,
+                        destination, [&](uint64_t a) { return stack_word(engine, a); }) ||
+                    engine.memory().read(args.rsi, live_descriptor) != cpu::CopyResult::ok ||
+                    live_descriptor != *drawn_vertices)
+                    return event;
+                next = *main.tail_copy;
+                next->rsp = post_sampler_tail->writer + 64;
+                next->source = post_sampler_tail->source;
+                next->output = destination;
+                post_sampler_tail_step = true;
             } else if (const auto& tail = main.tail_copy; tail && ret == tail->return_pc) {
                 if (!update_active || surface_pass || joined_workers != parked.size() ||
                     lookup != main.launch_calls.end() || !drawn_vertices || tail->length != 512) return event;
@@ -1121,6 +1156,43 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (direct_writer_sp) next->rsp = direct_writer_sp + 32;
                 next->source = previous_primitive + 8;
                 next->output = primitive_destination + 8;
+            } else if (post_sampler_tail && post_sampler_tail->pending && post_sampler_tail->phase == 1 &&
+                       post_sampler_tail->alternative == PostSamplerTail::Alternative::none &&
+                       direct_tail.writer && !direct_tail.outer && views_cursor &&
+                       main.vertex_copy && ret == main.vertex_copy->return_pc &&
+                       event.exit.state.rsi == main.vertex_copy->source) {
+                // The two registered operations share a return PC.  Select exactly
+                // one by the complete ABI/source/authorized-destination tuple before
+                // constructing `next`; never let the first branch shadow the other.
+                const auto& args = event.exit.state;
+                const auto& first = *main.vertex_copy;
+                const bool common = update_active && !surface_pass &&
+                    lookup == main.launch_calls.end() && drawn_vertices &&
+                    restored_sync.retained(engine, command_base) && args.rdx == 32 &&
+                    args.rdi == post_sampler_tail->destination;
+                const auto selected = common ? post_sampler_tail->select_descriptor(
+                    args, first, first, direct_tail.writer, main.topology_bias,
+                    [&](uint64_t a) { return stack_word(engine, a); }) :
+                    PostSamplerTail::Alternative::none;
+                if (selected == PostSamplerTail::Alternative::none) return event;
+                VertexDescriptors selected_descriptor{};
+                const auto selected_source = first.source;
+                if (engine.memory().read(selected_source, selected_descriptor) != cpu::CopyResult::ok ||
+                    (selected == PostSamplerTail::Alternative::vertex_copy &&
+                     !direct_memory.mapped(first.options, 65536)))
+                    return event;
+                post_sampler_tail->descriptor_vertices = selected_descriptor;
+                post_sampler_tail->descriptor_valid = true;
+                if (selected == PostSamplerTail::Alternative::vertex_copy) {
+                    post_sampler_tail->descriptor_selected(PostSamplerTail::Alternative::vertex_copy,
+                                                            args.rdi);
+                    next = first;
+                    next->rsp = args.rsp;
+                    next->output = args.rdi;
+                    next->callers = PlatformCall::Callers{args.rbp, args.rsp + 72,
+                        main.topology_bias + 0x1c87c, post_sampler_tail->profile.call_return};
+                }
+                post_sampler_tail_descriptor_step = true;
             } else if (const auto& first = main.vertex_copy; first && direct_tail.writer && !direct_tail.outer && views_cursor &&
                        ret == first->return_pc) {
                 const auto& args = event.exit.state;
@@ -1402,6 +1474,44 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 next = *target_site;
                 if (draw_sync.packet && final_tile(draw_sync.tile) &&
                     !finish_sync_site(*next, main.topology_bias)) return event;
+            } else if (post_sampler_tail && post_sampler_tail->pending &&
+                       post_sampler_tail->alternative == PostSamplerTail::Alternative::vertex_copy &&
+                       post_sampler_tail->phase == 2 && post_sampler_tail->descriptor_effect &&
+                       main.vertex_copy && event.exit.state.rsp == post_sampler_tail->writer + 0x30 &&
+                       (ret == main.topology_bias + 0x32612 || ret == main.topology_bias + 0x32622)) {
+                if (!update_active || joined_workers != parked.size() || lookup != main.launch_calls.end() ||
+                    event.thread != main_thread || event.exit.state.fs != active_fs || !binding.selected ||
+                    binding.selected->address != event.exit.trap_pc)
+                    return event;
+                const auto service = ret == main.topology_bias + 0x32622 ? Service::uc_add : Service::uc_copy;
+                const auto static_rsp = main.vertex_copy->rsp - 0x40 + 0x30;
+                const auto rebased = post_sampler_tail->select_config(
+                    main.update_calls, service, ret, event.exit.trap_pc, static_rsp,
+                    event.exit.state.rsp, main.topology_bias + 0x1c887,
+                    [&](uint64_t a) { return stack_word(engine, a); });
+                if (!rebased || cancel.stop_requested() || !post_sampler_tail->permits_config(service))
+                    return event;
+                next = *rebased;
+            } else if (post_sampler_tail && post_sampler_tail->pending &&
+                       post_sampler_tail->alternative == PostSamplerTail::Alternative::vertex_copy &&
+                       post_sampler_tail->phase == 3 && post_sampler_tail->config_add_effect &&
+                       main.vertex_copy && event.exit.state.rsp == post_sampler_tail->writer + 0x80 &&
+                       ret == main.topology_bias + 0x2677be) {
+                if (!update_active || joined_workers != parked.size() || lookup != main.launch_calls.end() ||
+                    event.thread != main_thread || event.exit.state.fs != active_fs || !binding.selected ||
+                    binding.selected->address != event.exit.trap_pc)
+                    return event;
+                const auto static_rsp = main.vertex_copy->rsp + 0x10;
+                const auto rebased = post_sampler_tail->select_draw(
+                    main.update_calls, ret, event.exit.trap_pc, static_rsp,
+                    event.exit.state.rsp, post_sampler_tail->profile.call_return,
+                    [&](uint64_t a) { return stack_word(engine, a); });
+                if (!rebased) return event;
+                next = *rebased;
+            } else if (post_sampler_tail && post_sampler_tail->pending &&
+                       post_sampler_tail->alternative == PostSamplerTail::Alternative::vertex_copy &&
+                       (post_sampler_tail->phase == 2 || post_sampler_tail->phase == 3)) {
+                return event;
             } else if (auto callback = select_update_callback(main, ret, event.exit.state.rsp,
                            [&](uint64_t a) { return stack_word(engine, a); });
                        callback != main.update_calls.end() && joined_workers == parked.size() &&
@@ -2113,7 +2223,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         case Service::bulk_copy:
-        case Service::copy:
+        case Service::copy: {
+            bool owned_tail_completed = false;
             if (!run(services::memcpy_binding, [&](const auto& args) {
                 if (args.rdi != call.output || args.rsi != call.source || args.rdx != call.length)
                     throw std::runtime_error("invalid_platform_call");
@@ -2146,7 +2257,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 } else restarting = &main.sampled_surface;
                 outer_sample = false;
             }
-            if (views_cursor) {
+            if (post_sampler_tail && post_sampler_tail->pending && post_sampler_tail_step) {
+                if (!drawn_vertices) return event;
+                post_sampler_tail->complete_tail_copy(queue_generation, post_sampler_tail->cursor,
+                    post_sampler_tail->destination, *drawn_vertices);
+                surface_pass = nullptr;
+                views_cursor = post_sampler_tail->cursor;
+                tail_cursor = 0;
+                owned_tail_completed = true;
+            }
+            if (views_cursor && !owned_tail_completed) {
                 stream_cursor = views_cursor;
                 drawn_vertices.reset();
                 views_cursor = 0;
@@ -2157,6 +2277,29 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 views_cursor = tail_cursor;
                 tail_cursor = 0;
+            }
+            if (post_sampler_tail && post_sampler_tail->pending && post_sampler_tail_descriptor_step) {
+                VertexDescriptors copied{};
+                if (!post_sampler_tail->descriptor_destination || !post_sampler_tail->expected_valid)
+                    return event;
+                if (!post_sampler_tail->descriptor_effect_matches([&](uint64_t address, VertexDescriptors& value) {
+                        return engine.memory().read(address, value) == cpu::CopyResult::ok;
+                    })) return event;
+                if (post_sampler_tail->alternative == PostSamplerTail::Alternative::vertex_copy) {
+                    if (staged_vertices || streamed_vertices) return event;
+                    if (engine.memory().read(post_sampler_tail->descriptor_destination, copied) != cpu::CopyResult::ok)
+                        return event;
+                    staged_vertices = copied;
+                } else if (post_sampler_tail->alternative == PostSamplerTail::Alternative::stream_views) {
+                    if (staged_vertices || streamed_vertices) return event;
+                    if (engine.memory().read(post_sampler_tail->descriptor_destination, copied) != cpu::CopyResult::ok)
+                        return event;
+                    streamed_vertices = copied;
+                } else return event;
+                post_sampler_tail->complete_descriptor(queue_generation, post_sampler_tail->cursor,
+                    post_sampler_tail->destination, [&](uint64_t address, VertexDescriptors& value) {
+                        return engine.memory().read(address, value) == cpu::CopyResult::ok;
+                    });
             }
             if (primitive_destination) {
                 // Later updates clone the last completed SH payload. A
@@ -2176,6 +2319,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             primitive_destination = 0;
             returned_copy = true;
             break;
+        }
         case Service::sysmodule:
             if (!run(services::sysmodule_load_binding, [&](const auto& args) {
                 if (args.rdi != (call.output ? call.output : services::ngs2_module_id))
@@ -3041,6 +3185,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         case Service::draw_auto: {
             const bool streamed = streamed_vertices.has_value();
+            const bool owned_tail_draw = post_sampler_tail && post_sampler_tail->draw_ready();
             if (!update_active || !vertex_entry || surface_pass || streamed == staged_vertices.has_value() ||
                 (streamed ? !installed_stream : !main.vertex_copy) ||
                 !run(draw_auto_binding, [&](const auto& args) {
@@ -3049,7 +3194,22 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         !config.count || config.pending || context.pending || shader_list.pending ||
                         vertex_entry != config.table + (config.count - 1) * 8 || args.rsp < 0x50)
                         throw std::runtime_error("invalid_auto_draw_owner");
-                    if (direct_tail.outer) {
+                    if (post_sampler_tail && post_sampler_tail->pending &&
+                        post_sampler_tail->alternative != PostSamplerTail::Alternative::none &&
+                        !post_sampler_tail->draw_ready())
+                        throw std::runtime_error("invalid_owned_tail_draw_phase");
+                    if (post_sampler_tail && post_sampler_tail->pending &&
+                               post_sampler_tail->draw_ready()) {
+                        const bool selected_stream = post_sampler_tail->alternative == PostSamplerTail::Alternative::stream_views;
+                        if (!direct_tail.writer || !main.vertex_copy ||
+                            (selected_stream ? !streamed_vertices : !staged_vertices) ||
+                            (selected_stream ? staged_vertices.has_value() : streamed_vertices.has_value()) || surface_pass ||
+                            !restored_sync.retained(engine, command_base) ||
+                            !valid_command_buffer(engine, command_buffer, command_base, vertex_cursor, true,
+                                                  post_sampler_tail->destination) || !call.callers ||
+                            !call.callers->matches(args, [&](uint64_t a) { return stack_word(engine, a); }))
+                            throw std::runtime_error("invalid_owned_tail_draw");
+                    } else if (direct_tail.outer) {
                         if (!outer_viewport.closes(engine, context.table, context.count,
                                                    context.table + 8 * context.count, direct_tail.tile + 1))
                             throw std::runtime_error("changed_draw_viewport");
@@ -3114,11 +3274,22 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     const auto packet = agc_draw_auto(engine, args, vertex_cursor, source);
                     // Pin the bytes at packet publication, before guest execution resumes.
                     if (streamed) {
-                        vertex_capture.remember_stream(engine, direct_memory, command_base, packet,
-                            installed_stream->output, installed_stream->options, *streamed_vertices, source, vertex_entry);
+                        if (post_sampler_tail && post_sampler_tail->pending &&
+                            post_sampler_tail->alternative == PostSamplerTail::Alternative::stream_views) {
+                            if (!post_sampler_tail->stream_identity_valid)
+                                throw std::runtime_error("missing_owned_stream_identity");
+                            vertex_capture.remember_stream(engine, direct_memory, command_base, packet,
+                                post_sampler_tail->stream_identity.output,
+                                post_sampler_tail->stream_identity.options, *streamed_vertices, source, vertex_entry);
+                        } else {
+                            vertex_capture.remember_stream(engine, direct_memory, command_base, packet,
+                                installed_stream->output, installed_stream->options, *streamed_vertices, source, vertex_entry);
+                        }
                     } else if (direct_tail.writer) {
                         vertex_capture.remember_direct(engine, direct_memory, command_base, packet,
-                            command_base + direct_tail.destination_slot(), main.vertex_copy->options, *staged_vertices, vertex_entry);
+                            owned_tail_draw ? post_sampler_tail->destination :
+                                command_base + direct_tail.destination_slot(),
+                            main.vertex_copy->options, *staged_vertices, vertex_entry);
                         if (direct_tail.after_inputs()) vertex_capture.remember_pixels(engine, input_pixels);
                     } else {
                         vertex_capture.remember(engine, direct_memory, command_base, packet,
@@ -3126,6 +3297,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     }
                     return packet;
                 })) return event;
+            if (post_sampler_tail && post_sampler_tail->pending && post_sampler_tail->phase == 3 &&
+                post_sampler_tail->config_add_effect && !post_sampler_tail->published)
+                post_sampler_tail->published_draw();
             next_pass = direct_tail.writer ? nullptr : restored_primitive ? &main.after_stream :
                         !streamed ? &main.post_pass :
                         following_primitive ? &main.third_draw_passes.front() : &main.stream_pass;
@@ -3161,12 +3335,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 pixel_cursor = {vertex_cursor + 12, command_base + direct_tail.destination_slot()};
                 pixel_step = PixelStep::flush;
             }
+            if (owned_tail_draw && post_sampler_tail && post_sampler_tail->published)
+                pixel_cursor.table = post_sampler_tail->destination;
             if (restored_primitive) {
                 pixel_cursor.end = vertex_cursor + 12;
                 restored_sync.finish_flush(pixel_cursor.end, context, shader_list, config);
                 restored_primitive = false;
             }
             direct_tail = {};
+            if (post_sampler_tail && post_sampler_tail->pending && post_sampler_tail->phase == 4)
+                post_sampler_tail.reset();
             restart_end = vertex_cursor + 12;
             vertex_entry = vertex_cursor = 0;
             drawn_vertices = streamed ? streamed_vertices : staged_vertices;
@@ -3756,6 +3934,24 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 } else if (config_pair && main.vertex_copy && !direct_config_ready(
                                sp, main.vertex_copy->rsp, direct_tail.writer, stream_cursor)) {
                     throw std::runtime_error("missing_direct_upload");
+                } else if (config_pair && post_sampler_tail && post_sampler_tail->pending &&
+                           post_sampler_tail->permits_config(call.service) && direct_tail.writer && stream_cursor &&
+                           post_sampler_tail->alternative != PostSamplerTail::Alternative::none &&
+                           post_sampler_tail->descriptor_effect) {
+                    if (surface_pass || !main.vertex_copy || call.output != 1 || call.source != sp + 0x50 ||
+                        !restored_sync.retained(engine, command_base) ||
+                        !valid_command_buffer(engine, command_buffer, command_base, stream_cursor, true,
+                                              post_sampler_tail->destination) || !call.callers ||
+                        !call.callers->matches(event.exit.state, [&](uint64_t a) { return stack_word(engine, a); }) ||
+                        stack_word(engine, sp + 0x70) != main.topology_bias + 0x1c887 ||
+                        !post_sampler_tail->vertex_config_matches(
+                            engine, main.vertex_config_template, call, dst, add,
+                            [&](uint64_t address, VertexDescriptors& value) {
+                                return engine.memory().read(address, value) == cpu::CopyResult::ok;
+                            },
+                            [&](uint64_t address) { return stack_word(engine, address); }))
+                        throw std::runtime_error("invalid_owned_tail_config");
+                    uc_owner.operation = UcOperation::direct_vertices;
                 } else if (config_pair && direct_tail.writer && stream_cursor) {
                     if (surface_pass || !main.vertex_copy || !staged_vertices || call.output != 1 ||
                         call.source != sp + 0x50 || !direct_tail.config(engine, sp, command_buffer, command_base,
@@ -4040,6 +4236,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("changed_published_registers");
                 return status;
             })) return event;
+            if (post_sampler_tail && post_sampler_tail->pending &&
+                post_sampler_tail->phase == 2 && uc_owner.operation == UcOperation::direct_vertices &&
+                call.service == Service::uc_copy)
+                post_sampler_tail->config_copied();
             if (post_pixel_color && stream_surface_site && call.service == Service::cx_add && main.post_pixel_surface_sync)
                 post_pixel_sync.published({command_buffer, command_base, queue_generation, pixel_cursor.end, pixel_cursor.table},
                                           published_context.list, call.callers->parent);
@@ -4047,6 +4247,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 successor->phase = StreamTopology::Phase::primitive;
                 stream_successor = *successor;
             }
+            if (post_sampler_tail && post_sampler_tail->pending &&
+                post_sampler_tail->phase == 2 && uc_owner.operation == UcOperation::direct_vertices &&
+                call.service == Service::uc_add)
+                post_sampler_tail->config_added();
             break;
         }
         case Service::reset_queue:
@@ -4070,6 +4274,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             post_sampler_uc_origin.reset();
             post_sampler_primitive.reset();
             post_sampler_writer.reset();
+            post_sampler_tail.reset();
             post_surface_sampler_done.reset();
             break;
         case Service::set_flip:
