@@ -50,6 +50,10 @@ inline void write_post_sampler_copy(std::ostream& out, const Result& result) {
         {"caller_depth", checks.caller_depth}, {"size", checks.size}, {"list_state", checks.list_state},
         {"list", checks.list}, {"destination", checks.destination}, {"source_frame", checks.source_frame},
         {"source", checks.source}, {"dcb_template", checks.dcb_template},
+        {"producer_frame", checks.producer_frame}, {"producer_slot", checks.producer_slot},
+        {"update_link", checks.update_link}, {"outer_edge", checks.outer_edge},
+        {"caller_object", checks.caller_object}, {"member_target", checks.member_target},
+        {"intermediate_call", checks.intermediate_call},
     };
     out << R"(,"post_sampler_copy":{)";
     const char* separator = "";

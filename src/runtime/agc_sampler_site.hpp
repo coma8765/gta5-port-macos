@@ -15,9 +15,38 @@ inline std::optional<uint64_t> relative_call_target(uint64_t begin, uint64_t end
     return next + delta;
 }
 
+struct PostSamplerEdges {
+    uint64_t first, second;
+    static constexpr uint64_t first_member = 0xb8, second_member = 0x58;
+};
+
+inline std::optional<PostSamplerEdges> verify_post_sampler_edges(std::span<const uint8_t> text, uint64_t base,
+                                                                uint64_t resume) {
+    if (resume < base || text.size() > UINT64_MAX - base || resume - base >= text.size()) return {};
+    const auto following = text.subspan(resume - base);
+    constexpr auto first = std::to_array<uint8_t>({
+        0x48,0x8b,0x45,0xe0,          // load saved caller object
+        0xff,0x90,0xb8,0,0,0,        // call its first member
+    });
+    constexpr auto second = std::to_array<uint8_t>({
+        0x48,0x8b,0x45,0xe0, 0x48,0x8b,0x40,0x58,  // load the second member
+        0x48,0x8b,0x4d,0xf8, 0x48,0x8b,0x55,0xf8,  // reload the indexed owner
+        0x48,0x63,0x92,0x2c,0x07,0,0,               // load and sign-extend index
+        0x48,0x8b,0xbc,0xd1,0x50,0x07,0,0,          // load selected argument
+        0xff,0xd0,                                   // call the saved member
+    });
+    if (following.size() <= first.size() || !std::ranges::equal(following.first(first.size()), first)) return {};
+    PostSamplerEdges out{resume + first.size(), 0};
+    const auto trailing = following.subspan(first.size());
+    if (trailing.size() > second.size() && std::ranges::equal(trailing.first(second.size()), second))
+        out.second = out.first + second.size();
+    return out;
+}
+
 struct IndexedSamplerSite {
     uint64_t resume;
     uint64_t owner_extent;
+    std::optional<PostSamplerEdges> next_edges{};
     static constexpr uint64_t index_offset = 0x728, table_offset = 0x708, stride = 8;
     static constexpr uint32_t selector = 0;
 
@@ -62,6 +91,6 @@ inline std::optional<IndexedSamplerSite> verify_indexed_sampler_site(std::span<c
     };
     const auto expected = target(ordinary);
     if (!expected || target(resume) != expected) return {};
-    return IndexedSamplerSite{base + resume, owner_extent};
+    return IndexedSamplerSite{base + resume, owner_extent, verify_post_sampler_edges(text, base, base + resume)};
 }
 }

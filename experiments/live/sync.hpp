@@ -3,6 +3,32 @@
 #include "runtime/agc_builder.hpp"
 
 namespace ps5::runtime::live_profile {
+inline std::optional<std::pair<const PlatformCall*, const PlatformCall*>> select_post_sampler_uc_metadata(
+        const MainCall& main) {
+    if (main.target_topology.empty() || main.prim_update.empty()) return {};
+    const auto& target = main.target_topology.front();
+    const auto& ordinary = main.prim_update.front();
+    if (!target.callers || !ordinary.callers) return {};
+    const auto parent = target.callers->parent_resume;
+    const auto find = [&](Service service) -> const PlatformCall* {
+        const auto matches = [&](const PlatformCall& entry) {
+            return entry.service == service && entry.rsp == target.rsp && entry.callers &&
+                   entry.callers->parent == target.callers->parent &&
+                   entry.callers->parent_resume == parent && entry.output == 1;
+        };
+        const auto it = std::ranges::find_if(main.update_calls, matches);
+        return it != main.update_calls.end() && std::ranges::count_if(main.update_calls, matches) == 1
+            ? &*it : nullptr;
+    };
+    const auto* copy = find(Service::uc_copy);
+    const auto* add = find(Service::uc_add);
+    if (!copy || !add || !copy->callers || !add->callers ||
+        copy->source != add->source || copy->length != add->length ||
+        copy->callers->resume != add->callers->resume)
+        return {};
+    return std::pair{copy, add};
+}
+
 // Activate the shared imports once per launch. Each caller retains its own
 // exact stack locations and both return addresses.
 class SyncSites {
@@ -86,6 +112,22 @@ public:
             if (!sampler_calls.empty())
                 main.post_surface_sampler_sync = PostPixelSurfaceSyncSite{std::move(sampler_calls), 0, 0};
         }
+    }
+
+    void register_post_sampler_uc(MainCall& main, std::span<const uint8_t> text, uint64_t root_slot) const {
+        const auto& surface = main.post_pixel_surface_sync;
+        if (!surface || !surface->sampler_successor) return;
+        const auto metadata = select_post_sampler_uc_metadata(main);
+        if (!metadata) return;
+        const auto& ordinary = main.prim_update.front();
+        if (!ordinary.callers) return;
+        const auto* copy = metadata->first;
+        const auto* add = metadata->second;
+        const auto parent = main.target_topology.front().callers->parent_resume;
+        if (auto proof = verify_post_sampler_uc_profile(text, bias, *surface->sampler_successor, root_slot, dcb,
+                parent, ordinary.callers->parent_resume, copy->return_pc, add->return_pc))
+            main.post_sampler_uc = PostSamplerUcSites{*proof, *copy, *add,
+                                                      copy->callers->resume, add->callers->resume};
     }
 
     // The event helper is shared. Instantiate the existing caller layouts

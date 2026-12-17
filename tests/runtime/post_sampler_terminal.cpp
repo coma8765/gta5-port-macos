@@ -68,7 +68,99 @@ public:
 constexpr std::string_view cancelled_json = R"(,"post_sampler_copy":{"completion":"cancelled",)"
     R"("binding":"not_checked","helper":"not_checked","caller_depth":"not_checked","size":"not_checked",)"
     R"("list_state":"not_checked","list":"not_checked","destination":"not_checked",)"
-    R"("source_frame":"not_checked","source":"not_checked","dcb_template":"not_checked"})";
+    R"("source_frame":"not_checked","source":"not_checked","dcb_template":"not_checked",)"
+    R"("producer_frame":"not_checked","producer_slot":"not_checked","update_link":"not_checked",)"
+    R"("outer_edge":"not_checked","caller_object":"not_checked","member_target":"not_checked",)"
+    R"("intermediate_call":"not_checked"})";
+
+void producer_comparisons() {
+    constexpr uint64_t text_base = 0x2000, sampler_return = text_base + 8;
+    auto code = std::array<uint8_t, 72>{};
+    constexpr auto instructions = std::to_array<uint8_t>({
+        0x48,0x8b,0x45,0xe0, 0xff,0x90,0xb8,0,0,0,
+        0x48,0x8b,0x45,0xe0, 0x48,0x8b,0x40,0x58, 0x48,0x8b,0x4d,0xf8, 0x48,0x8b,0x55,0xf8,
+        0x48,0x63,0x92,0x2c,0x07,0,0, 0x48,0x8b,0xbc,0xd1,0x50,0x07,0,0, 0xff,0xd0,
+    });
+    std::ranges::copy(instructions, code.begin() + 8);
+    const auto edges = verify_post_sampler_edges(code, text_base, sampler_return);
+    if (!edges || edges->first != sampler_return + 10 || edges->second != sampler_return + 43)
+        throw std::runtime_error("incorrect generated post-sampler edge decode");
+    for (size_t i = 0; i < instructions.size(); ++i) {
+        code[8 + i] ^= 1;
+        const auto changed = verify_post_sampler_edges(code, text_base, sampler_return);
+        if (i < 10 ? bool(changed) : !changed || changed->second)
+            throw std::runtime_error("post-sampler edge decoder ignored changed operands");
+        code[8 + i] ^= 1;
+    }
+
+    constexpr uint64_t rsp = 0x8018, trap = 0x8100, ret = 0x8108, registered_rsp = rsp - 32;
+    constexpr uint64_t producer = rsp + 0x1a8, middle = producer + 32, update = producer + 0x70;
+    constexpr uint64_t wrap_resume = 0x9108, old_call = 0x9208, second_call = 0x9308, update_return = 0x9408;
+    constexpr uint64_t dcb = 0xa000, entry = 0xb000;
+    MainCall main{};
+    PlatformCall profile{Service::uc_copy, trap, ret, registered_rsp, 1, registered_rsp + 0x170, wrap_resume};
+    profile.callers = PlatformCall::Callers{registered_rsp + 0x38, registered_rsp + 0x1a8, wrap_resume, old_call};
+    main.update_calls.push_back(profile);
+    main.post_pixel_surface_sync = PostPixelSurfaceSyncSite{{}, update, update_return,
+        IndexedSamplerSite{sampler_return, 0x800, edges}};
+    cpu::Exit exit{.reason = cpu::Reason::service, .state = {.rsp = rsp, .rsi = rsp + 0x170, .rbp = rsp + 0x38},
+                   .trap_pc = trap};
+    std::map<uint64_t, uint64_t> frame{
+        {exit.state.rbp, producer}, {exit.state.rbp + 8, wrap_resume},
+        {producer, middle}, {producer + 8, second_call}, {middle, update}, {middle + 8, edges->first},
+        {update + 8, update_return}, {update - 0x20, dcb},
+        {dcb + PostSamplerEdges::first_member, entry + 0x100}, {dcb + PostSamplerEdges::second_member, entry + 0x100},
+    };
+    const auto compare = [&] {
+        const auto before = exit.state.rsp;
+        PostSamplerCopyChecks fields;
+        compare_post_sampler_caller(fields, main, exit, ret, dcb, [&](uint64_t at) { return frame.at(at); },
+            [&](uint64_t link) -> std::optional<uint64_t> {
+                return link == old_call || link == second_call ? std::optional{entry} : std::nullopt;
+            });
+        if (exit.state.rsp != before) throw std::runtime_error("caller comparison changed the exit");
+        return fields;
+    };
+    const auto matches = [](const char* actual, std::string_view expected) { return actual == expected; };
+    const auto first = compare();
+    if (!matches(first.producer_frame, "match") || !matches(first.producer_slot, "match") ||
+        !matches(first.update_link, "one_intermediate") || !matches(first.outer_edge, "first_member") ||
+        !matches(first.caller_object, "descriptor_match") || !matches(first.member_target, "unavailable") ||
+        !matches(first.intermediate_call, "wrapper_target_match"))
+        throw std::runtime_error("new depth lost the expected relative caller");
+    frame[producer] = update;
+    frame[producer + 8] = edges->first;
+    frame[dcb + PostSamplerEdges::first_member] = entry;
+    const auto direct = compare();
+    if (!matches(direct.update_link, "direct") || !matches(direct.outer_edge, "first_member") ||
+        !matches(direct.member_target, "wrapper_target_match") || !matches(direct.intermediate_call, "not_checked"))
+        throw std::runtime_error("direct caller did not use the checked member");
+    frame[producer] = middle;
+    frame[producer + 8] = second_call;
+    frame[dcb + PostSamplerEdges::first_member] = entry + 0x100;
+    frame[middle + 8] = edges->second;
+    if (!matches(compare().outer_edge, "second_member"))
+        throw std::runtime_error("post-sampler observations collapsed distinct edges");
+    frame[middle + 8] = edges->second + 8;
+    if (!matches(compare().outer_edge, "mismatch"))
+        throw std::runtime_error("an unknown caller reused the member");
+    frame[middle + 8] = edges->first;
+    frame[middle] = update + 8;
+    if (!matches(compare().update_link, "mismatch"))
+        throw std::runtime_error("outer link escaped the anchored update frame");
+    frame[middle] = update;
+    exit.state.rsi += 8;
+    if (!matches(compare().producer_slot, "mismatch") || !matches(compare().producer_frame, "match"))
+        throw std::runtime_error("a foreign source slot passed caller evidence");
+    frame.erase(middle + 8);
+    if (!matches(compare().outer_edge, "unreadable"))
+        throw std::runtime_error("unreadable saved return was not distinguished");
+    frame[middle + 8] = edges->first;
+    frame[update - 0x20] = dcb + 16;
+    const auto other = compare();
+    if (!matches(other.caller_object, "descriptor_mismatch") || !matches(other.member_target, "unavailable"))
+        throw std::runtime_error("unverified caller object was dereferenced");
+}
 
 void classification() {
     GeneratedGuest engine;
@@ -193,4 +285,5 @@ int main() {
     if (engine.accesses)
         throw std::runtime_error("terminal observation ran a guest check");
     classification();
+    producer_comparisons();
 }

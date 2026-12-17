@@ -46,5 +46,12 @@ struct PostSamplerCopyChecks {
     const char* source_frame{"not_checked"};
     const char* source{"not_checked"};
     const char* dcb_template{"not_checked"};
+    const char* producer_frame{"not_checked"};
+    const char* producer_slot{"not_checked"};
+    const char* update_link{"not_checked"};
+    const char* outer_edge{"not_checked"};
+    const char* caller_object{"not_checked"};
+    const char* member_target{"not_checked"};
+    const char* intermediate_call{"not_checked"};
 };
 }
