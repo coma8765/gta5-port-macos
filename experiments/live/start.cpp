@@ -789,6 +789,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                                     restore.context.sp - 0x110);
                                 restore.context.wrapper = {image.bias + 0x2d766f4, 0x6e0,
                                                            image.bias + 0x262d09, image.bias + 0x263b32};
+                                sync_sites.register_post_pixel_event(*startup.main_call,
+                                    std::span<const uint8_t>(file).subspan(text.offset, text.filesz));
                                 startup.main_call->after_sample =
                                     state_pass(0x21, 0x262a32, 0x2d77350, 0x262a47, 0x2d75f0c, 0x6b0);
                                 startup.main_call->after_clear =
