@@ -111,8 +111,64 @@ inline void test_agc_event() {
     reject(0x38, 0, "unsupported_agc_event_write");
     reject(45, 0, "unsupported_agc_event_write");
     reject(0x110, 0, "unsupported_agc_event_write");
+    using namespace ps5::runtime;
+    PlatformCall call{Service::event_write, 1, 2, desc + 0x108, desc, 16};
+    call.callers = PlatformCall::Callers{desc + 0x180, desc + 0x200, 0x4000, 0x4010};
+    const cpu::Registers request{.rsp = call.rsp, .rdi = desc, .rsi = 16, .rbp = call.callers->rbp};
+    const auto frame = *call.callers;
+    unsigned reads = 0;
+    auto word = [&](uint64_t address) {
+        ++reads;
+        if (address == frame.rbp) return frame.parent;
+        if (address == frame.rbp + 8) return frame.resume;
+        if (address == frame.parent + 8) return frame.parent_resume;
+        throw std::runtime_error("unexpected event frame read");
+    };
+    auto check_rejection = [&](bool initialized, uint64_t active, const PlatformCall& site,
+                               const cpu::Registers& regs, std::string_view expected, unsigned expected_reads) {
+        reads = 0;
+        const auto reason = event_caller_rejection(initialized, active, site, regs, word);
+        if (!reason || reason != expected || reads != expected_reads)
+            throw std::runtime_error("incorrect event caller diagnosis");
+        verify();
+    };
+    auto foreign = call;
+    foreign.output += 8;
+    foreign.source = 46;
+    foreign.callers.reset();
+    check_rejection(false, desc + 8, foreign, request, "agc_not_initialized", 0);
+    check_rejection(true, desc + 8, foreign, request, "active_descriptor_mismatch", 0);
+    check_rejection(true, desc, foreign, request, "registered_descriptor_mismatch", 0);
+    foreign.output = desc;
+    check_rejection(true, desc, foreign, request, "registered_event_mismatch", 0);
+    foreign.source = 16;
+    check_rejection(true, desc, foreign, request, "missing_caller_profile", 0);
+    auto wrong_frame = request;
+    wrong_frame.rbp += 8;
+    check_rejection(true, desc, call, wrong_frame, "caller_frame_mismatch", 0);
+    foreign.callers = frame;
+    foreign.callers->parent += 8;
+    check_rejection(true, desc, foreign, request, "caller_frame_mismatch", 1);
+    foreign.callers = frame;
+    ++foreign.callers->parent_resume;
+    check_rejection(true, desc, foreign, request, "caller_frame_mismatch", 3);
+    bool threw = false;
+    try {
+        event_caller_rejection(true, desc, call, request, [](uint64_t) -> uint64_t {
+            throw std::runtime_error("unreadable generated event frame");
+        });
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()) != "unreadable generated event frame") throw;
+        threw = true;
+    }
+    if (!threw) throw std::runtime_error("event frame read exception was lost");
+    verify();
     auto emit = [&](uint64_t event, uint32_t payload) {
-        if (runtime::agc_event_write(*engine, {.rdi = desc, .rsi = event}) != state[2])
+        auto regs = request;
+        regs.rsi = call.source = event;
+        reads = 0;
+        if (event_caller_rejection(true, desc, call, regs, word) || reads != 3 ||
+            runtime::agc_event_write(*engine, regs) != state[2])
             throw std::runtime_error("wrong AGC event packet address");
         const auto index = (state[2] - buffer) / 4;
         words[index] = 0xc0004600;

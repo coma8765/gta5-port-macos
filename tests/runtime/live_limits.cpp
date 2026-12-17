@@ -194,6 +194,16 @@ static void post_join_timing() {
 }
 
 int main() {
+    LiveReport event_report;
+    event_report.result.reason = "invalid_event_caller";
+    std::ostringstream event_json;
+    write_event_caller_rejection(event_json, event_report.result);
+    if (!event_json.str().empty()) throw std::logic_error("absent event check was serialized");
+    event_report.result.event_caller_rejection = "caller_frame_mismatch";
+    write_event_caller_rejection(event_json, event_report.result);
+    if (event_json.str() != R"(,"event_caller_rejection":"caller_frame_mismatch")" ||
+        event_report.result.reason != "invalid_event_caller")
+        throw std::logic_error("event check did not propagate through the live report");
     parent_clear_credit();
     post_join_timing();
     upload_slices();

@@ -5,6 +5,18 @@
 #include <stdexcept>
 
 namespace ps5::runtime {
+// Preserve the dispatch guard's check order. Report a category only.
+inline const char* event_caller_rejection(bool initialized, uint64_t command_buffer,
+                                         const PlatformCall& call, const cpu::Registers& args, auto&& word) {
+    if (!initialized) return "agc_not_initialized";
+    if (args.rdi != command_buffer) return "active_descriptor_mismatch";
+    if (args.rdi != call.output) return "registered_descriptor_mismatch";
+    if (args.rsi != call.source) return "registered_event_mismatch";
+    if (!call.callers) return "missing_caller_profile";
+    if (!call.callers->matches(args, word)) return "caller_frame_mismatch";
+    return nullptr;
+}
+
 inline auto select_update_callback(const MainCall& main, uint64_t ret, uint64_t rsp, auto word) {
     const auto selected = std::ranges::find_if(main.update_calls, [&](const auto& site) {
         if (site.return_pc != ret || (site.service != Service::copy && site.rsp != rsp))
