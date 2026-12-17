@@ -173,12 +173,18 @@ struct StreamTopology {
     // owner across the group boundary. No wrapper is pending in a new cycle.
     StreamTopology next_cycle(const RegisterList& context, const RegisterList& shader,
                               const RegisterList& config) const {
-        if (phase != Phase::restore_primitive || compute_input || !published_input || pending_input ||
+        if (phase != Phase::restore_primitive || bool(compute_input) != bool(pixel) ||
+            !published_input || pending_input || (pixel && (!pixel->source || !completed_dispatch)) ||
             context.count != cx.count + 1 || config.count != uc.count + 1 || shader.count != sh.count ||
             context.pending || config.pending || shader.pending)
             throw std::runtime_error("invalid_stream_context_lists");
         StreamTopology next{target, dcb, base, cursor, context, shader, config};
         next.published_input = published_input;
+        if (pixel) {
+            next.compute_input = compute_input;
+            next.completed_dispatch = completed_dispatch;
+            next.pixel = pixel;
+        }
         return next;
     }
 
@@ -267,11 +273,20 @@ struct StreamTopology {
             return !main.stream_rebind.empty() && main.stream_rebind.front().source &&
                    word(main.stream_rebind.front().source) == word(dcb + 0xa8);
         };
+        const bool committed_pixel = pixel && !continuing();
         auto dispatch_end = cursor.end;
         if (pixel) {
-            if (!continuing() || !compute_input || !completed_dispatch || dispatch_end < pixel_bytes ||
+            if (!compute_input || !completed_dispatch || dispatch_end < pixel_bytes ||
                 !pixel->matches(engine, dispatch_end - pixel_bytes) || !active_pixel()) return false;
             dispatch_end -= pixel_bytes;
+            if (committed_pixel) {
+                if (published.pixels.empty()) return false;
+                const auto& saved = published.pixels.back();
+                if (saved.buffer != dcb || saved.owner != compute_input->owner ||
+                    saved.record != compute_input->compute_state || saved.helper_return != compute_input->parent ||
+                    saved.snapshot.source != pixel->source || saved.snapshot.bytes != pixel->bytes)
+                    return false;
+            }
         }
         if (completed_dispatch && (published.cycle_compute || published.completed_cycles.empty() ||
             published.completed_cycles.back().packet != completed_dispatch ||
@@ -336,7 +351,12 @@ struct StreamTopology {
             return false;
         if (published_input && (published_input->owner != owner || word(post.state + 8) != published_input->data))
             return false;
-        const auto resume = published_input ? published_input->parent : post.resume;
+        const auto resume = committed_pixel ? compute_input->parent :
+                            published_input ? published_input->parent : post.resume;
+        if (committed_pixel &&
+            (compute_input->owner != owner || !resume ||
+             !PostDrawContext::compute_selected(owner, compute_input->compute_state, word) ||
+             word(compute_input->compute_state + 8) != compute_input->data)) return false;
         const auto& inner = *main.stream_topology_prim[1].callers;
         if (anchor.callers->parent != inner.rbp || word(inner.rbp) != inner.parent ||
             word(inner.rbp + 8) != inner.resume || word(inner.parent) != post.sp + 0xe8 ||
@@ -346,9 +366,10 @@ struct StreamTopology {
             return engine.memory().read(address, {reinterpret_cast<uint8_t*>(&value), sizeof(value)}) ==
                    cpu::CopyResult::ok;
         };
-        const TopologyState data{sp, dcb, post.selector, false};
+        const TopologyState data{sp, dcb, committed_pixel ? 7u : post.selector, false};
+        const auto record = committed_pixel ? compute_input->compute_state : post.state;
         uint64_t state{};
-        return data.selected(read, owner, data.selector_offset() + 8, post.state) &&
+        return data.selected(read, owner, data.selector_offset() + 8, record) &&
                data.inputs(read, state) && state == owner && data.mode(read, state) &&
                // After publication, lists_retained owns the UC bytes. The
                // helper may now reuse its temporary source.

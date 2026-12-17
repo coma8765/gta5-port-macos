@@ -122,7 +122,7 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
     sites(main.prim_update, update.rsp + 0x80);
     sites(main.stream_prim, update.rsp);
     RegisterList cx{packet, table, 114}, sh{packet + 32, table + 4096, 12},
-                 uc{packet + 64, table + 8192, 2, 0, slot_seven_pair ? 7u : 6u};
+                 uc{packet + 64, table + 8192, 2, 0, slot_seven_pair == 0u ? 8u : (slot_seven_pair ? 7u : 6u)};
     PublishedDraws published;
     auto seed = [&](PublishedList& saved, const RegisterList& list, uint32_t type) {
         put(list.packet, indirect::Packet{type, uint32_t(list.table), 0, 0x80000000u, uint32_t(list.count)});
@@ -396,7 +396,23 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
     const UcOwner operation{UcOperation::topology, &restore, target, dcb};
     const auto* continuation = &main.stream_topology_prim;
     uint64_t generated{};
-    auto run_topology = [&] {
+    auto run_topology = [&](PixelCursor cursor) {
+        auto check_committed_pixel = [&](auto&& matches) {
+            if (!phase.pixel) return;
+            for (auto address : {phase.pixel->source + 8, dcb + 0xa8, main.stream_rebind.front().source,
+                                 owner + 0x950 + 7 * 32, nested_sp + 0x1f4,
+                                 phase.compute_input->compute_state + 8}) {
+                const auto prior = word(address);
+                put(address, prior ^ 1);
+                if (matches()) throw std::runtime_error("stale committed pixel operation accepted");
+                put(address, prior);
+            }
+            auto& saved = published.pixels.back();
+            saved.helper_return ^= 1;
+            if (matches()) throw std::runtime_error("different committed pixel identity accepted");
+            saved.helper_return ^= 1;
+            if (!matches()) throw std::runtime_error("restored committed pixel operation rejected");
+        };
         const auto before_uc = uc.count;
         const auto destination = uc.table + before_uc * sizeof(UcPair);
         put(caller.rbp, caller.parent);
@@ -409,11 +425,32 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
                 throw std::runtime_error("wrong topology phase");
             cpu::Registers regs{.rsp = nested_sp, .rdi = adding ? uc.packet : destination,
                 .rsi = adding ? 1 : op.source, .rdx = adding ? 0u : 8u, .rbp = caller.rbp};
+            if (phase.pixel && !adding) {
+                auto full = uc;
+                full.capacity = full.count;
+                auto full_phase = phase;
+                full_phase.uc.capacity = full.capacity;
+                auto full_published = published;
+                full_published.config.list.capacity = full.capacity;
+                const auto prior_word = word(destination);
+                bool rejected_capacity = false;
+                try {
+                    require_context_caller(true, op, full, false, regs, main, full_published, word);
+                } catch (const std::runtime_error& error) {
+                    rejected_capacity = std::string_view(error.what()) == "invalid_context_caller_capacity";
+                }
+                if (!rejected_capacity ||
+                    full_phase.matches(*engine, main, op, target, dcb, base, cursor,
+                                       cx, sh, full, full_published, word) ||
+                    word(destination) != prior_word || word(dcb + 16) != cursor.end)
+                    throw std::runtime_error("full post-pixel UC list accepted");
+            }
             require_context_caller(true, op, uc, adding, regs, main, published, word);
             auto valid = [&] {
                 return phase.matches(*engine, main, op, target, dcb, base, cursor, cx, sh, uc, published, word);
             };
             if (!valid()) throw std::runtime_error("intact stream topology rejected");
+            check_committed_pixel(valid);
             const auto wrong = select_update_callback(main, phase_sites[!adding].return_pc, nested_sp, word);
             if (wrong == main.update_calls.end() || phase.select(main, *wrong))
                 throw std::runtime_error("out-of-order UC callback selected");
@@ -472,6 +509,7 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
                        phase.matches(*engine, main, op, target, dcb, base, cursor, cx, sh, uc, published, word);
             };
             if (!owned()) throw std::runtime_error("stream primitive owner lost");
+            check_committed_pixel(owned);
             for (auto address : {regs.rbp + 8, restore.sp + 0x190, inner.parent, destination,
                                  cx.table, sh.table, dcb + 16, nested_sp + 0x1c8}) {
                 const auto prior = word(address);
@@ -503,9 +541,9 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
                 }
             }
         }
-        phase.primitive_returned();
+        if (!phase.pixel) phase.primitive_returned();
     };
-    run_topology();
+    run_topology(cursor);
     if (cx.count != 116 || sh.count != 12 || uc.count != 4 || !published.ready(*engine, packet))
         throw std::runtime_error("wrong stream primitive list counts");
 
@@ -832,7 +870,7 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
     const auto& first_sync = main.stream_cycle_sync.front().front();
     if (sync.starts(main, phase, first_sync.return_pc, first_sync.rsp))
         throw std::runtime_error("premature cycle sync");
-    run_topology();
+    run_topology(cursor);
     std::optional<StreamTopology> entry{phase};
     uint64_t first_upload{};
     for (size_t cycle = 0; cycle < 2; ++cycle) {
@@ -1289,8 +1327,27 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
             put(nested_sp + 0x1c0, restore.state);
             put(nested_sp + 0x1f4, restore.selector);
             observe(true, false);
+            const auto committed = published.pixels.back();
             published.pixels.clear();
             observe(true, {}, {}, {}, {});
+            published.pixels.push_back(committed);
+
+            // The completed slot-seven restore supplies the phase. The
+            // actual topology callback must still supply its normal chain.
+            phase = phase.next_cycle(cx, sh, uc);
+            put(nested_sp + 0x1c0, seven_state);
+            put(nested_sp + 0x1f4, 7u);
+            put(inner.rbp, inner.parent);
+            put(inner.rbp + 8, inner.resume);
+            put(inner.parent, restore_sp + 0xe8);
+            put(inner.parent + 8, inner.parent_resume);
+            put(restore_sp + 0xf0, committed.helper_return);
+            put(phase_sites.front().source, UcPair{0x242, 4});
+            const auto before_cx = cx.count, before_uc = uc.count;
+            run_topology(live);
+            if (cx.count != before_cx + 1 || uc.count != before_uc + 1 || sh.count != phase.sh.count ||
+                !published.ready(*engine, base) || published.pixels.size() != 1)
+                throw std::runtime_error("committed pixel topology publication lost");
             return;
         }
         put(seven_state + 16, 4u);
