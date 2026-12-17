@@ -230,7 +230,9 @@ int main() {
     if (copy_json.str() != R"(,"post_sampler_copy":{"completion":"match","binding":"match","helper":"match",)"
                            R"("caller_depth":"none","size":"one_pair","list_state":"available","list":"match",)"
                            R"("destination":"match","source_frame":"state_or_topology_candidate","source":"match",)"
-                           R"("dcb_template":"mismatch"})")
+                           R"("dcb_template":"mismatch","producer_frame":"not_checked","producer_slot":"not_checked",)"
+                           R"("update_link":"not_checked","outer_edge":"not_checked","caller_object":"not_checked",)"
+                           R"("member_target":"not_checked","intermediate_call":"not_checked"})")
         throw std::logic_error("post-sampler copy check serialized incorrectly");
     parent_clear_credit();
     post_join_timing();

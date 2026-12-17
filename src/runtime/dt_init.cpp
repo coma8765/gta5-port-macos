@@ -35,6 +35,8 @@
 #include "runtime/agc_post_pixel_sync.hpp"
 #include "runtime/agc_post_surface_sampler.hpp"
 #include "runtime/agc_post_sampler_copy.hpp"
+#include "runtime/agc_post_sampler_uc_origin.hpp"
+#include "runtime/dt_init_checkpoint.hpp"
 #include "runtime/agc_sampler_handoff.hpp"
 #include "runtime/agc_stream_topology.hpp"
 #include "runtime/agc_cycle_sync.hpp"
@@ -247,20 +249,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         caller.rsp % 16 || !startup.constructors.empty() || !returned)
         throw std::runtime_error("invalid_dt_init_entry");
     uint64_t active_fs = caller.fs;
+    const unsigned main_thread = event.thread;
     bool pending_boundary{};
-    auto stopped = [&](uint64_t pc, uint64_t alternate = 0) {
-        if (!pending_boundary) event = dispatch(traps, pc);
-        pending_boundary = false;
-        if (event.exit.reason != cpu::Reason::stopped) return false;
-        if (alternate && event.exit.state.rip == alternate) {
-            // Decoder entry needs another dispatch for the guest RET.
-            // Report exhaustion before validating or invoking the service.
-            if (elapsed == max_ticks) event = dispatch();
-            return false;
-        }
-        if (event.exit.state.rip != pc || event.exit.state.fs != active_fs)
-            throw std::runtime_error("invalid_init_checkpoint");
-        return true;
+    auto stopped = [&](uint64_t pc, uint64_t alternate = 0, uint64_t owned = 0) {
+        if (cancel.stop_requested()) engine.cancel();
+        return dt_init_checkpoint(event, pending_boundary, traps, pc, alternate, owned, main_thread, active_fs,
+            [&](bool with_stop, std::span<const Trap> allowed, uint64_t stop) {
+                return with_stop ? dispatch(allowed, stop) : dispatch();
+            },
+            [&] { return cancel.stop_requested(); }, [&] { return elapsed == max_ticks; },
+            [&] { return std::chrono::steady_clock::now() >= deadline; });
     };
     if (!stopped(init.address)) return event;
     if (event.exit.state.rsp != caller.rsp - 8 ||
@@ -464,6 +462,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     PostSurfaceSamplerSync post_surface_sampler;
     std::optional<IndexedSamplerBinding> post_surface_binding;
     std::optional<PostPixelSurfaceSync::Completion> post_surface_sampler_done;
+    PostSamplerUc post_sampler_uc;
+    std::optional<PostSamplerUcPin> post_sampler_uc_origin;
     uint64_t queue_generation{};
     size_t stream_sync_index{};
     SurfaceSyncCursor surface_cursor;
@@ -672,6 +672,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         std::optional<PlatformCall> next;
         bool post_pixel_sync_step{};
         bool post_surface_sampler_step{};
+        bool post_sampler_uc_step{};
+        std::optional<PlatformCall> owned_post_sampler_uc;
         const auto& rebind_calls = surface_pass == &main.stream_restore ? main.stream_rebind : main.rebind_calls;
         size_t rebind_site{};
         bool compute_rebind = false;
@@ -684,7 +686,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                      successor->color_generation != queue_generation || cancel.stop_requested()))
                 return event;
             const auto* decoder = joining && main.decoder ? &main.decoder->at(stream.index()) : nullptr;
-            if (stopped(main.return_pc, decoder ? decoder->entry : 0)) {
+            const auto owned_post_sampler_stop = post_surface_sampler_done && main.post_sampler_uc &&
+                main.post_pixel_surface_sync &&
+                !post_sampler_uc_origin ? main.post_sampler_uc->profile.call_pc : 0;
+            if (stopped(main.return_pc, decoder ? decoder->entry : 0, owned_post_sampler_stop)) {
                 if (joining) {
                     // The child must actually return through its entry sentinel.
                     // No parent RET on service boundaries, faults or cancellation.
@@ -720,7 +725,35 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 pending_boundary = true;
                 break;
             }
-            if (post_surface_sampler_done) {
+            if (post_surface_sampler_done && main.post_sampler_uc && main.post_pixel_surface_sync &&
+                !post_sampler_uc_origin) {
+                if (event.exit.reason != cpu::Reason::stopped || event.thread != main_thread ||
+                    event.exit.state.fs != active_fs || event.exit.state.rip != main.post_sampler_uc->profile.call_pc)
+                    return event;
+                std::optional<PostSamplerUcPin> pin;
+                try {
+                    const auto allocation = CommandAllocation{command_buffer, command_base, queue_generation,
+                                                              pixel_cursor.end, pixel_cursor.table};
+                    pin = PostSamplerUcPin::capture(main.post_sampler_uc->profile, event.exit.state,
+                        allocation, main.post_pixel_surface_sync->update_frame,
+                        main.post_pixel_surface_sync->update_return,
+                        stack_word(engine, main.post_sampler_uc->profile.published_root_slot), main.uc_template,
+                        [&](uint64_t address) { return stack_word(engine, address); });
+                } catch (...) {
+                    // Keep the terminal observation and reject an unpinned producer.
+                }
+                if (pin) {
+                    post_sampler_uc_origin = *pin;
+                    engine.set_service_stop(event.thread, 0);
+                    post_surface_sampler_done.reset();
+                    event = dispatch(traps);
+                    if (event.exit.reason != cpu::Reason::service) {
+                        return event;
+                    }
+                }
+            }
+            if (post_surface_sampler_done && !post_sampler_uc_origin) {
+                engine.set_service_stop(event.thread, 0);
                 post_sampler_copy = compare_post_sampler_copy(post_surface_sampler_done, engine, main, event.exit,
                     {command_buffer, command_base, queue_generation, pixel_cursor.end, pixel_cursor.table},
                     context, published_context, config, published_draws.config, cancel,
@@ -729,6 +762,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         const auto binding = startup.targets.find(event.exit.trap_pc);
                         return binding != startup.targets.end() &&
                                services::memcpy_binding(*binding->second, event.exit.trap_pc);
+                        },
+                        [&](uint64_t ret) {
+                            return direct_call_return_target(init, ret,
+                                [&](uint64_t at, auto& bytes) { engine.read(at, bytes); });
                     });
                 return event;
             }
@@ -778,6 +815,26 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 diagnose_sampler(completed_post_pixel_sync);
                 return event;
             }
+            if (post_sampler_uc_origin && main.post_sampler_uc && main.post_pixel_surface_sync) {
+                const auto& sites = *main.post_sampler_uc;
+                const auto& expected = post_sampler_uc.pending() ? sites.add : sites.copy;
+                const auto expected_wrapper_return = post_sampler_uc.pending()
+                    ? sites.add_wrapper_return : sites.copy_wrapper_return;
+                if (event.thread != main_thread || event.exit.state.fs != active_fs ||
+                    event.exit.trap_pc != expected.trap_pc || !binding.selected ||
+                    binding.selected->address != expected.trap_pc ||
+                    ret != expected.return_pc || !expected.callers ||
+                    !post_sampler_uc_origin->matches(sites.profile, event.exit.state,
+                        expected_wrapper_return, main.post_pixel_surface_sync->update_return,
+                        [&](uint64_t address) { return stack_word(engine, address); }))
+                    return event;
+                auto owned = expected;
+                owned.rsp = event.exit.state.rsp;
+                owned.callers = PlatformCall::Callers{
+                    event.exit.state.rbp, post_sampler_uc_origin->producer_frame,
+                    expected_wrapper_return, sites.profile.intermediary_return};
+                owned_post_sampler_uc = owned;
+            }
             shader_step = !post_pixel_color && !joining && !upload.active() && shader_upload.accepts(main.shader_upload, event.exit, ret);
             texture = !post_pixel_color && !joining && !shader_step && main.texture && (upload.active() || ret == main.texture->allocate.return_pc);
             if (joining && (event.thread != joined_worker->thread || active_fs != joined_worker->state.fs))
@@ -818,7 +875,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     return event;
                 }
             }
-            if (sampler_sync.pending()) {
+            if (owned_post_sampler_uc) {
+                post_sampler_uc_step = true;
+                next = *owned_post_sampler_uc;
+            } else if (sampler_sync.pending()) {
                 const auto* op = sampler_sync.select(*main.post_surface_sampler_sync, event.exit.trap_pc,
                                                      ret, event.exit.state.rsp);
                 if (!standalone_sync_ready() || !op || cancel.stop_requested()) return event;
@@ -1877,6 +1937,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                  call.service == Service::callback_allocate ? &call : nullptr, &call);
         };
         if (!sync_builder.accepts(call)) return event;
+        if (post_sampler_uc_step) {
+            if (!post_sampler_uc_origin || !main.post_sampler_uc || !main.post_pixel_surface_sync)
+                throw std::runtime_error("invalid_post_sampler_uc_owned_state");
+            const auto expected_service = post_sampler_uc.pending() ? Service::uc_add : Service::uc_copy;
+            if (call.service != expected_service)
+                throw std::runtime_error("invalid_post_sampler_uc_owned_service");
+        }
         switch (call.service) {
         case Service::pad_init:
             if (!run(services::pad_init_binding, [&](const auto&) { return pad.initialize(); }))
@@ -3370,6 +3437,39 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             const bool restart_config = !frame_step && call.service == Service::uc_indirect;
             const bool restart = (!frame_step && call.service == Service::cx_indirect) ||
                                  restart_shader || restart_config;
+            if (post_sampler_uc_step && post_sampler_uc_origin && main.post_sampler_uc &&
+                main.post_pixel_surface_sync &&
+                (call.service == Service::uc_copy || call.service == Service::uc_add)) {
+                const bool copy = call.service == Service::uc_copy;
+                const auto& sites = *main.post_sampler_uc;
+                const auto& expected = post_sampler_uc.pending() ? sites.add : sites.copy;
+                const auto expected_wrapper_return = post_sampler_uc.pending()
+                    ? sites.add_wrapper_return : sites.copy_wrapper_return;
+                if (call.trap_pc != expected.trap_pc || call.return_pc != expected.return_pc ||
+                    !call.callers || !startup.targets.contains(call.trap_pc) ||
+                    !startup.targets.at(call.trap_pc)->selected ||
+                    startup.targets.at(call.trap_pc)->selected->address != expected.trap_pc ||
+                    event.thread != main_thread || event.exit.state.fs != active_fs ||
+                    !post_sampler_uc_origin->matches(sites.profile, event.exit.state,
+                        expected_wrapper_return, main.post_pixel_surface_sync->update_return,
+                        [&](uint64_t address) { return stack_word(engine, address); }))
+                    throw std::runtime_error("invalid_post_sampler_uc_owned_call");
+                const auto invoke = [&](const auto& args) {
+                    const CommandAllocation allocation{command_buffer, command_base, queue_generation,
+                                                       pixel_cursor.end, pixel_cursor.table};
+                    if (copy) {
+                        const auto result = post_sampler_uc.copy(engine, args, post_sampler_uc_origin->origin,
+                            allocation, config, published_draws.config, cancel);
+                        return result;
+                    }
+                    const auto result = post_sampler_uc.add(engine, args, post_sampler_uc_origin->origin, allocation,
+                        config, published_draws.config, cancel);
+                    post_sampler_uc_origin.reset();
+                    return result;
+                };
+                if (!run(copy ? services::memcpy_binding : uc_add_binding, invoke)) return event;
+                break;
+            }
             const auto post_draw_owner = [&](uint64_t sp) {
                 const auto* profile = next_pass ? &next_pass->context : active_context();
                 return profile && profile->matches(sp, main.context_return, main.nested_surface.storage,
@@ -3848,6 +3948,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             command_base = event.exit.state.rax;
             ++queue_generation;
             stream_surface = {};
+            post_sampler_uc.reset();
+            post_sampler_uc_origin.reset();
+            post_surface_sampler_done.reset();
             break;
         case Service::set_flip:
             if (!frame_step || !run(set_flip_binding, [&](const auto& args) {
@@ -3965,6 +4068,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 restart_end = pixel_cursor.end = done->allocation.end;
                 post_surface_binding.reset();
                 post_surface_sampler_done = std::move(done);
+                if (main.post_sampler_uc)
+                    engine.set_service_stop(event.thread, main.post_sampler_uc->profile.call_pc);
             } else post_surface_sampler = std::move(sampler_sync);
         }
         if (cycle_site) cycle_sync.returned(pixel_cursor.end);

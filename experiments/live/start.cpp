@@ -792,6 +792,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 sync_sites.register_post_pixel_sync(*startup.main_call,
                                     std::span<const uint8_t>(file).subspan(text.offset, text.filesz),
                                     first_worker_data - startup.main_call->nested_surface.storage);
+                                sync_sites.register_post_sampler_uc(*startup.main_call,
+                                    std::span<const uint8_t>(file).subspan(text.offset, text.filesz),
+                                    allocator_site(image.bias, 0, 0).output);
                                 startup.main_call->after_sample =
                                     state_pass(0x21, 0x262a32, 0x2d77350, 0x262a47, 0x2d75f0c, 0x6b0);
                                 startup.main_call->after_clear =

@@ -19,6 +19,12 @@
 #include "agc_draw_auto.hpp"
 #include "agc_pixel_reservation.hpp"
 #include "runtime/agc_update_guards.hpp"
+#include "agc_post_sampler_uc.hpp"
+#include "runtime/agc_post_sampler_uc_origin.hpp"
+#include "post_sampler_uc_proof.hpp"
+#include "post_sampler_uc_registration.hpp"
+#include "post_sampler_uc_checkpoint.hpp"
+#include "post_sampler_uc_execution.hpp"
 
 inline void test_register_snapshots() {
     using namespace ps5;
@@ -1923,6 +1929,11 @@ int main(int argc, char** argv) try {
     test_agc_vertices();
     test_agc_pair();
     test_agc_uc_pair();
+    agc_post_sampler_uc_test();
+    test_post_sampler_uc_proof();
+    test_post_sampler_uc_registration();
+    test_post_sampler_uc_checkpoint();
+    test_post_sampler_uc_execution();
     test_agc_topology();
     test_agc_rebind();
     test_agc_pixel_frame();

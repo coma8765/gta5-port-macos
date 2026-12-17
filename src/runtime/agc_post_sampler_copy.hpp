@@ -1,16 +1,19 @@
 #pragma once
 #include "runtime/agc_post_pixel_sync.hpp"
+#include "runtime/agc_post_sampler_caller.hpp"
 #include "runtime/agc_uc_pair.hpp"
 #include "runtime/sampler_handoff_checks.hpp"
 #include <string_view>
 
 namespace ps5::runtime {
 // Consume the completion at the first boundary without authorizing a copy.
+template<class DirectTarget = std::optional<uint64_t>(*)(uint64_t)>
 inline std::optional<PostSamplerCopyChecks> compare_post_sampler_copy(
         std::optional<PostPixelSurfaceSync::Completion>& pending,
         cpu::Engine& engine, const MainCall& main, const cpu::Exit& exit, CommandAllocation allocation,
         const RegisterList& cx, const PublishedList& published_cx, const RegisterList& uc,
-        const PublishedList& published_uc, std::stop_token cancel, auto word, auto verify_binding) {
+        const PublishedList& published_uc, std::stop_token cancel, auto word, auto verify_binding,
+        DirectTarget direct_target = +[](uint64_t) { return std::optional<uint64_t>{}; }) {
     const auto done = std::exchange(pending, std::nullopt);
     if (!done || (exit.reason != cpu::Reason::service && exit.reason != cpu::Reason::cancelled))
         return std::nullopt;
@@ -39,11 +42,12 @@ inline std::optional<PostSamplerCopyChecks> compare_post_sampler_copy(
     const auto& args = exit.state;
     out.binding = compare(verify_binding);
     if (!matched(out.binding)) return out;
+    uint64_t helper_return{};
     out.helper = compare([&] {
         if ((args.rsp & 15) != 8 || args.rsp > UINT64_MAX - 7) return false;
-        const auto ret = word(args.rsp);
+        helper_return = word(args.rsp);
         auto same_helper = [&](const PlatformCall& call) {
-            return call.service == Service::uc_copy && call.trap_pc == exit.trap_pc && call.return_pc == ret;
+            return call.service == Service::uc_copy && call.trap_pc == exit.trap_pc && call.return_pc == helper_return;
         };
         auto same_depth = [&](const PlatformCall& call) { return same_helper(call) && call.rsp == args.rsp; };
         const auto count = std::ranges::count_if(main.update_calls, same_depth) +
@@ -106,6 +110,8 @@ inline std::optional<PostSamplerCopyChecks> compare_post_sampler_copy(
                 return std::nullopt;
             return source == expected_uc_pair(pattern, dcb_state);
         });
+    if (matched(out.source) && args.rdx == sizeof(UcPair))
+        compare_post_sampler_caller(out, main, exit, helper_return, allocation.descriptor, word, direct_target);
     return out;
 }
 }
