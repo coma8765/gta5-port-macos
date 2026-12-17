@@ -710,6 +710,24 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
         auto retained = [&](const PlatformCall& op) {
             return phase.matches(*engine, main, op, target, dcb, base, cursor, cx, sh, uc, published, word);
         };
+        auto check_pixel = [&](const PlatformCall& op) {
+            if (!phase.pixel) return;
+            for (auto at : {cursor.end - 104, cursor.end - 96, cursor.end - 8,
+                            main.stream_rebind.front().source, dcb + 0xa8}) {
+                const auto saved = word(at);
+                put(at, saved ^ 1);
+                if (retained(op)) throw std::runtime_error("changed post-compute payload");
+                put(at, saved);
+            }
+            ++sh.count;
+            if (retained(op)) throw std::runtime_error("changed active shader list");
+            --sh.count;
+            phase.completed_dispatch -= 4;
+            if (retained(op)) throw std::runtime_error("detached compute dispatch");
+            phase.completed_dispatch += 4;
+            if (!retained(op) || word(dcb + 16) != cursor.end)
+                throw std::runtime_error("lost pixel packet after rejection");
+        };
         for (bool add : {false, true}) {
             flow.begin({});
             const auto site = select_update_callback(main, bias + (add ? 0x32622 : 0x32612), update.rsp, word);
@@ -722,6 +740,7 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
                 !retained(*site) || retained(group->front()) ||
                 !valid_uc_pair(*engine, main.uc_template, record + 16, site->source, next_uc, add))
                 throw std::runtime_error("invalid repeat UC operation");
+            check_pixel(*site);
             const auto before = word(next_uc);
             for (auto at : {restore_sp + 0xf0, restore_sp + 0x90, restore_sp + 0x190, restore.state + 8,
                             owner + 0xd50, slot_address, record + 8, restore_sp + 0xd4, restore_sp + 0xa0, cx.table, sh.table, uc.table, dcb + 16}) {
@@ -756,6 +775,7 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
             put(regs.rbp + 8, op.callers->resume);
             if (!op.callers->matches(regs, word) || !retained(op))
                 throw std::runtime_error("repeat primitive owner lost");
+            check_pixel(op);
             put(restore_sp + 0xf0, helper == alternate ? restore.resume : alternate);
             if (retained(op)) throw std::runtime_error("previous state return reclaimed primitive");
             put(restore_sp + 0xf0, helper);
@@ -1168,6 +1188,27 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
                            word(op.output) != current.end + 8 || word(dcb + 16) != end)
                     throw std::runtime_error("slot seven lookup");
             }
+            auto wrong = live;
+            wrong.end -= 4;
+            if (phase.payload_returned(wrong, current.end) || phase.payload_returned(live, current.end + 4) ||
+                !phase.payload_returned(live, current.end) || phase.payload_returned(live, current.end) ||
+                phase.select_rebind(main, bind, 0))
+                throw std::runtime_error("invalid slot seven payload transition");
+            // The guest writes after lookup. Neither header word may change.
+            put(current.end + 8, uint64_t{42});
+            put(live.end - 8, uint64_t{17});
+            const auto header = word(current.end);
+            for (auto bit : {1ull, 1ull << 32}) {
+                put(current.end, header ^ bit);
+                if (phase.pin_pixel(*engine)) throw std::runtime_error("changed slot seven header");
+            }
+            put(current.end, header);
+            if (!phase.pin_pixel(*engine) || phase.pin_pixel(*engine))
+                throw std::runtime_error("slot seven payload pin");
+            put(seven_state + 16, 4u);
+            state_group(live, seven_state, seven_slot);
+            if (!published.cycles_retained(*engine, base) || word(dcb + 16) != live.end)
+                throw std::runtime_error("lost compute history after pixel packet");
             return;
         }
         put(seven_state + 16, 4u);

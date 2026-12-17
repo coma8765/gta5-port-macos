@@ -5,6 +5,7 @@
 #include "runtime/agc_stream_uc.hpp"
 #include "runtime/agc_topology.hpp"
 #include "runtime/agc_rebind.hpp"
+#include "runtime/agc_update_guards.hpp"
 
 namespace ps5::runtime {
 // Each verified return can arm one successor. The UC pair and following
@@ -23,6 +24,33 @@ struct StreamTopology {
     std::optional<ContextInput> pending_input{}, published_input{}, compute_input{};
 
     static constexpr uint32_t pixel_words = 24;
+    static constexpr size_t pixel_bytes = (pixel_words + 2) * sizeof(uint32_t);
+    std::optional<RegisterSnapshot<pixel_bytes>> pixel{};
+
+    // The lookup publishes a pointer. Only the guest can fill the payload.
+    bool payload_returned(PixelCursor live, uint64_t packet) {
+        if (phase != Phase::pixel_payload || !compute_input || !completed_dispatch || pixel ||
+            !packet || packet != cursor.end || live.table != cursor.table ||
+            live.end < packet || live.end - packet != pixel_bytes) return false;
+        cursor = live;
+        pixel.emplace();
+        phase = Phase::config_copy;
+        return true;
+    }
+
+    // Freeze the guest-written bytes on the next UC copy, never on lookup.
+    bool pin_pixel(cpu::Engine& engine) {
+        if (!pixel || phase != Phase::config_copy || pixel->source || cursor.end < pixel_bytes) return false;
+        const auto packet = cursor.end - pixel_bytes;
+        RegisterSnapshot<pixel_bytes> snapshot;
+        if (!cursor.owns_payload(engine, dcb, base, packet, pixel_words) || packet < base ||
+            !snapshot.pin(engine, packet)) return false;
+        const auto words = std::bit_cast<std::array<uint32_t, pixel_words + 2>>(snapshot.bytes);
+        if (words[0] != (0xc0007600u | (pixel_words << 16)) || words[1] != 12) return false;
+        *pixel = snapshot;
+        return true;
+    }
+
     bool writing_pixel() const { return phase == Phase::pixel_writer || phase == Phase::pixel_payload; }
 
     bool continuing() const {
@@ -99,7 +127,7 @@ struct StreamTopology {
     // Only the two published slot-seven wrappers can offer this alternative
     // to a config copy. PixelRebind owns the order of the registered calls.
     bool select_rebind(const MainCall& main, const PixelRebind& bind, size_t site) {
-        if (!compute_input || !completed_dispatch || !published_wrapper || pending_input ||
+        if (pixel || !compute_input || !completed_dispatch || !published_wrapper || pending_input ||
             phase != (bind.pending() ? Phase::rebind : Phase::config_copy) ||
             main.stream_rebind.size() != 7 || site >= main.stream_rebind.size() ||
             main.stream_restore.context.sp < 0x110 ||
@@ -229,9 +257,19 @@ struct StreamTopology {
 
         const auto& post = main.stream_restore.context;
         const auto owner = main.nested_surface.storage;
+        auto active_pixel = [&] {
+            return !main.stream_rebind.empty() && main.stream_rebind.front().source &&
+                   word(main.stream_rebind.front().source) == word(dcb + 0xa8);
+        };
+        auto dispatch_end = cursor.end;
+        if (pixel) {
+            if (!continuing() || !compute_input || !completed_dispatch || dispatch_end < pixel_bytes ||
+                !pixel->matches(engine, dispatch_end - pixel_bytes) || !active_pixel()) return false;
+            dispatch_end -= pixel_bytes;
+        }
         if (completed_dispatch && (published.cycle_compute || published.completed_cycles.empty() ||
             published.completed_cycles.back().packet != completed_dispatch ||
-            cursor.end < completed_dispatch || cursor.end - completed_dispatch != sizeof(DispatchRestart::Packet)))
+            dispatch_end < completed_dispatch || dispatch_end - completed_dispatch != sizeof(DispatchRestart::Packet)))
             return reject("invalid_stream_context_dispatch");
         if (writing_pixel()) {
             if (!compute_input || post.sp < 64 || !restore_owner(main, word))
@@ -241,9 +279,7 @@ struct StreamTopology {
                 (lookup ? op.source != dcb || op.output != op.rsp + 16 : op.output != dcb))
                 return reject("invalid_stream_pixel_site");
             if (word(post.sp - 48) != pixel_words) return reject("invalid_stream_pixel_words");
-            if (main.stream_rebind.empty() || !main.stream_rebind.front().source ||
-                word(main.stream_rebind.front().source) != word(dcb + 0xa8))
-                return reject("invalid_stream_pixel_active_shader");
+            if (!active_pixel()) return reject("invalid_stream_pixel_active_shader");
             // The post-compute reservation and lookup share the first registered writer.
             if (!valid_pixel_frame(engine, post.sp - 64, main.topology_bias, main.topology_bias + 0x1d434))
                 return reject("invalid_stream_pixel_frame");

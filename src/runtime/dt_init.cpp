@@ -1338,9 +1338,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (frame_step || rebind_step || cancel.stop_requested() || stream_step != StreamStep::inactive ||
                 surface_pass != &main.stream_restore || next_pass || pending_context ||
                 pixel_cursor.end != restart_end ||
+                (cycle_config && call.service == Service::uc_copy && successor->pixel && !successor->pin_pixel(engine)) ||
                 !successor->matches(engine, main, call, nested_target, command_buffer, command_base,
                                     pixel_cursor, context, shader_list, config, published_draws,
                                     [&](uint64_t a) { return stack_word(engine, a); })) return event;
+            // The active DCB slot must still name the verified rebind, even
+            // if both the slot and shader source changed together.
+            if (successor->pixel) pixel_bind.select(engine.memory(), shaders, main.stream_rebind.front().source);
         }
         if ((restore_config && !cycle_config) != (stream_step == StreamStep::config)) return event;
         if (restore_config && !cycle_config &&
@@ -3123,6 +3127,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return agc_payload(engine, args, direct_offset);
             })) return event;
             if (compute_writer) {
+                if (!successor->payload_returned(pixel_cursor, direct_packet)) return event;
+                stream_successor = *successor;
                 restart_end = pixel_cursor.end;
             } else if (restore_writer) {
                 if (direct_words != 12 || direct_offset != 12 || pixel_cursor.end != direct_packet + 56)
