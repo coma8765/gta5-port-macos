@@ -186,19 +186,12 @@ void exercise_real_engine() {
             throw std::runtime_error("wrong intermediary passed config selector");
         put(*engine, writer_sp + 0x98, uint64_t{writer_sp + 0xb8});
         const uint64_t config_slot = destination + 0x100;
-        const uint64_t config_register = destination + 0x180;
         const UcPair pair{0x24a, 0};
         const uint64_t template_id = source + 0x300;
         engine->write(template_id, std::bit_cast<std::array<uint8_t, sizeof(uint32_t)>>(uint32_t{0x24a}));
         const auto rebased_copy = tail.rebase_config(vertex_config, writer_sp + 0x30, bias + 0x1c887, word);
         if (!rebased_copy) throw std::runtime_error("owned vertex config was not rebased");
         put(*engine, rebased_copy->source, uint64_t{0x24a});
-        put(*engine, config_register, uint64_t{0x24a});
-        if (!tail.vertex_config_matches(*engine, template_id, *rebased_copy, config_register, false,
-                                        [&](uint64_t address, auto& bytes) {
-                                            return engine->memory().read(address, bytes) == cpu::CopyResult::ok;
-                                        }, word))
-            throw std::runtime_error("owned vertex config proof rejected copy");
         auto wrong_template = template_id;
         put(*engine, wrong_template + 8, uint32_t{0x24a ^ 1});
         if (tail.vertex_config_matches(*engine, wrong_template + 8, *rebased_copy, config_slot, false,
@@ -206,12 +199,16 @@ void exercise_real_engine() {
                                            return engine->memory().read(address, bytes) == cpu::CopyResult::ok;
                                        }, word))
             throw std::runtime_error("wrong config template was accepted");
-        engine->write(source + 0x200, std::bit_cast<std::array<uint8_t, sizeof(pair)>>(pair));
-        if (services::guest_memcpy(engine->memory(), config_slot, source + 0x200, sizeof(pair)) != config_slot ||
+        if (services::guest_memcpy(engine->memory(), config_slot, rebased_copy->source, sizeof(pair)) != config_slot ||
             get<UcPair>(*engine, config_slot) != pair)
             throw std::runtime_error("real UC pair copy readback mismatch");
+        if (!tail.vertex_config_matches(*engine, template_id, *rebased_copy, config_slot, false,
+                                        [&](uint64_t address, auto& bytes) {
+                                            return engine->memory().read(address, bytes) == cpu::CopyResult::ok;
+                                        }, word))
+            throw std::runtime_error("owned vertex config proof rejected copy");
         put(*engine, rebased_copy->source, uint64_t{0x24b});
-        if (tail.vertex_config_matches(*engine, template_id, *rebased_copy, config_register, false,
+        if (tail.vertex_config_matches(*engine, template_id, *rebased_copy, config_slot, false,
                                        [&](uint64_t address, auto& bytes) {
                                            return engine->memory().read(address, bytes) == cpu::CopyResult::ok;
                                        }, word))
@@ -232,18 +229,18 @@ void exercise_real_engine() {
         auto rebased_add = vertex_config;
         rebased_add.service = Service::uc_add;
         const auto add_call = tail.rebase_config(rebased_add, writer_sp + 0x30, bias + 0x1c887, word);
-        if (!add_call || !tail.vertex_config_matches(*engine, template_id, *add_call, config_register, true,
+        if (!add_call || !tail.vertex_config_matches(*engine, template_id, *add_call, config_slot, true,
                                                       [&](uint64_t address, auto& bytes) {
                                                           return engine->memory().read(address, bytes) == cpu::CopyResult::ok;
                                                       }, word))
             throw std::runtime_error("owned vertex config proof rejected add");
-        put(*engine, config_register, uint64_t{0x24b});
-        if (tail.vertex_config_matches(*engine, template_id, *add_call, config_register, true,
+        put(*engine, config_slot, uint64_t{0x24b});
+        if (tail.vertex_config_matches(*engine, template_id, *add_call, config_slot, true,
                                        [&](uint64_t address, auto& bytes) {
                                            return engine->memory().read(address, bytes) == cpu::CopyResult::ok;
                                        }, word))
             throw std::runtime_error("wrong config destination pair was accepted");
-        put(*engine, config_register, uint64_t{0x24a});
+        put(*engine, config_slot, uint64_t{0x24a});
         if (agc_uc_add(*engine, {.rdi = packet, .rsi = 1}) != 0 || get<indirect::Packet>(*engine, packet)[4] != 1)
             throw std::runtime_error("UC add did not publish");
         if (!tail.permits_config(Service::uc_add))
