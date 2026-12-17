@@ -1,7 +1,7 @@
 #pragma once
 #include "runtime/agc_pixel.hpp"
 #include "runtime/agc_payload.hpp"
-#include "runtime/agc_post_pixel_event.hpp"
+#include "runtime/agc_post_pixel_sync.hpp"
 #include "runtime/agc_pixel_frame.hpp"
 #include "runtime/agc_copy_guard.hpp"
 #include "runtime/agc_builder.hpp"
@@ -1413,16 +1413,17 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
             main.stream_restore.context.wrapper.resume = bias + 0x500;
             std::array<uint8_t, 400> text{};
             try {
-                sync_sites.register_post_pixel_event(main, text);
+                sync_sites.register_post_pixel_sync(main, text);
                 throw std::runtime_error("post-pixel profile accepted a different instruction");
             } catch (const std::runtime_error& error) {
                 if (std::string_view(error.what()) != "invalid_post_pixel_surface_call") throw;
             }
             text[340] = 0xff;
             text[341] = 0xd0;
-            sync_sites.register_post_pixel_event(main, text);
-            const auto& event_site = *main.post_pixel_surface_event;
-            const auto& event_call = event_site.call;
+            sync_sites.register_post_pixel_sync(main, text);
+            const auto& event_site = *main.post_pixel_surface_sync;
+            const auto& event_call = event_site.calls[0];
+            const auto& second_call = event_site.calls[1];
             const auto& frame = *event_call.callers;
             if (main.stream_surface_sync.front().callers->parent_resume != bias + 0x400 ||
                 frame.rbp != caller.parent || frame.parent_resume != bias + 342 ||
@@ -1435,76 +1436,152 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
             put(event_site.update_frame + 8, event_site.update_return);
             const cpu::Registers event_args{.rsp = event_sp, .rdi = dcb, .rsi = 16, .rbp = frame.rbp};
             auto owner = [&] {
-                PostPixelSurfaceEvent armed;
+                PostPixelSurfaceSync armed;
                 armed.published(allocation, published.context.list, caller.parent);
                 return armed;
             };
             const auto event_packet = word(allocation.end);
-            auto require_rejected = [&](PostPixelSurfaceEvent& pending, CommandAllocation current,
-                                        const cpu::Registers& request, std::stop_token cancel, std::string_view reason) {
+            auto require_rejected = [&](PostPixelSurfaceSync& pending, CommandAllocation current,
+                                        const PlatformCall& call, const cpu::Registers& request,
+                                        std::stop_token cancel, std::string_view reason) {
                 const auto up = word(dcb + 16);
                 const auto existing = word(allocation.end);
+                const auto following = word(allocation.end + 8);
                 const auto published_word = word(destination);
                 const char* observed{};
                 try {
-                    pending.apply(*engine, event_site, request, true, current, cx, published.context, cancel, observed, word);
+                    pending.authorize(*engine, event_site, call, request, true, current, cx, published.context,
+                                      cancel, observed, word);
                 } catch (const std::runtime_error& error) {
                     if (std::string_view(error.what()) == "invalid_event_caller" && observed && observed == reason &&
-                        up == word(dcb + 16) && existing == word(allocation.end) && published_word == word(destination) &&
+                        up == word(dcb + 16) && existing == word(allocation.end) &&
+                        following == word(allocation.end + 8) && published_word == word(destination) &&
                         !pending.select(main, event_call.trap_pc, event_call.return_pc, event_sp)) return;
                     throw;
                 }
                 throw std::runtime_error("invalid post-pixel event modified the queue or was admitted");
             };
-            PostPixelSurfaceEvent before_add;
-            require_rejected(before_add, allocation, event_args, {}, "post_pixel_event_unavailable");
+            PostPixelSurfaceSync before_add;
+            require_rejected(before_add, allocation, event_call, event_args, {}, "post_pixel_sync_unavailable");
             auto pending = owner();
-            if (pending.select(main, event_call.trap_pc, event_call.return_pc, event_sp) != &event_site ||
+            if (pending.select(main, event_call.trap_pc, event_call.return_pc, event_sp) != &event_call ||
                 pending.select(main, event_call.trap_pc + 1, event_call.return_pc, event_sp) ||
                 pending.select(main, event_call.trap_pc, main.stream_surface_sync[1].return_pc, event_sp))
                 throw std::runtime_error("wrong post-pixel event selected");
             put(frame.parent + 8, main.stream_surface_sync.front().callers->parent_resume);
-            require_rejected(pending, allocation, event_args, {}, "caller_frame_mismatch");
+            require_rejected(pending, allocation, event_call, event_args, {}, "caller_frame_mismatch");
             put(frame.parent + 8, frame.parent_resume);
             pending = owner();
             put(event_site.update_frame + 8, event_site.update_return ^ 1);
-            require_rejected(pending, allocation, event_args, {}, "post_pixel_event_update_caller");
+            require_rejected(pending, allocation, event_call, event_args, {}, "post_pixel_sync_update_caller");
             put(event_site.update_frame + 8, event_site.update_return);
             pending = owner();
             auto reused = allocation;
             ++reused.generation;
-            require_rejected(pending, reused, event_args, {}, "post_pixel_event_publication");
+            require_rejected(pending, reused, event_call, event_args, {}, "post_pixel_sync_publication");
             pending = owner();
             auto wrong_event = event_args;
             wrong_event.rsi = 46;
-            require_rejected(pending, allocation, wrong_event, {}, "registered_event_mismatch");
+            require_rejected(pending, allocation, event_call, wrong_event, {}, "registered_event_mismatch");
             pending = owner();
             const auto color_word = word(destination);
             put(destination, color_word ^ 1);
-            require_rejected(pending, allocation, event_args, {}, "post_pixel_event_publication");
+            require_rejected(pending, allocation, event_call, event_args, {}, "post_pixel_sync_publication");
             put(destination, color_word);
             pending = owner();
             put(dcb + 16, allocation.end + 8);
-            require_rejected(pending, allocation, event_args, {}, "post_pixel_event_cursor");
+            require_rejected(pending, allocation, event_call, event_args, {}, "post_pixel_sync_cursor");
             put(dcb + 16, allocation.end);
             pending = owner();
             std::stop_source stopped;
             stopped.request_stop();
-            require_rejected(pending, allocation, event_args, stopped.get_token(), "post_pixel_event_unavailable");
+            require_rejected(pending, allocation, event_call, event_args, stopped.get_token(), "post_pixel_sync_unavailable");
 
             const auto expected = agc_event_write(*engine, event_args);
             const auto expected_packet = word(allocation.end);
             const auto expected_cursor = word(dcb + 16);
+            const auto second_packet = word(expected_cursor);
+            auto second_args = event_args;
+            second_args.rsi = 46;
+            const auto expected_second = agc_event_write(*engine, second_args);
+            const auto expected_second_packet = word(expected_cursor);
+            const auto expected_final_cursor = word(dcb + 16);
+            put(expected_cursor, second_packet);
             put(allocation.end, event_packet);
             put(dcb + 16, allocation.end);
             pending = owner();
             const char* rejection{};
-            if (pending.apply(*engine, event_site, event_args, true, allocation, cx, published.context, {}, rejection, word)
-                    != expected || expected != allocation.end || expected_packet != (0x410ull << 32 | 0xc0004600u) ||
+            auto authorize = [&](const PlatformCall& call, const cpu::Registers& request) {
+                pending.authorize(*engine, event_site, call, request, true, allocation, cx, published.context,
+                                  {}, rejection, word);
+            };
+            authorize(event_call, event_args);
+            if (agc_event_write(*engine, event_args) != expected || pending.returned(*engine, event_site, event_call.service) ||
+                expected != allocation.end || expected_packet != (0x410ull << 32 | 0xc0004600u) ||
                 word(allocation.end) != expected_packet || word(dcb + 16) != expected_cursor ||
                 expected_cursor != allocation.end + 8 || rejection)
                 throw std::runtime_error("post-pixel event deviated from the event ABI");
-            require_rejected(pending, allocation, event_args, {}, "post_pixel_event_unavailable");
+            if (pending.select(main, event_call.trap_pc, event_call.return_pc, event_sp) ||
+                pending.select(main, second_call.trap_pc, second_call.return_pc, event_sp) != &second_call)
+                throw std::runtime_error("post-pixel event pair lost its order");
+            auto negative = pending;
+            require_rejected(negative, allocation, event_call, event_args, {}, "post_pixel_sync_order");
+            negative = pending;
+            put(allocation.end, expected_packet ^ 1);
+            require_rejected(negative, allocation, second_call, second_args, {}, "post_pixel_sync_prefix");
+            put(allocation.end, expected_packet);
+            authorize(second_call, second_args);
+            if (agc_event_write(*engine, second_args) != expected_second ||
+                pending.returned(*engine, event_site, second_call.service) ||
+                expected_second != expected_cursor ||
+                word(expected_cursor) != expected_second_packet || word(dcb + 16) != expected_final_cursor ||
+                expected_final_cursor != expected_cursor + 8 || rejection || !pending.pending())
+                throw std::runtime_error("second post-pixel event deviated from the event ABI");
+            negative = pending;
+            require_rejected(negative, allocation, second_call, second_args, {}, "post_pixel_sync_order");
+
+            CycleFlushFixture flush;
+            SurfaceSyncCursor written;
+            SyncBuilder builder;
+            std::optional<uint64_t> sync_end;
+            for (size_t i = 2; i < event_site.calls.size(); ++i) {
+                const auto& call = event_site.calls[i];
+                if (pending.select(main, call.trap_pc, call.return_pc, call.rsp) != &call || !builder.accepts(call))
+                    throw std::runtime_error("post-pixel sync lost the next scratch callback");
+                if (i + 1 < event_site.calls.size()) {
+                    const auto& next = event_site.calls[i + 1];
+                    if (pending.select(main, next.trap_pc, next.return_pc, next.rsp))
+                        throw std::runtime_error("post-pixel sync accepted a later scratch callback");
+                }
+                flush.invoke(*engine, call, base, dcb, written, put, word, [&](const auto& request) {
+                    if (call.service == Service::acquire) {
+                        const auto changed = expected_final_cursor + (call.source ? 0 : sizeof(scratch_words));
+                        const auto original = word(changed), up = word(dcb + 16);
+                        negative = pending;
+                        put(changed, original ^ 1);
+                        bool rejected{};
+                        try {
+                            negative.authorize(*engine, event_site, call, request, true, allocation, cx,
+                                               published.context, {}, rejection, word);
+                        } catch (const std::runtime_error& error) {
+                            if (std::string_view(error.what()) != "post_pixel_sync_retained_commands") throw;
+                            rejected = true;
+                        }
+                        if (!rejected || negative.pending() || word(dcb + 16) != up || word(changed) != (original ^ 1))
+                            throw std::runtime_error("acquire accepted altered synchronization bytes");
+                        put(changed, original);
+                    }
+                    authorize(call, request);
+                });
+                builder.returned(call);
+                sync_end = pending.returned(*engine, event_site, call.service);
+                if (bool(sync_end) != (i + 1 == event_site.calls.size()))
+                    throw std::runtime_error("post-pixel sync completed at the wrong call");
+            }
+            if (pending.pending() || !sync_end || *sync_end != expected_final_cursor + sizeof(scratch_words) + 64 ||
+                word(dcb + 16) != *sync_end || !published.ready(*engine, base))
+                throw std::runtime_error("post-pixel sync did not retain its publication and complete its exact packets");
+            require_rejected(pending, allocation, second_call, second_args, {}, "post_pixel_sync_unavailable");
             return;
         }
         put(seven_state + 16, 4u);

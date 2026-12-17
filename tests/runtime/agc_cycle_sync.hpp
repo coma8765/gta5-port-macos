@@ -12,6 +12,11 @@ struct CycleFlushFixture {
 
     void invoke(ps5::cpu::Engine& engine, const ps5::runtime::PlatformCall& site, uint64_t base,
                 uint64_t dcb, ps5::runtime::SurfaceSyncCursor& cursor, auto put, auto word) {
+        invoke(engine, site, base, dcb, cursor, put, word, [](const auto&) {});
+    }
+
+    void invoke(ps5::cpu::Engine& engine, const ps5::runtime::PlatformCall& site, uint64_t base,
+                uint64_t dcb, ps5::runtime::SurfaceSyncCursor& cursor, auto put, auto word, auto authorize) {
         using namespace ps5;
         using namespace ps5::runtime;
         const auto sp = site.rsp;
@@ -34,7 +39,7 @@ struct CycleFlushFixture {
                 put(sp + 8, std::array<uint64_t, 2>{0, 1});
                 break;
             case ScratchOp::release:
-                args.rsi = 0x14;
+                args.rsi = site.surface_sync ? 0x2d : 0x14;
                 args.rcx = 1;
                 args.rbp = sp + 0x48;
                 put(sp + 8, std::array<uint64_t, 6>{1, 1, 0, 1, 0, 0});
@@ -47,7 +52,8 @@ struct CycleFlushFixture {
                 break;
             }
             const auto before = word(desc + 16);
-            if (agc_scratch(engine, args, op, desc, site.source) != before)
+            authorize(args);
+            if (agc_scratch(engine, args, op, desc, site.source, site.surface_sync) != before)
                 throw std::runtime_error("wrong scratch append");
             return;
         }
@@ -64,7 +70,8 @@ struct CycleFlushFixture {
             args.rsi = site.source + 56;
             args.rdx = sizeof(scratch_words);
             put(sp + 8, std::array{dcb, args.rsi + 60, args.rsi, args.rsi + 40});
-            if (!valid_scratch_copy(engine, args, dcb, base, site.source))
+            authorize(args);
+            if (!valid_scratch_copy(engine, args, dcb, base, site.source, site.surface_sync))
                 throw std::runtime_error("invalid cycle scratch copy");
             allocation.pin(engine, dcb);
             relocated = services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
@@ -75,19 +82,21 @@ struct CycleFlushFixture {
             args.rdi = op == PatchOp::payload ? site.output :
                        relocated + 4 * (op == PatchOp::write ? 10 : op == PatchOp::wait ? 23 : 15);
             args.rsi = op == PatchOp::payload ? relocated : label;
-            if (agc_patch(engine, args, op, relocated)) throw std::runtime_error("cycle patch failed");
+            authorize(args);
+            if (agc_patch(engine, args, op, relocated, site.surface_sync)) throw std::runtime_error("cycle patch failed");
         } else if (site.service == Service::acquire) {
             const bool range = site.source != 0;
             put(sp + 8, 0x190u);
             args.rdi = dcb;
             args.rsi = range;
             args.rdx = range ? 0 : 0x7fc0;
-            args.rcx = range ? 0x9000 : 0xc3a1;
+            args.rcx = range ? 0x9000 : site.surface_sync ? 0x320 : 0xc3a1;
             args.r8 = range ? label : 0x100;
             args.r9 = range ? 32 : UINT64_MAX;
+            authorize(args);
             allocation.verify(engine, dcb);
             const auto before = word(dcb + 16);
-            if (agc_acquire(engine, args, range ? label : 0) != before)
+            if (agc_acquire(engine, args, range ? label : 0, site.surface_sync) != before)
                 throw std::runtime_error("cycle acquire failed");
             allocation.appended(range);
             cursor.acquired(range);
