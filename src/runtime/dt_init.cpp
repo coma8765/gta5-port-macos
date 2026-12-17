@@ -3613,25 +3613,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (stream_pair)
                         return uc_pair.copy_stream(engine, args, call.source, uc_owner, active_list, saved_list, cancel);
                     indirect::verify_copy(engine, packet, header, table, count, pending);
-                    uint64_t source{};
+                    uint64_t source{}, pairs{};
                     if (call.output) {
-                        pending = call.output;
+                        pairs = call.output;
                         source = call.source;
                     } else {
                         // The first bind initializes both lists. The pixel shader appends to each.
                         auto& bind = (rebind_step || count) ? pixel_bind : primitive_bind;
                         const auto shader = bind.select(engine.memory(), shaders, call.source, cx);
-                        pending = (stack_word(engine, shader + 0x58) >> (cx ? 24 : 32)) & 255;
+                        pairs = (stack_word(engine, shader + 0x58) >> (cx ? 24 : 32)) & 255;
                         source = stack_word(engine, shader + (cx ? 0x18 : 0x20));
                     }
-                    if (!pending || !table || drawn || count > capacity || pending > capacity - count || args.rdi != table + count * 8 ||
-                        args.rdx != pending * 8 || args.rsi != source)
-                        throw std::runtime_error("invalid_register_copy");
-                    if (rebind_step && cx && pending == 32 && !generated_pairs.matches(engine, source))
-                        throw std::runtime_error("changed_interpolant_source");
-                    const auto result = services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
-                    if (saved_list.list.packet == packet && !saved_list.copied(engine, active_list))
-                        throw std::runtime_error("changed_register_copy");
+                    const auto result = copy_register_list(engine, args, source, pairs, active_list, saved_list, [&] {
+                        if (rebind_step && cx && pairs == 32 && !generated_pairs.matches(engine, source))
+                            throw std::runtime_error("changed_interpolant_source");
+                    });
                     if (context_pair) cx_pair.copied(args.rsp, call.length, source, stack_word(engine, source));
                     if (uc && !frame_step) uc_pair.copied(args.rsp, source, stack_word(engine, source), uc_owner, active_list);
                     return result;

@@ -2,6 +2,7 @@
 #include "runtime/native_startup.hpp"
 #include "runtime/agc_indirect.hpp"
 #include "runtime/agc_draw_auto.hpp"
+#include "services/memory.hpp"
 #include <algorithm>
 #include <stop_token>
 #include <string>
@@ -9,6 +10,25 @@
 #include <utility>
 
 namespace ps5::runtime {
+// The caller has already verified the packet and resolved the source.
+inline uint64_t copy_register_list(cpu::Engine& engine, const cpu::Registers& args,
+                                  uint64_t source, uint64_t pairs, RegisterList& active,
+                                  PublishedList& saved, auto&& verify_source) {
+    if (!pairs || !active.table || active.drawn || active.count > active.capacity ||
+        pairs > active.capacity - active.count || active.count > (UINT64_MAX - active.table) / 8 ||
+        pairs > UINT64_MAX / 8 || args.rdi != active.table + active.count * 8 ||
+        args.rsi != source || args.rdx != pairs * 8)
+        throw std::runtime_error("invalid_register_copy");
+    verify_source();
+    auto copied = active;
+    copied.pending = pairs;
+    const auto result = services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+    if (saved.list.packet == active.packet && !saved.copied(engine, copied))
+        throw std::runtime_error("changed_register_copy");
+    active = copied;
+    return result;
+}
+
 // Diagnostic only. The session already verifies each callback and advances
 // its primitive index after successful return, including the CX publication.
 enum class StreamEvent { none, restore_complete };

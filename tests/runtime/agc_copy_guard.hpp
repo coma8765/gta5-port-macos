@@ -8,7 +8,7 @@ inline void test_agc_copy_guard() {
     constexpr uint64_t stack = 0x100000, sp = stack + 0x108, trap = 0x4000;
     constexpr uint64_t cx = 0x32372, sh = 0x324c2, uc = 0x32612;
     auto engine = cpu::unicorn();
-    engine->map(stack, 4096, 6);
+    engine->map(stack, 16384, 6);
     auto& memory = engine->memory();
     const std::array<uint8_t, 8> source{1,2,3,4}, sentinel{9,8,7,6};
     cpu::Registers r{.rsp = sp, .rdi = stack + 0x900, .rsi = stack + 0xa00, .rdx = source.size()};
@@ -63,4 +63,61 @@ inline void test_agc_copy_guard() {
     main.update_calls = {site(Service::copy, 0x7000, sp, 0x5060)};
     if (reserved_register_copy(main, 0x7000) || reserved_register_copy(main, cx + 1))
         throw std::runtime_error("unrelated memcpy reserved");
+
+    constexpr uint64_t packet = stack + 0x700, table = stack + 0x800, input = stack + 0xc00;
+    constexpr uint64_t pairs = 16, length = pairs * 8;
+    engine->protect_data(stack, 16384, 6);
+    auto put = [&](uint64_t address, const auto& value) {
+        engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    const indirect::Packet header{indirect::cx, uint32_t(table), 0, 0x80000000u, 1};
+    put(packet, header);
+    std::array<uint8_t, length> payload{}, untouched{};
+    payload.fill(0x21);
+    untouched.fill(0xab);
+    put(input, payload);
+    put(table + 8, untouched);
+    RegisterList active{packet, table, 1, 0, 1 + pairs};
+    PublishedList saved{indirect::cx};
+    if (!saved.extend(*engine, active)) throw std::runtime_error("could not seed register list");
+    const auto prior_bytes = saved.bytes;
+    const cpu::Registers copy{.rdi = table + 8, .rsi = input, .rdx = length};
+    auto unchanged = [&] {
+        std::array<uint8_t, length> destination{};
+        std::array<uint8_t, sizeof(header)> packet_bytes{};
+        return active.count == 1 && !active.pending && saved.list.count == 1 &&
+               !saved.list.pending && saved.bytes == prior_bytes &&
+               memory.read(copy.rdi, destination) == cpu::CopyResult::ok && destination == untouched &&
+               memory.read(packet, packet_bytes) == cpu::CopyResult::ok &&
+               std::bit_cast<indirect::Packet>(packet_bytes) == header;
+    };
+    auto reject = [&](cpu::Registers args, uint64_t registered_source, std::string_view expected) {
+        try {
+            copy_register_list(*engine, args, registered_source, pairs, active, saved, [] {});
+        } catch (const std::runtime_error& error) {
+            if (error.what() != expected) throw;
+            if (unchanged()) return;
+            throw std::runtime_error("failed register copy changed guest bytes or bookkeeping");
+        }
+        throw std::runtime_error("invalid register copy accepted");
+    };
+    for (auto field : {&cpu::Registers::rdi, &cpu::Registers::rsi, &cpu::Registers::rdx}) {
+        auto bad = copy;
+        bad.*field += 8;
+        reject(bad, input, "invalid_register_copy");
+    }
+    auto unreadable = copy;
+    unreadable.rsi = stack + 0x40000;
+    reject(unreadable, unreadable.rsi, "memcpy_read_denied");
+    if (copy_register_list(*engine, copy, input, pairs, active, saved, [] {}) != copy.rdi ||
+        active.count != 1 || active.pending != pairs || saved.list.pending != pairs ||
+        !saved.retained(*engine))
+        throw std::runtime_error("successful register copy lost pending suffix");
+    indirect::verify_list(*engine, packet, indirect::cx, table, 1);
+    if (agc_cx_add(*engine, {.rdi = packet, .rsi = pairs}))
+        throw std::runtime_error("register add did not complete");
+    active.count += pairs;
+    active.pending = 0;
+    if (!saved.extend(*engine, active) || saved.list.count != 17 || !saved.retained(*engine))
+        throw std::runtime_error("register add did not publish the copied suffix");
 }
