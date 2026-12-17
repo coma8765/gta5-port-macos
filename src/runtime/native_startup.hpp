@@ -85,8 +85,8 @@ struct PlatformCall {
     uint64_t image_descriptor{};
     StatePhase state_phase{StatePhase::none};
 };
-struct PostPixelSurfaceEventSite {
-    PlatformCall call;
+struct PostPixelSurfaceSyncSite {
+    std::vector<PlatformCall> calls;
     uint64_t update_frame, update_return;
 };
 struct TextureSites {
@@ -133,7 +133,7 @@ struct MainCall {
     std::vector<PlatformCall> target_topology{}, direct_topology{};
     std::vector<PlatformCall> stream_topology{};
     std::vector<PlatformCall> stream_topology_prim{};
-    std::optional<PostPixelSurfaceEventSite> post_pixel_surface_event{};
+    std::optional<PostPixelSurfaceSyncSite> post_pixel_surface_sync{};
     uint64_t topology_bias{};
     uint64_t viewport_template{}, uc_template{}, surface_template{};
     struct ContextPair { uint64_t id, wrapper, caller; bool byte; };
