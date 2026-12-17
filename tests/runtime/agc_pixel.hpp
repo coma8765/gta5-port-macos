@@ -1543,7 +1543,7 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
             CycleFlushFixture flush;
             SurfaceSyncCursor written;
             SyncBuilder builder;
-            std::optional<uint64_t> sync_end;
+            std::optional<PostPixelSurfaceSync::Completion> sync_end;
             for (size_t i = 2; i < event_site.calls.size(); ++i) {
                 const auto& call = event_site.calls[i];
                 if (pending.select(main, call.trap_pc, call.return_pc, call.rsp) != &call || !builder.accepts(call))
@@ -1578,10 +1578,12 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
                 if (bool(sync_end) != (i + 1 == event_site.calls.size()))
                     throw std::runtime_error("post-pixel sync completed at the wrong call");
             }
-            if (pending.pending() || !sync_end || *sync_end != expected_final_cursor + sizeof(scratch_words) + 64 ||
-                word(dcb + 16) != *sync_end || !published.ready(*engine, base))
+            if (pending.pending() || !sync_end ||
+                sync_end->allocation.end != expected_final_cursor + sizeof(scratch_words) + 64 ||
+                word(dcb + 16) != sync_end->allocation.end || !published.ready(*engine, base))
                 throw std::runtime_error("post-pixel sync did not retain its publication and complete its exact packets");
             require_rejected(pending, allocation, second_call, second_args, {}, "post_pixel_sync_unavailable");
+            test_sampler_handoff(*engine, *sync_end, cx, published.context, put, word);
             return;
         }
         put(seven_state + 16, 4u);

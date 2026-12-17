@@ -12,6 +12,15 @@ inline void write_event_caller_rejection(std::ostream& out, const Result& result
         out << R"(,"event_caller_rejection":)" << std::quoted(result.event_caller_rejection);
 }
 
+inline void write_sampler_handoff(std::ostream& out, const Result& result) {
+    if (const auto& check = result.sampler_handoff)
+        out << R"(,"sampler_handoff":{"completion":)" << std::quoted(check->completion)
+            << R"(,"key":)" << std::quoted(check->key)
+            << R"(,"frame":)" << std::quoted(check->frame)
+            << R"(,"owner_relation":)" << std::quoted(check->owner_relation)
+            << R"(,"outer_update_link":)" << std::quoted(check->outer_update_link) << '}';
+}
+
 inline void write_post_join(std::ostream& out, const PostJoinTiming& timing) {
     if (!timing.stop.slices) {
         out << "null";

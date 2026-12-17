@@ -204,6 +204,14 @@ int main() {
     if (event_json.str() != R"(,"event_caller_rejection":"caller_frame_mismatch")" ||
         event_report.result.reason != "invalid_event_caller")
         throw std::logic_error("event check did not propagate through the live report");
+    std::ostringstream sampler_json;
+    write_sampler_handoff(sampler_json, event_report.result);
+    if (!sampler_json.str().empty()) throw std::logic_error("absent sampler check was serialized");
+    event_report.result.sampler_handoff = SamplerHandoffChecks{"match", "match", "match", "mismatch", "unreadable"};
+    write_sampler_handoff(sampler_json, event_report.result);
+    if (sampler_json.str() != R"(,"sampler_handoff":{"completion":"match","key":"match","frame":"match",)"
+                             R"("owner_relation":"mismatch","outer_update_link":"unreadable"})")
+        throw std::logic_error("sampler check did not propagate through the live report");
     parent_clear_credit();
     post_join_timing();
     upload_slices();
