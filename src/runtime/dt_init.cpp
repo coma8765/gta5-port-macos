@@ -31,6 +31,7 @@
 #include "runtime/texture_continuation.hpp"
 #include "runtime/stream_copy.hpp"
 #include "runtime/agc_copy_guard.hpp"
+#include "runtime/agc_surface_append.hpp"
 #include "runtime/agc_stream_topology.hpp"
 #include "runtime/agc_cycle_sync.hpp"
 #include "runtime/shader_upload.hpp"
@@ -453,7 +454,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::optional<StreamTopology> stream_successor;
     CycleSync cycle_sync;
     OuterViewport stream_viewport{};
-    RegisterSnapshot<128> stream_surface{};
+    SurfaceAppend stream_surface;
+    uint64_t queue_generation{};
     size_t stream_sync_index{};
     SurfaceSyncCursor surface_cursor;
     uint64_t scratch_ready{}, relocated{}, acquire_label{};
@@ -3495,10 +3497,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         !valid_context_pair(engine, pair->id, data + (pair->byte ? 8 : 4), pair->byte, call.source, dst, add))
                         throw std::runtime_error("invalid_context_pair");
                 } else if (stream_surface_site) {
-                    if (!valid_viewport<16>(engine, main.surface_template, call.source, dst, add) ||
-                        (add ? !stream_surface.matches(engine, call.source, dst)
-                             : !stream_surface.pin(engine, call.source)))
-                        throw std::runtime_error("invalid_stream_surface");
+                    // The checked stream frame owns the typed append below.
                 } else if (call.output == 16) {
                     if (surface_pass == &main.sampler_pass &&
                         !dispatched_surface.matches(engine, command_buffer, command_base,
@@ -3610,6 +3609,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             } else if (call.service == Service::cx_copy || call.service == Service::sh_copy ||
                        call.service == Service::uc_copy) {
                 if (!run(services::memcpy_binding, [&](const auto& args) {
+                    if (stream_surface_site)
+                        return stream_surface.apply(engine, {command_buffer, command_base, queue_generation,
+                                                             pixel_cursor.end, pixel_cursor.table},
+                                                    call, args, main.surface_template, active_list, saved_list);
                     if (stream_pair)
                         return uc_pair.copy_stream(engine, args, call.source, uc_owner, active_list, saved_list, cancel);
                     indirect::verify_copy(engine, packet, header, table, count, pending);
@@ -3637,6 +3640,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     stream_successor = *successor;
                 }
             } else if (!run(cx ? cx_add_binding : uc ? uc_add_binding : sh_add_binding, [&](const auto& args) {
+                if (stream_surface_site)
+                    return stream_surface.apply(engine, {command_buffer, command_base, queue_generation,
+                                                         pixel_cursor.end, pixel_cursor.table},
+                                                call, args, main.surface_template, active_list, saved_list);
                 indirect::verify_list(engine, packet, header, table, count);
                 if (args.rdi != packet || args.rsi != pending)
                     throw std::runtime_error("invalid_register_count");
@@ -3689,6 +3696,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             stream_history = {};
             command_buffer = call.output;
             command_base = event.exit.state.rax;
+            ++queue_generation;
+            stream_surface = {};
             break;
         case Service::set_flip:
             if (!frame_step || !run(set_flip_binding, [&](const auto& args) {
@@ -3853,8 +3862,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     (call.service == Service::acquire && !call.source)) return event;
             }
             if (stream_surface_site && call.service == Service::cx_add) {
-                if (context.pending || context.count != 71 || published_context.list.count != context.count ||
-                    !std::ranges::equal(stream_surface.bytes, published_context.data().last(128))) return event;
+                if (context.pending || context.count != 71 || published_context.list.count != context.count) return event;
                 stream_step = StreamStep::acquire;
             }
             if (stream_step == StreamStep::viewport && call.service == Service::cx_add) {
