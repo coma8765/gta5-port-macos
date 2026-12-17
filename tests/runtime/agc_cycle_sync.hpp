@@ -127,6 +127,19 @@ inline void test_sampler_handoff(ps5::cpu::Engine& engine, const ps5::runtime::P
                    .state = {.rsp = call.rsp, .rdi = dcb, .rsi = 16, .rbp = callers.rbp},
                    .trap_pc = call.trap_pc};
     const auto source = bias + 0x2d7663c, target = bias + 0x2d766f4;
+    const uint64_t registered_return = bias + stream_sequence(StreamStep::sample).profile;
+    const uint64_t alternate_return = registered_return + 0x40, unrelated_return = registered_return + 0x80;
+    const uint64_t helper = registered_return + 0x100;
+    const DtInit init{.text_begin = registered_return - 32, .text_end = registered_return + 0x400};
+    auto text = [&](uint64_t address, auto& bytes) {
+        const auto next = address + bytes.size();
+        if (next != registered_return && next != alternate_return && next != unrelated_return)
+            throw std::runtime_error("unreadable generated sampler call");
+        bytes[0] = 0xe8;
+        const auto displacement = std::bit_cast<std::array<uint8_t, 4>>(
+            int32_t((next == unrelated_return ? helper + 8 : helper) - next));
+        std::ranges::copy(displacement, bytes.begin() + 1);
+    };
     std::map<uint64_t, uint64_t> stack{
         {call.rsp, call.return_pc}, {callers.rbp, callers.parent},
         {callers.rbp + 8, callers.resume}, {callers.parent + 8, callers.parent_resume},
@@ -145,12 +158,14 @@ inline void test_sampler_handoff(ps5::cpu::Engine& engine, const ps5::runtime::P
         engine.read(completed.start, packets);
         return std::pair{descriptor, packets};
     };
-    auto observe = [&](CommandAllocation current, const RegisterList& list, std::stop_token cancel = {}) {
+    auto observe = [&](CommandAllocation current, const RegisterList& list, std::stop_token cancel = {},
+                       bool snapshot_available = true) {
         std::optional pending{completed};
+        if (!snapshot_available) pending->retained.reset();
         const auto before = snapshot();
         const auto call = [&] {
-            return compare_sampler_handoff(pending, engine, main, exit, current, list, saved, cancel,
-                                           [&](uint64_t at) { return stack.at(at); });
+            return compare_sampler_handoff(pending, engine, main, init, exit, current, list, saved, cancel,
+                                           [&](uint64_t at) { return stack.at(at); }, text);
         };
         const auto check = call();
         if (pending || std::string_view(call().completion) != "not_checked" || snapshot() != before ||
@@ -164,6 +179,75 @@ inline void test_sampler_handoff(ps5::cpu::Engine& engine, const ps5::runtime::P
     const std::array<std::string_view, 5> all_match{"match", "match", "match", "match", "match"};
     if (statuses(observe(allocation, active)) != all_match)
         throw std::runtime_error("registered sampler frame evidence did not agree");
+    struct Change {
+        uint64_t at;
+        const char* SamplerHandoffFields::* field;
+        uint64_t delta{1};
+    };
+    const Change changes[]{
+        {frame + 0x120, &SamplerHandoffFields::owner_identity},
+        {frame + 0x178, &SamplerHandoffFields::owner_identity},
+        {frame + 0x180, &SamplerHandoffFields::owner_identity},
+        {owner + 0x6e0, &SamplerHandoffFields::target_identity},
+        {frame + 0x118, &SamplerHandoffFields::target_identity},
+        {frame + 0x68, &SamplerHandoffFields::source_copies},
+        {frame + 0x98, &SamplerHandoffFields::source_copies},
+        {frame + 0xc0, &SamplerHandoffFields::source_copies},
+        {owner + 0x6e8, &SamplerHandoffFields::owner_source_relation},
+        {frame + 0x50, &SamplerHandoffFields::dcb_copy},
+        {frame + 0x70, &SamplerHandoffFields::legacy_selector, 1ull << 32},
+        {frame + 0xa0, &SamplerHandoffFields::packed_dcb_selector},
+        {frame + 0xa8, &SamplerHandoffFields::bind_frame_link},
+        {frame + 0xb0, &SamplerHandoffFields::bind_return},
+        {frame + 0xd8, &SamplerHandoffFields::sampler_frame_link},
+        {frame + 0xe0, &SamplerHandoffFields::sampler_return},
+        {frame + 0x128, &SamplerHandoffFields::update_frame_link},
+        {frame + 0x130, &SamplerHandoffFields::update_return},
+        {frame + 0x198, &SamplerHandoffFields::enclosing_frame_link},
+        {frame + 0x1a0, &SamplerHandoffFields::enclosing_return},
+    };
+    for (const auto& change : changes) {
+        stack.at(change.at) ^= change.delta;
+        const auto result = observe(allocation, active);
+        stack.at(change.at) ^= change.delta;
+        if (std::string_view(result.fields.*change.field) != "mismatch")
+            throw std::runtime_error("sampler observation did not isolate a changed field");
+    }
+    const auto no_snapshot = observe(allocation, active, {}, false);
+    if (std::string_view(no_snapshot.completion) != "unreadable" ||
+        std::string_view(no_snapshot.key) != "not_checked")
+        throw std::runtime_error("sampler observation used unavailable final acquire bytes");
+
+    for (const auto at : {0x58, 0x68, 0x98, 0xc0}) stack[frame + at] = source + 8;
+    stack[frame + 0x70] = 0;
+    stack[frame + 0xe0] = alternate_return;
+    const auto alternate = observe(allocation, active);
+    if (std::string_view(alternate.fields.source_copies) != "match" ||
+        std::string_view(alternate.fields.legacy_source_identity) != "mismatch" ||
+        std::string_view(alternate.fields.owner_source_relation) != "mismatch" ||
+        std::string_view(alternate.fields.selector_zero_candidate) != "match" ||
+        std::string_view(alternate.fields.sampler_return) != "mismatch" ||
+        std::string_view(alternate.fields.sampler_helper_candidate) != "match" ||
+        std::string_view(alternate.owner_relation) != "mismatch" ||
+        std::string_view(alternate.outer_update_link) != "mismatch")
+        throw std::runtime_error("sampler observation mistook a coherent alternate for a registered caller");
+    stack[owner + 0x6e8] = source + 8;
+    const auto bound = observe(allocation, active);
+    if (std::string_view(bound.fields.owner_source_relation) != "match" ||
+        std::string_view(bound.owner_relation) != "mismatch")
+        throw std::runtime_error("sampler observation lost the distinction between ownership and legacy identity");
+    stack[frame + 0xe0] = unrelated_return;
+    if (std::string_view(observe(allocation, active).fields.sampler_helper_candidate) != "mismatch")
+        throw std::runtime_error("different call target matched the registered sampler helper");
+    stack[frame + 0xe0] = alternate_return;
+    stack[frame + 0xd8] ^= 1;
+    if (std::string_view(observe(allocation, active).fields.sampler_helper_candidate) != "not_checked")
+        throw std::runtime_error("sampler helper candidate followed an unrelated frame");
+    stack[frame + 0xd8] ^= 1;
+    for (const auto at : {0x58, 0x68, 0x98, 0xc0}) stack[frame + at] = source;
+    stack[owner + 0x6e8] = source;
+    stack[frame + 0x70] = 6ull << 32;
+    stack[frame + 0xe0] = registered_return;
 
     for (auto at : {completed.start, allocation.end - 32}) {
         const auto original = word(at);
@@ -197,9 +281,14 @@ inline void test_sampler_handoff(ps5::cpu::Engine& engine, const ps5::runtime::P
         throw std::runtime_error("sampler observation matched a foreign source owner");
     stack[owner + 0x6e8] ^= 1;
     stack.erase(frame + 0xe0);
+    stack.erase(frame + 0x68);
     const auto unreadable = observe(allocation, active);
     if (std::string_view(unreadable.outer_update_link) != "unreadable" ||
-        std::string_view(unreadable.owner_relation) != "match")
+        std::string_view(unreadable.owner_relation) != "unreadable" ||
+        std::string_view(unreadable.fields.source_copies) != "unreadable" ||
+        std::string_view(unreadable.fields.sampler_return) != "unreadable" ||
+        std::string_view(unreadable.fields.update_return) != "match" ||
+        std::string_view(unreadable.fields.target_identity) != "match")
         throw std::runtime_error("sampler observation lost the readable owner evidence");
     std::stop_source cancelled;
     cancelled.request_stop();
