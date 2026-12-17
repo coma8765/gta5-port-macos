@@ -23,8 +23,8 @@ struct StreamTopology {
     };
     std::optional<ContextInput> pending_input{}, published_input{}, compute_input{};
 
-    static constexpr uint32_t pixel_words = 24;
-    static constexpr size_t pixel_bytes = (pixel_words + 2) * sizeof(uint32_t);
+    static constexpr uint32_t pixel_words = PublishedDraws::pixel_words;
+    static constexpr size_t pixel_bytes = PublishedDraws::pixel_bytes;
     std::optional<RegisterSnapshot<pixel_bytes>> pixel{};
 
     // The lookup publishes a pointer. Only the guest can fill the payload.
@@ -157,9 +157,12 @@ struct StreamTopology {
         return true;
     }
 
-    void config_returned() {
-        if (phase == Phase::config_copy) phase = Phase::config_add;
-        else if (phase == Phase::config_add) phase = Phase::restore_primitive;
+    void config_returned(PublishedDraws& published) {
+        if (phase == Phase::config_copy) {
+            // Only a successful UC copy commits the previously pinned packet.
+            if (pixel) published.pixels.push_back({dcb, *pixel});
+            phase = Phase::config_add;
+        } else if (phase == Phase::config_add) phase = Phase::restore_primitive;
         else throw std::runtime_error("invalid_stream_context_phase");
     }
 

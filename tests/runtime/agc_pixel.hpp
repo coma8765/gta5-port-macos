@@ -763,7 +763,7 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
             else if (flow.add(*engine, {.rsp = update.rsp, .rdi = uc.packet, .rsi = 1}, site->source,
                               word(site->source), producer, uc, &published.config, {}))
                 throw std::runtime_error("repeat UC publication failed");
-            phase.config_returned();
+            phase.config_returned(published);
             if (retained(*site)) throw std::runtime_error("duplicate repeat UC accepted");
         }
         const auto next_cx = cx.table + cx.count * sizeof(UcPair);
@@ -1207,7 +1207,8 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
                 throw std::runtime_error("slot seven payload pin");
             put(seven_state + 16, 4u);
             state_group(live, seven_state, seven_slot);
-            if (!published.cycles_retained(*engine, base) || word(dcb + 16) != live.end)
+            if (published.pixels.size() != 1 || published.pixels.front().snapshot.source != current.end ||
+                !published.cycles_retained(*engine, base) || word(dcb + 16) != live.end)
                 throw std::runtime_error("lost compute history after pixel packet");
             return;
         }

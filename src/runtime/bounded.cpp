@@ -65,7 +65,8 @@ void PausedRegisterCapture::append(gpu::SubmissionCapture& capture, DrawInputRec
         return dispatch.submitted(command_buffer, bottom, up);
     };
     if ((published_draws.compute.packet && !submitted(published_draws.compute)) ||
-        !std::ranges::all_of(published_draws.completed_cycles, submitted)) return;
+        !std::ranges::all_of(published_draws.completed_cycles, submitted) ||
+        !published_draws.pixels_submitted(engine, command_buffer, bottom, capture.commands.words)) return;
     const bool registered = capture_agc_resources(engine, shaders, capture, down, top);
     vertex_capture.append(engine, direct_memory, capture, down, top);
     if (recording) recording->stage(engine, direct_memory, capture, top, registered);

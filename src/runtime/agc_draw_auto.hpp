@@ -221,6 +221,29 @@ struct PublishedDraws {
     std::optional<StreamDispatch> cycle_compute{};
     std::vector<StreamDispatch> completed_cycles{};
 
+    // The phase holding the direct write ends before submission. Keep its
+    // original bytes with the owning DCB until the same reset as the lists.
+    static constexpr uint32_t pixel_words = 24;
+    static constexpr size_t pixel_bytes = (pixel_words + 2) * sizeof(gpu::Word);
+    struct PixelPacket {
+        uint64_t buffer;
+        RegisterSnapshot<pixel_bytes> snapshot;
+    };
+    std::vector<PixelPacket> pixels{};
+
+    bool pixels_submitted(cpu::Engine& engine, uint64_t buffer, uint64_t base,
+                          std::span<const gpu::Word> commands) const {
+        const auto bytes = std::as_bytes(commands);
+        for (const auto& [owner, packet] : pixels) {
+            if (buffer != owner || packet.source < base) return false;
+            const auto offset = packet.source - base;
+            if (offset % sizeof(gpu::Word) || offset > bytes.size() || pixel_bytes > bytes.size() - offset ||
+                !packet.matches(engine, packet.source) ||
+                std::memcmp(bytes.data() + offset, packet.bytes.data(), pixel_bytes) != 0) return false;
+        }
+        return true;
+    }
+
     bool cycles_retained(cpu::Engine& engine, uint64_t base) const {
         return std::ranges::all_of(completed_cycles, [&](const auto& dispatch) {
             return dispatch.retained(engine, base);

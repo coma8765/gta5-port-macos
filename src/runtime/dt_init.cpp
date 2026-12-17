@@ -3901,7 +3901,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (call.service == Service::uc_indirect && direct_tail.tile && stream_cursor)
                 stream_cursor = pixel_cursor.end = restart_end;
             if (cycle_config) {
-                successor->config_returned();
+                successor->config_returned(published_draws);
                 stream_successor = *successor;
             } else if (restore_config && call.service == Service::uc_add) stream_step = StreamStep::primitive;
             if (call.service == Service::uc_add && clear_config.end) clear_config = {};

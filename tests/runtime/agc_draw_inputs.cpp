@@ -4,6 +4,7 @@
 #include "runtime/bounded.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/session.hpp"
+#include "runtime/agc_stream_topology.hpp"
 #include "../gpu/color_submission.hpp"
 #include "../gpu/filter_submission.hpp"
 #include "../gpu/ordered_fixture.hpp"
@@ -282,10 +283,14 @@ static void published_register_boundary(Paused& paused) {
     // Keep every published byte resident while shortening both the submitted
     // snapshot and its matching descriptor. Only the command extent changes.
     constexpr Address stream_tail = top-0x8b00;
-    auto probe = [&](Address end, bool accepted, const char* why, Address descriptor = scratch) {
+    enum class Edit { none, snapshot, live };
+    auto probe = [&](Address end, bool accepted, const char* why, Address descriptor = scratch,
+                     Edit edit = Edit::none) {
         put(descriptor,std::array<Address,4>{dcb,top,end,stream_tail});
         const runtime::SubmissionRanges submitted{23,{dcb,end-dcb},{},{},{}};
-        const auto raw = runtime::snapshot_submission(engine.memory(),Origin::live,0x10000,1,submitted);
+        auto raw = runtime::snapshot_submission(engine.memory(),Origin::live,0x10000,1,submitted);
+        if (edit == Edit::snapshot) raw.commands.words.back() ^= 1;
+        if (edit == Edit::live) put(end-4,Word(raw.commands.words.back() ^ 1));
         auto capture = raw;
         runtime::DrawInputRecording recording;
         runtime::PausedRegisterCapture{engine,descriptor,dcb,draws,vertices,shaders,paused.direct}
@@ -331,6 +336,40 @@ static void published_register_boundary(Paused& paused) {
     draws.compute = {};
     probe(cursor,false,"foreign cycle descriptor enriched",scratch+128);
     probe(cursor,true,"restored cycle range lost resources");
+
+    const auto start = cursor;
+    std::array<Word,26> pixel{0xc0187600,12,42};
+    pixel.back() = 17;
+    put(start,pixel);
+    cursor += sizeof(pixel);
+    put(scratch+16,cursor);
+    {
+        runtime::StreamTopology phase{nullptr,scratch,dcb,{cursor,stream_tail},{},{},{}};
+        phase.phase = runtime::StreamTopology::Phase::config_copy;
+        phase.pixel.emplace();
+        check(phase.pin_pixel(engine),"could not pin generated pixel packet");
+        phase.config_returned(draws);
+        phase.config_returned(draws);
+        check(draws.pixels.size() == 1,"pixel publication was not unique");
+    }
+    probe(cursor,true,"exact pixel end lost register resources");
+    probe(start,false,"omitted pixel packet enriched");
+    probe(cursor-4,false,"partial pixel packet enriched");
+    probe(cursor,false,"changed submitted pixel word enriched",scratch,Edit::snapshot);
+    probe(cursor,false,"changed resident pixel word enriched",scratch,Edit::live);
+    probe(cursor,false,"changed pixel packet enriched");
+    put(start,pixel);
+    for (unsigned index : {0u,1u,2u}) {
+        put(start+index*4,Word(pixel[index] ^ 1));
+        probe(cursor,false,"changed pixel header or payload enriched");
+        put(start,pixel);
+    }
+    // Isolate pixel ownership from the dispatch's foreign-buffer guard.
+    draws.completed_cycles.clear();
+    probe(cursor,false,"foreign pixel descriptor enriched",scratch+128);
+    probe(cursor,true,"restored pixel packet lost resources");
+    draws = {};
+    probe(start,true,"queue reset retained stale pixel evidence");
 }
 
 static void save_only(Paused& paused, const SubmissionCapture& input, std::string_view failure,
