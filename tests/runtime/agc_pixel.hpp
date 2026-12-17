@@ -1348,6 +1348,62 @@ inline void test_agc_pixel(std::optional<unsigned> slot_seven_pair = {}) {
             if (cx.count != before_cx + 1 || uc.count != before_uc + 1 || sh.count != phase.sh.count ||
                 !published.ready(*engine, base) || published.pixels.size() != 1)
                 throw std::runtime_error("committed pixel topology publication lost");
+
+            auto without_pixel = phase;
+            without_pixel.pixel.reset();
+            if (without_pixel.begin_color_append(main, *continuation, 3, 1) ||
+                phase.begin_color_append(main, *group, 3, 1) ||
+                phase.begin_color_append(main, *continuation, 2, 1) ||
+                phase.begin_color_append(main, *continuation, 3, 0) ||
+                !phase.begin_color_append(main, *continuation, 3, 1) ||
+                phase.begin_color_append(main, *continuation, 3, 1))
+                throw std::runtime_error("incorrect predecessor for post-pixel CX append");
+
+            const auto color_sp = restore_sp - 16;
+            main.nested_surface.sp = color_sp + 32;
+            PlatformCall copy{Service::cx_copy, 1, bias + 0x32372, color_sp, 16, color_sp + 72, bias + 0x267403};
+            copy.callers = PlatformCall::Callers{color_sp + 56, color_sp + 216, copy.length, bias + 0x1c928};
+            auto add = copy;
+            add.service = Service::cx_add;
+            add.return_pc += 16;
+            main.update_calls.push_back(copy);
+            main.update_calls.push_back(add);
+            const auto& caller = *copy.callers;
+            put(caller.rbp, caller.parent);
+            put(caller.rbp + 8, caller.resume);
+            put(caller.parent + 8, caller.parent_resume);
+            std::array<UcPair, SurfaceAppend::pairs> color{};
+            for (unsigned i = 0; i < color.size(); ++i) color[i] = {0x318 + i, i + 1};
+            main.surface_template = gs + 0x2800;
+            put(main.surface_template, color);
+            put(copy.source, color);
+            const auto destination = cx.table + cx.count * 8;
+            const cpu::Registers copy_args{.rsp = color_sp, .rdi = destination, .rsi = copy.source,
+                                           .rdx = sizeof(color), .rbp = caller.rbp};
+            const cpu::Registers add_args{.rsp = color_sp, .rdi = cx.packet, .rsi = 16, .rbp = caller.rbp};
+            auto matches = [&](const PlatformCall& site, const cpu::Registers& args, const StreamTopology& owner) {
+                const auto registered = select_update_callback(main, site.return_pc, args.rsp, word);
+                return registered != main.update_calls.end() && registered->callers->matches(args, word) &&
+                       owner.matches(*engine, main, *registered, target, dcb, base, live, cx, sh, uc, published, word);
+            };
+            if (!matches(copy, copy_args, phase) || matches(add, add_args, phase) ||
+                matches(copy, copy_args, without_pixel))
+                throw std::runtime_error("incorrect post-pixel CX copy order");
+            const auto saved_return = word(caller.parent + 8);
+            put(caller.parent + 8, saved_return ^ 1);
+            if (matches(copy, copy_args, phase)) throw std::runtime_error("foreign color caller accepted");
+            put(caller.parent + 8, saved_return);
+            SurfaceAppend append;
+            const CommandAllocation allocation{dcb, base, 1, live.end, live.table};
+            const auto count = cx.count;
+            if (append.apply(*engine, allocation, copy, copy_args, main.surface_template, cx, published.context) != destination ||
+                cx.count != count || cx.pending != 16)
+                throw std::runtime_error("post-pixel CX copy published early");
+            phase.phase = StreamTopology::Phase::color_add;
+            if (!matches(add, add_args, phase) || matches(copy, copy_args, phase) ||
+                append.apply(*engine, allocation, add, add_args, main.surface_template, cx, published.context) ||
+                cx.count != count + 16 || cx.pending || !published.ready(*engine, base))
+                throw std::runtime_error("post-pixel CX add failed");
             return;
         }
         put(seven_state + 16, 4u);
