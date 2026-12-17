@@ -35,7 +35,7 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     add_test(NAME runtime.live_limits COMMAND live_limits_test)
 
     add_executable(agc_draw_inputs_test tests/runtime/agc_draw_inputs.cpp)
-    target_link_libraries(agc_draw_inputs_test PRIVATE ps5_runtime)
+    target_link_libraries(agc_draw_inputs_test PRIVATE ps5_runtime ps5_gpu_metal)
     ps5_sign_cpu(agc_draw_inputs_test)
     add_test(NAME runtime.agc_draw_inputs COMMAND agc_draw_inputs_test)
     set_tests_properties(runtime.agc_draw_inputs PROPERTIES SKIP_RETURN_CODE 77)

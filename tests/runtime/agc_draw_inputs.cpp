@@ -1,10 +1,12 @@
 #include "runtime/agc_draw_inputs.hpp"
 #include "runtime/agc_tables.hpp"
 #include "gpu/raster.hpp"
+#include "gpu/metal/observed_batch.hpp"
 #include "runtime/bounded.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/session.hpp"
 #include "runtime/agc_stream_topology.hpp"
+#include "runtime/agc_surface_append.hpp"
 #include "../gpu/color_submission.hpp"
 #include "../gpu/filter_submission.hpp"
 #include "../gpu/ordered_fixture.hpp"
@@ -188,6 +190,141 @@ static void boundary(Origin origin, bool opt_in, bool match) {
     check(&result.submission_for_file() == &result.submission,"unverified DCB replaced original");
     if (result.draw_inputs)
         check(std::string_view(result.draw_inputs->reason) == "unverified_dcb","missing fallback reason");
+}
+
+// Replay validation owns target resolution after the captured CX append.
+static void surface_append_consumption() {
+    using namespace runtime;
+    namespace reg = runtime::indirect;
+    auto original = observed_fixture();
+    constexpr Address old_table = 0x37000, descriptor = 0x90000;
+    constexpr Address input = descriptor + 512, layout = descriptor + 1024;
+    const Address bottom = original.commands.address, tail = bottom + capacity - page;
+    auto& commands = original.commands.words;
+    const auto entry = std::ranges::find(commands, Word(old_table));
+    check(entry != commands.end() && entry != commands.begin() && entry[-1] == reg::cx,
+          "missing final CX packet");
+    const auto offset = size_t(entry - commands.begin() - 1);
+    const auto table = std::ranges::find(original.resources, old_table, &Resource::address);
+    check(table != original.resources.end(), "missing final CX table");
+    std::array<Word, 2 * SurfaceAppend::pairs> color{};
+    std::memcpy(color.data(), table->bytes.data(), sizeof(color));
+    check(color[0] == 0x318 && color[4] == 0x3b0, "unexpected generated target registers");
+    const auto count = commands[offset + 4];
+    const auto extent = (count + SurfaceAppend::pairs) * 8;
+    const auto packet = bottom + offset * sizeof(Word);
+    const auto end = bottom + commands.size() * sizeof(Word);
+    commands[offset + 1] = Word(tail);
+    commands[offset + 2] = Word(tail >> 32);
+    const auto prefix = table->bytes;
+    original.resources.erase(table);
+
+    auto engine = cpu::unicorn();
+    engine->map(bottom, capacity, 6);
+    engine->protect_data(bottom, capacity, 6);
+    engine->map(descriptor, page, 6);
+    auto put = [&](Address address, const auto& data) {
+        engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(data)>>(data));
+    };
+    put(descriptor, std::array{bottom, bottom + capacity, end, tail});
+    put(layout, color);
+    const auto sp = input - 72;
+    PlatformCall copy{Service::cx_copy, 1, 0x410000, sp, 16, input, 0x411000};
+    copy.callers = PlatformCall::Callers{sp + 56, sp + 216, copy.length, 0x412000};
+    auto add = copy;
+    add.service = Service::cx_add;
+    add.return_pc += 16;
+    const cpu::Registers args{.rsp = sp, .rdi = tail + count * 8, .rsi = input,
+                              .rdx = sizeof(color), .rbp = copy.callers->rbp};
+    const cpu::Registers publish{.rsp = sp, .rdi = packet, .rsi = 16, .rbp = add.callers->rbp};
+    const CommandAllocation allocation{descriptor, bottom, 1, end, tail};
+    const SubmissionRanges ranges{original.queue_id, {bottom, commands.size() * sizeof(Word)},
+                                   {}, {}, {{tail, extent}}};
+    auto snapshot = [&] {
+        return snapshot_submission(engine->memory(), Origin::generated, original.submit_pc,
+                                   original.sequence, ranges);
+    };
+    auto seed = [&](const auto& values) {
+        engine->write(bottom, {reinterpret_cast<const uint8_t*>(commands.data()), commands.size() * sizeof(Word)});
+        engine->write(tail, prefix);
+        put(args.rdi, std::array<Word, color.size()>{});
+        put(input, values);
+    };
+    auto compare = [&](const auto& values) {
+        seed(values);
+        RegisterList reference{packet, tail, count, 0, count + 16};
+        PublishedList old{reg::cx};
+        check(old.extend(*engine, reference) &&
+              valid_viewport<16>(*engine, layout, input, args.rdi, false), "reference rejected copy");
+        const auto copy_return = services::guest_memcpy(engine->memory(), args.rdi, args.rsi, args.rdx);
+        reference.pending = 16;
+        check(old.copied(*engine, reference) &&
+              valid_viewport<16>(*engine, layout, input, args.rdi, true), "reference rejected suffix");
+        const auto copied = snapshot();
+        const auto add_return = agc_cx_add(*engine, publish);
+        reference.count += reference.pending;
+        reference.pending = 0;
+        check(old.extend(*engine, reference), "reference rejected add");
+        const auto published = snapshot();
+
+        seed(values);
+        SurfaceAppend typed;
+        RegisterList active{packet, tail, count, 0, count + 16};
+        PublishedList saved{reg::cx};
+        check(saved.extend(*engine, active), "typed prefix missing");
+        const auto before = snapshot();
+        auto reject = [&](CommandAllocation owner) {
+            try {
+                typed.apply(*engine, owner, copy, args, layout, active, saved);
+            } catch (const std::runtime_error&) {
+                check(snapshot() == before && active.count == count && !active.pending &&
+                      !saved.list.pending && saved.retained(*engine), "failed copy changed capture or list");
+                return;
+            }
+            throw std::runtime_error("invalid typed copy accepted");
+        };
+        reject({descriptor, bottom, 1, end + 4, tail});
+        ++saved.list.capacity;
+        reject(allocation);
+        --saved.list.capacity;
+        engine->protect_data(tail, page, 4);
+        reject(allocation);
+        engine->protect_data(tail, page, 6);
+        check(typed.apply(*engine, allocation, copy, args, layout, active, saved) == copy_return &&
+              snapshot() == copied && active.count == count && active.pending == 16, "copy differs from reference");
+        check(typed.apply(*engine, allocation, add, publish, layout, active, saved) == add_return &&
+              active.count == reference.count && !active.pending && saved.bytes == old.bytes &&
+              snapshot() == published, "publication differs from reference");
+        return published;
+    };
+
+    auto complete = [&](const SubmissionCapture& raw) {
+        auto copy = raw;
+        copy.resources.insert(copy.resources.end(), original.resources.begin(), original.resources.end());
+        return copy;
+    };
+    check(ObservedBatch(complete(compare(color))).draw_count() == 3, "valid target failed decode");
+    auto reject_target = [&](auto values, std::string_view reason) {
+        const auto raw = compare(values);
+        const auto saved = encode_submission(raw);
+        const auto enriched = complete(raw);
+        try {
+            (void)ObservedBatch(enriched);
+        } catch (const Error& e) {
+            if (e.reason != reason || e.draw_index != 2) throw;
+            check(raw == decode_submission(saved) && snapshot() == raw,
+                  "target rejection lost the raw command and CX capture");
+            return;
+        }
+        throw std::runtime_error("unresolved target reached render preparation");
+    };
+    auto missing = color;
+    missing[1] = 0x2005000; // No earlier writer for this target.
+    reject_target(missing, "missing_tiled_clear");
+    auto stale = color;
+    stale[1] = 0x2001000; // Earlier target has a different established view.
+    stale[5] = (315 << 14) | 179;
+    reject_target(stale, "incompatible_surface_view");
 }
 
 // A submit can immediately follow the final checked draw. Build the CX
@@ -561,6 +698,7 @@ static void color_inputs(Paused& paused) {
 }
 
 int main() try {
+    surface_append_consumption();
     boundary(Origin::live,false,true);
     boundary(Origin::live,true,true);
     boundary(Origin::generated,true,true);
