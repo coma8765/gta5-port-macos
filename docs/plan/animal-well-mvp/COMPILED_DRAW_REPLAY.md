@@ -54,7 +54,12 @@ The registration record contains `version: 1`, `capture_sha256`, `handle`,
 registration evidence for this capture. Replay checks the handle and slot
 against the reduced flip request, then selects the most recent draw writer
 of that exact address and geometry. The record is separate because the
-shader exporter does not observe video registration.
+shader exporter does not observe video registration. The supported live
+registration is RGBA8 UNORM and readback is tightly packed, with
+`row_bytes = width * 4`. At 3840 × 2160 that is 15,360 bytes per row and
+33,177,600 output bytes. The guest tiled allocation instead occupies
+33,423,360 bytes, including 128 × 128 tile padding. Readback omits guest
+tile padding. Treat the registration record as trusted capture evidence.
 
 The ordered export uses `version: 1`, `capture_sha256`, `queue`, `sequence`,
 and `draws` in one-based ordinal order. Each draw includes the packet offset,

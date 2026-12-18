@@ -13,15 +13,17 @@ capture_hash = hashlib.sha256(capture).hexdigest()
 
 
 def run(address, *, slot=0, hash_value=capture_hash, renderer="generated_profiles",
-        draws=(), data=capture, prefix=None, plan=False, files=None):
+        draws=(), data=capture, prefix=None, plan=False, files=None,
+        registration_hash=None, row_bytes=1280):
     with tempfile.TemporaryDirectory() as directory:
         base = Path(directory)
         submission, manifest, registration = (base / name for name in ("capture.ps5s", "frame.json", "registration.json"))
         submission.write_bytes(data)
         manifest.write_text(json.dumps(dict(version=1, capture_sha256=hash_value, renderer=renderer,
                                            queue=1, sequence=1, draws=draws)))
-        registration.write_text(json.dumps(dict(version=1, capture_sha256=hashlib.sha256(data).hexdigest(), handle=1, slot=slot,
-                                                address=address, width=320, height=180, row_bytes=1280)))
+        registration.write_text(json.dumps(dict(
+            version=1, capture_sha256=registration_hash or hashlib.sha256(data).hexdigest(),
+            handle=1, slot=slot, address=address, width=320, height=180, row_bytes=row_bytes)))
         if files:
             for name, payload in files.items():
                 (base / name).write_bytes(payload)
@@ -41,6 +43,15 @@ base = 0x200000000
 early = base + 0x100000
 latest = base + 12 * 0x100000
 reject(run(latest, slot=1), "ordered_flip_registration_mismatch")
+reject(run(latest, row_bytes=3 * 128 * 4), "ordered_flip_pitch_unsupported")
+slot1_capture = subprocess.check_output([sys.argv[2], "ordered_slot1"], timeout=5)
+slot1_hash = hashlib.sha256(slot1_capture).hexdigest()
+reject(run(latest, data=slot1_capture, hash_value=slot1_hash), "ordered_flip_registration_mismatch")
+reject(run(latest, slot=1, data=slot1_capture, hash_value=slot1_hash, registration_hash=capture_hash),
+       "ordered_registration_capture_mismatch")
+stale_capture = subprocess.check_output([sys.argv[2], "ordered_stale_flip"], timeout=5)
+reject(run(latest, data=stale_capture, hash_value=hashlib.sha256(stale_capture).hexdigest()),
+       "ordered_flip_target_not_rendered")
 reject(run(latest, hash_value="0" * 64), "ordered_frame_capture_mismatch")
 reject(run(base), "ordered_flip_target_not_rendered")
 reject(run(latest, renderer="compiled"), "missing_ordered_draw_artifact")
@@ -146,6 +157,10 @@ for result in (first, last):
     assert fields["completed"] == "true" and fields["draws"] == "6", fields
     assert fields["groups"] == "3" and fields["flip_slot"] == "0", fields
     assert fields["presented"] == "false", fields
+    assert fields["row_bytes"] == "1280" and fields["bytes"] == str(320 * 180 * 4), fields
 assert first.stdout != last.stdout, "Both registrations selected the same image"
+slot1 = run(latest, slot=1, data=slot1_capture, hash_value=slot1_hash)
+assert slot1.returncode == 0 and slot1.stdout == last.stdout, slot1.stderr
+assert b"flip_slot=1" in slot1.stderr, slot1.stderr
 again = run(latest)
 assert (again.returncode, again.stdout, again.stderr) == (last.returncode, last.stdout, last.stderr)

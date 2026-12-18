@@ -17,11 +17,17 @@ int main(int argc, char** argv) {
     if (argc != 2) return 1;
     const std::string_view mode = argv[1];
     if (mode == "ordered_frame" || mode == "ordered_manifest_rows" ||
-        mode == "ordered_sampled_release" ||
-        mode == "ordered_target_release" || mode == "ordered_unknown_release") {
+        mode == "ordered_sampled_release" || mode == "ordered_target_release" ||
+        mode == "ordered_unknown_release" || mode == "ordered_slot1" ||
+        mode == "ordered_stale_flip") {
         const bool manifest_rows = mode == "ordered_manifest_rows";
         auto ordered = mixed_sequence::fixture(false, manifest_rows ? 1 : 6,
                                                mode == "ordered_sampled_release", manifest_rows);
+        if (mode == "ordered_slot1") ordered.commands.words[4] = 1;
+        if (mode == "ordered_stale_flip") {
+            mixed_sequence::acquire(ordered);
+            mixed_sequence::clear(ordered, mixed_sequence::combined, 0x001e140a);
+        }
         if (mode == "ordered_target_release" || mode == "ordered_unknown_release") {
             const auto target = mixed_sequence::image(mixed_sequence::combined);
             const Word control = mode == "ordered_unknown_release" ? 0xa0000000 : 0x20000000;
