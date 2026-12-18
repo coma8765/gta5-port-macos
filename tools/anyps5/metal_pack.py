@@ -9,7 +9,8 @@ import subprocess
 import sys
 import tempfile
 
-from frame_manifest import is_digest, require, sha, verify
+from barycentric import FRAGMENT_TOKEN, VERTEX_TOKEN, fragment_module, plan, vertex_module
+from frame_manifest import capture_draws, is_digest, require, sha, verify
 
 CROSS_REVISION = "d8e3e2b141b8c8a167b2e3984736a6baacff316c"
 PRODUCER_REVISION = "7251c7a862859da6026950850db2287ae027ba14"
@@ -163,7 +164,7 @@ def stage_abi(abi, msl):
     return abi
 
 
-def check_reflection(stage, abi, reflection):
+def check_reflection(stage, abi, reflection, lowering=None):
     expected = {(b["set"], b["binding"]): (b["kind"], b["count"], b) for b in reflection["bindings"]}
     require(len(expected) == len(reflection["bindings"]), "duplicate_reflected_descriptor_binding")
     for resource in abi["resources"]:
@@ -188,11 +189,14 @@ def check_reflection(stage, abi, reflection):
         emitted = {item["location"]: item["components"] for item in abi["inputs"]}
         provided = {item["location"]: item["components"] for item in reflection["vertex_inputs"]}
         require(emitted == provided, "metal_vertex_inputs_disagree_with_producer")
-        require({item["location"] for item in abi["outputs"]} == set(reflection["parameter_exports"]),
+        locations = set(reflection["parameter_exports"])
+        if lowering is not None:
+            locations.add(lowering["location"])
+        require({item["location"] for item in abi["outputs"]} == locations,
                 "metal_vertex_outputs_disagree_with_producer")
 
 
-def check_varyings(vertex, fragment, guest_parameters):
+def check_varyings(vertex, fragment, guest_parameters, lowering=None):
     outputs = {io["location"]: io for io in vertex["outputs"]}
     inputs = {io["location"]: io for io in fragment["inputs"]}
     guest_locations = set()
@@ -210,12 +214,21 @@ def check_varyings(vertex, fragment, guest_parameters):
                 f"incompatible_guest_interpolation_location_{location}")
     for location in sorted(inputs.keys() - guest_locations):
         name = inputs[location]["name"]
-        if name in {"gl_BaryCoordKHR", "gl_BaryCoordNoPerspKHR", "gl_BarycentricReciprocalW"}:
+        if lowering is not None and location == lowering["location"] and name == FRAGMENT_TOKEN:
+            source, target = outputs.get(location), inputs[location]
+            require(source is not None and source["name"] == VERTEX_TOKEN and
+                    all(io["components"] == 3 and io["scalar"] == "float" and io["width"] == 32 and
+                        io["metal_interpolation"] == "center_perspective" and not io["per_vertex"]
+                        for io in (source, target)), "invalid_generated_barycentric_linkage")
+            continue
+        if name in {FRAGMENT_TOKEN, "gl_BaryCoordNoPerspKHR", "gl_BarycentricReciprocalW"}:
             raise ValueError(f"missing_emulated_barycentric_producer_location_{location}")
         raise ValueError(f"unproved_fragment_stage_input_location_{location}")
+    if lowering is not None:
+        require(lowering["location"] in inputs.keys() - guest_locations, "missing_generated_barycentric_input")
 
 
-def pack(capture, frame, output, helper, validator, metal, metallib):
+def pack(capture, frame, output, helper, validator, metal, metallib, assembler=None, disassembler=None):
     capture_data = capture.read_bytes()
     frame_bytes = frame.read_bytes()
     frame_data = json.loads(frame_bytes)
@@ -229,28 +242,38 @@ def pack(capture, frame, output, helper, validator, metal, metallib):
                  "metallib_sha256": sha(metallib.read_bytes()), "metal_version": run(metal, "--version"),
                  "metallib_version": run(metallib, "--version"), "standard": METAL_STANDARD,
                  "resource_mode": "discrete"}
+    if assembler is not None:
+        toolchain["spirv_assembler_sha256"] = sha(assembler.read_bytes())
+        toolchain["spirv_disassembler_sha256"] = sha(disassembler.read_bytes())
+        toolchain["barycentric_lowering"] = "perspective_triangle_list_basis"
     toolchain_sha = sha(json_bytes(toolchain))
     with tempfile.TemporaryDirectory(prefix="metal-pack-input-") as scratch:
         snapshot = Path(scratch)
         snapshot_inputs(frame_data, frame_bytes, frame.parent, snapshot)
         manifest = verify(capture_data, snapshot, validator)
+        _, commands = capture_draws(capture_data)
         output.mkdir()
         (output / "metal").mkdir()
         (output / "artifacts").mkdir()
         (output / "diagnostics").mkdir()
         cache = snapshot / "module-cache"
-        stage_cache, pair_cache = {}, {}
+        stage_cache, pair_cache, lowered = {}, {}, {}
 
-        def translate(stage, result):
+        def translate(stage, result, replacement=None):
             digest = result["module_sha256"]
-            key = sha((toolchain_sha + stage + digest).encode("ascii"))
+            effective = replacement[1] if replacement else digest
+            key = sha((toolchain_sha + stage + digest + effective).encode("ascii"))
             if key in stage_cache:
                 return stage_cache[key]
             stem = f"artifacts/{key}"
             msl, air, abi = [output / (stem + "." + ext) for ext in ("metal", "air", "json")]
             state = {"module_sha256": digest, "translation_key": key}
             try:
-                run(helper, snapshot / result["module"], stage, msl, abi)
+                source = snapshot / result["module"]
+                if replacement:
+                    state.update(translated_spirv_path=replacement[0], translated_spirv_sha256=effective)
+                    source = output / replacement[0]
+                run(helper, source, stage, msl, abi)
                 remap = stage_abi(json.loads(abi.read_bytes()), msl.read_text())
                 save_json(abi, remap)
                 result_log = run(metal, f"-std={METAL_STANDARD}", f"-fmodules-cache-path={cache}",
@@ -267,6 +290,23 @@ def pack(capture, frame, output, helper, validator, metal, metallib):
             stage_cache[key] = state
             return state
 
+        def lower(stage, result, lowering):
+            recipe = sha(json_bytes([stage, result["module_sha256"], lowering]))
+            if recipe not in lowered:
+                text_in, text_out = (snapshot / f"{recipe}-{ext}.spvasm" for ext in ("in", "out"))
+                run(disassembler, "--raw-id", snapshot / result["module"], "-o", text_in)
+                patch = vertex_module if stage == "vertex" else fragment_module
+                text_out.write_text(patch(text_in.read_text(), lowering))
+                binary = snapshot / f"{recipe}.spv"
+                run(assembler, "--target-env", "vulkan1.1", "--preserve-numeric-ids", text_out, "-o", binary)
+                run(validator, "--target-env", "vulkan1.1", binary)
+                data = binary.read_bytes()
+                digest = sha(data)
+                path = f"artifacts/{digest}.spv"
+                (output / path).write_bytes(data)
+                lowered[recipe] = path, digest
+            return lowered[recipe]
+
         def link(vertex, fragment):
             key = vertex["translation_key"], fragment["translation_key"]
             if key not in pair_cache:
@@ -279,18 +319,18 @@ def pack(capture, frame, output, helper, validator, metal, metallib):
             return pair_cache[key]
 
         rows = []
-        for draw in manifest["draws"]:
+        for draw, command in zip(manifest["draws"], commands):
             row = {k: draw[k] for k in ("ordinal", "packet_word_offset", "vertex_count", "first_vertex")}
             row["source_status"] = draw["status"]
             row["input_diagnostics"] = draw["missing_or_unsupported_inputs"]
             row.update(status="unavailable")
             reflections = {}
-            for stage in STAGES:
+            def make_stage(stage, lowering=None):
                 source = draw.get(stage, {})
                 if "module" not in source:
-                    row[stage] = {"status": "unavailable", "reason": source.get("error", "source_stage_unavailable")}
-                    continue
-                stage_result = translate(stage, source).copy()
+                    return {"status": "unavailable", "reason": source.get("error", "source_stage_unavailable")}
+                replacement = lower(stage, source, lowering) if lowering is not None else None
+                stage_result = translate(stage, source, replacement).copy()
                 reflection = (snapshot / source["reflection"]).read_bytes()
                 stage_result.update(request_sha256=source["request_sha256"],
                                     module_sha256=source["module_sha256"], guest_entry=source["guest_entry"],
@@ -298,10 +338,13 @@ def pack(capture, frame, output, helper, validator, metal, metallib):
                 reflections[stage] = json.loads(reflection)
                 if stage_result["status"] == "translated":
                     try:
-                        check_reflection(stage, stage_result["binding_remap"], reflections[stage])
+                        check_reflection(stage, stage_result["binding_remap"], reflections[stage], lowering)
                     except ValueError as error:
                         stage_result.update(status="unavailable", reason=str(error))
-                row[stage] = stage_result
+                return stage_result
+
+            for stage in STAGES:
+                row[stage] = make_stage(stage)
             if "pair_id" in draw:
                 row["pair_id"] = draw["pair_id"]
                 row["metal_translation_manifest"] = draw["metal_translation_manifest"]
@@ -310,13 +353,27 @@ def pack(capture, frame, output, helper, validator, metal, metallib):
                            "toolchain_sha256": toolchain_sha, "status": "unavailable"}
                 try:
                     require(all(row[s]["status"] == "translated" for s in STAGES), "stage_translation_or_abi_unavailable")
+                    lowering = None
+                    if assembler is not None:
+                        lowering = plan(row["vertex"]["binding_remap"], row["fragment"]["binding_remap"],
+                                        reflections["fragment"]["fragment_parameters"], command[-1],
+                                        row["first_vertex"], row["vertex_count"])
+                    if lowering is not None:
+                        row["unlowered_stage_keys"] = [row[stage]["translation_key"] for stage in STAGES]
+                        row["barycentric_lowering"] = sidecar["barycentric_lowering"] = lowering
+                        for stage in STAGES:
+                            row[stage] = make_stage(stage, lowering)
+                            require(row[stage]["status"] == "translated", "barycentric_stage_translation_unavailable")
                     check_varyings(row["vertex"]["binding_remap"], row["fragment"]["binding_remap"],
-                                   reflections["fragment"]["fragment_parameters"])
+                                   reflections["fragment"]["fragment_parameters"], lowering)
                     artifact, digest = link(*(row[s] for s in STAGES))
                     sidecar.update(status="translated", artifact_path=artifact, artifact_sha256=digest)
                     for stage in STAGES:
                         sidecar[stage] = {k: row[stage][k] for k in (
                             "request_sha256", "module_sha256", "entry_point", "binding_remap", "translation_key")}
+                        if lowering is not None:
+                            for field in ("translated_spirv_path", "translated_spirv_sha256"):
+                                sidecar[stage][field] = row[stage][field]
                         sidecar[stage].update(artifact_path=artifact, artifact_sha256=digest)
                     row["status"] = "translated"
                 except (ValueError, OSError) as error:
@@ -352,13 +409,18 @@ def main():
         parser.add_argument(name, type=Path)
     parser.add_argument("--metal", type=Path)
     parser.add_argument("--metallib", type=Path)
+    parser.add_argument("--spirv-as", type=Path, help="Enable verified triangle-list barycentric lowering")
+    parser.add_argument("--spirv-dis", type=Path, help="Required alongside --spirv-as")
     args = parser.parse_args()
     os.umask(0o077)
     try:
         metal = args.metal or Path(run("xcrun", "--find", "metal"))
         metallib = args.metallib or metal.with_name("metallib")
+        require((args.spirv_as is None) == (args.spirv_dis is None), "supply_both_spirv_assembly_tools")
         return pack(args.capture, args.frame, args.output.resolve(), args.helper.resolve(),
-                    args.validator.resolve(), metal.resolve(), metallib)
+                    args.validator.resolve(), metal.resolve(), metallib,
+                    args.spirv_as.resolve() if args.spirv_as else None,
+                    args.spirv_dis.resolve() if args.spirv_dis else None)
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
         print(f"metal_pack_error={error}", file=sys.stderr)
         return 1
