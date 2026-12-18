@@ -284,6 +284,40 @@ inline FirstDrawInputs first_draw_inputs(const SubmissionCapture& capture) {
                 throw Error{"first_draw_input_alias", draw->offset};
         }
     }
+    // First-draw replay cannot apply standalone release stores. Reject a
+    // store that can change any input used by the captured draw.
+    for (const auto& event : frame.events) {
+        const auto* sync = std::get_if<SyncEvent>(&event);
+        if (!sync || sync->kind != SyncOp::standalone_release ||
+            sync->offset >= draw->offset || !sync->address)
+            continue;
+        const auto data_select = sync->mask >> 29;
+        if (!data_select) continue;
+        // The pinned PM4 implementation supports a DWORD value and
+        // 64-bit values or counters, but does not implement GDS copies.
+        if (data_select > 4)
+            throw Error{"unsupported_first_draw_release_store", sync->offset,
+                        sync->address, 0, "resource"};
+        const std::size_t bytes = data_select == 1 ? sizeof(Word) : sizeof(Address);
+        constexpr Address address_limit = Address{1} << 48;
+        if (sync->address % bytes || sync->address >= address_limit ||
+            bytes > address_limit - sync->address)
+            throw Error{"invalid_first_draw_release_range", sync->offset,
+                        sync->address, bytes, "resource"};
+        const auto aliases = [&](Address address, std::size_t size) {
+            return first_draw_detail::overlaps(address, size, sync->address, bytes);
+        };
+        // Register tables and shader code can also be read from the capture.
+        if (aliases(capture.commands.address, command_bytes) ||
+            std::ranges::any_of(capture.resources, [&](const Resource& resource) {
+                return aliases(resource.address, resource.bytes.size());
+            }) ||
+            std::ranges::any_of(result.dependencies, [&](const FirstDrawDependency& dependency) {
+                return aliases(dependency.address, dependency.bytes);
+            }))
+            throw Error{"first_draw_release_alias", sync->offset,
+                        sync->address, bytes, "resource"};
+    }
     result.all_dependencies_captured = std::ranges::all_of(result.dependencies,
         [&](const auto& dependency) {
             if (dependency.captured) return true;

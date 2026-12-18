@@ -116,6 +116,55 @@ void reject_partial_fill() {
     expect_error([&] { (void)first_draw_inputs(capture); }, "partial_fill_alias");
 }
 
+void standalone_release_write_provenance() {
+    const auto baseline = mixed_sequence::fixture(false, 1);
+    const auto plan = first_draw_inputs(baseline);
+    const auto dependency = [&](FirstDrawDependencyKind kind) -> const FirstDrawDependency& {
+        const auto it = std::ranges::find(plan.dependencies, kind, &FirstDrawDependency::kind);
+        check(it != plan.dependencies.end(), "missing release fixture dependency");
+        return *it;
+    };
+    const auto& target = dependency(FirstDrawDependencyKind::target);
+    const auto& sampled = dependency(FirstDrawDependencyKind::sampled_image);
+    const auto with_release = [&](Address address, Word data_select) {
+        auto capture = baseline;
+        const std::array<Word, 8> release{
+            0xc0064900, 0x514, data_select << 29, Word(address), Word(address >> 32),
+            0xffff00ff, 0, 0};
+        capture.commands.words.insert(capture.commands.words.begin() + plan.draw_offset,
+                                      release.begin(), release.end());
+        return capture;
+    };
+    const auto reject_alias = [&](Address address, Word data_select, std::size_t bytes) {
+        try {
+            (void)first_draw_inputs(with_release(address, data_select));
+        } catch (const Error& error) {
+            check(std::string_view(error.reason) == "first_draw_release_alias" &&
+                      error.offset == plan.draw_offset && error.address == address &&
+                      error.bytes == bytes,
+                  "standalone release diagnostic did not identify the write");
+            return;
+        }
+        throw std::runtime_error("aliased standalone release write was accepted");
+    };
+    reject_alias(target.address, 1, sizeof(Word));
+    reject_alias(sampled.address + sampled.bytes - sizeof(Address), 4, sizeof(Address));
+    reject_alias(baseline.commands.address, 1, sizeof(Word));
+    const auto frame = frame_of(baseline);
+    const auto shader = fragment_resource::bound_entry(baseline, first_draw(frame), false);
+    reject_alias(shader.binding.entry(), 1, sizeof(Word));
+
+    const auto disjoint_address = target.address + target.bytes;
+    expect_error([&] { (void)first_draw_inputs(with_release(disjoint_address + sizeof(Word), 4)); },
+                 "invalid_first_draw_release_range");
+    const auto disjoint = first_draw_inputs(with_release(disjoint_address, 2));
+    check(disjoint.all_dependencies_captured && disjoint.surface_history_valid,
+          "disjoint standalone release invalidated first-draw provenance");
+    const auto no_store = first_draw_inputs(with_release(target.address, 0));
+    check(no_store.all_dependencies_captured && no_store.surface_history_valid,
+          "standalone release with no store invalidated first-draw provenance");
+}
+
 void reject_missing_fill_program() {
     auto capture = mixed_sequence::fixture(false, 1);
     const auto frame = frame_of(capture);
@@ -200,6 +249,7 @@ void main_test() {
     positive_and_scalar_needs();
     retain_complete_dependencies_on_invalid_dimensions();
     reject_partial_fill();
+    standalone_release_write_provenance();
     reject_missing_fill_program();
     reject_stale_prefill_alias();
     reset_window_contract();
