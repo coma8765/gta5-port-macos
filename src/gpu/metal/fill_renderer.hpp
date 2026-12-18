@@ -7,7 +7,7 @@
 #import <Metal/Metal.h>
 #endif
 
-enum class FillScope { initial, all };
+enum class FillScope { initial, all, ordered_frame };
 
 // The default probe stops at the first draw. Ordered consumers explicitly
 // select all dispatches and supply intervening graphics and synchronization.

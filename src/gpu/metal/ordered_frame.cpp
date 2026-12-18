@@ -1,0 +1,92 @@
+#include "gpu/metal/ordered_frame.hpp"
+
+namespace ps5::gpu::metal {
+
+OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayRegistration registration,
+                                       const SampleResolver& sampled_at)
+    : fills(capture, FillScope::ordered_frame, FramePolicy::generic) {
+    std::vector<Snapshot> memory;
+    for (const auto& resource : capture.resources) memory.push_back({resource.address, resource.bytes});
+    const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, memory},
+                                                      capture.commands.address, FramePolicy::generic);
+    reset_state = frame.reset_state;
+    flip = frame.flip;
+    if (registration.handle != flip.handle || registration.slot != flip.buffer ||
+        (frame.rendering_wait && frame.rendering_wait->handle != registration.handle))
+        throw Error{"ordered_flip_registration_mismatch", flip.offset, 0, 0, "packet"};
+    flip_target = rgba_tiles(registration.address, registration.width, registration.height);
+    if (registration.row_bytes != flip_target.width * 4)
+        throw Error{"ordered_flip_pitch_unsupported", flip.offset, 0, 0, "packet"};
+
+    SurfaceHistory history;
+    std::map<Address, SurfaceState> writers;
+    size_t next_fill = 0;
+    bool acquired = false, released = true;
+    const auto texture = [&](TiledSurface surface, size_t offset) {
+        const auto [it, inserted] = textures.emplace(surface.address, surface);
+        if (!inserted && surface != it->second)
+            throw Error{"incompatible_surface_view", offset, surface.address, surface.size, "resource"};
+    };
+    for (const auto& event : frame.events) {
+        if (const auto* sync = std::get_if<SyncEvent>(&event)) {
+            writes.observe(*sync);
+            if (sync->kind == SyncOp::acquire_global) {
+                history.acquire(*sync);
+                acquired = released = true;
+            }
+            continue;
+        }
+        const auto& packet = std::get<CommandEvent>(event);
+        writes.require_immutable_inputs(capture.commands.address,
+                                        capture.commands.words.size() * sizeof(Word), memory, packet.offset);
+        if (packet.kind == CommandKind::dispatch) {
+            if (next_fill >= fills.dispatches()) throw Error{"ordered_fill_mismatch", packet.offset};
+            const auto step = fills.step(next_fill);
+            if (step.offset != packet.offset || step.prior_draws != draws.size())
+                throw Error{"ordered_fill_mismatch", packet.offset};
+            if (!released) {
+                const auto& previous = draws.back();
+                const auto overlaps = [&](const TiledSurface& surface) {
+                    return fill_overlaps(step.extent, surface.address, surface.size);
+                };
+                if (overlaps(previous.target) || std::ranges::any_of(previous.sampled, [&](const auto& sample) {
+                        return sample && overlaps(*sample);
+                    }))
+                    throw Error{"missing_batch_release", packet.offset, step.extent.address, step.extent.size, "resource"};
+            }
+            if (groups.empty() || groups.back().prior_draws != draws.size())
+                groups.push_back({next_fill, 0, draws.size(), {}});
+            auto& group = groups.back();
+            ++group.count;
+            group.last_step[step.extent.address] = next_fill++;
+            writers[step.extent.address] = history.clear(step.extent, step.expected, packet.offset);
+        } else {
+            if (!acquired) throw Error{"missing_batch_acquire", packet.offset, 0, 0, "packet"};
+            const auto target = tiled_target(packet);
+            const auto sampled = sampled_at(packet, draws.size(), fills, writes);
+            const auto versions = history.draw(sampled, target, packet.offset);
+            writes.require_unchanged(target.address, target.size, packet.offset, versions.before.offset);
+            for (size_t i = 0; i < sampled.size(); ++i)
+                if (sampled[i])
+                    writes.require_unchanged(sampled[i]->address, sampled[i]->size,
+                                             packet.offset, versions.sampled[i]->offset);
+            texture(target, packet.offset);
+            for (const auto& sample : sampled) if (sample) texture(*sample, packet.offset);
+            writers[target.address] = versions.after;
+            draws.push_back({packet, target, sampled, versions});
+            released = false;
+        }
+        acquired = false;
+    }
+    if (next_fill != fills.dispatches()) throw Error{"ordered_fill_mismatch", capture.commands.words.size()};
+    if (draws.empty()) throw Error{"missing_draw", capture.commands.words.size()};
+    const auto found = textures.find(flip_target.address);
+    const auto writer = writers.find(flip_target.address);
+    if (found == textures.end() || found->second != flip_target || writer == writers.end() ||
+        writer->second.writer != SurfaceWriter::draw)
+        throw Error{"ordered_flip_target_not_rendered", flip.offset, 0, 0, "packet"};
+    flip_writer = writer->second;
+    writes.require_unchanged(flip_target.address, flip_target.size, capture.commands.words.size(),
+                             flip_writer.offset);
+}
+}

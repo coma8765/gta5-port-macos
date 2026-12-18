@@ -327,6 +327,10 @@ if(APPLE)
         add_test(NAME gpu.observed.compiled_artifact COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/gpu/compiled_artifact.py" "$<TARGET_FILE:gpu_observed_metal>"
             "$<TARGET_FILE:gpu_draw_profiles_fixture>")
+        add_test(NAME gpu.observed.ordered_frame COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/gpu/ordered_frame.py" "$<TARGET_FILE:gpu_observed_metal>"
+            "$<TARGET_FILE:gpu_draw_profiles_fixture>")
+        set_tests_properties(gpu.observed.ordered_frame PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
         add_test(NAME gpu.observed.replay COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/gpu/observed_replay.py" "$<TARGET_FILE:gpu_observed_metal>"
             "$<TARGET_FILE:gpu_draw_profiles_fixture>")
