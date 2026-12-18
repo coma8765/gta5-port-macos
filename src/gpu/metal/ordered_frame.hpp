@@ -39,9 +39,10 @@ struct OrderedFrameReplay {
     std::vector<OrderedReplayDraw> draws;
     std::vector<OrderedReplayFills> groups;
     ReplayWrites writes;
+    bool complete{};
 
     using SampleResolver = std::function<SampledSurfaces(const CommandEvent&, size_t, const FillBatch&, const ReplayWrites&)>;
-    OrderedFrameReplay(const SubmissionCapture&, ReplayRegistration, const SampleResolver&);
+    OrderedFrameReplay(const SubmissionCapture&, ReplayRegistration, const SampleResolver&, size_t diagnostic_prefix = 0);
 };
 
 }
