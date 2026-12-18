@@ -377,8 +377,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             // The synthetic reducer's consumers rely on exactly one triangle.
             CommandEvent draw{CommandKind::draw, p.offset, w[0], current};
             const bool draw_range = policy == FramePolicy::generic
-                                        ? draw.count && draw.count <= generic_vertex_budget &&
-                                              draw.first_vertex() <= UINT32_MAX - draw.count
+                                        ? generic_draw_range(draw.count, draw.first_vertex())
                                         : ordered_draw_range(draw.count, draw.first_vertex());
             if (!draw_range ||
                 (!ordered && draw.count != 3) || w[1] != 2)

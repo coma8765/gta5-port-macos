@@ -150,6 +150,9 @@ enum class FramePolicy { profiled, generic };
 // Generic capture is still bounded before any vertex/input ownership proof.
 // This is a host safety budget, not a game/profile allowlist.
 inline constexpr Word generic_vertex_budget = 1u << 24;
+inline constexpr bool generic_draw_range(Word count, Word first) {
+    return count && count <= generic_vertex_budget && first <= UINT32_MAX - count;
+}
 
 // One instance per ordered queue. Accept only writes in the consumer's
 // supported layout when a filter is supplied. Failed reductions commit nothing.

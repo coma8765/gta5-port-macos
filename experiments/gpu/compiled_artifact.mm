@@ -319,7 +319,8 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
         (context(0xa292) & 1) || (context(0xa204) & 0x0c000000))
         throw reject("unsupported_compiled_fixed_function_state");
     const auto raster = resolve_raster(draw, target.width, target.height,
-        reset_state == 0 ? WindowOffset::verified_reset_zero : WindowOffset::unknown);
+        reset_state == 0 ? WindowOffset::verified_reset_zero : WindowOffset::unknown,
+        FramePolicy::generic);
     const auto write_mask = resolve_write_mask(draw);
     const auto vertices = views.checked_vertices();
     const auto descriptors = resource_range(views.vertex_descriptor_address(), 32, snapshots);
@@ -353,7 +354,7 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
     descriptor.rasterSampleCount = 1;
     auto color = descriptor.colorAttachments[0];
     color.pixelFormat = MTLPixelFormatRGBA8Unorm;
-    configure_blend(color, raster.blend);
+    configure_blend(color, *raster.blend_equations);
     if (write_mask == 14) color.writeMask = MTLColorWriteMaskGreen | MTLColorWriteMaskBlue | MTLColorWriteMaskAlpha;
     auto pipeline = [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
     if (!pipeline) throw reject("compiled_metal_pipeline_failed");
