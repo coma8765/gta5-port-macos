@@ -19,6 +19,7 @@ struct ScalarCaptureFailure {
 struct FirstDrawCaptureResult {
     gpu::SubmissionCapture capture;
     std::optional<ScalarCaptureFailure> failure;
+    std::optional<ScalarCaptureFailure> prefix_failure{};
 };
 
 namespace first_draw_capture_detail {
@@ -78,10 +79,71 @@ inline bool scalar_kind(gpu::FirstDrawDependencyKind kind) {
            kind == fragment_color || kind == fragment_filter_step;
 }
 
+// Extend the already verified scalar read to the descriptor base for a
+// compiler backend that binds a contiguous storage-buffer range. The image
+// remains a replay dependency when SurfaceHistory proves a prior clear.
+inline void capture_phase_prefix(cpu::Engine& engine, const services::DirectMemory& direct,
+                                 gpu::SubmissionCapture& staged,
+                                 const gpu::FirstDrawInputs& plan,
+                                 std::span<const gpu::BufferRange> protected_ranges,
+                                 std::span<const gpu::draw_detail::FillWrite> writes) {
+    const auto phase = std::ranges::find(plan.dependencies,
+        gpu::FirstDrawDependencyKind::fragment_phase, &gpu::FirstDrawDependency::kind);
+    if (phase == plan.dependencies.end()) return;
+    if (!plan.fragment_phase_prefix)
+        throw gpu::Error{"fragment_phase_prefix_prior_write_unresolved", plan.draw_offset,
+                         phase->address, phase->bytes, "resource"};
+    const auto [address, bytes] = *plan.fragment_phase_prefix;
+    const auto error = [&] {
+        return gpu::Error{"unverified_fragment_phase_prefix", plan.draw_offset, address, bytes, "resource"};
+    };
+    if (!direct.gpu_contains(address, bytes) || !engine.gpu_readable(address, bytes))
+        throw error();
+    for (const auto& range : protected_ranges)
+        if (overlaps(address, bytes, range.address, range.bytes)) throw error();
+    for (const auto& write : writes)
+        if (gpu::fill_overlaps(write.extent, address, bytes)) throw error();
+
+    auto scalar = staged.resources.end();
+    std::size_t total = 0;
+    for (auto it = staged.resources.begin(); it != staged.resources.end(); ++it) {
+        total += it->bytes.size();
+        if (!overlaps(address, bytes, it->address, it->bytes.size())) continue;
+        if (it->address <= address && bytes <= it->bytes.size() &&
+            address - it->address <= it->bytes.size() - bytes) {
+            const auto expected = std::span(it->bytes).subspan(address - it->address, bytes);
+            std::vector<uint8_t> live(bytes);
+            if (engine.memory().read(address, live) != cpu::CopyResult::ok ||
+                !std::ranges::equal(expected, live))
+                throw gpu::Error{"stale_fragment_phase_prefix", plan.draw_offset, address, bytes, "resource"};
+            return;
+        }
+        if (it->address != phase->address || it->bytes.size() != phase->bytes ||
+            scalar != staged.resources.end())
+            throw error();
+        scalar = it;
+    }
+    if (scalar == staged.resources.end() ||
+        total - scalar->bytes.size() > gpu::max_submission_bytes - bytes)
+        throw error();
+
+    gpu::Resource expanded{address, std::vector<uint8_t>(bytes)};
+    if (engine.memory().read(address, expanded.bytes) != cpu::CopyResult::ok ||
+        !std::ranges::equal(scalar->bytes, std::span(expanded.bytes).subspan(
+            scalar->address - address, scalar->bytes.size())))
+        throw error();
+    const auto index = scalar - staged.resources.begin();
+    auto candidate = staged;
+    candidate.resources[index] = std::move(expanded);
+    gpu::validate_submission(candidate, gpu::runtime_layout(candidate.origin));
+    staged = std::move(candidate);
+}
+
 inline gpu::SubmissionCapture capture_impl(
         cpu::Engine& engine, const services::DirectMemory& direct,
         const gpu::SubmissionCapture& capture, uint64_t dcb_top,
-        const DynamicAgcState& state, const DynamicVertexAuthority& authority) {
+        const DynamicAgcState& state, const DynamicVertexAuthority& authority,
+        std::optional<ScalarCaptureFailure>& prefix_failure) {
     if (authority.top != dcb_top)
         throw gpu::Error{"unverified_dcb", 0};
     validate_authority(engine, direct, capture, state, authority);
@@ -133,18 +195,19 @@ inline gpu::SubmissionCapture capture_impl(
                                  "resource"};
 
         bool intersects = false;
-        bool exact = false;
+        bool contained = false;
         for (const auto& resource : capture.resources) {
             intersects |= overlaps(dependency.address, dependency.bytes,
                                     resource.address, resource.bytes.size());
-            exact |= resource.address == dependency.address &&
-                     resource.bytes.size() == dependency.bytes;
+            contained |= resource.address <= dependency.address &&
+                     dependency.bytes <= resource.bytes.size() &&
+                     dependency.address - resource.address <= resource.bytes.size() - dependency.bytes;
         }
-        if (intersects && !exact)
+        if (intersects && !contained)
             throw gpu::Error{"first_draw_scalar_alias", 0, dependency.address, dependency.bytes,
                              "resource"};
-        scalar_plan.ranges.push_back({dependency.address, dependency.bytes, exact});
-        if (exact) {
+        scalar_plan.ranges.push_back({dependency.address, dependency.bytes, contained});
+        if (contained) {
             if (!direct.gpu_contains(dependency.address, dependency.bytes) ||
                 !engine.gpu_readable(dependency.address, dependency.bytes))
                 throw gpu::Error{"unowned_draw_input", 0, dependency.address, dependency.bytes,
@@ -180,15 +243,20 @@ inline gpu::SubmissionCapture capture_impl(
         });
     for (const auto& dependency : plan.dependencies) {
         if (!scalar_kind(dependency.kind)) continue;
-        const auto it = std::ranges::find(capture.resources, dependency.address,
-                                          &gpu::Resource::address);
-        if (it == capture.resources.end() || it->bytes.size() != dependency.bytes) continue;
+        if (!dependency.captured) continue;
         const auto expected = gpu::resource_range(dependency.address, dependency.bytes, snapshots);
         std::vector<uint8_t> live(dependency.bytes);
         if (engine.memory().read(dependency.address, live) != cpu::CopyResult::ok ||
             !std::ranges::equal(expected, live))
             throw gpu::Error{"stale_draw_input", 0, dependency.address, dependency.bytes,
                              "resource"};
+    }
+    try {
+        capture_phase_prefix(engine, direct, staged, plan, protected_ranges, fill_writes);
+    } catch (const gpu::Error& error) {
+        prefix_failure = ScalarCaptureFailure{error.reason, error.address, error.bytes};
+    } catch (...) {
+        prefix_failure = ScalarCaptureFailure{"fragment_phase_prefix_capture_failed", 0, 0};
     }
     return staged;
 }
@@ -201,7 +269,7 @@ inline FirstDrawCaptureResult capture_agc_first_draw_inputs(
     try {
         FirstDrawCaptureResult result{capture, std::nullopt};
         result.capture = first_draw_capture_detail::capture_impl(
-            engine, direct, capture, dcb_top, state, authority);
+            engine, direct, capture, dcb_top, state, authority, result.prefix_failure);
         return result;
     } catch (const gpu::Error& error) {
         return {capture, ScalarCaptureFailure{error.reason, error.address, error.bytes}};

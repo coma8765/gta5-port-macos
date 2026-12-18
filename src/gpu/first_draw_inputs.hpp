@@ -42,6 +42,7 @@ struct FirstDrawInputs {
     bool all_dependencies_captured{};
     bool surface_history_valid{};
     const char* surface_history_error{};
+    std::optional<BufferRange> fragment_phase_prefix;
 };
 
 namespace first_draw_detail {
@@ -137,8 +138,20 @@ inline FirstDrawInputs first_draw_inputs(const SubmissionCapture& capture) {
     if (fragment_resource::uses_parameters(fragment.profile)) {
         add(FirstDrawDependencyKind::fragment_parameters,
             parameter_buffer(*draw).load_address<2>(0), 8);
-        add(FirstDrawDependencyKind::fragment_phase,
-            phase_buffer(*draw).load_address<1>(0x570), 4);
+        const auto phase = phase_buffer(*draw);
+        const auto load = phase.load_address<1>(0x570);
+        add(FirstDrawDependencyKind::fragment_phase, load, sizeof(Word));
+        const BufferRange prefix{phase.address(), load - phase.address() + sizeof(Word)};
+        const auto write_may_alias = [&](const OrderedEvent& event) {
+            const auto* sync = std::get_if<SyncEvent>(&event);
+            if (!sync || sync->offset >= draw->offset) return false;
+            if (sync->kind == SyncOp::standalone_release)
+                return sync->address && (sync->mask >> 29) != 0;
+            return (sync->kind == SyncOp::write_data || sync->kind == SyncOp::release_mem) &&
+                   first_draw_detail::overlaps(prefix.address, prefix.bytes, sync->address, sync->bytes);
+        };
+        if (!std::ranges::any_of(frame.events, write_may_alias))
+            result.fragment_phase_prefix = prefix;
     }
     if (fragment.profile == fragment_resource::Profile::color)
         add(FirstDrawDependencyKind::fragment_color,

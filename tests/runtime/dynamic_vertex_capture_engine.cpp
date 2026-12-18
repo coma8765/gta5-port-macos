@@ -1,6 +1,8 @@
 #include "runtime/agc_draw_inputs.hpp"
 #include "runtime/agc_dynamic_capture.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
+#include "runtime/bounded.hpp"
+#include "runtime/session.hpp"
 #include "gpu/primitive_views.hpp"
 #include "../gpu/alpha_fixture.hpp"
 #include "../gpu/batch_shaders.hpp"
@@ -58,7 +60,8 @@ struct Fixture {
     uint64_t sample{}, target{}, parameters{}, phase{};
     std::vector<uint32_t> pre;
 
-    explicit Fixture(bool modulated = false, bool visible_scalars = true) {
+    explicit Fixture(bool modulated = false, bool visible_scalars = true,
+                     uint64_t phase_location = 0x6010) {
         engine.map(dcb, page, 6);
         engine.map(stack, page, 6);
         put(engine, stack + 0x100, uint64_t{});
@@ -105,7 +108,7 @@ struct Fixture {
         sample = output_base;
         target = output_base + 0x80000;
         parameters = input_base + 0x5000;
-        phase = input_base + 0x5010;
+        phase = input_base + phase_location;
         engine.protect_data(input_base, visible_scalars ? input_bytes : page, 6);
         for (auto address : {vertex_header, vertex_code, pixel_header, pixel_code}) {
             engine.map(address, page, 6);
@@ -805,25 +808,56 @@ void test_first_draw_scalar_positive() {
     const auto result = capture_agc_first_draw_inputs(
         f.engine, f.direct, geometry.capture, authority.top, f.state, authority);
     require(!result.failure, result.failure ? result.failure->reason : "unexpected scalar failure");
-    require(std::ranges::count_if(result.capture.resources, [&](const auto& resource) {
-        return resource.address == f.parameters || resource.address == f.phase;
-    }) == 2, "scalar resources were not staged");
+    require(!result.prefix_failure, result.prefix_failure ? result.prefix_failure->reason : "unexpected prefix failure");
+    constexpr auto phase_offset = 0x570u;
+    const auto phase_base = f.phase - phase_offset;
     const auto plan = gpu::first_draw_inputs(result.capture);
     require(plan.surface_history_valid && plan.all_dependencies_captured && plan.dimensions_valid,
             "surface provenance or scalar completeness was not retained");
     std::array<uint8_t, 8> live_parameters{};
-    std::array<uint8_t, 4> live_phase{};
+    std::array<uint8_t, phase_offset + sizeof(gpu::Word)> live_phase{};
     require(f.engine.memory().read(f.parameters, live_parameters) == cpu::CopyResult::ok &&
-                f.engine.memory().read(f.phase, live_phase) == cpu::CopyResult::ok,
+                f.engine.memory().read(phase_base, live_phase) == cpu::CopyResult::ok,
             "scalar live readback failed");
     const auto parameter_snapshot = std::ranges::find(result.capture.resources, f.parameters,
                                                        &gpu::Resource::address);
-    const auto phase_snapshot = std::ranges::find(result.capture.resources, f.phase,
+    const auto phase_snapshot = std::ranges::find(result.capture.resources, phase_base,
                                                    &gpu::Resource::address);
     require(parameter_snapshot != result.capture.resources.end() && phase_snapshot != result.capture.resources.end() &&
                 std::ranges::equal(parameter_snapshot->bytes, live_parameters) &&
                 std::ranges::equal(phase_snapshot->bytes, live_phase),
             "scalar snapshot bytes did not match live memory");
+
+    put(f.engine, phase_base, std::array<gpu::Word, 1>{0x01020304u});
+    const auto stale = capture_agc_first_draw_inputs(
+        f.engine, f.direct, result.capture, authority.top, f.state, authority);
+    require(stale.prefix_failure &&
+                std::string_view(stale.prefix_failure->reason) == "stale_fragment_phase_prefix",
+            "stale bytes before the scalar load were accepted");
+
+}
+
+void test_legacy_enrichment_survives_phase_prefix_alias() {
+    // The parameter allocation is inside the compiled prefix. The legacy
+    // phase load and parameter snapshot themselves are disjoint.
+    Fixture f(true, true, 0x5010);
+    DrawInputRecording recording;
+    const auto status = capture_dynamic_draw_resources(
+        f.engine, f.direct, f.shaders, f.capture, f.state, &recording);
+    require(status.attempted && status.verified && !status.authority_reason &&
+                !status.geometry_reason && status.fragment_phase_prefix_reason &&
+                std::string_view(status.fragment_phase_prefix_reason) == "unverified_fragment_phase_prefix",
+            "prefix failure was not reported independently of capture authority");
+    require(recording.enriched.has_value() && !recording.reason,
+            recording.reason ? recording.reason : "legacy fallback did not enrich the capture");
+    const auto plan = gpu::first_draw_inputs(*recording.enriched);
+    require(plan.all_dependencies_captured && plan.surface_history_valid,
+            "legacy enrichment lost proven draw inputs");
+    const auto phase_snapshot = std::ranges::find(recording.enriched->resources, f.phase,
+                                                   &gpu::Resource::address);
+    require(phase_snapshot != recording.enriched->resources.end() &&
+                phase_snapshot->bytes.size() == sizeof(gpu::Word),
+            "legacy capture reported a full phase prefix");
 }
 
 void test_first_draw_scalar_zero_dimensions_and_transactional_guards() {
@@ -921,6 +955,7 @@ int main() {
         test_failed_producer_capture_is_transactional();
         test_first_draw_scalar_failure_preserves_geometry_capture();
         test_first_draw_scalar_positive();
+        test_legacy_enrichment_survives_phase_prefix_alias();
         test_first_draw_scalar_zero_dimensions_and_transactional_guards();
         test_first_draw_scalar_existing_ownership_guard();
         test_first_draw_scalar_resource_budget_guard();
