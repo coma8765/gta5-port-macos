@@ -199,7 +199,8 @@ inline FirstDrawInputs first_draw_inputs(const SubmissionCapture& capture) {
         // when this reducer verified reset_state == 0; explicit CX writes win.
         (void)resolve_raster(*draw, target_surface.width, target_surface.height,
                              frame.reset_state == 0 ? WindowOffset::verified_reset_zero
-                                                    : WindowOffset::unknown);
+                                                    : WindowOffset::unknown,
+                             FramePolicy::generic);
         try {
             surface_dependencies.emplace(history.draw(surfaces, target_surface, draw->offset));
             result.surface_history_valid = true;

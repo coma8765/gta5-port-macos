@@ -321,7 +321,8 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
         (context(0xa292) & 1) || (context(0xa204) & 0x0c000000))
         throw reject("unsupported_compiled_fixed_function_state");
     const auto raster = resolve_raster(draw, target.width, target.height,
-        reset_state == 0 ? WindowOffset::verified_reset_zero : WindowOffset::unknown);
+        reset_state == 0 ? WindowOffset::verified_reset_zero : WindowOffset::unknown,
+        FramePolicy::generic);
     const auto target_mask = draw.require(0xa08e);
     const auto shader_mask = draw.require(0xa08f);
     if ((target_mask | shader_mask) & ~Word{15}) throw reject("unsupported_compiled_color_mask");
@@ -360,7 +361,7 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
     descriptor.rasterSampleCount = 1;
     auto color = descriptor.colorAttachments[0];
     color.pixelFormat = metal::metal_tiled_format(target.format);
-    configure_blend(color, raster.blend);
+    configure_blend(color, *raster.blend_equations);
     color.writeMask = (write_mask & 1 ? MTLColorWriteMaskRed : MTLColorWriteMaskNone) |
                       (write_mask & 2 ? MTLColorWriteMaskGreen : MTLColorWriteMaskNone) |
                       (write_mask & 4 ? MTLColorWriteMaskBlue : MTLColorWriteMaskNone) |

@@ -105,7 +105,58 @@ static void topology_changes() {
     invalid(bad, "unsupported_topology");
 }
 
+static void generic_compiled_raster() {
+    using enum BlendFactor;
+    using enum BlendOperation;
+    const auto destination_alpha_mask = resolve_raster(reduce(0x1e0, 0x61610607).back(), 32, 16,
+                                                       WindowOffset::unknown, FramePolicy::generic);
+    const auto modulation = resolve_raster(reduce(0x1e0, 0x61010008).back(), 32, 16,
+                                           WindowOffset::unknown, FramePolicy::generic);
+    require(destination_alpha_mask.blend_equations &&
+            destination_alpha_mask.blend_equations->enabled &&
+            destination_alpha_mask.blend_equations->color ==
+                BlendEquation{one_minus_destination_alpha, destination_alpha, add} &&
+            destination_alpha_mask.blend_equations->alpha == BlendEquation{one, one, maximum},
+            "wrong separate-alpha blend for destination-alpha masking");
+    require(modulation.blend_equations && modulation.blend_equations->enabled &&
+            modulation.blend_equations->color == BlendEquation{destination_color, zero, add} &&
+            modulation.blend_equations->alpha == BlendEquation{one, one, add},
+            "wrong separate-alpha blend for destination-color modulation");
+    const auto coupled = decode_blend_equations(0x40000504, 0);
+    require(coupled.color == BlendEquation{source_alpha, one_minus_source_alpha, add} &&
+            coupled.alpha == coupled.color, "alpha did not inherit the color blend equation");
+    require(!decode_blend_equations(0x2000001f, 0).enabled, "disabled blend decoded ignored factors");
+    rejects(reduce(0x1e0, 0x61610607).back(), "unsupported_blend");
+
+    validate_primitive_list(PrimitiveTopology::triangle_list, 120, 984, 23, FramePolicy::generic);
+    validate_primitive_list(PrimitiveTopology::triangle_list, 6, 2688, 24, FramePolicy::generic);
+    const auto invalid_draw = [](Word count, Word first, FramePolicy policy) {
+        try {
+            validate_primitive_list(PrimitiveTopology::triangle_list, count, first, 25, policy);
+        } catch (const Error& error) {
+            require(error.reason == std::string_view("unsupported_draw") && error.offset == 25,
+                    "incorrect draw-range diagnostic");
+            return;
+        }
+        throw std::runtime_error("unsupported draw range accepted");
+    };
+    invalid_draw(120, 984, FramePolicy::profiled);
+    invalid_draw(121, 984, FramePolicy::generic);
+    invalid_draw(6, UINT32_MAX - 5, FramePolicy::generic);
+    for (const Word control : {0x4000000du, 0x400000a0u, 0xc0000101u}) {
+        try {
+            (void)decode_blend_equations(control, 26);
+        } catch (const Error& error) {
+            require(error.reason == std::string_view("unsupported_blend") && error.offset == 26,
+                    "incorrect blend diagnostic");
+            continue;
+        }
+        throw std::runtime_error("unsupported generic blend accepted");
+    }
+}
+
 int main() try {
+    generic_compiled_raster();
     topology_changes();
     const auto full = resolve_raster(observed(0), 320, 180);
     require(full.scissor_width == 320 && full.scissor_height == 180, "incorrect window scissor");
