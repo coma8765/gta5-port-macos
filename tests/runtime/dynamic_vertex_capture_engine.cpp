@@ -1,8 +1,10 @@
 #include "runtime/agc_draw_inputs.hpp"
 #include "runtime/agc_dynamic_capture.hpp"
+#include "runtime/agc_first_draw_inputs.hpp"
 #include "gpu/primitive_views.hpp"
 #include "../gpu/alpha_fixture.hpp"
 #include "../gpu/batch_shaders.hpp"
+#include "../gpu/streamed_viewports.hpp"
 
 #include <array>
 #include <bit>
@@ -27,6 +29,8 @@ constexpr uint64_t vertex_code = 0x400000;
 constexpr uint64_t pixel_header = 0x500000;
 constexpr uint64_t pixel_code = 0x600000;
 constexpr uint64_t shader_slot = 0x700000;
+constexpr uint64_t fill_header = 0x800000;
+constexpr uint64_t fill_code = 0x900000;
 
 void require(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
@@ -51,9 +55,10 @@ struct Fixture {
     uint64_t base{};
     uint64_t input_base{};
     uint64_t descriptor{}, vertex_data{}, selectors{}, viewport{}, dimensions{};
+    uint64_t sample{}, target{}, parameters{}, phase{};
     std::vector<uint32_t> pre;
 
-    Fixture() {
+    explicit Fixture(bool modulated = false, bool visible_scalars = true) {
         engine.map(dcb, page, 6);
         engine.map(stack, page, 6);
         put(engine, stack + 0x100, uint64_t{});
@@ -79,15 +84,38 @@ struct Fixture {
                          std::bit_cast<uint64_t>(input_physical), page, stack + 0x400,
                          [&](uint64_t address, auto data) { engine.map(address, data.size(), 6); });
         input_base = services::DirectMemory::base + command_bytes;
+        put(engine, stack + 0x500, uint64_t{});
+        put(engine, stack + 0x508, uint64_t{});
+        put(engine, stack + 0x600, std::array<uint8_t, 32>{'o','u','t','p','u','t'});
+        constexpr uint64_t output_bytes = 2 * 512 * 1024;
+        direct.allocate(engine.memory(), output_bytes, page, 12, stack + 0x500);
+        std::array<uint8_t, 8> output_physical{};
+        require(engine.memory().read(stack + 0x500, output_physical) == cpu::CopyResult::ok,
+                "output allocation output unreadable");
+        direct.map_named(engine.memory(), stack + 0x508, output_bytes, 0x32, 0,
+                         std::bit_cast<uint64_t>(output_physical), page, stack + 0x600,
+                         [&](uint64_t address, auto data) { engine.map(address, data.size(), 6); });
+        const auto output_base = input_base + input_bytes;
+        engine.protect_data(output_base, output_bytes, 6);
         descriptor = base + 0x10000;
         vertex_data = input_base + 0x1000;
         selectors = input_base + 0x2000;
         viewport = input_base + 0x2100;
         dimensions = input_base + 0x2200;
-        engine.protect_data(input_base, input_bytes, 6);
+        sample = output_base;
+        target = output_base + 0x80000;
+        parameters = input_base + 0x5000;
+        phase = input_base + 0x5010;
+        engine.protect_data(input_base, visible_scalars ? input_bytes : page, 6);
         for (auto address : {vertex_header, vertex_code, pixel_header, pixel_code}) {
             engine.map(address, page, 6);
             engine.protect_data(address, page, 6);
+        }
+        if (modulated) {
+            for (auto address : {fill_header, fill_code}) {
+                engine.map(address, page, 6);
+                engine.protect_data(address, page, 6);
+            }
         }
         engine.map(shader_slot, page, 6);
 
@@ -96,8 +124,12 @@ struct Fixture {
                             800);
         } catch (const std::exception& error) { throw std::runtime_error(std::string("vertex registration failed: ") + error.what()); }
         try {
-            register_shader(pixel_header, pixel_code, 8, 1, 368, batch_shaders::alpha_composite,
-                            400);
+            if (modulated)
+                register_shader(pixel_header, pixel_code, 8, 1, 368, batch_shaders::modulation, 400);
+            else
+                register_shader(pixel_header, pixel_code, 8, 1, 368, batch_shaders::alpha_composite, 400);
+        if (modulated)
+            register_shader(fill_header, fill_code, 0x20c, 0, 304, batch_shaders::fill, 240);
         } catch (const std::exception& error) { throw std::runtime_error(std::string("pixel registration failed: ") + error.what()); }
 
         const std::array<gpu::Word, 8> vdesc{
@@ -109,6 +141,11 @@ struct Fixture {
         put(engine, viewport, std::array<gpu::Word, 2>{gpu::Word(std::bit_cast<uint32_t>(1920.0f)),
                                                        gpu::Word(std::bit_cast<uint32_t>(1080.0f))});
         put(engine, dimensions, std::array<gpu::Word, 2>{1920, 1080});
+        if (modulated) {
+            put(engine, parameters, std::array<gpu::Word, 2>{gpu::Word(std::bit_cast<uint32_t>(0.125f)),
+                                                               gpu::Word(std::bit_cast<uint32_t>(1.0f))});
+            put(engine, phase, std::array<gpu::Word, 1>{gpu::Word(std::bit_cast<uint32_t>(0.0f))});
+        }
         std::array<uint8_t, 32 * 8> vertices{};
         for (size_t i = 0; i < vertices.size(); ++i) vertices[i] = uint8_t(i);
         put_bytes(engine, vertex_data, vertices);
@@ -117,18 +154,39 @@ struct Fixture {
         const gpu::Word primitive_hi = gpu::Word(vertex_code >> 40);
         const gpu::Word pixel_lo = gpu::Word(pixel_code >> 8);
         const gpu::Word pixel_hi = gpu::Word(pixel_code >> 40);
-        put(engine, cx_table, std::array<gpu::Word, 8>{0x191, 1, 0x1b6, 1, 0x094, 0x80000000, 0x080, 0});
+        if (modulated)
+            put(engine, cx_table, std::array<gpu::Word, 50>{
+                0x318, gpu::Word(target >> 8), 0x390, gpu::Word(target >> 40),
+                0x3b0, (319u << 14) | 179u, 0x31b, 0, 0x31c, 0x8028,
+                0x31d, 0, 0x31e, 0x48, 0x3b8, 0x4dc6c000, 0x080, 0,
+                0x10f, gpu::Word(std::bit_cast<uint32_t>(160.0f)),
+                0x110, gpu::Word(std::bit_cast<uint32_t>(160.0f)),
+                0x111, gpu::Word(std::bit_cast<uint32_t>(-90.0f)),
+                0x112, gpu::Word(std::bit_cast<uint32_t>(90.0f)),
+                0x113, gpu::Word(std::bit_cast<uint32_t>(1.0f)), 0x114, 0,
+                0x094, 0, 0x095, (180u << 16) | 320u,
+                0x08e, 15, 0x08f, 15, 0x1e0, 0x21010101,
+                0x191, 1, 0x192, 1, 0x1b6, 1, 0x094, 0x80000000,
+                0x080, 0});
+        else
+            put(engine, cx_table, std::array<gpu::Word, 8>{0x191, 1, 0x1b6, 1,
+                                                           0x094, 0x80000000, 0x080, 0});
         put(engine, sh_table, std::array<gpu::Word, 8>{
             0xc8, primitive_lo, 0xc9, primitive_hi,
             8, pixel_lo, 9, pixel_hi});
-        put(engine, uc_table, std::array<gpu::Word, 2>{0x24a, 2});
+        if (modulated)
+            put(engine, uc_table, std::array<gpu::Word, 4>{0x242, 4, 0x24a, 0});
+        else
+            put(engine, uc_table, std::array<gpu::Word, 2>{0x24a, 2});
 
         pre = {
             0xc0001200, 0,
             0xc004105c, 1, 0, 1, 0, 0,
-            0xc0039f00, gpu::Word(cx_table), gpu::Word(cx_table >> 32), 0x80000000, 4,
+            0xc0039f00, gpu::Word(cx_table), gpu::Word(cx_table >> 32), 0x80000000,
+            modulated ? 25u : 4u,
             0xc0036300, gpu::Word(sh_table), gpu::Word(sh_table >> 32), 0x80000000, 4,
-            0xc0036400, gpu::Word(uc_table), gpu::Word(uc_table >> 32), 0x80000000, 1,
+            0xc0036400, gpu::Word(uc_table), gpu::Word(uc_table >> 32), 0x80000000,
+            modulated ? 2u : 1u,
             0xc0027600, 0x08, pixel_lo, pixel_hi,
             0xc0027600, 0xc8, primitive_lo, primitive_hi,
             0xc0027600, 0x94, gpu::Word(descriptor), gpu::Word(descriptor >> 32),
@@ -137,6 +195,35 @@ struct Fixture {
             gpu::Word(viewport), gpu::Word(viewport >> 32) | 0x00100000, 1, 0x0004dfac,
             gpu::Word(dimensions), gpu::Word(dimensions >> 32) | 0x00100000, 1, 0x0004dfac,
         };
+        if (modulated) {
+            const gpu::Word sample_lo = gpu::Word(sample >> 8);
+            const gpu::Word sample_hi = gpu::Word(sample >> 40);
+            const gpu::Word fill_lo = gpu::Word(fill_code >> 8);
+            const gpu::Word fill_hi = gpu::Word(fill_code >> 40);
+            pre.insert(pre.end(), {
+                0xc0037600, 0x207, 64, 1, 1,
+                0xc0027600, 0x20c, fill_lo, fill_hi,
+                0xc0027600, 0x212, 0x402c0041, 0x90,
+                0xc0087600, 0x240, gpu::Word(target), gpu::Word(target >> 32) | 0x00100000,
+                24576, 0x0004bfac, 0xff102030, 0xff102030, 0xff102030, 0xff102030,
+                0xc0031500, 24576, 1, 1, 0x61});
+            pre.insert(pre.end(), {
+                0xc0037600, 0x207, 64, 1, 1,
+                0xc0027600, 0x20c, fill_lo, fill_hi,
+                0xc0027600, 0x212, 0x402c0041, 0x90,
+                0xc0087600, 0x240, gpu::Word(sample), gpu::Word(sample >> 32) | 0x00100000,
+                24576, 0x0004bfac, 0xff203040, 0xff203040, 0xff203040, 0xff203040,
+                0xc0031500, 24576, 1, 1, 0x61,
+                0xc0087600, 0x0c, sample_lo, sample_hi | 0xc3800000,
+                (179u << 14) | (319u >> 2), 0x91b00fac, 0, 0x700000, 0, 0,
+                0xc0047600, 0x14, 0x92, 0xfff000, 0x05000000, 0,
+                0xc0047600, 0x18, gpu::Word((phase - 0x570)), gpu::Word((phase - 0x570) >> 32) | 0x00100000, 91, 0x0004dfac,
+                0xc0047600, 0x1c, gpu::Word(parameters), gpu::Word(parameters >> 32) | 0x00100000, 1, 0x0004dfac});
+            gpu::SubmissionCapture acquire_capture;
+            acquire_capture.commands = {base, pre};
+            streamed_viewports::acquire(acquire_capture);
+            pre = std::move(acquire_capture.commands.words);
+        }
         put(engine, dcb, std::array<uint64_t, 7>{base, base + command_bytes, base + 8 * 4,
                                                  base + 0x10000, 0, 0, 0});
         put_bytes(engine, base, {reinterpret_cast<const uint8_t*>(pre.data()), 8 * sizeof(gpu::Word)});
@@ -146,11 +233,13 @@ struct Fixture {
                    (pre.size() - 8) * sizeof(gpu::Word)});
         put(engine, dcb + 16, base + pre.size() * sizeof(gpu::Word));
         const auto packet = [&](size_t word) { return base + word * sizeof(gpu::Word); };
-        try { state.adopt(indirect::cx, packet(8), dcb, cx_table, 4, 4); }
+            try { state.adopt(indirect::cx, packet(8), dcb, cx_table,
+                              modulated ? 25u : 4u, modulated ? 25u : 4u); }
         catch (const std::exception& error) { throw std::runtime_error(std::string("cx adopt: ") + error.what()); }
         try { state.adopt(indirect::sh, packet(13), dcb, sh_table, 4, 4); }
         catch (const std::exception& error) { throw std::runtime_error(std::string("sh adopt: ") + error.what()); }
-        try { state.adopt(indirect::uc, packet(18), dcb, uc_table, 1, 1); }
+            try { state.adopt(indirect::uc, packet(18), dcb, uc_table,
+                              modulated ? 2u : 1u, modulated ? 2u : 1u); }
         catch (const std::exception& error) { throw std::runtime_error(std::string("uc adopt: ") + error.what()); }
         const auto draw_cursor = base + pre.size() * sizeof(gpu::Word);
         try {
@@ -672,6 +761,152 @@ void test_failed_producer_capture_is_transactional() {
     require(same_authority(authority, sentinel),
             "reset failure changed authority");
 }
+
+void test_first_draw_scalar_failure_preserves_geometry_capture() {
+    Fixture f;
+    DynamicVertexAuthority authority{};
+    require(capture_dynamic_submission(f.engine, f.direct, f.shaders, f.capture, f.state, &authority),
+            "dynamic authority capture failed");
+    const auto geometry = capture_agc_geometry_inputs(f.engine, f.direct, f.capture,
+                                                      authority.top, authority);
+    require(!geometry.primitive_failure, "valid geometry reported arithmetic failure");
+    const auto before = geometry.capture;
+    const auto result = capture_agc_first_draw_inputs(
+        f.engine, f.direct, geometry.capture, authority.top, f.state, authority);
+    require(result.failure.has_value(), "unprovable scalar inputs were accepted");
+    require(result.capture == before, "scalar failure changed the geometry capture");
+}
+
+void test_first_draw_scalar_positive() {
+    std::unique_ptr<Fixture> holder;
+    try {
+        holder = std::make_unique<Fixture>(true);
+    } catch (const gpu::Error& error) {
+        throw std::runtime_error(std::string("modulated fixture: ") + error.reason);
+    } catch (const std::exception& error) {
+        throw std::runtime_error(std::string("modulated fixture: ") + error.what());
+    }
+    auto& f = *holder;
+    DynamicVertexAuthority authority{};
+    try {
+        require(capture_dynamic_submission(f.engine, f.direct, f.shaders, f.capture, f.state, &authority),
+                "modulated dynamic authority capture failed");
+    } catch (const gpu::Error& error) {
+        throw std::runtime_error(std::string("modulated authority: ") + error.reason);
+    }
+    GeometryCaptureResult geometry;
+    try {
+        geometry = capture_agc_geometry_inputs(f.engine, f.direct, f.capture,
+                                               authority.top, authority);
+    } catch (const gpu::Error& error) {
+        throw std::runtime_error(std::string("modulated geometry: ") + error.reason);
+    }
+    require(!geometry.primitive_failure, "modulated geometry reported arithmetic failure");
+    const auto result = capture_agc_first_draw_inputs(
+        f.engine, f.direct, geometry.capture, authority.top, f.state, authority);
+    require(!result.failure, result.failure ? result.failure->reason : "unexpected scalar failure");
+    require(std::ranges::count_if(result.capture.resources, [&](const auto& resource) {
+        return resource.address == f.parameters || resource.address == f.phase;
+    }) == 2, "scalar resources were not staged");
+    const auto plan = gpu::first_draw_inputs(result.capture);
+    require(plan.surface_history_valid && plan.all_dependencies_captured && plan.dimensions_valid,
+            "surface provenance or scalar completeness was not retained");
+    std::array<uint8_t, 8> live_parameters{};
+    std::array<uint8_t, 4> live_phase{};
+    require(f.engine.memory().read(f.parameters, live_parameters) == cpu::CopyResult::ok &&
+                f.engine.memory().read(f.phase, live_phase) == cpu::CopyResult::ok,
+            "scalar live readback failed");
+    const auto parameter_snapshot = std::ranges::find(result.capture.resources, f.parameters,
+                                                       &gpu::Resource::address);
+    const auto phase_snapshot = std::ranges::find(result.capture.resources, f.phase,
+                                                   &gpu::Resource::address);
+    require(parameter_snapshot != result.capture.resources.end() && phase_snapshot != result.capture.resources.end() &&
+                std::ranges::equal(parameter_snapshot->bytes, live_parameters) &&
+                std::ranges::equal(phase_snapshot->bytes, live_phase),
+            "scalar snapshot bytes did not match live memory");
+}
+
+void test_first_draw_scalar_zero_dimensions_and_transactional_guards() {
+    Fixture f(true);
+    put(f.engine, f.dimensions, std::array<gpu::Word, 2>{0, 1080});
+    DynamicVertexAuthority authority{};
+    require(capture_dynamic_submission(f.engine, f.direct, f.shaders, f.capture, f.state, &authority),
+            "zero-dimension authority capture failed");
+    const auto geometry = capture_agc_geometry_inputs(f.engine, f.direct, f.capture,
+                                                      authority.top, authority);
+    require(geometry.primitive_failure &&
+                std::string_view(geometry.primitive_failure->reason) == "invalid_primitive_dimensions",
+            "zero dimensions were not retained as typed geometry failure");
+    const auto result = capture_agc_first_draw_inputs(
+        f.engine, f.direct, geometry.capture, authority.top, f.state, authority);
+    require(!result.failure, "zero dimensions blocked scalar capture");
+    const auto plan = gpu::first_draw_inputs(result.capture);
+    require(plan.surface_history_valid && plan.all_dependencies_captured && !plan.dimensions_valid &&
+                std::ranges::all_of(plan.dependencies, [](const auto& dependency) {
+                    using enum gpu::FirstDrawDependencyKind;
+                    if (dependency.kind != fragment_parameters && dependency.kind != fragment_phase &&
+                        dependency.kind != fragment_color && dependency.kind != fragment_filter_step)
+                        return true; // target/sampled/geometry remain intentionally un-staged
+                    return dependency.captured;
+                }), "zero-dimension scalar plan was incomplete");
+
+    auto stale = result.capture;
+    put(f.engine, f.parameters, std::array<gpu::Word, 2>{0xdeadbeefu, 0xcafebabeu});
+    const auto stale_result = capture_agc_first_draw_inputs(
+        f.engine, f.direct, stale, authority.top, f.state, authority);
+    require(stale_result.failure &&
+                std::string_view(stale_result.failure->reason) == "stale_draw_input" &&
+                stale_result.capture == stale, "stale scalar snapshot was not transactional");
+
+    put(f.engine, f.parameters, std::array<gpu::Word, 2>{gpu::Word(std::bit_cast<uint32_t>(0.125f)),
+                                                          gpu::Word(std::bit_cast<uint32_t>(1.0f))});
+    f.state.reset();
+    const auto reset_result = capture_agc_first_draw_inputs(
+        f.engine, f.direct, stale, authority.top, f.state, authority);
+    require(reset_result.failure &&
+                std::string_view(reset_result.failure->reason) == "unverified_dcb" &&
+                reset_result.capture == stale, "reset invalidation was not transactional");
+}
+
+void test_first_draw_scalar_existing_ownership_guard() {
+    Fixture f(true, false);
+    DynamicVertexAuthority authority{};
+    require(capture_dynamic_submission(f.engine, f.direct, f.shaders, f.capture, f.state, &authority),
+            "ownership authority capture failed");
+    const auto geometry = capture_agc_geometry_inputs(f.engine, f.direct, f.capture,
+                                                      authority.top, authority);
+    const auto before = geometry.capture;
+    std::array<uint8_t, 8> parameter_bytes{};
+    require(f.engine.memory().read(f.parameters, parameter_bytes) == cpu::CopyResult::ok &&
+                !f.engine.gpu_readable(f.parameters, parameter_bytes.size()),
+            "scalar page remained GPU-visible");
+    auto candidate = before;
+    candidate.resources.push_back({f.parameters,
+                                   std::vector<uint8_t>(parameter_bytes.begin(), parameter_bytes.end())});
+    const auto result = capture_agc_first_draw_inputs(
+        f.engine, f.direct, candidate, authority.top, f.state, authority);
+    require(result.failure && std::string_view(result.failure->reason) == "unowned_draw_input" &&
+                result.failure->address == f.parameters && result.failure->bytes == 8 &&
+                result.capture == candidate, "unowned existing scalar was accepted or mutated");
+}
+
+void test_first_draw_scalar_resource_budget_guard() {
+    Fixture f(true);
+    DynamicVertexAuthority authority{};
+    require(capture_dynamic_submission(f.engine, f.direct, f.shaders, f.capture, f.state, &authority),
+            "budget authority capture failed");
+    const auto geometry = capture_agc_geometry_inputs(f.engine, f.direct, f.capture,
+                                                      authority.top, authority);
+    auto candidate = geometry.capture;
+    const auto filler_base = services::DirectMemory::base + 0x1f0000;
+    for (std::size_t i = candidate.resources.size(); i < gpu::max_submission_resources; ++i)
+        candidate.resources.push_back({filler_base + i * 16, std::vector<uint8_t>{0}});
+    const auto result = capture_agc_first_draw_inputs(
+        f.engine, f.direct, candidate, authority.top, f.state, authority);
+    require(result.failure && std::string_view(result.failure->reason) == "first_draw_scalar_budget" &&
+                result.capture == candidate, "scalar resource cap was not transactional");
+}
+
 }
 
 int main() {
@@ -684,6 +919,11 @@ int main() {
         fill_output_validation();
         test_fill_output_aliases_discovered_vertex_range();
         test_failed_producer_capture_is_transactional();
+        test_first_draw_scalar_failure_preserves_geometry_capture();
+        test_first_draw_scalar_positive();
+        test_first_draw_scalar_zero_dimensions_and_transactional_guards();
+        test_first_draw_scalar_existing_ownership_guard();
+        test_first_draw_scalar_resource_budget_guard();
     } catch (const gpu::Error& error) {
         std::fprintf(stderr, "dynamic vertex gpu error: %s offset=%zu address=0x%llx bytes=%zu stage=%s\n",
                      error.reason, error.offset, static_cast<unsigned long long>(error.address),

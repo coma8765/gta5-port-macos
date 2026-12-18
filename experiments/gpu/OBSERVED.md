@@ -155,6 +155,16 @@ Expect 230,400 bytes on stdout. The stderr summary includes
 a single pass. The [native executor](CONTINUOUS.md) delivers a Metal
 texture without CPU readback. Its verification consumer can explicitly read pixels.
 
+The opt-in first-draw control uses one immutable capture and stops after the
+earliest draw. Run `gpu_observed_metal --submission FILE --first-draw --verify`
+to require complete scalar/vertex/target provenance, prior-fill versions and
+valid renderer arithmetic. It performs two synchronous offscreen passes with
+Metal's boolean visibility result and reports `first_draw_only=true`,
+`coverage=true|false`, target/sample writer versions and packet offsets, and
+`presented=false`. It never fabricates zero dimensions or images; raw owned
+snapshots may still be retained by a diagnostic capture, but an arithmetic
+failure is reported as `invalid_primitive_dimensions` before rendering.
+
 On rejection, inspect `reason`, `stage` and the available shader or packet
 word offset. `draw_index_zero_based=1` identifies draw 2. A dispatch with
 `prior_draws=3` follows three draws. `range_bytes` gives the affected

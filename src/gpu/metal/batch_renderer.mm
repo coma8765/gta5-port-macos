@@ -287,7 +287,8 @@ struct BatchRenderer::Resources {
     std::atomic<uint64_t> completed{};
 
     int encode(std::span<const BatchImage> images, std::span<const BatchDraw> draws,
-               Address final_target, const FillBatch* batch, id<MTLCommandBuffer> __strong& commands) {
+               Address final_target, const FillBatch* batch, id<MTLCommandBuffer> __strong& commands,
+               id<MTLBuffer> visibility = nil) {
         if (leased) return fail("batch_busy");
         const Plan plan(images, draws, final_target, batch);
         if (int rc = prepare(plan, draws)) return rc;
@@ -317,7 +318,7 @@ struct BatchRenderer::Resources {
                 buffer = slot;
                 std::memcpy(buffer.contents, vertices.data(), vertices.size());
             }
-            if (int rc = draw(commands, plan.keys[i], draws[i], buffer)) return rc;
+            if (int rc = draw(commands, plan.keys[i], draws[i], buffer, visibility)) return rc;
         }
         return 0;
     }
@@ -496,7 +497,8 @@ struct BatchRenderer::Resources {
         return 0;
     }
 
-    int draw(id<MTLCommandBuffer> commands, const Key& key, const BatchDraw& d, id<MTLBuffer> buffer) {
+    int draw(id<MTLCommandBuffer> commands, const Key& key, const BatchDraw& d, id<MTLBuffer> buffer,
+             id<MTLBuffer> visibility) {
         // A new pass per draw with tracked textures allows each stored
         // target to be sampled or loaded by subsequent passes on the GPU.
         auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -504,8 +506,10 @@ struct BatchRenderer::Resources {
         color.texture = textures.at(d.target);
         color.loadAction = MTLLoadActionLoad;
         color.storeAction = MTLStoreActionStore;
+        if (visibility) pass.visibilityResultBuffer = visibility;
         auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
         if (!encoder) return fail("batch_encoder");
+        if (visibility) [encoder setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:0];
         const auto& r = d.raster;
         [encoder setRenderPipelineState:shaders.at(key).pipelines[attachment_index(d)]];
         [encoder setViewport:MTLViewport{r.x,r.y,r.width,r.height,0,1}];
@@ -584,6 +588,38 @@ int BatchRenderer::run(std::span<const BatchImage> images, std::span<const Batch
         [target getBytes:result.data() bytesPerRow:target.width*4
               fromRegion:MTLRegionMake2D(0,0,target.width,target.height) mipmapLevel:0];
         out.swap(result);
+        r.completion_us = duration_cast<microseconds>(done-start).count();
+        return 0;
+    }
+}
+
+int BatchRenderer::run_visibility(std::span<const BatchImage> images,
+                                  std::span<const BatchDraw> draws,
+                                  Address final_target, std::vector<uint8_t>& out,
+                                  bool& visible, const FillBatch* fills) {
+    using namespace std::chrono;
+    @autoreleasepool {
+        const auto start = steady_clock::now();
+        auto& r = *resources;
+        if (draws.size() != 1) return fail("batch_visibility_shape");
+        if (!r.device) r.device = MTLCreateSystemDefaultDevice();
+        if (!r.device) return 77;
+        id<MTLBuffer> visibility = [r.device newBufferWithLength:sizeof(uint64_t)
+                                                           options:MTLResourceStorageModeShared];
+        if (!visibility) return fail("batch_visibility_buffer");
+        *static_cast<uint64_t*>(visibility.contents) = 0;
+        id<MTLCommandBuffer> commands = nil;
+        if (int rc = r.encode(images, draws, final_target, fills, commands, visibility)) return rc;
+        [commands commit];
+        [commands waitUntilCompleted];
+        const auto done = steady_clock::now();
+        if (commands.status != MTLCommandBufferStatusCompleted) return fail("batch_execution ", commands.error);
+        auto target = r.textures.at(final_target);
+        std::vector<uint8_t> result(target.width * target.height * 4);
+        [target getBytes:result.data() bytesPerRow:target.width*4
+              fromRegion:MTLRegionMake2D(0,0,target.width,target.height) mipmapLevel:0];
+        out.swap(result);
+        visible = *static_cast<const uint64_t*>(visibility.contents) != 0;
         r.completion_us = duration_cast<microseconds>(done-start).count();
         return 0;
     }
