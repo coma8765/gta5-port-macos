@@ -416,7 +416,8 @@ int replay_compiled_draw(const CompiledDraw& compiled, const SubmissionCapture& 
             if (dep == inputs.dependencies.end() || !dep->produced_by_fill || !dep->producer_offset ||
                 !dep->surface_version)
                 throw reject("compiled_draw_surface_not_initialized");
-            return *dep->producer_offset;
+            return SurfaceState{surface.address, *dep->surface_version, SurfaceWriter::clear,
+                                *dep->producer_offset};
         };
         const auto target_fill = initialized(target, FirstDrawDependencyKind::target);
         const auto sampled_fill = initialized(sampled, FirstDrawDependencyKind::sampled_image);
@@ -457,8 +458,8 @@ int replay_compiled_draw(const CompiledDraw& compiled, const SubmissionCapture& 
             }
             throw reject("compiled_draw_surface_producer_mismatch");
         };
-        initialize(target, target_fill, target_texture);
-        initialize(sampled, sampled_fill, sampled_texture);
+        initialize(target, target_fill.offset, target_texture);
+        initialize(sampled, sampled_fill.offset, sampled_texture);
         [blit endEncoding];
 
         auto sd = [MTLSamplerDescriptor new];
@@ -501,7 +502,10 @@ int replay_compiled_draw(const CompiledDraw& compiled, const SubmissionCapture& 
         if (!std::cout.flush()) throw reject("compiled_metal_output_failed");
         const bool covered = *static_cast<const uint64_t*>(visibility.contents) != 0;
         std::cerr << "completed=true coverage=" << (covered ? "true" : "false")
-                  << " bytes=" << rgba.size() << " presented=false\n";
+                  << " bytes=" << rgba.size() << " target_before_version=" << target_fill.version
+                  << " target_before_offset=" << target_fill.offset
+                  << " sampled0_version=" << sampled_fill.version << " sampled0_offset=" << sampled_fill.offset
+                  << " presented=false\n";
         return 0;
     }
 }
