@@ -83,7 +83,7 @@ diagnostic run of the first `N` compiled draws. It reports GPU completion
 and the last executed packet, and never emits pixels, even when `N` equals
 the frame draw count. The full-frame command still requires all draws and
 the selected flip writer. The compiled encoder currently supports zero,
-one, or two reflected Fragment storage buffers and up to three sampled
+one, or two reflected Fragment storage buffers and up to six sampled
 images sharing the supported sampler. An explicitly unbound image uses
 a zero texture.
 
@@ -101,3 +101,11 @@ descriptors using `GuestTextureResource.cpp` and supplies the transparent
 black 2D texture semantics from `PlaceholderImages.cpp`. It rejects null
 image operations that require size, comparison, fetch, gather, or other
 image behavior outside ordinary color sampling.
+
+
+A draw with an unbounded reflected storage read requires a capture-specific
+`--storage-proof proof.json`. Replay verifies the capture, manifest, draw,
+module, reflection, and descriptor identities, then rechecks the SPIR-V
+bounds guards. The verified extent must equal the Metal buffer length and
+its shader-visible size-table entry. Run `--validate-storage-proof` with the
+same manifest and registration to check the proof without submitting draws.

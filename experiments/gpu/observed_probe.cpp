@@ -141,14 +141,22 @@ static int compiled_replay(const SubmissionCapture& capture, std::span<const uin
 
 int main(int argc, char** argv) try {
     const char* metal_pack_path = nullptr;
-    if (argc >= 3 && std::string_view(argv[argc - 2]) == "--metal-pack") {
-        metal_pack_path = argv[argc - 1];
+    const char* storage_proof_path = nullptr;
+    while (argc >= 3) {
+        const std::string_view option = argv[argc - 2];
+        const char** path = nullptr;
+        if (option == "--metal-pack") path = &metal_pack_path;
+        if (option == "--storage-proof") path = &storage_proof_path;
+        if (!path) break;
+        if (*path) throw Error{"duplicate_ordered_artifact_option", 0, 0, 0, "arguments"};
+        *path = argv[argc - 1];
         argc -= 2;
     }
+    const bool storage_only = argc == 7 && std::string_view(argv[3]) == "--validate-storage-proof";
     const bool prefix_mode = argc == 8 && std::string_view(argv[3]) == "--ordered-prefix";
     const bool ordered_plan = argc == 7 && std::string_view(argv[3]) == "--ordered-plan";
     if ((argc == 7 || prefix_mode) && std::string_view(argv[1]) == "--submission" &&
-        (prefix_mode || ordered_plan || std::string_view(argv[3]) == "--ordered-frame") &&
+        (prefix_mode || ordered_plan || storage_only || std::string_view(argv[3]) == "--ordered-frame") &&
         std::string_view(argv[5]) == "--registration") {
         const auto bytes = read_capture(argv[2]);
         const auto capture = decode_submission(bytes);
@@ -160,7 +168,8 @@ int main(int argc, char** argv) try {
                 if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || !prefix || prefix > 128)
                     throw Error{"invalid_ordered_prefix_count", 0, 0, 0, "arguments"};
             }
-            return replay_ordered_frame(capture, bytes, argv[4], argv[6], ordered_plan, prefix, metal_pack_path);
+            return replay_ordered_frame(capture, bytes, argv[4], argv[6], ordered_plan, prefix, metal_pack_path,
+                                        storage_proof_path, storage_only);
         } catch (const Error& e) {
             std::cerr << "reason=" << e.reason;
             identity(capture);
@@ -173,7 +182,7 @@ int main(int argc, char** argv) try {
             return 1;
         }
     }
-    if (metal_pack_path) throw Error{"invalid_ordered_metal_pack_arguments", 0, 0, 0, "arguments"};
+    if (metal_pack_path || storage_proof_path) throw Error{"invalid_ordered_metal_pack_arguments", 0, 0, 0, "arguments"};
     const bool pixels = argc == 12 && std::string_view(argv[9]) == "--metal-readback";
     if ((argc == 9 || (argc == 12 && (pixels || std::string_view(argv[9]) == "--metal-pipeline"))) && std::string_view(argv[1]) == "--submission" &&
         std::string_view(argv[3]) == "--first-draw" && std::string_view(argv[4]) == "--compiled-draw") {
