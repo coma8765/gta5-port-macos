@@ -898,8 +898,10 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     }
     [commands commit];
     [commands waitUntilCompleted];
-    if (commands.status != MTLCommandBufferStatusCompleted)
-        throw reject("compiled_ordered_execution_failed", plan.flip_writer.offset);
+    if (commands.status != MTLCommandBufferStatusCompleted) {
+        const auto offset = plan.complete ? plan.flip_writer.offset : plan.draws.back().packet.offset;
+        throw reject("compiled_ordered_execution_failed", offset);
+    }
     if (!plan.complete) return 0;
     const auto& output = plan.flip_target;
     rgba.resize(size_t(output.width) * output.height * 4);
