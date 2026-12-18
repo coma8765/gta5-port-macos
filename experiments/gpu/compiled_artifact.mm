@@ -135,7 +135,8 @@ struct StageInput {
 };
 
 StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv,
-                 const char* json, NSString* reflection_hash = nil) {
+                 const char* json, NSString* reflection_hash = nil,
+                 std::optional<Word> guarded_storage_element = std::nullopt) {
     const auto metadata = read(json);
     if (reflection_hash && ![digest(metadata) isEqual:reflection_hash])
         fail("compiled_storage_proof_reflection_mismatch");
@@ -214,6 +215,12 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
     if (module.push_offset > 65536 - module.push_constants.size() ||
         (module.push_offset | module.push_constants.size()) % 4)
         fail("invalid_compiled_stage_metadata");
+    if (guarded_storage_element) {
+        const size_t push_index = size_t(module.memory_offset_dword) * sizeof(Word) + *guarded_storage_element;
+        if (module.runtime_abi != 14 || module.push_offset || !fields[@"memory_offset_dword"] ||
+            push_index >= module.push_constants.size() || module.push_constants[push_index] != 0)
+            fail("compiled_storage_proof_push_offset_mismatch");
+    }
     return input;
 }
 struct StageResources {
@@ -591,7 +598,8 @@ static CompiledDraw read_compiled_draw_with_proof(std::span<const uint8_t> captu
         const auto hash = digest(capture);
         auto vertex = stage(hash, CompiledStage::vertex, paths[0], paths[1]);
         auto fragment = stage(hash, CompiledStage::fragment, paths[2], paths[3],
-                              proof ? proof->fragment_reflection_hash : nil);
+                              proof ? proof->fragment_reflection_hash : nil,
+                              proof ? std::optional{proof->array_element} : std::nullopt);
         if (proof && ![digest(fragment.module.spirv) isEqual:proof->fragment_spirv_hash])
             fail("compiled_storage_proof_identity_mismatch");
         if (vertex.queue != fragment.queue || vertex.sequence != fragment.sequence ||
@@ -939,7 +947,8 @@ void validate_pack_stage(const CompiledModule& module, NSDictionary* stage) {
 
 std::vector<uint8_t> load_pack_library(const std::filesystem::path& root, NSDictionary* pack,
                                       NSDictionary* packed_row, NSDictionary* export_row,
-                                      const std::filesystem::path& export_root, const CompiledDraw& draw) {
+                                      const std::filesystem::path& export_root, const CompiledDraw& draw,
+                                      const StorageProof* proof) {
     if (word(packed_row[@"ordinal"]) != word(export_row[@"ordinal"]) ||
         word(packed_row[@"packet_word_offset"]) != draw.packet_word_offset ||
         word(packed_row[@"first_vertex"]) != draw.first_vertex || word(packed_row[@"vertex_count"]) != draw.vertex_count ||
@@ -970,6 +979,14 @@ std::vector<uint8_t> load_pack_library(const std::filesystem::path& root, NSDict
             ![variant[@"binding_remap"] isEqual:packed[@"binding_remap"]] ||
             ![digest(read(reflection.c_str())) isEqual:packed[@"reflection_sha256"]])
             fail("ordered_pack_stage_identity_mismatch");
+        if (proof && module.stage == CompiledStage::fragment) {
+            if (![proof->fragment_reflection_hash isEqual:packed[@"reflection_sha256"]] ||
+                ![proof->fragment_spirv_hash isEqual:variant[@"module_sha256"]])
+                fail("compiled_storage_proof_identity_mismatch");
+            if (variant[@"translated_spirv_path"] || variant[@"translated_spirv_sha256"] ||
+                packed[@"translated_spirv_path"] || packed[@"translated_spirv_sha256"])
+                fail("compiled_storage_proof_translated_module_unsupported");
+        }
         validate_pack_stage(module, variant);
     };
     verify(@"vertex", draw.vertex);
@@ -1226,7 +1243,7 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                 const auto sampled = compiled_samples(pair.fragment, draw, snapshots, &writes);
                 if (metal_pack) {
                     artifact.library = load_pack_library(pack_root, metal_pack, object(packed_draws[index]),
-                                                         entry, root, pair);
+                                                         entry, root, pair, proof);
                 } else if (!plan_only) {
                     const std::filesystem::path translation = artifact_path(root, entry[@"metal_translation_manifest"]);
                     const auto meta = json_file(translation.c_str());
