@@ -173,6 +173,25 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
             capture = std::move(collected.capture);
         } catch (const gpu::Error& error) {
             status.frame_descriptor_reason = error.reason;
+        } catch (const anyps5::smem::CollectorError& error) {
+            using enum anyps5::smem::Failure;
+            switch (error.reason) {
+            case invalid_authority: status.frame_descriptor_reason = "smem_invalid_authority"; break;
+            case command_mismatch: status.frame_descriptor_reason = "smem_command_mismatch"; break;
+            case protected_overlap: status.frame_descriptor_reason = "smem_protected_overlap"; break;
+            case invalid_range: status.frame_descriptor_reason = "smem_invalid_range"; break;
+            case budget: status.frame_descriptor_reason = "smem_budget"; break;
+            }
+        } catch (const std::runtime_error& error) {
+            constexpr std::array reasons{
+                "invalid_fill_extent", "invalid_frame_shape", "missing_fragment_user_count",
+                "missing_fragment_user_word", "fragment_entry_outside_code", "missing_resource",
+                "unaligned_code", "smem_range_not_visible", "smem_range_unreadable",
+                "planner_branch_target", "planner_budget", "planner_code_budget",
+                "planner_instruction_budget", "planner_work_budget", "invalid_interval"};
+            const auto match = std::ranges::find(reasons, std::string_view(error.what()));
+            status.frame_descriptor_reason = match == reasons.end()
+                ? "full_frame_descriptor_capture_failed" : *match;
         } catch (...) {
             status.frame_descriptor_reason = "full_frame_descriptor_capture_failed";
         }

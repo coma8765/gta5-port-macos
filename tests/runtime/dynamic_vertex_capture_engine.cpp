@@ -61,7 +61,7 @@ struct Fixture {
     std::vector<uint32_t> pre;
 
     explicit Fixture(bool modulated = false, bool visible_scalars = true,
-                     uint64_t phase_location = 0x6010) {
+                     uint64_t phase_location = 0x6010, bool descriptor_load = false) {
         engine.map(dcb, page, 6);
         engine.map(stack, page, 6);
         put(engine, stack + 0x100, uint64_t{});
@@ -222,6 +222,15 @@ struct Fixture {
                 0xc0047600, 0x14, 0x92, 0xfff000, 0x05000000, 0,
                 0xc0047600, 0x18, gpu::Word((phase - 0x570)), gpu::Word((phase - 0x570) >> 32) | 0x00100000, 91, 0x0004dfac,
                 0xc0047600, 0x1c, gpu::Word(parameters), gpu::Word(parameters >> 32) | 0x00100000, 1, 0x0004dfac});
+            if (descriptor_load) {
+                const auto address = base + 0x10100;
+                put(engine, address, std::array<gpu::Word, 4>{1, 2, 3, 4});
+                pre.insert(pre.end(), {0xc0017600, 0x0b, 22u << 1,
+                                       0xc0027600, 0x20, gpu::Word(address), gpu::Word(address >> 32)});
+                // Test program: s_load_dwordx4 s[8:11], s[20:21], 0; s_endpgm.
+                put(engine, pixel_code, std::array<gpu::Word, 3>{
+                    (0x3du << 26) | (2u << 18) | (8u << 6) | 10u, 125u << 25, 0xbf810000u});
+            }
             gpu::SubmissionCapture acquire_capture;
             acquire_capture.commands = {base, pre};
             streamed_viewports::acquire(acquire_capture);
@@ -863,9 +872,9 @@ void test_legacy_enrichment_survives_phase_prefix_alias() {
     require(recording.enriched.has_value() && !recording.reason,
             recording.reason ? recording.reason : "legacy fallback did not enrich the capture");
 #ifdef PS5_PRIVATE_SMEM_COLLECTOR
-    require(!status.frame_descriptor_reason && status.frame_descriptor_ranges.has_value(),
-            status.frame_descriptor_reason ? status.frame_descriptor_reason
-                                           : "enabled collector did not run at the submission boundary");
+    require(status.frame_descriptor_reason && !status.frame_descriptor_ranges &&
+                std::string_view(status.frame_descriptor_reason) == "missing_fragment_user_count",
+            "collector failure was not isolated from legacy enrichment");
 #endif
     const auto plan = gpu::first_draw_inputs(*recording.enriched);
     require(plan.all_dependencies_captured && plan.surface_history_valid,
@@ -876,6 +885,25 @@ void test_legacy_enrichment_survives_phase_prefix_alias() {
                 phase_snapshot->bytes.size() == sizeof(gpu::Word),
             "legacy capture reported a full phase prefix");
 }
+
+#ifdef PS5_PRIVATE_SMEM_COLLECTOR
+void test_enabled_collector_captures_paused_descriptor() {
+    Fixture f(true, true, 0x6010, true);
+    DrawInputRecording recording;
+    const auto status = capture_dynamic_draw_resources(
+        f.engine, f.direct, f.shaders, f.capture, f.state, &recording);
+    require(status.attempted && status.verified && !status.frame_descriptor_reason &&
+                status.frame_descriptor_ranges == 1,
+            status.frame_descriptor_reason ? status.frame_descriptor_reason
+                                           : "enabled collector did not stage one requested range");
+    const auto address = f.base + 0x10100;
+    const auto staged = std::ranges::find(f.capture.resources, address, &gpu::Resource::address);
+    std::array<uint8_t, 16> live{};
+    require(f.engine.memory().read(address, live) == cpu::CopyResult::ok &&
+                staged != f.capture.resources.end() && std::ranges::equal(staged->bytes, live),
+            "descriptor snapshot did not match paused Engine memory");
+}
+#endif
 
 void test_first_draw_scalar_zero_dimensions_and_transactional_guards() {
     Fixture f(true);
@@ -973,6 +1001,9 @@ int main() {
         test_first_draw_scalar_failure_preserves_geometry_capture();
         test_first_draw_scalar_positive();
         test_legacy_enrichment_survives_phase_prefix_alias();
+#ifdef PS5_PRIVATE_SMEM_COLLECTOR
+        test_enabled_collector_captures_paused_descriptor();
+#endif
         test_first_draw_scalar_zero_dimensions_and_transactional_guards();
         test_first_draw_scalar_existing_ownership_guard();
         test_first_draw_scalar_resource_budget_guard();
