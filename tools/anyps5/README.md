@@ -17,7 +17,7 @@ cmake -S tools/anyps5 -B /private/tmp/first-draw-build \
 cmake --build /private/tmp/first-draw-build -j4
 /private/tmp/first-draw-build/first_draw /private/path/input.ps5s
 ANYPS5_NO_SHADER_CACHE=1 /private/tmp/first-draw-build/first_draw \
-  --compile /private/path/input.ps5s /private/path/vertex.spv
+  --compile /private/path/input.ps5s /private/path/vertex.spv /private/path/vertex.json
 spirv-val --target-env vulkan1.1 /private/path/vertex.spv
 ```
 
@@ -28,7 +28,21 @@ unrelated build. The metadata mode never invokes the compiler. Compile errors
 return nonzero and retain the compiler diagnostic. Artifact paths are optional;
 keep derived shader binaries private with their source captures.
 
-The bridge currently exports the vertex module only. Pipeline assembly,
-fragment interface validation, SPIR-V to Metal translation, resource binding,
-and presentation remain separate integration work. A compile success is not
-proof of pixels or a Metal-compatible pipeline.
+Use `first_draw --pair CAPTURE.ps5s NEW_DIRECTORY` to compile Main/Vertex and
+Fragment in one invocation from the same reduced first draw. It writes
+`vertex.spv`, `vertex.json`, `fragment.spv`, and `fragment.json` under the new
+directory. Use a private parent directory and set `umask 077`. Consume the pair
+only after a zero exit and validate both modules. Each sidecar comes from the
+same recompiler result as its module and uses schema version 1.
+
+The sidecar includes the entry point, draw range, input and varying locations,
+vertex attribute V# words, per-stage descriptor slots and guest descriptor
+words, specialization constants, and push constants as an ordered byte array.
+Descriptor kind, role, and image shape are enum ordinals from the pinned
+Recompiler.hpp. Guest storage-buffer descriptors contain four dwords per
+element. The per-element read, written, and atomic arrays carry the compiler's
+classification. A nonzero read bound is in bytes. Guest buffer alignment offsets
+are packed as bytes starting at `memory_offset_dword * 4` in the stage push
+constants when push constants are present. A renderer must map that ABI and the
+descriptor arrays through its SPIR-V translator and verify backing ranges
+against the captured resources before issuing the draw.

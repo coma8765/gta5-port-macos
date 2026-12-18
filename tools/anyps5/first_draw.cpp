@@ -5,6 +5,7 @@
 #include "gpu/vertex_range.hpp"
 
 #include <cstring>
+#include <filesystem>
 
 namespace {
 
@@ -160,7 +161,120 @@ std::optional<ShaderFloatMode> primitive_float_mode(const Resource& header) {
     return std::nullopt;
 }
 
-int run_control(const char* path, bool compile_mode, const char* output) {
+template <typename Range, typename Write>
+void json_array(std::ostream& out, const Range& values, Write write) {
+    out << '[';
+    bool first = true;
+    for (const auto& value : values) {
+        if (!first) out << ',';
+        first = false;
+        write(value);
+    }
+    out << ']';
+}
+
+void write_metadata(const char* path, const RecompileResult& result, const CommandEvent& draw, bool fragment) {
+    std::ofstream out(path, std::ios::trunc);
+    const auto numbers = [&](const auto& values) {
+        json_array(out, values, [&](auto value) { out << +value; });
+    };
+    out << R"({"version":1,"stage":")" << (fragment ? "fragment" : "vertex")
+        << R"(","entry_point":"main","spirv_words":)" << result.spirv.size()
+        << R"(,"draw":{"first_vertex":)" << draw.first_vertex() << R"(,"vertex_count":)" << draw.count
+        << R"(},"runtime_abi_version":)" << result.runtimeAbiVersion
+        << R"(,"bda_abi_version":)" << result.bdaAbiVersion
+        << R"(,"runtime_image_count":)" << result.runtimeImageCount
+        << R"(,"vertex_offset_sgpr":)" << result.vertexOffsetSgpr
+        << R"(,"instance_offset_sgpr":)" << result.instanceOffsetSgpr
+        << R"(,"memory_offset_dword":)" << result.memoryOffsetDword
+        << R"(,"shader_data_dwords":)" << result.shaderDataDwords
+        << R"(,"shader_data_user_words":)";
+    numbers(result.shaderDataUserWords);
+    out << R"(,"parameter_exports":)";
+    numbers(result.parameterExports);
+    out << R"(,"push_constants":)";
+    json_array(out, result.pushConstants, [&](std::byte value) { out << std::to_integer<unsigned>(value); });
+    out << R"(,"fragment_parameters":)";
+    json_array(out, result.fragmentParameters, [&](const FragmentParameter& param) {
+        out << R"({"location":)" << param.location << R"(,"source_location":)" << param.sourceLocation
+            << R"(,"flat":)" << std::boolalpha << param.flat << R"(,"per_vertex":)" << param.perVertex
+            << R"(,"custom":)" << param.custom << '}';
+    });
+    out << R"(,"vertex_inputs":)";
+    json_array(out, result.vertexInputs, [&](const VertexInput& input) {
+        out << R"({"location":)" << input.location << R"(,"components":)" << input.components
+            << R"(,"fetch_index":)" << input.fetchIndex << R"(,"output_mask":)" << input.outputMask << '}';
+    });
+    out << R"(,"vertex_attributes":)";
+    json_array(out, result.vertexAttributes, [&](const VertexAttribute& attr) {
+        out << R"({"location":)" << attr.location << R"(,"components":)" << attr.components
+            << R"(,"fetch_index":)" << attr.fetchIndex << R"(,"format_components":)" << attr.formatComponents
+            << R"(,"guest_descriptor":)";
+        numbers(attr.resource.fields);
+        out << '}';
+    });
+    out << R"(,"bindings":)";
+    json_array(out, result.bindings, [&](const DescriptorBinding& binding) {
+        out << R"({"set":)" << binding.descriptorSet << R"(,"binding":)" << binding.binding
+            << R"(,"kind":)" << static_cast<unsigned>(binding.kind)
+            << R"(,"role":)" << static_cast<unsigned>(binding.role)
+            << R"(,"count":)" << binding.count
+            << R"(,"read_only":)" << std::boolalpha << binding.readOnly
+            << R"(,"guest_descriptor":)";
+        numbers(binding.guestDescriptor);
+        if (binding.imageShape) out << R"(,"image_shape":)" << static_cast<unsigned>(*binding.imageShape);
+        out << R"(,"image_samplers":)";
+        numbers(binding.imageSamplers);
+        const auto flags = [&](const ElementFlags& values) {
+            out << '[';
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                if (i != 0) out << ',';
+                out << std::boolalpha << values[i];
+            }
+            out << ']';
+        };
+        out << R"(,"buffer_written":)";
+        flags(binding.bufferWritten);
+        out << R"(,"buffer_atomic":)";
+        flags(binding.bufferAtomic);
+        out << R"(,"buffer_read":)";
+        flags(binding.bufferRead);
+        out << R"(,"buffer_extent":)";
+        numbers(binding.bufferExtent);
+        out << R"(,"buffer_read_bound":)";
+        numbers(binding.bufferReadBound);
+        out << '}';
+    });
+    out << R"(,"specialization":)";
+    json_array(out, result.specialization, [&](const PipelineSpecializationConstant& entry) {
+        out << R"({"id":)" << entry.id << R"(,"value":)" << entry.value << '}';
+    });
+    out << "}\n";
+    out.close();
+    if (!out) throw std::runtime_error("cannot_write_vertex_metadata");
+}
+
+bool same_path(const char* lhs, const char* rhs) {
+    namespace fs = std::filesystem;
+    if (!lhs || !rhs) return false;
+    return fs::weakly_canonical(lhs) == fs::weakly_canonical(rhs) ||
+           (fs::exists(lhs) && fs::exists(rhs) && fs::equivalent(lhs, rhs));
+}
+
+void write_module(const char* output, const RecompileResult& result) {
+    const auto words = result.spirv.Words();
+    if (words.size() < 5 || words[0] != 0x07230203u) throw std::runtime_error("invalid_spirv_header");
+    if (output != nullptr) {
+        std::ofstream artifact(output, std::ios::binary | std::ios::trunc);
+        artifact.write(reinterpret_cast<const char*>(words.data()), words.size_bytes());
+        artifact.close();
+        if (!artifact) throw std::runtime_error("cannot_write_spirv");
+    }
+}
+
+int run_control(const char* path, bool compile_mode, const char* output, const char* metadata, const char* pair_dir) {
+    if (same_path(path, output) || same_path(path, metadata) || same_path(output, metadata))
+        throw std::runtime_error("artifact_paths_must_be_distinct");
     const auto bytes = read_file(path);
     const auto capture = ps5::gpu::decode_submission(bytes);
     ps5::gpu::validate_submission(capture);
@@ -208,13 +322,34 @@ int run_control(const char* path, bool compile_mode, const char* output) {
     }
     try {
         const auto result = Recompile(request);
-        const auto words = result.spirv.Words();
-        if (words.size() < 5 || words[0] != 0x07230203u) throw std::runtime_error("invalid_spirv_header");
-        if (output != nullptr) {
-            std::ofstream artifact(output, std::ios::binary | std::ios::trunc);
-            artifact.write(reinterpret_cast<const char*>(words.data()), words.size_bytes());
-            artifact.close();
-            if (!artifact) throw std::runtime_error("cannot_write_spirv");
+        if (pair_dir != nullptr) {
+            namespace fs = std::filesystem;
+            const fs::path dir(pair_dir);
+            const auto vertex_spv = (dir / "vertex.spv").string();
+            const auto vertex_json = (dir / "vertex.json").string();
+            const auto fragment_spv = (dir / "fragment.spv").string();
+            const auto fragment_json = (dir / "fragment.json").string();
+            if (fs::exists(dir)) throw std::runtime_error("pair_output_directory_exists");
+            validate_vertex_route(*first);
+            auto pixel = decode_pixel_context(*first, header_input_count(*fragment.header_resource));
+            pixel.targetExportMapping = export_mappings(*first);
+            const GraphicsCompileContext fragment_graphics{0u, linked, std::nullopt, std::nullopt,
+                GraphicsDrawParameters{0u, first->count, 0u, 1u}, std::nullopt, false};
+            const GuestContext fragment_context{pixel.wave32 ? 32u : 64u, 0u, fragment_users,
+                std::nullopt, pixel, std::nullopt, memory, fragment_float_mode(*fragment.header_resource), {}, {}};
+            const RecompileRequest fragment_request{fragment_binary, fragment_context, Target(),
+                {0u, 0u, 0u, 128u}, fragment_graphics, false};
+            const auto pixel_result = Recompile(fragment_request);
+            if (!fs::create_directory(dir)) throw std::runtime_error("cannot_create_pair_output_directory");
+            write_module(vertex_spv.c_str(), result);
+            write_metadata(vertex_json.c_str(), result, *first, false);
+            write_module(fragment_spv.c_str(), pixel_result);
+            write_metadata(fragment_json.c_str(), pixel_result, *first, true);
+            std::printf("mode=pair stage=fragment compile_success=1 spirv_words=%zu bindings=%zu push_bytes=%zu\n",
+                        pixel_result.spirv.size(), pixel_result.bindings.size(), pixel_result.pushConstants.size());
+        } else {
+            write_module(output, result);
+            if (metadata != nullptr) write_metadata(metadata, result, *first, false);
         }
         std::printf("mode=vertex_compile stage=vertex compile_success=1 spirv_words=%zu vertex_inputs=%zu bindings=%zu specialization=%zu push_bytes=%zu physical_storage=%u runtime_images=%u bda_abi=%u\n", result.spirv.Words().size(), result.vertexInputs.size(), result.bindings.size(), result.specialization.size(), result.pushConstants.size(), result.bdaAbiVersion != 0u, result.runtimeImageCount, result.bdaAbiVersion);
     } catch (const std::exception& error) {
@@ -230,14 +365,16 @@ int run_control(const char* path, bool compile_mode, const char* output) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const bool compile_mode = (argc == 3 || argc == 4) && std::string_view(argv[1]) == "--compile";
+    const bool pair_mode = argc == 4 && std::string_view(argv[1]) == "--pair";
+    const bool compile_mode = pair_mode || (argc >= 3 && argc <= 5) && std::string_view(argv[1]) == "--compile";
     const char* path = compile_mode ? argv[2] : argc == 2 ? argv[1] : nullptr;
     if (path == nullptr) {
-        std::fprintf(stderr, "usage: vertex_ps5s_control [--compile] CAPTURE.ps5s [OUTPUT.spv]\n");
+        std::fprintf(stderr, "usage: first_draw CAPTURE.ps5s | first_draw --compile CAPTURE.ps5s [OUTPUT.spv [METADATA.json]] | first_draw --pair CAPTURE.ps5s NEW_DIRECTORY\n");
         return 2;
     }
     try {
-        return run_control(path, compile_mode, compile_mode && argc == 4 ? argv[3] : nullptr);
+        return run_control(path, compile_mode, compile_mode && !pair_mode && argc >= 4 ? argv[3] : nullptr,
+                           compile_mode && argc == 5 ? argv[4] : nullptr, pair_mode ? argv[3] : nullptr);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "vertex_control_error=%s\n", error.what());
         return 1;

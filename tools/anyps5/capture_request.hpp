@@ -154,4 +154,186 @@ std::vector<std::uint32_t> words_from(const Resource& resource) {
     return words;
 }
 
+std::uint32_t optional_context(const CommandEvent& draw, std::uint32_t offset) {
+    return draw.get(0xa000u + offset).value_or(0u);
+}
+
+bool stencil_operation_value_replaces(const CommandEvent& draw) {
+    const auto value = [&](std::uint32_t offset) { return optional_context(draw, offset); };
+    if ((value(0x203u) & 6u) != 4u) return false;
+    const auto depth_control = value(0x200u);
+    if ((depth_control & 1u) == 0u || (value(0x011u) & 1u) == 0u ||
+        (value(0x002u) & 0x02000000u) != 0u || (value(0x000u) & 2u) != 0u) return false;
+    const auto replaces = [](std::uint32_t ops, std::uint32_t ref_mask) {
+        if (((ref_mask >> 16u) & 0xffu) == 0u) return false;
+        return (ops & 0xfu) == 4u || ((ops >> 4u) & 0xfu) == 4u || ((ops >> 8u) & 0xfu) == 4u;
+    };
+    const auto ops = value(0x10bu);
+    return replaces(ops, value(0x10cu)) || ((depth_control & 0x80u) != 0u && replaces(ops >> 12u, value(0x10du)));
+}
+ShaderPixelStageInfo decode_pixel_context(const CommandEvent& draw, std::size_t header_input_count) {
+    constexpr std::uint32_t input_control = 0x1b6u;
+    constexpr std::uint32_t input_enable = 0x1b3u;
+    constexpr std::uint32_t input_address = 0x1b4u;
+    constexpr std::uint32_t barycentric = 0x1b8u;
+    constexpr std::uint32_t shader_control = 0x203u;
+    constexpr std::uint32_t color_format = 0x1c5u;
+    const auto in_control = require_context(draw, input_control);
+    const auto state_count = in_control & 0x3fu;
+    if (state_count > 32u || ((in_control >> 9u) & 0x1fu) != 0u)
+        throw std::runtime_error("invalid_pixel_input_count");
+    const auto input_count = std::max<std::size_t>(state_count, header_input_count);
+    if (input_count > 32u) throw std::runtime_error("pixel_input_count_overflow");
+    const auto ena = require_context(draw, input_enable);
+    const auto addr = require_context(draw, input_address);
+    const auto active = ena & addr;
+    constexpr std::uint32_t known = PixelInputBit(PixelInput::PerspectiveSample) | PixelInputBit(PixelInput::PerspectiveCenter) |
+        PixelInputBit(PixelInput::PerspectiveCentroid) | PixelInputBit(PixelInput::LinearSample) |
+        PixelInputBit(PixelInput::LinearCenter) | PixelInputBit(PixelInput::LinearCentroid) |
+        PixelInputBit(PixelInput::PositionX) | PixelInputBit(PixelInput::PositionY) | PixelInputBit(PixelInput::PositionZ) |
+        PixelInputBit(PixelInput::PositionW) | PixelInputBit(PixelInput::FrontFace) | PixelInputBit(PixelInput::Ancillary) |
+        PixelInputBit(PixelInput::SampleCoverage) | PixelInputBit(PixelInput::LineStipple) | PixelInputBit(PixelInput::PositionFixedPoint);
+    if ((active & ~known) != 0u) throw std::runtime_error("unsupported_pixel_input_mask");
+
+    std::array<std::uint32_t, 32> settings{};
+    for (std::uint32_t i = 0; i < input_count; ++i)
+        settings[i] = i < state_count ? require_context(draw, 0x191u + i) : draw.get(0xa000u + 0x191u + i).value_or(i);
+    const auto control = require_context(draw, shader_control);
+    const auto conservative = (control >> 13u) & 3u;
+    if (conservative == 3u) throw std::runtime_error("invalid_conservative_z");
+    const auto format = require_context(draw, color_format);
+    std::array<std::uint8_t, 8> output{};
+    for (std::uint32_t i = 0; i < 8u; ++i) output[i] = static_cast<std::uint8_t>((format >> (4u * i)) & 0xfu);
+    const auto loaded = [&](unsigned bit) { return (active & (1u << bit)) != 0u; };
+    std::uint32_t bary = 0;
+    if (loaded(6) || loaded(7)) {
+        if (const auto value = draw.get(0xa000u + barycentric)) bary = *value;
+    }
+    const auto float_location = (bary >> 16u) & 3u;
+    if (float_location == 3u) throw std::runtime_error("invalid_pixel_position_location");
+    ShaderPixelStageInfo pixel{};
+    pixel.interpolatorCount = static_cast<std::uint32_t>(input_count);
+    pixel.interpolatorSettings = settings;
+    pixel.wave32 = (in_control & 0x8000u) != 0u;
+    pixel.inputAddr = addr;
+    pixel.hasPerspectiveCenterVgpr = loaded(static_cast<unsigned>(PixelInput::PerspectiveCenter));
+    pixel.perspectiveCentroid = loaded(static_cast<unsigned>(PixelInput::PerspectiveCentroid));
+    pixel.posX = loaded(static_cast<unsigned>(PixelInput::PositionX));
+    pixel.posY = loaded(static_cast<unsigned>(PixelInput::PositionY));
+    pixel.posZ = loaded(static_cast<unsigned>(PixelInput::PositionZ));
+    pixel.posW = loaded(static_cast<unsigned>(PixelInput::PositionW));
+    pixel.frontFace = loaded(static_cast<unsigned>(PixelInput::FrontFace));
+    pixel.frontFaceAllBits = pixel.frontFace && ((bary >> 24u) & 1u) != 0u;
+    pixel.ancillary = loaded(static_cast<unsigned>(PixelInput::Ancillary));
+    pixel.sampleShading = loaded(static_cast<unsigned>(PixelInput::PerspectiveSample)) && loaded(static_cast<unsigned>(PixelInput::LinearSample));
+    pixel.noPerspective = loaded(static_cast<unsigned>(PixelInput::LinearCenter));
+    pixel.linearCentroid = loaded(static_cast<unsigned>(PixelInput::LinearCentroid));
+    pixel.pixelKillEnable = ((control >> 6u) & 1u) != 0u;
+    pixel.depthExportEnable = (control & 1u) != 0u;
+    if (pixel.depthExportEnable) {
+        if ((optional_context(draw, 0x003u) & 0x10000u) != 0u) {
+            pixel.depthExportMin = -INFINITY;
+            pixel.depthExportMax = INFINITY;
+        } else {
+            pixel.depthExportMin = std::bit_cast<float>(require_context(draw, 0x0b4u));
+            pixel.depthExportMax = std::bit_cast<float>(require_context(draw, 0x0b5u));
+            if (!std::isfinite(pixel.depthExportMin) || !std::isfinite(pixel.depthExportMax) ||
+                pixel.depthExportMin > pixel.depthExportMax)
+                throw std::runtime_error("invalid_pixel_depth_bounds");
+        }
+    }
+    pixel.sampleMaskExportEnable = ((control >> 8u) & 1u) != 0u;
+    const auto stencil_value = stencil_operation_value_replaces(draw);
+    pixel.stencilRefExportEnable = ((control >> 1u) & 1u) != 0u || stencil_value;
+    pixel.stencilOperationValueExport = stencil_value;
+    const auto early_z = ((control >> 12u) & 1u) != 0u ||
+        ((((control >> 4u) & 3u) & 1u) != 0u && !pixel.pixelKillEnable &&
+         !pixel.depthExportEnable && !pixel.sampleMaskExportEnable && !pixel.stencilRefExportEnable);
+    if (stencil_value && early_z) throw std::runtime_error("early_z_stencil_operation_value");
+    pixel.earlyZ = early_z;
+    pixel.executeOnNoop = ((control >> 10u) & 1u) != 0u;
+    pixel.conservativeZExport = static_cast<ConservativeZExport>(conservative);
+    pixel.orderedPixelShader = ((control >> 16u) & 1u) != 0u;
+    pixel.targetOutputMode = output;
+    pixel.targetExportMapping.fill(0xe4u); // upstream ExportMappings default for no recorded color target.
+    pixel.positionLocation = (bary & 0x100000u) != 0u ? PixelPositionLocation::UpperLeft : static_cast<PixelPositionLocation>(float_location);
+    return pixel;
+}
+
+std::size_t header_input_count(const Resource& header) {
+    if (header.bytes.size() < 84u) throw std::runtime_error("fragment_header_too_small");
+    std::uint32_t value = 0;
+    for (unsigned i = 0; i < 4; ++i) value |= std::uint32_t(header.bytes[80u + i]) << (8u * i);
+    return value;
+}
+
+std::array<std::uint8_t, 8> export_mappings(const CommandEvent& draw) {
+    std::array<std::uint8_t, 8> mappings{};
+    mappings.fill(0xe4u);
+    const auto shader_mask = require_context(draw, 0x08fu);
+    const auto target_mask = require_context(draw, 0x08eu) & shader_mask;
+    const auto export_format = require_context(draw, 0x1c5u);
+    std::array<std::uint32_t, 8> slots{};
+    std::size_t slot_count = 0;
+    for (std::uint32_t slot = 0; slot < 8u; ++slot)
+        if (((shader_mask >> (4u * slot)) & 0xfu) != 0u) slots[slot_count++] = slot;
+    std::size_t export_count = 0;
+    for (std::size_t index = 0; index < slot_count; ++index) {
+        const auto slot = slots[index];
+        if (((target_mask >> (4u * slot)) & 0xfu) != 0u && ((export_format >> (4u * index)) & 0xfu) != 0u)
+            export_count = index + 1u;
+    }
+    for (std::size_t index = 0; index < export_count; ++index) {
+        const auto slot = slots[index];
+        if (((target_mask >> (4u * slot)) & 0xfu) == 0u) continue;
+        const auto slot_export = (export_format >> (4u * index)) & 0xfu;
+        if (slot_export == 0u) continue;
+        const auto info = require_context(draw, 0x31cu + slot * 0xfu);
+        const auto format = (info >> 2u) & 0x1fu;
+        const auto number = (info >> 8u) & 7u;
+        const auto swap = (info >> 11u) & 3u;
+        // These are the supported observed render-target formats from the
+        // pinned DecodeColorFormat contract. All three use the default e4
+        // component mapping when CB_COLOR_INFO.SWAP is zero.
+        const bool known = (format == 10u && number == 0u) ||
+                           (format == 5u && number == 7u) ||
+                           (format == 12u && number == 7u);
+        if (!known || swap != 0u) throw std::runtime_error("unsupported_color_export_mapping");
+        mappings[index] = 0xe4u;
+    }
+    return mappings;
+}
+std::optional<ShaderFloatMode> fragment_float_mode(const Resource& header) {
+    if (header.bytes.size() < 96u) return std::nullopt;
+    auto read_word = [&](std::size_t offset) {
+        Word value = 0;
+        for (unsigned byte = 0; byte < 4u; ++byte) value |= Word(header.bytes[offset + byte]) << (8u * byte);
+        return value;
+    };
+    const auto table = Address(read_word(32u)) | (Address(read_word(36u)) << 32u);
+    const auto count = header.bytes[92u];
+    if (!table) return std::nullopt;
+    if (count > 64u || table < header.address || table - header.address > header.bytes.size() ||
+        count > (header.bytes.size() - static_cast<std::size_t>(table - header.address)) / 8u)
+        throw std::runtime_error("invalid_fragment_shader_register_table");
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto pos = static_cast<std::size_t>(table - header.address) + i * 8u;
+        const auto offset = read_word(pos);
+        if (offset != 0x00au) continue;
+        const auto value = read_word(pos + 4u);
+        return ShaderFloatMode{(value >> 12u) & 0xffu, ((value >> 21u) & 1u) != 0u,
+                               ((value >> 23u) & 1u) != 0u, ((value >> 29u) & 1u) != 0u};
+    }
+    return std::nullopt;
+}
+
+void validate_vertex_route(const CommandEvent& draw) {
+    const auto stages = require_context(draw, 0x2d5u);
+    const auto primitive = draw.get(0xc000u + 0x242u);
+    if (!primitive) throw std::runtime_error("missing_vertex_primitive_register");
+    if (*primitive == 9u || (stages & 0x2000u) == 0u ||
+        ((stages & ~0x0247a010u) != 0u && stages != 0x02002008u))
+        throw std::runtime_error("unsupported_vertex_routing");
+}
+
 } // namespace
