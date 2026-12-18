@@ -39,7 +39,7 @@
 namespace ps5::runtime {
 struct DynamicCaptureStatus {
     bool attempted{};
-    bool verified{};
+    bool verified{}; // Command/resource provenance for legacy enrichment and frame metadata.
     const char* authority_reason{};
     const char* geometry_reason{};
     const char* fragment_phase_prefix_reason{};
@@ -52,6 +52,8 @@ using PresentFrame = std::function<int(unsigned)>;
 
 struct PreparedStartup;
 struct DrawInputRecording;
+DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine&, const services::DirectMemory&,
+        const services::Shader&, gpu::SubmissionCapture&, const DynamicAgcState&, DrawInputRecording*);
 struct AtexitSite;
 
 // Borrowed only while the guest is paused at the submission boundary.

@@ -106,74 +106,76 @@ void DrawInputRecording::stage(cpu::Engine& engine, const services::DirectMemory
 
 // Capture only the active guest DCB. A failed resource lookup leaves the
 // command words available for diagnosis. No command execution is implied.
-DynamicCaptureStatus Session::capture_register_resources(gpu::SubmissionCapture& capture,
-                                                         DrawInputRecording* recording) {
+DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
+        const services::DirectMemory& direct_memory, const services::Shader& shaders,
+        gpu::SubmissionCapture& capture, const DynamicAgcState& dynamic_agc_state,
+        DrawInputRecording* recording) {
     DynamicCaptureStatus status{};
-    if (dynamic_agc && dynamic_agc_state.capture_active()) {
-        status.attempted = true;
-        DynamicVertexAuthority authority{};
-        if (!capture_dynamic_submission(engine, direct_memory, shaders, capture, dynamic_agc_state,
-                                        &authority)) {
-            if (recording) recording->reason = "unverified_dynamic_provenance";
-            status.authority_reason = "unverified_dynamic_provenance";
-            return status;
-        }
-        bool geometry_arithmetic_unavailable = false;
-        const char* geometry_reason = nullptr;
-        try {
-            const auto geometry = capture_agc_geometry_inputs(engine, direct_memory, capture,
-                                                              authority.top, authority);
-            capture = geometry.capture;
-            // Scalar enrichment is independent of primitive arithmetic. Preserve
-            // any successful scalar snapshot even when dimensions/viewport are
-            // not renderable, but never run the full capture in that case.
-            const auto first = capture_agc_first_draw_inputs(
-                engine, direct_memory, capture, authority.top, dynamic_agc_state, authority);
-            if (!first.failure) capture = first.capture;
-            if (first.prefix_failure) {
-                const auto reason = first.prefix_failure->reason;
-                status.fragment_phase_prefix_reason = reason;
-                status.authority_reason = reason;
-                if (recording) recording->reason = reason;
-                return status;
-            }
-            if (geometry.primitive_failure) {
-                geometry_arithmetic_unavailable = true;
-                geometry_reason = geometry.primitive_failure->reason;
-                if (recording) {
-                    recording->enriched.reset();
-                    recording->reason = geometry_reason;
-                }
-            }
-        } catch (const gpu::Error& error) {
-            if (recording) recording->reason = error.reason;
-            status.authority_reason = error.reason;
-            return status;
-        } catch (...) {
-            if (recording) recording->reason = "geometry_capture_failed";
-            status.authority_reason = "geometry_capture_failed";
-            return status;
-        }
-        if (geometry_arithmetic_unavailable) {
-            status.geometry_reason = geometry_reason;
-        }
-        status.verified = true;
-        if (recording && !geometry_arithmetic_unavailable) {
-            try {
-                recording->enriched = capture_agc_draw_inputs(
-                    engine, direct_memory, capture, authority.top, gpu::FramePolicy::generic, &authority);
-                recording->reason = nullptr;
-            } catch (const gpu::Error& error) {
-                recording->reason = error.reason;
-            } catch (...) {
-                recording->reason = "draw_input_capture_failed";
-            }
-        }
+    status.attempted = true;
+    DynamicVertexAuthority authority{};
+    if (!capture_dynamic_submission(engine, direct_memory, shaders, capture, dynamic_agc_state,
+                                    &authority)) {
+        if (recording) recording->reason = "unverified_dynamic_provenance";
+        status.authority_reason = "unverified_dynamic_provenance";
         return status;
     }
+    bool geometry_arithmetic_unavailable = false;
+    const char* geometry_reason = nullptr;
+    try {
+        const auto geometry = capture_agc_geometry_inputs(engine, direct_memory, capture,
+                                                          authority.top, authority);
+        capture = geometry.capture;
+        // Scalar enrichment is independent of primitive arithmetic. Preserve
+        // any successful scalar snapshot even when dimensions/viewport are
+        // not renderable, but never run the full capture in that case.
+        const auto first = capture_agc_first_draw_inputs(
+            engine, direct_memory, capture, authority.top, dynamic_agc_state, authority);
+        if (!first.failure) capture = first.capture;
+        if (first.prefix_failure)
+            status.fragment_phase_prefix_reason = first.prefix_failure->reason;
+        if (geometry.primitive_failure) {
+            geometry_arithmetic_unavailable = true;
+            geometry_reason = geometry.primitive_failure->reason;
+            if (recording) {
+                recording->enriched.reset();
+                recording->reason = geometry_reason;
+            }
+        }
+    } catch (const gpu::Error& error) {
+        if (recording) recording->reason = error.reason;
+        status.authority_reason = error.reason;
+        return status;
+    } catch (...) {
+        if (recording) recording->reason = "geometry_capture_failed";
+        status.authority_reason = "geometry_capture_failed";
+        return status;
+    }
+    if (geometry_arithmetic_unavailable) {
+        status.geometry_reason = geometry_reason;
+    }
+    status.verified = true;
+    if (recording && !geometry_arithmetic_unavailable) {
+        try {
+            recording->enriched = capture_agc_draw_inputs(
+                engine, direct_memory, capture, authority.top, gpu::FramePolicy::generic, &authority);
+            recording->reason = nullptr;
+        } catch (const gpu::Error& error) {
+            recording->reason = error.reason;
+        } catch (...) {
+            recording->reason = "draw_input_capture_failed";
+        }
+    }
+    return status;
+}
+
+DynamicCaptureStatus Session::capture_register_resources(gpu::SubmissionCapture& capture,
+                                                         DrawInputRecording* recording) {
+    if (dynamic_agc && dynamic_agc_state.capture_active())
+        return capture_dynamic_draw_resources(engine, direct_memory, shaders, capture,
+                                              dynamic_agc_state, recording);
     PausedRegisterCapture{engine, command_buffer, command_base, published_draws, vertex_capture,
                           shaders, direct_memory}.append(capture, recording);
-    return status;
+    return {};
 }
 
 void PausedRegisterCapture::append(gpu::SubmissionCapture& capture, DrawInputRecording* recording) const {
