@@ -105,7 +105,7 @@ struct Fixture {
         sample = output_base;
         target = output_base + 0x80000;
         parameters = input_base + 0x5000;
-        phase = input_base + 0x5010;
+        phase = input_base + 0x6010;
         engine.protect_data(input_base, visible_scalars ? input_bytes : page, 6);
         for (auto address : {vertex_header, vertex_code, pixel_header, pixel_code}) {
             engine.map(address, page, 6);
