@@ -11,6 +11,10 @@
 #include <bit>
 #include <stdexcept>
 
+#ifdef PS5_PRIVATE_SMEM_COLLECTOR
+#include "smem_live_wrapper.hpp"
+#endif
+
 namespace ps5::runtime {
 DynamicFrameMetadata decode_dynamic_frame_metadata(const gpu::SubmissionCapture& capture) {
     DynamicFrameMetadata result{.queue_id = capture.queue_id, .sequence = capture.sequence};
@@ -111,6 +115,11 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         gpu::SubmissionCapture& capture, const DynamicAgcState& dynamic_agc_state,
         DrawInputRecording* recording) {
     DynamicCaptureStatus status{};
+#ifdef PS5_PRIVATE_SMEM_COLLECTOR
+    const bool full_frame_capture = recording != nullptr;
+#else
+    constexpr bool full_frame_capture = false;
+#endif
     status.attempted = true;
     DynamicVertexAuthority authority{};
     if (!capture_dynamic_submission(engine, direct_memory, shaders, capture, dynamic_agc_state,
@@ -129,7 +138,7 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         // any successful scalar snapshot even when dimensions/viewport are
         // not renderable, but never run the full capture in that case.
         const auto first = capture_agc_first_draw_inputs(
-            engine, direct_memory, capture, authority.top, dynamic_agc_state, authority);
+            engine, direct_memory, capture, authority.top, dynamic_agc_state, authority, full_frame_capture);
         if (!first.failure) capture = first.capture;
         if (first.prefix_failure)
             status.fragment_phase_prefix_reason = first.prefix_failure->reason;
@@ -154,6 +163,40 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         status.geometry_reason = geometry_reason;
     }
     status.verified = true;
+#ifdef PS5_PRIVATE_SMEM_COLLECTOR
+    if (recording) {
+        try {
+            auto collected = anyps5::smem::stage_live_smem(
+                engine, direct_memory, capture, dynamic_agc_state, authority);
+            gpu::validate_submission(collected.capture, gpu::runtime_layout(collected.capture.origin));
+            status.frame_descriptor_ranges = collected.ranges.ranges.size();
+            capture = std::move(collected.capture);
+        } catch (const gpu::Error& error) {
+            status.frame_descriptor_reason = error.reason;
+        } catch (const anyps5::smem::CollectorError& error) {
+            using enum anyps5::smem::Failure;
+            switch (error.reason) {
+            case invalid_authority: status.frame_descriptor_reason = "smem_invalid_authority"; break;
+            case command_mismatch: status.frame_descriptor_reason = "smem_command_mismatch"; break;
+            case protected_overlap: status.frame_descriptor_reason = "smem_protected_overlap"; break;
+            case invalid_range: status.frame_descriptor_reason = "smem_invalid_range"; break;
+            case budget: status.frame_descriptor_reason = "smem_budget"; break;
+            }
+        } catch (const std::runtime_error& error) {
+            constexpr std::array reasons{
+                "invalid_fill_extent", "invalid_frame_shape", "missing_fragment_user_count",
+                "missing_fragment_user_word", "fragment_entry_outside_code", "missing_resource",
+                "unaligned_code", "smem_range_not_visible", "smem_range_unreadable",
+                "planner_branch_target", "planner_budget", "planner_code_budget",
+                "planner_instruction_budget", "planner_work_budget", "invalid_interval"};
+            const auto match = std::ranges::find(reasons, std::string_view(error.what()));
+            status.frame_descriptor_reason = match == reasons.end()
+                ? "full_frame_descriptor_capture_failed" : *match;
+        } catch (...) {
+            status.frame_descriptor_reason = "full_frame_descriptor_capture_failed";
+        }
+    }
+#endif
     if (recording && !geometry_arithmetic_unavailable) {
         try {
             recording->enriched = capture_agc_draw_inputs(
@@ -342,8 +385,11 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                 publish_dynamic_frame_metadata(
                     result, *result.submission, dynamic_status.verified,
                     dynamic_status.authority_reason, dynamic_status.geometry_reason);
-                if (result.dynamic_frame)
+                if (result.dynamic_frame) {
                     result.dynamic_frame->fragment_phase_prefix_reason = dynamic_status.fragment_phase_prefix_reason;
+                    result.dynamic_frame->frame_descriptor_reason = dynamic_status.frame_descriptor_reason;
+                    result.dynamic_frame->frame_descriptor_ranges = dynamic_status.frame_descriptor_ranges;
+                }
             }
             if (limits.observe_submission) {
                 const auto* registration = session.video_registration();

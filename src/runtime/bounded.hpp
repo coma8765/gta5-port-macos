@@ -49,6 +49,8 @@ struct DynamicFrameMetadata {
     bool decoded{};
     const char* geometry_reason{};
     const char* fragment_phase_prefix_reason{};
+    const char* frame_descriptor_reason{};
+    std::optional<std::size_t> frame_descriptor_ranges;
     bool accepted{};
     bool completed{};
     bool rendered{};

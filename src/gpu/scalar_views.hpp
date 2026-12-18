@@ -31,6 +31,7 @@ public:
 
     Address address() const { return base; }
     Word records() const { return count; }
+    std::size_t size_bytes() const { return stride * count; }
 
     // The effective S_BUFFER_LOAD offset is in bytes. The instruction
     // width is in DWORDs and can span more than one float4 record.
