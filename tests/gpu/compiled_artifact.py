@@ -52,7 +52,7 @@ vertex_meta = metadata("vertex", 0x300020000, vertex)
 fragment_meta = metadata("fragment", 0x300040000, fragment)
 
 
-def reject(reason, mutate=None, v_code=vertex, f_code=fragment):
+def reject(reason, mutate=None, v_code=vertex, f_code=fragment, manifest=None):
     v, f = copy.deepcopy((vertex_meta, fragment_meta))
     if mutate:
         mutate(v, f)
@@ -61,8 +61,14 @@ def reject(reason, mutate=None, v_code=vertex, f_code=fragment):
         files = [root / name for name in ("submission", "vertex", "vertex.json", "fragment", "fragment.json")]
         for path, data in zip(files, (capture, v_code, json.dumps(v).encode(), f_code, json.dumps(f).encode())):
             path.write_bytes(data)
-        result = subprocess.run([sys.argv[1], "--submission", files[0], "--first-draw",
-                                 "--compiled-draw", *files[1:]], capture_output=True, timeout=10)
+        args = [sys.argv[1], "--submission", files[0], "--first-draw", "--compiled-draw", *files[1:]]
+        if manifest is not None:
+            metal_lib = root / "translation.metallib"
+            metal_info = root / "translation.json"
+            metal_lib.write_bytes(b"wrong library")
+            metal_info.write_text(json.dumps(manifest))
+            args.extend(["--metal-pipeline", metal_lib, metal_info])
+        result = subprocess.run(args, capture_output=True, timeout=10)
     assert result.returncode == 1 and result.stdout == b"", result
     assert result.stderr.split()[0] == f"reason={reason}".encode(), result.stderr
 
@@ -83,3 +89,7 @@ physical = module(0, physical=True)
 reject("unsupported_metal_physical_address_abi",
        lambda v, f: v.update(spirv_sha256=sha(physical), spirv_words=len(physical) // 4),
        v_code=physical)
+reject("metal_translation_hash_mismatch",
+       manifest=dict(version=1, binding_layout="discrete", metallib_sha256="0" * 64,
+                     vertex_spirv_sha256=sha(vertex), fragment_spirv_sha256=sha(fragment)))
+reject("invalid_compiled_stage_metadata", lambda v, f: f.update(push_constant_offset_bytes=1))
