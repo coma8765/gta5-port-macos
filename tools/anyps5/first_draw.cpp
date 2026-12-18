@@ -4,6 +4,8 @@
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 #include "gpu/vertex_range.hpp"
 
+#include <CommonCrypto/CommonDigest.h>
+
 #include <cstring>
 #include <filesystem>
 
@@ -173,14 +175,39 @@ void json_array(std::ostream& out, const Range& values, Write write) {
     out << ']';
 }
 
-void write_metadata(const char* path, const RecompileResult& result, const CommandEvent& draw, bool fragment) {
+std::string sha256(std::span<const std::byte> bytes) {
+    std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> digest{};
+    if (bytes.size() > std::numeric_limits<CC_LONG>::max() ||
+        !CC_SHA256(bytes.data(), static_cast<CC_LONG>(bytes.size()), digest.data()))
+        throw std::runtime_error("cannot_hash_artifact");
+    constexpr std::string_view hex = "0123456789abcdef";
+    std::string result;
+    result.reserve(digest.size() * 2);
+    for (const auto byte : digest) {
+        result += hex[byte >> 4];
+        result += hex[byte & 15];
+    }
+    return result;
+}
+
+void write_metadata(const char* path, const RecompileResult& result, const CommandEvent& draw,
+                    const SubmissionCapture& capture, std::string_view capture_hash,
+                    const ShaderBinary& binary) {
+    const bool fragment = binary.stage == ShaderStage::Fragment;
     std::ofstream out(path, std::ios::trunc);
     const auto numbers = [&](const auto& values) {
         json_array(out, values, [&](auto value) { out << +value; });
     };
-    out << R"({"version":1,"stage":")" << (fragment ? "fragment" : "vertex")
+    out << R"({"version":2,"stage":")" << (fragment ? "fragment" : "vertex")
         << R"(","entry_point":"main","spirv_words":)" << result.spirv.size()
-        << R"(,"draw":{"first_vertex":)" << draw.first_vertex() << R"(,"vertex_count":)" << draw.count
+        << R"(,"capture_sha256":")" << capture_hash
+        << R"(","spirv_sha256":")" << sha256(std::as_bytes(result.spirv.Words()))
+        << R"(","guest_entry":)" << binary.codeAddress
+        << R"(,"push_constant_offset_bytes":0)"
+        << R"(,"draw":{"queue":)" << capture.queue_id
+        << R"(,"sequence":)" << capture.sequence
+        << R"(,"packet_word_offset":)" << draw.offset
+        << R"(,"first_vertex":)" << draw.first_vertex() << R"(,"vertex_count":)" << draw.count
         << R"(},"runtime_abi_version":)" << result.runtimeAbiVersion
         << R"(,"bda_abi_version":)" << result.bdaAbiVersion
         << R"(,"runtime_image_count":)" << result.runtimeImageCount
@@ -322,6 +349,7 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
     }
     try {
         const auto result = Recompile(request);
+        const auto capture_hash = metadata || pair_dir ? sha256(std::as_bytes(std::span{bytes})) : std::string{};
         if (pair_dir != nullptr) {
             namespace fs = std::filesystem;
             const fs::path dir(pair_dir);
@@ -342,14 +370,14 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
             const auto pixel_result = Recompile(fragment_request);
             if (!fs::create_directory(dir)) throw std::runtime_error("cannot_create_pair_output_directory");
             write_module(vertex_spv.c_str(), result);
-            write_metadata(vertex_json.c_str(), result, *first, false);
+            write_metadata(vertex_json.c_str(), result, *first, capture, capture_hash, primitive_binary);
             write_module(fragment_spv.c_str(), pixel_result);
-            write_metadata(fragment_json.c_str(), pixel_result, *first, true);
+            write_metadata(fragment_json.c_str(), pixel_result, *first, capture, capture_hash, fragment_binary);
             std::printf("mode=pair stage=fragment compile_success=1 spirv_words=%zu bindings=%zu push_bytes=%zu\n",
                         pixel_result.spirv.size(), pixel_result.bindings.size(), pixel_result.pushConstants.size());
         } else {
             write_module(output, result);
-            if (metadata != nullptr) write_metadata(metadata, result, *first, false);
+            if (metadata != nullptr) write_metadata(metadata, result, *first, capture, capture_hash, primitive_binary);
         }
         std::printf("mode=vertex_compile stage=vertex compile_success=1 spirv_words=%zu vertex_inputs=%zu bindings=%zu specialization=%zu push_bytes=%zu physical_storage=%u runtime_images=%u bda_abi=%u\n", result.spirv.Words().size(), result.vertexInputs.size(), result.bindings.size(), result.specialization.size(), result.pushConstants.size(), result.bdaAbiVersion != 0u, result.runtimeImageCount, result.bdaAbiVersion);
     } catch (const std::exception& error) {

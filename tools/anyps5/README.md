@@ -33,7 +33,10 @@ Fragment in one invocation from the same reduced first draw. It writes
 `vertex.spv`, `vertex.json`, `fragment.spv`, and `fragment.json` under the new
 directory. Use a private parent directory and set `umask 077`. Consume the pair
 only after a zero exit and validate both modules. Each sidecar comes from the
-same recompiler result as its module and uses schema version 1.
+same recompiler result as its module and uses schema version 2. The sidecar also records SHA-256 of the
+exact capture and emitted module, the guest entry address, and the queue,
+sequence, and packet word offset that identify the draw. Push constants use a
+separate stage binding with byte offset zero.
 
 The sidecar includes the entry point, draw range, input and varying locations,
 vertex attribute V# words, per-stage descriptor slots and guest descriptor
