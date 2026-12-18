@@ -140,6 +140,11 @@ static int compiled_replay(const SubmissionCapture& capture, std::span<const uin
 }
 
 int main(int argc, char** argv) try {
+    const char* metal_pack_path = nullptr;
+    if (argc >= 3 && std::string_view(argv[argc - 2]) == "--metal-pack") {
+        metal_pack_path = argv[argc - 1];
+        argc -= 2;
+    }
     const bool prefix_mode = argc == 8 && std::string_view(argv[3]) == "--ordered-prefix";
     const bool ordered_plan = argc == 7 && std::string_view(argv[3]) == "--ordered-plan";
     if ((argc == 7 || prefix_mode) && std::string_view(argv[1]) == "--submission" &&
@@ -155,18 +160,20 @@ int main(int argc, char** argv) try {
                 if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || !prefix || prefix > 128)
                     throw Error{"invalid_ordered_prefix_count", 0, 0, 0, "arguments"};
             }
-            return replay_ordered_frame(capture, bytes, argv[4], argv[6], ordered_plan, prefix);
+            return replay_ordered_frame(capture, bytes, argv[4], argv[6], ordered_plan, prefix, metal_pack_path);
         } catch (const Error& e) {
             std::cerr << "reason=" << e.reason;
             identity(capture);
             std::cerr << " stage=" << (e.stage ? e.stage : "packet");
             if (!e.stage || std::string_view(e.stage) != "artifact")
                 std::cerr << " packet_word_offset=" << e.offset;
+            if (e.draw_index) std::cerr << " draw_index_zero_based=" << *e.draw_index;
             if (e.bytes) std::cerr << " range_bytes=" << e.bytes;
             std::cerr << '\n';
             return 1;
         }
     }
+    if (metal_pack_path) throw Error{"invalid_ordered_metal_pack_arguments", 0, 0, 0, "arguments"};
     const bool pixels = argc == 12 && std::string_view(argv[9]) == "--metal-readback";
     if ((argc == 9 || (argc == 12 && (pixels || std::string_view(argv[9]) == "--metal-pipeline"))) && std::string_view(argv[1]) == "--submission" &&
         std::string_view(argv[3]) == "--first-draw" && std::string_view(argv[4]) == "--compiled-draw") {

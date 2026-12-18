@@ -81,3 +81,18 @@ the selected flip writer. The compiled encoder currently supports zero,
 one, or two reflected Fragment storage buffers and up to three sampled
 images sharing the supported sampler. An explicitly unbound image uses
 a zero texture.
+
+An ordered replay or prefix can use `--metal-pack pack.json` from the Metal
+exporter. It must match the exact capture and the ordered compiler manifest.
+Replay checks the pack's per-draw translation manifest and library hashes,
+the stage request and SPIR-V identities, reflection hashes, and the discrete
+Metal resource indices it supports. A pack row without a validated linked
+library stops replay at that draw.
+
+For compiled sampling, the supported normalized single-level descriptors
+are nearest/clamp and linear/repeat, as decoded by the pinned AnyPS5
+`GuestSamplerResource.cpp`. The compiled adapter classifies null sampled
+descriptors using `GuestTextureResource.cpp` and supplies the transparent
+black 2D texture semantics from `PlaceholderImages.cpp`. It rejects null
+image operations that require size, comparison, fetch, gather, or other
+image behavior outside ordinary color sampling.
