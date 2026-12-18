@@ -21,19 +21,27 @@ static void identity(const SubmissionCapture& capture) {
               << " queue=" << capture.queue_id << " sequence=" << capture.sequence;
 }
 
-static int replay(const SubmissionCapture& capture, bool verify) {
+static int replay(const SubmissionCapture& capture, bool verify, bool first_draw) {
     // Renderer validation can use draw ordinals or other local indices.
     // Only report packet offsets from the adapter and shader PCs from decoders.
     const char* stage = "packet";
     try {
-        const ObservedBatch batch(capture);
+        std::optional<FirstDrawInputs> plan;
+        if (first_draw) {
+            plan = first_draw_inputs(capture);
+            if (!plan->dimensions_valid)
+                throw Error{"invalid_primitive_dimensions", plan->draw_offset, 0, 0, "geometry"};
+        }
+        const ObservedBatch batch(capture, first_draw ? ObservedBatch::Mode::first_draw
+                                                       : ObservedBatch::Mode::normal);
         stage = "renderer";
         BatchRenderer renderer;
-        auto render = [&](const ObservedBatch& input, std::vector<uint8_t>& pixels) {
+        auto render = [&](const ObservedBatch& input, std::vector<uint8_t>& pixels, bool* coverage) {
             stage = "renderer";
             int rc;
             try {
-                rc = input.run(renderer, pixels);
+                rc = coverage ? input.run_visibility(renderer, pixels, *coverage)
+                              : input.run(renderer, pixels);
             } catch (Error& e) {
                 if (!e.stage && e.draw_index && *e.draw_index < input.draw_count()) {
                     e.offset = input.dependencies(*e.draw_index).after.offset;
@@ -52,7 +60,8 @@ static int replay(const SubmissionCapture& capture, bool verify) {
         };
 
         std::vector<uint8_t> rgba;
-        if (int rc = render(batch, rgba)) return rc;
+        bool coverage = false;
+        if (int rc = render(batch, rgba, first_draw ? &coverage : nullptr)) return rc;
         const auto dimensions = batch.final_dimensions();
         const auto [width, height] = dimensions;
         if (rgba.size() != size_t(width) * height * 4)
@@ -61,11 +70,20 @@ static int replay(const SubmissionCapture& capture, bool verify) {
             // Rebuild the command graph, including its initial clears and
             // surface history. Only the Metal renderer stays warm.
             stage = "packet";
-            const ObservedBatch again(capture);
+            std::optional<FirstDrawInputs> again_plan;
+            if (first_draw) again_plan = first_draw_inputs(capture);
+            const ObservedBatch again(capture, first_draw ? ObservedBatch::Mode::first_draw
+                                                           : ObservedBatch::Mode::normal);
             std::vector<uint8_t> repeated;
-            if (int rc = render(again, repeated)) return rc;
+            bool repeated_coverage = false;
+            if (int rc = render(again, repeated, first_draw ? &repeated_coverage : nullptr)) return rc;
             if (again.final_dimensions() != dimensions || repeated != rgba)
                 throw Error{"replay_mismatch", 0, 0, 0, "verification"};
+            if (first_draw && repeated_coverage != coverage)
+                throw Error{"visibility_mismatch", 0, 0, 0, "verification"};
+            if (first_draw && (again.dependencies(0).before != batch.dependencies(0).before ||
+                               again.dependencies(0).sampled != batch.dependencies(0).sampled))
+                throw Error{"surface_version_mismatch", 0, 0, 0, "verification"};
         }
 
         // No pixels reach stdout before every requested pass has succeeded.
@@ -74,6 +92,15 @@ static int replay(const SubmissionCapture& capture, bool verify) {
         std::cerr << "offscreen draws=" << batch.draw_count() << " images=" << batch.image_count()
                   << " width=" << width << " height=" << height
                   << " bytes=" << rgba.size() << " presented=false";
+        if (first_draw) {
+            const auto& deps = batch.dependencies(0);
+            std::cerr << " first_draw_only=true coverage=" << (coverage ? "true" : "false")
+                      << " target_before_version=" << deps.before.version
+                      << " target_before_offset=" << deps.before.offset;
+            if (deps.sampled[0])
+                std::cerr << " sampled0_version=" << deps.sampled[0]->version
+                          << " sampled0_offset=" << deps.sampled[0]->offset;
+        }
         identity(capture);
         std::cerr << (verify ? " passes=2 verified=true\n" : " passes=1 verified=false\n");
         return 0;
@@ -95,12 +122,25 @@ static int replay(const SubmissionCapture& capture, bool verify) {
 }
 
 int main(int argc, char** argv) try {
-    const bool verify = argc == 4 && std::string_view(argv[3]) == "--verify";
-    if ((argc != 3 && !verify) || std::string_view(argv[1]) != "--submission") {
-        std::cerr << "reason=invalid_arguments stage=arguments expected=--submission,FILE,[--verify]\n";
+    bool verify = false, first_draw = false;
+    if (argc < 3 || argc > 5 || std::string_view(argv[1]) != "--submission") {
+        std::cerr << "reason=invalid_arguments stage=arguments expected=--submission,FILE,[--first-draw],[--verify]\n";
         return 1;
     }
-    return replay(read_capture(argv[2]), verify);
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view option = argv[i];
+        if (option == "--verify") verify = !verify;
+        else if (option == "--first-draw") first_draw = !first_draw;
+        else {
+            std::cerr << "reason=invalid_arguments stage=arguments expected=--submission,FILE,[--first-draw],[--verify]\n";
+            return 1;
+        }
+    }
+    if ((argc == 4 && !verify && !first_draw) || (argc == 5 && !(verify && first_draw))) {
+        std::cerr << "reason=invalid_arguments stage=arguments expected=--submission,FILE,[--first-draw],[--verify]\n";
+        return 1;
+    }
+    return replay(read_capture(argv[2]), verify, first_draw);
 } catch (const Error& e) {
     // Submission metadata is untrusted until the entire PS5S validates.
     std::cerr << "reason=" << e.reason << " stage=submission byte_offset=" << e.offset;

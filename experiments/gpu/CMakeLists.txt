@@ -316,6 +316,11 @@ if(APPLE)
         add_executable(gpu_observed_test ../../tests/gpu/observed_batch.cpp)
         target_link_libraries(gpu_observed_test PRIVATE gpu_batch_renderer)
         add_test(NAME gpu.observed.batch COMMAND gpu_observed_test)
+
+        add_executable(gpu_first_draw_batch_test ../../tests/gpu/first_draw_batch.mm)
+        target_link_libraries(gpu_first_draw_batch_test PRIVATE gpu_batch_renderer)
+        add_test(NAME gpu.first_draw.batch COMMAND gpu_first_draw_batch_test)
+        set_tests_properties(gpu.first_draw.batch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
         add_test(NAME gpu.observed.replay COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/gpu/observed_replay.py" "$<TARGET_FILE:gpu_observed_metal>"
             "$<TARGET_FILE:gpu_draw_profiles_fixture>")
@@ -344,6 +349,12 @@ if(BUILD_TESTING)
     add_executable(gpu_capture_draw_inputs_test ../../tests/gpu/capture_draw_inputs.cpp)
     target_link_libraries(gpu_capture_draw_inputs_test PRIVATE ps5_gpu)
     add_test(NAME gpu.draw.capture_inputs COMMAND gpu_capture_draw_inputs_test)
+endif()
+
+if(BUILD_TESTING)
+    add_executable(gpu_first_draw_inputs_test ../../tests/gpu/first_draw_inputs.cpp)
+    target_link_libraries(gpu_first_draw_inputs_test PRIVATE ps5_gpu)
+    add_test(NAME gpu.draw.first_inputs COMMAND gpu_first_draw_inputs_test)
 endif()
 
 if(APPLE AND BUILD_TESTING)

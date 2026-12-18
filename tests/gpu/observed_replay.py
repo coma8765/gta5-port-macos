@@ -72,6 +72,17 @@ for options, passes, verified in (((), "1", "false"), (("--verify",), "2", "true
         draws="3", images="4", width="320", height="180", bytes=str(len(expected)), presented="false",
         passes=passes, verified=verified, origin="generated", queue="17", sequence="93")
 
+first = replay(capture, "--first-draw", "--verify")
+if first.returncode == 77:
+    sys.exit(77)
+assert first.returncode == 0 and first.stdout, first.stderr
+tag, *fields = first.stderr.decode().split()
+assert tag == "offscreen"
+first_fields = dict(field.split("=", 1) for field in fields)
+assert first_fields["draws"] == "1" and first_fields["first_draw_only"] == "true"
+assert first_fields["coverage"] == "true" and first_fields["presented"] == "false"
+assert first_fields["passes"] == "2" and first_fields["verified"] == "true"
+
 for mode in ("mod_nan", "mod_tiny", "mod_huge", "mod_frequency", "mod_phase", "mod_angle", "mod_uv"):
     error = reject(fixture(mode), "--verify")
     assert error["reason"] == ("invalid_modulation_uv" if mode == "mod_uv"

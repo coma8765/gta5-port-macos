@@ -1,5 +1,6 @@
 #pragma once
 #include "batch_renderer.hpp"
+#include "gpu/first_draw_inputs.hpp"
 #include "gpu/draw_requirements.hpp"
 #include "gpu/draw_surfaces.hpp"
 #include "gpu/surface_history.hpp"
@@ -24,6 +25,11 @@ class ObservedBatch {
     std::vector<BatchImage> images;
     std::vector<BatchDraw> draws;
     std::vector<ps5::gpu::SurfaceDependencies> versions;
+
+public:
+    enum class Mode { normal, first_draw };
+
+private:
 
     static BatchFragment batch_profile(ps5::gpu::fragment_resource::Profile profile) {
         using enum ps5::gpu::fragment_resource::Profile;
@@ -84,7 +90,9 @@ class ObservedBatch {
     }
 
     void append(const ps5::gpu::SubmissionCapture& capture, const Event& cmd, Memory memory,
-                ps5::gpu::SurfaceHistory& history) {
+                ps5::gpu::SurfaceHistory& history,
+                ps5::gpu::FramePolicy policy = ps5::gpu::FramePolicy::profiled,
+                ps5::gpu::WindowOffset initial = ps5::gpu::WindowOffset::unknown) {
         using namespace ps5::gpu;
         if (draws.size() >= 128) throw Error{"batch_draw_limit", cmd.offset};
         const Word write_mask = resolve_write_mask(cmd);
@@ -96,8 +104,8 @@ class ObservedBatch {
         const auto profile = fragment.profile;
         const auto sampled = draw_surfaces(cmd, profile);
         versions.push_back(history.draw(sampled, target, cmd.offset));
-        const auto raster = resolve_raster(cmd, target.width, target.height);
-        const PrimitiveViews inputs(cmd, memory);
+        const auto raster = resolve_raster(cmd, target.width, target.height, initial);
+        const PrimitiveViews inputs(cmd, memory, policy);
         const auto view = inputs.checked_vertices();
         auto& owned = storage.emplace_back();
         owned.vertex = resolve_primitive_vertex(capture, cmd);
@@ -151,8 +159,10 @@ class ObservedBatch {
         e.word_address = commands.address + packet * sizeof(Word);
     }
 
-    static FillBatch ordered_fills(const ps5::gpu::SubmissionCapture& capture) try {
-        return FillBatch(capture, FillScope::all);
+    static FillBatch ordered_fills(const ps5::gpu::SubmissionCapture& capture, Mode mode) try {
+        return FillBatch(capture, mode == Mode::first_draw ? FillScope::initial : FillScope::all,
+                         mode == Mode::first_draw ? ps5::gpu::FramePolicy::generic
+                                                   : ps5::gpu::FramePolicy::profiled);
     } catch (ps5::gpu::Error& e) {
         // Dispatch validation retains its location directly. Earlier
         // packet binding checks can fail before the frame is reduced.
@@ -177,12 +187,25 @@ class ObservedBatch {
     }
 
 public:
-    explicit ObservedBatch(const ps5::gpu::SubmissionCapture& capture) : fills(ordered_fills(capture)) {
+    explicit ObservedBatch(const ps5::gpu::SubmissionCapture& capture)
+        : ObservedBatch(capture, Mode::normal) {}
+
+    ObservedBatch(const ps5::gpu::SubmissionCapture& capture, Mode mode)
+        : fills(ordered_fills(capture, mode)) {
         using namespace ps5::gpu;
+        std::optional<FirstDrawInputs> first_plan;
+        if (mode == Mode::first_draw) {
+            first_plan = first_draw_inputs(capture);
+            if (!first_plan->dimensions_valid || !first_plan->surface_history_valid ||
+                !first_plan->all_dependencies_captured)
+                throw Error{"first_draw_not_renderable", first_plan->draw_offset};
+        }
         std::vector<Snapshot> memory;
         for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
         const auto frame = CommandReducer{}.reduce_frame({capture.commands.words,memory},
-                                                         capture.commands.address);
+                                                         capture.commands.address,
+                                                         mode == Mode::first_draw ? FramePolicy::generic
+                                                                                  : FramePolicy::profiled);
         SurfaceHistory history;
         size_t next = 0;
         bool acquired = false, released = true;
@@ -210,7 +233,29 @@ public:
                     history.clear(step.extent, step.expected, cmd.offset);
                 } else {
                     if (!acquired) throw Error{"missing_batch_acquire", cmd.offset};
-                    append(capture, cmd, memory, history);
+                    append(capture, cmd, memory, history,
+                           mode == Mode::first_draw ? FramePolicy::generic : FramePolicy::profiled,
+                           mode == Mode::first_draw && frame.reset_state == 0
+                               ? WindowOffset::verified_reset_zero : WindowOffset::unknown);
+                    if (mode == Mode::first_draw) {
+                        const auto& actual = versions.back();
+                        for (const auto& dependency : first_plan->dependencies) {
+                            if (dependency.kind == FirstDrawDependencyKind::target &&
+                                (dependency.surface_version != actual.before.version ||
+                                 dependency.producer_offset != actual.before.offset))
+                                throw Error{"first_draw_version_mismatch", cmd.offset};
+                            if (dependency.kind == FirstDrawDependencyKind::sampled_image) {
+                                const auto slot = std::ranges::find_if(actual.sampled, [&](const auto& state) {
+                                    return state && state->address == dependency.address;
+                                });
+                                if (slot == actual.sampled.end() ||
+                                    !dependency.surface_version || (*slot)->version != *dependency.surface_version ||
+                                    dependency.producer_offset != (*slot)->offset)
+                                    throw Error{"first_draw_version_mismatch", cmd.offset};
+                            }
+                        }
+                        break;
+                    }
                     released = false;
                 }
                 acquired = false;
@@ -250,5 +295,8 @@ public:
 #endif
     int run(BatchRenderer& renderer, std::vector<uint8_t>& rgba) const {
         return renderer.run(images, draws, draws.back().target, rgba, &fills);
+    }
+    int run_visibility(BatchRenderer& renderer, std::vector<uint8_t>& rgba, bool& visible) const {
+        return renderer.run_visibility(images, draws, draws.back().target, rgba, visible, &fills);
     }
 };

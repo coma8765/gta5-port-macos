@@ -82,6 +82,12 @@ public:
     int run(std::span<const BatchImage> images, std::span<const BatchDraw> draws,
             ps5::gpu::Address final_target, std::vector<uint8_t>& out,
             const FillBatch* fills = nullptr);
+    // Test/diagnostic path only: request a completed Metal boolean visibility
+    // result for the encoded render passes. The normal run/submit paths do not
+    // allocate or attach a visibility buffer.
+    int run_visibility(std::span<const BatchImage>, std::span<const BatchDraw>,
+                       ps5::gpu::Address final_target, std::vector<uint8_t>& out,
+                       bool& visible, const FillBatch* fills = nullptr);
     unsigned translations() const;
     unsigned pipelines() const;
     unsigned allocations() const;

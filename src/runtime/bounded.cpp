@@ -3,6 +3,7 @@
 #include "runtime/session.hpp"
 #include "runtime/agc_buffers.hpp"
 #include "runtime/agc_draw_inputs.hpp"
+#include "runtime/agc_first_draw_inputs.hpp"
 #include "runtime/startup.hpp"
 
 #include <algorithm>
@@ -55,6 +56,12 @@ void Session::capture_register_resources(gpu::SubmissionCapture& capture,
             const auto geometry = capture_agc_geometry_inputs(engine, direct_memory, capture,
                                                               authority.top, authority);
             capture = geometry.capture;
+            // Scalar enrichment is optional, but a successful snapshot belongs
+            // on the raw capture so the existing full generic staging path can
+            // consume it. It never replaces DrawInputRecording::enriched.
+            const auto first = capture_agc_first_draw_inputs(
+                engine, direct_memory, capture, authority.top, dynamic_agc_state, authority);
+            if (!first.failure) capture = first.capture;
             if (recording && geometry.primitive_failure) {
                 recording->enriched.reset();
                 recording->reason = geometry.primitive_failure->reason;

@@ -1,6 +1,7 @@
 #pragma once
 #include "cache_stats.hpp"
 #include "gpu/fill_dispatch.hpp"
+#include "gpu/commands.hpp"
 
 #ifdef __OBJC__
 #import <Metal/Metal.h>
@@ -34,7 +35,8 @@ public:
         Value expected;
         std::size_t offset, prior_draws, slot;
     };
-    explicit FillBatch(const ps5::gpu::SubmissionCapture&, FillScope = FillScope::initial);
+    explicit FillBatch(const ps5::gpu::SubmissionCapture&, FillScope = FillScope::initial,
+                       ps5::gpu::FramePolicy = ps5::gpu::FramePolicy::profiled);
     StepInfo step(std::size_t index) const {
         const auto& s = steps.at(index);
         return {extent(s.slot), s.expected, s.offset, s.prior_draws, s.slot};
