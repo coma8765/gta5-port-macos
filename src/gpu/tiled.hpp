@@ -40,14 +40,18 @@ inline bool unbound_image(std::array<Word,8> image, std::array<Word,4> sampler) 
     return image == std::array<Word,8>{};
 }
 
-inline TiledSurface tiled_image(std::array<Word,8> image, std::array<Word,4> sampler) {
-    if (unbound_image(image, sampler)) throw Error{"null_image", 0, 0, 0, "resource"};
+inline TiledSurface tiled_image_geometry(std::span<const Word,8> image) {
     if ((image[1] & ~0xc00000ffu) != (56u << 20) || (image[2] & ~0x0fffcfffu) ||
         image[3] != 0x91b00fac || image[4] || image[5] != 0x700000 || image[6] || image[7])
         throw Error{"unsupported_tiled_image", 0, 0, 0, "resource"};
     return rgba_tiles((Address(image[0]) << 8) | (Address(image[1] & 255) << 40),
                       1 + (image[1] >> 30) + ((image[2] & 4095) << 2),
                       1 + (image[2] >> 14));
+}
+
+inline TiledSurface tiled_image(std::array<Word,8> image, std::array<Word,4> sampler) {
+    if (unbound_image(image, sampler)) throw Error{"null_image", 0, 0, 0, "resource"};
+    return tiled_image_geometry(image);
 }
 
 inline TiledSurface tiled_target(const CommandEvent& draw) {

@@ -5,6 +5,7 @@
 #include "compiled_artifact.hpp"
 #include "gpu/tiled.hpp"
 #include "gpu/metal/metal_blend.hpp"
+#include "gpu/metal/compiled_sampling.hpp"
 #include "gpu/primitive_views.hpp"
 #include "gpu/first_draw_inputs.hpp"
 #include "gpu/metal/ordered_frame.hpp"
@@ -172,7 +173,8 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
         CompiledBinding entry{word(b[@"set"]), word(b[@"binding"]), kind, role,
                               word(b[@"count"]), boolean(b[@"read_only"]), words(b[@"guest_descriptor"]),
                               words(b[@"buffer_extent"]), words(b[@"buffer_read_bound"]),
-                              flags(b[@"buffer_written"]), flags(b[@"buffer_atomic"]), {}};
+                              flags(b[@"buffer_written"]), flags(b[@"buffer_atomic"]), {}, std::nullopt};
+        if (id shape = b[@"image_shape"]) entry.image_shape = word(shape);
         if (id samplers = b[@"image_samplers"])
             for (id mask in array(samplers, 64)) entry.image_samplers.push_back(integer(mask, UINT64_MAX));
         if (!entry.count || !slots.emplace(entry.descriptor_set, entry.binding).second)
@@ -372,12 +374,17 @@ bool live_descriptor(const CommandEvent& draw, const std::array<Word,N>& descrip
     return false;
 }
 
-metal::SampledSurfaces compiled_samples(const CompiledModule& fragment, const CommandEvent& draw) {
+struct CompiledSamples {
+    metal::SampledSurfaces images;
+    CompiledSampler sampler;
+};
+
+CompiledSamples compiled_samples(const CompiledModule& fragment, const CommandEvent& draw) {
     const auto& images = binding(fragment, CompiledBindingKind::sampled_image, CompiledBindingRole::guest_images, 68, draw.offset);
     const auto& samplers = binding(fragment, CompiledBindingKind::sampler, CompiledBindingRole::guest_samplers, 122, draw.offset);
     metal::SampledSurfaces result{};
     std::array<Word,4> sampling{};
-    if (!images.count || images.count > result.size() || samplers.count != 1 ||
+    if (!images.count || images.count > result.size() || images.image_shape != 1 || samplers.count != 1 ||
         images.guest_descriptor.size() != images.count * 8 || samplers.guest_descriptor.size() != sampling.size() ||
         (!images.image_samplers.empty() && (images.image_samplers.size() != images.count ||
          !std::ranges::all_of(images.image_samplers, [](uint64_t mask) { return mask == 1; }))))
@@ -385,14 +392,20 @@ metal::SampledSurfaces compiled_samples(const CompiledModule& fragment, const Co
     std::ranges::copy(samplers.guest_descriptor, sampling.begin());
     if (!live_descriptor(draw, sampling))
         throw Error{"compiled_sampler_metadata_mismatch", draw.offset, 0, 0, "renderer"};
+    const auto sampler = decode_compiled_sampler(sampling, draw.offset);
     for (size_t i = 0; i < images.count; ++i) {
         std::array<Word,8> image{};
         std::copy_n(images.guest_descriptor.begin() + i * image.size(), image.size(), image.begin());
         if (!live_descriptor(draw, image))
             throw Error{"compiled_image_metadata_mismatch", draw.offset, 0, 0, "renderer"};
-        if (!unbound_image(image, sampling)) result[i] = tiled_image(image, sampling);
+        if (null_compiled_image(image)) {
+            if (!supports_compiled_null_sampling(fragment.spirv))
+                throw Error{"unsupported_compiled_null_image_operation", draw.offset, 0, 0, "renderer"};
+        } else {
+            result[i] = tiled_image_geometry(image);
+        }
     }
-    return result;
+    return {result, sampler};
 }
 
 StageResources ordered_fragment_resources(const CompiledModule& fragment, const CommandEvent& draw,
@@ -447,17 +460,13 @@ StageResources ordered_fragment_resources(const CompiledModule& fragment, const 
 void encode_draw(id<MTLDevice> device, id<MTLCommandBuffer> commands, const CommandEvent& draw,
                  const PreparedPipeline& prepared, const StageResources& vertex_resources,
                  const StageResources& fragment_resources, id<MTLTexture> target_texture,
-                 NSArray<id<MTLTexture>>* sampled_textures, id<MTLBuffer> visibility = nil) {
+                 NSArray<id<MTLTexture>>* sampled_textures, CompiledSampler sampling,
+                 id<MTLBuffer> visibility = nil) {
     const auto reject = [&](const char* reason) {
         return Error{reason, draw.offset, 0, 0, "renderer"};
     };
     const auto& [pipeline, vertices, raster] = prepared;
-    auto sd = [MTLSamplerDescriptor new];
-    sd.minFilter = MTLSamplerMinMagFilterNearest;
-    sd.magFilter = MTLSamplerMinMagFilterNearest;
-    sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
-    sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
-    auto sampler = [device newSamplerStateWithDescriptor:sd];
+    auto sampler = metal::compiled_sampler(device, sampling);
     const size_t vertex_prefix = size_t(raster.first_vertex) * vertices.stride;
     if (vertex_prefix > 16u * 1024 * 1024 || vertices.bytes.size() > 16u * 1024 * 1024 - vertex_prefix)
         throw reject("compiled_vertex_upload_budget");
@@ -552,7 +561,8 @@ int replay_compiled_draw(const CompiledDraw& compiled, const SubmissionCapture& 
             binding(compiled.fragment, CompiledBindingKind::storage_buffer, CompiledBindingRole::guest_buffers, 65, draw.offset),
             snapshots, fills, {parameter_buffer(draw), phase_buffer(draw)}, draw.offset);
 
-        const auto samples = compiled_samples(compiled.fragment, draw);
+        const auto sampling = compiled_samples(compiled.fragment, draw);
+        const auto& samples = sampling.images;
         if (!samples[0] || samples[1] || samples[2]) throw reject("unsupported_first_draw_sampled_layout");
         const auto sampled = *samples[0];
 
@@ -627,7 +637,7 @@ int replay_compiled_draw(const CompiledDraw& compiled, const SubmissionCapture& 
         if (!visibility) throw reject("compiled_metal_visibility_allocation");
         *static_cast<uint64_t*>(visibility.contents) = 0;
         encode_draw(device, commands, draw, prepared, vertex_resources, fragment_resources,
-                    target_texture, @[sampled_texture], visibility);
+                    target_texture, @[sampled_texture], sampling.sampler, visibility);
         [commands commit];
         [commands waitUntilCompleted];
         if (commands.status != MTLCommandBufferStatusCompleted) throw reject("compiled_metal_execution_failed");
@@ -660,6 +670,7 @@ NSDictionary* json_file(const char* path) {
 struct OrderedArtifact {
     CompiledDraw draw;
     std::vector<uint8_t> library;
+    CompiledSampler sampler{};
 };
 
 std::string artifact_path(const std::filesystem::path& root, id value) {
@@ -673,6 +684,113 @@ std::string artifact_path(const std::filesystem::path& root, id value) {
     if (relative.is_absolute() || std::ranges::find(relative, "..") != relative.end())
         fail("invalid_ordered_artifact_path");
     return (root / relative).string();
+}
+
+void validate_pack_stage(const CompiledModule& module, NSDictionary* stage) {
+    const bool vertex = module.stage == CompiledStage::vertex;
+    NSString* entry = vertex ? @"vertex_main" : @"fragment_main";
+    const auto remap = object(stage[@"binding_remap"]);
+    if (![entry isEqual:remap[@"entry_point"]] || array(remap[@"resources"], 16).count != module.bindings.size())
+        fail("unsupported_ordered_pack_stage_abi");
+    size_t buffers = 0;
+    std::set<std::pair<Word, Word>> slots;
+    for (id item in array(remap[@"resources"], 16)) {
+        const auto resource = object(item);
+        const auto set = word(resource[@"set"]), binding = word(resource[@"binding"]);
+        const auto found = std::ranges::find_if(module.bindings, [&](const auto& expected) {
+            return set == expected.descriptor_set && binding == expected.binding;
+        });
+        if (set || found == module.bindings.end() || !slots.emplace(set, binding).second ||
+            word(resource[@"count"]) != found->count)
+            fail("ordered_pack_binding_identity_mismatch");
+
+        const Word index = word(resource[@"metal_index"]);
+        NSString* space = resource[@"metal_namespace"];
+        NSString* type = resource[@"type"];
+        if (found->kind == CompiledBindingKind::storage_buffer && found->role == CompiledBindingRole::guest_buffers &&
+            found->count > 0 && found->count <= 2 && !buffers &&
+            [@"buffer" isEqual:space] && [@"storage_buffer" isEqual:type] && index == 1 &&
+            boolean(resource[@"needs_byte_size"])) {
+            buffers = found->count;
+        } else if (!vertex && found->kind == CompiledBindingKind::sampled_image &&
+                   found->role == CompiledBindingRole::guest_images && found->count > 0 && found->count <= 3 &&
+                   [@"texture" isEqual:space] && [@"sampled_image" isEqual:type] && index == 0 &&
+                   [@"float" isEqual:resource[@"sample_scalar"]] && [@"2d" isEqual:resource[@"shape"]]) {
+            // The compiled shader binds the complete 2D float texture array.
+        } else if (!vertex && found->kind == CompiledBindingKind::sampler &&
+                   found->role == CompiledBindingRole::guest_samplers && found->count == 1 &&
+                   [@"sampler" isEqual:space] && [@"sampler" isEqual:type] && index == 0) {
+            // A single runtime sampler serves the proved image/sampler pairs.
+        } else {
+            fail("unsupported_ordered_pack_resource_abi");
+        }
+        const auto indices = array(resource[@"element_indices"], 3);
+        if (indices.count != found->count) fail("unsupported_ordered_pack_resource_abi");
+        for (size_t i = 0; i < indices.count; ++i)
+            if (word(indices[i]) != index + i) fail("unsupported_ordered_pack_resource_abi");
+    }
+
+    id push = remap[@"push_constant"];
+    id size_table = remap[@"buffer_size_table"];
+    if (!buffers) {
+        // Optimized Fragment stages without storage can retain producer
+        // push bytes although the translated module has no declaration.
+        if (vertex || push != NSNull.null || size_table != NSNull.null)
+            fail("unsupported_ordered_pack_push_abi");
+        return;
+    }
+    const auto push_desc = object(push), table = object(size_table);
+    if (module.push_offset || word(push_desc[@"metal_index"]) || word(push_desc[@"declared_bytes"]) != 128 ||
+        word(push_desc[@"required_payload_bytes"]) > module.push_constants.size() ||
+        word(table[@"metal_index"]) != 25 || word(table[@"minimum_bytes"]) > 3 * sizeof(Word))
+        fail("unsupported_ordered_pack_push_abi");
+    const auto indices = array(table[@"uint_indices"], 2);
+    if (indices.count != buffers) fail("unsupported_ordered_pack_size_abi");
+    for (size_t i = 0; i < indices.count; ++i)
+        if (word(indices[i]) != i + 1) fail("unsupported_ordered_pack_size_abi");
+}
+
+std::vector<uint8_t> load_pack_library(const std::filesystem::path& root, NSDictionary* pack,
+                                      NSDictionary* packed_row, NSDictionary* export_row,
+                                      const std::filesystem::path& export_root, const CompiledDraw& draw) {
+    if (word(packed_row[@"ordinal"]) != word(export_row[@"ordinal"]) ||
+        word(packed_row[@"packet_word_offset"]) != draw.packet_word_offset ||
+        word(packed_row[@"first_vertex"]) != draw.first_vertex || word(packed_row[@"vertex_count"]) != draw.vertex_count ||
+        ![export_row[@"pair_id"] isEqual:packed_row[@"pair_id"]])
+        fail("ordered_pack_draw_identity_mismatch");
+    if (![@"translated" isEqual:packed_row[@"status"]])
+        throw Error{"ordered_pack_translation_unavailable", draw.packet_word_offset, 0, 0, "packet"};
+
+    const auto metadata = artifact_path(root, packed_row[@"metal_translation_manifest"]);
+    const auto metadata_bytes = read(metadata.c_str());
+    if (![digest(metadata_bytes) isEqual:packed_row[@"metal_translation_manifest_sha256"]])
+        fail("ordered_pack_translation_manifest_mismatch");
+    const auto translation = object([NSJSONSerialization JSONObjectWithData:
+        [NSData dataWithBytes:metadata_bytes.data() length:metadata_bytes.size()] options:0 error:nil]);
+    if (word(translation[@"version"]) != 1 || ![@"translated" isEqual:translation[@"status"]] ||
+        ![pack[@"capture_sha256"] isEqual:translation[@"capture_sha256"]] ||
+        ![pack[@"source_frame_sha256"] isEqual:translation[@"source_frame_sha256"]] ||
+        ![pack[@"toolchain_sha256"] isEqual:translation[@"toolchain_sha256"]] ||
+        ![packed_row[@"pair_id"] isEqual:translation[@"pair_id"]])
+        fail("ordered_pack_translation_manifest_mismatch");
+
+    const auto verify = [&](NSString* name, const CompiledModule& module) {
+        const auto exported = object(export_row[name]), packed = object(packed_row[name]);
+        const auto variant = object(translation[name]);
+        const auto reflection = artifact_path(export_root, exported[@"reflection"]);
+        if (![digest(module.spirv) isEqual:variant[@"module_sha256"]] ||
+            ![exported[@"request_sha256"] isEqual:variant[@"request_sha256"]] ||
+            ![variant[@"binding_remap"] isEqual:packed[@"binding_remap"]] ||
+            ![digest(read(reflection.c_str())) isEqual:packed[@"reflection_sha256"]])
+            fail("ordered_pack_stage_identity_mismatch");
+        validate_pack_stage(module, variant);
+    };
+    verify(@"vertex", draw.vertex);
+    verify(@"fragment", draw.fragment);
+    const auto path = artifact_path(root, translation[@"artifact_path"]);
+    auto bytes = read(path.c_str());
+    if (![digest(bytes) isEqual:translation[@"artifact_sha256"]]) fail("ordered_pack_library_hash_mismatch");
+    return bytes;
 }
 
 int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture& capture,
@@ -729,14 +847,8 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         if (!texture) throw reject("compiled_metal_texture_allocation");
         textures.emplace(address, texture);
     }
-    auto zero_desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                   width:1 height:1 mipmapped:NO];
-    zero_desc.storageMode = MTLStorageModeShared;
-    zero_desc.usage = MTLTextureUsageShaderRead;
-    auto zero_texture = [device newTextureWithDescriptor:zero_desc];
+    auto zero_texture = metal::compiled_null_texture(device);
     if (!zero_texture) throw reject("compiled_metal_texture_allocation");
-    const uint32_t zero = 0;
-    [zero_texture replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&zero bytesPerRow:sizeof(zero)];
 
     auto queue = [device newCommandQueue];
     auto commands = [queue commandBuffer];
@@ -782,7 +894,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             [samples addObject:sample ? textures.at(sample->address) : zero_texture];
         }
         encode_draw(device, commands, draw.packet, ready.graphics, ready.vertex, ready.fragment,
-                    textures.at(draw.target.address), samples);
+                    textures.at(draw.target.address), samples, artifacts[i].sampler);
     }
     [commands commit];
     [commands waitUntilCompleted];
@@ -798,7 +910,8 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
 }
 
 int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8_t> bytes,
-                         const char* manifest_path, const char* registration_path, bool plan_only, size_t diagnostic_prefix) {
+                         const char* manifest_path, const char* registration_path, bool plan_only, size_t diagnostic_prefix,
+                         const char* metal_pack_path) {
     @autoreleasepool {
         const auto root = std::filesystem::path(manifest_path).parent_path();
         const auto manifest = json_file(manifest_path);
@@ -818,6 +931,20 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
         if (!profile_control && (word(manifest[@"queue"]) != capture.queue_id ||
                                  word(manifest[@"sequence"]) != capture.sequence))
             fail("ordered_frame_capture_mismatch");
+        NSDictionary* metal_pack = nil;
+        NSArray* packed_draws = nil;
+        std::filesystem::path pack_root;
+        if (metal_pack_path) {
+            if (profile_control) fail("ordered_metal_pack_requires_compiled_artifacts");
+            pack_root = std::filesystem::path(metal_pack_path).parent_path();
+            metal_pack = json_file(metal_pack_path);
+            packed_draws = array(metal_pack[@"draws"], 128);
+            if (word(metal_pack[@"version"]) != 1 || ![digest(bytes) isEqual:metal_pack[@"capture_sha256"]] ||
+                ![digest(read(manifest_path)) isEqual:metal_pack[@"source_frame_sha256"]] ||
+                word(metal_pack[@"queue"]) != capture.queue_id || word(metal_pack[@"sequence"]) != capture.sequence ||
+                packed_draws.count != array(manifest[@"draws"], 128).count)
+                fail("ordered_metal_pack_capture_mismatch");
+        }
         std::vector<OrderedArtifact> artifacts;
         std::vector<Snapshot> snapshots;
         for (const auto& resource : capture.resources) snapshots.push_back({resource.address, resource.bytes});
@@ -854,6 +981,8 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                 const auto entry = object(entries[index]);
                 if ([@"unavailable" isEqual:entry[@"status"]])
                     throw Error{"ordered_draw_artifact_unavailable", draw.offset, 0, 0, "packet"};
+                if (metal_pack && ![@"translated" isEqual:object(packed_draws[index])[@"status"]])
+                    throw Error{"ordered_pack_translation_unavailable", draw.offset, 0, 0, "packet"};
                 auto artifact = load_artifact(entry);
                 const auto& pair = artifact.draw;
                 validate_compiled_draw(pair, capture, draw);
@@ -870,17 +999,21 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                     snapshots, fills, {views.viewport_buffer(), views.dimensions_buffer()}, draw.offset, &writes);
                 (void)ordered_fragment_resources(pair.fragment, draw, snapshots, fills, writes);
                 const auto sampled = compiled_samples(pair.fragment, draw);
-                if (!plan_only) {
+                if (metal_pack) {
+                    artifact.library = load_pack_library(pack_root, metal_pack, object(packed_draws[index]),
+                                                         entry, root, pair);
+                } else if (!plan_only) {
                     const std::filesystem::path translation = artifact_path(root, entry[@"metal_translation_manifest"]);
                     const auto meta = json_file(translation.c_str());
                     const auto library = artifact_path(translation.parent_path(), meta[@"metallib"]);
                     const char* metal_paths[]{library.c_str(), translation.c_str()};
                     artifact.library = load_translation(pair, metal_paths);
-                    if (artifact.library.size() > artifact_budget) fail("ordered_frame_artifact_budget");
-                    artifact_budget -= artifact.library.size();
                 }
+                if (artifact.library.size() > artifact_budget) fail("ordered_frame_artifact_budget");
+                artifact_budget -= artifact.library.size();
+                artifact.sampler = sampled.sampler;
                 artifacts.push_back(std::move(artifact));
-                return sampled;
+                return sampled.images;
             }, diagnostic_prefix);
         if (plan.complete && !profile_control && plan.draws.size() != entries.count) fail("extra_ordered_draw_artifact");
         if (plan_only) {

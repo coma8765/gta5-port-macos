@@ -1,5 +1,7 @@
 #include "gpu/metal/ordered_frame.hpp"
 
+#include <string_view>
+
 namespace ps5::gpu::metal {
 
 OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayRegistration registration,
@@ -63,7 +65,18 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
         } else {
             if (!acquired) throw Error{"missing_batch_acquire", packet.offset, 0, 0, "packet"};
             const auto target = tiled_target(packet);
-            const auto sampled = sampled_at(packet, draws.size(), fills, writes);
+            const auto sampled = [&] {
+                try {
+                    return sampled_at(packet, draws.size(), fills, writes);
+                } catch (Error& error) {
+                    error.draw_index = draws.size();
+                    if (error.offset < packet.offset && (!error.stage || std::string_view(error.stage) == "resource") &&
+                        std::string_view(error.reason) != "replay_memory_write_alias" &&
+                        std::string_view(error.reason) != "unsupported_replay_memory_write")
+                        error.offset = packet.offset;
+                    throw;
+                }
+            }();
             const auto versions = history.draw(sampled, target, packet.offset);
             writes.require_unchanged(target.address, target.size, packet.offset, versions.before.offset);
             for (size_t i = 0; i < sampled.size(); ++i)

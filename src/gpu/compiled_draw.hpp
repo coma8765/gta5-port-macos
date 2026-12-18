@@ -25,6 +25,7 @@ struct CompiledBinding {
     std::vector<Word> guest_descriptor, buffer_extent, buffer_read_bound;
     std::vector<bool> buffer_written, buffer_atomic;
     std::vector<uint64_t> image_samplers;
+    std::optional<Word> image_shape;
 };
 
 struct CompiledSpecialization {
