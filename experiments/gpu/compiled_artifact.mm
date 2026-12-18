@@ -157,6 +157,10 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
     module.runtime_abi = word(fields[@"runtime_abi_version"]);
     module.physical_address_abi = word(fields[@"bda_abi_version"]);
     module.push_offset = word(fields[@"push_constant_offset_bytes"]);
+    if (id count = fields[@"runtime_image_count"]) module.runtime_image_count = word(count);
+    if (id offset = fields[@"memory_offset_dword"]) module.memory_offset_dword = word(offset);
+    if (id count = fields[@"shader_data_dwords"]) module.shader_data_dwords = word(count);
+    if (id registers = fields[@"shader_data_user_words"]) module.shader_data_user_words = words(registers);
     if (!module.guest_entry || module.guest_entry % 4 || !module.runtime_abi ||
         code.size() % 4 || code.size() / 4 != word(fields[@"spirv_words"]))
         fail("invalid_compiled_stage_metadata");
@@ -212,6 +216,8 @@ struct StageResources {
     std::array<uint8_t,128> push{};
     std::array<Word,3> sizes{};
     std::vector<std::span<const uint8_t>> buffers;
+    std::span<const Word> shader_data;
+    Word storage_base = 1;
 };
 
 StageResources stage_resources(const CompiledModule& module, const CompiledBinding& storage,
@@ -272,15 +278,22 @@ void bind_stage(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder,
         if (vertex) [encoder setVertexBytes:payload.data() length:sizeof(payload) atIndex:index];
         else [encoder setFragmentBytes:payload.data() length:sizeof(payload) atIndex:index];
     };
-    bytes(resources.push, 0);
+    if (resources.shader_data.empty()) {
+        bytes(resources.push, 0);
+    } else {
+        auto data = [device newBufferWithBytes:resources.shader_data.data() length:resources.shader_data.size_bytes()
+                                         options:MTLResourceStorageModeShared];
+        if (!data) throw Error{"compiled_metal_shader_data_allocation", offset, 0, 0, "renderer"};
+        [encoder setFragmentBuffer:data offset:0 atIndex:1];
+    }
     bytes(resources.sizes, 25);
     for (size_t i = 0; i < resources.buffers.size(); ++i) {
         const auto payload = resources.buffers[i];
         auto buffer = [device newBufferWithBytes:payload.data() length:payload.size() options:MTLResourceStorageModeShared];
-        if (!buffer || buffer.length != payload.size() || resources.sizes[1 + i] != payload.size())
+        if (!buffer || buffer.length != payload.size() || resources.sizes[resources.storage_base + i] != payload.size())
             throw Error{"compiled_metal_storage_allocation", offset, 0, 0, "renderer"};
-        if (vertex) [encoder setVertexBuffer:buffer offset:0 atIndex:i + 1];
-        else [encoder setFragmentBuffer:buffer offset:0 atIndex:i + 1];
+        if (vertex) [encoder setVertexBuffer:buffer offset:0 atIndex:resources.storage_base + i];
+        else [encoder setFragmentBuffer:buffer offset:0 atIndex:resources.storage_base + i];
     }
 }
 
@@ -450,16 +463,38 @@ StageResources ordered_fragment_resources(const CompiledModule& fragment, const 
                                           std::span<const Snapshot> snapshots, const FillBatch& fills,
                                           const metal::ReplayWrites& writes) {
     StageResources result{};
-    if (fragment.push_offset || fragment.push_constants.empty() || fragment.push_constants.size() > 128)
+    const auto data = std::ranges::find(fragment.bindings, CompiledBindingRole::shader_data, &CompiledBinding::role);
+    const bool materialized = data != fragment.bindings.end();
+    if (fragment.push_offset || fragment.push_constants.size() > 128 ||
+        (materialized && !fragment.push_constants.empty()))
         throw Error{"unsupported_metal_compiled_push_layout", draw.offset, 0, 0, "renderer"};
-    std::ranges::copy(fragment.push_constants, result.push.begin());
-    if (fragment.bindings.size() == 2) return result;
-    if (fragment.bindings.size() != 3)
-        throw Error{"unsupported_metal_compiled_binding_layout", draw.offset, 0, 0, "renderer"};
+    if (materialized) {
+        const size_t users = fragment.shader_data_user_words.size();
+        if (fragment.bindings.size() != 4 || data->kind != CompiledBindingKind::storage_buffer ||
+            data->descriptor_set || data->binding != 127 || data->count != 1 ||
+            fragment.runtime_image_count || users > 32 || fragment.memory_offset_dword != users ||
+            fragment.shader_data_dwords != users + 1 || data->guest_descriptor.size() != users + 1 ||
+            data->guest_descriptor.back() != 0)
+            throw Error{"unsupported_compiled_shader_data_layout", draw.offset, 0, 0, "renderer"};
+        std::set<Word> registers;
+        for (size_t i = 0; i < users; ++i) {
+            const auto reg = fragment.shader_data_user_words[i];
+            if (reg >= 32 || !registers.insert(reg).second ||
+                draw.get(0x2c0c + reg).value_or(0) != data->guest_descriptor[i])
+                throw Error{"compiled_shader_data_register_mismatch", draw.offset, 0, 0, "renderer"};
+        }
+        result.shader_data = data->guest_descriptor;
+        result.storage_base = 0;
+    } else {
+        std::ranges::copy(fragment.push_constants, result.push.begin());
+        if (fragment.bindings.size() == 2) return result;
+        if (fragment.bindings.size() != 3 || fragment.push_constants.empty())
+            throw Error{"unsupported_metal_compiled_binding_layout", draw.offset, 0, 0, "renderer"};
+    }
 
     const auto& storage = binding(fragment, CompiledBindingKind::storage_buffer, CompiledBindingRole::guest_buffers, 65, draw.offset);
     const size_t count = storage.count;
-    if (!count || count > 2 || storage.guest_descriptor.size() != count * 4 ||
+    if (!count || count > (materialized ? 1 : 2) || storage.guest_descriptor.size() != count * 4 ||
         storage.buffer_extent.size() != count || storage.buffer_read_bound.size() != count ||
         storage.buffer_written != std::vector<bool>(count, false) ||
         storage.buffer_atomic != std::vector<bool>(count, false))
@@ -484,7 +519,7 @@ StageResources ordered_fragment_resources(const CompiledModule& fragment, const 
             if (fill_overlaps(fills.step(i).extent, guest.address(), size))
                 throw Error{"compiled_storage_fill_alias", draw.offset, guest.address(), size, "resource"};
         writes.require_unchanged(guest.address(), size, draw.offset);
-        result.sizes[1 + element] = static_cast<Word>(size);
+        result.sizes[result.storage_base + element] = static_cast<Word>(size);
         try {
             result.buffers.push_back(resource_range(guest.address(), size, snapshots));
         } catch (Error& error) {
@@ -733,6 +768,10 @@ void validate_pack_stage(const CompiledModule& module, NSDictionary* stage) {
     if (![entry isEqual:remap[@"entry_point"]] || array(remap[@"resources"], 16).count != module.bindings.size())
         fail("unsupported_ordered_pack_stage_abi");
     size_t buffers = 0;
+    const bool has_shader_data = std::ranges::any_of(module.bindings, [](const auto& entry) {
+        return entry.role == CompiledBindingRole::shader_data;
+    });
+    const Word storage_base = has_shader_data ? 0 : 1;
     std::set<std::pair<Word, Word>> slots;
     for (id item in array(remap[@"resources"], 16)) {
         const auto resource = object(item);
@@ -748,10 +787,14 @@ void validate_pack_stage(const CompiledModule& module, NSDictionary* stage) {
         NSString* space = resource[@"metal_namespace"];
         NSString* type = resource[@"type"];
         if (found->kind == CompiledBindingKind::storage_buffer && found->role == CompiledBindingRole::guest_buffers &&
-            found->count > 0 && found->count <= 2 && !buffers &&
-            [@"buffer" isEqual:space] && [@"storage_buffer" isEqual:type] && index == 1 &&
+            found->count > 0 && found->count <= (has_shader_data ? 1u : 2u) && !buffers &&
+            [@"buffer" isEqual:space] && [@"storage_buffer" isEqual:type] && index == storage_base &&
             boolean(resource[@"needs_byte_size"])) {
             buffers = found->count;
+        } else if (!vertex && found->role == CompiledBindingRole::shader_data && found->kind == CompiledBindingKind::storage_buffer &&
+                   found->binding == 127 && found->count == 1 && index == 1 &&
+                   [@"buffer" isEqual:space] && [@"storage_buffer" isEqual:type] && !boolean(resource[@"needs_byte_size"])) {
+            // Materialized shader data occupies the former push buffer's separate binding.
         } else if (!vertex && found->kind == CompiledBindingKind::sampled_image &&
                    found->role == CompiledBindingRole::guest_images && found->count > 0 && found->count <= metal::ordered_image_slots &&
                    [@"texture" isEqual:space] && [@"sampled_image" isEqual:type] && index == 0 &&
@@ -772,22 +815,25 @@ void validate_pack_stage(const CompiledModule& module, NSDictionary* stage) {
 
     id push = remap[@"push_constant"];
     id size_table = remap[@"buffer_size_table"];
-    if (!buffers) {
-        // Optimized Fragment stages without storage can retain producer
-        // push bytes although the translated module has no declaration.
-        if (vertex || push != NSNull.null || size_table != NSNull.null)
+    if (push == NSNull.null) {
+        if (vertex || (buffers && !has_shader_data)) fail("unsupported_ordered_pack_push_abi");
+    } else {
+        const auto push_desc = object(push);
+        if (has_shader_data || module.push_offset || word(push_desc[@"metal_index"]) ||
+            word(push_desc[@"declared_bytes"]) != 128 || word(push_desc[@"required_payload_bytes"]) > module.push_constants.size())
             fail("unsupported_ordered_pack_push_abi");
+    }
+    if (!buffers) {
+        if (size_table != NSNull.null) fail("unsupported_ordered_pack_size_abi");
         return;
     }
-    const auto push_desc = object(push), table = object(size_table);
-    if (module.push_offset || word(push_desc[@"metal_index"]) || word(push_desc[@"declared_bytes"]) != 128 ||
-        word(push_desc[@"required_payload_bytes"]) > module.push_constants.size() ||
-        word(table[@"metal_index"]) != 25 || word(table[@"minimum_bytes"]) > 3 * sizeof(Word))
-        fail("unsupported_ordered_pack_push_abi");
+    const auto table = object(size_table);
+    if (word(table[@"metal_index"]) != 25 || word(table[@"minimum_bytes"]) > 3 * sizeof(Word))
+        fail("unsupported_ordered_pack_size_abi");
     const auto indices = array(table[@"uint_indices"], 2);
     if (indices.count != buffers) fail("unsupported_ordered_pack_size_abi");
     for (size_t i = 0; i < indices.count; ++i)
-        if (word(indices[i]) != i + 1) fail("unsupported_ordered_pack_size_abi");
+        if (word(indices[i]) != i + storage_base) fail("unsupported_ordered_pack_size_abi");
 }
 
 std::vector<uint8_t> load_pack_library(const std::filesystem::path& root, NSDictionary* pack,

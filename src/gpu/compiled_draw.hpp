@@ -49,6 +49,8 @@ struct CompiledModule {
     Word push_offset;
     std::vector<uint8_t> push_constants;
     bool physical_addresses;
+    Word runtime_image_count, memory_offset_dword, shader_data_dwords;
+    std::vector<Word> shader_data_user_words;
 };
 
 struct CompiledDraw {
