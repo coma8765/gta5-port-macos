@@ -310,7 +310,10 @@ if(APPLE)
 endif()
 
 if(APPLE)
-    add_executable(gpu_observed_metal observed_probe.cpp)
+    add_executable(gpu_observed_metal observed_probe.cpp compiled_artifact.mm)
+    set_target_properties(gpu_observed_metal PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
+    target_compile_options(gpu_observed_metal PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
+    target_link_libraries(gpu_observed_metal PRIVATE "-framework Foundation" "-framework Metal")
     target_link_libraries(gpu_observed_metal PRIVATE gpu_batch_renderer)
     if(BUILD_TESTING)
         add_executable(gpu_observed_test ../../tests/gpu/observed_batch.cpp)
@@ -321,6 +324,9 @@ if(APPLE)
         target_link_libraries(gpu_first_draw_batch_test PRIVATE gpu_batch_renderer)
         add_test(NAME gpu.first_draw.batch COMMAND gpu_first_draw_batch_test)
         set_tests_properties(gpu.first_draw.batch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+        add_test(NAME gpu.observed.compiled_artifact COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/gpu/compiled_artifact.py" "$<TARGET_FILE:gpu_observed_metal>"
+            "$<TARGET_FILE:gpu_draw_profiles_fixture>")
         add_test(NAME gpu.observed.replay COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/gpu/observed_replay.py" "$<TARGET_FILE:gpu_observed_metal>"
             "$<TARGET_FILE:gpu_draw_profiles_fixture>")
