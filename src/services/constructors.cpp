@@ -1,4 +1,5 @@
 #include "services/constructors.hpp"
+#include "services/memory.hpp"
 #include "services/scalar_math.hpp"
 
 #include <bit>
@@ -42,12 +43,7 @@ void ConstructorServices::invoke(cpu::Engine& engine, unsigned thread, const loa
         auto [base, exponent] = engine.scalar_args(thread);
         engine.set_scalar_result(thread, guest_powf(base, exponent));
     } else if (libc_function_binding(b, trap, "8zTFvBIAIN8")) { // memset
-        if (regs.rdx > 1024 * 1024) throw std::runtime_error("memset_limit");
-        // One checked write validates the entire range before touching any page.
-        const std::vector<uint8_t> bytes(regs.rdx, static_cast<uint8_t>(regs.rsi));
-        if (memory.write(regs.rdi, bytes) != cpu::CopyResult::ok)
-            throw std::runtime_error("memset_write_denied");
-        engine.set_rax(thread, regs.rdi);
+        engine.set_rax(thread, guest_memset(memory, regs.rdi, regs.rsi, regs.rdx));
     } else if (libc_function_binding(b, trap, "YaHc3GS7y7g")) { // _Mtx_init
         if (regs.rsi != 2) throw std::runtime_error("unsupported_mutex_type");
         if (mutexes.size() >= capacity) throw std::runtime_error("mutex_limit");

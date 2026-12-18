@@ -6,6 +6,8 @@
 #include "runtime/restore_checks.hpp"
 #include "runtime/sampler_handoff_checks.hpp"
 #include "runtime/upload_slices.hpp"
+#include "runtime/agc_dynamic.hpp"
+#include "runtime/agc_dynamic_capture.hpp"
 #include "runtime/agc_vertices.hpp"
 #include "services/read.hpp"
 #include "services/constructors.hpp"
@@ -100,6 +102,8 @@ class Session {
     services::Dialogs dialogs;
     services::Uds uds;
     services::Agc agc;
+    DynamicAgcState dynamic_agc_state;
+    bool dynamic_agc{};
     const char* rejected_pixel_writer{};
     const char* rejected_event_caller{};
     std::optional<SamplerHandoffChecks> sampler_handoff;
@@ -162,7 +166,7 @@ class Session {
 public:
     Session(cpu::Engine&, std::span<const unsigned> threads, uint64_t quantum,
             unsigned max_ticks, std::chrono::steady_clock::time_point deadline,
-            bool requires_parallel = false);
+            bool requires_parallel = false, bool dynamic_agc = false);
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
 

@@ -12,9 +12,9 @@ namespace ps5::runtime {
 using Clock = std::chrono::steady_clock;
 
 Session::Session(cpu::Engine& engine, std::span<const unsigned> threads, uint64_t quantum,
-                 unsigned max_ticks, Clock::time_point deadline, bool requires_parallel)
+                 unsigned max_ticks, Clock::time_point deadline, bool requires_parallel, bool dynamic_agc)
     : engine(engine), runnable(threads.begin(), threads.end()), quantum(quantum),
-      max_ticks(max_ticks), deadline(deadline) {
+      max_ticks(max_ticks), deadline(deadline), dynamic_agc(dynamic_agc) {
     if (requires_parallel) throw std::runtime_error("parallel_unsupported");
     if (threads.empty() || !quantum) throw std::invalid_argument("invalid_schedule");
     if (std::unordered_set<unsigned>(threads.begin(), threads.end()).size() != threads.size())

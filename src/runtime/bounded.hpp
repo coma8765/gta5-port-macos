@@ -25,6 +25,7 @@ struct Limits {
     // Synchronous, borrowed snapshot. Observers must not block guest execution.
     std::function<void(const gpu::SubmissionCapture&, std::array<uint64_t, 2>)> observe_submission{};
     bool record_draw_inputs{}; // Explicit live PS5S file requests only.
+    bool dynamic_agc{}; // Opt-in ABI-level AGC dispatch; standard mode is unchanged.
 };
 
 // A best-effort diagnostic. The engine and allocations must still belong

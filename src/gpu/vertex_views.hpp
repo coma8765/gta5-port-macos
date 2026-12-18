@@ -1,5 +1,5 @@
 #pragma once
-#include "gpu/buffer_view.hpp"
+#include "gpu/vertex_range.hpp"
 
 #include <bit>
 #include <cstring>
@@ -10,32 +10,19 @@ namespace ps5::gpu {
 class VertexViews {
     using Descriptors = std::array<std::array<Word, 4>, 2>;
     friend VertexViews resolve_vertex_views(Address, std::span<const Snapshot>);
-    friend BufferView resolve_vertex_attributes(std::span<const Word>, std::span<const Snapshot>, Word, Word);
+    friend BufferView resolve_vertex_attributes(std::span<const Word>, std::span<const Snapshot>, Word, Word,
+                                                FramePolicy);
     VertexViews(Address base, Descriptors descriptors, std::span<const uint8_t> data)
         : address(base), words(descriptors), bytes(data) {}
 
     static VertexViews resolve(const Descriptors& words, std::span<const Snapshot> resources,
-                               Address descriptors, Word count, Word first = 0) {
-        // The stream advertises the unrounded allocation capacity, while
-        // DRAW_INDEX_AUTO selects a bounded range of complete records.
-        constexpr Word stream_capacity = 300 * 8192 / 32;
-        if (!typed_vertex_range(count, first))
-            throw Error{"invalid_vertex_shape", 0, descriptors, 0, "resource"};
-        const Word capacity = count == 6 ? 6 : stream_capacity;
-        auto address = [](const auto& d){ return (Address(d[1] & 0xffff) << 32) | d[0]; };
-        const auto base = address(words[0]);
-        for (std::size_t i = 0; i < words.size(); ++i) {
-            const auto& d = words[i];
-            if (!base || address(d) != base + i * 16 || ((d[1] >> 16) & 0x3fff) != 32 || d[2] != capacity)
-                throw Error{"invalid_vertex_shape", i * 4, descriptors ? descriptors + i * 16 : 0, 16, "resource"};
-        }
-        // Validate address arithmetic for the advertised allocation without
-        // requiring inactive records to be present in the capture.
-        check_resource_range(base, capacity * 32);
-        if (first > capacity || count > capacity - first)
-            throw Error{"invalid_vertex_shape", 0, descriptors, 0, "resource"};
-        const Address start = base + Address(first) * 32;
-        return {start, words, resource_range(start, count * 32, resources)};
+                               Address descriptors, Word count, Word first = 0,
+                               FramePolicy policy = FramePolicy::profiled) {
+        std::array<Word, 8> flat{};
+        std::copy(words[0].begin(), words[0].end(), flat.begin());
+        std::copy(words[1].begin(), words[1].end(), flat.begin() + 4);
+        const auto plan = plan_vertex_range(flat, count, first, policy, descriptors);
+        return {plan.selected_address, words, resource_range(plan.selected_address, plan.selected_bytes, resources)};
     }
 
     void check_attributes() const {
@@ -97,19 +84,20 @@ inline VertexViews resolve_vertex_views(Address descriptors, std::span<const Sna
     VertexViews::Descriptors words;
     static_assert(sizeof(words) == size);
     std::memcpy(words.data(), raw.data(), size);
-    return VertexViews::resolve(words, resources, descriptors, 6);
+    return VertexViews::resolve(words, resources, descriptors, 6, 0, FramePolicy::profiled);
 }
 
 // Direct SH bindings supply the two V#s. Expose only the active range
 // so execution can resolve current writer versions for the fetched fields.
 inline BufferView resolve_vertex_attributes(std::span<const Word> eight_words,
                                             std::span<const Snapshot> resources, Word count = 6,
-                                            Word first = 0) {
+                                            Word first = 0,
+                                            FramePolicy policy = FramePolicy::profiled) {
     if (eight_words.size() != 8)
         throw Error{"invalid_vertex_descriptors", 0, 0, eight_words.size_bytes(), "resource"};
     VertexViews::Descriptors words;
     std::memcpy(words.data(), eight_words.data(), sizeof(words));
-    const auto pair = VertexViews::resolve(words, resources, 0, count, first);
+    const auto pair = VertexViews::resolve(words, resources, 0, count, first, policy);
     pair.check_attributes();
     return {pair.address, 32, count, pair.bytes};
 }

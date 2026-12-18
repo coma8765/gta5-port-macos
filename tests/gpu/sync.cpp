@@ -279,6 +279,39 @@ void test_rejections() {
     Snapshot snapshots[]{{label, table}};
     reject([&]{ queue.reduce_ordered({alias, snapshots}, commands); }, "sync_table_alias", offset);
 }
+
+void test_generic_draw_policy() {
+    constexpr Address commands = 0x123400010000;
+    const std::vector<Word> words{
+        0xc0001200, 9, 0xc004105c, 1, 0, 1, 0, 0,
+        0xc0012d00, 120, 2};
+    CommandReducer queue;
+    reject([&] { queue.reduce_frame({words, {}}, commands); }, "unsupported_draw", 8);
+    const auto frame = queue.reduce_frame({words, {}}, commands, FramePolicy::generic);
+    const auto& draw = std::get<CommandEvent>(frame.events.back());
+    check(draw.count == 120 && draw.first_vertex() == 0 && draw.offset == 8);
+}
+
+void test_generic_metadata() {
+    constexpr Address commands = 0x123400010000;
+    const std::vector<Word> words{
+        0xc0001200, 9, 0xc004105c, 1, 0, 1, 0, 0,
+        0xc0065800, 0x80000040, 2, 0, 0x123, 0, 0x1234, 0x1e345,
+        0xc0064900, 0x06200514, 0x40010000, 0x12345678, 0, 0x12345678, 0, 3,
+        0xc0021018, 1, 7, 0};
+    CommandReducer queue;
+    const auto frame = queue.reduce_frame({words, {}}, commands, FramePolicy::generic);
+    const auto& acquire = std::get<SyncEvent>(frame.events[0]);
+    check(acquire.kind == SyncOp::standalone_acquire && acquire.address == 0x12300 &&
+          acquire.bytes == 2 * 0x100 && acquire.value == 0x1234 && acquire.mask == 0x1e345 &&
+          acquire.standalone_words[0] == 0x80000040);
+    const auto& release = std::get<SyncEvent>(frame.events[1]);
+    check(release.kind == SyncOp::standalone_release && release.standalone_words[0] == 0x06200514 &&
+          release.standalone_value == 0x12345678 && release.address == 0x12345678);
+    check(frame.rendering_wait && frame.rendering_wait->offset == 24 &&
+          frame.rendering_wait->handle == 1 && frame.rendering_wait->index == 7);
+}
+
 }
 
 int main() try {
@@ -288,6 +321,8 @@ int main() try {
     test_rejections();
     test_sequence(0x123400010000, false);
     test_sequence(0x1234000100c4, true);
+    test_generic_draw_policy();
+    test_generic_metadata();
 } catch (const Error& e) {
     std::cerr << e.reason << " offset=" << e.offset << '\n';
     return 1;

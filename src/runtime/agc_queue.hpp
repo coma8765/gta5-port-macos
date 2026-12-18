@@ -6,6 +6,8 @@
 #include <bit>
 #include <cstddef>
 #include <cstring>
+#include <span>
+#include <vector>
 
 namespace ps5::runtime {
 // https://github.com/StonedModder/ps5-3.20_libs/blob/main/libSceAgc.c#L1497
@@ -18,9 +20,10 @@ inline bool reset_queue_binding(const loader::Binding& binding, uint64_t trap) {
 // AnyPS5 7251c7a862859da6026950850db2287ae027ba14, core/libs/SceTypes.hpp:400-409,
 // prx/libSceAgc/Command/src/Packet.cpp:101-113,195-217,238-246.
 // Only the in-place allocation path. No invocation of guest growth callbacks.
-template<size_t N, size_t Preserved = 0>
-uint64_t append_agc_packet(cpu::Engine& engine, uint64_t buffer, const std::array<uint32_t, N>& words) {
-    static_assert(N && N <= 0x4001 && Preserved <= 0x4001 - N && std::endian::native == std::endian::little);
+namespace agc_queue_detail {
+inline uint64_t append(cpu::Engine& engine, uint64_t buffer, std::span<const uint32_t> words,
+                       std::span<uint8_t> prior, std::span<uint8_t> packet) {
+    static_assert(std::endian::native == std::endian::little);
     struct Buffer {
         uint64_t bottom, top, up, down, callback, user_data;
         uint32_t reserved_dw, padding;
@@ -37,18 +40,19 @@ uint64_t append_agc_packet(cpu::Engine& engine, uint64_t buffer, const std::arra
         b.bottom > b.up || b.up > down || down > b.top)
         throw std::runtime_error("invalid_agc_command_cursors");
     const auto count = (down - b.up) / 4;
-    if (count < uint64_t{b.reserved_dw} + N + Preserved || count - b.reserved_dw > UINT32_MAX)
+    if (count < uint64_t{b.reserved_dw} + prior.size() / 4 || count - b.reserved_dw > UINT32_MAX)
         throw std::runtime_error("unsupported_agc_command_capacity");
 
-    std::array<uint8_t, (N + Preserved) * sizeof(uint32_t)> prior{};
     const uint64_t next = b.up + prior.size(); // Bounded by down.
     if ((b.up < buffer + bytes.size() && buffer < next) || !engine.gpu_readable(b.up, prior.size()) ||
         memory.read(b.up, prior) != cpu::CopyResult::ok)
         throw std::runtime_error("invalid_agc_packet_range");
     // A reserved payload keeps its original bytes. One checked write validates
     // the whole extent before publishing the cursor while the guest is paused.
-    auto packet = prior;
-    std::memcpy(packet.data(), words.data(), sizeof(words));
+    if (words.size_bytes() < packet.size())
+        std::memcpy(packet.data() + words.size_bytes(), prior.data() + words.size_bytes(),
+                    packet.size() - words.size_bytes());
+    std::memcpy(packet.data(), words.data(), words.size_bytes());
     if (memory.write(b.up, packet) != cpu::CopyResult::ok)
         throw std::runtime_error("agc_packet_unwritable");
     try {
@@ -60,6 +64,23 @@ uint64_t append_agc_packet(cpu::Engine& engine, uint64_t buffer, const std::arra
         throw;
     }
     return b.up;
+}
+}
+
+template<size_t N, size_t Preserved = 0>
+uint64_t append_agc_packet(cpu::Engine& engine, uint64_t buffer, const std::array<uint32_t, N>& words) {
+    static_assert(N && N <= 0x4001 && Preserved <= 0x4001 - N);
+    std::array<uint8_t, (N + Preserved) * sizeof(uint32_t)> prior{}, packet{};
+    return agc_queue_detail::append(engine, buffer, words, prior, packet);
+}
+
+inline uint64_t append_agc_packet(cpu::Engine& engine, uint64_t buffer,
+                                 std::span<const uint32_t> words, size_t preserved) {
+    if (words.empty() || words.size() > 0x4001 || preserved > 0x4001 - words.size())
+        throw std::runtime_error("unsupported_agc_packet_size");
+    const auto size = (words.size() + preserved) * sizeof(uint32_t);
+    std::vector<uint8_t> prior(size), packet(size);
+    return agc_queue_detail::append(engine, buffer, words, prior, packet);
 }
 
 // AnyPS5, prx/libSceAgc/DcbFlow/src/Control.cpp:39-43. The operation is

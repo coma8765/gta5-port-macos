@@ -154,11 +154,30 @@ void binding() {
     bytes[256 + 28] ^= 1;
     rejects([&]{ fill.code(resource); }, "invalid_fill_binding", 6);
 }
+
+void generic_footprint() {
+    const auto words = dispatch(max_fill_threads + fill_group_size);
+    const auto event = CommandReducer{}.reduce({words, {}}).at(0);
+    rejects([&]{ FillDispatch bounded(event); }, "invalid_fill_grid", 23);
+    const auto footprint = decode_fill_footprint(event);
+    check(footprint.program == pc);
+    check(footprint.output.address == target);
+    check(footprint.output.records == max_fill_threads + fill_group_size);
+    check(footprint.output.stride == 16);
+    check(footprint.output.size == std::size_t(footprint.output.records) * 16);
+    check(footprint.data == value);
+
+    const auto largest = dispatch(0xffffffc0u);
+    const auto largest_event = CommandReducer{}.reduce({largest, {}}).at(0);
+    const auto largest_footprint = decode_fill_footprint(largest_event);
+    check(largest_footprint.output.size == std::size_t(0xffffffc0u) * 16);
+}
 }
 
 int main() try {
     translate();
     binding();
+    generic_footprint();
 } catch (const Error& e) {
     std::cerr << e.reason << " at word " << e.offset << '\n';
     return 1;

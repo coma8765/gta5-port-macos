@@ -44,6 +44,42 @@ void DrawInputRecording::stage(cpu::Engine& engine, const services::DirectMemory
 // command words available for diagnosis. No command execution is implied.
 void Session::capture_register_resources(gpu::SubmissionCapture& capture,
                                          DrawInputRecording* recording) const {
+    if (dynamic_agc && dynamic_agc_state.capture_active()) {
+        DynamicVertexAuthority authority{};
+        if (!capture_dynamic_submission(engine, direct_memory, shaders, capture, dynamic_agc_state,
+                                        &authority)) {
+            if (recording) recording->reason = "unverified_dynamic_provenance";
+            return;
+        }
+        try {
+            const auto geometry = capture_agc_geometry_inputs(engine, direct_memory, capture,
+                                                              authority.top, authority);
+            capture = geometry.capture;
+            if (recording && geometry.primitive_failure) {
+                recording->enriched.reset();
+                recording->reason = geometry.primitive_failure->reason;
+                return;
+            }
+        } catch (const gpu::Error& error) {
+            if (recording) recording->reason = error.reason;
+            return;
+        } catch (...) {
+            if (recording) recording->reason = "geometry_capture_failed";
+            return;
+        }
+        if (recording) {
+            try {
+                recording->enriched = capture_agc_draw_inputs(
+                    engine, direct_memory, capture, authority.top, gpu::FramePolicy::generic, &authority);
+                recording->reason = nullptr;
+            } catch (const gpu::Error& error) {
+                recording->reason = error.reason;
+            } catch (...) {
+                recording->reason = "draw_input_capture_failed";
+            }
+        }
+        return;
+    }
     PausedRegisterCapture{engine, command_buffer, command_base, published_draws, vertex_capture,
                           shaders, direct_memory}.append(capture, recording);
 }
@@ -105,7 +141,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
 
     auto dispatch = [&](unsigned thread, uint64_t stop) {
         Session session(engine, std::array{thread}, 4, limits.max_dispatches - result.dispatches,
-                        deadline);
+                        deadline, false, limits.dynamic_agc);
         session.bind_pad(limits.pad_input);
         if (!result.in_initializer && limits.upload_slices)
             session.enable_upload_slices(limits.max_dispatches, limits.timeout, limits.preserve_join_time);

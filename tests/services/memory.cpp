@@ -173,15 +173,45 @@ void check_bulk_zero(size_t length) {
                         [](uint8_t byte) { return !byte; }), "zero fill or guard bytes");
     require(!memory.reads && memory.writes == 1, "split zero fill");
 }
+
+void check_memset() {
+    Memory memory;
+    std::fill(memory.bytes.begin(), memory.bytes.end(), uint8_t{0xa5});
+    const auto original = memory.bytes;
+    require(guest_memset(memory, 1, 0x1aa, 0) == 1, "empty memset return");
+    require(memory.bytes == original && memory.writes == 1, "empty memset effect");
+    memory.writes = 0;
+    require(guest_memset(memory, 8, 0x1aa, 8) == 8, "memset return");
+    require(std::all_of(memory.bytes.begin() + 8, memory.bytes.begin() + 16,
+                        [](uint8_t byte) { return byte == 0xaa; }), "low-byte memset");
+    require(memory.bytes[7] == 0xa5 && memory.bytes[16] == 0xa5 && memory.writes == 1,
+            "memset guards or split write");
+    auto reject = [&](uint64_t dst, uint64_t value, uint64_t length, std::string_view reason) {
+        const auto before = memory.bytes;
+        try {
+            guest_memset(memory, dst, value, length);
+        } catch (const std::runtime_error& e) {
+            if (e.what() != reason) throw;
+            require(memory.bytes == before, "partial memset on failure");
+            return;
+        }
+        throw std::runtime_error("unexpected memset success");
+    };
+    reject(8, 0, 1048577, "memset_limit");
+    reject(49, 0, 8, "memset_write_denied");
+    reject(UINT64_MAX - 2, 0, 8, "memset_write_denied");
+}
 }
 
 int main() {
     check_binding("Q3VBxCXhUHs#B#C", memcpy_binding, memmove_binding);
     check_binding("+P6FRGH4LfA#B#C", memmove_binding, memcpy_binding);
+    check_binding("8zTFvBIAIN8#B#C", memset_binding, memcpy_binding);
     check_transfer(true);
     check_transfer(false);
     check_bulk_copy(1'804'288);
     check_bulk_copy(2 * 1024 * 1024);
     check_bulk_zero(4'634'048);
     check_bulk_zero(8 * 1024 * 1024);
+    check_memset();
 }

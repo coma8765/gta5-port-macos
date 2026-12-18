@@ -13,6 +13,7 @@ namespace ps5::gpu {
 class PrimitiveViews {
     CommandEvent draw;
     std::span<const Snapshot> memory;
+    FramePolicy policy;
 
     Address pointer(Word low) const {
         const Address lo = draw.require(low);
@@ -38,16 +39,20 @@ class PrimitiveViews {
     }
 
 public:
-    PrimitiveViews(const CommandEvent& command, std::span<const Snapshot> resources)
-        : draw(command), memory(resources) {
-        if (draw.kind != CommandKind::draw || !typed_vertex_range(draw.count, draw.first_vertex()))
+    PrimitiveViews(const CommandEvent& command, std::span<const Snapshot> resources,
+                   FramePolicy frame_policy = FramePolicy::profiled)
+        : draw(command), memory(resources), policy(frame_policy) {
+        if (draw.kind != CommandKind::draw ||
+            (policy == FramePolicy::profiled && !typed_vertex_range(draw.count, draw.first_vertex())))
             throw Error{"unsupported_draw", draw.offset};
     }
+
+    Address vertex_descriptor_address() const { return pointer(0x2c94); }
 
     // Inspect the two adjacent V#s without assuming the shader selects them.
     BufferView vertices() const {
         const auto words = read<8>(pointer(0x2c94));
-        return resolve_vertex_attributes(words, memory, draw.count, draw.first_vertex());
+        return resolve_vertex_attributes(words, memory, draw.count, draw.first_vertex(), policy);
     }
 
     // These lookups require only register state. A capture producer can

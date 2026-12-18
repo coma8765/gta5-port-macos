@@ -8,6 +8,7 @@
 namespace ps5::services {
 inline constexpr auto memcpy_nid = "Q3VBxCXhUHs";
 inline constexpr auto memmove_nid = "+P6FRGH4LfA";
+inline constexpr auto memset_nid = "8zTFvBIAIN8";
 
 inline bool memcpy_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, memcpy_nid);
@@ -15,6 +16,10 @@ inline bool memcpy_binding(const loader::Binding& binding, uint64_t trap) {
 
 inline bool memmove_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, memmove_nid);
+}
+
+inline bool memset_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, memset_nid);
 }
 
 namespace detail {
@@ -43,6 +48,17 @@ inline uint64_t transfer(cpu::GuestMemory& memory, uint64_t dst, uint64_t src, u
 
 inline uint64_t guest_memcpy(cpu::GuestMemory& memory, uint64_t dst, uint64_t src, uint64_t length) {
     return detail::transfer(memory, dst, src, length, detail::Transfer::copy);
+}
+
+// The libc memset ABI permits a byte-valued fill and returns its destination.
+// A single checked write makes the range validation atomic from the guest's
+// perspective, including page tails and wrapped addresses.
+inline uint64_t guest_memset(cpu::GuestMemory& memory, uint64_t dst, uint64_t value, uint64_t length) {
+    if (length > 1024 * 1024) throw std::runtime_error("memset_limit");
+    const std::vector<uint8_t> bytes(length, static_cast<uint8_t>(value));
+    if (memory.write(dst, bytes) != cpu::CopyResult::ok)
+        throw std::runtime_error("memset_write_denied");
+    return dst;
 }
 
 // Only explicitly opted-in calls may exceed the ordinary 1 MiB limit.

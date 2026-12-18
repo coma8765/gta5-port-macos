@@ -164,6 +164,77 @@ void append_fill(SubmissionCapture& c, Address address, Word records = 64, Word 
         1, 1, 1, 1, 0xc0031500, records, 1, 1, 0x61});
 }
 
+void geometry_capture() {
+    auto c = stripped();
+    auto code = std::ranges::find(c.resources, 0x300040000ull, &Resource::address);
+    check(code != c.resources.end());
+    // Keep the registered prefetch but make profile identification fail.
+    const Word unknown = 0xdeadbeef;
+    std::memcpy(code->bytes.data() + sizeof(Word), &unknown, sizeof(Word));
+    Source source;
+    const auto before = c;
+    const auto staged = capture_geometry_inputs(c, source);
+    check(c == before && source.calls.size() == 3);
+    check(staged.resources.size() == c.resources.size() + 3);
+    for (const auto address : {Address{0x12000}, Address{0x13000}, Address{0x14000}})
+        check(std::ranges::find(staged.resources, address, &Resource::address) != staged.resources.end());
+
+    auto overlap = stripped();
+    append_fill(overlap, 0x12000);
+    const auto overlap_before = overlap;
+    size_t provider_calls = 0;
+    try {
+        (void)capture_geometry_inputs(overlap, [&](Address address, std::size_t size) {
+            ++provider_calls;
+            return std::optional<Resource>{};
+        });
+    } catch (const Error& error) {
+        check(std::string_view(error.reason) == "fill_resource_alias");
+        check(provider_calls == 0 && overlap == overlap_before);
+    }
+    if (provider_calls != 0 || overlap != overlap_before)
+        throw std::runtime_error("geometry fill overlap was not rejected atomically");
+
+    auto missing_header = stripped();
+    check(std::erase_if(missing_header.resources, [](const auto& resource) {
+        return resource.address == 0x300010000;
+    }) == 1);
+    const auto missing_header_before = missing_header;
+    provider_calls = 0;
+    bool header_rejected = false;
+    try {
+        (void)capture_geometry_inputs(missing_header, [&](Address, std::size_t) {
+            ++provider_calls;
+            return std::optional<Resource>{};
+        });
+    } catch (const Error& error) {
+        check(std::string_view(error.reason) == "missing_fill_header");
+        check(provider_calls == 0 && missing_header == missing_header_before);
+        header_rejected = true;
+    }
+    if (!header_rejected) throw std::runtime_error("generic fill header loss was accepted");
+
+    auto output = stripped();
+    append_fill(output, 0x700000000);
+    const auto output_before = output;
+    provider_calls = 0;
+    try {
+        (void)capture_geometry_inputs(output, [&](Address, std::size_t) {
+            ++provider_calls;
+            return std::optional<Resource>{};
+        }, [&](const BufferExtent& extent, std::size_t offset) {
+            if (extent.address == 0x700000000)
+                throw Error{"unowned_fill_output", offset, extent.address, extent.size, "resource"};
+        });
+    } catch (const Error& error) {
+        check(std::string_view(error.reason) == "unowned_fill_output");
+        check(error.address == 0x700000000 && error.bytes == 64 * 16);
+        check(provider_calls == 0 && output == output_before);
+        return;
+    }
+    throw std::runtime_error("geometry fill ownership accepted");
+}
+
 void mixed_roundtrip() {
     // Release the original resources and the encoded file before auditing
     // the decoded frame, including the compute overwrite after draw 19.
@@ -469,6 +540,7 @@ void filter_inputs() {
 int main() try {
     alpha_inputs();
     restore();
+    geometry_capture();
     mixed_roundtrip();
     interleaved();
     partial();
