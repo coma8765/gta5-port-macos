@@ -65,6 +65,7 @@ def verify_pack(directory, capture_path, frame_path, metal_nm, validator):
             assert row[name] == source[name]
         assert row["source_status"] == source["status"]
         assert row["input_diagnostics"] == source["missing_or_unsupported_inputs"]
+        stages.update(row.get("unlowered_stage_keys", []))
         for stage in ("vertex", "fragment"):
             result = row[stage]
             if "translation_key" in result:
@@ -81,6 +82,9 @@ def verify_pack(directory, capture_path, frame_path, metal_nm, validator):
             for role in ("msl", "air", "abi"):
                 assert result[f"{role}_sha256"] == sha((directory / result[f"{role}_path"]).read_bytes())
             assert result["binding_remap"] == json.loads((directory / result["abi_path"]).read_bytes())
+            if "barycentric_lowering" in row:
+                spv = (directory / result["translated_spirv_path"]).read_bytes()
+                assert sha(spv) == result["translated_spirv_sha256"] != producer["module_sha256"]
 
         if "pair_id" not in source:
             assert row["status"] == "unavailable" and "metal_translation_manifest" not in row
@@ -93,6 +97,7 @@ def verify_pack(directory, capture_path, frame_path, metal_nm, validator):
         assert sidecar["source_frame_sha256"] == frame_sha and sidecar["capture_sha256"] == capture_sha
         assert sidecar["pair_id"] == row["pair_id"] and sidecar["toolchain_sha256"] == pack["toolchain_sha256"]
         assert sidecar["status"] == row["status"]
+        assert sidecar.get("barycentric_lowering") == row.get("barycentric_lowering")
         if row["status"] == "unavailable":
             assert "reason" in sidecar and "artifact_path" not in sidecar
             continue
@@ -106,6 +111,8 @@ def verify_pack(directory, capture_path, frame_path, metal_nm, validator):
             assert abi["artifact_path"] == sidecar["artifact_path"] and abi["artifact_sha256"] == digest
             for role in ("entry_point", "binding_remap", "request_sha256", "module_sha256", "translation_key"):
                 assert abi[role] == row[stage][role]
+            for role in ("translated_spirv_path", "translated_spirv_sha256"):
+                assert abi.get(role) == row[stage].get(role)
         if library not in tested:
             symbols = subprocess.run([metal_nm, library], check=True, capture_output=True, text=True).stdout
             assert {"vertex_main", "fragment_main"} <= {line.split()[-1] for line in symbols.splitlines() if line}

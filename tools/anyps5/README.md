@@ -190,6 +190,42 @@ A numerically matching location occupied by an ordinary vertex
 parameter cannot supply that value. Such pairs remain explicitly
 unavailable even when their individual AIR files compile.
 
+### Perspective barycentrics for triangle lists
+
+Pass the pinned SPIRV-Tools executables `--spirv-as SPIRV_AS --spirv-dis SPIRV_DIS`
+to enable the optional triangle-list lowering. The pack verifies the original
+SPIR-V and confirms the pinned compiler's emulated smooth barycentric symbol.
+For the supported non-indexed triangle list, it creates a new vertex float3
+output, writes one-hot weights in input-vertex order, and moves the matching
+fragment input to that free location. Ordinary guest parameters stay at their
+original locations. The rasterizer applies center-perspective interpolation
+to the three weights. The pack declines custom or per-vertex payloads and
+any other synthetic interpolation input it cannot prove.
+
+A lowered pair records `barycentric_lowering` and both original and transformed
+SPIR-V digests. The renderer must issue a non-indexed triangle list using the
+recorded `vertex_start` and `vertex_count`. The transformed stages require
+no additional textures or buffers. They add one interpolated varying, and
+the vertex receives Metal's vertex ID. Keep source reflection associated with
+the original module; use the derived Metal sidecar for transformed linkage.
+
+`test_barycentric.py` builds a generated two-triangle control through the
+same rewriter. Compile `metal/test_barycentric.mm` with Foundation and Metal,
+then pass it the generated metallib and the genuine draw 20 and 22 metallibs.
+The test verifies unequal-W perspective weights with a nonzero vertex start
+and creates the genuine triangle PSOs using the corresponding attachment
+formats. The genuine PSO checks do not draw game pixels.
+
+For a descriptor ownership audit without Metal execution, call
+`sample_sources.descriptor_sources` with the active pixel user words,
+producer reflection, Metal binding ABI, known direct SGPR offsets and
+known SRT windows. The callback must resolve a single complete owned
+snapshot for each table. The audit joins descriptors in reflected array
+order, validates the image-to-sampler masks and returns each Metal slot
+with direct, table or null provenance. It does not materialize textures
+or assign surface versions. Run `test_sample_sources.py` for direct,
+table, null, incorrect ownership and incorrect sampler controls.
+
 ## Dynamic storage proof for a renderer
 
 `prove_dynamic_storage.py CAPTURE.ps5s FRAME.json NEW_PROOF.json --packet-word OFFSET`

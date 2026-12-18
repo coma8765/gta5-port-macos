@@ -65,7 +65,8 @@ def capture_draws(data):
         elif opcode == 0x76:
             sh.update(enumerate(args[1:], args[0]))
         elif opcode == 0x2d:
-            draws.append((cursor, args[0], uc.get(0x24a, 0), stage(sh, 0xc8), stage(sh, 8)))
+            require(header == 0xc0012d00 and args[1] == 2, "unsupported_draw_packet")
+            draws.append((cursor, args[0], uc.get(0x24a, 0), stage(sh, 0xc8), stage(sh, 8), uc.get(0x242)))
         cursor = end
     require(cursor == len(words), "invalid_packet_extent")
     return (origin, queue, sequence, pc), draws
@@ -98,7 +99,7 @@ def verify(data, directory, validator):
     attempts, modules = set(), {}
     compiled = available = with_diagnostics = 0
     for ordinal, (row, draw) in enumerate(zip(manifest["draws"], draws), 1):
-        offset, count, first, vs, ps = draw
+        offset, count, first, vs, ps, _ = draw
         require((row['ordinal'], row['packet_word_offset'], row['vertex_count'], row['first_vertex']) == (ordinal, offset, count, first), "draw_packet_mismatch")
         keys = []
         for model, stage, entry in [(0, "vertex", vs), (4, "fragment", ps)]:
