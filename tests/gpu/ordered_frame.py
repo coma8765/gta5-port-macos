@@ -11,7 +11,7 @@ capture = subprocess.check_output([sys.argv[2], "ordered_frame"], timeout=5)
 capture_hash = hashlib.sha256(capture).hexdigest()
 
 
-def run(address, *, slot=0, hash_value=capture_hash, renderer="generated_profiles", draws=(), data=capture):
+def run(address, *, slot=0, hash_value=capture_hash, renderer="generated_profiles", draws=(), data=capture, prefix=None):
     with tempfile.TemporaryDirectory() as directory:
         base = Path(directory)
         submission, manifest, registration = (base / name for name in ("capture.ps5s", "frame.json", "registration.json"))
@@ -20,9 +20,11 @@ def run(address, *, slot=0, hash_value=capture_hash, renderer="generated_profile
                                            queue=1, sequence=1, draws=draws)))
         registration.write_text(json.dumps(dict(version=1, capture_sha256=hashlib.sha256(data).hexdigest(), handle=1, slot=slot,
                                                 address=address, width=320, height=180, row_bytes=1280)))
-        return subprocess.run([sys.argv[1], "--submission", submission, "--ordered-frame", manifest,
-                               "--registration", registration],
-                              capture_output=True, timeout=20)
+        mode = "--ordered-frame" if prefix is None else "--ordered-prefix"
+        args = [sys.argv[1], "--submission", submission, mode, manifest, "--registration", registration]
+        if prefix is not None:
+            args.append(str(prefix))
+        return subprocess.run(args, capture_output=True, timeout=20)
 
 
 def reject(result, reason):
@@ -37,6 +39,9 @@ reject(run(latest, slot=1), "ordered_flip_registration_mismatch")
 reject(run(latest, hash_value="0" * 64), "ordered_frame_capture_mismatch")
 reject(run(base), "ordered_flip_target_not_rendered")
 reject(run(latest, renderer="compiled"), "missing_ordered_draw_artifact")
+reject(run(latest, renderer="compiled", prefix=1), "missing_ordered_draw_artifact")
+reject(run(latest, renderer="compiled", prefix=0), "invalid_ordered_prefix_count")
+reject(run(latest, prefix=1), "ordered_prefix_requires_compiled_artifacts")
 reject(run(latest, renderer="compiled", draws=[dict(status="unavailable", packet_word_offset=192)]),
        "ordered_draw_artifact_unavailable")
 

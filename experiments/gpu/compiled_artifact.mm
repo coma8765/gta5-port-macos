@@ -172,7 +172,9 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
         CompiledBinding entry{word(b[@"set"]), word(b[@"binding"]), kind, role,
                               word(b[@"count"]), boolean(b[@"read_only"]), words(b[@"guest_descriptor"]),
                               words(b[@"buffer_extent"]), words(b[@"buffer_read_bound"]),
-                              flags(b[@"buffer_written"]), flags(b[@"buffer_atomic"])};
+                              flags(b[@"buffer_written"]), flags(b[@"buffer_atomic"]), {}};
+        if (id samplers = b[@"image_samplers"])
+            for (id mask in array(samplers, 64)) entry.image_samplers.push_back(integer(mask, UINT64_MAX));
         if (!entry.count || !slots.emplace(entry.descriptor_set, entry.binding).second)
             fail("invalid_compiled_binding");
         module.bindings.push_back(std::move(entry));
@@ -206,7 +208,7 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
 struct StageResources {
     std::array<uint8_t,128> push{};
     std::array<Word,3> sizes{};
-    std::array<std::span<const uint8_t>,2> buffers;
+    std::vector<std::span<const uint8_t>> buffers;
 };
 
 StageResources stage_resources(const CompiledModule& module, const CompiledBinding& storage,
@@ -224,6 +226,7 @@ StageResources stage_resources(const CompiledModule& module, const CompiledBindi
 
     StageResources result{};
     std::ranges::copy(module.push_constants, result.push.begin());
+    result.buffers.resize(storage.count);
     for (size_t i = 0; i < result.buffers.size(); ++i) {
         const auto* d = storage.guest_descriptor.data() + 4 * i;
         const Address address = d[0] | (Address(d[1] & 0xffff) << 32);
@@ -355,31 +358,96 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
     return {pipeline, vertices, raster};
 }
 
-TiledSurface compiled_sample(const CompiledModule& fragment, const CommandEvent& draw) {
-    const auto reject = [&](const char* reason) {
-        return Error{reason, draw.offset, 0, 0, "renderer"};
-    };
-    const auto& image_binding = binding(fragment, CompiledBindingKind::sampled_image, CompiledBindingRole::guest_images, 68, draw.offset);
-    const auto& sampler_binding = binding(fragment, CompiledBindingKind::sampler, CompiledBindingRole::guest_samplers, 122, draw.offset);
-    std::array<Word,8> image{};
+template<size_t N>
+bool live_descriptor(const CommandEvent& draw, const std::array<Word,N>& descriptor) {
+    const auto count_register = draw.require(0x2c0b);
+    const size_t users = ((count_register >> 1) & 31) | ((count_register >> 22) & 32);
+    if (users > 32) return false;
+    for (size_t i = 0; i + N <= users; i += 4) {
+        bool equal = true;
+        for (size_t j = 0; j < N; ++j)
+            equal &= draw.get(0x2c0c + i + j) == descriptor[j];
+        if (equal) return true;
+    }
+    return false;
+}
+
+metal::SampledSurfaces compiled_samples(const CompiledModule& fragment, const CommandEvent& draw) {
+    const auto& images = binding(fragment, CompiledBindingKind::sampled_image, CompiledBindingRole::guest_images, 68, draw.offset);
+    const auto& samplers = binding(fragment, CompiledBindingKind::sampler, CompiledBindingRole::guest_samplers, 122, draw.offset);
+    metal::SampledSurfaces result{};
     std::array<Word,4> sampling{};
-    if (image_binding.count != 1 || sampler_binding.count != 1 ||
-        image_binding.guest_descriptor.size() != image.size() ||
-        sampler_binding.guest_descriptor.size() != sampling.size())
-        throw reject("unsupported_metal_compiled_image_layout");
-    for (Word i = 0; i < image.size(); ++i) image[i] = draw.require(0x2c0c + i);
-    for (Word i = 0; i < sampling.size(); ++i) sampling[i] = draw.require(0x2c14 + i);
-    if (!std::ranges::equal(image, image_binding.guest_descriptor) ||
-        !std::ranges::equal(sampling, sampler_binding.guest_descriptor))
-        throw reject("compiled_image_metadata_mismatch");
-    const auto sampled = tiled_image(image, sampling);
-    return sampled;
+    if (!images.count || images.count > result.size() || samplers.count != 1 ||
+        images.guest_descriptor.size() != images.count * 8 || samplers.guest_descriptor.size() != sampling.size() ||
+        (!images.image_samplers.empty() && (images.image_samplers.size() != images.count ||
+         !std::ranges::all_of(images.image_samplers, [](uint64_t mask) { return mask == 1; }))))
+        throw Error{"unsupported_metal_compiled_image_layout", draw.offset, 0, 0, "renderer"};
+    std::ranges::copy(samplers.guest_descriptor, sampling.begin());
+    if (!live_descriptor(draw, sampling))
+        throw Error{"compiled_sampler_metadata_mismatch", draw.offset, 0, 0, "renderer"};
+    for (size_t i = 0; i < images.count; ++i) {
+        std::array<Word,8> image{};
+        std::copy_n(images.guest_descriptor.begin() + i * image.size(), image.size(), image.begin());
+        if (!live_descriptor(draw, image))
+            throw Error{"compiled_image_metadata_mismatch", draw.offset, 0, 0, "renderer"};
+        if (!unbound_image(image, sampling)) result[i] = tiled_image(image, sampling);
+    }
+    return result;
+}
+
+StageResources ordered_fragment_resources(const CompiledModule& fragment, const CommandEvent& draw,
+                                          std::span<const Snapshot> snapshots, const FillBatch& fills,
+                                          const metal::ReplayWrites& writes) {
+    if (fragment.bindings.size() == 2) {
+        if (fragment.push_offset || fragment.push_constants.empty() || fragment.push_constants.size() > 128)
+            throw Error{"unsupported_metal_compiled_push_layout", draw.offset, 0, 0, "renderer"};
+        StageResources result{};
+        std::ranges::copy(fragment.push_constants, result.push.begin());
+        return result;
+    }
+    if (fragment.bindings.size() != 3)
+        throw Error{"unsupported_metal_compiled_binding_layout", draw.offset, 0, 0, "renderer"};
+    const auto& storage = binding(fragment, CompiledBindingKind::storage_buffer, CompiledBindingRole::guest_buffers, 65, draw.offset);
+    if (storage.count == 2)
+        return stage_resources(fragment, storage, snapshots, fills,
+                                {parameter_buffer(draw), phase_buffer(draw)}, draw.offset, &writes);
+    if (storage.count != 1 || storage.guest_descriptor.size() != 4 || storage.buffer_extent.size() != 1 ||
+        storage.buffer_read_bound != storage.buffer_extent || storage.buffer_written != std::vector<bool>{false} ||
+        storage.buffer_atomic != std::vector<bool>{false} || fragment.push_offset ||
+        fragment.push_constants.empty() || fragment.push_constants.size() > 128)
+        throw Error{"unsupported_metal_compiled_storage", draw.offset, 0, 0, "renderer"};
+
+    std::array<Word,4> descriptor{};
+    std::ranges::copy(storage.guest_descriptor, descriptor.begin());
+    if (descriptor[3]) throw Error{"unsupported_compiled_storage_descriptor", draw.offset, 0, 0, "renderer"};
+    descriptor[3] = 0x4dfac;
+    if (!live_descriptor(draw, descriptor))
+        throw Error{"compiled_storage_descriptor_mismatch", draw.offset, 0, 0, "renderer"};
+    const Float4Buffer guest(descriptor, descriptor[2]);
+    const auto size = storage.buffer_extent[0];
+    if (!size || size % 4 || size > Address(guest.records()) * 16)
+        throw Error{"unsupported_compiled_storage_extent", draw.offset, guest.address(), size, "resource"};
+    for (size_t i = 0; i < fills.dispatches(); ++i)
+        if (fill_overlaps(fills.step(i).extent, guest.address(), size))
+            throw Error{"compiled_storage_fill_alias", draw.offset, guest.address(), size, "resource"};
+    writes.require_unchanged(guest.address(), size, draw.offset);
+    StageResources result{};
+    result.sizes[1] = size;
+    std::ranges::copy(fragment.push_constants, result.push.begin());
+    try {
+        result.buffers.push_back(resource_range(guest.address(), size, snapshots));
+    } catch (Error& error) {
+        error.offset = draw.offset;
+        if (std::string_view(error.reason) == "missing_range") error.reason = "missing_compiled_storage_range";
+        throw;
+    }
+    return result;
 }
 
 void encode_draw(id<MTLDevice> device, id<MTLCommandBuffer> commands, const CommandEvent& draw,
                  const PreparedPipeline& prepared, const StageResources& vertex_resources,
                  const StageResources& fragment_resources, id<MTLTexture> target_texture,
-                 id<MTLTexture> sampled_texture, id<MTLBuffer> visibility = nil) {
+                 NSArray<id<MTLTexture>>* sampled_textures, id<MTLBuffer> visibility = nil) {
     const auto reject = [&](const char* reason) {
         return Error{reason, draw.offset, 0, 0, "renderer"};
     };
@@ -390,8 +458,13 @@ void encode_draw(id<MTLDevice> device, id<MTLCommandBuffer> commands, const Comm
     sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
     sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
     auto sampler = [device newSamplerStateWithDescriptor:sd];
-    auto vertex_data = [device newBufferWithBytes:vertices.bytes.data() length:vertices.bytes.size()
-                                        options:MTLResourceStorageModeShared];
+    const size_t vertex_prefix = size_t(raster.first_vertex) * vertices.stride;
+    if (vertex_prefix > 16u * 1024 * 1024 || vertices.bytes.size() > 16u * 1024 * 1024 - vertex_prefix)
+        throw reject("compiled_vertex_upload_budget");
+    auto vertex_data = [device newBufferWithLength:vertex_prefix + vertices.bytes.size()
+                                          options:MTLResourceStorageModeShared];
+    if (vertex_data) std::memcpy(static_cast<uint8_t*>(vertex_data.contents) + vertex_prefix,
+                                 vertices.bytes.data(), vertices.bytes.size());
     if (!sampler || !vertex_data) throw reject("compiled_metal_draw_resources");
     auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = target_texture;
@@ -404,13 +477,14 @@ void encode_draw(id<MTLDevice> device, id<MTLCommandBuffer> commands, const Comm
     [encoder setVertexBuffer:vertex_data offset:0 atIndex:3];
     bind_stage(device, encoder, vertex_resources, true, draw.offset);
     bind_stage(device, encoder, fragment_resources, false, draw.offset);
-    [encoder setFragmentTexture:sampled_texture atIndex:0];
+    for (NSUInteger slot = 0; slot < sampled_textures.count; ++slot)
+        [encoder setFragmentTexture:sampled_textures[slot] atIndex:slot];
     [encoder setFragmentSamplerState:sampler atIndex:0];
     [encoder setViewport:MTLViewport{raster.x,raster.y,raster.width,raster.height,0,1}];
     [encoder setScissorRect:MTLScissorRect{raster.left,raster.top,raster.scissor_width,raster.scissor_height}];
     if (visibility) [encoder setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:0];
     const auto topology = raster.topology == PrimitiveTopology::line_list ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle;
-    [encoder drawPrimitives:topology vertexStart:0 vertexCount:raster.vertex_count];
+    [encoder drawPrimitives:topology vertexStart:raster.first_vertex vertexCount:raster.vertex_count];
     [encoder endEncoding];
 }
 
@@ -478,7 +552,9 @@ int replay_compiled_draw(const CompiledDraw& compiled, const SubmissionCapture& 
             binding(compiled.fragment, CompiledBindingKind::storage_buffer, CompiledBindingRole::guest_buffers, 65, draw.offset),
             snapshots, fills, {parameter_buffer(draw), phase_buffer(draw)}, draw.offset);
 
-        const auto sampled = compiled_sample(compiled.fragment, draw);
+        const auto samples = compiled_samples(compiled.fragment, draw);
+        if (!samples[0] || samples[1] || samples[2]) throw reject("unsupported_first_draw_sampled_layout");
+        const auto sampled = *samples[0];
 
         const auto inputs = first_draw_inputs(capture);
         if (inputs.draw_offset != draw.offset || !inputs.surface_history_valid)
@@ -551,7 +627,7 @@ int replay_compiled_draw(const CompiledDraw& compiled, const SubmissionCapture& 
         if (!visibility) throw reject("compiled_metal_visibility_allocation");
         *static_cast<uint64_t*>(visibility.contents) = 0;
         encode_draw(device, commands, draw, prepared, vertex_resources, fragment_resources,
-                    target_texture, sampled_texture, visibility);
+                    target_texture, @[sampled_texture], visibility);
         [commands commit];
         [commands waitUntilCompleted];
         if (commands.status != MTLCommandBufferStatusCompleted) throw reject("compiled_metal_execution_failed");
@@ -624,15 +700,13 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             throw reject("unsupported_metal_compiled_runtime_abi", draw.offset);
         if (!compiled.vertex.specialization.empty() || !compiled.fragment.specialization.empty())
             throw reject("unsupported_metal_compiled_specialization", draw.offset);
-        if (draw.first_vertex() || compiled.vertex.bindings.size() != 1 || compiled.fragment.bindings.size() != 3)
+        if (compiled.vertex.bindings.size() != 1)
             throw reject("unsupported_metal_compiled_binding_layout", draw.offset);
         const PrimitiveViews views(draw, snapshots, FramePolicy::generic);
         const auto vertex = stage_resources(compiled.vertex,
             binding(compiled.vertex, CompiledBindingKind::storage_buffer, CompiledBindingRole::guest_buffers, 0, draw.offset),
             snapshots, plan.fills, {views.viewport_buffer(), views.dimensions_buffer()}, draw.offset, &plan.writes);
-        const auto fragment = stage_resources(compiled.fragment,
-            binding(compiled.fragment, CompiledBindingKind::storage_buffer, CompiledBindingRole::guest_buffers, 65, draw.offset),
-            snapshots, plan.fills, {parameter_buffer(draw), phase_buffer(draw)}, draw.offset, &plan.writes);
+        const auto fragment = ordered_fragment_resources(compiled.fragment, draw, snapshots, plan.fills, plan.writes);
         auto pipeline = prepare_pipeline(device, compiled, draw, plan.reset_state, plan.draws[i].target,
                                          views, snapshots, artifacts[i].library);
         plan.writes.require_unchanged(views.vertex_descriptor_address(), 32, draw.offset);
@@ -655,6 +729,15 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         if (!texture) throw reject("compiled_metal_texture_allocation");
         textures.emplace(address, texture);
     }
+    auto zero_desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                   width:1 height:1 mipmapped:NO];
+    zero_desc.storageMode = MTLStorageModeShared;
+    zero_desc.usage = MTLTextureUsageShaderRead;
+    auto zero_texture = [device newTextureWithDescriptor:zero_desc];
+    if (!zero_texture) throw reject("compiled_metal_texture_allocation");
+    const uint32_t zero = 0;
+    [zero_texture replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&zero bytesPerRow:sizeof(zero)];
+
     auto queue = [device newCommandQueue];
     auto commands = [queue commandBuffer];
     if (!commands) throw reject("compiled_metal_command_buffer_failed");
@@ -691,13 +774,21 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         if (i == plan.draws.size()) break;
         const auto& draw = plan.draws[i];
         const auto& ready = prepared[i];
+        const auto& image = binding(artifacts[i].draw.fragment, CompiledBindingKind::sampled_image,
+                                    CompiledBindingRole::guest_images, 68, draw.packet.offset);
+        auto samples = [NSMutableArray<id<MTLTexture>> arrayWithCapacity:image.count];
+        for (size_t slot = 0; slot < image.count; ++slot) {
+            const auto& sample = draw.sampled[slot];
+            [samples addObject:sample ? textures.at(sample->address) : zero_texture];
+        }
         encode_draw(device, commands, draw.packet, ready.graphics, ready.vertex, ready.fragment,
-                    textures.at(draw.target.address), textures.at(draw.sampled[0]->address));
+                    textures.at(draw.target.address), samples);
     }
     [commands commit];
     [commands waitUntilCompleted];
     if (commands.status != MTLCommandBufferStatusCompleted)
         throw reject("compiled_ordered_execution_failed", plan.flip_writer.offset);
+    if (!plan.complete) return 0;
     const auto& output = plan.flip_target;
     rgba.resize(size_t(output.width) * output.height * 4);
     [textures.at(output.address) getBytes:rgba.data() bytesPerRow:output.width * 4
@@ -707,7 +798,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
 }
 
 int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8_t> bytes,
-                         const char* manifest_path, const char* registration_path, bool plan_only) {
+                         const char* manifest_path, const char* registration_path, bool plan_only, size_t diagnostic_prefix) {
     @autoreleasepool {
         const auto root = std::filesystem::path(manifest_path).parent_path();
         const auto manifest = json_file(manifest_path);
@@ -720,6 +811,7 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
             integer(registered[@"address"], (Address{1} << 48) - 1), word(registered[@"width"]),
             word(registered[@"height"]), word(registered[@"row_bytes"])};
         const bool profile_control = [@"generated_profiles" isEqual:manifest[@"renderer"]];
+        if (profile_control && diagnostic_prefix) fail("ordered_prefix_requires_compiled_artifacts");
         if (profile_control && capture.origin != Origin::generated) fail("ordered_profile_control_requires_generated_capture");
         if (!profile_control && manifest[@"renderer"] && ![@"compiled" isEqual:manifest[@"renderer"]])
             fail("unsupported_ordered_frame_renderer");
@@ -784,14 +876,12 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                 (void)stage_resources(pair.vertex,
                     binding(pair.vertex, CompiledBindingKind::storage_buffer, CompiledBindingRole::guest_buffers, 0, draw.offset),
                     snapshots, fills, {views.viewport_buffer(), views.dimensions_buffer()}, draw.offset, &writes);
-                (void)stage_resources(pair.fragment,
-                    binding(pair.fragment, CompiledBindingKind::storage_buffer, CompiledBindingRole::guest_buffers, 65, draw.offset),
-                    snapshots, fills, {parameter_buffer(draw), phase_buffer(draw)}, draw.offset, &writes);
-                const auto sampled = compiled_sample(pair.fragment, draw);
+                (void)ordered_fragment_resources(pair.fragment, draw, snapshots, fills, writes);
+                const auto sampled = compiled_samples(pair.fragment, draw);
                 artifacts.push_back(std::move(artifact));
-                return {sampled, std::nullopt, std::nullopt};
-            });
-        if (!profile_control && plan.draws.size() != entries.count) fail("extra_ordered_draw_artifact");
+                return sampled;
+            }, diagnostic_prefix);
+        if (plan.complete && !profile_control && plan.draws.size() != entries.count) fail("extra_ordered_draw_artifact");
         if (plan_only) {
             std::cerr << "ordered_plan validated=true draws=" << plan.draws.size()
                       << " fills=" << plan.fills.dispatches() << " flip_slot=" << plan.flip.buffer
@@ -819,6 +909,12 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
         if (rc) {
             std::cerr << "reason=" << (rc == 77 ? "metal_unavailable" : "ordered_execution_failed") << " stage=renderer\n";
             return rc;
+        }
+        if (!plan.complete) {
+            std::cerr << "ordered_prefix completed=true draws=" << plan.draws.size()
+                      << " last_packet_word_offset=" << plan.draws.back().packet.offset
+                      << " flip_readback=false\n";
+            return 0;
         }
         const size_t expected_bytes = size_t(plan.flip_target.width) * plan.flip_target.height * 4;
         if (rgba.size() != expected_bytes) fail("invalid_ordered_readback_size");

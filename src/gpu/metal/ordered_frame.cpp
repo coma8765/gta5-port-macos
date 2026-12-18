@@ -3,7 +3,7 @@
 namespace ps5::gpu::metal {
 
 OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayRegistration registration,
-                                       const SampleResolver& sampled_at)
+                                       const SampleResolver& sampled_at, size_t diagnostic_prefix)
     : fills(capture, FillScope::ordered_frame, FramePolicy::generic) {
     std::vector<Snapshot> memory;
     for (const auto& resource : capture.resources) memory.push_back({resource.address, resource.bytes});
@@ -74,10 +74,12 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
             for (const auto& sample : sampled) if (sample) texture(*sample, packet.offset);
             writers[target.address] = versions.after;
             draws.push_back({packet, target, sampled, versions});
+            if (diagnostic_prefix && draws.size() == diagnostic_prefix) return;
             released = false;
         }
         acquired = false;
     }
+    if (diagnostic_prefix) throw Error{"incomplete_ordered_diagnostic_prefix", capture.commands.words.size()};
     if (next_fill != fills.dispatches()) throw Error{"ordered_fill_mismatch", capture.commands.words.size()};
     if (draws.empty()) throw Error{"missing_draw", capture.commands.words.size()};
     const auto found = textures.find(flip_target.address);
@@ -88,5 +90,6 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
     flip_writer = writer->second;
     writes.require_unchanged(flip_target.address, flip_target.size, capture.commands.words.size(),
                              flip_writer.offset);
+    complete = true;
 }
 }

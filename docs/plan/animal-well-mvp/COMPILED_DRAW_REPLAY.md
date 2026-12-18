@@ -73,3 +73,12 @@ fixed-function states fail explicitly. The synthetic regression can select
 `renderer: "generated_profiles"` to exercise ordered passes and flip
 selection using the built-in profile shaders. That mode requires a
 generated capture.
+
+Use `--ordered-prefix frame.json --registration registration.json N` for a
+diagnostic run of the first `N` compiled draws. It reports GPU completion
+and the last executed packet, and never emits pixels, even when `N` equals
+the frame draw count. The full-frame command still requires all draws and
+the selected flip writer. The compiled encoder currently supports zero,
+one, or two reflected Fragment storage buffers and up to three sampled
+images sharing the supported sampler. An explicitly unbound image uses
+a zero texture.

@@ -1,6 +1,7 @@
 #include "observed_batch.hpp"
 #include "compiled_artifact.hpp"
 
+#include <charconv>
 #include <fstream>
 #include <iostream>
 #include <string_view>
@@ -139,14 +140,22 @@ static int compiled_replay(const SubmissionCapture& capture, std::span<const uin
 }
 
 int main(int argc, char** argv) try {
+    const bool prefix_mode = argc == 8 && std::string_view(argv[3]) == "--ordered-prefix";
     const bool ordered_plan = argc == 7 && std::string_view(argv[3]) == "--ordered-plan";
-    if (argc == 7 && std::string_view(argv[1]) == "--submission" &&
-        (ordered_plan || std::string_view(argv[3]) == "--ordered-frame") &&
+    if ((argc == 7 || prefix_mode) && std::string_view(argv[1]) == "--submission" &&
+        (prefix_mode || ordered_plan || std::string_view(argv[3]) == "--ordered-frame") &&
         std::string_view(argv[5]) == "--registration") {
         const auto bytes = read_capture(argv[2]);
         const auto capture = decode_submission(bytes);
         try {
-            return replay_ordered_frame(capture, bytes, argv[4], argv[6], ordered_plan);
+            size_t prefix = 0;
+            if (prefix_mode) {
+                const std::string_view text = argv[7];
+                const auto result = std::from_chars(text.data(), text.data() + text.size(), prefix);
+                if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || !prefix || prefix > 128)
+                    throw Error{"invalid_ordered_prefix_count", 0, 0, 0, "arguments"};
+            }
+            return replay_ordered_frame(capture, bytes, argv[4], argv[6], ordered_plan, prefix);
         } catch (const Error& e) {
             std::cerr << "reason=" << e.reason;
             identity(capture);
