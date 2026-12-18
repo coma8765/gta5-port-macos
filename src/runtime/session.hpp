@@ -42,6 +42,7 @@ struct DynamicCaptureStatus {
     bool verified{};
     const char* authority_reason{};
     const char* geometry_reason{};
+    const char* fragment_phase_prefix_reason{};
 };
 // A successful synthetic submit returns only after the renderer signals the fence.
 using Submit = std::function<int(const gpu::Triangle&, const gpu::ShaderPair&)>;

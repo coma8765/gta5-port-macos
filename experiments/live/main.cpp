@@ -160,6 +160,8 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
                   << R"(,"frame_presented":)" << frame.presented;
         if (frame.geometry_reason)
             std::cout << R"(,"frame_geometry_reason":)" << std::quoted(frame.geometry_reason);
+        if (frame.fragment_phase_prefix_reason)
+            std::cout << R"(,"frame_fragment_phase_prefix_reason":)" << std::quoted(frame.fragment_phase_prefix_reason);
         if (frame.reason)
             std::cout << R"(,"frame_reason":)" << std::quoted(frame.reason);
     }

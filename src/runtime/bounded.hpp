@@ -48,6 +48,7 @@ struct DynamicFrameMetadata {
     std::size_t events{};
     bool decoded{};
     const char* geometry_reason{};
+    const char* fragment_phase_prefix_reason{};
     bool accepted{};
     bool completed{};
     bool rendered{};

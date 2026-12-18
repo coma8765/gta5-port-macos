@@ -130,6 +130,13 @@ DynamicCaptureStatus Session::capture_register_resources(gpu::SubmissionCapture&
             const auto first = capture_agc_first_draw_inputs(
                 engine, direct_memory, capture, authority.top, dynamic_agc_state, authority);
             if (!first.failure) capture = first.capture;
+            if (first.prefix_failure) {
+                const auto reason = first.prefix_failure->reason;
+                status.fragment_phase_prefix_reason = reason;
+                status.authority_reason = reason;
+                if (recording) recording->reason = reason;
+                return status;
+            }
             if (geometry.primitive_failure) {
                 geometry_arithmetic_unavailable = true;
                 geometry_reason = geometry.primitive_failure->reason;
@@ -333,6 +340,8 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                 publish_dynamic_frame_metadata(
                     result, *result.submission, dynamic_status.verified,
                     dynamic_status.authority_reason, dynamic_status.geometry_reason);
+                if (result.dynamic_frame)
+                    result.dynamic_frame->fragment_phase_prefix_reason = dynamic_status.fragment_phase_prefix_reason;
             }
             if (limits.observe_submission) {
                 const auto* registration = session.video_registration();

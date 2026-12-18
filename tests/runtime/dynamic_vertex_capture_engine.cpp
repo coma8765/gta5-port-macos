@@ -805,25 +805,33 @@ void test_first_draw_scalar_positive() {
     const auto result = capture_agc_first_draw_inputs(
         f.engine, f.direct, geometry.capture, authority.top, f.state, authority);
     require(!result.failure, result.failure ? result.failure->reason : "unexpected scalar failure");
-    require(std::ranges::count_if(result.capture.resources, [&](const auto& resource) {
-        return resource.address == f.parameters || resource.address == f.phase;
-    }) == 2, "scalar resources were not staged");
+    require(!result.prefix_failure, result.prefix_failure ? result.prefix_failure->reason : "unexpected prefix failure");
+    constexpr auto phase_offset = 0x570u;
+    const auto phase_base = f.phase - phase_offset;
     const auto plan = gpu::first_draw_inputs(result.capture);
     require(plan.surface_history_valid && plan.all_dependencies_captured && plan.dimensions_valid,
             "surface provenance or scalar completeness was not retained");
     std::array<uint8_t, 8> live_parameters{};
-    std::array<uint8_t, 4> live_phase{};
+    std::array<uint8_t, phase_offset + sizeof(gpu::Word)> live_phase{};
     require(f.engine.memory().read(f.parameters, live_parameters) == cpu::CopyResult::ok &&
-                f.engine.memory().read(f.phase, live_phase) == cpu::CopyResult::ok,
+                f.engine.memory().read(phase_base, live_phase) == cpu::CopyResult::ok,
             "scalar live readback failed");
     const auto parameter_snapshot = std::ranges::find(result.capture.resources, f.parameters,
                                                        &gpu::Resource::address);
-    const auto phase_snapshot = std::ranges::find(result.capture.resources, f.phase,
+    const auto phase_snapshot = std::ranges::find(result.capture.resources, phase_base,
                                                    &gpu::Resource::address);
     require(parameter_snapshot != result.capture.resources.end() && phase_snapshot != result.capture.resources.end() &&
                 std::ranges::equal(parameter_snapshot->bytes, live_parameters) &&
                 std::ranges::equal(phase_snapshot->bytes, live_phase),
             "scalar snapshot bytes did not match live memory");
+
+    put(f.engine, phase_base, std::array<gpu::Word, 1>{0x01020304u});
+    const auto stale = capture_agc_first_draw_inputs(
+        f.engine, f.direct, result.capture, authority.top, f.state, authority);
+    require(stale.prefix_failure &&
+                std::string_view(stale.prefix_failure->reason) == "stale_fragment_phase_prefix",
+            "stale bytes before the scalar load were accepted");
+
 }
 
 void test_first_draw_scalar_zero_dimensions_and_transactional_guards() {
