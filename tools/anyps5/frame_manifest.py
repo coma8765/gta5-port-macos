@@ -1,0 +1,151 @@
+"""Check ordered shader artifacts against the exact PS5S capture."""
+
+import hashlib
+import json
+import struct
+import subprocess
+import zlib
+
+
+def require(valid, message):
+    if not valid:
+        raise ValueError(message)
+
+
+def is_digest(value):
+    return isinstance(value, str) and len(value) == 64 and set(value) <= set("0123456789abcdef")
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def capture_draws(data):
+    magic, version, origin, queue, sequence, pc, count = struct.unpack_from("<4sIIIIQI", data)
+    require(magic == b'PS5S' and version == 1, "invalid_capture_version")
+    require(zlib.crc32(data[:-4]) == struct.unpack_from('<I', data, len(data) - 4)[0], "invalid_capture_checksum")
+    _, length = struct.unpack_from("<QI", data, 32)
+    words = struct.unpack_from(f"<{length}I", data, 44)
+    ranges = []
+    cursor = 32
+    for index in range(3 + count):
+        base, units = struct.unpack_from("<QI", data, cursor)
+        size = units * 4 if index < 3 else units
+        cursor += 12
+        if index >= 3:
+            ranges.append((base, data[cursor:cursor + size]))
+        cursor += size
+    require(cursor + 4 == len(data), "invalid_capture_extent")
+
+    def table(address, size):
+        parts = bytearray()
+        while len(parts) < size:
+            base, blob = next((base, blob) for base, blob in ranges if base <= address < base + len(blob))
+            part = blob[address - base:address - base + size - len(parts)]
+            parts.extend(part)
+            address += len(part)
+        return struct.iter_unpack("<II", parts)
+
+    def stage(regs, low):
+        if low in regs and low + 1 in regs:
+            return (regs[low] << 8) | ((regs[low + 1] & 255) << 40)
+        return None
+
+    sh, uc, draws = {}, {}, []
+    cursor = 0
+    while cursor < len(words):
+        header = words[cursor]
+        require(header >> 30 == 3, "unsupported_packet_type")
+        end = cursor + 2 + ((header >> 16) & 0x3fff)
+        args = words[cursor + 1:end]
+        opcode = (header >> 8) & 255
+        if opcode in (0x63, 0x64):
+            regs = sh if opcode == 0x63 else uc
+            regs.update(table(args[0] | (args[1] << 32), args[3] * 8))
+        elif opcode == 0x76:
+            sh.update(enumerate(args[1:], args[0]))
+        elif opcode == 0x2d:
+            draws.append((cursor, args[0], uc.get(0x24a, 0), stage(sh, 0xc8), stage(sh, 8)))
+        cursor = end
+    require(cursor == len(words), "invalid_packet_extent")
+    return (origin, queue, sequence, pc), draws
+
+
+def entry_point(blob, execution_model):
+    words = struct.unpack(f"<{len(blob) // 4}I", blob)
+    require(words[0] == 119734787, "invalid_spirv_magic")
+    cursor = 5
+    entries = []
+    while cursor < len(words):
+        size = words[cursor] >> 16
+        require(size and cursor + size <= len(words), "invalid_spirv_instruction")
+        if words[cursor] & 0xffff == 15:
+            name = blob[(cursor + 3) * 4:(cursor + size) * 4].split(b"\0", 1)[0]
+            entries.append((words[cursor + 1], name))
+        cursor += size
+    require(entries == [(execution_model, b'main')], "wrong_spirv_entry")
+
+
+def verify(data, directory, validator):
+    identity, draws = capture_draws(data)
+    capture_sha = sha(data)
+    manifest = json.loads((directory / "frame.json").read_bytes())
+    require(manifest['version'] == 1, "invalid_manifest_version")
+    require(manifest['capture_sha256'] == capture_sha, "capture_digest_mismatch")
+    require(tuple((manifest[k] for k in ('origin', 'queue', 'sequence', 'submit_pc'))) == identity, "capture_identity_mismatch")
+    require(manifest['rendered'] is manifest['presented'] is False, "invalid_export_status")
+    require(manifest['draw_count'] == len(manifest['draws']) == len(draws), "draw_count_mismatch")
+    attempts, modules = set(), {}
+    compiled = available = with_diagnostics = 0
+    for ordinal, (row, draw) in enumerate(zip(manifest["draws"], draws), 1):
+        offset, count, first, vs, ps = draw
+        require((row['ordinal'], row['packet_word_offset'], row['vertex_count'], row['first_vertex']) == (ordinal, offset, count, first), "draw_packet_mismatch")
+        keys = []
+        for model, stage, entry in [(0, "vertex", vs), (4, "fragment", ps)]:
+            if f"{stage}_guest_entry" in row:
+                require(row[f'{stage}_guest_entry'] == entry, "bound_stage_entry_mismatch")
+            if stage not in row:
+                continue
+            result = row[stage]
+            require(result['guest_entry'] == entry, "stage_entry_mismatch")
+            request = result["request_sha256"]
+            require(is_digest(request), "invalid_stage_request_digest")
+            attempts.add(request)
+            if "error" in result:
+                require('module' not in result, "failed_stage_has_module")
+                continue
+            key = result["module_sha256"]
+            require(is_digest(key), "invalid_module_digest")
+            require(result['module'] == key + '.spv', "invalid_module_path")
+            require(result['reflection'] == f'{offset}-{stage}.json', "invalid_reflection_path")
+            module = directory / result["module"]
+            reflection = json.loads((directory / result["reflection"]).read_bytes())
+            if key not in modules:
+                blob = module.read_bytes()
+                require(sha(blob) == key, "spirv_digest_mismatch")
+                entry_point(blob, model)
+                subprocess.run([validator, "--target-env", "vulkan1.1", module], check=True)
+                modules[key] = (len(blob), model)
+            require(modules[key][1] == model, "module_execution_model_changed")
+            require(reflection['stage'] == stage and reflection['entry_point'] == 'main', "reflection_stage_mismatch")
+            require(reflection['version'] == 2 and reflection['guest_entry'] == entry, "reflection_guest_entry_mismatch")
+            require(reflection['spirv_sha256'] == key and reflection['spirv_words'] * 4 == modules[key][0], "reflection_spirv_mismatch")
+            require(reflection['capture_sha256'] == manifest['capture_sha256'], "reflection_capture_mismatch")
+            require(reflection['draw'] == dict(queue=identity[1], sequence=identity[2], packet_word_offset=offset, first_vertex=first, vertex_count=count), "reflection_draw_mismatch")
+            keys.append(request)
+        diagnostics = row["missing_or_unsupported_inputs"]
+        with_diagnostics += bool(diagnostics)
+        if len(keys) == 2:
+            pair = sha((capture_sha + "".join(keys)).encode("ascii"))
+            require(row['pair_id'] == pair and row['metal_translation_manifest'] == f'metal/{pair}.json', "translation_pair_identity_mismatch")
+            require(row['status'] == ('blocked_inputs' if diagnostics else 'available'), "pair_status_mismatch")
+            compiled += 1
+            available += not diagnostics
+        else:
+            require(row['status'] == 'unavailable' and 'pair_id' not in row, "unavailable_pair_status_mismatch")
+    require(manifest['compiled_pairs'] == compiled, "compiled_pair_count_mismatch")
+    require(manifest['available_pairs'] == available, "available_pair_count_mismatch")
+    require(manifest['draws_with_input_diagnostics'] == with_diagnostics, "input_diagnostic_count_mismatch")
+    require(manifest['unique_modules'] == len(modules), "module_count_mismatch")
+    require(manifest['stage_compile_attempts'] == len(attempts), "request_count_mismatch")
+    return manifest
