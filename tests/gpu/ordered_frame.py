@@ -91,8 +91,9 @@ def artifacts(viewport_bytes):
             binding(0, 1, 0, [0x13000, 0x100000, 1, 0, 0x14000, 0x100000, 1, 0],
                     [viewport_bytes, 8])]),
         ("fragment", 4, 0x300040000, [
-            binding(68, 4, 1, [base >> 8, 0xc3800000, (179 << 14) | (319 >> 2),
-                              0x91b00fac, 0, 0x700000, 0, 0]),
+            dict(binding(68, 4, 1, [base >> 8, 0xc3800000, (179 << 14) | (319 >> 2),
+                                    0x91b00fac, 0, 0x700000, 0, 0]),
+                 image_shape=1, image_samplers=[1]),
             binding(122, 6, 2, [0x92, 0xfff000, 0x05000000, 0])]),
     ):
         words = [0x07230203, 0x00010300, 0, 5, 0, 0x00020011, 1,
