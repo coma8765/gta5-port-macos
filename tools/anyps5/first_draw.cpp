@@ -1,13 +1,16 @@
 #include "capture_request.hpp"
 
+#include "CacheKey.hpp"
 #include "SceShaders.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 #include "gpu/vertex_range.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <sstream>
 
 namespace {
 
@@ -23,6 +26,7 @@ struct VertexSummary {
     std::size_t descriptor_ranges = 0;
     std::size_t selected_ranges = 0;
     std::size_t selected_bytes = 0;
+    Address selected_address = 0;
 };
 
 const Resource& containing_resource(const SubmissionCapture& capture, Address address, std::size_t bytes) {
@@ -31,7 +35,7 @@ const Resource& containing_resource(const SubmissionCapture& capture, Address ad
         const auto offset = address - resource.address;
         if (offset <= resource.bytes.size() && bytes <= resource.bytes.size() - offset) return resource;
     }
-    throw std::runtime_error("vertex_range_not_owned");
+    throw Error{"vertex_range_not_owned", 0, address, bytes, "resource"};
 }
 
 std::uint32_t read_word(const SubmissionCapture& capture, Address address) {
@@ -62,7 +66,7 @@ std::vector<T> read_header_array(const ProgramObservation& program, const void* 
     return result;
 }
 
-VertexSummary decode_vertex(const SubmissionCapture& capture, const CommandEvent& draw, const ProgramObservation& primitive) {
+VertexSummary decode_vertex(const SubmissionCapture& capture, const CommandEvent& draw, const ProgramObservation& primitive, bool require_payload = true) {
     if (draw.kind != ps5::gpu::CommandKind::draw) throw std::runtime_error("not_a_draw");
     const auto shader = read_header<Shader>(primitive, reinterpret_cast<const void*>(primitive.header));
     if (shader.type != 2u) throw std::runtime_error("vertex_program_type_not_plain");
@@ -105,7 +109,6 @@ VertexSummary decode_vertex(const SubmissionCapture& capture, const CommandEvent
         const auto sharp_delta = static_cast<Address>(index) * 16u;
         if (sharp_delta > std::numeric_limits<Address>::max() - buffer_table) throw std::runtime_error("vertex_buffer_address_overflow");
         const auto sharp_address = buffer_table + sharp_delta;
-        containing_resource(capture, attrib_address, sizeof(Word));
         const auto& sharp_resource = containing_resource(capture, sharp_address, 16u);
         std::array<Word, 4> sharp{};
         std::memcpy(sharp.data(), sharp_resource.bytes.data() + (sharp_address - sharp_resource.address), sizeof(sharp));
@@ -131,11 +134,14 @@ VertexSummary decode_vertex(const SubmissionCapture& capture, const CommandEvent
     std::array<Word, 8> flat{};
     std::copy(unique_sharps[0].begin(), unique_sharps[0].end(), flat.begin());
     std::copy(unique_sharps[1].begin(), unique_sharps[1].end(), flat.begin() + 4);
-    std::vector<ps5::gpu::Snapshot> snapshots;
-    snapshots.reserve(capture.resources.size());
-    for (const auto& resource : capture.resources) snapshots.push_back({resource.address, resource.bytes});
     const auto plan = ps5::gpu::plan_vertex_range(flat, draw.count, draw.first_vertex(), ps5::gpu::FramePolicy::generic, buffer_table);
-    ps5::gpu::resource_range(plan.selected_address, plan.selected_bytes, snapshots);
+    if (require_payload) {
+        std::vector<ps5::gpu::Snapshot> snapshots;
+        snapshots.reserve(capture.resources.size());
+        for (const auto& resource : capture.resources) snapshots.push_back({resource.address, resource.bytes});
+        ps5::gpu::resource_range(plan.selected_address, plan.selected_bytes, snapshots);
+    }
+    result.selected_address = plan.selected_address;
     result.descriptor_ranges = 1;
     result.selected_ranges = 1;
     result.selected_bytes = plan.selected_bytes;
@@ -299,6 +305,304 @@ void write_module(const char* output, const RecompileResult& result) {
     }
 }
 
+ShaderBinary shader_binary(const ProgramObservation& program, ShaderStage stage, std::span<const Word> words) {
+    const auto offset = program.entry - program.code;
+    if (offset % sizeof(Word) || offset / sizeof(Word) >= words.size())
+        throw std::runtime_error("program_entry_alignment");
+    return {stage, program.entry, words.subspan(offset / sizeof(Word)), program.header,
+            std::as_bytes(std::span{program.header_resource->bytes})};
+}
+
+struct PairPrograms {
+    const ProgramObservation& vertex;
+    const ProgramObservation& fragment;
+    const std::vector<Word> vertex_code, fragment_code, vertex_users, fragment_users;
+    const std::array<LinkedProgram, 2> linked;
+
+    PairPrograms(const ProgramObservation& vertex, const ProgramObservation& fragment, const CommandEvent& draw)
+        : vertex(vertex), fragment(fragment), vertex_code(words_from(*vertex.code_resource)),
+          fragment_code(words_from(*fragment.code_resource)),
+          vertex_users(user_words(draw, 0x08cu, require_user_count(draw, 0x08bu))),
+          fragment_users(user_words(draw, 0x00cu, require_user_count(draw, 0x00bu))),
+          linked{LinkedProgram{ProgramRole::Main, shader_binary(vertex, ShaderStage::Vertex, vertex_code), 0x08cu, 8u, vertex_users},
+                 LinkedProgram{ProgramRole::Fragment, shader_binary(fragment, ShaderStage::Fragment, fragment_code), 0x00cu, 0u, fragment_users}} {}
+};
+
+RecompileRequest vertex_request(const PairPrograms& programs, const CommandEvent& draw,
+                                const ShaderVertexStageInfo& vertex, MemoryRegionView memory) {
+    const GraphicsCompileContext graphics{8u, programs.linked, std::nullopt, std::nullopt,
+        GraphicsDrawParameters{0u, 0u, 0u, 1u}, std::nullopt, false};
+    const GuestContext context{(require_context(draw, 0x2d5u) & 0x00400000u) ? 32u : 64u,
+        8u, programs.vertex_users, std::nullopt, std::nullopt, vertex, memory,
+        primitive_float_mode(*programs.vertex.header_resource), {}, {}};
+    return {programs.linked[0].binary, context, Target(), {0u, 0u, 0u, 124u}, graphics, false};
+}
+
+RecompileRequest fragment_request(const PairPrograms& programs, const CommandEvent& draw, MemoryRegionView memory) {
+    validate_vertex_route(draw);
+    auto pixel = decode_pixel_context(draw, header_input_count(*programs.fragment.header_resource));
+    pixel.targetExportMapping = export_mappings(draw);
+    const GraphicsCompileContext graphics{0u, programs.linked, std::nullopt, std::nullopt,
+        GraphicsDrawParameters{0u, draw.count, 0u, 1u}, std::nullopt, false};
+    const GuestContext context{pixel.wave32 ? 32u : 64u, 0u, programs.fragment_users,
+        std::nullopt, pixel, std::nullopt, memory,
+        fragment_float_mode(*programs.fragment.header_resource), {}, {}};
+    return {programs.linked[1].binary, context, Target(), {0u, 0u, 0u, 128u}, graphics, false};
+}
+
+std::vector<std::uint64_t> stage_key(const RecompileRequest& request) {
+    std::vector<std::uint64_t> key;
+    RecompileCacheKey::BuildInterface(request, key);
+    const auto append = [&](const auto& words) {
+        key.push_back(words.size());
+        key.insert(key.end(), words.begin(), words.end());
+    };
+    // Guest code/header addresses identify immutable, verified spans within this capture.
+    // This pinned plain Vertex/Fragment route consumes the active stage's users.
+    // The compiler's linked-program list is serialized for diagnostics. The frame
+    // manifest binds both stage keys separately and validates the varying linkage.
+    key.insert(key.end(), {request.shader.codeAddress, request.shader.headerAddress,
+        request.layout.descriptorSet, request.layout.firstBinding,
+        request.layout.pushConstantOffsetBytes, request.layout.pushConstantSizeBytes});
+    const auto& graphics = *request.graphics;
+    key.push_back(graphics.firstUserSgpr);
+    const auto role = request.shader.stage == ShaderStage::Vertex ? ProgramRole::Main : ProgramRole::Fragment;
+    const auto stage = std::ranges::find(graphics.linkedPrograms, role, &LinkedProgram::role);
+    if (stage == graphics.linkedPrograms.end() || stage->binary.codeAddress != request.shader.codeAddress ||
+        stage->binary.headerAddress != request.shader.headerAddress ||
+        !std::ranges::equal(stage->userData, request.context.userData))
+        throw std::runtime_error("active_stage_link_mismatch");
+    key.insert(key.end(), {static_cast<std::uint64_t>(role), stage->userDataBaseRegister, stage->firstUserSgpr});
+    append(stage->userData);
+    if (const auto& vertex = request.context.vertex)
+        for (std::size_t i = 0; i < vertex->resourcesNum; ++i)
+            append(vertex->resources[i].fields);
+    if (const auto& pixel = request.context.pixel) {
+        append(pixel->targetExportMapping);
+        for (auto packing : pixel->targetExportPacking) key.push_back(static_cast<std::uint64_t>(packing));
+        key.insert(key.end(), {pixel->dualSourceBlend, static_cast<std::uint64_t>(pixel->rasterPrimitive),
+            pixel->layerExported, pixel->reversedBlend});
+    }
+    return key;
+}
+
+struct StageExport {
+    std::optional<RecompileResult> result;
+    std::string module;
+    std::string error;
+    std::string request_sha256;
+    std::string module_sha256;
+};
+
+void json_string(std::ostream& out, std::string_view value) {
+    constexpr std::string_view hex = "0123456789abcdef";
+    out << '"';
+    for (unsigned char ch : value) {
+        if (ch == '"' || ch == '\\') out << '\\' << ch;
+        else if (ch < 32 || ch >= 127) out << "\\u00" << hex[ch >> 4] << hex[ch & 15];
+        else out << ch;
+    }
+    out << '"';
+}
+
+void write_dependency(std::ostream& out, std::string_view stage, const Error& error) {
+    out << R"({"stage":)";
+    json_string(out, stage);
+    out << R"(,"reason":)";
+    json_string(out, error.reason);
+    if (error.operation) out << R"(,"operand":)" << *error.operation;
+    out << R"(,"guest_address":)" << error.address << R"(,"bytes":)" << error.bytes << '}';
+}
+
+bool report_buffer_dependencies(std::ostream& out, const RecompileResult& result,
+                                std::string_view stage, std::span<const ps5::gpu::Snapshot> snapshots) {
+    bool missing = false;
+    for (const auto& binding : result.bindings) {
+        if (binding.role != DescriptorRole::GuestBuffers) continue;
+        const auto add = [&](const Error& e) {
+            if (missing) out << ',';
+            write_dependency(out, stage, e);
+            missing = true;
+        };
+        for (std::size_t i = 0; i < binding.bufferRead.size(); ++i) {
+            if (!binding.bufferRead[i]) continue;
+            if (i >= binding.bufferReadBound.size() || (i + 1) * 4 > binding.guestDescriptor.size()) {
+                add(Error{"unresolved_buffer_descriptor", 0});
+                continue;
+            }
+            const auto* words = binding.guestDescriptor.data() + 4 * i;
+            const auto address = Address(words[0]) | (Address(words[1] & 0xffff) << 32);
+            const auto size = binding.bufferReadBound[i];
+            if (!size) {
+                add(Error{"unbounded_buffer_read", 0, address});
+                continue;
+            }
+            try {
+                ps5::gpu::resource_range(address, size, snapshots);
+            } catch (const Error& e) {
+                add(e);
+            }
+        }
+    }
+    return missing;
+}
+
+int run_frame(const char* path, const std::filesystem::path& directory) {
+    const auto bytes = read_file(path);
+    const auto capture = ps5::gpu::decode_submission(bytes);
+    const auto capture_hash = sha256(std::as_bytes(std::span{bytes}));
+    std::vector<ps5::gpu::Snapshot> snapshots;
+    std::vector<MemoryRegion> memory;
+    for (const auto& resource : capture.resources) {
+        snapshots.push_back({resource.address, resource.bytes});
+        memory.push_back({resource.address, std::as_bytes(std::span{resource.bytes})});
+    }
+    const auto frame = ps5::gpu::CommandReducer{}.reduce_frame({capture.commands.words, snapshots},
+        capture.commands.address, ps5::gpu::FramePolicy::generic);
+    if (!std::filesystem::create_directory(directory))
+        throw std::runtime_error("frame_output_directory_exists");
+    std::ofstream manifest(directory / "frame.json");
+    if (!manifest) throw std::runtime_error("cannot_write_frame_manifest");
+    manifest << R"({"version":1,"compiler_revision":"7251c7a862859da6026950850db2287ae027ba14")"
+        << R"(,"spirv_target":"vulkan1.1","capture_sha256":")" << capture_hash
+        << R"(","origin":)" << static_cast<Word>(capture.origin)
+        << R"(,"queue":)" << capture.queue_id << R"(,"sequence":)" << capture.sequence
+        << R"(,"submit_pc":)" << capture.submit_pc << R"(,"draws":[)";
+    std::map<std::vector<std::uint64_t>, StageExport> stages;
+    std::size_t draws = 0, pairs = 0, available = 0, missing_inputs = 0;
+    std::map<std::string, SharedSpirv> modules;
+    const bool trace_reads = std::getenv("APS5_SRT_DEBUG") != nullptr;
+    const auto export_stage = [&](std::ostream& out, std::string_view stage,
+                                  const RecompileRequest& request, const CommandEvent& draw) {
+        auto key = stage_key(request);
+        auto [it, inserted] = stages.try_emplace(std::move(key));
+        auto& record = it->second;
+        if (inserted) {
+            record.request_sha256 = sha256(std::as_bytes(std::span{it->first}));
+            if (trace_reads)
+                std::fprintf(stderr, "ordered_frame_compile packet_word_offset=%zu stage=%.*s\n",
+                             draw.offset, int(stage.size()), stage.data());
+            try {
+                record.result = Recompile(request);
+                if (record.result->poisonedSrtReads || record.result->imageTableFaults)
+                    throw std::runtime_error("compiler_reported_unresolved_descriptor_reads");
+            } catch (const std::exception& e) {
+                record.result.reset();
+                const std::string_view text(e.what());
+                record.error = text.substr(0, std::min(text.find("\nRecompileRequest:"), std::size_t{2048}));
+            }
+            if (record.result) {
+                record.module_sha256 = sha256(std::as_bytes(record.result->spirv.Words()));
+                record.module = record.module_sha256 + ".spv";
+                auto [module, new_module] = modules.try_emplace(record.module_sha256, record.result->spirv);
+                if (module->second != record.result->spirv)
+                    throw std::runtime_error("ambiguous_spirv_digest");
+                if (new_module) write_module((directory / record.module).c_str(), *record.result);
+            }
+        }
+
+        out << R"({"guest_entry":)" << request.shader.codeAddress
+            << R"(,"request_sha256":")" << record.request_sha256 << '"';
+        if (record.result) {
+            const auto reflection = std::to_string(draw.offset) + '-' + std::string(stage) + ".json";
+            write_metadata((directory / reflection).c_str(), *record.result, draw, capture,
+                           capture_hash, request.shader);
+            out << R"(,"module":")" << record.module << R"(","module_sha256":")" << record.module_sha256
+                << R"(","reflection":")" << reflection << '"';
+        } else {
+            out << R"(,"error":)";
+            json_string(out, record.error);
+        }
+        out << '}';
+        return &record;
+    };
+
+    for (const auto& event : frame.events) {
+        const auto* draw = std::get_if<CommandEvent>(&event);
+        if (!draw || draw->kind != ps5::gpu::CommandKind::draw) continue;
+        if (draws++) manifest << ',';
+        manifest << "\n" << R"({"ordinal":)" << draws << R"(,"packet_word_offset":)" << draw->offset
+            << R"(,"vertex_count":)" << draw->count << R"(,"first_vertex":)" << draw->first_vertex();
+        std::string_view step = "vertex_program";
+        std::ostringstream dependencies;
+        bool missing = false, paired = false;
+        const auto dependency = [&](std::string_view stage, const Error& e) {
+            if (missing) dependencies << ',';
+            write_dependency(dependencies, stage, e);
+            missing = true;
+        };
+        try {
+            const auto vertex_program = observe_program(capture, *draw, true);
+            manifest << R"(,"vertex_guest_entry":)" << vertex_program.entry;
+            step = "fragment_program";
+            const auto fragment_program = observe_program(capture, *draw, false);
+            manifest << R"(,"fragment_guest_entry":)" << fragment_program.entry;
+            step = "linked_programs";
+            const PairPrograms programs(vertex_program, fragment_program, *draw);
+            step = "vertex_inputs";
+            const auto vertex = decode_vertex(capture, *draw, vertex_program, false);
+            try {
+                ps5::gpu::resource_range(vertex.selected_address, vertex.selected_bytes, snapshots);
+            } catch (const Error& e) {
+                dependency("vertex_payload", e);
+            }
+            step = "vertex_request";
+            const auto vs_request = vertex_request(programs, *draw, vertex.info, memory);
+            step = "fragment_request";
+            const auto ps_request = fragment_request(programs, *draw, memory);
+            step = "export";
+            manifest << R"(,"vertex":)";
+            const auto* vs = export_stage(manifest, "vertex", vs_request, *draw);
+            manifest << R"(,"fragment":)";
+            const auto* ps = export_stage(manifest, "fragment", ps_request, *draw);
+            paired = vs->result.has_value() && ps->result.has_value();
+            pairs += paired;
+            if (paired) {
+                const auto identity = capture_hash + vs->request_sha256 + ps->request_sha256;
+                const auto pair = sha256(std::as_bytes(std::span{identity}));
+                manifest << R"(,"pair_id":")" << pair
+                    << R"(","metal_translation_manifest":"metal/)" << pair << ".json\"";
+                for (const auto& input : ps->result->fragmentParameters) {
+                    if (std::ranges::find(vs->result->parameterExports, input.sourceLocation) ==
+                        vs->result->parameterExports.end())
+                        dependency("linkage", Error{"missing_vertex_parameter_export", draw->offset,
+                                                     0, 0, "linkage", input.sourceLocation});
+                }
+            }
+            const auto check_bindings = [&](const RecompileResult* result, std::string_view stage) {
+                if (!result) return;
+                std::ostringstream ranges;
+                if (report_buffer_dependencies(ranges, *result, stage, snapshots)) {
+                    if (missing) dependencies << ',';
+                    dependencies << ranges.str();
+                    missing = true;
+                }
+            };
+            check_bindings(vs->result ? &*vs->result : nullptr, "vertex_static_buffer");
+            check_bindings(ps->result ? &*ps->result : nullptr, "fragment_static_buffer");
+        } catch (const Error& e) {
+            dependency(step, e);
+        } catch (const std::exception& e) {
+            if (step == "export") throw;
+            dependency(step, Error{e.what(), draw->offset});
+        }
+        if (missing) ++missing_inputs;
+        available += paired && !missing;
+        manifest << R"(,"status":")" << (!paired ? "unavailable" : missing ? "blocked_inputs" : "available")
+            << R"(","missing_or_unsupported_inputs":[)" << dependencies.str() << "]}";
+    }
+    manifest << "\n" << R"(],"draw_count":)" << draws << R"(,"compiled_pairs":)" << pairs
+        << R"(,"available_pairs":)" << available << R"(,"unique_modules":)" << modules.size()
+        << R"(,"stage_compile_attempts":)" << stages.size()
+        << R"(,"draws_with_input_diagnostics":)" << missing_inputs
+        << R"(,"rendered":false,"presented":false})" << '\n';
+    manifest.close();
+    if (!manifest) throw std::runtime_error("cannot_write_frame_manifest");
+    std::printf("mode=ordered_frame draws=%zu compiled_pairs=%zu stage_compile_attempts=%zu draws_with_input_diagnostics=%zu\n",
+                draws, pairs, stages.size(), missing_inputs);
+    return draws && available == draws ? 0 : 3;
+}
+
 int run_control(const char* path, bool compile_mode, const char* output, const char* metadata, const char* pair_dir) {
     if (same_path(path, output) || same_path(path, metadata) || same_path(output, metadata))
         throw std::runtime_error("artifact_paths_must_be_distinct");
@@ -325,26 +629,13 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
     memory.reserve(capture.resources.size());
     for (const auto& resource : capture.resources) memory.push_back({resource.address, std::as_bytes(std::span{resource.bytes})});
     RequestMemoryView bounded(memory);
-    const auto primitive_code = words_from(*primitive.code_resource);
-    const auto fragment_code = words_from(*fragment.code_resource);
-    const auto primitive_offset = primitive.entry - primitive.code;
-    const auto fragment_offset = fragment.entry - fragment.code;
-    if ((primitive_offset | fragment_offset) % sizeof(Word) != 0u) throw std::runtime_error("program_entry_alignment");
-    const ShaderBinary primitive_binary{ShaderStage::Vertex, primitive.entry, std::span<const Word>(primitive_code).subspan(primitive_offset / sizeof(Word)), primitive.header, std::as_bytes(std::span{primitive.header_resource->bytes})};
-    const ShaderBinary fragment_binary{ShaderStage::Fragment, fragment.entry, std::span<const Word>(fragment_code).subspan(fragment_offset / sizeof(Word)), fragment.header, std::as_bytes(std::span{fragment.header_resource->bytes})};
-    const auto primitive_users = user_words(*first, 0x08cu, require_user_count(*first, 0x08bu));
-    const auto fragment_users = user_words(*first, 0x00cu, require_user_count(*first, 0x00bu));
-    const std::array<LinkedProgram, 2> linked{
-        LinkedProgram{ProgramRole::Main, primitive_binary, 0x08cu, 8u, primitive_users},
-        LinkedProgram{ProgramRole::Fragment, fragment_binary, 0x00cu, 0u, fragment_users},
-    };
-    const GraphicsCompileContext graphics{8u, linked, std::nullopt, std::nullopt, GraphicsDrawParameters{0u, 0u, 0u, 1u}, std::nullopt, false};
-    const GuestContext context{(require_context(*first, 0x2d5u) & 0x00400000u) != 0u ? 32u : 64u, 8u, primitive_users, std::nullopt, std::nullopt, vertex.info, memory, primitive_float_mode(*primitive.header_resource), {}, {}};
-    const RecompileRequest request{primitive_binary, context, Target(), {0u, 0u, 0u, 124u}, graphics, false};
+    const PairPrograms programs(primitive, fragment, *first);
+    const auto request = vertex_request(programs, *first, vertex.info, memory);
+    const auto& context = request.context;
     const auto runtime = bounded.MakeRuntime(request.context.userData, request.shader.codeAddress);
     if (runtime.readMemory == nullptr || runtime.accessible == nullptr) throw std::runtime_error("bounded_runtime_callbacks_missing");
     if (!compile_mode) {
-        std::printf("mode=vertex_metadata_only stage=vertex request_ready=1 linked_programs=%zu wave=%u first_user_sgpr=%u vertex_resources=%u descriptor_ranges=%zu selected_ranges=%zu selected_bytes=%zu memory_regions=%zu compile_invoked=0\n", linked.size(), context.waveSize, context.userDataBaseRegister, vertex.info.resourcesNum, vertex.descriptor_ranges, vertex.selected_ranges, vertex.selected_bytes, memory.size());
+        std::printf("mode=vertex_metadata_only stage=vertex request_ready=1 linked_programs=%zu wave=%u first_user_sgpr=%u vertex_resources=%u descriptor_ranges=%zu selected_ranges=%zu selected_bytes=%zu memory_regions=%zu compile_invoked=0\n", programs.linked.size(), context.waveSize, context.userDataBaseRegister, vertex.info.resourcesNum, vertex.descriptor_ranges, vertex.selected_ranges, vertex.selected_bytes, memory.size());
         return 0;
     }
     try {
@@ -358,26 +649,17 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
             const auto fragment_spv = (dir / "fragment.spv").string();
             const auto fragment_json = (dir / "fragment.json").string();
             if (fs::exists(dir)) throw std::runtime_error("pair_output_directory_exists");
-            validate_vertex_route(*first);
-            auto pixel = decode_pixel_context(*first, header_input_count(*fragment.header_resource));
-            pixel.targetExportMapping = export_mappings(*first);
-            const GraphicsCompileContext fragment_graphics{0u, linked, std::nullopt, std::nullopt,
-                GraphicsDrawParameters{0u, first->count, 0u, 1u}, std::nullopt, false};
-            const GuestContext fragment_context{pixel.wave32 ? 32u : 64u, 0u, fragment_users,
-                std::nullopt, pixel, std::nullopt, memory, fragment_float_mode(*fragment.header_resource), {}, {}};
-            const RecompileRequest fragment_request{fragment_binary, fragment_context, Target(),
-                {0u, 0u, 0u, 128u}, fragment_graphics, false};
-            const auto pixel_result = Recompile(fragment_request);
+            const auto pixel_result = Recompile(fragment_request(programs, *first, memory));
             if (!fs::create_directory(dir)) throw std::runtime_error("cannot_create_pair_output_directory");
             write_module(vertex_spv.c_str(), result);
-            write_metadata(vertex_json.c_str(), result, *first, capture, capture_hash, primitive_binary);
+            write_metadata(vertex_json.c_str(), result, *first, capture, capture_hash, programs.linked[0].binary);
             write_module(fragment_spv.c_str(), pixel_result);
-            write_metadata(fragment_json.c_str(), pixel_result, *first, capture, capture_hash, fragment_binary);
+            write_metadata(fragment_json.c_str(), pixel_result, *first, capture, capture_hash, programs.linked[1].binary);
             std::printf("mode=pair stage=fragment compile_success=1 spirv_words=%zu bindings=%zu push_bytes=%zu\n",
                         pixel_result.spirv.size(), pixel_result.bindings.size(), pixel_result.pushConstants.size());
         } else {
             write_module(output, result);
-            if (metadata != nullptr) write_metadata(metadata, result, *first, capture, capture_hash, primitive_binary);
+            if (metadata != nullptr) write_metadata(metadata, result, *first, capture, capture_hash, programs.linked[0].binary);
         }
         std::printf("mode=vertex_compile stage=vertex compile_success=1 spirv_words=%zu vertex_inputs=%zu bindings=%zu specialization=%zu push_bytes=%zu physical_storage=%u runtime_images=%u bda_abi=%u\n", result.spirv.Words().size(), result.vertexInputs.size(), result.bindings.size(), result.specialization.size(), result.pushConstants.size(), result.bdaAbiVersion != 0u, result.runtimeImageCount, result.bdaAbiVersion);
     } catch (const std::exception& error) {
@@ -393,16 +675,21 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
 } // namespace
 
 int main(int argc, char** argv) {
+    const bool frame_mode = argc == 4 && std::string_view(argv[1]) == "--frame";
     const bool pair_mode = argc == 4 && std::string_view(argv[1]) == "--pair";
     const bool compile_mode = pair_mode || (argc >= 3 && argc <= 5) && std::string_view(argv[1]) == "--compile";
-    const char* path = compile_mode ? argv[2] : argc == 2 ? argv[1] : nullptr;
+    const char* path = compile_mode || frame_mode ? argv[2] : argc == 2 ? argv[1] : nullptr;
     if (path == nullptr) {
-        std::fprintf(stderr, "usage: first_draw CAPTURE.ps5s | first_draw --compile CAPTURE.ps5s [OUTPUT.spv [METADATA.json]] | first_draw --pair CAPTURE.ps5s NEW_DIRECTORY\n");
+        std::fprintf(stderr, "usage: first_draw CAPTURE.ps5s | first_draw --compile CAPTURE.ps5s [OUTPUT.spv [METADATA.json]] | first_draw --pair CAPTURE.ps5s NEW_DIRECTORY | first_draw --frame CAPTURE.ps5s NEW_DIRECTORY\n");
         return 2;
     }
     try {
+        if (frame_mode) return run_frame(path, argv[3]);
         return run_control(path, compile_mode, compile_mode && !pair_mode && argc >= 4 ? argv[3] : nullptr,
                            compile_mode && argc == 5 ? argv[4] : nullptr, pair_mode ? argv[3] : nullptr);
+    } catch (const Error& error) {
+        std::fprintf(stderr, "capture_error=%s offset=%zu\n", error.reason, error.offset);
+        return 1;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "vertex_control_error=%s\n", error.what());
         return 1;

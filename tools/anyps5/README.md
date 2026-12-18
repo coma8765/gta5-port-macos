@@ -49,3 +49,79 @@ are packed as bytes starting at `memory_offset_dword * 4` in the stage push
 constants when push constants are present. A renderer must map that ABI and the
 descriptor arrays through its SPIR-V translator and verify backing ranges
 against the captured resources before issuing the draw.
+
+## Ordered frame export and renderer contract
+
+`first_draw --frame CAPTURE.ps5s NEW_DIRECTORY` reduces the capture once and
+emits `frame.json` with one row per automatic draw, in packet order. Use the
+same private directory and `umask 077` precautions as for the paired tool.
+A successful process exit means every row has both stages and passed the
+exporter's input checks. Exit 3 means the manifest contains diagnostics or
+unavailable stages. Exit 1 means the capture or export failed. A consumer
+must require a complete, parseable manifest, including the final counts.
+
+Each row identifies the draw by ordinal, packet word offset, vertex count
+and first vertex. The frame identifies the origin, submit PC, queue,
+sequence, pinned compiler revision, and SHA-256 of the exact PS5S bytes.
+Check these fields against a fresh reduction of the input. A renderer
+should never match rows by ordinal alone. Both stage entries must match
+the draw's bound guest program addresses. Stage JSON retains the paired
+tool's version 2 reflection and draw identity and names the capture and
+module hashes. Validate each SPIR-V module and match its bytes, hash,
+word count, execution model and entry point before use.
+
+Stage compilation reuses an exact capture-local key for the pinned
+plain Vertex/Fragment route. It includes the verified code/header
+identities, the compiler's stage context, active linked stage and user
+words, descriptor context and binding layout. The capture is immutable
+for the lifetime of the cache. Independent stage keys form the pair ID.
+The fully reflected inputs stay specific to each draw even when module
+bytes are identical. The same SHA-256-named SPIR-V file can serve multiple
+rows. Keep each row's reflection when binding resources for that draw.
+
+The row has one of these statuses.
+
+- `available` has both modules and passed the exporter's varying and
+  captured static-input checks.
+- `blocked_inputs` has both modules, with inputs or varying linkage
+  still unresolved. The reasons and, when available, guest byte ranges
+  are in `missing_or_unsupported_inputs`.
+- `unavailable` is missing one or both stages. Inspect the row's input
+  diagnostics and stage `error` values. An error response retains its
+  ordered row and never stands in for a module.
+
+The `pair_id` is SHA-256 of the concatenated ASCII capture SHA-256,
+vertex request SHA-256 and fragment request SHA-256, in that order.
+`metal_translation_manifest` gives the relative handoff path
+`metal/<pair_id>.json` for rows with both modules. The exporter leaves
+that file to the Metal translation step. The renderer can translate a
+`blocked_inputs` row for diagnostics while retaining its input status.
+
+A version 1 Metal sidecar at that path carries `capture_sha256`,
+`pair_id`, `status` and `vertex` and `fragment` objects when translated.
+Each stage object records the source `request_sha256` and `module_sha256`,
+the relative translated artifact path, its `artifact_sha256`, its
+`entry_point`, and the translator's resource and binding remap.
+Use `status: "unavailable"` with a `reason` when translation fails.
+Record translator identity and options with the translation. The
+renderer must verify both source identities, translated artifact hashes
+and the stage remap. Draw-specific resource addresses and push data
+come from the producer's per-draw reflection. Do not construct Metal
+pipeline state from a pair ID alone.
+
+The exporter's byte-range checks cover vertex payload and reflected
+statically bounded guest reads. Dynamic or unbounded reads can still
+require ownership checks. Images produced by earlier draws or fills
+must be resolved against ordered surface versions, and stage exports
+give no dispatch, GPU completion, flip or presentation credit.
+`APS5_SRT_DEBUG=1` adds private per-stage trace boundaries for compiler
+descriptor reads. Protect that trace as capture-derived data.
+
+Run the offline regression with an authorized capture and a built
+`spirv-val` executable. The test independently inspects the draw packets,
+checks module and reflection identity for both stages and verifies that
+a failed export cannot replace an existing manifest.
+
+```sh
+python3 tools/anyps5/test_frame_export.py FIRST_DRAW CAPTURE.ps5s SPIRV_VAL
+```
