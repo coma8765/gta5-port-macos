@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/agc_queue.hpp"
 #include "ps5/cpu.hpp"
 #include "services/libc_binding.hpp"
 
@@ -30,6 +31,53 @@ inline bool scratch_release_binding(const loader::Binding& b, uint64_t trap) {
 }
 inline bool scratch_wait_binding(const loader::Binding& b, uint64_t trap) {
     return scratch_binding(b, trap, scratch_wait_nid);
+}
+
+// Generic standalone sceAgcCbReleaseMem encoding, matching AnyPS5
+// 7251c7a862859da6026950850db2287ae027ba14, Cb/src/Sync.cpp:13-50.
+// The active scratch path below remains the verified guest template and patch sequence.
+inline uint64_t agc_release_standalone(cpu::Engine& engine, const cpu::Registers& args) {
+    if (!args.rsp || args.rsp > UINT64_MAX - 52)
+        throw std::runtime_error("invalid_agc_release_stack");
+    auto read = [&](auto address, auto value) {
+        using T = decltype(value);
+        std::array<uint8_t, sizeof(T)> bytes{};
+        if (engine.memory().read(address, bytes) != cpu::CopyResult::ok)
+            throw std::runtime_error("invalid_agc_release_stack");
+        return std::bit_cast<T>(bytes);
+    };
+    const auto data_select = static_cast<uint8_t>(read(args.rsp + 8, uint8_t{})) & 7u;
+    const auto data = read(args.rsp + 16, uint64_t{});
+    const auto gds_offset = read(args.rsp + 24, uint16_t{});
+    const auto gds_size = read(args.rsp + 32, uint16_t{});
+    const auto interrupt = static_cast<uint8_t>(read(args.rsp + 40, uint8_t{})) & 7u;
+    const auto interrupt_context = read(args.rsp + 48, uint32_t{}) & 0x7ffffffu;
+    const auto action_abi = static_cast<uint8_t>(args.rsi);
+    const auto event_index = static_cast<uint32_t>(action_abi >= 0x2f ? 6 : 5);
+    const auto action = action_abi & 0x3fu;
+    auto address = args.r9;
+    auto value = data;
+    if (interrupt == 4) {
+        address = 0;
+        value = 0;
+    } else if (data_select == 5) {
+        value = gds_offset | (static_cast<uint64_t>(gds_size) << 16);
+    }
+    if (address) {
+        const auto alignment = data_select == 2 || data_select == 3 ? 8u : 4u;
+        address &= ~uint64_t(alignment - 1);
+    }
+    auto control = static_cast<uint32_t>(args.rdx) & 0xfffu;
+    if ((control & 0x300u) == 0x100u) control |= 0x200u;
+    using Packet = std::array<uint32_t, 8>;
+    return append_agc_packet(engine, args.rdi, Packet{
+        0xc0064900u,
+        action | (event_index << 8) | (control << 12) |
+            ((static_cast<uint32_t>(args.r8) & 3u) << 25),
+        ((static_cast<uint32_t>(args.rcx) & 3u) << 16) | (static_cast<uint32_t>(interrupt) << 24) |
+            (static_cast<uint32_t>(data_select) << 29),
+        static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32),
+        static_cast<uint32_t>(value), static_cast<uint32_t>(value >> 32), interrupt_context});
 }
 
 // This helper builds a template on the guest stack. It never submits it,

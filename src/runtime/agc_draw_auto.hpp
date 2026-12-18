@@ -319,15 +319,23 @@ inline bool nested_restart_owner(const NestedSurface& prior, const NestedSurface
 
 enum class DrawSource { initial, streamed, following, outer, restored };
 
+inline uint64_t agc_draw_auto(cpu::Engine&, const cpu::Registers&, uint64_t, uint64_t);
+
 inline uint64_t agc_draw_auto(cpu::Engine& engine, const cpu::Registers& args, uint64_t committed_cursor,
                               DrawSource source = DrawSource::initial) {
+    const uint64_t count = source == DrawSource::initial ? 6 : source == DrawSource::streamed ? 24 :
+                           source == DrawSource::outer ? 144 : source == DrawSource::restored ? gpu::restored_stream_count : 12;
+    return agc_draw_auto(engine, args, committed_cursor, count);
+}
+
+inline uint64_t agc_draw_auto(cpu::Engine& engine, const cpu::Registers& args, uint64_t committed_cursor,
+                              uint64_t count) {
+    if (count > UINT32_MAX) throw std::runtime_error("unsupported_agc_auto_draw_count");
     std::array<uint8_t, 8> cursor{};
     if (!committed_cursor || args.rdi > UINT64_MAX - 23 ||
         engine.memory().read(args.rdi + 16, cursor) != cpu::CopyResult::ok ||
         std::bit_cast<uint64_t>(cursor) != committed_cursor)
         throw std::runtime_error("changed_draw_cursor");
-    const uint64_t count = source == DrawSource::initial ? 6 : source == DrawSource::streamed ? 24 :
-                           source == DrawSource::outer ? 144 : source == DrawSource::restored ? gpu::restored_stream_count : 12;
     if (args.rsi != count || args.rdx != 0x40000000)
         throw std::runtime_error("unsupported_agc_auto_draw");
     // This modifier selects automatic indices with no initiator flags.

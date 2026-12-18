@@ -184,6 +184,47 @@ Word CommandEvent::require(Word absolute) const {
 namespace {
 // Decode only the forms emitted by runtime/agc_{event,scratch,patch,acquire}.hpp.
 // Compare the entire header, including the special 0x04 flags on both DCB tags.
+SyncEvent decode_generic_standalone(const Packet& p, Word header) {
+    const auto w = p.payload;
+    if (w.size() != 7) throw Error{"invalid_standalone_packet", p.offset};
+    std::array<Word, 7> raw{};
+    std::ranges::copy(w, raw.begin());
+    if (header == 0xc0065800u) {
+        if ((w[0] & ~0x86007fc0u) || w[2] > 0xff || w[4] > 0xffffff || w[5] > 0xffff ||
+            (w[6] & ~0x7ffffu) || ((w[6] & 0x4000u) && !(w[6] & 0x8000u)))
+            throw Error{"invalid_standalone_acquire", p.offset};
+        const auto blocks = uint64_t(w[1]) | (uint64_t(w[2]) << 32);
+        const auto page = uint64_t(w[3]) | (uint64_t(w[4]) << 32);
+        const bool whole = (w[0] & 0x04004000u) != 0;
+        if (whole ? (page != 1 || blocks != (uint64_t{1} << 40) - 2) : false)
+            throw Error{"invalid_standalone_acquire", p.offset};
+        return {SyncOp::standalone_acquire, p.offset, page << 8, blocks << 8,
+                uint32_t(w[5]), w[6], w[0], raw, 0};
+    }
+    if (header == 0xc0064900u) {
+        constexpr Word action_mask = 0x3f | 0x700 | 0xfff000 | 0x06000000;
+        if ((w[0] & ~action_mask) || (w[1] & ~0xe7030000u) || w[6] > 0x7ffffff)
+            throw Error{"invalid_standalone_release", p.offset};
+        const auto index = (w[0] >> 8) & 7;
+        const auto encoded_action = w[0] & 0x3f;
+        const auto control = (w[0] >> 12) & 0xfff;
+        if ((index != 5 && index != 6) || (encoded_action >= 0x2f && index != 6) ||
+            ((control & 0x300) == 0x100))
+            throw Error{"invalid_standalone_release", p.offset};
+        const auto address = uint64_t(w[2]) | (uint64_t(w[3]) << 32);
+        const auto value = uint64_t(w[4]) | (uint64_t(w[5]) << 32);
+        const auto interrupt = (w[1] >> 24) & 7;
+        const auto data_select = (w[1] >> 29) & 7;
+        const auto bad_alignment = address &&
+            ((data_select == 2 || data_select == 3) ? (address % 8 != 0) : (address % 4 != 0));
+        if (interrupt == 4 ? (address || value) : (data_select == 5 ? (w[5] != 0) : false) ||
+            (interrupt != 4 && bad_alignment))
+            throw Error{"invalid_standalone_release", p.offset};
+        return {SyncOp::standalone_release, p.offset, address, 0, 0, w[1], w[0], raw, value};
+    }
+    throw Error{"unsupported_sync", p.offset};
+}
+
 SyncEvent decode_sync(const Packet& p, Word header, Address commands) {
     const auto w = p.payload;
     const auto at = p.offset;
@@ -230,6 +271,7 @@ SyncEvent decode_sync(const Packet& p, Word header, Address commands) {
     }
     throw Error{"unsupported_sync", at};
 }
+
 }
 
 std::vector<CommandEvent> CommandReducer::reduce(Submission input) {
@@ -242,15 +284,15 @@ std::vector<OrderedEvent> CommandReducer::reduce_ordered(Submission input, Addre
     return ordered;
 }
 
-FrameCommands CommandReducer::reduce_frame(Submission input, Address commands) {
+FrameCommands CommandReducer::reduce_frame(Submission input, Address commands, FramePolicy policy) {
     FrameCommands frame{};
-    reduce_impl(input, commands, &frame.events, &frame);
+    reduce_impl(input, commands, &frame.events, &frame, policy);
     return frame;
 }
 
 std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address commands,
                                                        std::vector<OrderedEvent>* ordered,
-                                                       FrameCommands* frame) try {
+                                                       FrameCommands* frame, FramePolicy policy) try {
     auto current = state;
     std::shared_ptr<RegisterFile> pending;
     std::vector<CommandEvent> events;
@@ -280,8 +322,18 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
         frame->reset_state = body[0].payload[0];
         frame->flip = {body[1].offset, w[0], w[1], w[2], argument};
         current.reset(); // Commit the reset only if the entire body is valid.
+        if (policy == FramePolicy::generic && body.size() > 2) {
+            const auto& terminal = body.back();
+            if (input.words[terminal.offset] == 0xc0021018u) {
+                if (terminal.payload.size() != 3 || terminal.payload[2])
+                    throw Error{"invalid_rendering_wait", terminal.offset};
+                frame->rendering_wait = RenderingWaitRequest{
+                    terminal.offset, terminal.payload[0], terminal.payload[1]};
+                body = body.subspan(2, body.size() - 3);
+            }
+        }
         // Retain the original command base and extent for label and alias checks.
-        body = body.subspan(2);
+        if (!frame->rendering_wait) body = body.subspan(2);
     }
     for (const auto& p : body) {
         const auto header = input.words[p.offset];
@@ -324,7 +376,11 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             // Only ordered replay binds variable-length vertex buffers.
             // The synthetic reducer's consumers rely on exactly one triangle.
             CommandEvent draw{CommandKind::draw, p.offset, w[0], current};
-            if (!ordered_draw_range(draw.count, draw.first_vertex()) ||
+            const bool draw_range = policy == FramePolicy::generic
+                                        ? draw.count && draw.count <= generic_vertex_budget &&
+                                              draw.first_vertex() <= UINT32_MAX - draw.count
+                                        : ordered_draw_range(draw.count, draw.first_vertex());
+            if (!draw_range ||
                 (!ordered && draw.count != 3) || w[1] != 2)
                 throw Error{"unsupported_draw", p.offset};
             draw.reduced_offset = draw.offset;
@@ -342,6 +398,11 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             break;
         default:
             if (!ordered) throw Error{"unsupported_operation", p.offset};
+            if (policy == FramePolicy::generic && !sync.active() &&
+                (header == 0xc0065800u || header == 0xc0064900u)) {
+                ordered->emplace_back(decode_generic_standalone(p, header));
+                continue;
+            }
             const auto event = decode_sync(p, header, commands);
             sync.advance(event, SyncState::Mode::validate);
             ordered->emplace_back(event);

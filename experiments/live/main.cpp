@@ -203,20 +203,27 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
 int main(int argc, char** argv) {
     using namespace std::literals;
     using ps5::runtime::LiveMode;
-    const bool capture = argc == 5 && std::string_view(argv[3]) == "--capture-submission";
+    const bool capture = (argc == 5 && std::string_view(argv[3]) == "--capture-submission") ||
+                         (argc == 6 && std::string_view(argv[3]) == "--dynamic-agc" &&
+                          std::string_view(argv[4]) == "--capture-submission");
     const bool pad = argc == 4 && std::string_view(argv[3]) == "--pad-stdin";
     const bool runtime = argc == 4 && std::string_view(argv[3]) == "--runtime-stdin";
-    const std::string_view flag = (argc == 3 || capture || pad || runtime) ? argv[2] : "";
+    const bool dynamic_agc = (argc == 4 && std::string_view(argv[3]) == "--dynamic-agc") ||
+                             (argc == 6 && std::string_view(argv[3]) == "--dynamic-agc" &&
+                              std::string_view(argv[4]) == "--capture-submission");
+    const char* capture_file = argc == 6 ? argv[5] : argc == 5 ? argv[4] : nullptr;
+    const std::string_view flag = (argc == 3 || capture || pad || runtime || dynamic_agc) ? argv[2] : "";
     using ps5::runtime::live_profile::options;
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
     if (option == std::end(options)) {
-        std::cerr << "usage: ps5_live IMAGE MODE [--capture-submission NEW_FILE | --pad-stdin | --runtime-stdin]\nAvailable modes\n";
+        std::cerr << "usage: ps5_live IMAGE MODE [--capture-submission NEW_FILE | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
         for (const auto& item : options) std::cerr << "  " << item.flag << '\n';
         return 2;
     }
     const auto mode = option->mode;
     bool execute = !preparation_only(mode);
     if (capture && !execute) return 2;
+    if (dynamic_agc && (mode != LiveMode::launch || !execute)) return 2;
     ps5::runtime::Limits limits;
     std::shared_ptr<ps5::macos::RuntimeChannel> channel;
     if (pad || runtime) {
@@ -259,11 +266,12 @@ int main(int argc, char** argv) {
     limits.timeout = 5s;
     limits.cancel = cancel.get_token();
     limits.record_draw_inputs = capture;
+    limits.dynamic_agc = dynamic_agc;
     auto report = ps5::runtime::live(argv[1], mode, limits);
     const char* file_status = "none";
     if (capture && report.result.submission) {
         try {
-            ps5::gpu::save_capture(argv[4], ps5::gpu::encode_submission(*report.result.submission_for_file()));
+        ps5::gpu::save_capture(capture_file, ps5::gpu::encode_submission(*report.result.submission_for_file()));
             file_status = "saved";
         } catch (const std::runtime_error& error) {
             print(report, error.what(), user_initiated);

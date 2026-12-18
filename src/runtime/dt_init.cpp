@@ -16,6 +16,7 @@
 #include "runtime/agc_static_sample_copy.hpp"
 #include "runtime/agc_acquire.hpp"
 #include "runtime/agc_scratch.hpp"
+#include "runtime/agc_wait_safe.hpp"
 #include "runtime/agc_patch.hpp"
 #include "runtime/agc_builder.hpp"
 #include "runtime/agc_relocate.hpp"
@@ -24,6 +25,7 @@
 #include "runtime/agc_pixel.hpp"
 #include "runtime/agc_prim_tail.hpp"
 #include "runtime/agc_direct.hpp"
+#include "runtime/agc_register_range.hpp"
 #include "runtime/agc_update_guards.hpp"
 #include "runtime/agc_payload.hpp"
 #include "runtime/agc_interpolant.hpp"
@@ -388,6 +390,230 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             throw std::runtime_error(bad_return);
         ++main_services;
         return true;
+    };
+    // Opt-in ABI path. It derives the return site from the live guest frame
+    // and uses only import identity plus guest arguments. The profiled path
+    // below remains the default and retains all phase-specific checks.
+    bool dynamic_agc_active = false;
+    DynamicScratchState dynamic_scratch;
+    auto dynamic_agc_call = [&]() -> std::optional<bool> {
+        if (!dynamic_agc || !dynamic_agc_active || event.exit.reason != cpu::Reason::service)
+            return std::nullopt;
+        const auto binding_it = startup.targets.find(event.exit.trap_pc);
+        if (binding_it == startup.targets.end()) return std::nullopt;
+        const auto& binding = *binding_it->second;
+        const auto& symbol = binding.symbol;
+        auto service = [&]() -> std::optional<Service> {
+            auto nid = [&](std::string_view value) {
+                return symbol.size() > value.size() && symbol.starts_with(value) && symbol[value.size()] == '#';
+            };
+            if (nid(cx_indirect_nid)) return Service::cx_indirect;
+            if (nid(cx_address_nid)) return Service::cx_address;
+            if (nid(cx_add_nid)) return Service::cx_add;
+            if (nid(sh_indirect_nid)) return Service::sh_indirect;
+            if (nid(sh_address_nid)) return Service::sh_address;
+            if (nid(sh_add_nid)) return Service::sh_add;
+            if (nid(uc_indirect_nid)) return Service::uc_indirect;
+            if (nid(uc_address_nid)) return Service::uc_address;
+            if (nid(uc_add_nid)) return Service::uc_add;
+            if (nid(interpolant_nid)) return Service::interpolant;
+            if (nid(prim_nid)) return Service::prim;
+            if (nid(sh_direct_nid)) return Service::sh_direct;
+            if (nid(compute_list_nid)) return Service::compute_list;
+            if (nid(compute_dispatch_nid)) return Service::compute_dispatch;
+            if (nid(event_write_nid)) return Service::event_write;
+            if (nid(scratch_nop_nid) || nid(scratch_write_nid) || nid(scratch_release_nid) || nid(scratch_wait_nid))
+                return Service::scratch;
+            if (nid(wait_safe_nid)) return Service::wait_safe;
+            if (nid(patch_write_nid) || nid(patch_wait_nid) || nid(patch_release_nid) ||
+                (nid(payload_nid) && dynamic_scratch.expects_patch()))
+                return Service::scratch_patch;
+            if (nid(payload_nid)) return Service::payload;
+            if (nid(acquire_nid)) return Service::acquire;
+            if (nid(draw_auto_nid)) return Service::draw_auto;
+            if (services::memset_binding(binding, event.exit.trap_pc)) return Service::fill;
+            if (services::memcpy_binding(binding, event.exit.trap_pc)) return Service::copy;
+            return std::nullopt;
+        }();
+        if (!service) return std::nullopt;
+        auto is_nid = [&](std::string_view value) {
+            return symbol.size() > value.size() && symbol.starts_with(value) && symbol[value.size()] == '#';
+        };
+        // The current service trap is already the boundary claimed by this
+        // live import.  Let platform_call consume it without redispatching;
+        // unmatched imports leave the ordinary checkpoint path untouched.
+        pending_boundary = true;
+        const auto ret = stack_word(engine, event.exit.state.rsp);
+        std::array<uint8_t, 5> call{};
+        if (ret < 5 || !agc_text_range(ret - 5, call.size(), init.text_begin, init.text_end))
+            throw std::runtime_error("invalid_dynamic_agc_call");
+        engine.read(ret - 5, call);
+        const auto call_target = agc_relative_target(ret - 5, call);
+        if (call[0] != 0xe8 || !call_target ||
+            !agc_text_range(*call_target, 2, init.text_begin, init.text_end))
+            throw std::runtime_error("invalid_dynamic_agc_call");
+        const auto target = *call_target;
+        PlatformCall site{*service, event.exit.trap_pc, ret, event.exit.state.rsp, 0};
+        std::array<uint8_t, 2> target_prefix{};
+        engine.read(target, target_prefix);
+        const bool direct_plt = target_prefix == std::array<uint8_t, 2>{0xff, 0x25};
+        const bool plain_e9 = target_prefix[0] == 0xe9;
+        const auto thunk = plain_e9 ? target : 0;
+        const bool queue_wrapper = !direct_plt && !plain_e9 &&
+                                    (*service == Service::scratch_patch || *service == Service::payload ||
+                                     *service == Service::compute_dispatch || *service == Service::compute_list ||
+                                     *service == Service::sh_direct || *service == Service::interpolant ||
+                                     *service == Service::prim || *service == Service::draw_auto);
+        if (*service == Service::scratch_patch) {
+            site.length = is_nid(payload_nid) ? uint64_t(PatchOp::payload) :
+                          is_nid(patch_write_nid) ? uint64_t(PatchOp::write) :
+                          is_nid(patch_wait_nid) ? uint64_t(PatchOp::wait) : uint64_t(PatchOp::release);
+            site.options = queue_wrapper ? target : thunk;
+        } else site.options = queue_wrapper ? target : thunk;
+        if (*service == Service::prim && queue_wrapper &&
+            !conditional_prim_slot(engine, target, binding.target, init.text_begin, init.text_end)) {
+            const auto helper = dynamic_prim_tail_helper(engine, target, binding.target,
+                                                         init.text_begin, init.text_end);
+            if (!helper) throw std::runtime_error("invalid_dynamic_agc_call");
+            site.length = target;
+            site.options = *helper;
+        }
+        auto run = [&](auto matches, auto invoke) {
+            return platform_call(site, matches, invoke, "invalid_dynamic_agc_call",
+                                 "invalid_dynamic_agc_return", site.options, false, nullptr,
+                                          queue_wrapper ? &site : nullptr);
+        };
+        switch (*service) {
+        case Service::cx_indirect:
+        case Service::sh_indirect:
+        case Service::uc_indirect: {
+            const auto header = *service == Service::cx_indirect ? indirect::cx :
+                                *service == Service::sh_indirect ? indirect::sh : indirect::uc;
+            const auto matcher = *service == Service::cx_indirect ? cx_indirect_binding :
+                                 *service == Service::sh_indirect ? sh_indirect_binding : uc_indirect_binding;
+            const auto ok = run(matcher, [&](const auto& args) {
+                return dynamic_agc_state.indirect(engine, args, header).packet;
+            });
+            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
+        }
+        case Service::cx_address:
+        case Service::sh_address:
+        case Service::uc_address: {
+            const auto header = *service == Service::cx_address ? indirect::cx :
+                                *service == Service::sh_address ? indirect::sh : indirect::uc;
+            const auto matcher = *service == Service::cx_address ? cx_address_binding :
+                                 *service == Service::sh_address ? sh_address_binding : uc_address_binding;
+            const auto ok = run(matcher, [&](const auto& args) {
+                dynamic_agc_state.address(engine, args, header);
+                return uint64_t{};
+            });
+            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
+        }
+        case Service::cx_add:
+        case Service::sh_add:
+        case Service::uc_add: {
+            const auto header = *service == Service::cx_add ? indirect::cx :
+                                *service == Service::sh_add ? indirect::sh : indirect::uc;
+            const auto matcher = *service == Service::cx_add ? cx_add_binding :
+                                 *service == Service::sh_add ? sh_add_binding : uc_add_binding;
+            const auto ok = run(matcher, [&](const auto& args) {
+                dynamic_agc_state.add(engine, args, header);
+                return uint64_t{};
+            });
+            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
+        }
+        case Service::copy:
+            {
+            const auto ok = run(services::memcpy_binding, [&](const auto& args) {
+                    if (dynamic_scratch.copy(engine, args)) return args.rdi;
+                    if (!dynamic_agc_state.copy(engine, args))
+                        return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+                    return args.rdi;
+                });
+            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
+            }
+        case Service::fill: {
+            const auto ok = run(services::memset_binding, [&](const auto& args) {
+                return services::guest_memset(engine.memory(), args.rdi, args.rsi, args.rdx);
+            });
+            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
+        }
+        case Service::scratch: {
+            const auto op = is_nid(scratch_nop_nid) ? ScratchOp::nop :
+                            is_nid(scratch_write_nid) ? ScratchOp::write :
+                            is_nid(scratch_release_nid) ? ScratchOp::release : ScratchOp::wait;
+            const auto ok = run(op == ScratchOp::nop ? scratch_nop_binding :
+                                op == ScratchOp::write ? scratch_write_binding :
+                                op == ScratchOp::release ? scratch_release_binding : scratch_wait_binding,
+                                [&](const auto& args) { return dynamic_scratch.scratch(engine, args, op); });
+            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
+        }
+        case Service::scratch_patch: {
+            const auto op = is_nid(payload_nid) ? PatchOp::payload :
+                            is_nid(patch_write_nid) ? PatchOp::write :
+                            is_nid(patch_wait_nid) ? PatchOp::wait : PatchOp::release;
+            const auto ok = run(op == PatchOp::payload ? payload_binding :
+                                op == PatchOp::write ? patch_write_binding :
+                                op == PatchOp::wait ? patch_wait_binding : patch_release_binding,
+                                [&](const auto& args) { return dynamic_scratch.patch(engine, args, op); });
+            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
+        }
+        case Service::acquire: {
+            const auto ok = run(acquire_binding, [&](const auto& args) {
+                return dynamic_scratch.acquire(engine, args);
+            });
+            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
+        }
+        case Service::interpolant:
+        case Service::prim: {
+            const auto ok = run(*service == Service::prim ? prim_binding : interpolant_binding,
+                                [&](const auto& args) {
+                const bool primitive = *service == Service::prim;
+                const auto geometry = primitive ? args.rcx : args.rsi;
+                const auto* gs = shaders.verified(engine.memory(), geometry);
+                if (!gs || gs->type != 2)
+                    throw std::runtime_error("invalid_dynamic_geometry_shader");
+                if (primitive) return agc_prim(engine, args);
+                if (!args.rdx) return agc_interpolant_mapping(engine, args.rdi, geometry);
+                const auto* ps = shaders.verified(engine.memory(), args.rdx);
+                if (!ps || ps->type != 1)
+                    throw std::runtime_error("invalid_dynamic_interpolant_shader");
+                return agc_pixel_mapping(engine, args.rdi, geometry, args.rdx);
+            });
+            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
+        }
+        case Service::draw_auto: {
+            uint64_t dcb{}, draw_packet{};
+            uint32_t draw_count{};
+            const auto ok = run(draw_auto_binding, [&](const auto& args) {
+                dcb = args.rdi;
+                draw_count = static_cast<uint32_t>(args.rsi);
+                draw_packet = dynamic_agc_state.draw(engine, args);
+                return draw_packet;
+            });
+            if (ok) dynamic_agc_state.commit_draw(engine, dcb, draw_packet, draw_count);
+            return ok ? std::optional<bool>{true} : std::optional<bool>{false};
+        }
+        case Service::sh_direct:
+            return run(sh_direct_binding, [&](const auto& args) { return agc_sh_register_range(engine, args); })
+                ? std::optional<bool>{true} : std::optional<bool>{false};
+        case Service::compute_list:
+            return run(compute_list_binding, [&](const auto& args) { return agc_compute_list(engine, args); })
+                ? std::optional<bool>{true} : std::optional<bool>{false};
+        case Service::compute_dispatch:
+            return run(compute_dispatch_binding, [&](const auto& args) { return agc_compute_dispatch(engine, args); })
+                ? std::optional<bool>{true} : std::optional<bool>{false};
+        case Service::payload:
+            return run(payload_binding, [&](const auto& args) { return agc_packet_payload_address(engine, args); })
+                ? std::optional<bool>{true} : std::optional<bool>{false};
+        case Service::wait_safe:
+            return run(wait_safe_binding, [&](const auto& args) { return agc_wait_safe(engine, args, video_out); })
+                ? std::optional<bool>{true} : std::optional<bool>{false};
+        case Service::event_write:
+            return run(event_write_binding, [&](const auto& args) { return agc_event_write(engine, args); })
+                ? std::optional<bool>{true} : std::optional<bool>{false};
+        default: return std::nullopt;
+        }
     };
     auto main_fill = [&](const MainZeroFill& fill, const PlatformCall* site = nullptr) {
         if (stopped(main.return_pc)) throw std::runtime_error("missing_main_memset");
@@ -818,6 +1044,18 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return event;
             }
             const auto& binding = *startup.targets.at(event.exit.trap_pc);
+            if (dynamic_agc) {
+                if (const auto handled = dynamic_agc_call(); handled) {
+                    if (*handled) continue;
+                    return event;
+                }
+            }
+            const bool agc_import = binding.required.module && *binding.required.module == "libSceAgc.prx" &&
+                                    binding.selected && binding.selected->identity.module &&
+                                    *binding.selected->identity.module == "libSceAgc.prx";
+            if (dynamic_agc && dynamic_agc_active && agc_import &&
+                (!startup.graphics || event.exit.trap_pc != startup.graphics->trap_pc))
+                throw std::runtime_error("unsupported_dynamic_agc_service");
             uint64_t ret{};
             try {
                 ret = stack_word(engine, event.exit.state.rsp);
@@ -3304,6 +3542,17 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         !streamed ? &main.post_pass :
                         following_primitive ? &main.third_draw_passes.front() : &main.stream_pass;
             context.drawn = config.drawn = shader_list.drawn = true;
+            if (dynamic_agc && !dynamic_agc_active && owned_tail_draw && post_sampler_tail &&
+                post_sampler_tail->published) {
+                dynamic_agc_state.adopt(indirect::cx, context.packet, command_buffer, context.table,
+                                        static_cast<uint32_t>(context.count), context.capacity);
+                dynamic_agc_state.adopt(indirect::sh, shader_list.packet, command_buffer, shader_list.table,
+                                        static_cast<uint32_t>(shader_list.count), shader_list.capacity);
+                dynamic_agc_state.adopt(indirect::uc, config.packet, command_buffer, config.table,
+                                        static_cast<uint32_t>(config.count), config.capacity);
+                dynamic_agc_state.activate_capture(engine, command_buffer);
+                dynamic_agc_active = true;
+            }
             if (direct_tail.outer) {
                 if (target_site != main.outer_sync.end() || main.outer_sync.empty()) return event;
                 pixel_cursor = {vertex_cursor + 12, command_base + direct_tail.destination_slot()};
@@ -4269,6 +4518,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             command_buffer = call.output;
             command_base = event.exit.state.rax;
             ++queue_generation;
+            dynamic_agc_state.reset();
+            dynamic_agc_active = false;
+            dynamic_scratch.reset();
             stream_surface = {};
             post_sampler_uc.reset();
             post_sampler_uc_origin.reset();

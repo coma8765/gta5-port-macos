@@ -113,7 +113,7 @@ private:
 // value is the event code or label data. mask holds cache or comparison bits.
 enum class SyncOp {
     event_write, nop, write_data, release_mem, wait_begin, wait_reg_mem,
-    wait_end, acquire_range, acquire_global
+    wait_end, acquire_range, acquire_global, standalone_acquire, standalone_release
 };
 struct SyncEvent {
     SyncOp kind;
@@ -123,6 +123,8 @@ struct SyncEvent {
     Word value{};
     Word mask{};
     Word action{}; // RELEASE_MEM event and index
+    std::array<Word, 7> standalone_words{};
+    Address standalone_value{};
 };
 using OrderedEvent = std::variant<CommandEvent, SyncEvent>;
 
@@ -133,11 +135,21 @@ struct FlipRequest {
     Word handle, buffer, mode;
     uint64_t argument;
 };
+struct RenderingWaitRequest {
+    std::size_t offset;
+    Word handle, index;
+};
 struct FrameCommands {
     Word reset_state;
     FlipRequest flip;
+    std::optional<RenderingWaitRequest> rendering_wait;
     std::vector<OrderedEvent> events;
 };
+
+enum class FramePolicy { profiled, generic };
+// Generic capture is still bounded before any vertex/input ownership proof.
+// This is a host safety budget, not a game/profile allowlist.
+inline constexpr Word generic_vertex_budget = 1u << 24;
 
 // One instance per ordered queue. Accept only writes in the consumer's
 // supported layout when a filter is supplied. Failed reductions commit nothing.
@@ -145,14 +157,16 @@ class CommandReducer {
     bool (*allowed)(Word);
     std::shared_ptr<const RegisterFile> state;
     std::vector<CommandEvent> reduce_impl(Submission, Address, std::vector<OrderedEvent>*,
-                                          FrameCommands* frame = nullptr);
+                                          FrameCommands* frame = nullptr,
+                                          FramePolicy policy = FramePolicy::profiled);
 public:
     explicit CommandReducer(bool (*filter)(Word) = nullptr) : allowed(filter) {}
     std::vector<CommandEvent> reduce(Submission input);
     std::vector<OrderedEvent> reduce_ordered(Submission input, Address commands);
     // Consume the checked reset + flip prefix and reduce the body from
     // unknown registers. Packet offsets refer to the complete submission.
-    FrameCommands reduce_frame(Submission input, Address commands);
+    FrameCommands reduce_frame(Submission input, Address commands,
+                               FramePolicy policy = FramePolicy::profiled);
     void reset() { state.reset(); }
 };
 

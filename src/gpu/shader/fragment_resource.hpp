@@ -22,7 +22,8 @@ struct Binding {
 
 // Observe the SH writes leading to the selected automatic draw. Opaque
 // packets stay opaque. This is not submission reduction or frame execution.
-inline Binding binding(const SubmissionCapture& capture, std::size_t draw_index) {
+inline Binding binding(const SubmissionCapture& capture, std::size_t draw_index,
+                       FramePolicy policy = FramePolicy::profiled) {
     std::vector<Snapshot> memory;
     for (const auto& resource : capture.resources)
         memory.push_back({resource.address, resource.bytes});
@@ -37,9 +38,16 @@ inline Binding binding(const SubmissionCapture& capture, std::size_t draw_index)
             current.reset();
         } else if (p.opcode == 0x63) {
             // capture_agc_shaders preserves one exact snapshot per SH list.
-            const auto it = std::ranges::find(memory, p.address, &Snapshot::address);
-            if (!p.address || it == memory.end() || it->data.size() > 4096 ||
-                it->data.size() != p.pairs.size() * sizeof(Word))
+            const auto contained = std::ranges::any_of(memory, [&](const auto& snapshot) {
+                return p.address >= snapshot.address && p.pairs.size() * sizeof(Word) <= snapshot.data.size() &&
+                       p.address - snapshot.address <= snapshot.data.size() - p.pairs.size() * sizeof(Word);
+            });
+            const auto exact = std::ranges::find(memory, p.address, &Snapshot::address);
+            if (!p.address ||
+                (policy == FramePolicy::profiled
+                     ? (p.pairs.size() * sizeof(Word) > 4096 || exact == memory.end() ||
+                        exact->data.size() != p.pairs.size() * sizeof(Word))
+                     : !contained))
                 throw Error{"invalid_fragment_table", p.offset, p.address};
             for (std::size_t i = 0; i < p.pairs.size(); i += 2) {
                 const auto reg = p.pairs[i];

@@ -208,7 +208,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const unsigned extra = pad + initial + opened + info + copy + module + query + create +
                            sampler + sampler_create + rack_info + voice + control + run +
                            std::ranges::count_if(adapters, [&](const Adapter& a) {
-                               return a.since > Through::voice_run && a.since <= through && a.since != Through::reader_free;
+                               return a.since > Through::voice_run && a.since <= through && a.since != Through::reader_free &&
+                                      (a.nid != wait_safe_nid || prep.limits.dynamic_agc);
                            });
     const bool user = through >= Through::user_service;
     const bool video = through >= Through::video_out;
@@ -216,7 +217,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool enter_main = intent || mode == LiveMode::prepare_main || mode == LiveMode::guest_main;
     const bool initialize = through >= Through::constructors;
     const bool registration = through >= Through::callbacks;
-    auto plan = plan_typed(result.module, reader, profile(through));
+    auto plan = plan_typed(result.module, reader, profile(through, prep.limits.dynamic_agc));
     result.stage = "static_check";
     prep.check();
     auto blockers = startup_blockers(plan);
@@ -255,6 +256,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         uint8_t opcode{};
         engine->read(pc, {&opcode, 1});
         require(opcode == 0xcc && binding->type == 7, "invalid_stop_trap");
+    }
+    if (prep.limits.dynamic_agc) {
+        const auto it = startup.targets.find(user_trap + 224);
+        require(it != startup.targets.end() && it->second->symbol == std::string(wait_safe_nid) + "#B#C" &&
+                    wait_safe_binding(*it->second, user_trap + 224),
+                "unexpected_wait_safe_import");
+        engine->write(user_trap + 225, std::array<uint8_t, 1>{0xc3});
     }
     for (const auto& b : plan.bindings) {
         prep.check();

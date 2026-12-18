@@ -3,13 +3,44 @@
 #include "services/direct_memory.hpp"
 
 namespace ps5::runtime {
+
+struct DynamicVertexAuthority {
+    uint64_t dcb{}, generation{}, bottom{}, top{}, up{}, down{};
+};
+
+struct PrimitiveValidationFailure {
+    const char* reason;
+    std::size_t draw_offset;
+    gpu::Address address;
+    std::size_t bytes;
+};
+
+struct GeometryCaptureResult {
+    gpu::SubmissionCapture capture;
+    std::optional<PrimitiveValidationFailure> primitive_failure;
+};
+
+inline void validate_dynamic_fill_output(const services::DirectMemory& direct,
+                                         const cpu::Engine& engine, uint64_t dcb_bottom,
+                                         uint64_t dcb_top, const gpu::BufferExtent& output,
+                                         std::size_t offset) {
+    if (dcb_top <= dcb_bottom || gpu::fill_overlaps(output, dcb_bottom, dcb_top - dcb_bottom))
+        throw gpu::Error{"fill_output_dcb_alias", offset, output.address, output.size, "resource"};
+    if (!direct.gpu_contains(output.address, output.size))
+        throw gpu::Error{"unowned_fill_output", offset, output.address, output.size, "resource"};
+    if (!engine.gpu_readable(output.address, output.size))
+        throw gpu::Error{"fill_output_not_visible", offset, output.address, output.size, "resource"};
+}
 // Diagnostic capture only. The caller must hold the guest paused, with
 // engine, session allocations and the preflighted DCB, tables and registered
 // shader snapshots from this same boundary. Origin alone cannot prove this.
 // Never call on imported PS5S data or after guest execution has resumed.
-[[nodiscard]] inline gpu::SubmissionCapture capture_agc_draw_inputs(
+[[nodiscard]] inline gpu::SubmissionCapture capture_agc_draw_inputs_impl(
         cpu::Engine& engine, const services::DirectMemory& direct,
-        const gpu::SubmissionCapture& capture, uint64_t dcb_top) {
+        const gpu::SubmissionCapture& capture, uint64_t dcb_top,
+        gpu::FramePolicy policy = gpu::FramePolicy::profiled,
+        const DynamicVertexAuthority* authority = nullptr, bool geometry_only = false,
+        GeometryCaptureResult* geometry_result = nullptr) {
     using namespace gpu;
     if (capture.origin != Origin::live) throw Error{"expected_live_submission", 8};
 
@@ -18,9 +49,28 @@ namespace ps5::runtime {
     if (dcb_top <= bottom || !direct.mapped(bottom, dcb_top - bottom))
         throw Error{"unverified_dcb", 0};
 
+    uint64_t dcb_down = 0;
+    if (policy == gpu::FramePolicy::generic) {
+        if (!authority || !authority->dcb || !authority->generation || authority->bottom != bottom ||
+            authority->top != dcb_top || authority->up != bottom + capture.commands.words.size() * sizeof(gpu::Word) ||
+            authority->down < bottom || authority->down > dcb_top)
+            throw Error{"unverified_dcb", 0};
+        std::array<uint8_t, 32> descriptor_bytes{};
+        if (engine.memory().read(authority->dcb, descriptor_bytes) != cpu::CopyResult::ok)
+            throw Error{"unverified_dcb", 0};
+        const auto descriptor = std::bit_cast<std::array<uint64_t, 4>>(descriptor_bytes);
+        dcb_down = authority->down;
+        if (descriptor[0] != bottom || descriptor[1] != dcb_top || descriptor[2] != authority->up ||
+            descriptor[0] > descriptor[2] ||
+            descriptor[2] > dcb_down || dcb_down > descriptor[1] || descriptor[3] != dcb_down ||
+            !direct.gpu_contains(bottom, dcb_top - bottom) ||
+            !engine.gpu_readable(bottom, dcb_top - bottom))
+            throw Error{"unverified_dcb", 0};
+    }
+
     // Resolve registered programs and exact scalar intervals before
     // authorizing any reads. This includes already captured inputs.
-    const auto plan = draw_requirements(capture);
+    const auto plan = geometry_only ? draw_detail::collect_geometry(capture) : draw_requirements(capture, policy);
     for (std::size_t i = 0; i < plan.ranges.size(); ++i) {
         const auto& [address, size, captured] = plan.ranges[i];
         // The DCB includes its inactive gap and every tail slot. An
@@ -47,7 +97,165 @@ namespace ps5::runtime {
             throw Error{"unreadable_draw_input", index, address, size, "resource"};
         return result;
     };
-    auto staged = capture_draw_inputs(capture, read);
+    auto staged = geometry_only ? capture_geometry_inputs(capture, read,
+        [&](const gpu::BufferExtent& output, std::size_t offset) {
+            validate_dynamic_fill_output(direct, engine, bottom, dcb_top, output, offset);
+        })
+                                : capture_draw_inputs(capture, read, policy);
+
+    if (policy == gpu::FramePolicy::generic) {
+        const auto fill_writes = gpu::draw_detail::collect_geometry_fill_writes(capture);
+        auto check_fill_alias = [&](gpu::Address address, std::size_t bytes) {
+            const gpu::BufferExtent input{address, 1, 1, bytes};
+            for (const auto& write : fill_writes)
+                if (gpu::fill_overlaps(write.extent, input.address, input.size))
+                    throw Error{"fill_resource_alias", write.offset, address, bytes, "resource"};
+        };
+        struct VertexRead {
+            gpu::Address address;
+            std::size_t bytes;
+            std::vector<uint8_t> data;
+            bool existing{};
+        };
+        std::vector<VertexRead> descriptor_reads;
+        std::vector<VertexRead> vertex_reads;
+        std::vector<gpu::Snapshot> staged_snapshots;
+        staged_snapshots.reserve(staged.resources.size());
+        for (const auto& resource : staged.resources)
+            staged_snapshots.push_back({resource.address, resource.bytes});
+        for (const auto& draw : plan.draws) {
+            if (!draw.vertex) continue;
+            const auto descriptor_address = draw.vertex->descriptor;
+            const bool in_tail = descriptor_address >= dcb_down &&
+                descriptor_address <= dcb_top - sizeof(std::array<gpu::Word, 8>);
+            const bool overlaps_dcb = descriptor_address < dcb_top &&
+                bottom < descriptor_address + sizeof(std::array<gpu::Word, 8>);
+            check_fill_alias(descriptor_address, 32);
+            if ((overlaps_dcb && !in_tail) || (!overlaps_dcb && !direct.gpu_contains(descriptor_address, 32)) ||
+                !engine.gpu_readable(descriptor_address, 32))
+                throw Error{"unowned_vertex_descriptors", draw.offset, descriptor_address, 32, "resource"};
+            std::array<gpu::Word, 8> words{};
+            if (engine.memory().read(descriptor_address,
+                    {reinterpret_cast<uint8_t*>(words.data()), sizeof(words)}) != cpu::CopyResult::ok)
+                throw Error{"unreadable_vertex_descriptors", draw.offset, descriptor_address, 32, "resource"};
+            const auto range = gpu::plan_vertex_range(words, draw.vertex->count, draw.vertex->first,
+                                                      gpu::FramePolicy::generic, descriptor_address);
+            check_fill_alias(range.selected_address, range.selected_bytes);
+            if (!direct.gpu_contains(range.selected_address, range.selected_bytes) ||
+                !engine.gpu_readable(range.selected_address, range.selected_bytes) ||
+                (range.selected_address < dcb_top && bottom < range.selected_address + range.selected_bytes))
+                throw Error{"unowned_vertex_data", draw.offset, range.selected_address,
+                            range.selected_bytes, "resource"};
+            const auto descriptor_data = std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(words.data()),
+                                                               reinterpret_cast<const uint8_t*>(words.data()) + sizeof(words));
+            bool descriptor_existing = false;
+            try {
+                const auto existing = gpu::resource_range(descriptor_address, 32,
+                                                          staged_snapshots);
+                descriptor_existing = std::ranges::equal(existing, descriptor_data);
+            } catch (const gpu::Error& error) {
+                if (std::string_view(error.reason) != "missing_range") throw;
+            }
+            if (!descriptor_existing && std::ranges::none_of(descriptor_reads, [&](const auto& prior) {
+                    return prior.address == descriptor_address && prior.bytes == 32;
+                }))
+                descriptor_reads.push_back({descriptor_address, 32, descriptor_data, false});
+            bool vertex_existing = false;
+            try {
+                gpu::resource_range(range.selected_address, range.selected_bytes, staged_snapshots);
+                vertex_existing = true;
+            } catch (const gpu::Error& error) {
+                if (std::string_view(error.reason) != "missing_range") throw;
+            }
+            if (std::ranges::none_of(vertex_reads, [&](const auto& prior) {
+                    return prior.address == range.selected_address && prior.bytes == range.selected_bytes;
+                }))
+                vertex_reads.push_back({range.selected_address, range.selected_bytes, {}, vertex_existing});
+        }
+        std::vector<gpu::BufferRange> layout;
+        layout.reserve(staged.resources.size() + descriptor_reads.size() + vertex_reads.size());
+        for (const auto& resource : staged.resources)
+            layout.push_back({resource.address, resource.bytes.size()});
+        for (const auto& read_range : descriptor_reads)
+            if (!read_range.existing) layout.push_back({read_range.address, read_range.bytes});
+        for (const auto& read_range : vertex_reads)
+            if (!read_range.existing) layout.push_back({read_range.address, read_range.bytes});
+        const auto new_resources = std::ranges::count_if(descriptor_reads, [](const auto& item) {
+            return !item.existing;
+        }) + std::ranges::count_if(vertex_reads, [](const auto& item) {
+            return !item.existing;
+        });
+        if (staged.resources.size() + new_resources > gpu::max_submission_resources)
+            throw Error{"draw_resource_limit", 0};
+        std::size_t total_bytes = staged.commands.words.size() * sizeof(gpu::Word);
+        for (const auto& resource : staged.resources) {
+            if (resource.bytes.size() > gpu::max_submission_bytes -
+                (total_bytes <= gpu::max_submission_bytes ? total_bytes : gpu::max_submission_bytes))
+                throw Error{"draw_resource_limit", 0};
+            total_bytes += resource.bytes.size();
+        }
+        for (const auto& read_range : descriptor_reads)
+            if (!read_range.existing) {
+                if (read_range.bytes > gpu::max_submission_bytes - total_bytes)
+                    throw Error{"draw_resource_limit", 0};
+                total_bytes += read_range.bytes;
+            }
+        for (const auto& read_range : vertex_reads)
+            if (!read_range.existing) {
+                if (read_range.bytes > gpu::max_submission_bytes - total_bytes)
+                    throw Error{"draw_resource_limit", 0};
+                total_bytes += read_range.bytes;
+            }
+        gpu::validate_ranges({staged.commands.address, staged.commands.words.size() * sizeof(gpu::Word)},
+                             {}, {}, layout);
+        for (auto& read_range : vertex_reads) {
+            read_range.data.resize(read_range.bytes);
+            if (engine.memory().read(read_range.address, read_range.data) != cpu::CopyResult::ok)
+                throw Error{"unreadable_vertex_data", 0, read_range.address,
+                            read_range.bytes, "resource"};
+            if (read_range.existing) {
+                const auto existing = gpu::resource_range(read_range.address, read_range.bytes, staged_snapshots);
+                if (!std::ranges::equal(existing, read_range.data))
+                    throw Error{"stale_vertex_input", 0, read_range.address,
+                                read_range.bytes, "resource"};
+            }
+        }
+        for (auto& read_range : descriptor_reads) {
+            if (read_range.existing) continue;
+            gpu::Resource resource{read_range.address, read_range.data};
+            staged.resources.push_back(std::move(resource));
+        }
+        for (auto& read_range : vertex_reads) {
+            if (read_range.existing) continue;
+            gpu::Resource resource{read_range.address, std::move(read_range.data)};
+            staged.resources.push_back(std::move(resource));
+        }
+        std::vector<gpu::Snapshot> primitive_snapshots;
+        primitive_snapshots.reserve(staged.resources.size());
+        for (const auto& resource : staged.resources)
+            primitive_snapshots.push_back({resource.address, resource.bytes});
+        const auto primitive_frame = gpu::CommandReducer{}.reduce_frame(
+            {staged.commands.words, primitive_snapshots}, staged.commands.address, gpu::FramePolicy::generic);
+        for (const auto& event : primitive_frame.events) {
+            const auto* draw = std::get_if<gpu::CommandEvent>(&event);
+            if (!draw || draw->kind != gpu::CommandKind::draw) continue;
+            const gpu::PrimitiveViews views(*draw, primitive_snapshots, gpu::FramePolicy::generic);
+            views.checked_vertices();
+            auto report = [&](const gpu::Error& error) {
+                if (!geometry_result ||
+                    (std::string_view(error.reason) != "invalid_primitive_viewport" &&
+                     std::string_view(error.reason) != "invalid_primitive_dimensions"))
+                    throw error;
+                if (!geometry_result->primitive_failure)
+                    geometry_result->primitive_failure = PrimitiveValidationFailure{
+                        error.reason, draw->offset, error.address, error.bytes};
+            };
+            try { views.viewport(); }
+            catch (const gpu::Error& error) { report(error); }
+            try { views.dimensions(); }
+            catch (const gpu::Error& error) { report(error); }
+        }
+    }
 
     // Existing bytes may be a subrange of a larger snapshot. Compare
     // exactly the active load and discard all staged data on mismatch.
@@ -61,5 +269,24 @@ namespace ps5::runtime {
             throw Error{"stale_draw_input", i, address, size, "resource"};
     }
     return staged;
+}
+
+[[nodiscard]] inline gpu::SubmissionCapture capture_agc_draw_inputs(
+        cpu::Engine& engine, const services::DirectMemory& direct,
+        const gpu::SubmissionCapture& capture, uint64_t dcb_top,
+        gpu::FramePolicy policy = gpu::FramePolicy::profiled,
+        const DynamicVertexAuthority* authority = nullptr) {
+    return capture_agc_draw_inputs_impl(engine, direct, capture, dcb_top, policy, authority, false);
+}
+
+[[nodiscard]] inline GeometryCaptureResult capture_agc_geometry_inputs(
+        cpu::Engine& engine, const services::DirectMemory& direct,
+        const gpu::SubmissionCapture& capture, uint64_t dcb_top,
+        const DynamicVertexAuthority& authority) {
+    GeometryCaptureResult result{capture, std::nullopt};
+    result.capture = capture_agc_draw_inputs_impl(engine, direct, capture, dcb_top,
+                                                  gpu::FramePolicy::generic, &authority, true,
+                                                  &result);
+    return result;
 }
 }

@@ -7,6 +7,7 @@
 #include "runtime/agc_compute.hpp"
 #include "runtime/agc_acquire.hpp"
 #include "runtime/agc_scratch.hpp"
+#include "runtime/agc_wait_safe.hpp"
 #include "runtime/agc_patch.hpp"
 #include "runtime/agc_indirect.hpp"
 #include "runtime/agc_prim.hpp"
@@ -261,6 +262,7 @@ inline constexpr std::array adapters{
     Adapter{Through::launch, "libSceAgc", compute_list_nid, user_trap + 218, compute_list_binding},
     Adapter{Through::launch, "libSceAgc", compute_dispatch_nid, user_trap + 220, compute_dispatch_binding},
     Adapter{Through::launch, "libSceAgc", draw_auto_nid, user_trap + 222, draw_auto_binding},
+    Adapter{Through::launch, "libSceAgc", wait_safe_nid, user_trap + 224, wait_safe_binding},
 };
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {
@@ -276,13 +278,14 @@ constexpr bool valid_registry(std::span<const Adapter> entries) {
     return true;
 }
 static_assert(valid_registry(adapters));
-inline loader::LinkOptions profile(Through through = Through::first_call) {
+inline loader::LinkOptions profile(Through through = Through::first_call, bool dynamic_agc = false) {
     using namespace loader;
     LinkOptions options;
     auto add = [&](std::string name, std::string module, std::string library,
                    std::vector<NativeExport> exports = {}) {
         for (const auto& entry : adapters)
-            if (through >= entry.since && entry.module == name)
+            if (through >= entry.since && entry.module == name &&
+                (entry.nid != wait_safe_nid || dynamic_agc))
                 exports.push_back({std::string(entry.nid), SymbolKind::function, entry.trap});
         options.native_dependencies.push_back({name + ".prx", module, library,
             0x101, 1, 0x209, NativeStartup::stateless, std::move(exports)});

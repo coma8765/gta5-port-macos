@@ -10,6 +10,12 @@ inline constexpr Word max_fill_threads = max_submission_bytes / 16;
 
 inline constexpr std::size_t max_fill_steps = 64;
 
+struct FillFootprint {
+    Address program{};
+    BufferExtent output{};
+    std::array<Word, 4> data{};
+};
+
 // A full overwrite cannot also be an immutable input in this profile.
 // Compare distances so the upper endpoint need never be materialized.
 inline bool fill_overlaps(const BufferExtent& dst, Address base, std::size_t bytes) {
@@ -22,15 +28,10 @@ inline void check_fill_input(const BufferExtent& dst, Address base, std::size_t 
         throw Error{"fill_resource_alias", offset};
 }
 
-class FillDispatch {
-    Address program;
-    BufferExtent output;
-    std::array<Word, 4> data;
-public:
-    explicit FillDispatch(const CommandEvent& cmd) {
-        if (cmd.kind != CommandKind::dispatch || !cmd.thread_dimensions ||
-            !cmd.count || cmd.count > max_fill_threads || cmd.count % fill_group_size)
-            throw Error{"invalid_fill_grid", cmd.offset};
+inline FillFootprint decode_fill_footprint(const CommandEvent& cmd) {
+    if (cmd.kind != CommandKind::dispatch || !cmd.thread_dimensions ||
+        !cmd.count || cmd.count % fill_group_size)
+        throw Error{"invalid_fill_grid", cmd.offset};
 
         // v0 carries local X. Eight user SGPRs precede the group X ID in s8.
         if (cmd.require(0x2e07) != fill_group_size || cmd.require(0x2e08) != 1 ||
@@ -41,7 +42,7 @@ public:
             if (cmd.get(reg).value_or(0)) throw Error{"invalid_fill_grid", cmd.offset};
         const Address lo = cmd.require(0x2e0c), hi = cmd.require(0x2e0d);
         if (hi > 0xff || !(lo | hi)) throw Error{"invalid_compute_entry", cmd.offset};
-        program = (lo << 8) | (hi << 40);
+    const Address program = (lo << 8) | (hi << 40);
 
         // s[0:3] is a linear FORMAT_32_32_32_32_UINT V# with identity
         // selectors. No inactive or partially overwritten records.
@@ -55,8 +56,22 @@ public:
         check_resource_range(base, size);
         if (base < program + fill_words * sizeof(Word) && program < base + size)
             throw Error{"compute_alias", cmd.offset, base, size};
-        output = {base, stride, cmd.count, size};
-        for (Word i = 0; i < data.size(); ++i) data[i] = cmd.require(0x2e44 + i);
+    FillFootprint result{program, {base, stride, cmd.count, size}, {}};
+    for (Word i = 0; i < result.data.size(); ++i) result.data[i] = cmd.require(0x2e44 + i);
+    return result;
+}
+
+class FillDispatch {
+    Address program;
+    BufferExtent output;
+    std::array<Word, 4> data;
+public:
+    explicit FillDispatch(const CommandEvent& cmd) {
+        if (cmd.count > max_fill_threads) throw Error{"invalid_fill_grid", cmd.offset};
+        const auto footprint = decode_fill_footprint(cmd);
+        program = footprint.program;
+        output = footprint.output;
+        data = footprint.data;
     }
 
     Address entry() const { return program; }

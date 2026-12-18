@@ -257,6 +257,17 @@ if(BUILD_TESTING AND TARGET ps5_cpu)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(gpu_generic_frame_policy_test ../../tests/gpu/generic_frame_policy.cpp)
+    target_link_libraries(gpu_generic_frame_policy_test PRIVATE ps5_gpu)
+    add_test(NAME gpu.generic.frame_policy COMMAND gpu_generic_frame_policy_test)
+
+    add_executable(gpu_generic_vertex_range_test ../../tests/gpu/generic_vertex_range.cpp)
+    target_link_libraries(gpu_generic_vertex_range_test PRIVATE ps5_gpu)
+    add_test(NAME gpu.generic.vertex_range COMMAND gpu_generic_vertex_range_test)
+
+endif()
+
+if(BUILD_TESTING)
     add_executable(gpu_versions_test ../../tests/gpu/versions.cpp)
     target_link_libraries(gpu_versions_test PRIVATE ps5_gpu)
     add_test(NAME gpu.resource_versions COMMAND gpu_versions_test)

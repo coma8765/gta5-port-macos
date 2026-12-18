@@ -2,6 +2,9 @@
 #include "runtime/agc_queue.hpp"
 #include "runtime/agc_scratch.hpp"
 
+#include <algorithm>
+#include <array>
+
 namespace ps5::runtime {
 // claimore22/ps5rs 6122a08e05bebf74f997358fa6ed3138e11fedeb,
 // data/stubs/by_library/libSceAgc.txt:25.
@@ -71,5 +74,32 @@ inline uint64_t agc_acquire(cpu::Engine& engine, const cpu::Registers& args, uin
     // Whole range starts at block 1 and spans ((1 << 40) - 1) - 1 blocks.
     return append_agc_packet(engine, args.rdi, Packet{0xc0065800, 0x7fc0, 0xfffffffe, 0xff,
         1, 0, 0x19, mask});
+}
+
+// The standalone command path is the generic WriteAcquireMem ABI and has no
+// scratch transaction ownership.
+inline uint64_t agc_acquire_standalone(cpu::Engine& engine, const cpu::Registers& args) {
+    std::array<uint8_t, 4> poll{};
+    if (!args.rsp || args.rsp > UINT64_MAX - 12 ||
+        engine.memory().read(args.rsp + 8, poll) != cpu::CopyResult::ok)
+        throw std::runtime_error("invalid_agc_acquire_poll");
+    using Packet = std::array<uint32_t, 8>;
+    constexpr uint64_t last_page = (1ull << 40) - 1;
+    const auto requested = args.r8;
+    const auto cb_db_op = static_cast<uint32_t>(args.rdx);
+    const auto gcr_control = static_cast<uint32_t>(args.rcx);
+    const bool whole_range = (cb_db_op & 0x04004000u) != 0;
+    const auto page = whole_range ? uint64_t{1} : requested >> 8;
+    const auto low = requested & 0xff;
+    const auto blocks = !whole_range && args.r9 <= (last_page << 8) - low
+        ? (args.r9 + low + 0xff) >> 8
+        : page < last_page ? last_page - page : 0;
+    const auto control = (static_cast<uint32_t>(args.rsi) & 1u) << 31 | (cb_db_op & 0x06007fc0u);
+    const auto gcr = (gcr_control & 0x7ffffu) | ((gcr_control & 0x4000u) << 1);
+    const auto poll_cycles = std::bit_cast<uint32_t>(poll);
+    return append_agc_packet(engine, args.rdi, Packet{0xc0065800, control,
+        static_cast<uint32_t>(blocks), static_cast<uint32_t>(blocks >> 32) & 0xffu,
+        static_cast<uint32_t>(page), static_cast<uint32_t>(page >> 32) & 0xffffffu,
+        std::min(poll_cycles >> 4, 0xffffu), gcr});
 }
 }
