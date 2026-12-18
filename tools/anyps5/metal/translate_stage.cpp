@@ -1,0 +1,198 @@
+#include "spirv_msl.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
+
+namespace {
+using spirv_cross::CompilerMSL;
+using spirv_cross::Resource;
+using spirv_cross::SPIRType;
+
+constexpr std::string_view revision = "d8e3e2b141b8c8a167b2e3984736a6baacff316c";
+
+std::vector<std::uint32_t> read_words(const char* path) {
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    const auto bytes = input.tellg();
+    if (!input || bytes < 20 || bytes > 16 * 1024 * 1024 || bytes % 4)
+        throw std::runtime_error("invalid_spirv_size");
+    std::vector<std::uint32_t> words(static_cast<std::size_t>(bytes) / 4);
+    input.seekg(0);
+    if (!input.read(reinterpret_cast<char*>(words.data()), bytes))
+        throw std::runtime_error("cannot_read_spirv");
+    return words;
+}
+
+std::uint32_t count(const SPIRType& type) {
+    if (type.array.empty()) return 1;
+    if (type.array.size() != 1 || !type.array_size_literal[0] || !type.array[0])
+        throw std::runtime_error("unsupported_descriptor_array_shape");
+    return type.array[0];
+}
+
+std::uint32_t metal_index(const CompilerMSL& compiler, const Resource& resource) {
+    const auto index = compiler.get_automatic_msl_resource_binding(resource.id);
+    if (index == std::numeric_limits<std::uint32_t>::max() ||
+        compiler.get_automatic_msl_resource_binding_secondary(resource.id) !=
+            std::numeric_limits<std::uint32_t>::max())
+        throw std::runtime_error("unsupported_metal_resource_binding");
+    return index;
+}
+
+const char* scalar_type(const SPIRType& type) {
+    switch (type.basetype) {
+    case SPIRType::Float: return "float";
+    case SPIRType::Half: return "float";
+    case SPIRType::Int: return "int";
+    case SPIRType::UInt: return "uint";
+    default: throw std::runtime_error("unsupported_stage_io_type");
+    }
+}
+
+std::string identifier(std::string name, const char* fallback);
+
+template <class Resources>
+void io(std::ostream& out, const CompilerMSL& compiler, const Resources& resources) {
+    const char* separator = "";
+    out << '[';
+    for (const auto& resource : resources) {
+        if (!compiler.has_decoration(resource.id, spv::DecorationLocation) ||
+            compiler.has_decoration(resource.id, spv::DecorationComponent))
+            throw std::runtime_error("unsupported_stage_io_location");
+        const auto& type = compiler.get_type(resource.type_id);
+        if (!type.array.empty() || type.columns != 1)
+            throw std::runtime_error("unsupported_stage_io_shape");
+        out << separator << R"({"location":)" << compiler.get_decoration(resource.id, spv::DecorationLocation)
+            << R"(,"scalar":")" << scalar_type(type) << R"(","components":)" << type.vecsize
+            << R"(,"width":)" << type.width
+            << R"(,"name":")" << identifier(resource.name, "unnamed")
+            << R"(","flat":)" << compiler.has_decoration(resource.id, spv::DecorationFlat)
+            << R"(,"no_perspective":)" << compiler.has_decoration(resource.id, spv::DecorationNoPerspective)
+            << R"(,"centroid":)" << compiler.has_decoration(resource.id, spv::DecorationCentroid)
+            << R"(,"sample":)" << compiler.has_decoration(resource.id, spv::DecorationSample)
+            << R"(,"per_vertex":)" << compiler.has_decoration(resource.id, spv::DecorationPerVertexKHR) << '}';
+        separator = ",";
+    }
+    out << ']';
+}
+
+std::string identifier(std::string name, const char* fallback) {
+    if (name.empty()) return fallback;
+    if (!std::ranges::all_of(name, [](unsigned char c) {
+            return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                   (c >= 'a' && c <= 'z') || c == '_';
+        })) throw std::runtime_error("unsupported_msl_identifier");
+    return name;
+}
+
+void translate(const char* source, std::string_view stage, const char* msl_path, const char* abi_path) {
+    const bool vertex = stage == "vertex";
+    if (!vertex && stage != "fragment") throw std::runtime_error("unsupported_stage");
+    const auto model = vertex ? spv::ExecutionModelVertex : spv::ExecutionModelFragment;
+    const auto entry = vertex ? "vertex_main" : "fragment_main";
+    CompilerMSL compiler(read_words(source));
+    const auto entries = compiler.get_entry_points_and_stages();
+    if (entries.size() != 1 || entries[0].execution_model != model || entries[0].name != "main")
+        throw std::runtime_error("unexpected_spirv_entry_point");
+
+    const auto resources = compiler.get_shader_resources(compiler.get_active_interface_variables());
+    if (!resources.sampled_images.empty() || !resources.storage_images.empty() ||
+        !resources.subpass_inputs.empty() || !resources.atomic_counters.empty() ||
+        !resources.acceleration_structures.empty() || !resources.tensors.empty() ||
+        !resources.gl_plain_uniforms.empty() || !resources.shader_record_buffers.empty() ||
+        resources.push_constant_buffers.size() > 1)
+        throw std::runtime_error("unsupported_spirv_resource_class");
+
+    CompilerMSL::Options options;
+    options.set_msl_version(2, 3);
+    compiler.set_msl_options(options);
+    compiler.rename_entry_point("main", entry, model);
+    compiler.set_entry_point(entry, model);
+    const auto msl = compiler.compile();
+    if (compiler.needs_swizzle_buffer() || compiler.needs_view_mask_buffer())
+        throw std::runtime_error("unsupported_metal_auxiliary_binding");
+
+    std::ofstream abi(abi_path);
+    abi << std::boolalpha << R"({"entry_point":")" << entry << R"(","resources":[)";
+    const char* separator = "";
+    const auto describe = [&](const auto& bindings, std::string_view type, bool storage) {
+        for (const auto& b : bindings) {
+            if (!compiler.has_decoration(b.id, spv::DecorationDescriptorSet) ||
+                !compiler.has_decoration(b.id, spv::DecorationBinding))
+                throw std::runtime_error("missing_spirv_descriptor_location");
+            const auto& shader_type = compiler.get_type(b.type_id);
+            const auto needs_size = storage && compiler.buffer_requires_array_length(b.id);
+            abi << separator << R"({"type":")" << type << R"(","set":)"
+                << compiler.get_decoration(b.id, spv::DecorationDescriptorSet)
+                << R"(,"binding":)" << compiler.get_decoration(b.id, spv::DecorationBinding)
+                << R"(,"metal_index":)" << metal_index(compiler, b)
+                << R"(,"count":)" << count(shader_type)
+                << R"(,"needs_byte_size":)" << needs_size;
+            if (type == "sampled_image") {
+                if (shader_type.image.dim != spv::Dim2D || shader_type.image.arrayed || shader_type.image.ms)
+                    throw std::runtime_error("unsupported_metal_image_shape");
+                const auto& component = compiler.get_type(shader_type.image.type);
+                abi << R"(,"shape":"2d","sample_scalar":")" << scalar_type(component) << '"';
+            }
+            abi << '}';
+            separator = ",";
+        }
+    };
+    describe(resources.storage_buffers, "storage_buffer", true);
+    describe(resources.uniform_buffers, "uniform_buffer", false);
+    describe(resources.separate_images, "sampled_image", false);
+    describe(resources.separate_samplers, "sampler", false);
+    abi << R"(],"buffer_size_table_index":)";
+    if (compiler.needs_buffer_size_buffer()) abi << options.buffer_size_buffer_index;
+    else abi << "null";
+    abi << R"(,"push_constant":)";
+    if (resources.push_constant_buffers.empty()) {
+        abi << "null";
+    } else {
+        const auto& b = resources.push_constant_buffers.front();
+        const auto& block = compiler.get_type(b.base_type_id);
+        if (block.member_types.size() != 1) throw std::runtime_error("unsupported_push_layout");
+        const auto& member = compiler.get_type(block.member_types[0]);
+        if (member.basetype != SPIRType::UInt || member.width != 32 || member.vecsize != 1 ||
+            member.columns != 1 || member.array.size() != 1 ||
+            compiler.type_struct_member_offset(block, 0) || compiler.type_struct_member_array_stride(block, 0) != 4)
+            throw std::runtime_error("unsupported_push_layout");
+        abi << R"({"metal_index":)" << metal_index(compiler, b)
+            << R"(,"declared_bytes":)" << compiler.get_declared_struct_size(block)
+            << R"(,"dwords":)" << count(member)
+            << R"(,"active_member_ranges":)" << compiler.get_active_buffer_ranges(b.id).size()
+            << R"(,"variable":")" << identifier(compiler.get_name(b.id), "vsharp")
+            << R"(","struct_type":")" << identifier(compiler.get_name(b.base_type_id), "BufferResource")
+            << R"(","member":")" << identifier(compiler.get_member_name(b.base_type_id, 0), "_m0") << R"("})";
+    }
+    abi << R"(,"inputs":)";
+    io(abi, compiler, resources.stage_inputs);
+    abi << R"(,"outputs":)";
+    io(abi, compiler, resources.stage_outputs);
+    abi << "}\n";
+    abi.close();
+    if (!abi) throw std::runtime_error("cannot_write_stage_abi");
+    std::ofstream output(msl_path);
+    output << msl;
+    output.close();
+    if (!output) throw std::runtime_error("cannot_write_msl");
+}
+}
+
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--revision") {
+        std::cout << revision << '\n';
+        return 0;
+    }
+    if (argc != 5) throw std::runtime_error("expected INPUT.spv vertex|fragment OUTPUT.metal OUTPUT.json");
+    translate(argv[1], argv[2], argv[3], argv[4]);
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}

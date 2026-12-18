@@ -125,3 +125,67 @@ a failed export cannot replace an existing manifest.
 ```sh
 python3 tools/anyps5/test_frame_export.py FIRST_DRAW CAPTURE.ps5s SPIRV_VAL
 ```
+
+## Offline Metal pack
+
+Use the reviewed SPIRV-Cross build at revision
+`d8e3e2b141b8c8a167b2e3984736a6baacff316c`. This optional producer uses
+native SPIRV-Cross libraries for discrete macOS MSL 2.3 and the Apple
+Metal compiler and linker. Run with an authorized PS5S and its exact
+ordered export. Keep inputs and artifacts in private directories.
+
+```sh
+cmake -S tools/anyps5/metal -B METAL_HELPER_BUILD \
+  -DSPIRV_CROSS_ROOT=CROSS_SOURCE -DSPIRV_CROSS_BUILD=CROSS_BUILD
+cmake --build METAL_HELPER_BUILD
+python3 tools/anyps5/metal_pack.py CAPTURE.ps5s SOURCE_FRAME_DIR/frame.json \
+  NEW_PACK_DIRECTORY METAL_HELPER_BUILD/translate_stage SPIRV_VAL
+python3 tools/anyps5/test_metal_pack.py NEW_PACK_DIRECTORY CAPTURE.ps5s SOURCE_FRAME_DIR/frame.json
+```
+
+`NEW_PACK_DIRECTORY/pack.json` is the ordered index. Resolve the producer's
+`metal_translation_manifest` relative to the **pack directory**. The
+stage's source `reflection_path` is relative to the **source frame
+directory**. The pack records both the PS5S digest and exact source
+`frame.json` digest. The renderer must validate both, plus each
+ordered draw's identity, the sidecar hash, the stage request and module
+digests, the source reflection hash and the linked Metal artifact hash.
+
+A `translated` row has compatible reflected stage varyings and an
+offline-linked metallib containing the two named entry points. A row can
+translate while retaining `source_status: "blocked_inputs"`. Resolve
+those diagnostics before binding. An `unavailable` row records source
+failure, translation failure, ABI rejection or an incompatible pair
+interface. It retains any independently translated stages for diagnosis.
+Exit 3 means one or more rows are unavailable. Exit 1 means input
+verification or pack publication failed. Require a complete `pack.json`.
+
+The ABI records the Metal index of every descriptor array element in its
+buffer, texture or sampler namespace. Match each set/binding and array
+element against the per-draw source reflection and ordered resource state.
+Where present, the SSBO size table takes **the visible byte length after
+the binding offset** at the recorded uint index for each element. Read
+bounds from reflection are separate. Reserve every buffer index in
+`occupied_buffer_indices` before assigning vertex streams. If a push
+argument is present, upload the declared block size with the producer
+bytes at offset zero and preserve the required active dwords. The
+reviewed flat-dword layout permits zero padding past the supplied
+payload after all active reads are verified. If the generated function
+has no push argument, skip that upload. Match function constants and
+stage I/O to the reflected draw state.
+
+Physical artifacts deduplicate only when the source module bytes, stage
+and toolchain/options agree. Linked libraries also key both translated
+stages. Distinct draw reflection, captures and request identities keep
+their own binding records. The pack records translation and offline
+linking. Pipeline creation, resource binding, GPU execution and
+presentation require separate evidence.
+
+For inter-stage user varyings, the pack compares the original shader
+parameter location and source location with the vertex export, checks
+scalar type, width and vector size, and checks fragment interpolation
+decorations against the producer and the emitted MSL. An emulated
+barycentric input is a synthetic varying and needs its own producer.
+A numerically matching location occupied by an ordinary vertex
+parameter cannot supply that value. Such pairs remain explicitly
+unavailable even when their individual AIR files compile.
