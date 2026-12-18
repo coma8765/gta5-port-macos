@@ -57,7 +57,7 @@ inline void clear(SubmissionCapture& c, Word slot, Word pixel) {
 }
 
 inline void draw(SubmissionCapture& c, Word ordinal, Address entry, Word source, Word target,
-                 Word count = 6, Word first = 0) {
+                 Word count = 6, Word first = 0, bool fragment_user_count = false) {
     acquire(c);
     const Word base = 0x40000 + 0x1000 * ordinal;
     constexpr Address vertex = 0x300020000;
@@ -86,6 +86,7 @@ inline void draw(SubmissionCapture& c, Word ordinal, Address entry, Word source,
         bind(0x18, {0x15000,0x100000,91,0x4dfac});
     if (entry == modulation || additive)
         bind(0x1c, {entry == modulation ? 0x16000u : 0x17000u,0x100000,1,0x4dfac});
+    if (fragment_user_count) bind(0x0b, {20u << 1});
     table(c, 0xc0036300, base, sh);
 
     const auto address = image(target);
@@ -105,7 +106,8 @@ inline void draw(SubmissionCapture& c, Word ordinal, Address entry, Word source,
 
 // Return a self-contained prefix ending immediately at the requested draw.
 // Every stream slice and shader is generated, with no captured guest data.
-inline SubmissionCapture fixture(bool alternate = false, size_t draws = 18, bool sampled_release = false) {
+inline SubmissionCapture fixture(bool alternate = false, size_t draws = 18, bool sampled_release = false,
+                                 bool fragment_user_count = false) {
     if (draws == 0 || draws > 19) throw std::invalid_argument("bad mixed draw count");
     auto c = observed_fixture();
     c.commands.words.resize(8); // reset and flip request
@@ -140,7 +142,7 @@ inline SubmissionCapture fixture(bool alternate = false, size_t draws = 18, bool
         c.commands.words.insert(c.commands.words.end(), {0xc0064900, 0x52d, 0x20000000,
             static_cast<Word>(source), static_cast<Word>(source >> 32), 1, 0, 0});
     }
-    draw(c, 1, modulation, 0, 1);
+    draw(c, 1, modulation, 0, 1, 6, 0, fragment_user_count);
     if (draws == 1) return c;
     draw(c, 2, masked, 1, 2, 24);
     if (draws == 2) return c;

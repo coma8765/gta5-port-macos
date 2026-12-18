@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,8 @@ capture = subprocess.check_output([sys.argv[2], "ordered_frame"], timeout=5)
 capture_hash = hashlib.sha256(capture).hexdigest()
 
 
-def run(address, *, slot=0, hash_value=capture_hash, renderer="generated_profiles", draws=(), data=capture, prefix=None):
+def run(address, *, slot=0, hash_value=capture_hash, renderer="generated_profiles",
+        draws=(), data=capture, prefix=None, plan=False, files=None):
     with tempfile.TemporaryDirectory() as directory:
         base = Path(directory)
         submission, manifest, registration = (base / name for name in ("capture.ps5s", "frame.json", "registration.json"))
@@ -20,7 +22,10 @@ def run(address, *, slot=0, hash_value=capture_hash, renderer="generated_profile
                                            queue=1, sequence=1, draws=draws)))
         registration.write_text(json.dumps(dict(version=1, capture_sha256=hashlib.sha256(data).hexdigest(), handle=1, slot=slot,
                                                 address=address, width=320, height=180, row_bytes=1280)))
-        mode = "--ordered-frame" if prefix is None else "--ordered-prefix"
+        if files:
+            for name, payload in files.items():
+                (base / name).write_bytes(payload)
+        mode = "--ordered-plan" if plan else "--ordered-frame" if prefix is None else "--ordered-prefix"
         args = [sys.argv[1], "--submission", submission, mode, manifest, "--registration", registration]
         if prefix is not None:
             args.append(str(prefix))
@@ -42,8 +47,87 @@ reject(run(latest, renderer="compiled"), "missing_ordered_draw_artifact")
 reject(run(latest, renderer="compiled", prefix=1), "missing_ordered_draw_artifact")
 reject(run(latest, renderer="compiled", prefix=0), "invalid_ordered_prefix_count")
 reject(run(latest, prefix=1), "ordered_prefix_requires_compiled_artifacts")
-reject(run(latest, renderer="compiled", draws=[dict(status="unavailable", packet_word_offset=192)]),
-       "ordered_draw_artifact_unavailable")
+manifest_capture = subprocess.check_output([sys.argv[2], "ordered_manifest_rows"], timeout=5)
+manifest_hash = hashlib.sha256(manifest_capture).hexdigest()
+
+
+def run_manifest_row(row, *, files=None, **options):
+    return run(early, hash_value=manifest_hash, renderer="compiled", data=manifest_capture,
+               draws=[] if row is None else [row], files=files, **options)
+
+
+missing_row = run_manifest_row(None)
+reject(missing_row, "missing_ordered_draw_artifact")
+fields = dict(field.split("=", 1) for field in missing_row.stderr.decode().split())
+offset = int(fields["packet_word_offset"])
+packet = dict(ordinal=1, packet_word_offset=offset, first_vertex=0, vertex_count=6)
+unavailable = dict(packet, status="unavailable")
+reject(run_manifest_row(dict(unavailable, packet_word_offset=offset + 1)),
+       "ordered_frame_artifact_identity_mismatch")
+for options in ({}, {"prefix": 1}, {"plan": True}):
+    reject(run_manifest_row(unavailable, **options), "ordered_draw_artifact_unavailable")
+    reject(run_manifest_row(dict(packet, status="unknown"), **options), "invalid_ordered_draw_status")
+    reject(run_manifest_row(dict(packet, status="blocked_inputs",
+                                 missing_or_unsupported_inputs=[]), **options),
+           "ordered_draw_status_mismatch")
+    reject(run_manifest_row(dict(packet, status="available",
+                                 missing_or_unsupported_inputs=[{"reason": "missing_range"}]), **options),
+           "ordered_draw_status_mismatch")
+
+
+def binding(index, kind, role, descriptors, extents=()):
+    count = len(descriptors) // (8 if kind == 4 else 4)
+    return dict(set=0, binding=index, kind=kind, role=role, count=count, read_only=True,
+                guest_descriptor=descriptors, buffer_extent=list(extents), buffer_read_bound=list(extents),
+                buffer_written=[False] * count, buffer_atomic=[False] * count)
+
+
+def artifacts(viewport_bytes):
+    pair, files = {}, {}
+    # The ordered planner checks the SPIR-V framing and entry point. This
+    # generated control never submits the stub modules to a Metal pipeline.
+    for stage, mode, guest_entry, bindings in (
+        ("vertex", 0, 0x300020000, [
+            binding(0, 1, 0, [0x13000, 0x100000, 1, 0, 0x14000, 0x100000, 1, 0],
+                    [viewport_bytes, 8])]),
+        ("fragment", 4, 0x300040000, [
+            binding(68, 4, 1, [base >> 8, 0xc3800000, (179 << 14) | (319 >> 2),
+                              0x91b00fac, 0, 0x700000, 0, 0]),
+            binding(122, 6, 2, [0x92, 0xfff000, 0x05000000, 0])]),
+    ):
+        words = [0x07230203, 0x00010300, 0, 5, 0, 0x00020011, 1,
+                 0x0003000e, 0, 1, 0x0005000f, mode, 1, 0x6e69616d, 0]
+        code = struct.pack("<" + "I" * len(words), *words)
+        digest = hashlib.sha256(code).hexdigest()
+        module, reflection = f"{stage}.spv", f"{stage}.json"
+        pair[stage] = dict(module=module, module_sha256=digest, reflection=reflection)
+        files[module] = code
+        files[reflection] = json.dumps(dict(
+            version=2, stage=stage, entry_point="main", guest_entry=guest_entry,
+            capture_sha256=manifest_hash, spirv_sha256=digest, spirv_words=len(words),
+            draw=dict(queue=1, sequence=1, packet_word_offset=offset, first_vertex=0, vertex_count=6),
+            runtime_abi_version=14, bda_abi_version=0, push_constant_offset_bytes=0,
+            push_constants=[0, 0, 0, 0], bindings=bindings, specialization=[])).encode()
+    return pair, files
+
+
+pair, files = artifacts(8)
+available = dict(packet, **pair, status="available", missing_or_unsupported_inputs=[])
+validated = run_manifest_row(available, files=files, plan=True)
+assert validated.returncode == 0 and not validated.stdout, validated
+assert validated.stderr.startswith(b"ordered_plan validated=true draws=1 "), validated.stderr
+for options in ({}, {"prefix": 1}, {"plan": True}):
+    rejected = dict(available, status="blocked_inputs",
+                    missing_or_unsupported_inputs=[{"stage": "linkage", "reason": "missing_vertex_parameter_export"}])
+    reject(run_manifest_row(rejected, files=files, **options), "ordered_draw_inputs_blocked")
+
+    stale = dict(available, status="blocked_inputs",
+                 missing_or_unsupported_inputs=[{"stage": "vertex_static_buffer", "reason": "missing_range"}])
+    reject(run_manifest_row(stale, files=files, **options), "ordered_draw_inputs_blocked")
+
+    missing_pair, missing_files = artifacts(16)
+    reject(run_manifest_row(dict(stale, **missing_pair), files=missing_files, **options),
+           "missing_compiled_storage_range")
 
 for fixture, reason in (("ordered_sampled_release", "replay_memory_write_alias"),
                         ("ordered_target_release", "replay_memory_write_alias"),

@@ -832,10 +832,7 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
             const auto fragment_json = artifact_path(root, fragment[@"reflection"]);
             const char* paths[]{vertex_spv.c_str(), vertex_json.c_str(), fragment_spv.c_str(), fragment_json.c_str()};
             auto pair = read_compiled_draw(bytes, paths);
-            if (word(entry[@"ordinal"]) != artifacts.size() + 1 ||
-                word(entry[@"packet_word_offset"]) != pair.packet_word_offset ||
-                word(entry[@"first_vertex"]) != pair.first_vertex || word(entry[@"vertex_count"]) != pair.vertex_count ||
-                ![digest(pair.vertex.spirv) isEqual:vertex[@"module_sha256"]] ||
+            if (![digest(pair.vertex.spirv) isEqual:vertex[@"module_sha256"]] ||
                 ![digest(pair.fragment.spirv) isEqual:fragment[@"module_sha256"]])
                 fail("ordered_frame_artifact_identity_mismatch");
             const size_t size = (pair.vertex.spirv.size() + pair.fragment.spirv.size()) * sizeof(Word);
@@ -852,8 +849,20 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                 if (index >= entries.count)
                     throw Error{"missing_ordered_draw_artifact", draw.offset, 0, 0, "packet"};
                 const auto entry = object(entries[index]);
-                if ([@"unavailable" isEqual:entry[@"status"]])
+                if (word(entry[@"ordinal"]) != index + 1 ||
+                    word(entry[@"packet_word_offset"]) != draw.offset ||
+                    word(entry[@"first_vertex"]) != draw.first_vertex() ||
+                    word(entry[@"vertex_count"]) != draw.count)
+                    throw Error{"ordered_frame_artifact_identity_mismatch", draw.offset, 0, 0, "packet"};
+                const id status = entry[@"status"];
+                if ([@"unavailable" isEqual:status])
                     throw Error{"ordered_draw_artifact_unavailable", draw.offset, 0, 0, "packet"};
+                const bool blocked = [@"blocked_inputs" isEqual:status];
+                if (!blocked && ![@"available" isEqual:status])
+                    throw Error{"invalid_ordered_draw_status", draw.offset, 0, 0, "packet"};
+                const auto diagnostics = array(entry[@"missing_or_unsupported_inputs"]);
+                if (blocked != (diagnostics.count != 0))
+                    throw Error{"ordered_draw_status_mismatch", draw.offset, 0, 0, "packet"};
                 auto artifact = load_artifact(entry);
                 const auto& pair = artifact.draw;
                 validate_compiled_draw(pair, capture, draw);
@@ -869,6 +878,10 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                     binding(pair.vertex, CompiledBindingKind::storage_buffer, CompiledBindingRole::guest_buffers, 0, draw.offset),
                     snapshots, fills, {views.viewport_buffer(), views.dimensions_buffer()}, draw.offset, &writes);
                 (void)ordered_fragment_resources(pair.fragment, draw, snapshots, fills, writes);
+                // Keep exact resource failures, but successful storage checks
+                // do not clear an exporter diagnostic such as missing linkage.
+                if (blocked)
+                    throw Error{"ordered_draw_inputs_blocked", draw.offset, 0, 0, "packet"};
                 const auto sampled = compiled_samples(pair.fragment, draw);
                 if (!plan_only) {
                     const std::filesystem::path translation = artifact_path(root, entry[@"metal_translation_manifest"]);
