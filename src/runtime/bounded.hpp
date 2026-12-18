@@ -5,6 +5,7 @@
 #include "runtime/restore_checks.hpp"
 #include "runtime/sampler_handoff_checks.hpp"
 #include "services/pad.hpp"
+#include "services/video_buffers.hpp"
 #include "gpu/submission.hpp"
 #include "ps5/loader.hpp"
 
@@ -108,6 +109,7 @@ struct Result {
     std::optional<DynamicFrameMetadata> dynamic_frame;
     std::optional<gpu::Error> graphics_error;
     std::optional<DrawInputRecording> draw_inputs;
+    std::optional<services::VideoBuffers::Registration> submission_registration;
     const char* pixel_writer_rejection{};
     const char* event_caller_rejection{};
     std::optional<SamplerHandoffChecks> sampler_handoff{};

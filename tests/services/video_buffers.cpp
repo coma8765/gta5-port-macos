@@ -1,4 +1,6 @@
 #include "services/video_buffers.hpp"
+#include "runtime/submission_registration.hpp"
+#include "../gpu/ordered_fixture.hpp"
 
 #include <algorithm>
 #include <string_view>
@@ -149,6 +151,40 @@ int main() {
     const auto* group = buffers.lookup(1);
     check(group && group->handle == 1 && group->addresses == std::array{second, first}, "wrong slots");
     check(!buffers.lookup(0) && !buffers.lookup(2) && !VideoBuffers{}.lookup(1), "group escaped port");
+    // Submit a full-size draw to slot zero of the actual, reverse-ordered group.
+    auto capture = ordered_fixture::Frame{}.capture;
+    auto table = std::ranges::find(capture.resources, 0x37000, &gpu::Resource::address);
+    check(table != capture.resources.end(), "missing last draw context");
+    for (size_t at = 0; at + 8 <= table->bytes.size(); at += 8) {
+        gpu::Word reg{};
+        std::memcpy(&reg, table->bytes.data() + at, 4);
+        const auto value = reg == 0x318 ? gpu::Word(second >> 8) :
+                           reg == 0x390 ? gpu::Word(second >> 40) :
+                           reg == 0x3b0 ? (3839u << 14) | 2159u : 0;
+        if (reg == 0x318 || reg == 0x390 || reg == 0x3b0)
+            std::memcpy(table->bytes.data() + at + 4, &value, 4);
+    }
+    std::vector<gpu::Snapshot> snapshots;
+    for (const auto& resource : capture.resources) snapshots.push_back({resource.address, resource.bytes});
+    const auto frame = gpu::CommandReducer{}.reduce_frame({capture.commands.words, snapshots},
+        capture.commands.address, gpu::FramePolicy::generic);
+    const auto match = runtime::match_registered_attachment(frame, *group);
+    check(frame.flip.buffer == 0 && match.surface.address == second &&
+          match.surface.width == 3840 && match.surface.height == 2160, "wrong submitted attachment");
+
+    VideoBuffers swapped_slots;
+    Memory swapped_memory;
+    check(swapped_slots.register_buffers(swapped_memory, video, 1, 0, 0,
+              descriptors, 2, attributes, 0, 0, [](uint64_t, uint64_t) { return true; }) == 0,
+          "failed to register swapped slots");
+    bool rejected = false;
+    try {
+        (void)runtime::match_registered_attachment(frame, *swapped_slots.lookup(1));
+    } catch (const gpu::Error& error) {
+        rejected = std::string_view(error.reason) == "submission_registration_attachment_missing";
+    }
+    check(rejected, "swapped slots matched the submitted attachment");
+
     memory.bytes.fill(0xff);
     reject({}, "video_buffers_already_registered");
     check(group->addresses == std::array{second, first} &&

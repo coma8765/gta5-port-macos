@@ -374,6 +374,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         }
         try {
             result.dynamic_frame.reset();
+            result.submission_registration.reset();
             result.submission = snapshot_submission(engine.memory(), startup.origin,
                 site->trap_pc, 1, site->ranges(result.exit.state));
             DrawInputRecording* recording = nullptr;
@@ -391,10 +392,10 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                     result.dynamic_frame->frame_descriptor_ranges = dynamic_status.frame_descriptor_ranges;
                 }
             }
-            if (limits.observe_submission) {
-                const auto* registration = session.video_registration();
+            const auto* registration = session.video_registration();
+            if (recording && registration) result.submission_registration = *registration;
+            if (limits.observe_submission)
                 result.notify_submission(limits, registration ? registration->addresses : std::array<uint64_t, 2>{});
-            }
             if (dynamic_status.attempted) {
                 result.stage = "graphics_metadata";
                 result.reason = result.dynamic_frame && result.dynamic_frame->decoded
