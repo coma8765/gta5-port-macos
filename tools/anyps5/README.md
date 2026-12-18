@@ -125,3 +125,21 @@ a failed export cannot replace an existing manifest.
 ```sh
 python3 tools/anyps5/test_frame_export.py FIRST_DRAW CAPTURE.ps5s SPIRV_VAL
 ```
+
+### Dynamic storage proof for a renderer
+
+`prove_dynamic_storage.py CAPTURE.ps5s FRAME.json NEW_PROOF.json --packet-word OFFSET`
+requires `spirv-val` and `spirv-dis` (or their explicit paths). It validates the
+capture, reflected fragment binding and module identities and proves a narrow
+pattern in the unmodified SPIR-V. The dynamic element must be a captured,
+read-only type-0 strided storage view. Each dword load must be in the sole true
+successor of an unsigned index check against that same element's
+`OpArrayLength`, possibly as one term in a conjunction. The tool rejects
+pointer escapes, unmatched lengths, and views with insufficient captured bytes.
+
+The proof is separate from the ordered manifest and does not change its
+statuses. Consumers must check the four digests and the draw and binding
+identities. The Metal translation has to preserve the SPIR-V guard and bind
+the proved range at that array element. Its size-table entry must use exactly
+`range_bytes`, even if the host allocation is padded. Do not treat an arbitrary
+dynamic buffer diagnostic as covered by this proof.
