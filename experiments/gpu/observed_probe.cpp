@@ -1,4 +1,5 @@
 #include "observed_batch.hpp"
+#include "compiled_artifact.hpp"
 
 #include <fstream>
 #include <iostream>
@@ -6,14 +7,14 @@
 
 using namespace ps5::gpu;
 
-static SubmissionCapture read_capture(const char* path) {
+static std::vector<uint8_t> read_capture(const char* path) {
     std::ifstream file(path, std::ios::binary);
     if (!file) throw Error{"submission_unavailable", 0};
     std::vector<uint8_t> bytes(max_submission_bytes + 1);
     file.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
     if (file.bad() || !file.eof()) throw Error{"submission_read_failed_or_oversize", 0};
     bytes.resize(file.gcount());
-    return decode_submission(bytes);
+    return bytes;
 }
 
 static void identity(const SubmissionCapture& capture) {
@@ -121,7 +122,31 @@ static int replay(const SubmissionCapture& capture, bool verify, bool first_draw
     }
 }
 
+static int compiled_replay(const SubmissionCapture& capture, std::span<const uint8_t> bytes,
+                           const char* const paths[4], const char* const metal_paths[2], bool pixels) {
+    try {
+        return replay_compiled_draw(read_compiled_draw(bytes, paths), capture, metal_paths, pixels);
+    } catch (const Error& e) {
+        std::cerr << "reason=" << e.reason;
+        identity(capture);
+        std::cerr << " stage=" << (e.stage ? e.stage : "packet");
+        if (!e.stage || std::string_view(e.stage) != "artifact")
+            std::cerr << " packet_word_offset=" << e.offset;
+        if (e.bytes) std::cerr << " range_bytes=" << e.bytes;
+        std::cerr << '\n';
+        return 1;
+    }
+}
+
 int main(int argc, char** argv) try {
+    const bool pixels = argc == 12 && std::string_view(argv[9]) == "--metal-readback";
+    if ((argc == 9 || (argc == 12 && (pixels || std::string_view(argv[9]) == "--metal-pipeline"))) && std::string_view(argv[1]) == "--submission" &&
+        std::string_view(argv[3]) == "--first-draw" && std::string_view(argv[4]) == "--compiled-draw") {
+        const char* paths[]{argv[5], argv[6], argv[7], argv[8]};
+        const auto bytes = read_capture(argv[2]);
+        const char* metal_paths[]{argc == 12 ? argv[10] : nullptr, argc == 12 ? argv[11] : nullptr};
+        return compiled_replay(decode_submission(bytes), bytes, paths, argc == 12 ? metal_paths : nullptr, pixels);
+    }
     bool verify = false, first_draw = false;
     if (argc < 3 || argc > 5 || std::string_view(argv[1]) != "--submission") {
         std::cerr << "reason=invalid_arguments stage=arguments expected=--submission,FILE,[--first-draw],[--verify]\n";
@@ -140,7 +165,7 @@ int main(int argc, char** argv) try {
         std::cerr << "reason=invalid_arguments stage=arguments expected=--submission,FILE,[--first-draw],[--verify]\n";
         return 1;
     }
-    return replay(read_capture(argv[2]), verify, first_draw);
+    return replay(decode_submission(read_capture(argv[2])), verify, first_draw);
 } catch (const Error& e) {
     // Submission metadata is untrusted until the entire PS5S validates.
     std::cerr << "reason=" << e.reason << " stage=submission byte_offset=" << e.offset;
