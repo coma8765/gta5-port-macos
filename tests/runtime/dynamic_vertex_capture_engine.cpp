@@ -806,7 +806,7 @@ void test_first_draw_scalar_positive() {
     }
     require(!geometry.primitive_failure, "modulated geometry reported arithmetic failure");
     const auto result = capture_agc_first_draw_inputs(
-        f.engine, f.direct, geometry.capture, authority.top, f.state, authority);
+        f.engine, f.direct, geometry.capture, authority.top, f.state, authority, true);
     require(!result.failure, result.failure ? result.failure->reason : "unexpected scalar failure");
     require(!result.prefix_failure, result.prefix_failure ? result.prefix_failure->reason : "unexpected prefix failure");
     constexpr auto phase_offset = 0x570u;
@@ -815,7 +815,7 @@ void test_first_draw_scalar_positive() {
     require(plan.surface_history_valid && plan.all_dependencies_captured && plan.dimensions_valid,
             "surface provenance or scalar completeness was not retained");
     std::array<uint8_t, 8> live_parameters{};
-    std::array<uint8_t, phase_offset + sizeof(gpu::Word)> live_phase{};
+    std::array<uint8_t, 91 * 16> live_phase{};
     require(f.engine.memory().read(f.parameters, live_parameters) == cpu::CopyResult::ok &&
                 f.engine.memory().read(phase_base, live_phase) == cpu::CopyResult::ok,
             "scalar live readback failed");
@@ -827,10 +827,22 @@ void test_first_draw_scalar_positive() {
                 std::ranges::equal(parameter_snapshot->bytes, live_parameters) &&
                 std::ranges::equal(phase_snapshot->bytes, live_phase),
             "scalar snapshot bytes did not match live memory");
+    const std::array<gpu::Snapshot, 1> storage{{{phase_base, phase_snapshot->bytes}}};
+    constexpr auto last_word = live_phase.size() - sizeof(gpu::Word);
+    require(gpu::resource_range(phase_base + last_word, sizeof(gpu::Word), storage).size()
+                == sizeof(gpu::Word),
+            "last descriptor dword was not available for dynamic indexing");
+    bool crossed_end = false;
+    try {
+        (void)gpu::resource_range(phase_base + last_word, 2 * sizeof(gpu::Word), storage);
+    } catch (const gpu::Error& error) {
+        crossed_end = std::string_view(error.reason) == "missing_range";
+    }
+    require(crossed_end, "dynamic range crossed the descriptor end");
 
     put(f.engine, phase_base, std::array<gpu::Word, 1>{0x01020304u});
     const auto stale = capture_agc_first_draw_inputs(
-        f.engine, f.direct, result.capture, authority.top, f.state, authority);
+        f.engine, f.direct, result.capture, authority.top, f.state, authority, true);
     require(stale.prefix_failure &&
                 std::string_view(stale.prefix_failure->reason) == "stale_fragment_phase_prefix",
             "stale bytes before the scalar load were accepted");
@@ -850,6 +862,11 @@ void test_legacy_enrichment_survives_phase_prefix_alias() {
             "prefix failure was not reported independently of capture authority");
     require(recording.enriched.has_value() && !recording.reason,
             recording.reason ? recording.reason : "legacy fallback did not enrich the capture");
+#ifdef PS5_PRIVATE_SMEM_COLLECTOR
+    require(!status.frame_descriptor_reason && status.frame_descriptor_ranges.has_value(),
+            status.frame_descriptor_reason ? status.frame_descriptor_reason
+                                           : "enabled collector did not run at the submission boundary");
+#endif
     const auto plan = gpu::first_draw_inputs(*recording.enriched);
     require(plan.all_dependencies_captured && plan.surface_history_valid,
             "legacy enrichment lost proven draw inputs");
