@@ -8,6 +8,7 @@
 #include "gpu/metal/compiled_sampling.hpp"
 #include "gpu/metal/tiled_formats.hpp"
 #include "gpu/primitive_views.hpp"
+#include "gpu/storage_guard.hpp"
 #include "gpu/first_draw_inputs.hpp"
 #include "gpu/metal/ordered_frame.hpp"
 #include "gpu/metal/observed_batch.hpp"
@@ -459,9 +460,13 @@ CompiledSamples compiled_samples(const CompiledModule& fragment, const CommandEv
     return {result, sampler};
 }
 
+struct StorageProof {
+    Word offset, array_element, bytes;
+};
+
 StageResources ordered_fragment_resources(const CompiledModule& fragment, const CommandEvent& draw,
                                           std::span<const Snapshot> snapshots, const FillBatch& fills,
-                                          const metal::ReplayWrites& writes) {
+                                          const metal::ReplayWrites& writes, const StorageProof* proof) {
     StageResources result{};
     const auto data = std::ranges::find(fragment.bindings, CompiledBindingRole::shader_data, &CompiledBinding::role);
     const bool materialized = data != fragment.bindings.end();
@@ -508,9 +513,11 @@ StageResources ordered_fragment_resources(const CompiledModule& fragment, const 
             throw Error{"compiled_storage_descriptor_mismatch", draw.offset, 0, 0, "renderer"};
         const Float4Buffer guest(descriptor, descriptor[2]);
         size_t size = storage.buffer_extent[element];
-        if (!storage.buffer_read_bound[element])
-            throw Error{"unbounded_compiled_storage_read", draw.offset, guest.address(), 0, "resource"};
-        if (storage.buffer_read_bound[element] != size) {
+        if (!storage.buffer_read_bound[element]) {
+            if (!proof || proof->offset != draw.offset || proof->array_element != element)
+                throw Error{"unbounded_compiled_storage_read", draw.offset, guest.address(), 0, "resource"};
+            size = proof->bytes;
+        } else if (storage.buffer_read_bound[element] != size) {
             throw Error{"unsupported_compiled_storage_extent", draw.offset, guest.address(), size, "resource"};
         }
         if (!size || size % 4 || size > Address(guest.records()) * 16)
@@ -746,6 +753,7 @@ struct OrderedArtifact {
     CompiledDraw draw;
     std::vector<uint8_t> library;
     CompiledSampler sampler{};
+    std::optional<StorageProof> storage_proof;
 };
 
 std::string artifact_path(const std::filesystem::path& root, id value) {
@@ -759,6 +767,73 @@ std::string artifact_path(const std::filesystem::path& root, id value) {
     if (relative.is_absolute() || std::ranges::find(relative, "..") != relative.end())
         fail("invalid_ordered_artifact_path");
     return (root / relative).string();
+}
+
+StorageProof load_storage_proof(const char* path, const SubmissionCapture& capture,
+                                std::span<const uint8_t> capture_bytes, const char* manifest_path,
+                                NSDictionary* manifest) {
+    const auto proof = json_file(path);
+    if (word(proof[@"version"]) != 1 || ![digest(capture_bytes) isEqual:proof[@"capture_sha256"]] ||
+        ![digest(read(manifest_path)) isEqual:proof[@"manifest_sha256"]] ||
+        ![@"fragment" isEqual:proof[@"stage"]] || word(proof[@"set"]) != 0 || word(proof[@"binding"]) != 65 ||
+        !boolean(proof[@"requires_exact_host_buffer_size"]) || word(proof[@"length_member"]) != 0)
+        fail("compiled_storage_proof_identity_mismatch");
+    const auto identity = object(proof[@"draw"]);
+    const StorageProof result{word(identity[@"packet_word_offset"]), word(proof[@"array_element"]),
+                              word(proof[@"range_bytes"])};
+    if (!result.bytes || word(proof[@"stride_bytes"]) != 16 || result.bytes % 16 ||
+        word(proof[@"dword_count"]) != result.bytes / sizeof(Word))
+        fail("invalid_compiled_storage_proof_extent");
+    NSDictionary* entry = nil;
+    for (id row in array(manifest[@"draws"], 128))
+        if (word(object(row)[@"packet_word_offset"]) == result.offset) {
+            if (entry) fail("compiled_storage_proof_identity_mismatch");
+            entry = object(row);
+        }
+    if (!entry) fail("compiled_storage_proof_missing_draw");
+    const auto root = std::filesystem::path(manifest_path).parent_path();
+    const auto vertex = object(entry[@"vertex"]), fragment = object(entry[@"fragment"]);
+    const auto vs = artifact_path(root, vertex[@"module"]), vm = artifact_path(root, vertex[@"reflection"]);
+    const auto fs = artifact_path(root, fragment[@"module"]), fm = artifact_path(root, fragment[@"reflection"]);
+    if (![digest(read(fm.c_str())) isEqual:proof[@"reflection_sha256"]])
+        fail("compiled_storage_proof_reflection_mismatch");
+    const char* stage_paths[]{vs.c_str(), vm.c_str(), fs.c_str(), fm.c_str()};
+    const auto pair = read_compiled_draw(capture_bytes, stage_paths);
+    if (pair.queue != word(identity[@"queue"]) || pair.sequence != word(identity[@"sequence"]) ||
+        pair.packet_word_offset != result.offset || pair.first_vertex != word(identity[@"first_vertex"]) ||
+        pair.vertex_count != word(identity[@"vertex_count"]) ||
+        ![digest(pair.fragment.spirv) isEqual:proof[@"spirv_sha256"]])
+        fail("compiled_storage_proof_identity_mismatch");
+
+    const auto& ssbo = binding(pair.fragment, CompiledBindingKind::storage_buffer,
+                               CompiledBindingRole::guest_buffers, 65, result.offset);
+    if (result.array_element >= ssbo.count || ssbo.count > 2 || ssbo.guest_descriptor.size() != ssbo.count * 4 ||
+        ssbo.buffer_extent.size() != ssbo.count || ssbo.buffer_read_bound.size() != ssbo.count ||
+        ssbo.buffer_read_bound[result.array_element] || ssbo.buffer_extent[result.array_element] > result.bytes ||
+        ssbo.buffer_written != std::vector<bool>(ssbo.count, false) ||
+        ssbo.buffer_atomic != std::vector<bool>(ssbo.count, false))
+        fail("compiled_storage_proof_binding_mismatch");
+    const auto* descriptor = ssbo.guest_descriptor.data() + 4 * result.array_element;
+    const Address base = descriptor[0] | (Address(descriptor[1] & 0xffff) << 32);
+    if (descriptor[1] >> 16 != 16 || Address(descriptor[2]) * 16 != result.bytes || descriptor[3])
+        fail("compiled_storage_proof_extent_mismatch");
+    const auto guards = guarded_storage_load_count(pair.fragment.spirv, 0, 65, result.array_element, 0);
+    if (!guards || guards != word(proof[@"guarded_loads"])) fail("compiled_storage_proof_guard_mismatch");
+
+    std::vector<Snapshot> snapshots;
+    for (const auto& resource : capture.resources) snapshots.push_back({resource.address, resource.bytes});
+    const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, snapshots},
+                                                       capture.commands.address, FramePolicy::generic);
+    for (const auto& event : frame.events) {
+        const auto* packet = std::get_if<CommandEvent>(&event);
+        if (!packet || packet->offset != result.offset) continue;
+        validate_compiled_draw(pair, capture, *packet);
+        const std::array<Word,4> guest{descriptor[0],descriptor[1],descriptor[2],0x4dfac};
+        if (!live_descriptor(*packet, guest)) fail("compiled_storage_proof_descriptor_mismatch");
+        (void)resource_range(base, result.bytes, snapshots);
+        return result;
+    }
+    fail("compiled_storage_proof_missing_draw");
 }
 
 void validate_pack_stage(const CompiledModule& module, NSDictionary* stage) {
@@ -910,7 +985,9 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         const auto vertex = stage_resources(compiled.vertex,
             binding(compiled.vertex, CompiledBindingKind::storage_buffer, CompiledBindingRole::guest_buffers, 0, draw.offset),
             snapshots, plan.fills, {views.viewport_buffer(), views.dimensions_buffer()}, draw.offset, &plan.writes);
-        const auto fragment = ordered_fragment_resources(compiled.fragment, draw, snapshots, plan.fills, plan.writes);
+        const auto& proof = artifacts[i].storage_proof;
+        const auto fragment = ordered_fragment_resources(compiled.fragment, draw, snapshots, plan.fills, plan.writes,
+                                                         proof ? &*proof : nullptr);
         auto pipeline = prepare_pipeline(device, compiled, draw, plan.reset_state, plan.draws[i].target,
                                          views, snapshots, artifacts[i].library);
         plan.writes.require_unchanged(views.vertex_descriptor_address(), 32, draw.offset);
@@ -997,7 +1074,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
 
 int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8_t> bytes,
                          const char* manifest_path, const char* registration_path, bool plan_only, size_t diagnostic_prefix,
-                         const char* metal_pack_path) {
+                         const char* metal_pack_path, const char* storage_proof_path, bool validate_storage_only) {
     @autoreleasepool {
         const auto root = std::filesystem::path(manifest_path).parent_path();
         const auto manifest = json_file(manifest_path);
@@ -1017,7 +1094,19 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
         if (!profile_control && (word(manifest[@"queue"]) != capture.queue_id ||
                                  word(manifest[@"sequence"]) != capture.sequence))
             fail("ordered_frame_capture_mismatch");
-            NSDictionary* metal_pack = nil;
+        std::optional<StorageProof> storage_proof;
+        if (storage_proof_path) {
+            if (profile_control) fail("compiled_storage_proof_requires_compiled_artifacts");
+            storage_proof = load_storage_proof(storage_proof_path, capture, bytes, manifest_path, manifest);
+        }
+        if (validate_storage_only) {
+            if (!storage_proof) fail("missing_compiled_storage_proof");
+            std::cerr << "storage_proof verified=true packet_word_offset=" << storage_proof->offset
+                      << " array_element=" << storage_proof->array_element
+                      << " exact_host_buffer_bytes=" << storage_proof->bytes << '\n';
+            return 0;
+        }
+        NSDictionary* metal_pack = nil;
         NSArray* packed_draws = nil;
         std::filesystem::path pack_root;
         if (metal_pack_path) {
@@ -1086,7 +1175,9 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                 (void)stage_resources(pair.vertex,
                     binding(pair.vertex, CompiledBindingKind::storage_buffer, CompiledBindingRole::guest_buffers, 0, draw.offset),
                     snapshots, fills, {views.viewport_buffer(), views.dimensions_buffer()}, draw.offset, &writes);
-                (void)ordered_fragment_resources(pair.fragment, draw, snapshots, fills, writes);
+                if (storage_proof && storage_proof->offset == draw.offset) artifact.storage_proof = storage_proof;
+                (void)ordered_fragment_resources(pair.fragment, draw, snapshots, fills, writes,
+                                                   artifact.storage_proof ? &*artifact.storage_proof : nullptr);
                 const auto sampled = compiled_samples(pair.fragment, draw, snapshots, &writes);
                 if (metal_pack) {
                     artifact.library = load_pack_library(pack_root, metal_pack, object(packed_draws[index]),
