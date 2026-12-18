@@ -15,13 +15,14 @@ struct ReplayRegistration {
     Word width, height, row_bytes;
 };
 
-using SampledSurfaces = std::array<std::optional<TiledSurface>, 3>;
+inline constexpr size_t ordered_image_slots = 6;
+using SampledSurfaces = std::array<std::optional<TiledSurface>, ordered_image_slots>;
 
 struct OrderedReplayDraw {
     CommandEvent packet;
     TiledSurface target;
     SampledSurfaces sampled;
-    SurfaceDependencies versions;
+    SurfaceVersions<ordered_image_slots> versions;
 };
 
 struct OrderedReplayFills {
