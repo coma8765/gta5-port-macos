@@ -167,6 +167,15 @@ void generic_footprint() {
     check(footprint.output.size == std::size_t(footprint.output.records) * 16);
     check(footprint.data == value);
 
+    constexpr Word padded_4k_records = 30u * 17u * 65536u / 16u;
+    const auto frame_fill = dispatch(padded_4k_records);
+    const auto frame_event = CommandReducer{}.reduce({frame_fill, {}}).at(0);
+    rejects([&]{ (void)FillDispatch(frame_event); }, "invalid_fill_grid", 23);
+    check(FillDispatch(frame_event, FillBudget::ordered_frame).destination().size == 33423360u);
+    const auto oversized = dispatch((32u * 1024u * 1024u) / 16u + fill_group_size);
+    const auto oversized_event = CommandReducer{}.reduce({oversized, {}}).at(0);
+    rejects([&]{ (void)FillDispatch(oversized_event, FillBudget::ordered_frame); }, "invalid_fill_grid", 23);
+
     const auto largest = dispatch(0xffffffc0u);
     const auto largest_event = CommandReducer{}.reduce({largest, {}}).at(0);
     const auto largest_footprint = decode_fill_footprint(largest_event);

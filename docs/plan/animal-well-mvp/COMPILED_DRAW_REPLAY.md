@@ -38,3 +38,38 @@ GPU completion, and emit tightly packed RGBA pixels to stdout. Diagnostics
 and visibility go to stderr. The output belongs to the first draw's color
 attachment. Presentation and a full frame require the later draw and flip
 path. Keep all private captures and shader artifacts outside the repository.
+
+## Ordered frame
+
+Use the compiler's ordered `frame.json` and the separate, privately verified
+registration record:
+
+```sh
+gpu_observed_metal --submission capture.ps5s --ordered-frame frame.json \
+  --registration registration.json
+```
+
+The registration record contains `version: 1`, `capture_sha256`, `handle`,
+`slot`, `address`, `width`, `height` and `row_bytes`. It must come from the
+registration evidence for this capture. Replay checks the handle and slot
+against the reduced flip request, then selects the most recent draw writer
+of that exact address and geometry. The record is separate because the
+shader exporter does not observe video registration.
+
+The ordered export uses `version: 1`, `capture_sha256`, `queue`, `sequence`,
+and `draws` in one-based ordinal order. Each draw includes the packet offset,
+first vertex and vertex count. Its `vertex` and `fragment` objects contain
+`module`, `module_sha256`, and `reflection`. `metal_translation_manifest`
+names the translation JSON for that pair. Paths are relative to their
+manifest. The Metal translation JSON uses the discrete binding contract
+above and adds `metallib` relative to that JSON.
+
+`--ordered-plan` uses the same inputs and checks the ordered fill program
+and dimensions, the capture-bound shader pair, storage ownership, sampled
+writers, target loads, and flip surface. It skips Metal translation loading
+and emits no pixels. The live compiled encoder currently accepts the
+verified first-draw resource layout. Other compiled resource layouts and
+fixed-function states fail explicitly. The synthetic regression can select
+`renderer: "generated_profiles"` to exercise ordered passes and flip
+selection using the built-in profile shaders. That mode requires a
+generated capture.

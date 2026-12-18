@@ -88,7 +88,8 @@ FillBatch::FillBatch(const SubmissionCapture& capture, FillScope scope, FramePol
             ++draws;
             continue;
         }
-        const FillDispatch dispatch(*cmd);
+        const FillDispatch dispatch(*cmd, scope == FillScope::ordered_frame
+            ? FillBudget::ordered_frame : FillBudget::snapshot);
         registered(capture, dispatch.entry(), cmd->offset);
         const auto code = dispatch.code(resources);
         const auto channels = decode_fill(code).channels();

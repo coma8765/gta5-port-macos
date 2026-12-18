@@ -105,7 +105,7 @@ inline void draw(SubmissionCapture& c, Word ordinal, Address entry, Word source,
 
 // Return a self-contained prefix ending immediately at the requested draw.
 // Every stream slice and shader is generated, with no captured guest data.
-inline SubmissionCapture fixture(bool alternate = false, size_t draws = 18) {
+inline SubmissionCapture fixture(bool alternate = false, size_t draws = 18, bool sampled_release = false) {
     if (draws == 0 || draws > 19) throw std::invalid_argument("bad mixed draw count");
     auto c = observed_fixture();
     c.commands.words.resize(8); // reset and flip request
@@ -135,6 +135,11 @@ inline SubmissionCapture fixture(bool alternate = false, size_t draws = 18) {
         clear(c, slot, color);
     }
     clear(c, 0, alternate ? 0xffff6080 : 0xff8040ff);
+    if (sampled_release) {
+        const auto source = image(0);
+        c.commands.words.insert(c.commands.words.end(), {0xc0064900, 0x52d, 0x20000000,
+            static_cast<Word>(source), static_cast<Word>(source >> 32), 1, 0, 0});
+    }
     draw(c, 1, modulation, 0, 1);
     if (draws == 1) return c;
     draw(c, 2, masked, 1, 2, 24);

@@ -296,6 +296,9 @@ public:
     int run(BatchRenderer& renderer, std::vector<uint8_t>& rgba) const {
         return renderer.run(images, draws, draws.back().target, rgba, &fills);
     }
+    int run_target(BatchRenderer& renderer, Address target, std::vector<uint8_t>& rgba) const {
+        return renderer.run(images, draws, target, rgba, &fills);
+    }
     int run_visibility(BatchRenderer& renderer, std::vector<uint8_t>& rgba, bool& visible) const {
         return renderer.run_visibility(images, draws, draws.back().target, rgba, visible, &fills);
     }

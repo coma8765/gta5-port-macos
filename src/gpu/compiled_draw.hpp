@@ -58,5 +58,6 @@ inline constexpr std::size_t max_compiled_draw_bytes = 4 * 1024 * 1024;
 
 struct BoundCompiledDraw { CommandEvent draw; Word reset_state; };
 
+void validate_compiled_draw(const CompiledDraw&, const SubmissionCapture&, const CommandEvent&);
 BoundCompiledDraw bind_compiled_draw(const CompiledDraw&, const SubmissionCapture&);
 }
