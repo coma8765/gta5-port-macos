@@ -67,8 +67,7 @@ above and adds `metallib` relative to that JSON.
 `--ordered-plan` uses the same inputs and checks the ordered fill program
 and dimensions, the capture-bound shader pair, storage ownership, sampled
 writers, target loads, and flip surface. It skips Metal translation loading
-and emits no pixels. The live compiled encoder currently accepts the
-verified first-draw resource layout. Other compiled resource layouts and
+and emits no pixels. Unsupported compiled resource layouts and
 fixed-function states fail explicitly. The synthetic regression can select
 `renderer: "generated_profiles"` to exercise ordered passes and flip
 selection using the built-in profile shaders. That mode requires a

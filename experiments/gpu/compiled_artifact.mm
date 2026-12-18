@@ -838,18 +838,10 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                 ![digest(pair.vertex.spirv) isEqual:vertex[@"module_sha256"]] ||
                 ![digest(pair.fragment.spirv) isEqual:fragment[@"module_sha256"]])
                 fail("ordered_frame_artifact_identity_mismatch");
-            std::vector<uint8_t> payload;
-            if (!plan_only) {
-                const std::filesystem::path translation = artifact_path(root, entry[@"metal_translation_manifest"]);
-                const auto meta = json_file(translation.c_str());
-                const auto library = artifact_path(translation.parent_path(), meta[@"metallib"]);
-                const char* metal_paths[]{library.c_str(), translation.c_str()};
-                payload = load_translation(pair, metal_paths);
-            }
-            const size_t size = (pair.vertex.spirv.size() + pair.fragment.spirv.size()) * sizeof(Word) + payload.size();
+            const size_t size = (pair.vertex.spirv.size() + pair.fragment.spirv.size()) * sizeof(Word);
             if (size > artifact_budget) fail("ordered_frame_artifact_budget");
             artifact_budget -= size;
-            return OrderedArtifact{std::move(pair), std::move(payload)};
+            return OrderedArtifact{std::move(pair), {}};
         };
         const OrderedFrameReplay plan(capture, registration,
             [&](const CommandEvent& draw, size_t index, const FillBatch& fills, const metal::ReplayWrites& writes) -> SampledSurfaces {
@@ -878,6 +870,15 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                     snapshots, fills, {views.viewport_buffer(), views.dimensions_buffer()}, draw.offset, &writes);
                 (void)ordered_fragment_resources(pair.fragment, draw, snapshots, fills, writes);
                 const auto sampled = compiled_samples(pair.fragment, draw);
+                if (!plan_only) {
+                    const std::filesystem::path translation = artifact_path(root, entry[@"metal_translation_manifest"]);
+                    const auto meta = json_file(translation.c_str());
+                    const auto library = artifact_path(translation.parent_path(), meta[@"metallib"]);
+                    const char* metal_paths[]{library.c_str(), translation.c_str()};
+                    artifact.library = load_translation(pair, metal_paths);
+                    if (artifact.library.size() > artifact_budget) fail("ordered_frame_artifact_budget");
+                    artifact_budget -= artifact.library.size();
+                }
                 artifacts.push_back(std::move(artifact));
                 return sampled;
             }, diagnostic_prefix);
