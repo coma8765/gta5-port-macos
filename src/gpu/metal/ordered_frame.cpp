@@ -64,7 +64,7 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
             writers[step.extent.address] = history.clear(step.extent, step.expected, packet.offset);
         } else {
             if (!acquired) throw Error{"missing_batch_acquire", packet.offset, 0, 0, "packet"};
-            const auto target = tiled_target(packet);
+            const auto target = tiled_target(packet, TiledFormatPolicy::compiled);
             const auto sampled = [&] {
                 try {
                     return sampled_at(packet, draws.size(), fills, writes);
@@ -77,7 +77,7 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
                     throw;
                 }
             }();
-            const auto versions = history.draw(sampled, target, packet.offset);
+            const auto versions = history.draw_slots(sampled, target, packet.offset);
             writes.require_unchanged(target.address, target.size, packet.offset, versions.before.offset);
             for (size_t i = 0; i < sampled.size(); ++i)
                 if (sampled[i])
