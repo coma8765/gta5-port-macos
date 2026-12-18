@@ -37,6 +37,29 @@ struct DrawInputRecording {
                uint64_t dcb_top, bool registered) noexcept;
 };
 
+// Generic dynamic-frame decoding is diagnostic metadata only. The flags are
+// deliberately separate from GPU execution, completion, and presentation.
+struct DynamicFrameMetadata {
+    gpu::Word queue_id{};
+    gpu::Word sequence{};
+    std::optional<gpu::FrameCommands> frame;
+    std::size_t draws{};
+    std::size_t dispatches{};
+    std::size_t events{};
+    bool decoded{};
+    const char* geometry_reason{};
+    bool accepted{};
+    bool completed{};
+    bool rendered{};
+    bool presented{};
+    const char* reason{};
+};
+
+DynamicFrameMetadata decode_dynamic_frame_metadata(const gpu::SubmissionCapture&);
+DynamicFrameMetadata route_dynamic_frame_metadata(const gpu::SubmissionCapture&, bool verified,
+                                                  const char* authority_reason,
+                                                  const char* geometry_reason);
+
 struct Result {
     bool executed{};
     bool in_initializer{};
@@ -79,6 +102,7 @@ struct Result {
     std::optional<loader::SymbolIdentity> target_identity;
     std::optional<uint64_t> return_pc, caller_word;
     std::optional<gpu::SubmissionCapture> submission;
+    std::optional<DynamicFrameMetadata> dynamic_frame;
     std::optional<gpu::Error> graphics_error;
     std::optional<DrawInputRecording> draw_inputs;
     const char* pixel_writer_rejection{};
@@ -96,6 +120,10 @@ struct Result {
         return draw_inputs && draw_inputs->enriched ? draw_inputs->enriched : submission;
     }
 };
+
+void publish_dynamic_frame_metadata(Result&, const gpu::SubmissionCapture&, bool verified,
+                                    const char* authority_reason,
+                                    const char* geometry_reason);
 
 struct PreparedStartup;
 // Constructors and entry share one budget. Automatic launch can start a new

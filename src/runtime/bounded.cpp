@@ -12,12 +12,75 @@
 #include <stdexcept>
 
 namespace ps5::runtime {
+DynamicFrameMetadata decode_dynamic_frame_metadata(const gpu::SubmissionCapture& capture) {
+    DynamicFrameMetadata result{.queue_id = capture.queue_id, .sequence = capture.sequence};
+    gpu::validate_submission(capture, gpu::runtime_layout(capture.origin));
+    std::vector<gpu::Snapshot> memory;
+    memory.reserve(capture.resources.size());
+    for (const auto& resource : capture.resources)
+        memory.push_back({resource.address, resource.bytes});
+    auto frame = gpu::CommandReducer{}.reduce_frame(
+        {capture.commands.words, memory}, capture.commands.address, gpu::FramePolicy::generic);
+    for (const auto& event : frame.events) {
+        if (const auto* command = std::get_if<gpu::CommandEvent>(&event)) {
+            if (command->kind == gpu::CommandKind::draw) ++result.draws;
+            if (command->kind == gpu::CommandKind::dispatch) ++result.dispatches;
+        }
+    }
+    result.events = frame.events.size();
+    result.frame = std::move(frame);
+    result.decoded = true;
+    result.reason = nullptr;
+    // Metadata decoding never asserts GPU acceptance, completion, or display.
+    result.accepted = result.rendered = result.presented = false;
+    return result;
+}
+
+DynamicFrameMetadata route_dynamic_frame_metadata(const gpu::SubmissionCapture& capture,
+                                                  bool verified,
+                                                  const char* authority_reason,
+                                                  const char* geometry_reason) {
+    DynamicFrameMetadata result{.queue_id = capture.queue_id, .sequence = capture.sequence};
+    result.geometry_reason = geometry_reason;
+    if (!verified) {
+        result.reason = authority_reason;
+        return result;
+    }
+    result = decode_dynamic_frame_metadata(capture);
+    result.geometry_reason = geometry_reason;
+    return result;
+}
+
 void Result::notify_submission(const Limits& limits, std::array<uint64_t, 2> addresses) const noexcept {
     if (!submission || !limits.observe_submission) return;
     try {
         limits.observe_submission(*submission, addresses);
     } catch (...) {
         // Host output failure cannot replace the guest decode result.
+    }
+}
+
+void publish_dynamic_frame_metadata(Result& result, const gpu::SubmissionCapture& capture,
+                                    bool verified, const char* authority_reason,
+                                    const char* geometry_reason) {
+    result.dynamic_frame.reset();
+    result.graphics_error.reset();
+    try {
+        result.dynamic_frame = route_dynamic_frame_metadata(
+            capture, verified, authority_reason, geometry_reason);
+    } catch (const gpu::Error& error) {
+        result.graphics_error = error;
+        DynamicFrameMetadata failed{.queue_id = capture.queue_id,
+                                    .sequence = capture.sequence,
+                                    .geometry_reason = geometry_reason,
+                                    .reason = error.reason};
+        result.dynamic_frame = std::move(failed);
+    } catch (...) {
+        DynamicFrameMetadata failed{.queue_id = capture.queue_id,
+                                    .sequence = capture.sequence,
+                                    .geometry_reason = geometry_reason,
+                                    .reason = "dynamic_frame_decode_failed"};
+        result.dynamic_frame = std::move(failed);
     }
 }
 
@@ -43,38 +106,52 @@ void DrawInputRecording::stage(cpu::Engine& engine, const services::DirectMemory
 
 // Capture only the active guest DCB. A failed resource lookup leaves the
 // command words available for diagnosis. No command execution is implied.
-void Session::capture_register_resources(gpu::SubmissionCapture& capture,
-                                         DrawInputRecording* recording) const {
+DynamicCaptureStatus Session::capture_register_resources(gpu::SubmissionCapture& capture,
+                                                         DrawInputRecording* recording) {
+    DynamicCaptureStatus status{};
     if (dynamic_agc && dynamic_agc_state.capture_active()) {
+        status.attempted = true;
         DynamicVertexAuthority authority{};
         if (!capture_dynamic_submission(engine, direct_memory, shaders, capture, dynamic_agc_state,
                                         &authority)) {
             if (recording) recording->reason = "unverified_dynamic_provenance";
-            return;
+            status.authority_reason = "unverified_dynamic_provenance";
+            return status;
         }
+        bool geometry_arithmetic_unavailable = false;
+        const char* geometry_reason = nullptr;
         try {
             const auto geometry = capture_agc_geometry_inputs(engine, direct_memory, capture,
                                                               authority.top, authority);
             capture = geometry.capture;
-            // Scalar enrichment is optional, but a successful snapshot belongs
-            // on the raw capture so the existing full generic staging path can
-            // consume it. It never replaces DrawInputRecording::enriched.
+            // Scalar enrichment is independent of primitive arithmetic. Preserve
+            // any successful scalar snapshot even when dimensions/viewport are
+            // not renderable, but never run the full capture in that case.
             const auto first = capture_agc_first_draw_inputs(
                 engine, direct_memory, capture, authority.top, dynamic_agc_state, authority);
             if (!first.failure) capture = first.capture;
-            if (recording && geometry.primitive_failure) {
-                recording->enriched.reset();
-                recording->reason = geometry.primitive_failure->reason;
-                return;
+            if (geometry.primitive_failure) {
+                geometry_arithmetic_unavailable = true;
+                geometry_reason = geometry.primitive_failure->reason;
+                if (recording) {
+                    recording->enriched.reset();
+                    recording->reason = geometry_reason;
+                }
             }
         } catch (const gpu::Error& error) {
             if (recording) recording->reason = error.reason;
-            return;
+            status.authority_reason = error.reason;
+            return status;
         } catch (...) {
             if (recording) recording->reason = "geometry_capture_failed";
-            return;
+            status.authority_reason = "geometry_capture_failed";
+            return status;
         }
-        if (recording) {
+        if (geometry_arithmetic_unavailable) {
+            status.geometry_reason = geometry_reason;
+        }
+        status.verified = true;
+        if (recording && !geometry_arithmetic_unavailable) {
             try {
                 recording->enriched = capture_agc_draw_inputs(
                     engine, direct_memory, capture, authority.top, gpu::FramePolicy::generic, &authority);
@@ -85,10 +162,11 @@ void Session::capture_register_resources(gpu::SubmissionCapture& capture,
                 recording->reason = "draw_input_capture_failed";
             }
         }
-        return;
+        return status;
     }
     PausedRegisterCapture{engine, command_buffer, command_base, published_draws, vertex_capture,
                           shaders, direct_memory}.append(capture, recording);
+    return status;
 }
 
 void PausedRegisterCapture::append(gpu::SubmissionCapture& capture, DrawInputRecording* recording) const {
@@ -243,15 +321,29 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             return;
         }
         try {
+            result.dynamic_frame.reset();
             result.submission = snapshot_submission(engine.memory(), startup.origin,
                 site->trap_pc, 1, site->ranges(result.exit.state));
             DrawInputRecording* recording = nullptr;
             if (limits.record_draw_inputs && startup.origin == gpu::Origin::live)
                 recording = &result.draw_inputs.emplace();
-            session.capture_register_resources(*result.submission, recording);
+            const auto dynamic_status =
+                session.capture_register_resources(*result.submission, recording);
+            if (dynamic_status.attempted) {
+                publish_dynamic_frame_metadata(
+                    result, *result.submission, dynamic_status.verified,
+                    dynamic_status.authority_reason, dynamic_status.geometry_reason);
+            }
             if (limits.observe_submission) {
                 const auto* registration = session.video_registration();
                 result.notify_submission(limits, registration ? registration->addresses : std::array<uint64_t, 2>{});
+            }
+            if (dynamic_status.attempted) {
+                result.stage = "graphics_metadata";
+                result.reason = result.dynamic_frame && result.dynamic_frame->decoded
+                    ? "dynamic_frame_decoded"
+                    : (result.dynamic_frame ? result.dynamic_frame->reason : "dynamic_frame_failed");
+                return;
             }
             gpu::FrameQueue queue;
             gpu::submit_snapshot(queue, *result.submission);
@@ -337,6 +429,7 @@ void run_prepared(cpu::Engine& engine, const PreparedStartup& startup, Result& r
     result.caller_word.reset();
     result.graphics_error.reset();
     result.submission.reset();
+    result.dynamic_frame.reset();
     result.draw_inputs.reset();
     result.pixel_writer_rejection = nullptr;
     result.event_caller_rejection = nullptr;

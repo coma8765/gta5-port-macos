@@ -169,6 +169,13 @@ if(BUILD_TESTING)
         add_test(NAME runtime.dynamic_vertex_capture_engine COMMAND dynamic_vertex_capture_engine_test)
         set_tests_properties(runtime.dynamic_vertex_capture_engine PROPERTIES TIMEOUT 10)
 
+        add_executable(dynamic_frame_metadata_test tests/runtime/dynamic_frame_metadata.cpp)
+        target_include_directories(dynamic_frame_metadata_test PRIVATE src)
+        target_link_libraries(dynamic_frame_metadata_test PRIVATE ps5_runtime)
+        ps5_sign_cpu(dynamic_frame_metadata_test)
+        add_test(NAME runtime.dynamic_frame_metadata COMMAND dynamic_frame_metadata_test)
+        set_tests_properties(runtime.dynamic_frame_metadata PROPERTIES TIMEOUT 10)
+
         add_executable(dynamic_register_range_test tests/runtime/dynamic_register_range.cpp)
         target_include_directories(dynamic_register_range_test PRIVATE src)
         target_link_libraries(dynamic_register_range_test PRIVATE ps5_cpu)

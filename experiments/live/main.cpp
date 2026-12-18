@@ -140,9 +140,29 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
                   << R"(,"arguments":[)" << regs.rdi << ',' << regs.rsi << ',' << regs.rdx
                   << ',' << regs.rcx << ',' << regs.r8 << ',' << regs.r9 << ']';
     }
-    const char* status = r.graphics_error ? "rejected" : r.submission ? "decoded" : "not_reached";
+    const char* status = r.dynamic_frame
+        ? (r.dynamic_frame->decoded ? "frame_decoded" : "rejected")
+        : (r.graphics_error ? "rejected" : r.submission ? "decoded" : "not_reached");
     std::cout << R"(,"graphics_submission":)" << std::quoted(status)
               << R"(,"capture_file":)" << std::quoted(file_status);
+    if (r.dynamic_frame) {
+        const auto& frame = *r.dynamic_frame;
+        std::cout << R"(,"frame_decoded":)" << frame.decoded
+                  << R"(,"frame_draws":)" << frame.draws
+                  << R"(,"frame_dispatches":)" << frame.dispatches
+                  << R"(,"frame_events":)" << frame.events
+                  << R"(,"frame_has_flip":)" << bool(frame.frame)
+                  << R"(,"frame_has_rendering_wait":)"
+                  << bool(frame.frame && frame.frame->rendering_wait)
+                  << R"(,"frame_accepted":)" << frame.accepted
+                  << R"(,"frame_completed":)" << frame.completed
+                  << R"(,"frame_rendered":)" << frame.rendered
+                  << R"(,"frame_presented":)" << frame.presented;
+        if (frame.geometry_reason)
+            std::cout << R"(,"frame_geometry_reason":)" << std::quoted(frame.geometry_reason);
+        if (frame.reason)
+            std::cout << R"(,"frame_reason":)" << std::quoted(frame.reason);
+    }
     if (r.pixel_writer_rejection)
         std::cout << R"(,"pixel_writer_rejection":)" << std::quoted(r.pixel_writer_rejection);
     ps5::runtime::write_event_caller_rejection(std::cout, r);
