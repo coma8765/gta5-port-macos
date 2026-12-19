@@ -266,6 +266,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             [&] { return cancel.stop_requested(); }, [&] { return elapsed == max_ticks; },
             [&] { return std::chrono::steady_clock::now() >= deadline; });
     };
+    if (startup.secondary_heap_mapped) heap.enable_secondary_arena();
     if (!stopped(init.address)) return event;
     if (event.exit.state.rsp != caller.rsp - 8 ||
         stack_word(engine, caller.rsp - 8) != init.return_pc)

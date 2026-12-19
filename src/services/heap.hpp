@@ -48,6 +48,8 @@ public:
     static constexpr uint64_t base = 0x50000000;
     static constexpr uint64_t capacity = 16 * 1024 * 1024;
     static constexpr uint64_t alignment = 16;
+    static constexpr uint64_t secondary_base = 0x5a000000;
+    static constexpr uint64_t secondary_capacity = 16 * 1024 * 1024;
 
 private:
     // Free ranges hold aligned lengths for first fit. Live entries retain
@@ -60,6 +62,14 @@ private:
     }
 
 public:
+    // Install the second extent before serving any allocations. Keep it
+    // separate from the primary heap and preserve first-fit ordering.
+    void enable_secondary_arena() {
+        if (!live_.empty() || available_.size() != 1 ||
+            !available_.emplace(secondary_base, secondary_capacity).second)
+            throw std::logic_error("invalid_secondary_heap");
+    }
+
     // Unlike a span check, ownership requires the original allocation base.
     [[nodiscard]] bool owns(uint64_t address) const { return live_.contains(address); }
 

@@ -62,6 +62,7 @@ struct PreparedStartup {
     // distinct from the canonical JUMP_SLOT used for trap reporting.
     std::map<uint64_t, uint64_t> function_slots{};
     std::vector<uint64_t> argument_record; // Prepared argc, argv pointers and null terminator.
+    bool secondary_heap_mapped{};
 };
 
 // Apply a checked plan to already mapped modules. The owner must separately

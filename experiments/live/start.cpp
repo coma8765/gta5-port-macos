@@ -253,6 +253,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     verify_eager_backing(plan, startup, allocate, through >= Through::reader_free);
     if (through >= Through::agc_defaults) services::Defaults::map(*engine);
     if (allocate) engine->map(services::Heap::base, services::Heap::capacity, 6);
+    if (through == Through::launch && prep.limits.dynamic_agc) {
+        static_assert(services::Heap::secondary_base >=
+                      services::DirectMemory::base + services::DirectMemory::capacity);
+        static_assert(services::Heap::secondary_base + services::Heap::secondary_capacity <= 0x60000000);
+        engine->map(services::Heap::secondary_base, services::Heap::secondary_capacity, 6);
+        startup.secondary_heap_mapped = true;
+    }
     for (const auto& [pc, binding] : startup.targets) {
         uint8_t opcode{};
         engine->read(pc, {&opcode, 1});

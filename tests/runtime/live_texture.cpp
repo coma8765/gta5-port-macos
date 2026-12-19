@@ -305,6 +305,26 @@ void reset_queue() {
     reject(); // Restore the previous packet if cursor publication fails.
 }
 
+void secondary_heap() {
+    services::Heap heap;
+    heap.enable_secondary_arena();
+    constexpr uint64_t request = 8 * 1024 * 1024;
+    constexpr uint64_t resident = services::Heap::capacity - 746928;
+    const auto first = heap.malloc(resident);
+    check(first == services::Heap::base, "secondary arena changed primary first-fit");
+    const auto decoded = heap.malloc(request);
+    check(decoded == services::Heap::secondary_base && heap.owns(decoded, request),
+          "decoder allocation did not use secondary arena");
+    check(heap.contains(decoded + request - 1, 1) && !heap.contains(decoded, request + 1),
+          "secondary ownership crossed the allocation boundary");
+    const auto scratch = heap.malloc(request);
+    check(scratch == decoded + request && !heap.malloc(request), "secondary capacity not enforced");
+    heap.free(decoded);
+    heap.free(scratch);
+    check(heap.malloc(services::Heap::secondary_capacity) == decoded, "secondary free ranges did not coalesce");
+    check(!heap.contains(services::Heap::base + services::Heap::capacity, 1), "heap claimed the gap");
+}
+
 void decoded_upload() {
     constexpr PlatformCall block{Service::sampler_block, 0x1000, 0x2000, frame - 232,
                                  frame - 184, 0, 0, frame - 80};
@@ -1948,6 +1968,7 @@ int main(int argc, char** argv) try {
     test_agc_buffers();
     test_stream_copy();
     test_agc_copy_guard();
+    secondary_heap();
     decoded_upload();
     layout();
     mapping();
