@@ -697,10 +697,10 @@ static void color_inputs(Paused& paused) {
     save_only(paused,missing,"stale_draw_input");
 }
 
-// Use two generated CALLs to the same INT3/RET stub in one Unicorn
-// context. The failed second snapshot must not expose any first-attempt
-// bytes or metadata to the common terminal file selection.
-static void second_submit_snapshot_failure() {
+// Both calls use the same INT3/RET stub and DCB address in one Unicorn
+// context. A valid second snapshot gets its own sequence. A rejected
+// second descriptor must not expose the first capture to file selection.
+static void second_submit_snapshot(bool valid_second) {
     using namespace std::chrono_literals;
     constexpr Address text = 0x10000, stack = 0x20000, commands = 0x30000;
     constexpr Address trap = text + 0x20, first_return = text + 5;
@@ -733,9 +733,20 @@ static void second_submit_snapshot_failure() {
     event = session.dispatch(allowed);
     check(event.exit.reason == cpu::Reason::service && event.exit.trap_pc == trap,
           "second generated submit missing");
+    if (valid_second) {
+        result.snapshot_attempt(engine->memory(), Origin::generated, trap, 2, {1,{commands,8},{},{},{}});
+        const auto second_file = encode_submission(*result.submission_for_file());
+        auto previous = decode_submission(first_file);
+        ++previous.sequence;
+        check(previous == decode_submission(second_file) && first_file != second_file &&
+              !result.submission_registration && !result.dynamic_frame &&
+              !result.graphics_error && !result.draw_inputs,
+              "reused command buffer did not receive fresh snapshot identity");
+        return;
+    }
     try {
         result.snapshot_attempt(engine->memory(),Origin::generated,trap,2,
-                                {1,{commands+4096,8},{},{},{}});
+                                {1,{commands,4100},{},{},{}});
         throw std::runtime_error("unmapped second command range accepted");
     } catch (const Error& error) {
         check(std::string_view(error.reason) == "command_range" && error.draw_index == 1,
@@ -747,7 +758,8 @@ static void second_submit_snapshot_failure() {
 }
 
 int main() try {
-    second_submit_snapshot_failure();
+    second_submit_snapshot(true);
+    second_submit_snapshot(false);
     surface_append_consumption();
     boundary(Origin::live,false,true);
     boundary(Origin::live,true,true);
