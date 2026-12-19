@@ -22,7 +22,9 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
 
     SurfaceHistory history;
     size_t next_fill = 0;
-    bool acquired = false, released = true;
+    bool acquired = false;
+    std::optional<TiledSurface> preceding_attachment;
+    size_t first_unreleased_draw = 0;
     const auto texture = [&](TiledSurface surface, size_t offset) {
         const auto [it, inserted] = textures.emplace(surface.address, surface);
         if (!inserted && surface != it->second)
@@ -30,13 +32,15 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
     };
     for (const auto& event : frame.events) {
         if (const auto* sync = std::get_if<SyncEvent>(&event)) {
+            preceding_attachment.reset();
             writes.observe(*sync);
             if (sync->kind == SyncOp::write_data || sync->kind == SyncOp::release_mem ||
                 sync->kind == SyncOp::standalone_release)
                 memory_writes.push_back(*sync);
             if (sync->kind == SyncOp::acquire_global) {
                 history.acquire(*sync);
-                acquired = released = true;
+                acquired = true;
+                first_unreleased_draw = draws.size();
             }
             continue;
         }
@@ -44,15 +48,16 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
         writes.require_immutable_inputs(capture.commands.address,
                                         capture.commands.words.size() * sizeof(Word), memory, packet.offset);
         if (packet.kind == CommandKind::dispatch) {
+            preceding_attachment.reset();
             if (next_fill >= fills.dispatches()) throw Error{"ordered_fill_mismatch", packet.offset};
             const auto step = fills.step(next_fill);
             if (step.offset != packet.offset || step.prior_draws != draws.size())
                 throw Error{"ordered_fill_mismatch", packet.offset};
-            if (!released) {
-                const auto& previous = draws.back();
-                const auto overlaps = [&](const TiledSurface& surface) {
-                    return fill_overlaps(step.extent, surface.address, surface.size);
-                };
+            const auto overlaps = [&](const TiledSurface& surface) {
+                return fill_overlaps(step.extent, surface.address, surface.size);
+            };
+            for (size_t i = first_unreleased_draw; i < draws.size(); ++i) {
+                const auto& previous = draws[i];
                 if (overlaps(previous.target) || std::ranges::any_of(previous.sampled, [&](const auto& sample) {
                         return sample && overlaps(*sample);
                     }))
@@ -65,8 +70,15 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
             group.last_step[step.extent.address] = next_fill++;
             final_writers[step.extent.address] = history.clear(step.extent, step.expected, packet.offset);
         } else {
-            if (!acquired) throw Error{"missing_batch_acquire", packet.offset, 0, 0, "packet"};
+            if (!acquired && !preceding_attachment)
+                throw Error{"missing_batch_acquire", packet.offset, 0, 0, "packet"};
             const auto target = tiled_target(packet, TiledFormatPolicy::compiled);
+            // Consecutive graphics draws can load the same color attachment.
+            // Metal orders the store and load in one tracked command buffer.
+            // Sampled surfaces still require their own acquired writers.
+            const bool continue_attachment = preceding_attachment == target;
+            if (!acquired && !continue_attachment)
+                throw Error{"missing_batch_acquire", packet.offset, 0, 0, "packet"};
             const auto sampled = [&] {
                 try {
                     return sampled_at(packet, draws.size(), fills, writes);
@@ -79,7 +91,7 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
                     throw;
                 }
             }();
-            const auto versions = history.draw_slots(sampled, target, packet.offset);
+            const auto versions = history.draw_slots(sampled, target, packet.offset, continue_attachment);
             writes.require_unchanged(target.address, target.size, packet.offset, versions.before.offset);
             for (size_t i = 0; i < sampled.size(); ++i)
                 if (sampled[i])
@@ -90,7 +102,7 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
             final_writers[target.address] = versions.after;
             draws.push_back({packet, target, sampled, versions});
             if (diagnostic_prefix && draws.size() == diagnostic_prefix) return;
-            released = false;
+            preceding_attachment = target;
         }
         acquired = false;
     }
