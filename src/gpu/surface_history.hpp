@@ -39,7 +39,7 @@ class SurfaceHistory {
         if (previous && offset <= *previous) throw Error{"surface_order", offset};
     }
 
-    Entry& lookup(TiledSurface surface, std::size_t offset) {
+    Entry& lookup(TiledSurface surface, std::size_t offset, bool continue_attachment = false) {
         const auto [address, width, height, size, format] = surface;
         if (surface != color_tiles(address, width, height, format))
             throw Error{"tiled_extent", offset, address, size, "resource"};
@@ -55,7 +55,9 @@ class SurfaceHistory {
             // full overwrite to be a uniform clear before mapping a surface.
             if (entry.last.writer == SurfaceWriter::clear)
                 surface.check_clear(entry.extent, entry.payload);
-            if (!entry.acquired)
+            const bool ordered_attachment = continue_attachment && entry.view == surface &&
+                entry.last.writer == SurfaceWriter::draw && previous == entry.last.offset;
+            if (!entry.acquired && !ordered_attachment)
                 throw Error{"missing_batch_acquire", offset, address, size, "resource"};
             return entry;
         }
@@ -115,7 +117,7 @@ public:
 
     template<size_t Slots>
     SurfaceVersions<Slots> draw_slots(const std::array<std::optional<TiledSurface>, Slots>& sampled,
-                                     TiledSurface target, std::size_t offset) try {
+                                     TiledSurface target, std::size_t offset, bool continue_attachment = false) try {
         ordered(offset);
         std::array<Entry*, Slots> sources{};
         std::array<std::optional<SurfaceState>, Slots> reads{};
@@ -132,7 +134,7 @@ public:
                     throw Error{"incompatible_surface_view", offset, surface.address, surface.size, "resource"};
             reads[i] = sources[i]->last;
         }
-        auto& output = lookup(target, offset);
+        auto& output = lookup(target, offset, continue_attachment);
         // Latch geometries and advance the cursor only after every read,
         // including the attachment load, has validated.
         const auto before = output.last;

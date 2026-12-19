@@ -49,7 +49,7 @@ enum class Service { pad_init, initial_user, pad_open, pad_info, copy, bulk_copy
                      save_mount, save_create, format, save_stat, save_unmount,
                      uds_initialize, uds_context, uds_handle, uds_register, protect_data, agc_init, agc_defaults, agc_internal, agc_trinity, registration_query,
                      direct_allocate, direct_label, direct_map, cpu_map, default_owner, max_name_length,
-                     video_attribute, video_buffers, compare, shader, counter_frequency, system_status, language, mutex_lock, mutex_unlock, thread_id, thread_join, sort_u32, scalar_math, ldexp, memcmp, powf, fmodf, sampler_gain, mixer_gain, sampler_pitch, sampler_block, sampler_play, pad_light_bar, hide_splash, counter_read, pad_read, dialog_update, reset_queue, set_flip,
+                     video_attribute, video_buffers, compare, shader, counter_frequency, system_status, language, mutex_lock, mutex_unlock, thread_id, thread_join, sort_u32, scalar_math, ldexp, memcmp, powf, fmodf, sampler_gain, mixer_gain, sampler_pitch, sampler_block, sampler_play, pad_light_bar, pad_reset_light_bar, hide_splash, counter_read, pad_read, dialog_update, reset_queue, set_flip,
                      cx_indirect, cx_address, cx_copy, cx_add, sh_indirect, sh_address, sh_copy, sh_add,
                      uc_indirect, uc_address, uc_copy, uc_add, prim, interpolant, sh_direct, pixel_direct, payload, guard_acquire, guard_release, random, sinf, cosf, port_info, pad_vibration, event_write, scratch, scratch_copy, scratch_patch, acquire, embedded_shader, register_owner, sh_upload, compute_list, compute_dispatch, draw_auto, wait_safe };
 struct PlatformCall {
@@ -107,6 +107,7 @@ struct TextureSites {
         PlatformCall view_owner{}, view_limit{};
     };
     std::optional<Registration> registration{};
+    bool capture_linear_upload{};
     bool buffer_only() const { return registration && !registration->owner.trap_pc; }
 };
 struct LibcContinuation {
@@ -286,6 +287,9 @@ struct MainCall {
     std::array<PlatformCall, 2> outer_viewport{}, stream_viewport{}, outer_config{};
     std::vector<PlatformCall> outer_sync{}, stream_surface_sync{};
     std::vector<std::vector<PlatformCall>> stream_cycle_sync{};
+    std::optional<PlatformCall> pad_history_copy;
+    std::optional<PlatformCall> continuing_save_mount;
+    std::optional<std::array<PlatformCall, 2>> continuing_save_lookup;
     std::vector<PlatformCall> frame_calls{}, update_gains{}, update_upload{}, update_calls{};
     std::optional<PlatformCall> gain{}, post_join_gain{}, nested_gain{}, nested_mixer{}, mixer_gain{}, master_gain{}, pitch{}, join{}, worker_sort{}, stack_sort{}, worker_delete{};
     bool (*unsigned_comparator)(cpu::Engine&, uint64_t, uint64_t, bool){};

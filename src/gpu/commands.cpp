@@ -310,30 +310,36 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
     if (frame) {
         // runtime/agc_queue.hpp and agc_flip.hpp. Limit the request to the
         // primary port and two-buffer group used by the live startup profile.
-        if (body.empty() || input.words[0] != 0xc0001200 || body[0].payload[0] > 15)
+        const bool reset_packet = !body.empty() && input.words[0] == 0xc0001200;
+        if ((!reset_packet && policy != FramePolicy::generic) ||
+            (reset_packet && body[0].payload[0] > 15))
             throw Error{"unsupported_frame_reset", 0};
-        if (body.size() < 2 || input.words[2] != 0xc004105c)
-            throw Error{"unsupported_frame_flip", 2};
-        const auto w = body[1].payload;
+        const size_t flip_index = reset_packet ? 1 : 0;
+        const size_t flip_offset = reset_packet ? 2 : 0;
+        const size_t prefix_count = flip_index + 1;
+        if (body.size() < prefix_count || input.words[flip_offset] != 0xc004105c)
+            throw Error{reset_packet ? "unsupported_frame_flip" : "unsupported_frame_reset", flip_offset};
+        const auto w = body[flip_index].payload;
         const auto argument = pointer(w.subspan(3));
         if (w[0] != 1 || w[1] > 1 || w[2] != 1 || argument)
-            throw Error{"unsupported_frame_flip", 2};
-        if (body.size() == 2) throw Error{"missing_frame_body", input.words.size()};
-        frame->reset_state = body[0].payload[0];
-        frame->flip = {body[1].offset, w[0], w[1], w[2], argument};
+            throw Error{"unsupported_frame_flip", flip_offset};
+        if (body.size() == prefix_count) throw Error{"missing_frame_body", input.words.size()};
+        frame->reset_state = reset_packet ? body[0].payload[0] : no_frame_reset_packet;
+        frame->flip = {body[flip_index].offset, w[0], w[1], w[2], argument};
         current.reset(); // Commit the reset only if the entire body is valid.
-        if (policy == FramePolicy::generic && body.size() > 2) {
+        auto packet_count = body.size() - prefix_count;
+        if (policy == FramePolicy::generic) {
             const auto& terminal = body.back();
             if (input.words[terminal.offset] == 0xc0021018u) {
                 if (terminal.payload.size() != 3 || terminal.payload[2])
                     throw Error{"invalid_rendering_wait", terminal.offset};
                 frame->rendering_wait = RenderingWaitRequest{
                     terminal.offset, terminal.payload[0], terminal.payload[1]};
-                body = body.subspan(2, body.size() - 3);
+                --packet_count;
             }
         }
         // Retain the original command base and extent for label and alias checks.
-        if (!frame->rendering_wait) body = body.subspan(2);
+        body = body.subspan(prefix_count, packet_count);
     }
     for (const auto& p : body) {
         const auto header = input.words[p.offset];

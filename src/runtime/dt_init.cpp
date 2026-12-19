@@ -17,6 +17,7 @@
 #include "runtime/agc_acquire.hpp"
 #include "runtime/agc_scratch.hpp"
 #include "runtime/agc_wait_safe.hpp"
+#include "runtime/agc_submit.hpp"
 #include "runtime/agc_patch.hpp"
 #include "runtime/agc_builder.hpp"
 #include "runtime/agc_relocate.hpp"
@@ -265,6 +266,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             [&] { return cancel.stop_requested(); }, [&] { return elapsed == max_ticks; },
             [&] { return std::chrono::steady_clock::now() >= deadline; });
     };
+    if (startup.secondary_heap_mapped) heap.enable_secondary_arena();
     if (!stopped(init.address)) return event;
     if (event.exit.state.rsp != caller.rsp - 8 ||
         stack_word(engine, caller.rsp - 8) != init.return_pc)
@@ -391,17 +393,72 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         ++main_services;
         return true;
     };
+    auto run_scalar = [&](Service service, uint64_t operation, auto run) -> std::optional<bool> {
+        switch (service) {
+        case Service::scalar_math: {
+            const auto& [op, match] = math_bindings.at(operation);
+            return run(match, [&](const auto& args) {
+                const double b = op == services::MathOp::pow ? engine.double_arg(event.thread, 1) : 0;
+                engine.set_double_result(event.thread, services::guest_math(op, engine.double_arg(event.thread), b));
+                return args.rax;
+            });
+        }
+        case Service::ldexp:
+            return run(services::ldexp_binding, [&](const auto& args) {
+                engine.set_double_result(event.thread, services::guest_ldexp(engine.double_arg(event.thread), args.rdi));
+                return args.rax;
+            });
+        case Service::powf:
+            return run(services::powf_binding, [&](const auto& args) {
+                const auto [base, exponent] = engine.scalar_args(event.thread);
+                engine.set_scalar_result(event.thread, services::guest_powf(base, exponent));
+                return args.rax;
+            });
+        case Service::sinf:
+        case Service::cosf: {
+            const bool sine = service == Service::sinf;
+            return run(sine ? services::sinf_binding : services::cosf_binding, [&](const auto& args) {
+                const auto value = engine.scalar_args(event.thread)[0];
+                engine.set_scalar_result(event.thread, sine ? services::guest_sinf(value) : services::guest_cosf(value));
+                return args.rax;
+            });
+        }
+        case Service::fmodf:
+            return run(services::fmodf_binding, [&](const auto& args) {
+                const auto [value, divisor] = engine.scalar_args(event.thread);
+                engine.set_scalar_result(event.thread, services::guest_fmodf(value, divisor));
+                return args.rax;
+            });
+        default:
+            return std::nullopt;
+        }
+    };
     // Opt-in ABI path. It derives the return site from the live guest frame
     // and uses only import identity plus guest arguments. The profiled path
     // below remains the default and retains all phase-specific checks.
     bool dynamic_agc_active = false;
     DynamicScratchState dynamic_scratch;
+    services::Random random;
     auto dynamic_agc_call = [&]() -> std::optional<bool> {
         if (!dynamic_agc || !dynamic_agc_active || event.exit.reason != cpu::Reason::service)
             return std::nullopt;
         const auto binding_it = startup.targets.find(event.exit.trap_pc);
         if (binding_it == startup.targets.end()) return std::nullopt;
         const auto& binding = *binding_it->second;
+        if (suspended_dcbs && main.continuation) {
+            const auto ret = stack_word(engine, event.exit.state.rsp);
+            const auto call = next_libc_call(*main.continuation, heap, binding, event.exit, ret, main.update_calls);
+            if (call) {
+                const auto scalar = run_scalar(call->service, call->output, [&](auto matches, auto invoke) {
+                    pending_boundary = true;
+                    return platform_call(*call, matches, invoke, "invalid_live_scalar_call", "invalid_live_scalar_return");
+                });
+                if (scalar) {
+                    if (*scalar) ++continued_calls;
+                    return scalar;
+                }
+            }
+        }
         const auto& symbol = binding.symbol;
         auto service = [&]() -> std::optional<Service> {
             auto nid = [&](std::string_view value) {
@@ -431,6 +488,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (nid(payload_nid)) return Service::payload;
             if (nid(acquire_nid)) return Service::acquire;
             if (nid(draw_auto_nid)) return Service::draw_auto;
+            if (suspended_dcbs && services::rand_binding(binding, event.exit.trap_pc)) return Service::random;
+            if (suspended_dcbs && services::ngs2_voice_get_port_info_binding(binding, event.exit.trap_pc))
+                return Service::port_info;
+            if (suspended_dcbs && services::ngs2_voice_run_binding(binding, event.exit.trap_pc) &&
+                stack_word(engine, event.exit.state.rsp) == main.topology_bias + 0x184be)
+                return Service::sampler_gain;
             if (services::memset_binding(binding, event.exit.trap_pc)) return Service::fill;
             if (services::memcpy_binding(binding, event.exit.trap_pc)) return Service::copy;
             return std::nullopt;
@@ -582,6 +645,46 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             });
             return ok ? std::optional<bool>{true} : std::optional<bool>{false};
         }
+        case Service::random: {
+            const auto ok = run(services::rand_binding, [&](const auto&) { return random.next(); });
+            if (ok) ++continued_calls;
+            return ok;
+        }
+        case Service::port_info: {
+            auto owner = std::ranges::find_if(main.update_calls, [&](const auto& candidate) {
+                return candidate.service == *service && candidate.trap_pc == site.trap_pc &&
+                       candidate.return_pc == site.return_pc && candidate.rsp == site.rsp;
+            });
+            if (owner == main.update_calls.end())
+                throw std::runtime_error("unverified_live_platform_caller");
+            const auto ok = run(services::ngs2_voice_get_port_info_binding, [&](const auto& args) {
+                const auto index = stack_word(engine, args.rsp + 32);
+                if (args.rbp != args.rsp + 72 || args.rdx != owner->output || args.rcx != 24 ||
+                    index >= services::Ngs2::sampler_voices ||
+                    stack_word(engine, args.rsp + 24) != owner->source + 8 * index ||
+                    stack_word(engine, owner->source + 8 * index) != args.rdi)
+                    throw std::runtime_error("invalid_sampler_port_caller");
+                return ngs2.voice_get_port_info(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx);
+            });
+            if (ok) ++platform_calls;
+            return ok;
+        }
+        case Service::sampler_gain: {
+            // Same gain builder as startup, now called at ordinary update
+            // depth. The stored command frame and NGS2's owned voice routing
+            // authorize the update instead of the first-frame stack address.
+            const auto ok = run(services::ngs2_voice_run_binding, [&](const auto& args) {
+                if (args.rsp > UINT64_MAX - 56 || args.rbp != args.rsp + 56 ||
+                    args.rsi != args.rsp + 32 || stack_word(engine, args.rsp + 24) != args.rdi ||
+                    args.rdx != 1)
+                    throw std::runtime_error("invalid_live_ngs2_gain_frame");
+                if (ngs2.sampler_ready(args.rdi))
+                    return ngs2.sampler_gain(engine.memory(), args.rdi, args.rsi, args.rdx);
+                return ngs2.mixer_gain(engine.memory(), args.rdi, args.rsi, args.rdx);
+            });
+            if (ok) ++platform_calls;
+            return ok;
+        }
         case Service::draw_auto: {
             uint64_t dcb{}, draw_packet{};
             uint32_t draw_count{};
@@ -666,9 +769,76 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::optional<uint64_t> cpu_physical;
     auto lookup = main.launch_calls.begin();
     auto frame_site = main.frame_calls.begin();
+    auto continuing_device_call = [&](const loader::Binding& binding) -> std::optional<bool> {
+        const bool audio = headless_audio && binding.required.module == "libSceNgs2.prx";
+        const bool feedback = binding.required.module == "libScePad.prx";
+        if (!suspended_dcbs || (!audio && !feedback)) return std::nullopt;
+        constexpr std::array device_services{
+            std::pair{Service::ngs2_query, services::ngs2_query_binding},
+            std::pair{Service::rack_query, services::ngs2_rack_query_binding},
+            std::pair{Service::rack_info, services::ngs2_rack_info_binding},
+            std::pair{Service::voice_handle, services::ngs2_voice_handle_binding},
+            std::pair{Service::voice_control, services::ngs2_voice_control_binding},
+            std::pair{Service::voice_run, services::ngs2_voice_run_binding},
+            std::pair{Service::port_info, services::ngs2_voice_get_port_info_binding},
+            std::pair{Service::pad_light_bar, services::pad_set_light_bar_binding},
+            std::pair{Service::pad_reset_light_bar, services::pad_reset_light_bar_binding},
+            std::pair{Service::pad_vibration, services::pad_set_vibration_binding},
+        };
+        const auto pc = event.exit.trap_pc;
+        const auto operation = std::ranges::find_if(device_services, [&](const auto& entry) {
+            return entry.second(binding, pc);
+        });
+        if (operation == device_services.end()) return std::nullopt;
+        if (!main.continuation || (audio && !ngs2_loaded()) || !on_dcb || returned_dcbs != suspended_dcbs ||
+            event.thread != main_thread || joining || joined_workers != parked.size() || lookup != main.launch_calls.end())
+            throw std::runtime_error("invalid_continuing_device_state");
+        const auto& range = *main.continuation;
+        const auto sp = event.exit.state.rsp;
+        if (!continuation_stack_contains(range, sp, 8))
+            throw std::runtime_error("invalid_continuing_device_stack");
+        const auto ret = stack_word(engine, sp);
+        const auto target = direct_call_return_target(init, ret,
+            [&](uint64_t at, auto& bytes) { engine.read(at, bytes); });
+        if (!target) throw std::runtime_error("invalid_continuing_device_call");
+        std::array<uint8_t, 1> opcode{};
+        engine.read(*target, opcode);
+        const PlatformCall call{operation->first, pc, ret, sp, 0};
+        pending_boundary = true;
+        const auto ok = platform_call(call, operation->second, [&](const auto& args) -> uint32_t {
+            auto& memory = engine.memory();
+            switch (operation->first) {
+            case Service::ngs2_query: return services::Ngs2::query(memory, args.rdi, args.rsi);
+            case Service::rack_query: return services::Ngs2::rack_query(memory, args.rdi, args.rsi, args.rdx);
+            case Service::rack_info: return ngs2.rack_info(memory, args.rdi, args.rsi, args.rdx);
+            case Service::voice_handle: return ngs2.voice_handle(memory, args.rdi, args.rsi, args.rdx);
+            case Service::voice_control: return ngs2.headless_voice_control(memory, args.rdi, args.rsi, direct_memory);
+            case Service::voice_run: return ngs2.headless_voice_run(memory, args.rdi, args.rsi, args.rdx);
+            case Service::port_info: return ngs2.voice_get_port_info(memory, args.rdi, args.rsi, args.rdx, args.rcx);
+            case Service::pad_light_bar:
+            case Service::pad_reset_light_bar:
+            case Service::pad_vibration:
+                if (!returned_pad || args.rdi != *returned_pad)
+                    throw std::runtime_error("invalid_continuing_pad_handle");
+                if (operation->first == Service::pad_light_bar) return pad.set_light_bar(memory, args.rdi, args.rsi);
+                if (operation->first == Service::pad_reset_light_bar) return pad.reset_light_bar(args.rdi);
+                return pad.set_vibration(memory, args.rdi, args.rsi);
+            default: throw std::logic_error("invalid_continuing_device_operation");
+            }
+        }, "invalid_continuing_device_call", "invalid_continuing_device_return", opcode[0] == 0xe9 ? *target : 0);
+        if (ok) {
+            ++platform_calls;
+            if (audio) {
+                ++headless_audio_calls;
+                playing = ngs2.any_voice_playing();
+            } else {
+                ++pad_feedback_calls;
+            }
+        }
+        return ok;
+    };
     bool update_active = false;
     services::StaticGuard update_guard;
-    services::Random random;
     uint64_t update_voice{}, update_gain_sp{};
     std::optional<VertexDescriptors> staged_vertices, drawn_vertices;
     uint64_t tail_cursor{}, views_cursor{}, stream_cursor{};
@@ -880,6 +1050,29 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t save_point{}, formatted_address{};
     std::array<uint8_t, 64> formatted{};
     size_t formatted_length{};
+    std::optional<std::array<PlatformCall, 2>> pending_save_lookup;
+    uint64_t continuing_sampler_block_frame{};
+    auto format_save_path = [&](const PlatformCall& call, const auto& args) {
+        if (!save_point || args.rdi != call.output || args.rsi != call.length ||
+            args.rdx != call.source || args.rcx != call.options || args.rcx != save_point)
+            throw std::runtime_error("invalid_platform_call");
+        return services::guest_snprintf(engine.memory(), args.rdi, args.rsi, args.rdx,
+                                        args.rcx, args.r8, args.rax);
+    };
+    auto retain_save_path = [&](const PlatformCall& call) {
+        formatted_length = event.exit.state.rax;
+        if (formatted_length >= call.length || formatted_length >= formatted.size() ||
+            engine.memory().read(call.output, std::span(formatted).first(formatted_length + 1)) != cpu::CopyResult::ok ||
+            formatted[formatted_length]) throw std::runtime_error("invalid_save_path");
+        formatted_address = call.output;
+    };
+    auto stat_save_path = [&](const PlatformCall& call, const auto& args) {
+        if (!save_point || !formatted_address || args.rdi != formatted_address ||
+            args.rdi != call.source || args.rsi != call.output)
+            throw std::runtime_error("invalid_platform_call");
+        return services::save_stat(engine.memory(), args.rdi, args.rsi,
+            {reinterpret_cast<const char*>(formatted.data()), formatted_length});
+    };
     TextureUpload upload;
     MappedBuffers buffers;
     ShaderUpload shader_upload;
@@ -888,6 +1081,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     unsigned texture_releases{};
     const TextureSites* sites = main.texture ? &*main.texture : nullptr;
     auto site = main.calls.begin();
+    bool copied_pad_history = false;
     for (;;) {
         if (cancel.stop_requested() && post_sampler_tail)
             post_sampler_tail.reset();
@@ -1044,6 +1238,375 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return event;
             }
             const auto& binding = *startup.targets.at(event.exit.trap_pc);
+            if (on_dcb && startup.graphics && event.exit.trap_pc == startup.graphics->trap_pc) {
+                const auto before = event.exit.state;
+                const auto ret = stack_word(engine, before.rsp);
+                std::array<uint8_t, 2> stub{};
+                if (event.thread != main_thread || joining || !dynamic_agc ||
+                    !dynamic_agc_state.capture_active() || !submit_dcb_binding(binding, event.exit.trap_pc) ||
+                    ret != startup.graphics->return_pc || (before.rsp & 15) != 8 ||
+                    engine.memory().read(event.exit.trap_pc, stub) != cpu::CopyResult::ok ||
+                    stub != std::array<uint8_t, 2>{0xcc, 0xc3} || returned_dcbs == UINT32_MAX)
+                    throw std::runtime_error("invalid_live_submit_call");
+                if (cancel.stop_requested() || elapsed == max_ticks ||
+                    std::chrono::steady_clock::now() >= deadline) {
+                    event = dispatch();
+                    return event;
+                }
+                const auto started = std::chrono::steady_clock::now();
+                submitted_counter = counter.read(started);
+                if (!on_dcb(event, returned_dcbs + 1)) return event;
+                const auto completed = std::chrono::steady_clock::now();
+                submission_backend_us += std::chrono::duration_cast<std::chrono::microseconds>(completed - started).count();
+                if (cancel.stop_requested()) {
+                    engine.cancel();
+                    event.exit.reason = cpu::Reason::cancelled;
+                    event.exit.detail = "cancelled";
+                    return event;
+                }
+                // Only completed, verified work earns a fresh CPU slice.
+                // Keep the cumulative accounting, guest clock and context.
+                if (!frame_dispatches || elapsed > UINT_MAX - frame_dispatches)
+                    throw std::runtime_error("live_frame_dispatch_overflow");
+                max_ticks = elapsed + frame_dispatches;
+                deadline = completed + frame_timeout;
+                ++frame_budget_renewals;
+                engine.set_rax(event.thread, 0);
+                last_state.rax = 0;
+                event = dispatch({}, ret);
+                if (event.exit.reason != cpu::Reason::stopped) return event;
+                const auto& after = event.exit.state;
+                if (after.rip != ret || after.rsp != before.rsp + 8 ||
+                    after.fs != before.fs || after.rax)
+                    throw std::runtime_error("invalid_live_submit_return");
+                ++returned_dcbs;
+                continue;
+            }
+            if (startup.agc_suspend_point && event.exit.trap_pc == startup.agc_suspend_point->trap_pc) {
+                const auto [pc, ret, thunk] = *startup.agc_suspend_point;
+                if (event.thread != main_thread || joining || !on_dcb || continuing_sampler_block_frame ||
+                    returned_dcbs != suspended_dcbs + 1)
+                    throw std::runtime_error("invalid_agc_suspend_order");
+                pending_boundary = true;
+                const PlatformCall suspend{Service::reset_queue, pc, ret, event.exit.state.rsp, 0};
+                // AnyPS5 enqueues an empty driver boundary to drain deferred
+                // work and reset graphics before the next submission. This
+                // synchronous path has already drained work and labels.
+                if (!platform_call(suspend, agc_suspend_point_binding, [&](const auto&) { return 0; },
+                                   "invalid_agc_suspend_call", "invalid_agc_suspend_return", thunk)) return event;
+                ++suspended_dcbs;
+                copied_pad_history = false;
+                pending_save_lookup.reset();
+                ++platform_calls;
+                dynamic_agc_state.reset();
+                dynamic_agc_active = false;
+                dynamic_scratch.reset();
+                frame_site = main.frame_calls.begin();
+                continue;
+            }
+            if (const auto& mount = main.continuing_save_mount;
+                suspended_dcbs && mount && event.exit.trap_pc == mount->trap_pc) {
+                const auto& before = event.exit.state;
+                const auto bias = main.topology_bias;
+                if (event.thread != main_thread || joining || !returned_user || *returned_user != 1 || !main.continuation ||
+                    returned_dcbs != suspended_dcbs || lookup != main.launch_calls.end() ||
+                    !continuation_stack_contains(*main.continuation, before.rsp, 0x168) ||
+                    before.rbp != before.rsp + 0x158)
+                    throw std::runtime_error("invalid_continuing_save_frame");
+                const auto parent = stack_word(engine, before.rbp + 8);
+                uint32_t mode;
+                if (parent == bias + 0x1dd8c) mode = 1;
+                else if (parent == bias + 0x1e155 || parent == bias + 0x1e278 ||
+                         parent == bias + 0x1e367) mode = 32;
+                else throw std::runtime_error("unrecognised_continuing_save_caller");
+                if (direct_call_return_target(init, parent, [&](uint64_t at, auto& bytes) {
+                        engine.read(at, bytes);
+                    }) != bias + 0x1de30)
+                    throw std::runtime_error("invalid_continuing_save_caller");
+                std::optional<std::array<PlatformCall, 2>> following_lookup;
+                if (main.continuing_save_lookup && parent == bias + 0x1e278) {
+                    following_lookup = rebase_save_lookup(*main.continuing_save_lookup, mount->rsp,
+                        before.rsp, stack_word(engine, before.rbp), *main.continuation);
+                    if (!following_lookup) throw std::runtime_error("invalid_continuing_save_lookup_frame");
+                }
+                auto call = *mount;
+                call.rsp = before.rsp;
+                pending_boundary = true;
+                if (!platform_call(call, services::save_mount_binding, [&](const auto& args) {
+                        if (args.rdi != mount->source || args.rsi != mount->output ||
+                            stack_word(engine, args.rdi + 8) != mount->source - 40)
+                            throw std::runtime_error("invalid_continuing_save_arguments");
+                        return saves.continue_mount(engine.memory(), args.rdi, args.rsi,
+                                                    save_data_initialized(), mode);
+                    }, "invalid_continuing_save_call", "invalid_continuing_save_return")) return event;
+                last_continuing_save_mount = {mode, uint32_t(event.exit.state.rax)};
+                if (event.exit.state.rax == 0) {
+                    save_point = mount->output;
+                    formatted_address = 0;
+                }
+                pending_save_lookup.reset();
+                if (following_lookup && saves.active() && save_point == mount->output &&
+                    (event.exit.state.rax == 0 || event.exit.state.rax == services::SaveMount::busy)) {
+                    pending_save_lookup = following_lookup;
+                    formatted_address = 0;
+                }
+                ++platform_calls;
+                continue;
+            }
+            if (suspended_dcbs && services::save_unmount_binding(binding, event.exit.trap_pc)) {
+                const auto sp = event.exit.state.rsp;
+                if (event.thread != main_thread || joining || !main.continuation ||
+                    returned_dcbs != suspended_dcbs || lookup != main.launch_calls.end() ||
+                    !continuation_stack_contains(*main.continuation, sp, 8))
+                    throw std::runtime_error("invalid_continuing_save_unmount_state");
+                const PlatformCall call{Service::save_unmount, event.exit.trap_pc, stack_word(engine, sp), sp, save_point};
+                pending_boundary = true;
+                if (!platform_call(call, services::save_unmount_binding, [&](const auto& args) {
+                        if (!save_point || args.rsi != save_point)
+                            throw std::runtime_error("invalid_continuing_save_unmount_point");
+                        return saves.unmount(engine.memory(), args.rdi, args.rsi, save_data_initialized());
+                    }, "invalid_continuing_save_unmount", "invalid_continuing_save_unmount_return")) return event;
+                if (!saves.active()) {
+                    save_point = formatted_address = 0;
+                    pending_save_lookup.reset();
+                }
+                ++platform_calls;
+                continue;
+            }
+            if (const auto& lookup_sites = pending_save_lookup; lookup_sites &&
+                (event.exit.trap_pc == lookup_sites->front().trap_pc ||
+                 event.exit.trap_pc == lookup_sites->back().trap_pc)) {
+                const auto& [format, stat] = *lookup_sites;
+                const auto& before = event.exit.state;
+                const auto bias = main.topology_bias;
+                const auto parent_frame = stat.rsp + 0xe8;
+                if (event.thread != main_thread || joining || !saves.active() ||
+                    returned_dcbs != suspended_dcbs || lookup != main.launch_calls.end())
+                    throw std::runtime_error("invalid_continuing_save_lookup");
+                pending_boundary = true;
+                if (event.exit.trap_pc == format.trap_pc) {
+                    const auto parent = bias + 0x1e286;
+                    if (formatted_address || before.rsp != format.rsp || before.rbp != format.rsp + 0x18 ||
+                        stack_word(engine, before.rbp) != parent_frame ||
+                        stack_word(engine, before.rbp + 8) != parent ||
+                        direct_call_return_target(init, parent, [&](uint64_t at, auto& bytes) {
+                            engine.read(at, bytes);
+                        }) != bias + 0x1dc50 || before.r8 != bias + 0x21f332b ||
+                        stack_word(engine, bias + 0x226eb88) != before.r8)
+                        throw std::runtime_error("invalid_continuing_save_format_frame");
+                    if (!platform_call(format, services::snprintf_binding, [&](const auto& args) {
+                            return format_save_path(format, args);
+                        }, "invalid_continuing_save_format", "invalid_continuing_save_format_return")) return event;
+                    retain_save_path(format);
+                } else {
+                    if (before.rbp != parent_frame || formatted_address != format.output)
+                        throw std::runtime_error("invalid_continuing_save_stat_frame");
+                    if (!platform_call(stat, services::kernel_stat_binding, [&](const auto& args) {
+                            return stat_save_path(stat, args);
+                        }, "invalid_continuing_save_stat", "invalid_continuing_save_stat_return")) return event;
+                    pending_save_lookup.reset();
+                }
+                ++platform_calls;
+                continue;
+            }
+            if (const auto handled = continuing_device_call(binding); handled) {
+                if (*handled) continue;
+                return event;
+            }
+            // Audio can queue while the next DCB is being recorded. Its
+            // ownership follows the retired boundary and the audio call frame.
+            if (suspended_dcbs && main.continuation && main.update_upload.size() == 2 &&
+                (event.exit.trap_pc == main.update_upload.front().trap_pc ||
+                 event.exit.trap_pc == main.update_upload.back().trap_pc)) {
+                const auto& before = event.exit.state;
+                const auto ret = stack_word(engine, before.rsp);
+                const auto& sites = main.update_upload;
+                if (ret == sites.front().return_pc || ret == sites.back().return_pc) {
+                    if (event.thread != main_thread || joining || returned_dcbs != suspended_dcbs ||
+                        joined_workers != parked.size() || lookup != main.launch_calls.end())
+                        throw std::runtime_error("invalid_continuing_sampler_state");
+                    const auto& range = *main.continuation;
+                    const auto word = [&](uint64_t address) { return stack_word(engine, address); };
+                    const auto bias = main.topology_bias;
+                    const auto sp = before.rsp;
+                    // STOP shares the event wrapper with PLAY, with a distinct
+                    // caller and a voice selected from the installed sampler table.
+                    if (ret == sites.back().return_pc && sp >= range.stack_begin && sp < range.stack_end &&
+                        range.stack_end - sp >= 112 && before.rbp == sp + 56 &&
+                        word(before.rbp + 8) == bias + 0x178f3) {
+                        const auto parent = word(before.rbp);
+                        if (continuing_sampler_block_frame || parent != sp + 104 || (sp & 15) != 8 ||
+                            direct_call_return_target(init, bias + 0x178f3,
+                                [&](uint64_t at, auto& bytes) { engine.read(at, bytes); }) != bias + 0x173d0)
+                            throw std::runtime_error("invalid_continuing_sampler_stop_frame");
+                        const auto index = word(parent - 8);
+                        if (index >= services::Ngs2::sampler_voices)
+                            throw std::runtime_error("invalid_continuing_sampler_stop_voice");
+                        const auto slot = bias + 0x2271ce8 + index * sizeof(uint64_t);
+                        if (word(parent - 16) != slot || word(slot) != before.rdi || word(sp + 24) != before.rdi)
+                            throw std::runtime_error("invalid_continuing_sampler_stop_voice");
+                        const PlatformCall stop{Service::voice_run, sites.back().trap_pc, ret, sp, sp + 32,
+                                                before.rdi, 1};
+                        pending_boundary = true;
+                        if (!platform_call(stop, services::ngs2_voice_run_binding, [&](const auto& args) {
+                                if (args.rdi != stop.source || args.rsi != stop.output || args.rdx != stop.length)
+                                    throw std::runtime_error("invalid_continuing_sampler_stop_arguments");
+                                return ngs2.sampler_stop(engine.memory(), args.rdi, args.rsi, args.rdx);
+                            }, "invalid_continuing_sampler_stop", "invalid_continuing_sampler_stop_return"))
+                            return event;
+                        ++platform_calls;
+                        continue;
+                    }
+                    const char* rejection = "invalid_continuing_sampler_frame";
+                    const auto call = decoded.select_continuing(sites, event.exit, ret, range.stack_begin,
+                        range.stack_end, continuing_sampler_block_frame, ngs2, word, &rejection);
+                    const auto wrapper_entry = main.topology_bias +
+                        (ret == sites.front().return_pc ? 0x18760u : 0x173d0u);
+                    if (!call) throw std::runtime_error(rejection);
+                    if (direct_call_return_target(init, call->parent_return,
+                            [&](uint64_t at, auto& bytes) { engine.read(at, bytes); }) != wrapper_entry)
+                        throw std::runtime_error("invalid_continuing_sampler_frame");
+                    pending_boundary = true;
+                    if (call->service == Service::sampler_block) {
+                        if (!platform_call(*call, services::ngs2_voice_control_binding, [&](const auto& args) {
+                                return ngs2.sampler_block(engine.memory(), args.rdi, args.rsi,
+                                                         call->options, direct_memory);
+                            }, "invalid_continuing_sampler_block", "invalid_continuing_sampler_block_return"))
+                            return event;
+                        continuing_sampler_block_frame = call->rsp;
+                        ++configured;
+                    } else {
+                        if (!platform_call(*call, services::ngs2_voice_run_binding, [&](const auto& args) {
+                                return ngs2.sampler_play(engine.memory(), args.rdi, args.rsi, args.rdx);
+                            }, "invalid_continuing_sampler_play", "invalid_continuing_sampler_play_return"))
+                            return event;
+                        continuing_sampler_block_frame = 0;
+                        playing = ngs2.voice_playing(call->source);
+                        ++play_count;
+                    }
+                    decoded.returned(*call);
+                    ++platform_calls;
+                    continue;
+                }
+            }
+            if (suspended_dcbs && !dynamic_agc_active && frame_site != main.frame_calls.end()) {
+                // The preceding DCB has drained and retired. Start from the
+                // regular frame-control callers, without first-frame pending
+                // shader, copy or resource checks surviving the boundary.
+                if (event.thread != main_thread || joining || !returned_user_service)
+                    throw std::runtime_error("invalid_post_suspend_thread");
+                if (frame_site->service == Service::reset_queue) {
+                    const auto ret = stack_word(engine, event.exit.state.rsp);
+                    const auto local = next_libc_call(*main.continuation, heap, binding, event.exit, ret,
+                                                      main.update_calls);
+                    if (local && (local->service == Service::copy || local->service == Service::fill) &&
+                        !reserved_register_copy(main, ret)) {
+                        pending_boundary = true;
+                        const bool clear = local->service == Service::fill;
+                        if (!platform_call(*local, clear ? services::memset_binding : services::memcpy_binding,
+                            [&](const auto& a) {
+                                return clear ? services::guest_memset(engine.memory(), a.rdi, a.rsi, a.rdx)
+                                             : services::guest_memcpy(engine.memory(), a.rdi, a.rsi, a.rdx);
+                            }, "invalid_post_suspend_dcb_prelude", "invalid_post_suspend_dcb_prelude_return"))
+                            return event;
+                        ++continued_calls;
+                        continue;
+                    }
+                    const auto next = std::next(frame_site);
+                    if (next != main.frame_calls.end() && next->service == Service::set_flip &&
+                        next->return_pc == ret && next->trap_pc == event.exit.trap_pc) {
+                        std::array<uint8_t, 1> guest_reset_once{};
+                        if (engine.memory().read(main.topology_bias + 0x226eb80, guest_reset_once) !=
+                                cpu::CopyResult::ok || (guest_reset_once[0] & 1))
+                            throw std::runtime_error("invalid_post_suspend_reset_skip");
+                        // The guest's one-time RESET_QUEUE site can be
+                        // skipped after suspend. Keep the original packets.
+                        frame_site = next;
+                        command_buffer = frame_site->output;
+                    }
+                }
+                const bool copying_pad_history = frame_site->service == Service::pad_read &&
+                                                 main.pad_history_copy && !copied_pad_history;
+                const auto& call = copying_pad_history ? *main.pad_history_copy : *frame_site;
+                if (event.thread != main_thread || joining || !returned_user_service ||
+                    event.exit.trap_pc != call.trap_pc ||
+                    !matches_frame_call(call, stack_word(engine, event.exit.state.rsp),
+                                        event.exit.state.rsp, main.launch_calls.begin(), lookup))
+                    throw std::runtime_error("unexpected_post_suspend_service");
+                pending_boundary = true;
+                auto run = [&](auto matches, auto invoke, const PlatformCall* queue = nullptr) {
+                    return platform_call(call, matches, invoke, "invalid_post_suspend_call",
+                                         "invalid_post_suspend_return", 0, false, nullptr, queue);
+                };
+                switch (call.service) {
+                case Service::counter_read:
+                    if (!system_status.splash_hidden() || !run(services::counter_binding, [&](const auto&) {
+                        const auto sample = counter.read();
+                        next_frame_counter_delta = sample - submitted_counter;
+                        return sample;
+                    })) return event;
+                    break;
+                case Service::copy:
+                    if (!run(services::memcpy_binding, [&](const auto& args) {
+                        if (args.rdi != call.output || args.rsi != call.source || args.rdx != call.length)
+                            throw std::runtime_error("invalid_post_suspend_pad_history");
+                        return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+                    })) return event;
+                    copied_pad_history = true;
+                    break;
+                case Service::pad_read:
+                    if (!run(services::pad_read_binding, [&](const auto& args) {
+                        if (!returned_pad || args.rdi != *returned_pad || args.rsi != call.output ||
+                            args.rdx != call.length) throw std::runtime_error("invalid_post_suspend_pad");
+                        return pad.read(engine.memory(), args.rdi, args.rsi, args.rdx);
+                    })) return event;
+                    break;
+                case Service::pad_info:
+                    if (!run(services::pad_controller_information_binding, [&](const auto& args) {
+                        if (args.rsi != call.output) throw std::runtime_error("invalid_post_suspend_pad_info");
+                        return pad.controller_information(engine.memory(), args.rdi, args.rsi);
+                    })) return event;
+                    break;
+                case Service::dialog_update:
+                    if (!run(services::save_dialog_update_binding, [&](const auto&) {
+                        return dialogs.update_save_dialog();
+                    })) return event;
+                    break;
+                case Service::reset_queue:
+                    if (!run(reset_queue_binding, [&](const auto& args) {
+                        std::array<uint8_t, 4> state{};
+                        if (!agc.initialized() || args.rdi != call.output || args.rsi != 0x3ff ||
+                            args.rax != call.source || engine.memory().read(call.source, state) != cpu::CopyResult::ok ||
+                            args.rdx != std::bit_cast<uint32_t>(state))
+                            throw std::runtime_error("invalid_post_suspend_reset");
+                        return agc_reset_queue(engine, args);
+                    }, &call)) return event;
+                    command_buffer = call.output;
+                    command_base = event.exit.state.rax;
+                    dynamic_agc_state.reset();
+                    dynamic_scratch.reset();
+                    break;
+                case Service::set_flip:
+                    if (!run(set_flip_binding, [&](const auto& args) {
+                        const auto* registered = video_registration();
+                        if (!agc.initialized() || args.rdi != command_buffer || !registered ||
+                            args.rsi != registered->handle || args.rdx >= registered->addresses.size() ||
+                            args.rcx != 1 || args.r8) throw std::runtime_error("invalid_post_suspend_flip");
+                        return agc_set_flip(engine, args);
+                    }, &call)) return event;
+                    // Fresh DCB ownership begins with the actual reset and
+                    // flip packets. Every later list/draw is recorded from the
+                    // ABI-level calls instead of reusing the first frame.
+                    dynamic_agc_state.activate_capture(engine, command_buffer);
+                    dynamic_agc_active = true;
+                    break;
+                default:
+                    throw std::runtime_error("unexpected_post_suspend_service");
+                }
+                ++platform_calls;
+                if (!copying_pad_history) ++frame_site;
+                continue;
+            }
             if (dynamic_agc) {
                 if (const auto handled = dynamic_agc_call(); handled) {
                     if (*handled) continue;
@@ -2940,25 +3503,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         case Service::format:
             if (!run(services::snprintf_binding, [&](const auto& args) {
-                if (!save_point || args.rdi != call.output || args.rsi != call.length ||
-                    args.rdx != call.source || args.rcx != call.options || args.rcx != save_point)
-                    throw std::runtime_error("invalid_platform_call");
-                return services::guest_snprintf(engine.memory(), args.rdi, args.rsi, args.rdx,
-                                                args.rcx, args.r8, args.rax);
+                return format_save_path(call, args);
             })) return event;
-            formatted_length = event.exit.state.rax;
-            if (formatted_length >= call.length || formatted_length >= formatted.size() ||
-                engine.memory().read(call.output, std::span(formatted).first(formatted_length + 1)) != cpu::CopyResult::ok ||
-                formatted[formatted_length]) throw std::runtime_error("invalid_save_path");
-            formatted_address = call.output;
+            retain_save_path(call);
             break;
         case Service::save_stat:
             if (!run(services::kernel_stat_binding, [&](const auto& args) {
-                if (!save_point || !formatted_address || args.rdi != formatted_address ||
-                    args.rdi != call.source || args.rsi != call.output)
-                    throw std::runtime_error("invalid_platform_call");
-                return services::save_stat(engine.memory(), args.rdi, args.rsi,
-                    {reinterpret_cast<const char*>(formatted.data()), formatted_length});
+                return stat_save_path(call, args);
             })) return event;
             break;
         case Service::save_unmount:
@@ -3126,45 +3677,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return services::current_thread_id(engine.memory(), args.fs);
             })) return event;
             break;
-        case Service::scalar_math: {
-            const auto& [op, match] = math_bindings.at(call.output);
-            if (!run(match, [&](const auto& args) {
-                const double b = op == services::MathOp::pow ? engine.double_arg(event.thread, 1) : 0;
-                engine.set_double_result(event.thread, services::guest_math(op, engine.double_arg(event.thread), b));
-                return args.rax;
-            })) return event;
-            break;
-        }
+        case Service::scalar_math:
         case Service::ldexp:
-            if (!run(services::ldexp_binding, [&](const auto& args) {
-                const auto value = engine.double_arg(event.thread);
-                engine.set_double_result(event.thread, services::guest_ldexp(value, args.rdi));
-                return args.rax;
-            })) return event;
-            break;
         case Service::powf:
-            if (!run(services::powf_binding, [&](const auto& args) {
-                const auto [base, exponent] = engine.scalar_args(event.thread);
-                engine.set_scalar_result(event.thread, services::guest_powf(base, exponent));
-                return args.rax;
-            })) return event;
-            break;
         case Service::sinf:
-        case Service::cosf: {
-            const bool sine = call.service == Service::sinf;
-            if (!run(sine ? services::sinf_binding : services::cosf_binding, [&](const auto& args) {
-                const auto value = engine.scalar_args(event.thread)[0];
-                engine.set_scalar_result(event.thread, sine ? services::guest_sinf(value) : services::guest_cosf(value));
-                return args.rax;
-            })) return event;
-            break;
-        }
+        case Service::cosf:
         case Service::fmodf:
-            if (!run(services::fmodf_binding, [&](const auto& args) {
-                const auto [value, divisor] = engine.scalar_args(event.thread);
-                engine.set_scalar_result(event.thread, services::guest_fmodf(value, divisor));
-                return args.rax;
-            })) return event;
+            if (!run_scalar(call.service, call.output, run).value()) return event;
             break;
         case Service::language:
             if (!run(services::system_param_binding, [&](const auto& args) {
@@ -4658,6 +5177,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             ++shader_calls;
             if (call.service == Service::shader) ++pixel_shaders;
         } else if (texture) {
+            if (call.service == Service::deallocate) {
+                if (const auto completed = upload.completed_linear_upload()) linear_upload = completed;
+            }
             upload.returned(engine, call, last_allocation.value_or(0), allocation_size);
             if (call.service == Service::direct_map && upload.mapped_buffer())
                 buffers.record(upload.mapped_buffer(), upload.extent());

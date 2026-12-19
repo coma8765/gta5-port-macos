@@ -70,6 +70,8 @@ void create_slot() {
     memory.denied = false;
     rejects("save_mount_result_unwritable", [&] { slot.create(memory, input, output + 9, true); });
     check(!slot.active() && memory.bytes == original);
+    auto continuing = [&](uint32_t mode) { return slot.continue_mount(memory, input, output, true, mode); };
+    rejects("unsupported_save_mount", [&] { continuing(1); });
     auto expected = original;
     std::fill_n(expected.begin() + output, 64, 0);
     std::memcpy(expected.data() + output, "/savedata0", 11);
@@ -78,6 +80,7 @@ void create_slot() {
     memory.bytes = original;
     memory.bytes[name + 9] = 1; // irrelevant bytes after the terminator
     check(create() == 0x809f0003 && memory.bytes[output] == 0x5a);
+    check(continuing(32) == SaveMount::busy && memory.bytes[output] == 0x5a);
     memory.bytes[name] = 'z';
     rejects("unsupported_save_slot", create);
     memory.bytes = original;
@@ -93,6 +96,14 @@ void create_slot() {
     memory.bytes = expected;
     check(slot.active() && !unmount() && !slot.active() && other.active() && memory.bytes == expected);
     check(unmount() == SaveMount::not_mounted);
+    auto check_remount = [&](uint32_t mode) {
+        memory.bytes[input + 32] = uint8_t(mode);
+        memory.bytes[output + 28] = 0x5a;
+        check(!continuing(mode) && slot.active() && memory.bytes[output + 28] == 0);
+        check(continuing(mode) == SaveMount::busy && !unmount());
+    };
+    check_remount(1);
+    check_remount(32);
     check(!create() && slot.active() && memory.bytes == expected);
     memory.bytes[output + 15] = 1; // Ignore padding after the NUL.
     check(!unmount() && !slot.active() && other.active());

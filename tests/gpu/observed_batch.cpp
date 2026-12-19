@@ -1,6 +1,7 @@
 #include "observed_batch.hpp"
 #include "observed_fixture.hpp"
 #include "ordered_fixture.hpp"
+#include "gpu/metal/ordered_frame.hpp"
 
 #include <chrono>
 #include <iostream>
@@ -137,6 +138,44 @@ static void ordered_errors() {
     throw std::runtime_error("accepted corrupted shader");
 }
 
+static void consecutive_attachment_draws() {
+    using namespace ps5::gpu::metal;
+    using ordered_fixture::a;
+    using ordered_fixture::b;
+    const ordered_fixture::Frame frame;
+    auto duplicate = frame.capture;
+    const auto& source = frame.capture.commands.words;
+    auto& words = duplicate.commands.words;
+    words.insert(words.end(), source.begin() + frame.last, source.begin() + frame.last + 3);
+    const ReplayRegistration registration{1, 0, b, 320, 180, 1280};
+    const auto samples = [&](const CommandEvent&, size_t draw, const FillBatch&, const ReplayWrites&) {
+        SampledSurfaces result{};
+        if (draw < 3) result[0] = rgba_tiles(draw == 1 ? b : a, 320, 180);
+        return result;
+    };
+    const OrderedFrameReplay ordered(duplicate, registration, samples);
+    check(ordered.draws.size() == 4 && ordered.draws[2].target == ordered.draws[3].target &&
+          ordered.draws[3].versions.before == ordered.draws[2].versions.after &&
+          ordered.flip_writer == ordered.draws[3].versions.after);
+
+    auto reject_plan = [&](const auto& capture, std::string_view reason, size_t offset) {
+        try { OrderedFrameReplay invalid(capture, registration, samples); }
+        catch (const Error& e) { if (e.reason != reason || e.offset != offset) throw; return; }
+        throw std::runtime_error("accepted invalid ordered attachment transition");
+    };
+    auto changed = frame.capture;
+    auto& commands = changed.commands.words;
+    const auto begin = commands.size();
+    commands.insert(commands.end(), source.begin() + frame.middle - 15, source.begin() + frame.middle + 3);
+    reject_plan(changed, "missing_batch_acquire", begin + 15);
+
+    // The last draw did not sample A. An earlier draw still owns that read
+    // until an acquire, so the fill cannot overwrite it here.
+    const auto next_fill = words.size() + 23;
+    words.insert(words.end(), source.begin() + frame.dispatch - 23, source.begin() + frame.dispatch + 5);
+    reject_plan(duplicate, "missing_batch_release", next_fill);
+}
+
 static int interleaved() {
     using namespace ordered_fixture;
     BatchRenderer renderer;
@@ -201,6 +240,7 @@ int main(int argc, char** argv) try {
     c.commands.words.insert(c.commands.words.end(), {0xc0031500,24576,1,1,0x61});
     expect_failure(c, "missing_fill_binding", 3, c.commands.words.size()-5, CommandKind::dispatch);
     ordered_errors();
+    consecutive_attachment_draws();
     if (int rc = interleaved()) return rc;
 
     // Source storage dies before the first encoder reads the batch.

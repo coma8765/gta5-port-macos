@@ -16,6 +16,15 @@
 namespace ps5::services { class DirectMemory; }
 
 namespace ps5::runtime {
+struct Result;
+struct SubmissionRanges;
+// A trusted queue backend runs while the sole guest thread is paused.
+// Returning resume requires completed rendering and guest-visible writes,
+// including release labels. A readback-only consumer can stop at the capture.
+enum class SubmissionDisposition { stop, resume };
+using ContinueSubmission = std::function<SubmissionDisposition(
+    const Result&, cpu::Engine&, std::stop_token)>;
+
 struct Limits {
     unsigned max_dispatches{10000};
     std::chrono::milliseconds timeout{5000};
@@ -25,13 +34,27 @@ struct Limits {
     services::Pad::Source pad_input{};
     // Synchronous, borrowed snapshot. Observers must not block guest execution.
     std::function<void(const gpu::SubmissionCapture&, std::array<uint64_t, 2>)> observe_submission{};
+    ContinueSubmission continue_submission{};
+    std::function<void(const Result&)> record_submission_attempt{};
     bool record_draw_inputs{}; // Explicit live PS5S file requests only.
     bool dynamic_agc{}; // Opt-in ABI-level AGC dispatch; standard mode is unchanged.
+    bool headless_audio{}; // Silent NGS2 continuation after a verified live suspend.
 };
 
 // A best-effort diagnostic. The engine and allocations must still belong
 // to the paused session that produced the checked register snapshot.
+struct LinearTextureUpload {
+    gpu::BufferRange range;
+    uint64_t row_bytes;
+};
+
+struct LinearSampledBacking {
+    std::array<gpu::Word, 8> descriptor;
+    gpu::Resource resource;
+};
+
 struct DrawInputRecording {
+    std::vector<LinearSampledBacking> sampled_backings;
     std::optional<gpu::SubmissionCapture> enriched;
     const char* reason{"unverified_dcb"};
     void stage(cpu::Engine&, const services::DirectMemory&, const gpu::SubmissionCapture&,
@@ -49,6 +72,7 @@ struct DynamicFrameMetadata {
     std::size_t events{};
     bool decoded{};
     const char* geometry_reason{};
+    const char* first_draw_scalar_reason{};
     const char* fragment_phase_prefix_reason{};
     const char* frame_descriptor_reason{};
     std::optional<std::size_t> frame_descriptor_ranges;
@@ -72,6 +96,8 @@ struct Result {
     unsigned main_services{}, extra_fills{}, continued_libc_calls{}, verified_releases{};
     unsigned decoded_streams{}, joined_workers{};
     unsigned continued_texture_calls{}, continued_texture_rows{}, continued_texture_uploads{}, created_pixel_shaders{}, continued_shader_calls{}, continued_platform_calls{};
+    unsigned headless_audio_calls{};
+    unsigned pad_feedback_calls{};
     std::optional<uint64_t> allocation, ngs2_handle;
     std::optional<uint64_t> sampler_handle;
     bool mastering_queried{};
@@ -98,24 +124,44 @@ struct Result {
     unsigned constructors_returned{}, constructor_services{};
     unsigned atexit_returns{}, callbacks_returned{};
     std::string stage{"preflight"}, module, target, reason;
-    unsigned dispatches{}, execution_slices{};
+    unsigned dispatches{}, execution_slices{}, submissions_returned{}, frame_budget_renewals{};
     PostJoinTiming post_join{};
     cpu::Exit exit{cpu::Reason::stopped, {}, {}};
-    uint64_t elapsed_us{};
+    uint64_t elapsed_us{}, frame_counter_delta{}, gpu_backend_us{};
     // Selected function at a service boundary, required import at an unresolved call.
     std::optional<loader::SymbolIdentity> target_identity;
     std::optional<uint64_t> return_pc, caller_word;
+    struct ServiceCheckpoint {
+        unsigned preceding_submission{};
+        std::array<uint64_t, 4> caller_returns{};
+        std::optional<uint32_t> save_mount_mode;
+    };
+    std::optional<ServiceCheckpoint> service_checkpoint;
+    std::optional<std::array<uint32_t, 2>> continuing_save_mount_result;
     std::optional<gpu::SubmissionCapture> submission;
     std::optional<DynamicFrameMetadata> dynamic_frame;
     std::optional<gpu::Error> graphics_error;
     std::optional<DrawInputRecording> draw_inputs;
     std::optional<services::VideoBuffers::Registration> submission_registration;
+    std::optional<gpu::Word> submission_suspend_after;
     const char* pixel_writer_rejection{};
     const char* event_caller_rejection{};
     std::optional<SamplerHandoffChecks> sampler_handoff{};
     std::optional<PostSamplerCopyChecks> post_sampler_copy{};
     const char* uc_copy_contract{};
     RestoreChecks restore_checks{};
+
+    void clear_submission() {
+        submission.reset();
+        submission_registration.reset();
+        submission_suspend_after.reset();
+        dynamic_frame.reset();
+        graphics_error.reset();
+        draw_inputs.reset();
+    }
+
+    void snapshot_attempt(cpu::GuestMemory&, gpu::Origin, gpu::Address pc, gpu::Word sequence,
+                          const SubmissionRanges&);
 
     // Observers borrow the same original snapshot passed to submit_snapshot.
     void notify_submission(const Limits&, std::array<uint64_t, 2> addresses) const noexcept;

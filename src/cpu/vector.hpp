@@ -55,6 +55,44 @@ inline bool fused_scalar(Word& dst, Word lhs, Word rhs, uint32_t& mxcsr) {
     return true;
 }
 
+// Masked FMA213 exceptional results. NaNs are selected in arithmetic
+// operand order (VEX.vvvv, old destination, ModRM.rm). Classify through
+// bit patterns so host NaN handling cannot change the result or FP state.
+template<class Word>
+inline bool fma213_nonfinite(Word& dst, Word lhs, Word rhs, uint32_t& mxcsr) {
+    using Float = std::conditional_t<sizeof(Word) == 8, double, float>;
+    constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
+    constexpr auto infinity = std::bit_cast<Word>(std::numeric_limits<Float>::infinity());
+    constexpr auto quiet = Word{1} << (std::numeric_limits<Float>::digits - 2);
+    constexpr auto minimum = std::bit_cast<Word>(std::numeric_limits<Float>::min());
+    auto magnitude = [](Word value) { return value & ~sign; };
+    Word nan = 0;
+    for (const auto operand : {lhs, dst, rhs}) {
+        if (magnitude(operand) <= infinity) continue;
+        if (!nan) nan = operand | quiet;
+        if (!(operand & quiet)) mxcsr |= 1;
+    }
+    if (nan) {
+        dst = nan;
+        return true;
+    }
+
+    const auto a = magnitude(dst), b = magnitude(lhs), c = magnitude(rhs);
+    if (a < infinity && b < infinity && c < infinity) return false;
+    const bool infinite_product = a == infinity || b == infinity;
+    const auto product_sign = (dst ^ lhs) & sign;
+    if ((infinite_product && (!a || !b)) ||
+        (infinite_product && c == infinity && (rhs & sign) != product_sign)) {
+        mxcsr |= 1;
+        dst = sign | infinity | quiet;
+        return true;
+    }
+    for (const auto operand : {a, b, c})
+        if (operand && operand < minimum) mxcsr |= 2;
+    dst = infinite_product ? product_sign | infinity : rhs;
+    return true;
+}
+
 inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned decoded_size = 0) {
     using Vector = std::array<uint32_t, 8>;
     auto read = [&](int id, auto& value) { return uc_reg_read(uc, id, &value) == UC_ERR_OK; };
@@ -114,17 +152,22 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     // other XMM lanes of dst and zero the high half of YMM.
     if (map == 2 && pp == 1 && !wide && direct && opcode == 0xa9) {
         if (decoded_size && decoded_size != 5) return delegate;
-        auto apply = [&](auto word) {
+        auto apply = [&](auto word) -> const char* {
             using Word = decltype(word);
             std::array<Word, 32 / sizeof(Word)> dst{};
             std::array<Word, 16 / sizeof(Word)> a{}, b{};
             uint32_t mxcsr{};
-            return read(UC_X86_REG_XMM0 + reg, dst) && read(UC_X86_REG_XMM0 + lhs, a) &&
-                   read(UC_X86_REG_XMM0 + rm, b) && read(UC_X86_REG_MXCSR, mxcsr) &&
-                   fused_scalar(dst[0], a[0], b[0], mxcsr) &&
-                   write(UC_X86_REG_MXCSR, mxcsr) && write(UC_X86_REG_YMM0 + reg, dst);
+            if (!read(UC_X86_REG_XMM0 + reg, dst) || !read(UC_X86_REG_XMM0 + lhs, a) ||
+                !read(UC_X86_REG_XMM0 + rm, b) || !read(UC_X86_REG_MXCSR, mxcsr))
+                return "fma_state_unreadable";
+            if ((mxcsr & ~63u) != 0x1f80) return "unsupported_fma_mxcsr";
+            if (!fma213_nonfinite(dst[0], a[0], b[0], mxcsr) &&
+                !fused_scalar(dst[0], a[0], b[0], mxcsr)) return "fma_host_environment_failed";
+            if (!write(UC_X86_REG_MXCSR, mxcsr) || !write(UC_X86_REG_YMM0 + reg, dst))
+                return "fma_state_write_failed";
+            return nullptr;
         };
-        if (!(w ? apply(uint64_t{}) : apply(uint32_t{}))) return {};
+        if (const auto* reason = w ? apply(uint64_t{}) : apply(uint32_t{})) return {0, {}, reason};
         return {pc + 5};
     }
     constexpr int bases[]{UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,

@@ -5,6 +5,8 @@
 #include "runtime/agc_draw_inputs.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
 #include "runtime/startup.hpp"
+#include "runtime/agc_linear_upload_capture.hpp"
+#include "services/mount.hpp"
 
 #include <algorithm>
 #include <array>
@@ -113,7 +115,8 @@ void DrawInputRecording::stage(cpu::Engine& engine, const services::DirectMemory
 DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         const services::DirectMemory& direct_memory, const services::Shader& shaders,
         gpu::SubmissionCapture& capture, const DynamicAgcState& dynamic_agc_state,
-        DrawInputRecording* recording) {
+        DrawInputRecording* recording, bool after_suspend,
+        std::optional<LinearTextureUpload> linear_upload) {
     DynamicCaptureStatus status{};
 #ifdef PS5_PRIVATE_SMEM_COLLECTOR
     const bool full_frame_capture = recording != nullptr;
@@ -138,8 +141,10 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         // any successful scalar snapshot even when dimensions/viewport are
         // not renderable, but never run the full capture in that case.
         const auto first = capture_agc_first_draw_inputs(
-            engine, direct_memory, capture, authority.top, dynamic_agc_state, authority, full_frame_capture);
+            engine, direct_memory, capture, authority.top, dynamic_agc_state, authority, full_frame_capture,
+            after_suspend ? gpu::WindowOffset::verified_reset_zero : gpu::WindowOffset::unknown);
         if (!first.failure) capture = first.capture;
+        else status.first_draw_scalar_reason = first.failure->reason;
         if (first.prefix_failure)
             status.fragment_phase_prefix_reason = first.prefix_failure->reason;
         if (geometry.primitive_failure) {
@@ -197,6 +202,24 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         }
     }
 #endif
+    if (recording && (linear_upload || after_suspend)) {
+        try {
+            const auto frame = decode_dynamic_frame_metadata(capture);
+            if (!frame.frame) throw gpu::Error{"missing_linear_upload_frame", 0};
+            if (after_suspend) {
+                recording->sampled_backings = capture_linear_sampled_backings(
+                    engine, direct_memory, capture, *frame.frame, linear_upload);
+            } else if (linear_upload) {
+                auto initial = capture_linear_upload(engine, direct_memory, capture, *frame.frame, *linear_upload);
+                if (initial) recording->sampled_backings.push_back(std::move(*initial));
+            }
+        } catch (const gpu::Error& error) {
+            status.verified = false;
+            status.authority_reason = error.reason;
+            recording->reason = error.reason;
+            return status;
+        }
+    }
     if (recording && !geometry_arithmetic_unavailable) {
         try {
             recording->enriched = capture_agc_draw_inputs(
@@ -215,7 +238,9 @@ DynamicCaptureStatus Session::capture_register_resources(gpu::SubmissionCapture&
                                                          DrawInputRecording* recording) {
     if (dynamic_agc && dynamic_agc_state.capture_active())
         return capture_dynamic_draw_resources(engine, direct_memory, shaders, capture,
-                                              dynamic_agc_state, recording);
+                                              dynamic_agc_state, recording,
+                                              capture.sequence > 1 && prior_suspend() == capture.sequence - 1,
+                                              linear_upload);
     PausedRegisterCapture{engine, command_buffer, command_base, published_draws, vertex_capture,
                           shaders, direct_memory}.append(capture, recording);
     return {};
@@ -267,6 +292,32 @@ void boundary(cpu::Engine& engine, const PreparedStartup& startup, Result& resul
         result.caller_word = std::bit_cast<uint64_t>(bytes);
 }
 
+void terminal_service_checkpoint(cpu::Engine& engine, const PreparedStartup& startup, Result& result) {
+    if (!startup.dt_init || !result.submissions_returned) return;
+    const auto& regs = result.exit.state;
+    const auto& init = *startup.dt_init;
+    auto& checkpoint = result.service_checkpoint.emplace();
+    checkpoint.preceding_submission = result.submissions_returned;
+    auto frame = regs.rbp;
+    for (auto& caller : checkpoint.caller_returns) {
+        if (frame < regs.rsp || (frame & 7) || frame > startup.entry.rsp || startup.entry.rsp - frame < 16)
+            break;
+        std::array<uint8_t, 16> bytes{};
+        if (engine.memory().read(frame, bytes) != cpu::CopyResult::ok) break;
+        const auto [parent, ret] = std::bit_cast<std::array<uint64_t, 2>>(bytes);
+        if (ret < init.text_begin || ret >= init.text_end) break;
+        caller = ret;
+        if (parent <= frame) break;
+        frame = parent;
+    }
+    const auto trap = result.exit.trap_pc;
+    if (services::save_mount_binding(*startup.targets.at(trap), trap) && regs.rdi && regs.rdi <= UINT64_MAX - 36) {
+        std::array<uint8_t, 4> mode{};
+        if (engine.memory().read(regs.rdi + 32, mode) == cpu::CopyResult::ok)
+            checkpoint.save_mount_mode = std::bit_cast<uint32_t>(mode);
+    }
+}
+
 // Qualification hands the entry context to the register probe. Bounded
 // execution continues with the same traps, deadline and remaining budget.
 std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& startup,
@@ -276,12 +327,100 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
     std::vector<Trap> traps;
     for (const auto& [pc, binding] : startup.targets) traps.push_back({pc, pc + 1});
 
+    auto capture_at_boundary = [&](Session& session, gpu::Word sequence) {
+        result.clear_submission();
+        const auto& site = startup.graphics;
+        if (!site || result.in_initializer || result.exit.reason != cpu::Reason::service ||
+            result.exit.trap_pc != site->trap_pc || result.return_pc != site->return_pc ||
+            startup.targets.at(site->trap_pc) != site->binding || !site->ranges) return;
+        result.stage = "graphics_submission";
+        if (limits.cancel.stop_requested() || Clock::now() >= session.current_deadline()) {
+            result.reason = limits.cancel.stop_requested() ? "cancelled" : "deadline";
+            return;
+        }
+        try {
+            result.snapshot_attempt(engine.memory(), startup.origin,
+                site->trap_pc, sequence, site->ranges(result.exit.state));
+            DrawInputRecording* recording = nullptr;
+            if (limits.record_draw_inputs && startup.origin == gpu::Origin::live)
+                recording = &result.draw_inputs.emplace();
+            const auto dynamic_status =
+                session.capture_register_resources(*result.submission, recording);
+            if (dynamic_status.attempted) {
+                publish_dynamic_frame_metadata(
+                    result, *result.submission, dynamic_status.verified,
+                    dynamic_status.authority_reason, dynamic_status.geometry_reason);
+                if (result.dynamic_frame) {
+                    result.dynamic_frame->first_draw_scalar_reason = dynamic_status.first_draw_scalar_reason;
+                    result.dynamic_frame->fragment_phase_prefix_reason = dynamic_status.fragment_phase_prefix_reason;
+                    result.dynamic_frame->frame_descriptor_reason = dynamic_status.frame_descriptor_reason;
+                    result.dynamic_frame->frame_descriptor_ranges = dynamic_status.frame_descriptor_ranges;
+                }
+            }
+            const auto* registration = session.video_registration();
+            if (recording && registration) result.submission_registration = *registration;
+            if (limits.observe_submission)
+                result.notify_submission(limits, registration ? registration->addresses : std::array<uint64_t, 2>{});
+            if (dynamic_status.attempted) {
+                result.stage = "graphics_metadata";
+                result.reason = result.dynamic_frame && result.dynamic_frame->decoded
+                    ? "dynamic_frame_decoded"
+                    : (result.dynamic_frame ? result.dynamic_frame->reason : "dynamic_frame_failed");
+                return;
+            }
+            gpu::FrameQueue queue;
+            gpu::submit_snapshot(queue, *result.submission);
+            result.reason = "submission_decoded";
+        } catch (const gpu::Error& error) {
+            result.graphics_error = error;
+            result.reason = error.reason;
+        }
+    };
     auto dispatch = [&](unsigned thread, uint64_t stop) {
         Session session(engine, std::array{thread}, 4, limits.max_dispatches - result.dispatches,
                         deadline, false, limits.dynamic_agc);
         session.bind_pad(limits.pad_input);
-        if (!result.in_initializer && limits.upload_slices)
-            session.enable_upload_slices(limits.max_dispatches, limits.timeout, limits.preserve_join_time);
+        const bool live_progression = !result.in_initializer && startup.origin == gpu::Origin::live &&
+            limits.dynamic_agc && limits.continue_submission;
+        if (!result.in_initializer && limits.upload_slices) {
+            const auto slice_cap = UploadSlices::max_timeout(live_progression);
+            session.enable_upload_slices(limits.max_dispatches, std::min(limits.timeout, slice_cap),
+                                         limits.preserve_join_time, live_progression);
+        }
+        bool stopped_at_submission = false;
+        std::string capture_reason;
+        if (live_progression) {
+            session.set_frame_budget(limits.max_dispatches, limits.timeout);
+            if (limits.headless_audio) session.enable_headless_audio();
+            session.on_dcb = [&](const Event& event, gpu::Word sequence) {
+                result.exit = event.exit;
+                result.return_pc.reset();
+                result.caller_word.reset();
+                boundary(engine, startup, result);
+                capture_at_boundary(session, sequence);
+                if (sequence > 1 && session.prior_suspend() == sequence - 1)
+                    result.submission_suspend_after = session.prior_suspend();
+                stopped_at_submission = true;
+                capture_reason = result.reason;
+                if (limits.record_submission_attempt && result.submission)
+                    limits.record_submission_attempt(result);
+                if (!result.dynamic_frame || !result.dynamic_frame->decoded ||
+                    result.dynamic_frame->frame_descriptor_reason ||
+                    result.dynamic_frame->first_draw_scalar_reason ||
+                    result.dynamic_frame->fragment_phase_prefix_reason ||
+                    !result.submission_registration)
+                    return false;
+                if (limits.continue_submission(result, engine, limits.cancel) == SubmissionDisposition::stop) {
+                    capture_reason = "live_submission_stopped";
+                    return false;
+                }
+                // The consumer has taken ownership of the accepted capture.
+                // No later fault may be published with those earlier bytes.
+                result.clear_submission();
+                stopped_at_submission = false;
+                return true;
+            };
+        }
         try {
             if (!result.in_initializer && (startup.init_env || startup.atexit)) {
                 if (startup.init_env) session.register_init_env(startup);
@@ -337,10 +476,17 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         result.game_intent_returned = session.game_intent_returned();
         result.main_entered = session.main_entered();
         result.main_services = session.main_returns();
+        result.submissions_returned = session.submissions_returned();
+        result.frame_budget_renewals = session.submission_budget_renewals();
+        result.continuing_save_mount_result = session.continuing_save_mount_result();
+        result.frame_counter_delta = session.frame_counter_delta();
+        result.gpu_backend_us = session.gpu_backend_us();
         result.continued_libc_calls = session.continued_libc_calls();
         result.verified_releases = session.verified_releases();
         result.continued_shader_calls = session.continued_shader_calls();
         result.continued_platform_calls = session.continued_platform_calls();
+        result.headless_audio_calls = session.headless_audio_returns();
+        result.pad_feedback_calls = session.pad_feedback_returns();
         result.created_pixel_shaders = session.created_pixel_shaders();
         result.continued_texture_calls = session.continued_texture_calls();
         result.continued_texture_rows = session.continued_texture_rows();
@@ -359,56 +505,27 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         result.executed = engine.began_execution();
         if (result.executed) result.stage = result.in_initializer ? "initializer" : "execution";
         if (result.dt_init_entered && !result.dt_init_returned) result.stage = "dt_init";
-        if (result.exit.reason == cpu::Reason::service) boundary(engine, startup, result);
-        else result.reason = result.exit.detail;
+        if (session.on_dcb) {
+            result.return_pc.reset();
+            result.caller_word.reset();
+            result.target.clear();
+            result.slot.reset();
+            result.target_identity.reset();
+        }
+        if (result.exit.reason == cpu::Reason::service ||
+            (session.on_dcb && result.exit.trap_pc && startup.targets.contains(result.exit.trap_pc))) {
+            result.return_pc.reset();
+            result.caller_word.reset();
+            boundary(engine, startup, result);
+            if (session.on_dcb && !stopped_at_submission) terminal_service_checkpoint(engine, startup, result);
+        }
+        if (result.exit.reason != cpu::Reason::service) result.reason = result.exit.detail;
         if (result.main_entered) result.stage = "main";
 
-        const auto& site = startup.graphics;
-        if (!site || result.in_initializer || result.exit.reason != cpu::Reason::service ||
-            result.exit.trap_pc != site->trap_pc || result.return_pc != site->return_pc ||
-            startup.targets.at(site->trap_pc) != site->binding || !site->ranges) return;
-        result.stage = "graphics_submission";
-        if (limits.cancel.stop_requested() || Clock::now() >= session.current_deadline()) {
-            result.reason = limits.cancel.stop_requested() ? "cancelled" : "deadline";
-            return;
-        }
-        try {
-            result.dynamic_frame.reset();
-            result.submission_registration.reset();
-            result.submission = snapshot_submission(engine.memory(), startup.origin,
-                site->trap_pc, 1, site->ranges(result.exit.state));
-            DrawInputRecording* recording = nullptr;
-            if (limits.record_draw_inputs && startup.origin == gpu::Origin::live)
-                recording = &result.draw_inputs.emplace();
-            const auto dynamic_status =
-                session.capture_register_resources(*result.submission, recording);
-            if (dynamic_status.attempted) {
-                publish_dynamic_frame_metadata(
-                    result, *result.submission, dynamic_status.verified,
-                    dynamic_status.authority_reason, dynamic_status.geometry_reason);
-                if (result.dynamic_frame) {
-                    result.dynamic_frame->fragment_phase_prefix_reason = dynamic_status.fragment_phase_prefix_reason;
-                    result.dynamic_frame->frame_descriptor_reason = dynamic_status.frame_descriptor_reason;
-                    result.dynamic_frame->frame_descriptor_ranges = dynamic_status.frame_descriptor_ranges;
-                }
-            }
-            const auto* registration = session.video_registration();
-            if (recording && registration) result.submission_registration = *registration;
-            if (limits.observe_submission)
-                result.notify_submission(limits, registration ? registration->addresses : std::array<uint64_t, 2>{});
-            if (dynamic_status.attempted) {
-                result.stage = "graphics_metadata";
-                result.reason = result.dynamic_frame && result.dynamic_frame->decoded
-                    ? "dynamic_frame_decoded"
-                    : (result.dynamic_frame ? result.dynamic_frame->reason : "dynamic_frame_failed");
-                return;
-            }
-            gpu::FrameQueue queue;
-            gpu::submit_snapshot(queue, *result.submission);
-            result.reason = "submission_decoded";
-        } catch (const gpu::Error& error) {
-            result.graphics_error = error;
-            result.reason = error.reason;
+        if (!session.on_dcb) capture_at_boundary(session, 1);
+        else if (stopped_at_submission && result.exit.reason == cpu::Reason::service) {
+            result.stage = "graphics_metadata";
+            result.reason = capture_reason;
         }
     };
     result.stage = "ready";
@@ -480,15 +597,19 @@ void attempt(Result& result, const loader::Reader& read, const loader::LinkOptio
 }
 }
 
+void Result::snapshot_attempt(cpu::GuestMemory& memory, gpu::Origin origin, gpu::Address pc,
+                              gpu::Word sequence, const SubmissionRanges& ranges) {
+    clear_submission();
+    submission = snapshot_submission(memory, origin, pc, sequence, ranges);
+}
+
 void run_prepared(cpu::Engine& engine, const PreparedStartup& startup, Result& result,
                   Limits limits, Clock::time_point deadline) {
     // A previous submission must never qualify a new caller or supply its diagnostics.
     result.return_pc.reset();
     result.caller_word.reset();
-    result.graphics_error.reset();
-    result.submission.reset();
-    result.dynamic_frame.reset();
-    result.draw_inputs.reset();
+    result.service_checkpoint.reset();
+    result.clear_submission();
     result.pixel_writer_rejection = nullptr;
     result.event_caller_rejection = nullptr;
     result.sampler_handoff.reset();

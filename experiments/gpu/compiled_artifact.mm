@@ -4,6 +4,7 @@
 
 #include "compiled_artifact.hpp"
 #include "gpu/tiled.hpp"
+#include "gpu/guest_surface_write.hpp"
 #include "gpu/metal/metal_blend.hpp"
 #include "gpu/metal/compiled_sampling.hpp"
 #include "gpu/metal/tiled_formats.hpp"
@@ -331,21 +332,33 @@ struct PreparedPipeline {
 
 PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& compiled, const CommandEvent& draw,
                                   Word reset_state, TiledSurface target, const PrimitiveViews& views,
-                                  std::span<const Snapshot> snapshots, std::span<const uint8_t> lib) {
+                                  std::span<const Snapshot> snapshots, std::span<const uint8_t> lib,
+                                  bool after_suspend = false) {
     const auto reject = [&](const char* reason) {
         return Error{reason, draw.offset, 0, 0, "renderer"};
     };
     const auto context = [&](Word reg) {
         const auto explicit_value = draw.get(reg);
         if (explicit_value) return *explicit_value;
-        if (reset_state != 0) throw reject("unknown_compiled_fixed_function_state");
-        return Word{0};
+        if (reset_state == 0) return Word{0};
+        // AnyPS5 7251c7a8 erases queue 0's register state after SuspendPoint.
+        // QueueState.hpp::BuildInitialContextRegisters defines these exact
+        // defaults. Do not model absent SH data or unlisted context registers.
+        if (after_suspend) {
+            switch (reg) {
+            case 0xa200:
+            case 0xa204:
+            case 0xa205: return Word{0};
+            case 0xa292: return Word{2};
+            }
+        }
+        throw reject("unknown_compiled_fixed_function_state");
     };
     if ((context(0xa200) & 0xf) || (context(0xa205) & ~Word{4}) ||
         (context(0xa292) & 1) || (context(0xa204) & 0x0c000000))
         throw reject("unsupported_compiled_fixed_function_state");
     const auto raster = resolve_raster(draw, target.width, target.height,
-        reset_state == 0 ? WindowOffset::verified_reset_zero : WindowOffset::unknown,
+        reset_state == 0 || after_suspend ? WindowOffset::verified_reset_zero : WindowOffset::unknown,
         FramePolicy::generic);
     const auto target_mask = draw.require(0xa08e);
     const auto shader_mask = draw.require(0xa08f);
@@ -437,14 +450,45 @@ bool captured_descriptor(const CommandEvent& draw, const std::array<Word,N>& des
 struct CompiledSamples {
     metal::SampledSurfaces images;
     CompiledSampler sampler;
+    std::array<Address, metal::ordered_image_slots> linear;
 };
+
+struct LinearImageBacking {
+    std::array<Word, 8> descriptor;
+    Address address;
+    Word width, height, row_bytes;
+    std::size_t size;
+    std::vector<uint8_t> bytes;
+};
+
+using LinearImages = std::map<Address, LinearImageBacking>;
+inline constexpr size_t max_linear_image_bytes = 32u * 1024 * 1024;
+
+LinearImageBacking linear_image_layout(std::array<Word, 8> image, size_t offset) {
+    // Pinned AnyPS5 selects slice 0 of a 2D array for an Image2D binding.
+    // This profile covers the identity-mapped, single-level RGBA8 atlas.
+    if ((image[1] & ~0xc00000ffu) != (56u << 20) || (image[2] & ~0x0fffcfffu) ||
+        image[3] != 0xd0000facu || image[4] || image[5] != 0x700000u || image[6] || image[7])
+        throw Error{"unsupported_linear_sampled_image", offset, 0, 0, "resource"};
+    const Address address = (Address(image[0]) << 8) | (Address(image[1] & 255) << 40);
+    const Word width = 1 + (image[1] >> 30) + ((image[2] & 4095) << 2);
+    const Word height = 1 + (image[2] >> 14);
+    const Word row_bytes = (width * 4 + 255) & ~Word{255};
+    const size_t bytes = size_t(row_bytes) * height;
+    if (!address || bytes > max_linear_image_bytes)
+        throw Error{"invalid_linear_sampled_extent", offset, address, bytes, "resource"};
+    check_resource_range(address, bytes);
+    return {image, address, width, height, row_bytes, bytes, {}};
+}
 
 CompiledSamples compiled_samples(const CompiledModule& fragment, const CommandEvent& draw,
                                  std::span<const Snapshot> snapshots = {},
-                                 const metal::ReplayWrites* writes = nullptr) {
+                                 const metal::ReplayWrites* writes = nullptr,
+                                 const LinearImages* linear_images = nullptr) {
     const auto& images = binding(fragment, CompiledBindingKind::sampled_image, CompiledBindingRole::guest_images, 68, draw.offset);
     const auto& samplers = binding(fragment, CompiledBindingKind::sampler, CompiledBindingRole::guest_samplers, 122, draw.offset);
     metal::SampledSurfaces result{};
+    std::array<Address, metal::ordered_image_slots> linear{};
     std::array<Word,4> sampling{};
     if (!images.count || images.count > result.size() || images.image_shape != 1 || samplers.count != 1 ||
         images.guest_descriptor.size() != images.count * 8 || samplers.guest_descriptor.size() != sampling.size() ||
@@ -463,11 +507,19 @@ CompiledSamples compiled_samples(const CompiledModule& fragment, const CommandEv
         if (null_compiled_image(image)) {
             if (!supports_compiled_null_sampling(fragment.spirv))
                 throw Error{"unsupported_compiled_null_image_operation", draw.offset, 0, 0, "renderer"};
+        } else if (image[3] == 0xd0000facu && linear_images) {
+            const auto image_layout = linear_image_layout(image, draw.offset);
+            const auto found = linear_images->find(image_layout.address);
+            if (found == linear_images->end())
+                throw Error{"missing_linear_sampled_backing", draw.offset, image_layout.address, image_layout.size, "resource"};
+            if (found->second.descriptor != image)
+                throw Error{"linear_sampled_descriptor_mismatch", draw.offset, image_layout.address, image_layout.size, "resource"};
+            linear[i] = image_layout.address;
         } else {
             result[i] = tiled_image_geometry(image, TiledFormatPolicy::compiled);
         }
     }
-    return {result, sampler};
+    return {result, sampler, linear};
 }
 
 struct StorageProof {
@@ -778,10 +830,12 @@ struct OrderedArtifact {
     std::vector<uint8_t> library;
     CompiledSampler sampler{};
     std::optional<StorageProof> storage_proof;
+    std::array<Address, metal::ordered_image_slots> linear{};
 };
 
 struct RegistrationReceipt {
     Word flip_offset, attachment_offset;
+    bool after_suspend{};
 };
 
 RegistrationReceipt read_registration_receipt(NSDictionary* record, const SubmissionCapture& capture,
@@ -803,7 +857,16 @@ RegistrationReceipt read_registration_receipt(NSDictionary* record, const Submis
     const auto second = rgba_tiles(addresses[1], registration.width, registration.height);
     const auto [low, high] = std::minmax(first.address, second.address);
     if (high - low < first.size) fail("ordered_registration_receipt_slot_overlap");
-    return {word(record[@"flip_packet_word_offset"]), word(record[@"attachment_draw_word_offset"])};
+    bool after_suspend = false;
+    if (record[@"queue_initial_state"] || record[@"suspend_after_sequence"]) {
+        if (![@"after_suspend" isEqual:record[@"queue_initial_state"]] ||
+            capture.origin != Origin::live || capture.queue_id != 1 || capture.sequence <= 1 ||
+            word(record[@"suspend_after_sequence"]) != capture.sequence - 1)
+            fail("ordered_registration_suspend_mismatch");
+        after_suspend = true;
+    }
+    return {word(record[@"flip_packet_word_offset"]), word(record[@"attachment_draw_word_offset"]),
+            after_suspend};
 }
 
 std::string artifact_path(const std::filesystem::path& root, id value) {
@@ -817,6 +880,64 @@ std::string artifact_path(const std::filesystem::path& root, id value) {
     if (relative.is_absolute() || std::ranges::find(relative, "..") != relative.end())
         fail("invalid_ordered_artifact_path");
     return (root / relative).string();
+}
+
+LinearImages read_linear_images(NSArray* records, const std::filesystem::path& root) {
+    LinearImages result;
+    size_t remaining = max_linear_image_bytes;
+    for (id value in array(records, 8)) {
+        const auto row = object(value);
+        const auto descriptor = words(row[@"descriptor"]);
+        std::array<Word, 8> image{};
+        if (descriptor.size() != image.size()) fail("invalid_linear_sampled_descriptor");
+        std::ranges::copy(descriptor, image.begin());
+        auto backing = linear_image_layout(image, 0);
+        if (integer(row[@"address"], (Address{1} << 48) - 1) != backing.address ||
+            integer(row[@"bytes"], max_linear_image_bytes) != backing.size || backing.size > remaining)
+            fail("linear_sampled_backing_extent_mismatch");
+        const std::filesystem::path path = artifact_path(root, row[@"file"]);
+        if (path.parent_path() != root || !std::filesystem::is_regular_file(std::filesystem::symlink_status(path)))
+            fail("invalid_linear_sampled_backing_path");
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        if (!file || file.tellg() != static_cast<std::streamoff>(backing.size))
+            fail("linear_sampled_backing_extent_mismatch");
+        backing.bytes.resize(backing.size);
+        if (!file.seekg(0).read(reinterpret_cast<char*>(backing.bytes.data()), backing.bytes.size()) ||
+            file.peek() != std::char_traits<char>::eof() || ![digest(backing.bytes) isEqual:row[@"sha256"]])
+            fail("linear_sampled_backing_hash_mismatch");
+        remaining -= backing.size;
+        if (!result.try_emplace(backing.address, std::move(backing)).second)
+            fail("duplicate_linear_sampled_backing");
+    }
+    return result;
+}
+
+void validate_linear_images(const OrderedFrameReplay& plan, const LinearImages& images,
+                            const std::set<Address>& sampled, const SubmissionCapture& capture) {
+    for (const auto& [address, image] : images) {
+        if (!sampled.contains(address)) fail("unused_linear_sampled_backing");
+        const auto overlaps = [&](Address base, size_t size) {
+            return size && (address <= base ? base - address < image.size : address - base < size);
+        };
+        for (const auto* buffer : {&capture.commands, &capture.vertex, &capture.fragment})
+            if (overlaps(buffer->address, buffer->words.size() * sizeof(Word)))
+                throw Error{"linear_sampled_backing_alias", 0, address, image.size, "resource"};
+        for (const auto& resource : capture.resources)
+            if (overlaps(resource.address, resource.bytes.size()))
+                throw Error{"linear_sampled_backing_alias", 0, address, image.size, "resource"};
+        for (const auto& [tiled_address, surface] : plan.textures)
+            if (overlaps(tiled_address, surface.size))
+                throw Error{"linear_sampled_backing_alias", 0, address, image.size, "resource"};
+        for (const auto& [other_address, other] : images)
+            if (address != other_address && overlaps(other_address, other.size))
+                throw Error{"linear_sampled_backing_alias", 0, address, image.size, "resource"};
+        for (size_t i = 0; i < plan.fills.dispatches(); ++i) {
+            const auto fill = plan.fills.step(i);
+            if (overlaps(fill.extent.address, fill.extent.size))
+                throw Error{"linear_sampled_backing_alias", fill.offset, address, image.size, "resource"};
+        }
+        plan.writes.require_unchanged(address, image.size, capture.commands.words.size());
+    }
 }
 
 StorageProof load_storage_proof(const char* path, const SubmissionCapture& capture,
@@ -1023,8 +1144,139 @@ std::vector<uint8_t> load_pack_library(const std::filesystem::path& root, NSDict
     return bytes;
 }
 
+struct ReplayLabel {
+    Address address;
+    std::size_t offset;
+    std::size_t bytes;
+    Address value;
+};
+
+std::vector<ReplayLabel> resolve_completion_labels(const OrderedFrameReplay& plan, const SubmissionCapture& capture) {
+    std::vector<ReplayLabel> labels;
+    for (const auto& event : plan.memory_writes) {
+        Address value = event.value;
+        std::size_t count = event.bytes;
+        if (event.kind == SyncOp::standalone_release) {
+            const auto select = event.mask >> 29;
+            if (((event.mask >> 24) & 7) || select > 2)
+                throw Error{"unsupported_completion_release_payload", event.offset, event.address, 0, "packet"};
+            if (!select || !event.address) continue;
+            count = select == 1 ? 4 : 8;
+            value = event.standalone_value;
+        } else {
+            const auto command_bytes = capture.commands.words.size() * sizeof(Word);
+            if (count != 4 || command_bytes < count || event.address < capture.commands.address ||
+                event.address - capture.commands.address > command_bytes - count)
+                throw Error{"completion_label_outside_dcb_scratch", event.offset, event.address, count, "packet"};
+        }
+        if (!count || count > sizeof(value) || !event.address || event.address % count)
+            throw Error{"unsupported_completion_label", event.offset, event.address, count, "packet"};
+        check_resource_range(event.address, count);
+        const auto overlaps = [&](const FillBatch::StepInfo& step) {
+            return fill_overlaps(step.extent, event.address, count);
+        };
+        for (std::size_t i = 0; i < plan.fills.dispatches(); ++i)
+            if (overlaps(plan.fills.step(i)))
+                throw Error{"completion_label_resource_alias", event.offset, event.address, count, "packet"};
+        labels.push_back({event.address, event.offset, count, value});
+    }
+    return labels;
+}
+
+void completion_file(const std::filesystem::path& path, std::span<const uint8_t> bytes) {
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    out.close();
+    if (!out) fail("ordered_completion_export_write_failed");
+}
+
+void export_completion(const char* directory_name, const OrderedFrameReplay& plan,
+                       const SubmissionCapture& capture, std::span<const ReplayLabel> labels,
+                       NSString* capture_hash, NSString* manifest_hash, NSString* receipt_hash,
+                       const std::map<Address, id<MTLTexture>>& textures,
+                       const FillEncoder& encoder) {
+    std::filesystem::path directory{directory_name};
+    std::error_code error;
+    if (!std::filesystem::create_directory(directory, error))
+        fail("ordered_completion_directory_must_be_new");
+    auto resources = [NSMutableArray<NSDictionary*> array];
+    for (std::size_t slot = 0; slot < encoder.destinations().size(); ++slot) {
+        const auto& output = encoder.destinations()[slot];
+        const auto extent = plan.fills.extent(slot);
+        const auto& state = plan.final_writers.at(extent.address);
+        if (output.address != extent.address || output.buffer.length != extent.size)
+            fail("ordered_completion_extent_mismatch");
+        const auto* contents = static_cast<const uint8_t*>(output.buffer.contents);
+        if (!contents) fail("ordered_completion_inaccessible_buffer");
+        std::vector<uint8_t> tiled;
+        std::span<const uint8_t> payload(contents, extent.size);
+        auto entry = [NSMutableDictionary dictionary];
+        entry[@"layout"] = @"raw";
+        const auto it = plan.textures.find(extent.address);
+        if (it != plan.textures.end()) {
+            const auto& surface = it->second;
+            if (surface.size != extent.size) fail("ordered_completion_extent_mismatch");
+            if (state.writer == SurfaceWriter::draw) {
+                std::vector<uint8_t> packed(std::size_t(surface.row_bytes()) * surface.height);
+                [textures.at(extent.address) getBytes:packed.data() bytesPerRow:surface.row_bytes()
+                     fromRegion:MTLRegionMake2D(0,0,surface.width,surface.height) mipmapLevel:0];
+                tiled.assign(payload.begin(), payload.end());
+                write_guest_surface(surface, packed, tiled);
+                payload = tiled;
+            }
+            entry[@"layout"] = @"sw_64kb_r_x";
+            entry[@"width"] = @(surface.width);
+            entry[@"height"] = @(surface.height);
+            entry[@"pixel_bytes"] = @(surface.pixel_bytes());
+            switch (surface.format) {
+            case TiledPixelFormat::rgba8_unorm: entry[@"format"] = @"rgba8_unorm"; break;
+            case TiledPixelFormat::rg16_float: entry[@"format"] = @"rg16_float"; break;
+            case TiledPixelFormat::rgba16_float: entry[@"format"] = @"rgba16_float"; break;
+            }
+        }
+        const auto name = "resource-" + std::to_string(slot) + ".bin";
+        completion_file(directory / name, payload);
+        entry[@"address"] = @(extent.address);
+        entry[@"bytes"] = @(extent.size);
+        entry[@"version"] = @(state.version);
+        entry[@"writer_packet_word_offset"] = @(state.offset);
+        entry[@"writer"] = state.writer == SurfaceWriter::draw ? @"draw" : @"fill";
+        entry[@"file"] = [NSString stringWithUTF8String:name.c_str()];
+        entry[@"sha256"] = digest(payload);
+        [resources addObject:entry];
+    }
+    auto writes = [NSMutableArray<NSDictionary*> array];
+    for (const auto& label : labels) {
+        auto bytes = [NSMutableArray<NSNumber*> arrayWithCapacity:label.bytes];
+        for (std::size_t i = 0; i < label.bytes; ++i)
+            [bytes addObject:@((label.value >> (i * 8)) & 0xff)];
+        [writes addObject:@{@"address":@(label.address), @"packet_word_offset":@(label.offset),
+                           @"bytes":bytes}];
+    }
+    const auto document = @{
+        @"version":@1, @"status":@"gpu_completed", @"origin":@"live",
+        @"capture_sha256":capture_hash, @"manifest_sha256":manifest_hash,
+        @"registration_sha256":receipt_hash,
+        @"queue":@(capture.queue_id), @"sequence":@(capture.sequence), @"submit_pc":@(capture.submit_pc),
+        @"dcb_address":@(capture.commands.address), @"dcb_words":@(capture.commands.words.size()),
+        @"flip":@{@"handle":@(plan.flip.handle), @"slot":@(plan.flip.buffer), @"packet_word_offset":@(plan.flip.offset),
+                  @"attachment_writer_packet_word_offset":@(plan.flip_writer.offset), @"address":@(plan.flip_target.address),
+                  @"width":@(plan.flip_target.width), @"height":@(plan.flip_target.height),
+                  @"row_bytes":@(plan.flip_target.row_bytes())},
+        @"presented":@NO, @"resources":resources, @"labels":writes,
+    };
+    NSError* json_error = nil;
+    NSData* bytes = [NSJSONSerialization dataWithJSONObject:document options:NSJSONWritingSortedKeys error:&json_error];
+    if (!bytes) fail("ordered_completion_manifest_encode_failed");
+    completion_file(directory / "completion.json.tmp", {static_cast<const uint8_t*>(bytes.bytes), bytes.length});
+    std::filesystem::rename(directory / "completion.json.tmp", directory / "completion.json", error);
+    if (error) fail("ordered_completion_manifest_publish_failed");
+}
+
 int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture& capture,
-                         std::span<const OrderedArtifact> artifacts, std::vector<uint8_t>& rgba) {
+                         std::span<const OrderedArtifact> artifacts, std::vector<uint8_t>& rgba,
+                         const char* completion_dir, NSString* capture_hash, NSString* manifest_hash,
+                         NSString* receipt_hash, bool after_suspend, const LinearImages& linear_images) {
     const auto reject = [](const char* reason, size_t offset = 0) {
         return Error{reason, offset, 0, 0, "renderer"};
     };
@@ -1058,13 +1310,22 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         const auto fragment = ordered_fragment_resources(compiled.fragment, draw, snapshots, plan.fills, plan.writes,
                                                          proof ? &*proof : nullptr);
         auto pipeline = prepare_pipeline(device, compiled, draw, plan.reset_state, plan.draws[i].target,
-                                         views, snapshots, artifacts[i].library);
+                                         views, snapshots, artifacts[i].library, after_suspend);
         plan.writes.require_unchanged(views.vertex_descriptor_address(), 32, draw.offset);
         plan.writes.require_unchanged(views.selectors_address(), 8, draw.offset);
         plan.writes.require_unchanged(pipeline.vertices.address, pipeline.vertices.bytes.size(), draw.offset);
         prepared.push_back({std::move(pipeline), vertex, fragment});
     }
 
+    std::vector<ReplayLabel> labels;
+    if (completion_dir) {
+        labels = resolve_completion_labels(plan, capture);
+        for (std::size_t i = 0; i < plan.fills.destinations(); ++i) {
+            const auto extent = plan.fills.extent(i);
+            plan.writes.require_unchanged(extent.address, extent.size, capture.commands.words.size(),
+                                          plan.final_writers.at(extent.address).offset);
+        }
+    }
     std::map<Address, id<MTLTexture>> textures;
     size_t remaining = 128u * 1024 * 1024;
     for (const auto& [address, surface] : plan.textures) {
@@ -1077,6 +1338,19 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
         auto texture = [device newTextureWithDescriptor:desc];
         if (!texture) throw reject("compiled_metal_texture_allocation");
+        textures.emplace(address, texture);
+    }
+    for (const auto& [address, image] : linear_images) {
+        if (image.size > remaining) throw reject("ordered_texture_budget");
+        remaining -= image.size;
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                         width:image.width height:image.height mipmapped:NO];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        auto texture = [device newTextureWithDescriptor:desc];
+        if (!texture) throw reject("compiled_metal_texture_allocation");
+        [texture replaceRegion:MTLRegionMake2D(0, 0, image.width, image.height) mipmapLevel:0
+                     withBytes:image.bytes.data() bytesPerRow:image.row_bytes];
         textures.emplace(address, texture);
     }
     auto zero_texture = metal::compiled_null_texture(device);
@@ -1123,7 +1397,8 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         auto samples = [NSMutableArray<id<MTLTexture>> arrayWithCapacity:image.count];
         for (size_t slot = 0; slot < image.count; ++slot) {
             const auto& sample = draw.sampled[slot];
-            [samples addObject:sample ? textures.at(sample->address) : zero_texture];
+            const auto address = sample ? sample->address : artifacts[i].linear[slot];
+            [samples addObject:address ? textures.at(address) : zero_texture];
         }
         encode_draw(device, commands, draw.packet, ready.graphics, ready.vertex, ready.fragment,
                     textures.at(draw.target.address), samples, artifacts[i].sampler);
@@ -1139,21 +1414,27 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     rgba.resize(size_t(output.width) * output.height * 4);
     [textures.at(output.address) getBytes:rgba.data() bytesPerRow:output.width * 4
           fromRegion:MTLRegionMake2D(0,0,output.width,output.height) mipmapLevel:0];
+    if (completion_dir)
+        export_completion(completion_dir, plan, capture, labels, capture_hash, manifest_hash,
+                          receipt_hash, textures, encoder);
     return 0;
 }
 }
 
 int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8_t> bytes,
                          const char* manifest_path, const char* registration_path, bool plan_only, size_t diagnostic_prefix,
-                         const char* metal_pack_path, const char* storage_proof_path, bool validate_storage_only) {
+                         const char* metal_pack_path, const char* storage_proof_path, bool validate_storage_only,
+                         const char* completion_dir) {
     @autoreleasepool {
         const auto root = std::filesystem::path(manifest_path).parent_path();
         const auto manifest_bytes = read(manifest_path);
         const auto manifest = json_bytes(manifest_bytes);
         const auto manifest_hash = digest(manifest_bytes);
         if (word(manifest[@"version"]) != 1) fail("unsupported_ordered_frame_manifest");
-        if (![digest(bytes) isEqual:manifest[@"capture_sha256"]]) fail("ordered_frame_capture_mismatch");
-        const auto document = json_file(registration_path);
+        NSString* capture_hash = digest(bytes);
+        if (![capture_hash isEqual:manifest[@"capture_sha256"]]) fail("ordered_frame_capture_mismatch");
+        const auto receipt_bytes = read(registration_path);
+        const auto document = json_bytes(receipt_bytes);
         id embedded_receipt = document[@"submission_registration"];
         const auto registered = embedded_receipt ? object(embedded_receipt) : document;
         const bool has_receipt = embedded_receipt || registered[@"status"];
@@ -1170,6 +1451,18 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
         std::optional<RegistrationReceipt> receipt;
         if (has_receipt) receipt = read_registration_receipt(registered, capture, registration);
         const bool profile_control = [@"generated_profiles" isEqual:manifest[@"renderer"]];
+        LinearImages linear_images;
+        std::set<Address> used_linear_images;
+        if (registered[@"sampled_backings"]) {
+            if (!has_receipt || capture.origin != Origin::live || profile_control || diagnostic_prefix ||
+                ![capture_hash isEqual:registered[@"capture_sha256"]])
+                fail("linear_sampled_backing_requires_full_live_receipt");
+            linear_images = read_linear_images(registered[@"sampled_backings"],
+                                               std::filesystem::path(registration_path).parent_path());
+        }
+        if (completion_dir && (capture.origin != Origin::live || profile_control || !has_receipt ||
+                               plan_only || diagnostic_prefix || validate_storage_only))
+            fail("ordered_completion_requires_full_live_replay");
         if (profile_control && diagnostic_prefix) fail("ordered_prefix_requires_compiled_artifacts");
         if (profile_control && capture.origin != Origin::generated) fail("ordered_profile_control_requires_generated_capture");
         if (!profile_control && manifest[@"renderer"] && ![@"compiled" isEqual:manifest[@"renderer"]])
@@ -1276,7 +1569,9 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                 // Only a proof for this row's sole storage diagnostic may clear its block.
                 if (blocked && !artifact.storage_proof)
                     throw Error{"ordered_draw_inputs_blocked", draw.offset, 0, 0, "packet"};
-                const auto sampled = compiled_samples(pair.fragment, draw, snapshots, &writes);
+                const auto sampled = compiled_samples(pair.fragment, draw, snapshots, &writes, &linear_images);
+                for (const auto address : sampled.linear)
+                    if (address) used_linear_images.insert(address);
                 if (metal_pack) {
                     artifact.library = load_pack_library(pack_root, metal_pack, object(packed_draws[index]),
                                                          entry, root, pair, proof);
@@ -1290,10 +1585,15 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                 if (artifact.library.size() > artifact_budget) fail("ordered_frame_artifact_budget");
                 artifact_budget -= artifact.library.size();
                 artifact.sampler = sampled.sampler;
+                artifact.linear = sampled.linear;
                 artifacts.push_back(std::move(artifact));
                 return sampled.images;
             }, diagnostic_prefix);
         if (plan.complete && !profile_control && plan.draws.size() != entries.count) fail("extra_ordered_draw_artifact");
+        const bool after_suspend = plan.reset_state == no_frame_reset_packet && receipt && receipt->after_suspend;
+        if (plan.reset_state == no_frame_reset_packet && (!after_suspend || profile_control))
+            fail("ordered_frame_missing_reset_provenance");
+        validate_linear_images(plan, linear_images, used_linear_images, capture);
         if (receipt && plan.flip.offset != receipt->flip_offset)
             throw Error{"ordered_registration_receipt_flip_mismatch", plan.flip.offset, 0, 0, "packet"};
         if (receipt && plan.complete && plan.flip_writer.offset != receipt->attachment_offset)
@@ -1325,7 +1625,8 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
             BatchRenderer renderer;
             rc = batch.run_target(renderer, plan.flip_target.address, rgba);
         } else {
-            rc = run_ordered_compiled(plan, capture, artifacts, rgba);
+            rc = run_ordered_compiled(plan, capture, artifacts, rgba, completion_dir,
+                                      capture_hash, manifest_hash, digest(receipt_bytes), after_suspend, linear_images);
         }
         if (rc) {
             std::cerr << "reason=" << (rc == 77 ? "metal_unavailable" : "ordered_execution_failed") << " stage=renderer\n";

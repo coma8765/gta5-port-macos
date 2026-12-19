@@ -9,5 +9,5 @@ int replay_compiled_draw(const CompiledDraw&, const SubmissionCapture&, const ch
 int replay_ordered_frame(const SubmissionCapture&, std::span<const uint8_t> bytes, const char* manifest_path,
                          const char* registration_path, bool plan_only, size_t diagnostic_prefix = 0,
                          const char* metal_pack_path = nullptr, const char* storage_proof_path = nullptr,
-                         bool validate_storage_only = false);
+                         bool validate_storage_only = false, const char* completion_dir = nullptr);
 }

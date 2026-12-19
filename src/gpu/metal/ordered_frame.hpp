@@ -37,6 +37,8 @@ struct OrderedFrameReplay {
     TiledSurface flip_target;
     SurfaceState flip_writer;
     std::map<Address, TiledSurface> textures;
+    std::map<Address, SurfaceState> final_writers;
+    std::vector<SyncEvent> memory_writes;
     std::vector<OrderedReplayDraw> draws;
     std::vector<OrderedReplayFills> groups;
     ReplayWrites writes;

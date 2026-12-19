@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/bounded.hpp"
 #include "runtime/native_startup.hpp"
 #include "services/direct_memory.hpp"
 #include "services/heap.hpp"
@@ -36,8 +37,7 @@ public:
             const auto descriptor = word(r.rsp + 8);
             // A descriptor may be stack-backed. If its word touches the session
             // heap, the entire word must belong to a single live allocation.
-            if (descriptor && *descriptor >= services::Heap::base - 7 &&
-                *descriptor < services::Heap::base + services::Heap::capacity &&
+            if (descriptor && heap.overlaps_arena(*descriptor, 8) &&
                 !heap.contains(*descriptor, 8)) return {};
             if (!descriptor || !*descriptor || descriptor != word(r.rsp + 32) ||
                 word(r.rsp + 40) != r.rsp + parent || word(r.rsp + 48) != site.parent_return) return {};
@@ -50,8 +50,7 @@ public:
                 // This caller uploads the entire view. Both saved pointers
                 // and the live slot must identify the profiled image record.
                 if (*descriptor != site.image_descriptor || *descriptor > UINT64_MAX - 15 ||
-                    (*descriptor >= services::Heap::base - 15 &&
-                     *descriptor < services::Heap::base + services::Heap::capacity)) return {};
+                    heap.overlaps_arena(*descriptor, 16)) return {};
                 const auto metadata = word(*descriptor + 8);
                 if (!metadata || uint64_t(uint32_t(*metadata)) * 16 != r.rdx) return {};
             }
@@ -198,6 +197,15 @@ public:
     uint64_t extent() const { return size; }
     uint64_t mapped_buffer() const {
         return step == Step::view_owner && pinned->buffer_only() ? destination : 0;
+    }
+
+    // Publish only after the regular row comparison and real free return.
+    std::optional<LinearTextureUpload> completed_linear_upload() const {
+        if (!pinned->capture_linear_upload) return {};
+        if (step != Step::release || !width || width != pitch || row != size / pitch ||
+            size % pitch || bytes != size)
+            throw std::runtime_error("invalid_linear_texture_upload");
+        return LinearTextureUpload{{destination, size}, pitch};
     }
 
     bool awaiting_view() const { return step == Step::view_owner; }

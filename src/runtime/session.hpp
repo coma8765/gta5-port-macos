@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/post_join.hpp"
+#include "runtime/bounded.hpp"
 #include "gpu/capture.hpp"
 #include "gpu/submission.hpp"
 #include "ps5/cpu.hpp"
@@ -42,6 +43,7 @@ struct DynamicCaptureStatus {
     bool verified{}; // Command/resource provenance for legacy enrichment and frame metadata.
     const char* authority_reason{};
     const char* geometry_reason{};
+    const char* first_draw_scalar_reason{};
     const char* fragment_phase_prefix_reason{};
     const char* frame_descriptor_reason{};
     std::optional<std::size_t> frame_descriptor_ranges;
@@ -55,7 +57,8 @@ using PresentFrame = std::function<int(unsigned)>;
 struct PreparedStartup;
 struct DrawInputRecording;
 DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine&, const services::DirectMemory&,
-        const services::Shader&, gpu::SubmissionCapture&, const DynamicAgcState&, DrawInputRecording*);
+        const services::Shader&, gpu::SubmissionCapture&, const DynamicAgcState&, DrawInputRecording*,
+        bool after_suspend = false, std::optional<LinearTextureUpload> linear_upload = {});
 struct AtexitSite;
 
 // Borrowed only while the guest is paused at the submission boundary.
@@ -98,6 +101,10 @@ class Session {
     services::Files files;
     gpu::FrameQueue draw_queue;
     gpu::Word submission_count{};
+    unsigned returned_dcbs{}, suspended_dcbs{}, frame_dispatches{}, frame_budget_renewals{};
+    std::optional<std::array<uint32_t, 2>> last_continuing_save_mount;
+    std::chrono::milliseconds frame_timeout{};
+    uint64_t submitted_counter{}, next_frame_counter_delta{}, submission_backend_us{};
     std::optional<gpu::Capture> recording;
     std::optional<gpu::SubmissionCapture> latest_submission;
     struct InitEnvSite { uint64_t pc, slot, return_pc; };
@@ -115,6 +122,9 @@ class Session {
     services::Agc agc;
     DynamicAgcState dynamic_agc_state;
     bool dynamic_agc{};
+    bool headless_audio{};
+    unsigned headless_audio_calls{};
+    unsigned pad_feedback_calls{};
     const char* rejected_pixel_writer{};
     const char* rejected_event_caller{};
     std::optional<SamplerHandoffChecks> sampler_handoff;
@@ -156,6 +166,7 @@ class Session {
     // Only a DCB that returned from the checked queue reset is eligible.
     uint64_t command_buffer{}, command_base{};
     AgcVertices vertex_capture;
+    std::optional<LinearTextureUpload> linear_upload;
     PublishedDraws published_draws;
     services::Counter counter;
     services::SystemStatus system_status;
@@ -192,6 +203,24 @@ public:
     void register_read(Trap);
     void register_init_env(const PreparedStartup&);
     Event run_entry(std::span<const Trap>, const PreparedStartup&, std::stop_token);
+    // This hook is owned by launch() and invoked only at a checked live
+    // SubmitDcb trap. It retains the Engine and Session for the real RET.
+    std::function<bool(const Event&, gpu::Word)> on_dcb;
+    void set_frame_budget(unsigned dispatches, std::chrono::milliseconds timeout) {
+        if (elapsed || !dispatches || timeout <= std::chrono::milliseconds::zero())
+            throw std::invalid_argument("invalid_live_frame_budget");
+        frame_dispatches = dispatches;
+        frame_timeout = timeout;
+    }
+    void enable_headless_audio() { headless_audio = true; }
+    unsigned headless_audio_returns() const { return headless_audio_calls; }
+    unsigned pad_feedback_returns() const { return pad_feedback_calls; }
+    unsigned submissions_returned() const { return returned_dcbs; }
+    unsigned submission_budget_renewals() const { return frame_budget_renewals; }
+    auto continuing_save_mount_result() const { return last_continuing_save_mount; }
+    unsigned prior_suspend() const { return suspended_dcbs; }
+    uint64_t frame_counter_delta() const { return next_frame_counter_delta; }
+    uint64_t gpu_backend_us() const { return submission_backend_us; }
     std::optional<uint64_t> allocation() const { return last_allocation; }
     std::optional<uint64_t> ngs2_handle() const { return returned_system; }
     std::optional<uint64_t> sampler_handle() const { return racks[0].returned; }
@@ -263,10 +292,12 @@ public:
     void retire(unsigned thread);
     unsigned switches() const { return changes; }
     unsigned ticks() const { return elapsed; }
-    void enable_upload_slices(unsigned dispatches, std::chrono::milliseconds timeout, bool preserve_join_time) {
+    void enable_upload_slices(unsigned dispatches, std::chrono::milliseconds timeout,
+                              bool preserve_join_time, bool live_progression) {
         if (elapsed) throw std::logic_error("session_already_running");
         slices = {dispatches, timeout};
         slices.preserve_join_time = preserve_join_time;
+        slices.live_progression = live_progression;
     }
     PostJoinTiming post_join_timing() const { return post_join; }
     unsigned execution_slices() const { return slices.count; }

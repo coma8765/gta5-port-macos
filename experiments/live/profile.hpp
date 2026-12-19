@@ -61,6 +61,7 @@ inline constexpr uint64_t service_base = traps + 32;
 inline constexpr uint64_t intent_trap = service_base + 2 * constructor_nids.size();
 inline constexpr uint64_t video_trap = intent_trap + 2;
 inline constexpr uint64_t user_trap = video_trap + 2;
+inline constexpr uint64_t pad_reset_light_bar_trap = user_trap + 228;
 
 // Only for the existing 0x209, module 257/library 1 dependencies below.
 // Unlisted functions stay on the deferred diagnostic path.
@@ -278,7 +279,7 @@ constexpr bool valid_registry(std::span<const Adapter> entries) {
     return true;
 }
 static_assert(valid_registry(adapters));
-inline loader::LinkOptions profile(Through through = Through::first_call, bool dynamic_agc = false) {
+inline loader::LinkOptions profile(Through through = Through::first_call, bool dynamic_agc = false, bool progression = false) {
     using namespace loader;
     LinkOptions options;
     auto add = [&](std::string name, std::string module, std::string library,
@@ -287,6 +288,10 @@ inline loader::LinkOptions profile(Through through = Through::first_call, bool d
             if (through >= entry.since && entry.module == name &&
                 (entry.nid != wait_safe_nid || dynamic_agc))
                 exports.push_back({std::string(entry.nid), SymbolKind::function, entry.trap});
+        if (progression && through == Through::launch && name == "libSceAgc")
+            exports.push_back({agc_suspend_point_nid, SymbolKind::function, user_trap + 226});
+        if (progression && through == Through::launch && name == "libScePad")
+            exports.push_back({services::pad_reset_light_bar_nid, SymbolKind::function, pad_reset_light_bar_trap});
         options.native_dependencies.push_back({name + ".prx", module, library,
             0x101, 1, 0x209, NativeStartup::stateless, std::move(exports)});
     };

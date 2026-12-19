@@ -21,9 +21,10 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
         throw Error{"ordered_flip_pitch_unsupported", flip.offset, 0, 0, "packet"};
 
     SurfaceHistory history;
-    std::map<Address, SurfaceState> writers;
     size_t next_fill = 0;
-    bool acquired = false, released = true;
+    bool acquired = false;
+    std::optional<TiledSurface> preceding_attachment;
+    size_t first_unreleased_draw = 0;
     const auto texture = [&](TiledSurface surface, size_t offset) {
         const auto [it, inserted] = textures.emplace(surface.address, surface);
         if (!inserted && surface != it->second)
@@ -31,10 +32,15 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
     };
     for (const auto& event : frame.events) {
         if (const auto* sync = std::get_if<SyncEvent>(&event)) {
+            preceding_attachment.reset();
             writes.observe(*sync);
+            if (sync->kind == SyncOp::write_data || sync->kind == SyncOp::release_mem ||
+                sync->kind == SyncOp::standalone_release)
+                memory_writes.push_back(*sync);
             if (sync->kind == SyncOp::acquire_global) {
                 history.acquire(*sync);
-                acquired = released = true;
+                acquired = true;
+                first_unreleased_draw = draws.size();
             }
             continue;
         }
@@ -42,15 +48,16 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
         writes.require_immutable_inputs(capture.commands.address,
                                         capture.commands.words.size() * sizeof(Word), memory, packet.offset);
         if (packet.kind == CommandKind::dispatch) {
+            preceding_attachment.reset();
             if (next_fill >= fills.dispatches()) throw Error{"ordered_fill_mismatch", packet.offset};
             const auto step = fills.step(next_fill);
             if (step.offset != packet.offset || step.prior_draws != draws.size())
                 throw Error{"ordered_fill_mismatch", packet.offset};
-            if (!released) {
-                const auto& previous = draws.back();
-                const auto overlaps = [&](const TiledSurface& surface) {
-                    return fill_overlaps(step.extent, surface.address, surface.size);
-                };
+            const auto overlaps = [&](const TiledSurface& surface) {
+                return fill_overlaps(step.extent, surface.address, surface.size);
+            };
+            for (size_t i = first_unreleased_draw; i < draws.size(); ++i) {
+                const auto& previous = draws[i];
                 if (overlaps(previous.target) || std::ranges::any_of(previous.sampled, [&](const auto& sample) {
                         return sample && overlaps(*sample);
                     }))
@@ -61,10 +68,17 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
             auto& group = groups.back();
             ++group.count;
             group.last_step[step.extent.address] = next_fill++;
-            writers[step.extent.address] = history.clear(step.extent, step.expected, packet.offset);
+            final_writers[step.extent.address] = history.clear(step.extent, step.expected, packet.offset);
         } else {
-            if (!acquired) throw Error{"missing_batch_acquire", packet.offset, 0, 0, "packet"};
+            if (!acquired && !preceding_attachment)
+                throw Error{"missing_batch_acquire", packet.offset, 0, 0, "packet"};
             const auto target = tiled_target(packet, TiledFormatPolicy::compiled);
+            // Consecutive graphics draws can load the same color attachment.
+            // Metal orders the store and load in one tracked command buffer.
+            // Sampled surfaces still require their own acquired writers.
+            const bool continue_attachment = preceding_attachment == target;
+            if (!acquired && !continue_attachment)
+                throw Error{"missing_batch_acquire", packet.offset, 0, 0, "packet"};
             const auto sampled = [&] {
                 try {
                     return sampled_at(packet, draws.size(), fills, writes);
@@ -77,7 +91,7 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
                     throw;
                 }
             }();
-            const auto versions = history.draw_slots(sampled, target, packet.offset);
+            const auto versions = history.draw_slots(sampled, target, packet.offset, continue_attachment);
             writes.require_unchanged(target.address, target.size, packet.offset, versions.before.offset);
             for (size_t i = 0; i < sampled.size(); ++i)
                 if (sampled[i])
@@ -85,10 +99,10 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
                                              packet.offset, versions.sampled[i]->offset);
             texture(target, packet.offset);
             for (const auto& sample : sampled) if (sample) texture(*sample, packet.offset);
-            writers[target.address] = versions.after;
+            final_writers[target.address] = versions.after;
             draws.push_back({packet, target, sampled, versions});
             if (diagnostic_prefix && draws.size() == diagnostic_prefix) return;
-            released = false;
+            preceding_attachment = target;
         }
         acquired = false;
     }
@@ -96,8 +110,8 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
     if (next_fill != fills.dispatches()) throw Error{"ordered_fill_mismatch", capture.commands.words.size()};
     if (draws.empty()) throw Error{"missing_draw", capture.commands.words.size()};
     const auto found = textures.find(flip_target.address);
-    const auto writer = writers.find(flip_target.address);
-    if (found == textures.end() || found->second != flip_target || writer == writers.end() ||
+    const auto writer = final_writers.find(flip_target.address);
+    if (found == textures.end() || found->second != flip_target || writer == final_writers.end() ||
         writer->second.writer != SurfaceWriter::draw)
         throw Error{"ordered_flip_target_not_rendered", flip.offset, 0, 0, "packet"};
     flip_writer = writer->second;

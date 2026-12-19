@@ -142,11 +142,13 @@ static int compiled_replay(const SubmissionCapture& capture, std::span<const uin
 int main(int argc, char** argv) try {
     const char* metal_pack_path = nullptr;
     const char* storage_proof_path = nullptr;
+    const char* completion_dir = nullptr;
     while (argc >= 3) {
         const std::string_view option = argv[argc - 2];
         const char** path = nullptr;
         if (option == "--metal-pack") path = &metal_pack_path;
         if (option == "--storage-proof") path = &storage_proof_path;
+        if (option == "--completion-dir") path = &completion_dir;
         if (!path) break;
         if (*path) throw Error{"duplicate_ordered_artifact_option", 0, 0, 0, "arguments"};
         *path = argv[argc - 1];
@@ -169,7 +171,7 @@ int main(int argc, char** argv) try {
                     throw Error{"invalid_ordered_prefix_count", 0, 0, 0, "arguments"};
             }
             return replay_ordered_frame(capture, bytes, argv[4], argv[6], ordered_plan, prefix, metal_pack_path,
-                                        storage_proof_path, storage_only);
+                                        storage_proof_path, storage_only, completion_dir);
         } catch (const Error& e) {
             std::cerr << "reason=" << e.reason;
             identity(capture);
@@ -182,7 +184,7 @@ int main(int argc, char** argv) try {
             return 1;
         }
     }
-    if (metal_pack_path || storage_proof_path) throw Error{"invalid_ordered_metal_pack_arguments", 0, 0, 0, "arguments"};
+    if (metal_pack_path || storage_proof_path || completion_dir) throw Error{"invalid_ordered_metal_pack_arguments", 0, 0, 0, "arguments"};
     const bool pixels = argc == 12 && std::string_view(argv[9]) == "--metal-readback";
     if ((argc == 9 || (argc == 12 && (pixels || std::string_view(argv[9]) == "--metal-pipeline"))) && std::string_view(argv[1]) == "--submission" &&
         std::string_view(argv[3]) == "--first-draw" && std::string_view(argv[4]) == "--compiled-draw") {

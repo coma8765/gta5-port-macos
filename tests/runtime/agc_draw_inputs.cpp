@@ -697,8 +697,88 @@ static void color_inputs(Paused& paused) {
     save_only(paused,missing,"stale_draw_input");
 }
 
+// Both calls use the same INT3/RET stub and DCB address in one Unicorn
+// context. A valid second snapshot gets its own sequence. A rejected
+// second descriptor must not expose the first capture to file selection.
+static void second_submit_snapshot(bool valid_second) {
+    using namespace std::chrono_literals;
+    constexpr Address text = 0x10000, stack = 0x20000, commands = 0x30000;
+    constexpr Address trap = text + 0x20, first_return = text + 5;
+    auto engine = cpu::unicorn();
+    engine->map(text,4096,5);
+    engine->map(stack,4096,6);
+    engine->map(commands,4096,6);
+    engine->write(text,std::array<uint8_t,10>{0xe8,0x1b,0,0,0,0xe8,0x16,0,0,0});
+    engine->write(trap,std::array<uint8_t,2>{0xcc,0xc3});
+    engine->write(commands,std::bit_cast<std::array<uint8_t,8>>(std::array<Word,2>{0xc000ff00,1}));
+    const auto initial_sp = stack + 4096;
+    const auto thread = engine->create({.rip = text, .rsp = initial_sp});
+    runtime::Session session(*engine,std::array{thread},4,32,std::chrono::steady_clock::now()+5s);
+    const auto allowed = std::array{runtime::Trap{trap,trap+1}};
+    auto event = session.dispatch(allowed);
+    check(event.exit.reason == cpu::Reason::service && event.exit.trap_pc == trap,
+          "first generated submit missing");
+    runtime::Result result;
+    result.snapshot_attempt(engine->memory(),Origin::generated,trap,1,{1,{commands,8},{},{},{}});
+    result.draw_inputs.emplace().enriched = *result.submission;
+    result.dynamic_frame.emplace();
+    result.submission_registration.emplace();
+    result.graphics_error.emplace("previous_error",0);
+    const auto first_file = encode_submission(*result.submission_for_file());
+    engine->set_rax(thread,0);
+    event = session.dispatch({},first_return);
+    check(event.exit.reason == cpu::Reason::stopped && event.exit.state.rip == first_return &&
+          event.exit.state.rsp == initial_sp && event.exit.state.rax == 0,
+          "first generated RET did not complete");
+    event = session.dispatch(allowed);
+    check(event.exit.reason == cpu::Reason::service && event.exit.trap_pc == trap,
+          "second generated submit missing");
+    if (valid_second) {
+        result.snapshot_attempt(engine->memory(), Origin::generated, trap, 2, {1,{commands,8},{},{},{}});
+        const auto second_file = encode_submission(*result.submission_for_file());
+        auto previous = decode_submission(first_file);
+        ++previous.sequence;
+        check(previous == decode_submission(second_file) && first_file != second_file &&
+              !result.submission_registration && !result.dynamic_frame &&
+              !result.graphics_error && !result.draw_inputs,
+              "reused command buffer did not receive fresh snapshot identity");
+        return;
+    }
+    try {
+        result.snapshot_attempt(engine->memory(),Origin::generated,trap,2,
+                                {1,{commands,4100},{},{},{}});
+        throw std::runtime_error("unmapped second command range accepted");
+    } catch (const Error& error) {
+        check(std::string_view(error.reason) == "command_range" && error.draw_index == 1,
+              "failure did not identify the second attempt");
+    }
+    check(!result.submission_for_file() && !result.submission_registration && !result.dynamic_frame &&
+          !result.graphics_error && !result.draw_inputs &&
+          decode_submission(first_file).sequence == 1, "second attempt could publish the first frame");
+}
+
 int main() try {
+    second_submit_snapshot(true);
+    second_submit_snapshot(false);
     surface_append_consumption();
+    {
+        const auto ordinary = fixture(false);
+        std::vector<Snapshot> snapshots;
+        for (const auto& resource : ordinary.resources) snapshots.push_back({resource.address, resource.bytes});
+        auto commands = ordinary.commands.words;
+        const auto reset = CommandReducer{}.reduce_frame({commands, snapshots}, dcb, FramePolicy::generic);
+        check(reset.reset_state == commands.at(1) && reset.flip.offset == 2, "explicit reset fixture changed");
+        commands.erase(commands.begin(), commands.begin() + 2);
+        const auto followup = CommandReducer{}.reduce_frame({commands, snapshots}, dcb + 8, FramePolicy::generic);
+        check(followup.reset_state == no_frame_reset_packet && followup.flip.offset == 0 &&
+              followup.events.size() == reset.events.size(), "bare flip lost packet offsets");
+        try {
+            CommandReducer{}.reduce_frame({commands, snapshots}, dcb + 8);
+            throw std::runtime_error("strict reducer accepted a missing reset packet");
+        } catch (const Error& e) {
+            check(std::string_view(e.reason) == "unsupported_frame_reset", "wrong strict reset diagnostic");
+        }
+    }
     boundary(Origin::live,false,true);
     boundary(Origin::live,true,true);
     boundary(Origin::generated,true,true);

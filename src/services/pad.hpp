@@ -15,6 +15,7 @@ inline constexpr auto pad_open_nid = "xk0AcarP3V4";
 inline constexpr auto pad_controller_information_nid = "gjP9-KQzoUk";
 inline constexpr auto pad_read_nid = "q1cHNfGycLI";
 inline constexpr auto pad_set_light_bar_nid = "RR4novUEENY";
+inline constexpr auto pad_reset_light_bar_nid = "DscD1i9HX1w";
 inline constexpr auto pad_set_vibration_nid = "yFVnOdGxvZY";
 
 inline bool pad_init_binding(const loader::Binding& binding, uint64_t trap) {
@@ -40,6 +41,12 @@ inline bool pad_read_binding(const loader::Binding& binding, uint64_t trap) {
 inline bool pad_set_light_bar_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX &&
            runtime_function_binding(binding, trap, "libScePad.prx", pad_set_light_bar_nid);
+}
+
+// shadPS4 547a7f54, pad.cpp, and AnyPS5 libScePad/Export.cpp.
+inline bool pad_reset_light_bar_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libScePad.prx", pad_reset_light_bar_nid);
 }
 
 inline bool pad_set_vibration_binding(const loader::Binding& binding, uint64_t trap) {
@@ -147,6 +154,12 @@ public:
     uint32_t set_light_bar(cpu::GuestMemory& memory, uint64_t handle, uint64_t address) {
         require_controller(handle);
         outputs_.rgb = parameter<3>(memory, address);
+        return 0;
+    }
+
+    uint32_t reset_light_bar(uint64_t handle) {
+        require_controller(handle);
+        outputs_.rgb = {};
         return 0;
     }
 

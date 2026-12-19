@@ -73,8 +73,8 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
                             TIMEOUT 10 SKIP_RETURN_CODE 77)
     endif()
 
-    add_executable(ps5_live experiments/live/main.cpp)
-    target_link_libraries(ps5_live PRIVATE live_session)
+    add_executable(ps5_live experiments/live/main.cpp experiments/live/progression.mm)
+    target_link_libraries(ps5_live PRIVATE live_session "-framework Foundation")
     # A partial rebuild of the runner must also relink the worker and controls.
     set(controls ps5_serialized cpu_test startup_test indirect_test session_test
         ps5run bounded_test traps_test loader_plan_test native_startup_test

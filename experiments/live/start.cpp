@@ -205,7 +205,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool voice = through >= Through::voice;
     const bool control = through >= Through::control;
     const bool voices = through >= Through::voices;
-    const unsigned extra = pad + initial + opened + info + copy + module + query + create +
+    const bool progression = through == Through::launch && bool(prep.limits.continue_submission);
+    const unsigned extra = progression + pad + initial + opened + info + copy + module + query + create +
                            sampler + sampler_create + rack_info + voice + control + run +
                            std::ranges::count_if(adapters, [&](const Adapter& a) {
                                return a.since > Through::voice_run && a.since <= through && a.since != Through::reader_free &&
@@ -217,7 +218,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool enter_main = intent || mode == LiveMode::prepare_main || mode == LiveMode::guest_main;
     const bool initialize = through >= Through::constructors;
     const bool registration = through >= Through::callbacks;
-    auto plan = plan_typed(result.module, reader, profile(through, prep.limits.dynamic_agc));
+    auto plan = plan_typed(result.module, reader, profile(through, prep.limits.dynamic_agc, progression));
+    const auto pad_resets = std::ranges::count_if(plan.bindings, [](const auto& binding) {
+        return services::pad_reset_light_bar_binding(binding, pad_reset_light_bar_trap);
+    });
     result.stage = "static_check";
     prep.check();
     auto blockers = startup_blockers(plan);
@@ -252,6 +256,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     verify_eager_backing(plan, startup, allocate, through >= Through::reader_free);
     if (through >= Through::agc_defaults) services::Defaults::map(*engine);
     if (allocate) engine->map(services::Heap::base, services::Heap::capacity, 6);
+    if (through == Through::launch && prep.limits.dynamic_agc) {
+        static_assert(services::Heap::secondary_base >=
+                      services::DirectMemory::base + services::DirectMemory::capacity);
+        static_assert(services::Heap::secondary_base + services::Heap::secondary_capacity <= 0x60000000);
+        engine->map(services::Heap::secondary_base, services::Heap::secondary_capacity, 6);
+        startup.secondary_heap_mapped = true;
+    }
     for (const auto& [pc, binding] : startup.targets) {
         uint8_t opcode{};
         engine->read(pc, {&opcode, 1});
@@ -263,6 +274,23 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                     wait_safe_binding(*it->second, user_trap + 224),
                 "unexpected_wait_safe_import");
         engine->write(user_trap + 225, std::array<uint8_t, 1>{0xc3});
+    }
+    if (progression) {
+        const auto pc = user_trap + 226;
+        const auto it = startup.targets.find(pc);
+        const auto bias = plan.modules.front().bias;
+        require(it != startup.targets.end() && !startup.targets.contains(pc + 1) &&
+                    it->second->target == bias + 0x2252c08 && agc_suspend_point_binding(*it->second, pc),
+                "unexpected_agc_suspend_import");
+        engine->write(pc + 1, std::array<uint8_t, 1>{0xc3});
+        startup.agc_suspend_point = {pc, bias + 0x1d285, bias + 0x228e0};
+        if (pad_resets) {
+            const auto reset = startup.targets.find(pad_reset_light_bar_trap);
+            require(reset != startup.targets.end() && !startup.targets.contains(pad_reset_light_bar_trap + 1) &&
+                        services::pad_reset_light_bar_binding(*reset->second, pad_reset_light_bar_trap),
+                    "unexpected_pad_reset_import");
+            engine->write(pad_reset_light_bar_trap + 1, std::array<uint8_t, 1>{0xc3});
+        }
     }
     for (const auto& b : plan.bindings) {
         prep.check();
@@ -282,7 +310,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             ++report.eager;
         }
     }
-    const unsigned expected_deferred = 403 - registration - 4 * initialize - intent - video - user - extra;
+    const unsigned expected_deferred = 403 - registration - 4 * initialize - intent - video - user - extra - pad_resets;
     require(report.relative == 2812 && report.eager == 5 && report.lazy == 406 &&
             report.deferred == expected_deferred &&
             startup.targets.at(first)->target == prefix.slot,
@@ -483,8 +511,27 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     standalone_sites(image.bias, inner_frame),
                                     standalone_sites(image.bias, inner_frame - 16),
                                     direct_sites(image.bias, inner_frame)};
+                                if (startup.secondary_heap_mapped) {
+                                    // The main atlas loader invokes the same RGBA upload
+                                    // one 48-byte guest frame below the first texture.
+                                    auto atlas = texture_sites(image.bias, inner_frame - 48);
+                                    atlas.capture_linear_upload = true;
+                                    startup.main_call->alternate_textures.push_back(atlas);
+                                }
                                 auto& launch = startup.main_call->launch_calls;
                                 append_save_lookup(launch, image.bias, inner_frame + 96);
+                                if (progression) {
+                                    const auto save = image.bias + 0x2d77670;
+                                    startup.main_call->continuing_save_mount = PlatformCall{
+                                        Service::save_mount, user_trap + 48, image.bias + 0x1dedd,
+                                        inner_frame - 0x9138, save + 120, save + 40};
+                                    const auto path = inner_frame - 0x8f40;
+                                    startup.main_call->continuing_save_lookup = std::array{
+                                        PlatformCall{Service::format, user_trap + 50, image.bias + 0x1dc88,
+                                            inner_frame - 0x8ff8, path, image.bias + 0x21f12d7, 64, save + 120},
+                                        PlatformCall{Service::save_stat, user_trap + 52, image.bias + 0x1e2a0,
+                                            inner_frame - 0x8fd8, inner_frame - 0x8fb8, path}};
+                                }
                                 launch.push_back({Service::language, activate(Through::launch, 0x22529b0, "fZo48un7LK4#J#K"),
                                                   image.bias + 0x1e5f4, inner_frame + 24, inner_frame + 52});
                                 launch.push_back({Service::copy, user_trap + 10, image.bias + 0x16121c, inner_frame + 104,
@@ -511,6 +558,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                                   image.bias + 0x18fb8, main_sp - 8, 0});
                                 const auto clock_trap = activate(Through::launch, 0x22528b0, "fgxnMeTNUtY#C#D");
                                 launch.push_back({Service::counter_read, clock_trap, image.bias + 0x18fbd, main_sp - 8, 0});
+                                if (progression)
+                                    startup.main_call->pad_history_copy = PlatformCall{
+                                        Service::copy, user_trap + 10, image.bias + 0x19d79, main_sp - 56,
+                                        image.bias + 0x2d742a0, image.bias + 0x2d74228, 120};
                                 startup.main_call->frame_calls = {
                                     {Service::counter_read, clock_trap, image.bias + 0x18fde, main_sp - 8, 0},
                                     {Service::pad_read, activate(Through::launch, 0x22528f8, "q1cHNfGycLI#M#N"),
@@ -1522,8 +1573,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
 
 LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limits) {
     auto start = Clock::now();
-    const Preparation prep{limits, start + std::clamp(limits.timeout, milliseconds::zero(),
-                                                       milliseconds(5000))};
+    const auto limit = mode == LiveMode::launch && limits.dynamic_agc && limits.continue_submission
+        ? milliseconds(8000) : milliseconds(5000);
+    const Preparation prep{limits, start + std::clamp(limits.timeout, milliseconds::zero(), limit)};
     LiveReport report;
     auto& result = report.result;
     try {

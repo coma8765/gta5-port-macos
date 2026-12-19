@@ -6,6 +6,7 @@
 #include "sync.hpp"
 #include "embedded_sites.hpp"
 #include "runtime/agc_flip.hpp"
+#include "runtime/agc_linear_upload_capture.hpp"
 #include "agc_indirect.hpp"
 #include "agc_post_draw.hpp"
 #include "agc_prim.hpp"
@@ -305,6 +306,110 @@ void reset_queue() {
     reject(); // Restore the previous packet if cursor publication fails.
 }
 
+void linear_sampled_capture() {
+    using namespace ps5::gpu;
+    constexpr Address atlas = services::DirectMemory::base;
+    constexpr uint64_t size = 65536, page = 0x210000;
+    auto engine = cpu::unicorn();
+    engine->map(page, 4096, 6);
+    services::DirectMemory direct;
+    direct.allocate(engine->memory(), size, size, 12, page);
+    direct.map_named(engine->memory(), page + 8, size, 0x32, 0, 0, size, page + 16,
+                     [&](uint64_t address, auto data) {
+                         engine->map(address, data.size(), 6);
+                         engine->protect_data(address, data.size(), 6);
+                     });
+    const std::vector<Word> words{
+        0xc0087600, 0xc, Word(atlas >> 8), 0xc3800000, (255u << 14) | 15, 0xd0000fac,
+        0, 0x700000, 0, 0,
+        0xc0039f00, 0x110000, 0, 0x80000000, 8,
+        0xc0012d00, 3, 2};
+    const Word targets[] = {
+        0x318, Word((atlas + 2 * size) >> 8), 0x31b, 0, 0x31c, 0x8028, 0x31d, 0,
+        0x31e, 0x48, 0x390, 0, 0x3b0, 0, 0x3b8, 0x4dc6c000};
+    const auto target_bytes = std::as_bytes(std::span(targets));
+    const Snapshot target{0x110000, std::span(reinterpret_cast<const uint8_t*>(target_bytes.data()),
+                                              target_bytes.size())};
+    SubmissionCapture capture{Origin::live, 1, 1, 0x800000, {0x100000, words}};
+    FrameCommands frame{};
+    for (const auto& draw : CommandReducer{}.reduce({words, std::span(&target, 1)}))
+        frame.events.emplace_back(draw);
+    auto take = [&](uint64_t pitch) {
+        return capture_linear_upload(*engine, direct, capture, frame, {{atlas, size}, pitch});
+    };
+    auto reject = [&](uint64_t pitch, std::string_view reason) {
+        try {
+            (void)take(pitch);
+        } catch (const Error& e) {
+            check(reason == e.reason, "wrong linear sampled capture rejection");
+            return;
+        }
+        throw std::runtime_error("invalid linear sampled capture accepted");
+    };
+    check(take(256).has_value(), "matching linear pitch rejected");
+    reject(512, "invalid_linear_texture_descriptor");
+    frame.events.emplace_back(SyncEvent{SyncOp::standalone_release, 1, atlas - 8, 0, 0, 4u << 29});
+    check(take(256).has_value(), "disjoint qword release rejected");
+    std::get<SyncEvent>(frame.events.back()).address = atlas;
+    reject(256, "replay_memory_write_alias");
+    std::get<SyncEvent>(frame.events.back()).mask = 5u << 29;
+    reject(256, "unsupported_replay_memory_write");
+
+    constexpr Address second = atlas + size;
+    direct.allocate(engine->memory(), size, size, 12, page);
+    engine->write(page + 8, std::array<uint8_t, 8>{});
+    direct.map_named(engine->memory(), page + 8, size, 0x32, 0, size, size, page + 16,
+                     [&](uint64_t address, auto data) {
+                         engine->map(address, data.size(), 6);
+                         engine->protect_data(address, data.size(), 6);
+                     });
+    engine->write(atlas, std::array<uint8_t, 4>{3, 4, 5, 6});
+    engine->write(second, std::array<uint8_t, 4>{9, 8, 7, 6});
+    auto both = words;
+    both.insert(both.end(), words.begin(), words.end());
+    both[words.size() + 2] = Word(second >> 8);
+    const auto collect = [&] {
+        FrameCommands frame{};
+        auto draw_capture = capture;
+        draw_capture.commands.words = both;
+        for (const auto& draw : CommandReducer{}.reduce({both, std::span(&target, 1)}))
+            frame.events.emplace_back(draw);
+        return capture_linear_sampled_backings(*engine, direct, draw_capture, frame,
+                                              LinearTextureUpload{{atlas, size}, 256});
+    };
+    const auto captured = collect();
+    check(captured.size() == 2 && captured[0].resource.address == atlas && captured[0].resource.bytes[0] == 3 &&
+          captured[1].resource.address == second && captured[1].resource.bytes[0] == 9,
+          "distinct sampled images did not preserve their live bytes");
+    both[words.size() + 2] = Word((second + 3 * size) >> 8);
+    try {
+        (void)collect();
+        throw std::runtime_error("accepted an unowned second image");
+    } catch (const Error& error) {
+        check(std::string_view(error.reason) == "unowned_linear_texture_upload", "wrong multi-image rejection");
+    }
+}
+
+void secondary_heap() {
+    services::Heap heap;
+    heap.enable_secondary_arena();
+    constexpr uint64_t request = 8 * 1024 * 1024;
+    constexpr uint64_t resident = services::Heap::capacity - 746928;
+    const auto first = heap.malloc(resident);
+    check(first == services::Heap::base, "secondary arena changed primary first-fit");
+    const auto decoded = heap.malloc(request);
+    check(decoded == services::Heap::secondary_base && heap.owns(decoded, request),
+          "decoder allocation did not use secondary arena");
+    check(heap.contains(decoded + request - 1, 1) && !heap.contains(decoded, request + 1),
+          "secondary ownership crossed the allocation boundary");
+    const auto scratch = heap.malloc(request);
+    check(scratch == decoded + request && !heap.malloc(request), "secondary capacity not enforced");
+    heap.free(decoded);
+    heap.free(scratch);
+    check(heap.malloc(services::Heap::secondary_capacity) == decoded, "secondary free ranges did not coalesce");
+    check(!heap.contains(services::Heap::base + services::Heap::capacity, 1), "heap claimed the gap");
+}
+
 void decoded_upload() {
     constexpr PlatformCall block{Service::sampler_block, 0x1000, 0x2000, frame - 232,
                                  frame - 184, 0, 0, frame - 80};
@@ -368,6 +473,54 @@ void decoded_upload() {
     check(queued.source == 0x104d && run.source == queued.source, "nonconsecutive guest voice");
     upload.returned(run);
     check(!select(play, 0x104d), "replayed completed PLAY");
+
+    auto continuing = sites;
+    continuing[0].parent_return = 0x8100;
+    continuing[1].parent_return = 0x8120;
+    constexpr uint64_t depth = 0x1800;
+    const auto shifted_base = block.rsp - depth;
+    const auto wrapper = shifted_base + 88;
+    const auto shifted_command = block.output - depth;
+    const auto shifted_descriptor = block.options - depth;
+    words[wrapper] = shifted_base + 200;
+    words[wrapper + 8] = continuing[0].parent_return;
+    words[shifted_command + 8] = stereo;
+    words[shifted_command + 24] = shifted_descriptor;
+    words[shifted_descriptor + 8] = 40;
+    words[shifted_descriptor + 24] = 10;
+    voices.playing = 0;
+    const char* rejection{};
+    auto continuing_call = [&](const PlatformCall& site, uint64_t previous = 0, uint64_t voice = 0x104d) {
+        rejection = nullptr;
+        cpu::Exit exit{cpu::Reason::service,
+            {.rip = site.trap_pc + 1, .rsp = site.rsp - depth, .rdi = voice,
+             .rsi = site.output - depth, .rdx = site.length, .rbp = wrapper}, {}, site.trap_pc};
+        return upload.select_continuing(continuing, exit, site.return_pc, frame - 16384, frame,
+            previous, voices, [&](uint64_t address) { return words.at(address); }, &rejection);
+    };
+    check(!continuing_call(play, shifted_base), "late PLAY accepted without a checked block return");
+    words[wrapper + 8] = 0x8200;
+    check(!continuing_call(block), "unowned late sampler parent accepted");
+    words[wrapper + 8] = continuing[0].parent_return;
+    words[shifted_command + 8] = stereo + 4;
+    check(!continuing_call(block) && rejection && std::string_view(rejection) == "invalid_continuing_sampler_extent",
+          "unowned late sample address was not identified");
+    words[shifted_command + 8] = stereo;
+    voices.playing = 0x104d;
+    check(!continuing_call(block) && rejection && std::string_view(rejection) == "invalid_continuing_sampler_voice",
+          "late upload accepted or misreported a playing voice");
+    voices.playing = 0;
+    const auto late_block = continuing_call(block).value();
+    check(late_block.output == shifted_command && late_block.options == shifted_descriptor,
+          "late block used stale stack addresses");
+    upload.returned(late_block);
+    words[wrapper + 8] = continuing[1].parent_return;
+    check(!continuing_call(play, shifted_base, 0x10fe), "late PLAY changed voice");
+    check(!continuing_call(play, shifted_base - 16), "late PLAY accepted a different stack frame");
+    const auto late_play = continuing_call(play, shifted_base).value();
+    check(late_play.output == play.output - depth && late_play.source == late_block.source,
+          "late PLAY used stale stack addresses");
+    upload.returned(late_play);
 }
 
 void sample_decoder() {
@@ -869,6 +1022,30 @@ void repeated_lookup() {
     check(calls[0].output == calls[3].output && calls[3].output == calls[4].options &&
           calls[4].output == calls[5].source && calls[1].output != calls[4].output,
           "shared mount with separate path buffers");
+}
+
+void save_lookup_frames() {
+    constexpr uint64_t template_mount = 0x7ffe0978;
+    constexpr uint64_t path = template_mount + 0x1f8;
+    const std::array lookup{
+        PlatformCall{Service::format, 0x7000005e, 0x81dc88, template_mount + 0x140, path, 0x900000, 64, 0x920000},
+        PlatformCall{Service::save_stat, 0x70000060, 0x81e2a0, template_mount + 0x160, template_mount + 0x180, path},
+    };
+    LibcContinuation stack{};
+    stack.stack_begin = 0x7ff90000;
+    stack.stack_end = 0x7fff0000;
+    constexpr uint64_t deeper_mount = 0x7ffb9938;
+    const auto caller = deeper_mount + 0x248;
+    const auto calls = rebase_save_lookup(lookup, template_mount, deeper_mount, caller, stack);
+    check(calls && calls->front().rsp == deeper_mount + 0x140 && calls->front().output == deeper_mount + 0x1f8 &&
+          calls->back().rsp == deeper_mount + 0x160 && calls->back().output == deeper_mount + 0x180 &&
+          calls->back().source == calls->front().output && calls->front().options == lookup.front().options,
+          "save lookup changed a fixed argument or used stale stack storage");
+    check(!rebase_save_lookup(lookup, template_mount, deeper_mount, caller + 16, stack),
+          "save lookup accepted a different caller frame");
+    const auto truncated_mount = stack.stack_end - 0x248;
+    check(!rebase_save_lookup(lookup, template_mount, truncated_mount, stack.stack_end, stack),
+          "save lookup admitted an out-of-stack caller frame");
 }
 
 void update_copy() {
@@ -1436,6 +1613,7 @@ void stack_buffer_copy(cpu::Engine& engine, const MappedBuffers& buffers, const 
 void heap_buffer_copy(cpu::Engine& engine, const MappedBuffers& buffers, const services::DirectMemory& direct) {
     constexpr uint64_t sp = frame - 0x108, dst = services::DirectMemory::base, bytes = 1456;
     services::Heap heap;
+    heap.enable_secondary_arena();
     engine.map(services::Heap::base, 4096, 6);
     const auto slot = heap.malloc(8), descriptor = heap.malloc(16), source = heap.malloc(bytes);
     PlatformCall site{Service::copy, 0x4040, 0x800020, sp, 0, source, bytes, slot};
@@ -1548,6 +1726,26 @@ void heap_buffer_copy(cpu::Engine& engine, const MappedBuffers& buffers, const s
     store(descriptor, view);
     store(descriptor + 8, records);
     check(!select(), "heap address used as an image record");
+    auto expanded = heap;
+    constexpr auto extra = services::Heap::secondary_base;
+    engine.map(extra, 4096, 6);
+    store(extra, view);
+    store(extra + 8, records);
+    site.image_descriptor = extra;
+    bind(extra);
+    check(!buffers.copy(site, exit, expanded, direct, engine, true),
+          "unused secondary heap accepted as an image record");
+    check(expanded.malloc(services::Heap::capacity / 2) != 0 &&
+          expanded.malloc(services::Heap::capacity / 2) == extra,
+          "secondary descriptor test setup failed");
+    check(!buffers.copy(site, exit, expanded, direct, engine, true),
+          "live secondary heap accepted as an image record");
+    site.image_descriptor = 0;
+    check(buffers.copy(site, exit, expanded, direct, engine, true).has_value(),
+          "live secondary heap descriptor rejected");
+    expanded.free(extra);
+    check(!buffers.copy(site, exit, expanded, direct, engine, true),
+          "released secondary heap descriptor accepted");
     bind(owner);
     site.image_descriptor = owner;
     for (auto released : {slot, source}) {
@@ -1948,6 +2146,8 @@ int main(int argc, char** argv) try {
     test_agc_buffers();
     test_stream_copy();
     test_agc_copy_guard();
+    secondary_heap();
+    linear_sampled_capture();
     decoded_upload();
     layout();
     mapping();
@@ -1961,6 +2161,7 @@ int main(int argc, char** argv) try {
     frame_call_order();
     voice_return_counts();
     repeated_lookup();
+    save_lookup_frames();
     update_copy();
     for (const auto& site : state_copy_sites(0x800000, frame)) state_copy(site);
     nested_gain();

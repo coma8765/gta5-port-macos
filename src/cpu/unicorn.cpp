@@ -96,11 +96,12 @@ public:
         mappings.emplace(address + size, Mapping{address, flags});
     }
 
-    bool gpu_readable(uint64_t address, uint64_t size) const {
+    bool gpu_readable(uint64_t address, uint64_t size, bool writable = false) const {
         if (!size || size > UINT64_MAX - address) return false;
         const auto end = address + size;
         for (auto it = mappings.upper_bound(address); address < end; ++it) {
-            if (it == mappings.end() || it->second.start > address || !it->second.gpu) return false;
+            if (it == mappings.end() || it->second.start > address || !it->second.gpu ||
+                (writable && it->second.flags != 6)) return false;
             address = it->first;
         }
         return true;
@@ -405,6 +406,10 @@ public:
         return checked.gpu_readable(address, size);
     }
 
+    bool gpu_writable(uint64_t address, uint64_t size) const override {
+        return checked.gpu_readable(address, size, true);
+    }
+
     void write(uint64_t address, std::span<const uint8_t> bytes) override {
         if (bytes.empty()) return;
         checked.invalidate_write(address, bytes.size());
@@ -543,7 +548,7 @@ public:
             auto step = vector_step(engine.get(), checked, pc);
             if (!step.next && !step.detail) step = bmi_step(engine.get(), checked, pc);
             if (!step.next) {
-                if (step.fault) {
+                if (step.detail && std::string_view(step.detail) != "invalid_instruction") {
                     fault_address = step.fault;
                     reason = Reason::fault;
                     detail = step.detail;

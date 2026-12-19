@@ -10,6 +10,12 @@
 namespace ps5::runtime {
 // https://github.com/StonedModder/ps5-3.20_libs/blob/main/libSceAgcDriver.c
 inline constexpr auto submit_dcb_nid = "UglJIZjGssM";
+inline constexpr auto agc_suspend_point_nid = "h9z6+0hEydk";
+
+inline bool agc_suspend_point_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           services::runtime_function_binding(binding, trap, "libSceAgc.prx", agc_suspend_point_nid);
+}
 
 inline bool submit_dcb_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX &&
