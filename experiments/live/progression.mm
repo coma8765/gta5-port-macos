@@ -38,23 +38,30 @@ std::string sha256(std::span<const uint8_t> bytes) {
     return value.str();
 }
 
-constexpr auto sampled_file = "linear-sampled-0.rgba";
+std::string sampled_filename(size_t index) {
+    return "linear-sampled-" + std::to_string(index) + ".rgba";
+}
 
 std::string progression_receipt(const Result& result, std::span<const uint8_t> bytes) {
     auto receipt = registration_receipt(result, bytes);
-    if (!result.draw_inputs || !result.draw_inputs->sampled_backing ||
+    if (!result.draw_inputs || result.draw_inputs->sampled_backings.empty() ||
         !receipt.starts_with(R"({"status":"matched")")) return receipt;
-    const auto& backing = *result.draw_inputs->sampled_backing;
     std::ostringstream suffix;
-    suffix << R"(,"sampled_backings":[{"descriptor":[)";
-    for (size_t i = 0; i < backing.descriptor.size(); ++i) {
-        if (i) suffix << ',';
-        suffix << backing.descriptor[i];
+    suffix << R"(,"sampled_backings":[)";
+    for (size_t index = 0; index < result.draw_inputs->sampled_backings.size(); ++index) {
+        const auto& backing = result.draw_inputs->sampled_backings[index];
+        if (index) suffix << ',';
+        suffix << R"({"descriptor":[)";
+        for (size_t i = 0; i < backing.descriptor.size(); ++i) {
+            if (i) suffix << ',';
+            suffix << backing.descriptor[i];
+        }
+        suffix << R"(],"address":)" << backing.resource.address
+               << R"(,"bytes":)" << backing.resource.bytes.size()
+               << R"(,"file":")" << sampled_filename(index)
+               << R"(","sha256":")" << sha256(backing.resource.bytes) << R"("})";
     }
-    suffix << R"(],"address":)" << backing.resource.address
-           << R"(,"bytes":)" << backing.resource.bytes.size()
-           << R"(,"file":")" << sampled_file
-           << R"(","sha256":")" << sha256(backing.resource.bytes) << R"("}]})";
+    suffix << "]}";
     require(!receipt.empty() && receipt.back() == '}', "invalid_registration_receipt");
     receipt.pop_back();
     return receipt + suffix.str();
@@ -301,9 +308,10 @@ void LiveProgression::record(const Result& result) {
     const auto bytes = encode_submission(capture);
     save_capture((frame / "frame.ps5s").c_str(), bytes);
     const auto receipt = progression_receipt(result, bytes);
-    if (result.draw_inputs && result.draw_inputs->sampled_backing &&
-        receipt.starts_with(R"({"status":"matched")"))
-        save_capture((frame / sampled_file).c_str(), result.draw_inputs->sampled_backing->resource.bytes);
+    if (result.draw_inputs && receipt.starts_with(R"({"status":"matched")")) {
+        for (size_t i = 0; i < result.draw_inputs->sampled_backings.size(); ++i)
+            save_capture((frame / sampled_filename(i)).c_str(), result.draw_inputs->sampled_backings[i].resource.bytes);
+    }
     save(frame / "registration.json", receipt + "\n");
 }
 

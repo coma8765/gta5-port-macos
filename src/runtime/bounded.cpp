@@ -202,12 +202,17 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         }
     }
 #endif
-    if (recording && linear_upload) {
+    if (recording && (linear_upload || after_suspend)) {
         try {
             const auto frame = decode_dynamic_frame_metadata(capture);
             if (!frame.frame) throw gpu::Error{"missing_linear_upload_frame", 0};
-            recording->sampled_backing = capture_linear_upload(
-                engine, direct_memory, capture, *frame.frame, *linear_upload);
+            if (after_suspend) {
+                recording->sampled_backings = capture_linear_sampled_backings(
+                    engine, direct_memory, capture, *frame.frame, linear_upload);
+            } else if (linear_upload) {
+                auto initial = capture_linear_upload(engine, direct_memory, capture, *frame.frame, *linear_upload);
+                if (initial) recording->sampled_backings.push_back(std::move(*initial));
+            }
         } catch (const gpu::Error& error) {
             status.verified = false;
             status.authority_reason = error.reason;

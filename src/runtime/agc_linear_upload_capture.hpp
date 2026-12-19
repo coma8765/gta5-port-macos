@@ -7,6 +7,7 @@
 #include "runtime/bounded.hpp"
 
 namespace ps5::runtime {
+inline constexpr size_t max_linear_capture_bytes = 32 * 1024 * 1024;
 
 // An uploaded image is initial input only if the live mapping still owns
 // the entire upload and the submitted queue never writes into it.
@@ -17,8 +18,7 @@ inline std::optional<LinearSampledBacking> capture_linear_upload(cpu::Engine& en
     const auto& upload = completed.range;
     if (!direct.mapped(upload.address, upload.bytes) || !engine.gpu_readable(upload.address, upload.bytes))
         throw Error{"unowned_linear_texture_upload", 0, upload.address, upload.bytes, "resource"};
-    constexpr std::size_t maximum = 8 * 1024 * 1024;
-    if (!upload.bytes || upload.bytes > maximum)
+    if (!upload.bytes || upload.bytes > max_linear_capture_bytes)
         throw Error{"invalid_linear_texture_extent", 0, upload.address, upload.bytes, "resource"};
     std::optional<std::array<Word, 8>> selected;
     metal::ReplayWrites sync_writes;
@@ -66,5 +66,44 @@ inline std::optional<LinearSampledBacking> capture_linear_upload(cpu::Engine& en
     if (engine.memory().read(upload.address, snapshot.bytes) != cpu::CopyResult::ok)
         throw Error{"unreadable_linear_texture_upload", 0, upload.address, upload.bytes, "resource"};
     return LinearSampledBacking{*selected, std::move(snapshot)};
+}
+
+// Continuing draws can sample more than the startup atlas. Establish each
+// image from the reduced guest descriptor and the complete live allocation.
+// The existing capture check proves that it is input-only for this DCB.
+inline std::vector<LinearSampledBacking> capture_linear_sampled_backings(
+        cpu::Engine& engine, const services::DirectMemory& direct, const gpu::SubmissionCapture& capture,
+        const gpu::FrameCommands& frame, const std::optional<LinearTextureUpload>& startup_upload) {
+    using namespace gpu;
+    constexpr size_t max_images = 8;
+    std::vector<LinearSampledBacking> backings;
+    size_t remaining = max_linear_capture_bytes;
+    for (const auto& event : frame.events) {
+        const auto* draw = std::get_if<CommandEvent>(&event);
+        if (!draw || draw->kind != CommandKind::draw || draw->get(0x2c0f) != 0xd0000fac) continue;
+        std::array<Word, 8> descriptor{};
+        for (Word i = 0; i < descriptor.size(); ++i) descriptor[i] = draw->get(0x2c0c + i).value_or(0);
+        const Address address = (Address(descriptor[0]) << 8) | (Address(descriptor[1] & 255) << 40);
+        const auto existing = std::ranges::find_if(backings, [&](const auto& entry) {
+            return entry.resource.address == address;
+        });
+        if (existing != backings.end()) {
+            if (existing->descriptor != descriptor)
+                throw Error{"invalid_linear_texture_descriptor", draw->offset, address, 0, "resource"};
+            continue;
+        }
+        const uint64_t width = 1 + (descriptor[1] >> 30) + ((descriptor[2] & 4095) << 2);
+        const uint64_t height = 1 + (descriptor[2] >> 14);
+        const auto bytes = width * height * 4;
+        if (backings.size() == max_images || bytes > remaining)
+            throw Error{"linear_sampled_backing_budget", draw->offset, address, bytes, "resource"};
+        const LinearTextureUpload extent{{address, bytes}, width * 4};
+        const auto& layout = startup_upload && startup_upload->range.address == address ? *startup_upload : extent;
+        auto backing = capture_linear_upload(engine, direct, capture, frame, layout);
+        if (!backing) throw Error{"missing_linear_sampled_backing", draw->offset, address, bytes, "resource"};
+        remaining -= backing->resource.bytes.size();
+        backings.push_back(std::move(*backing));
+    }
+    return backings;
 }
 }

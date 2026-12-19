@@ -54,7 +54,7 @@ struct LinearSampledBacking {
 };
 
 struct DrawInputRecording {
-    std::optional<LinearSampledBacking> sampled_backing;
+    std::vector<LinearSampledBacking> sampled_backings;
     std::optional<gpu::SubmissionCapture> enriched;
     const char* reason{"unverified_dcb"};
     void stage(cpu::Engine&, const services::DirectMemory&, const gpu::SubmissionCapture&,

@@ -325,7 +325,7 @@ void linear_sampled_capture() {
         0xc0039f00, 0x110000, 0, 0x80000000, 8,
         0xc0012d00, 3, 2};
     const Word targets[] = {
-        0x318, Word((atlas + 65536) >> 8), 0x31b, 0, 0x31c, 0x8028, 0x31d, 0,
+        0x318, Word((atlas + 2 * size) >> 8), 0x31b, 0, 0x31c, 0x8028, 0x31d, 0,
         0x31e, 0x48, 0x390, 0, 0x3b0, 0, 0x3b8, 0x4dc6c000};
     const auto target_bytes = std::as_bytes(std::span(targets));
     const Snapshot target{0x110000, std::span(reinterpret_cast<const uint8_t*>(target_bytes.data()),
@@ -354,6 +354,40 @@ void linear_sampled_capture() {
     reject(256, "replay_memory_write_alias");
     std::get<SyncEvent>(frame.events.back()).mask = 5u << 29;
     reject(256, "unsupported_replay_memory_write");
+
+    constexpr Address second = atlas + size;
+    direct.allocate(engine->memory(), size, size, 12, page);
+    engine->write(page + 8, std::array<uint8_t, 8>{});
+    direct.map_named(engine->memory(), page + 8, size, 0x32, 0, size, size, page + 16,
+                     [&](uint64_t address, auto data) {
+                         engine->map(address, data.size(), 6);
+                         engine->protect_data(address, data.size(), 6);
+                     });
+    engine->write(atlas, std::array<uint8_t, 4>{3, 4, 5, 6});
+    engine->write(second, std::array<uint8_t, 4>{9, 8, 7, 6});
+    auto both = words;
+    both.insert(both.end(), words.begin(), words.end());
+    both[words.size() + 2] = Word(second >> 8);
+    const auto collect = [&] {
+        FrameCommands frame{};
+        auto draw_capture = capture;
+        draw_capture.commands.words = both;
+        for (const auto& draw : CommandReducer{}.reduce({both, std::span(&target, 1)}))
+            frame.events.emplace_back(draw);
+        return capture_linear_sampled_backings(*engine, direct, draw_capture, frame,
+                                              LinearTextureUpload{{atlas, size}, 256});
+    };
+    const auto captured = collect();
+    check(captured.size() == 2 && captured[0].resource.address == atlas && captured[0].resource.bytes[0] == 3 &&
+          captured[1].resource.address == second && captured[1].resource.bytes[0] == 9,
+          "distinct sampled images did not preserve their live bytes");
+    both[words.size() + 2] = Word((second + 3 * size) >> 8);
+    try {
+        (void)collect();
+        throw std::runtime_error("accepted an unowned second image");
+    } catch (const Error& error) {
+        check(std::string_view(error.reason) == "unowned_linear_texture_upload", "wrong multi-image rejection");
+    }
 }
 
 void secondary_heap() {
