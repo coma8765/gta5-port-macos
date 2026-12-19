@@ -890,6 +890,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     const TextureSites* sites = main.texture ? &*main.texture : nullptr;
     auto site = main.calls.begin();
     unsigned suspended_dcbs = 0;
+    bool copied_pad_history = false;
     for (;;) {
         if (cancel.stop_requested() && post_sampler_tail)
             post_sampler_tail.reset();
@@ -1098,6 +1099,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (!platform_call(suspend, agc_suspend_point_binding, [&](const auto&) { return 0; },
                                    "invalid_agc_suspend_call", "invalid_agc_suspend_return", thunk)) return event;
                 ++suspended_dcbs;
+                copied_pad_history = false;
                 ++platform_calls;
                 dynamic_agc_state.reset();
                 dynamic_agc_active = false;
@@ -1109,7 +1111,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 // The preceding DCB has drained and retired. Start from the
                 // regular frame-control callers, without first-frame pending
                 // shader, copy or resource checks surviving the boundary.
-                const auto& call = *frame_site;
+                const bool copying_pad_history = frame_site->service == Service::pad_read &&
+                                                 main.pad_history_copy && !copied_pad_history;
+                const auto& call = copying_pad_history ? *main.pad_history_copy : *frame_site;
                 if (event.thread != main_thread || joining || !returned_user_service ||
                     event.exit.trap_pc != call.trap_pc ||
                     !matches_frame_call(call, stack_word(engine, event.exit.state.rsp),
@@ -1127,6 +1131,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         next_frame_counter_delta = sample - submitted_counter;
                         return sample;
                     })) return event;
+                    break;
+                case Service::copy:
+                    if (!run(services::memcpy_binding, [&](const auto& args) {
+                        if (args.rdi != call.output || args.rsi != call.source || args.rdx != call.length)
+                            throw std::runtime_error("invalid_post_suspend_pad_history");
+                        return services::guest_memcpy(engine.memory(), args.rdi, args.rsi, args.rdx);
+                    })) return event;
+                    copied_pad_history = true;
                     break;
                 case Service::pad_read:
                     if (!run(services::pad_read_binding, [&](const auto& args) {
@@ -1178,7 +1190,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("unexpected_post_suspend_service");
                 }
                 ++platform_calls;
-                ++frame_site;
+                if (!copying_pad_history) ++frame_site;
                 continue;
             }
             if (dynamic_agc) {

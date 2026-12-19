@@ -522,6 +522,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                                   image.bias + 0x18fb8, main_sp - 8, 0});
                                 const auto clock_trap = activate(Through::launch, 0x22528b0, "fgxnMeTNUtY#C#D");
                                 launch.push_back({Service::counter_read, clock_trap, image.bias + 0x18fbd, main_sp - 8, 0});
+                                if (progression)
+                                    startup.main_call->pad_history_copy = PlatformCall{
+                                        Service::copy, user_trap + 10, image.bias + 0x19d79, main_sp - 56,
+                                        image.bias + 0x2d742a0, image.bias + 0x2d74228, 120};
                                 startup.main_call->frame_calls = {
                                     {Service::counter_read, clock_trap, image.bias + 0x18fde, main_sp - 8, 0},
                                     {Service::pad_read, activate(Through::launch, 0x22528f8, "q1cHNfGycLI#M#N"),

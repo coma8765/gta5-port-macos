@@ -286,6 +286,7 @@ struct MainCall {
     std::array<PlatformCall, 2> outer_viewport{}, stream_viewport{}, outer_config{};
     std::vector<PlatformCall> outer_sync{}, stream_surface_sync{};
     std::vector<std::vector<PlatformCall>> stream_cycle_sync{};
+    std::optional<PlatformCall> pad_history_copy;
     std::vector<PlatformCall> frame_calls{}, update_gains{}, update_upload{}, update_calls{};
     std::optional<PlatformCall> gain{}, post_join_gain{}, nested_gain{}, nested_mixer{}, mixer_gain{}, master_gain{}, pitch{}, join{}, worker_sort{}, stack_sort{}, worker_delete{};
     bool (*unsigned_comparator)(cpu::Engine&, uint64_t, uint64_t, bool){};
