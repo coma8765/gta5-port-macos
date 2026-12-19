@@ -5,7 +5,7 @@
 
 using namespace ps5::gpu;
 
-static RasterState raster(Word mode) {
+static RasterState raster(Word mode, Word omit = UINT32_MAX) {
     const auto fp = [](float value) { return std::bit_cast<Word>(value); };
     const auto xy = [](Word x, Word y) { return x | (y << 16); };
     const Word pairs[]{
@@ -17,8 +17,12 @@ static RasterState raster(Word mode) {
         0x94, xy(0, 2), 0x95, xy(6, 8),
         0x242, 4
     };
-    constexpr Word cx_count = std::size(pairs) / 2 - 1;
-    Snapshot memory[]{{0x1000, {reinterpret_cast<const uint8_t*>(pairs), sizeof(pairs)}}};
+    std::vector<Word> programmed;
+    for (size_t i = 0; i < std::size(pairs); i += 2)
+        if (pairs[i] != omit) programmed.insert(programmed.end(), {pairs[i], pairs[i + 1]});
+    const Word cx_count = programmed.size() / 2 - 1;
+    Snapshot memory[]{{0x1000, {reinterpret_cast<const uint8_t*>(programmed.data()),
+                                programmed.size() * sizeof(Word)}}};
     const Word words[]{0xc0039f00, 0x1000, 0, 0x80000000, cx_count,
                        0xc0036400, 0x1000 + cx_count * 8, 0, 0x80000000, 1,
                        0xc0012d00, 3, 2};
@@ -28,6 +32,14 @@ static RasterState raster(Word mode) {
 
 int main() {
     @autoreleasepool {
+        for (Word omitted : {0x0du, 0x292u}) {
+            try {
+                (void)raster(2, omitted);
+                return 1;
+            } catch (const Error& error) {
+                if (std::string_view(error.reason) != "missing_register") return 1;
+            }
+        }
         auto device = MTLCreateSystemDefaultDevice();
         if (!device) return 77;
         NSError* error = nil;

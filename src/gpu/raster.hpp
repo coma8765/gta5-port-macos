@@ -135,14 +135,17 @@ inline RasterState resolve_raster(const CommandEvent& draw, Word width, Word hei
         right = std::min(right, end_x);
         bottom = std::min(bottom, end_y);
     };
-    if (policy == FramePolicy::generic) {
-        for (const Word base : {0xa00cu, 0xa081u, 0xa090u}) {
-            if (draw.get(base) || draw.get(base + 1))
-                intersect_scissor(draw.require(base), draw.require(base + 1), base == 0xa00c);
-        }
+    constexpr std::array<Word, 3> global_scissors{0xa00c, 0xa081, 0xa090};
+    const bool has_global_scissors = policy == FramePolicy::generic &&
+        std::ranges::any_of(global_scissors, [&](Word base) { return draw.get(base) || draw.get(base + 1); });
+    if (has_global_scissors) {
+        for (const auto base : global_scissors)
+            intersect_scissor(draw.require(base), draw.require(base + 1), base == 0xa00c);
     }
-    // Older captures omit the mode register and carry only viewport scissor 0.
-    if (policy == FramePolicy::profiled || (draw.get(0xa292).value_or(2) & 2u))
+    // Viewport-only captures can omit the mode register. An explicit set
+    // of global scissors requires the corresponding mode and all three pairs.
+    const Word mode = has_global_scissors ? draw.require(0xa292) : draw.get(0xa292).value_or(2);
+    if (policy == FramePolicy::profiled || (mode & 2u))
         intersect_scissor(draw.require(0xa094), draw.require(0xa095), false);
     if (right <= left || bottom <= top) throw Error{"unsupported_scissor", draw.offset};
 
