@@ -1062,10 +1062,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     return event;
                 }
                 const auto started = std::chrono::steady_clock::now();
+                submitted_counter = counter.read(started);
                 if (!on_dcb(event, returned_dcbs + 1)) return event;
                 // Backend time is outside the fixed CPU execution slice. A
                 // cancelled backend never authorizes the guest return.
-                deadline += std::chrono::steady_clock::now() - started;
+                const auto backend_time = std::chrono::steady_clock::now() - started;
+                deadline += backend_time;
+                submission_backend_us += std::chrono::duration_cast<std::chrono::microseconds>(backend_time).count();
                 if (cancel.stop_requested()) {
                     engine.cancel();
                     event.exit.reason = cpu::Reason::cancelled;
@@ -1100,6 +1103,82 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 dynamic_agc_active = false;
                 dynamic_scratch.reset();
                 frame_site = main.frame_calls.begin();
+                continue;
+            }
+            if (suspended_dcbs && !dynamic_agc_active && frame_site != main.frame_calls.end()) {
+                // The preceding DCB has drained and retired. Start from the
+                // regular frame-control callers, without first-frame pending
+                // shader, copy or resource checks surviving the boundary.
+                const auto& call = *frame_site;
+                if (event.thread != main_thread || joining || !returned_user_service ||
+                    event.exit.trap_pc != call.trap_pc ||
+                    !matches_frame_call(call, stack_word(engine, event.exit.state.rsp),
+                                        event.exit.state.rsp, main.launch_calls.begin(), lookup))
+                    throw std::runtime_error("unexpected_post_suspend_service");
+                pending_boundary = true;
+                auto run = [&](auto matches, auto invoke, const PlatformCall* queue = nullptr) {
+                    return platform_call(call, matches, invoke, "invalid_post_suspend_call",
+                                         "invalid_post_suspend_return", 0, false, nullptr, queue);
+                };
+                switch (call.service) {
+                case Service::counter_read:
+                    if (!system_status.splash_hidden() || !run(services::counter_binding, [&](const auto&) {
+                        const auto sample = counter.read();
+                        next_frame_counter_delta = sample - submitted_counter;
+                        return sample;
+                    })) return event;
+                    break;
+                case Service::pad_read:
+                    if (!run(services::pad_read_binding, [&](const auto& args) {
+                        if (!returned_pad || args.rdi != *returned_pad || args.rsi != call.output ||
+                            args.rdx != call.length) throw std::runtime_error("invalid_post_suspend_pad");
+                        return pad.read(engine.memory(), args.rdi, args.rsi, args.rdx);
+                    })) return event;
+                    break;
+                case Service::pad_info:
+                    if (!run(services::pad_controller_information_binding, [&](const auto& args) {
+                        if (args.rsi != call.output) throw std::runtime_error("invalid_post_suspend_pad_info");
+                        return pad.controller_information(engine.memory(), args.rdi, args.rsi);
+                    })) return event;
+                    break;
+                case Service::dialog_update:
+                    if (!run(services::save_dialog_update_binding, [&](const auto&) {
+                        return dialogs.update_save_dialog();
+                    })) return event;
+                    break;
+                case Service::reset_queue:
+                    if (!run(reset_queue_binding, [&](const auto& args) {
+                        std::array<uint8_t, 4> state{};
+                        if (!agc.initialized() || args.rdi != call.output || args.rsi != 0x3ff ||
+                            args.rax != call.source || engine.memory().read(call.source, state) != cpu::CopyResult::ok ||
+                            args.rdx != std::bit_cast<uint32_t>(state))
+                            throw std::runtime_error("invalid_post_suspend_reset");
+                        return agc_reset_queue(engine, args);
+                    }, &call)) return event;
+                    command_buffer = call.output;
+                    command_base = event.exit.state.rax;
+                    dynamic_agc_state.reset();
+                    dynamic_scratch.reset();
+                    break;
+                case Service::set_flip:
+                    if (!run(set_flip_binding, [&](const auto& args) {
+                        const auto* registered = video_registration();
+                        if (!agc.initialized() || args.rdi != command_buffer || !registered ||
+                            args.rsi != registered->handle || args.rdx >= registered->addresses.size() ||
+                            args.rcx != 1 || args.r8) throw std::runtime_error("invalid_post_suspend_flip");
+                        return agc_set_flip(engine, args);
+                    }, &call)) return event;
+                    // Fresh DCB ownership begins with the actual reset and
+                    // flip packets. Every later list/draw is recorded from the
+                    // ABI-level calls instead of reusing the first frame.
+                    dynamic_agc_state.activate_capture(engine, command_buffer);
+                    dynamic_agc_active = true;
+                    break;
+                default:
+                    throw std::runtime_error("unexpected_post_suspend_service");
+                }
+                ++platform_calls;
+                ++frame_site;
                 continue;
             }
             if (dynamic_agc) {

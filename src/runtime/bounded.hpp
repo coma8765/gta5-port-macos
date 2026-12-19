@@ -111,7 +111,7 @@ struct Result {
     unsigned dispatches{}, execution_slices{}, submissions_returned{};
     PostJoinTiming post_join{};
     cpu::Exit exit{cpu::Reason::stopped, {}, {}};
-    uint64_t elapsed_us{};
+    uint64_t elapsed_us{}, frame_counter_delta{}, gpu_backend_us{};
     // Selected function at a service boundary, required import at an unresolved call.
     std::optional<loader::SymbolIdentity> target_identity;
     std::optional<uint64_t> return_pc, caller_word;
