@@ -178,6 +178,10 @@ bool apply(NSDictionary* document, const Path& completed, const Result& result, 
             "completion_submission_mismatch");
 
     auto expected = effects(frame, capture);
+    const auto final = expected.resources.find(attachment.surface.address);
+    require(final != expected.resources.end() && final->second.last_draw &&
+            final->second.offset == attachment.draw_offset,
+            "completion_flip_writer_mismatch");
     std::vector<Resource> writes;
     std::vector<uint8_t> pixels;
     const auto command_bytes = capture.commands.words.size() * sizeof(Word);
@@ -290,6 +294,7 @@ SubmissionDisposition LiveProgression::submit(const Result& result, cpu::Engine&
         // name this ticket. The synchronous completion retires it before
         // the modeled terminal wait can allow another submission.
         const auto& wait = decoded.frame->rendering_wait;
+        require(!wait || wait->index < slots.size(), "invalid_live_rendering_wait");
         const auto wait_ticket = wait ? slots.at(wait->index).issued : 0;
         const auto frame = directory / std::to_string(capture.sequence);
         require(mkdir(frame.c_str(), 0700) == 0, "progression_frame_directory_failed");
