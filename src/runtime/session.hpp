@@ -99,7 +99,8 @@ class Session {
     services::Files files;
     gpu::FrameQueue draw_queue;
     gpu::Word submission_count{};
-    unsigned returned_dcbs{}, suspended_dcbs{};
+    unsigned returned_dcbs{}, suspended_dcbs{}, frame_dispatches{};
+    std::chrono::milliseconds frame_timeout{};
     uint64_t submitted_counter{}, next_frame_counter_delta{}, submission_backend_us{};
     std::optional<gpu::Capture> recording;
     std::optional<gpu::SubmissionCapture> latest_submission;
@@ -198,6 +199,12 @@ public:
     // This hook is owned by launch() and invoked only at a checked live
     // SubmitDcb trap. It retains the Engine and Session for the real RET.
     std::function<bool(const Event&, gpu::Word)> on_dcb;
+    void set_frame_budget(unsigned dispatches, std::chrono::milliseconds timeout) {
+        if (elapsed || !dispatches || timeout <= std::chrono::milliseconds::zero())
+            throw std::invalid_argument("invalid_live_frame_budget");
+        frame_dispatches = dispatches;
+        frame_timeout = timeout;
+    }
     unsigned submissions_returned() const { return returned_dcbs; }
     unsigned prior_suspend() const { return suspended_dcbs; }
     uint64_t frame_counter_delta() const { return next_frame_counter_delta; }

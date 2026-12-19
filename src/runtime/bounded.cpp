@@ -338,6 +338,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         std::string capture_reason;
         if (!result.in_initializer && startup.origin == gpu::Origin::live &&
             limits.dynamic_agc && limits.continue_submission) {
+            session.set_frame_budget(limits.max_dispatches, limits.timeout);
             session.on_dcb = [&](const Event& event, gpu::Word sequence) {
                 result.exit = event.exit;
                 result.return_pc.reset();

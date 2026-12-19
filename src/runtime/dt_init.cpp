@@ -1174,17 +1174,20 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 const auto started = std::chrono::steady_clock::now();
                 submitted_counter = counter.read(started);
                 if (!on_dcb(event, returned_dcbs + 1)) return event;
-                // Backend time is outside the fixed CPU execution slice. A
-                // cancelled backend never authorizes the guest return.
-                const auto backend_time = std::chrono::steady_clock::now() - started;
-                deadline += backend_time;
-                submission_backend_us += std::chrono::duration_cast<std::chrono::microseconds>(backend_time).count();
+                const auto completed = std::chrono::steady_clock::now();
+                submission_backend_us += std::chrono::duration_cast<std::chrono::microseconds>(completed - started).count();
                 if (cancel.stop_requested()) {
                     engine.cancel();
                     event.exit.reason = cpu::Reason::cancelled;
                     event.exit.detail = "cancelled";
                     return event;
                 }
+                // Only completed, verified work earns a fresh CPU slice.
+                // Keep the cumulative accounting, guest clock and context.
+                if (!frame_dispatches || elapsed > UINT_MAX - frame_dispatches)
+                    throw std::runtime_error("live_frame_dispatch_overflow");
+                max_ticks = elapsed + frame_dispatches;
+                deadline = completed + frame_timeout;
                 engine.set_rax(event.thread, 0);
                 last_state.rax = 0;
                 event = dispatch({}, ret);
