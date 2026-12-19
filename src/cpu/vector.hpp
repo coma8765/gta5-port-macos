@@ -114,17 +114,24 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     // other XMM lanes of dst and zero the high half of YMM.
     if (map == 2 && pp == 1 && !wide && direct && opcode == 0xa9) {
         if (decoded_size && decoded_size != 5) return delegate;
-        auto apply = [&](auto word) {
+        auto apply = [&](auto word) -> const char* {
             using Word = decltype(word);
+            using Float = std::conditional_t<sizeof(Word) == 8, double, float>;
             std::array<Word, 32 / sizeof(Word)> dst{};
             std::array<Word, 16 / sizeof(Word)> a{}, b{};
             uint32_t mxcsr{};
-            return read(UC_X86_REG_XMM0 + reg, dst) && read(UC_X86_REG_XMM0 + lhs, a) &&
-                   read(UC_X86_REG_XMM0 + rm, b) && read(UC_X86_REG_MXCSR, mxcsr) &&
-                   fused_scalar(dst[0], a[0], b[0], mxcsr) &&
-                   write(UC_X86_REG_MXCSR, mxcsr) && write(UC_X86_REG_YMM0 + reg, dst);
+            if (!read(UC_X86_REG_XMM0 + reg, dst) || !read(UC_X86_REG_XMM0 + lhs, a) ||
+                !read(UC_X86_REG_XMM0 + rm, b) || !read(UC_X86_REG_MXCSR, mxcsr))
+                return "fma_state_unreadable";
+            if ((mxcsr & ~63u) != 0x1f80) return "unsupported_fma_mxcsr";
+            for (const auto operand : {dst[0], a[0], b[0]})
+                if (!std::isfinite(std::bit_cast<Float>(operand))) return "unsupported_fma_nonfinite";
+            if (!fused_scalar(dst[0], a[0], b[0], mxcsr)) return "fma_host_environment_failed";
+            if (!write(UC_X86_REG_MXCSR, mxcsr) || !write(UC_X86_REG_YMM0 + reg, dst))
+                return "fma_state_write_failed";
+            return nullptr;
         };
-        if (!(w ? apply(uint64_t{}) : apply(uint32_t{}))) return {};
+        if (const auto* reason = w ? apply(uint64_t{}) : apply(uint32_t{})) return {0, {}, reason};
         return {pc + 5};
     }
     constexpr int bases[]{UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,

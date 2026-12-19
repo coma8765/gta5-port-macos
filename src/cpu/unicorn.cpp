@@ -548,7 +548,7 @@ public:
             auto step = vector_step(engine.get(), checked, pc);
             if (!step.next && !step.detail) step = bmi_step(engine.get(), checked, pc);
             if (!step.next) {
-                if (step.fault) {
+                if (step.detail && std::string_view(step.detail) != "invalid_instruction") {
                     fault_address = step.fault;
                     reason = Reason::fault;
                     detail = step.detail;
