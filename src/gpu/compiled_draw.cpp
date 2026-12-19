@@ -21,6 +21,8 @@ BoundCompiledDraw bind_compiled_draw(const CompiledDraw& compiled, const Submiss
     for (const auto& resource : capture.resources) snapshots.push_back({resource.address, resource.bytes});
     const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, snapshots},
                                                       capture.commands.address, FramePolicy::generic);
+    if (frame.reset_state == no_frame_reset_packet)
+        throw Error{"ordered_frame_missing_reset_provenance", frame.flip.offset, 0, 0, "packet"};
     for (const auto& event : frame.events) {
         const auto* draw = std::get_if<CommandEvent>(&event);
         if (!draw || draw->kind != CommandKind::draw) continue;

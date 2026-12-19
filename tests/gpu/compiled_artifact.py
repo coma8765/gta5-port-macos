@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 
 def sha(data):
@@ -52,14 +53,16 @@ vertex_meta = metadata("vertex", 0x300020000, vertex)
 fragment_meta = metadata("fragment", 0x300040000, fragment)
 
 
-def reject(reason, mutate=None, v_code=vertex, f_code=fragment, manifest=None):
+def reject(reason, mutate=None, v_code=vertex, f_code=fragment, manifest=None, submission=capture):
     v, f = copy.deepcopy((vertex_meta, fragment_meta))
     if mutate:
         mutate(v, f)
+    if submission != capture:
+        v["capture_sha256"] = f["capture_sha256"] = sha(submission)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         files = [root / name for name in ("submission", "vertex", "vertex.json", "fragment", "fragment.json")]
-        for path, data in zip(files, (capture, v_code, json.dumps(v).encode(), f_code, json.dumps(f).encode())):
+        for path, data in zip(files, (submission, v_code, json.dumps(v).encode(), f_code, json.dumps(f).encode())):
             path.write_bytes(data)
         args = [sys.argv[1], "--submission", files[0], "--first-draw", "--compiled-draw", *files[1:]]
         if manifest is not None:
@@ -74,6 +77,15 @@ def reject(reason, mutate=None, v_code=vertex, f_code=fragment, manifest=None):
 
 
 reject("unsupported_metal_compiled_pipeline")
+# Removing the reset packet preserves byte addresses for the remaining
+# DCB packets. The standalone compiled path has no receipt input.
+address, count, reset_header = struct.unpack_from("<QII", capture, 32)
+assert reset_header == 0xc0001200
+bare_flip = capture[:32] + struct.pack("<QI", address + 8, count - 2) + capture[52:-4]
+bare_flip += struct.pack("<I", zlib.crc32(bare_flip))
+reject("ordered_frame_missing_reset_provenance",
+       lambda v, f: [m["draw"].update(packet_word_offset=190) for m in (v, f)],
+       submission=bare_flip)
 reject("compiled_draw_capture_mismatch", lambda v, f: v.update(capture_sha256="0" * 64))
 reject("compiled_module_hash_mismatch", v_code=vertex + b"\0" * 4)
 reject("compiled_stage_draw_mismatch", lambda v, f: f["draw"].update(packet_word_offset=267))
