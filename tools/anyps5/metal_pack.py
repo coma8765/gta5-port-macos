@@ -1,0 +1,430 @@
+"""Produce a private, capture-bound offline Metal translation pack."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+from barycentric import FRAGMENT_TOKEN, VERTEX_TOKEN, fragment_module, plan, vertex_module
+from frame_manifest import capture_draws, is_digest, require, sha, verify
+
+CROSS_REVISION = "d8e3e2b141b8c8a167b2e3984736a6baacff316c"
+PRODUCER_REVISION = "7251c7a862859da6026950850db2287ae027ba14"
+METAL_STANDARD = "macos-metal2.3"
+STAGES = ("vertex", "fragment")
+METAL_KIND = {"storage_buffer": ("buffer", 1), "uniform_buffer": ("buffer", 0),
+              "sampled_image": ("texture", 4), "sampler": ("sampler", 6)}
+
+
+def json_bytes(value):
+    return (json.dumps(value, sort_keys=True, indent=2) + "\n").encode()
+
+
+def run(tool, *args):
+    result = subprocess.run([tool, *args], capture_output=True, text=True, errors="replace")
+    if result.returncode:
+        message = next(iter(result.stderr.splitlines()), "no diagnostic")
+        raise ValueError(f"{Path(tool).name}: {message}")
+    return result.stdout.strip() or result.stderr.strip()
+
+
+def save_json(path, value):
+    path.write_bytes(json_bytes(value))
+
+
+def snapshot_inputs(manifest, frame_bytes, source, snapshot):
+    (snapshot / "frame.json").write_bytes(frame_bytes)
+    paths = set()
+    for row in manifest["draws"]:
+        for stage in STAGES:
+            result = row.get(stage, {})
+            if "module" not in result:
+                continue
+            digest = result["module_sha256"]
+            offset = row["packet_word_offset"]
+            require(is_digest(digest) and type(offset) is int and offset >= 0, "invalid_input_artifact_identity")
+            module, reflection = digest + ".spv", f"{offset}-{stage}.json"
+            require(result["module"] == module and result["reflection"] == reflection,
+                    "invalid_input_artifact_path")
+            paths.update((module, reflection))
+    for name in paths:
+        artifact = source / name
+        require(not artifact.is_symlink() and artifact.is_file(), "input_artifact_not_regular")
+        (snapshot / name).write_bytes(artifact.read_bytes())
+
+
+def push_dwords(push, msl):
+    """Accept direct dword reads and forwarding of the same generated push reference."""
+    variable, member = re.escape(push["variable"]), re.escape(push["member"])
+    block = re.escape(push["struct_type"])
+    declarations = rf"\bconstant\s+{block}\s*&\s*{variable}\b"
+    structure = rf"\bstruct\s+{block}\b"
+    without_declarations = re.sub(declarations + "|" + structure, "", msl)
+    require(not re.search(rf"\b{block}\b", without_declarations), "unmodeled_push_struct_use")
+    value = re.compile(rf"\b{variable}\b")
+    member_read = re.compile(rf"\b{variable}\.{member}\[([^\]]+)\]")
+    dwords = set()
+    for use in value.finditer(without_declarations):
+        read = member_read.match(without_declarations, use.start())
+        if read:
+            index = read[1]
+            require(re.fullmatch(r"[0-9]+u?", index), "unsupported_dynamic_push_constant_access")
+            dwords.add(int(index.rstrip("u")))
+            continue
+        # SPIRV-Cross forwards the same global argument to generated helpers.
+        # All declarations of its structure type were checked above.
+        before = without_declarations[:use.start()].rstrip()
+        after = without_declarations[use.end():].lstrip()
+        require(before.endswith(("(", ",")) and after.startswith((",", ")")), "unmodeled_push_constant_access")
+    require(not dwords or max(dwords) < push["dwords"], "push_constant_access_outside_declared_range")
+    return sorted(dwords)
+
+
+def check_msl_varyings(abi, msl):
+    """Cross-check emitted user varyings with their SPIR-V declarations."""
+    vertex = abi["entry_point"] == "vertex_main"
+    expected = abi["outputs"] if vertex else abi["inputs"]
+    emitted = {}
+    for typename, loc, attribute in re.findall(
+        r"\b(\w+)\s+\w+\s+\[\[user\(locn([0-9]+)\)(?:,\s*([a-z_]+))?\]\]", msl
+    ):
+        location = int(loc)
+        require(location not in emitted, "duplicate_metal_varying_location")
+        emitted[location] = typename, attribute or "center_perspective"
+    require(set(emitted) == {item["location"] for item in expected}, "metal_varying_locations_disagree")
+    for item in expected:
+        base_types = {(32, "float"): "float", (16, "float"): "half", (32, "int"): "int",
+                      (32, "uint"): "uint", (16, "int"): "short", (16, "uint"): "ushort"}
+        base = base_types.get((item["width"], item["scalar"]))
+        require(base is not None, "unsupported_metal_varying_scalar")
+        typename = base + (str(item["components"]) if item["components"] > 1 else "")
+        interpolation = "center_perspective"
+        if not vertex:
+            require(not item["per_vertex"], "unsupported_per_vertex_fragment_parameter")
+            sampling = "sample" if item["sample"] else "centroid" if item["centroid"] else "center"
+            mode = "no_perspective" if item["no_perspective"] else "perspective"
+            interpolation = "flat" if item["flat"] else f"{sampling}_{mode}"
+        require(emitted[item["location"]] == (typename, interpolation),
+                f"metal_varying_type_or_interpolation_disagrees_at_{item['location']}")
+        item["metal_interpolation"] = interpolation
+
+
+def stage_abi(abi, msl):
+    """Check the generated signature and derive the discrete Metal upload ABI."""
+    expected = {"buffer": set(), "texture": set(), "sampler": set()}
+    signatures = {kind: set() for kind in expected}
+    size_indices = []
+    for resource in abi["resources"]:
+        namespace, _ = METAL_KIND[resource["type"]]
+        base, count = resource["metal_index"], resource["count"]
+        slots = set(range(base, base + count))
+        require(count > 0 and not slots & expected[namespace], "overlapping_metal_resource_slots")
+        expected[namespace].update(slots)
+        signatures[namespace].update(slots if namespace == "buffer" else {base})
+        resource["metal_namespace"] = namespace
+        resource["element_indices"] = sorted(slots)
+        if resource["needs_byte_size"]:
+            require(resource["type"] == "storage_buffer", "unexpected_size_table_resource")
+            size_indices.extend(sorted(slots))
+
+    table = abi["buffer_size_table_index"]
+    require((table is None) == (not size_indices), "size_table_declaration_mismatch")
+    if table is not None:
+        require(table not in expected["buffer"], "size_table_slot_collision")
+        expected["buffer"].add(table)
+        signatures["buffer"].add(table)
+        abi["buffer_size_table"] = {"metal_index": table, "uint_indices": sorted(size_indices),
+                                    "minimum_bytes": 4 * (max(size_indices) + 1),
+                                    "value": "visible_buffer_byte_length_after_binding_offset"}
+    else:
+        abi["buffer_size_table"] = None
+
+    push = abi["push_constant"]
+    if push is not None:
+        index = push["metal_index"]
+        require(index not in expected["buffer"], "push_constant_slot_collision")
+        expected["buffer"].add(index)
+        signatures["buffer"].add(index)
+        require(push["declared_bytes"] == 4 * push["dwords"], "invalid_push_constant_stride")
+        active = push_dwords(push, msl)
+        push["active_dwords"] = active
+        push["required_payload_bytes"] = (max(active, default=-1) + 1) * 4
+
+    emitted = {kind: {int(i) for i in re.findall(rf"\[\[{kind}\(([0-9]+)\)\]\]", msl)}
+               for kind in signatures}
+    require(emitted == signatures, "unmodeled_metal_resource_signature")
+    abi["function_constant_indices"] = sorted({int(i) for i in re.findall(
+        r"\[\[function_constant\(([0-9]+)\)\]\]", msl)})
+    abi["occupied_buffer_indices"] = sorted(expected["buffer"])
+    check_msl_varyings(abi, msl)
+    return abi
+
+
+def check_reflection(stage, abi, reflection, lowering=None):
+    expected = {(b["set"], b["binding"]): (b["kind"], b["count"], b) for b in reflection["bindings"]}
+    require(len(expected) == len(reflection["bindings"]), "duplicate_reflected_descriptor_binding")
+    for resource in abi["resources"]:
+        key = resource["set"], resource["binding"]
+        info = expected.pop(key, None)
+        require(info is not None, "missing_producer_descriptor")
+        kind, count, binding = info
+        require(kind == METAL_KIND[resource["type"]][1] and count == resource["count"],
+                "descriptor_layout_disagrees_with_producer")
+        if resource["type"] == "sampled_image":
+            require(binding.get("image_shape") == 1, "descriptor_image_shape_disagrees_with_producer")
+    require(not expected, "producer_descriptor_is_not_in_metal_abi")
+    push = abi["push_constant"]
+    size = len(reflection["push_constants"])
+    if push is not None:
+        require(reflection["push_constant_offset_bytes"] == 0 and
+                push["required_payload_bytes"] <= size <= push["declared_bytes"],
+                "push_payload_does_not_cover_metal_abi")
+    spec_ids = {item["id"] for item in reflection["specialization"]}
+    require(set(abi["function_constant_indices"]) <= spec_ids, "unbound_metal_function_constant")
+    if stage == "vertex":
+        emitted = {item["location"]: item["components"] for item in abi["inputs"]}
+        provided = {item["location"]: item["components"] for item in reflection["vertex_inputs"]}
+        require(emitted == provided, "metal_vertex_inputs_disagree_with_producer")
+        locations = set(reflection["parameter_exports"])
+        if lowering is not None:
+            locations.add(lowering["location"])
+        require({item["location"] for item in abi["outputs"]} == locations,
+                "metal_vertex_outputs_disagree_with_producer")
+
+
+def check_varyings(vertex, fragment, guest_parameters, lowering=None):
+    outputs = {io["location"]: io for io in vertex["outputs"]}
+    inputs = {io["location"]: io for io in fragment["inputs"]}
+    guest_locations = set()
+    for param in guest_parameters:
+        location = param["location"]
+        origin = param["source_location"]
+        require(location not in guest_locations and location == origin and not param["custom"],
+                f"unmodeled_guest_parameter_mapping_location_{location}")
+        guest_locations.add(location)
+        source, target = outputs.get(origin), inputs.get(location)
+        require(source is not None and target is not None, f"missing_guest_stage_varying_location_{location}")
+        require(all(source[k] == target[k] for k in ("scalar", "width", "components")),
+                f"incompatible_stage_varying_location_{location}")
+        require(target["flat"] == param["flat"] and target["per_vertex"] == param["per_vertex"],
+                f"incompatible_guest_interpolation_location_{location}")
+    for location in sorted(inputs.keys() - guest_locations):
+        name = inputs[location]["name"]
+        if lowering is not None and location == lowering["location"] and name == FRAGMENT_TOKEN:
+            source, target = outputs.get(location), inputs[location]
+            require(source is not None and source["name"] == VERTEX_TOKEN and
+                    all(io["components"] == 3 and io["scalar"] == "float" and io["width"] == 32 and
+                        io["metal_interpolation"] == "center_perspective" and not io["per_vertex"]
+                        for io in (source, target)), "invalid_generated_barycentric_linkage")
+            continue
+        if name in {FRAGMENT_TOKEN, "gl_BaryCoordNoPerspKHR", "gl_BarycentricReciprocalW"}:
+            raise ValueError(f"missing_emulated_barycentric_producer_location_{location}")
+        raise ValueError(f"unproved_fragment_stage_input_location_{location}")
+    if lowering is not None:
+        require(lowering["location"] in inputs.keys() - guest_locations, "missing_generated_barycentric_input")
+
+
+def pack(capture, frame, output, helper, validator, metal, metallib, assembler=None, disassembler=None):
+    capture_data = capture.read_bytes()
+    frame_bytes = frame.read_bytes()
+    frame_data = json.loads(frame_bytes)
+    require(frame_data["capture_sha256"] == sha(capture_data), "capture_digest_mismatch")
+    require(frame_data["compiler_revision"] == PRODUCER_REVISION and frame_data["spirv_target"] == "vulkan1.1",
+            "unsupported_shader_producer")
+    require(run(helper, "--revision") == CROSS_REVISION, "unexpected_spirv_cross_revision")
+
+    toolchain = {"spirv_cross_revision": CROSS_REVISION, "translator_sha256": sha(helper.read_bytes()),
+                 "validator_sha256": sha(validator.read_bytes()), "metal_sha256": sha(metal.read_bytes()),
+                 "metallib_sha256": sha(metallib.read_bytes()), "metal_version": run(metal, "--version"),
+                 "metallib_version": run(metallib, "--version"), "standard": METAL_STANDARD,
+                 "resource_mode": "discrete"}
+    if assembler is not None:
+        toolchain["spirv_assembler_sha256"] = sha(assembler.read_bytes())
+        toolchain["spirv_disassembler_sha256"] = sha(disassembler.read_bytes())
+        toolchain["barycentric_lowering"] = "perspective_triangle_list_basis"
+    toolchain_sha = sha(json_bytes(toolchain))
+    with tempfile.TemporaryDirectory(prefix="metal-pack-input-") as scratch:
+        snapshot = Path(scratch)
+        snapshot_inputs(frame_data, frame_bytes, frame.parent, snapshot)
+        manifest = verify(capture_data, snapshot, validator)
+        _, commands = capture_draws(capture_data)
+        output.mkdir()
+        (output / "metal").mkdir()
+        (output / "artifacts").mkdir()
+        (output / "diagnostics").mkdir()
+        cache = snapshot / "module-cache"
+        stage_cache, pair_cache, lowered = {}, {}, {}
+
+        def translate(stage, result, replacement=None):
+            digest = result["module_sha256"]
+            effective = replacement[1] if replacement else digest
+            key = sha((toolchain_sha + stage + digest + effective).encode("ascii"))
+            if key in stage_cache:
+                return stage_cache[key]
+            stem = f"artifacts/{key}"
+            msl, air, abi = [output / (stem + "." + ext) for ext in ("metal", "air", "json")]
+            state = {"module_sha256": digest, "translation_key": key}
+            try:
+                source = snapshot / result["module"]
+                if replacement:
+                    state.update(translated_spirv_path=replacement[0], translated_spirv_sha256=effective)
+                    source = output / replacement[0]
+                run(helper, source, stage, msl, abi)
+                remap = stage_abi(json.loads(abi.read_bytes()), msl.read_text())
+                save_json(abi, remap)
+                result_log = run(metal, f"-std={METAL_STANDARD}", f"-fmodules-cache-path={cache}",
+                                 "-c", msl, "-o", air)
+                if result_log:
+                    (output / f"diagnostics/{key}.log").write_text(result_log + "\n")
+                require(air.stat().st_size > 0, "empty_metal_air")
+                state.update(status="translated", entry_point=remap["entry_point"], binding_remap=remap,
+                             msl_path=stem + ".metal", msl_sha256=sha(msl.read_bytes()),
+                             air_path=stem + ".air", air_sha256=sha(air.read_bytes()),
+                             abi_path=stem + ".json", abi_sha256=sha(abi.read_bytes()))
+            except (KeyError, OSError, ValueError) as error:
+                state.update(status="unavailable", reason=str(error))
+            stage_cache[key] = state
+            return state
+
+        def lower(stage, result, lowering):
+            recipe = sha(json_bytes([stage, result["module_sha256"], lowering]))
+            if recipe not in lowered:
+                text_in, text_out = (snapshot / f"{recipe}-{ext}.spvasm" for ext in ("in", "out"))
+                run(disassembler, "--raw-id", snapshot / result["module"], "-o", text_in)
+                patch = vertex_module if stage == "vertex" else fragment_module
+                text_out.write_text(patch(text_in.read_text(), lowering))
+                binary = snapshot / f"{recipe}.spv"
+                run(assembler, "--target-env", "vulkan1.1", "--preserve-numeric-ids", text_out, "-o", binary)
+                run(validator, "--target-env", "vulkan1.1", binary)
+                data = binary.read_bytes()
+                digest = sha(data)
+                path = f"artifacts/{digest}.spv"
+                (output / path).write_bytes(data)
+                lowered[recipe] = path, digest
+            return lowered[recipe]
+
+        def link(vertex, fragment):
+            key = vertex["translation_key"], fragment["translation_key"]
+            if key not in pair_cache:
+                path = f"artifacts/{sha(''.join(key).encode('ascii'))}.metallib"
+                artifact = output / path
+                run(metallib, output / vertex["air_path"], output / fragment["air_path"], "-o", artifact)
+                library = artifact.read_bytes()
+                require(library.startswith(b"MTLB"), "invalid_metal_library_header")
+                pair_cache[key] = path, sha(library)
+            return pair_cache[key]
+
+        rows = []
+        for draw, command in zip(manifest["draws"], commands):
+            row = {k: draw[k] for k in ("ordinal", "packet_word_offset", "vertex_count", "first_vertex")}
+            row["source_status"] = draw["status"]
+            row["input_diagnostics"] = draw["missing_or_unsupported_inputs"]
+            row.update(status="unavailable")
+            reflections = {}
+            def make_stage(stage, lowering=None):
+                source = draw.get(stage, {})
+                if "module" not in source:
+                    return {"status": "unavailable", "reason": source.get("error", "source_stage_unavailable")}
+                replacement = lower(stage, source, lowering) if lowering is not None else None
+                stage_result = translate(stage, source, replacement).copy()
+                reflection = (snapshot / source["reflection"]).read_bytes()
+                stage_result.update(request_sha256=source["request_sha256"],
+                                    module_sha256=source["module_sha256"], guest_entry=source["guest_entry"],
+                                    reflection_path=source["reflection"], reflection_sha256=sha(reflection))
+                reflections[stage] = json.loads(reflection)
+                if stage_result["status"] == "translated":
+                    try:
+                        check_reflection(stage, stage_result["binding_remap"], reflections[stage], lowering)
+                    except ValueError as error:
+                        stage_result.update(status="unavailable", reason=str(error))
+                return stage_result
+
+            for stage in STAGES:
+                row[stage] = make_stage(stage)
+            if "pair_id" in draw:
+                row["pair_id"] = draw["pair_id"]
+                row["metal_translation_manifest"] = draw["metal_translation_manifest"]
+                sidecar = {"version": 1, "capture_sha256": manifest["capture_sha256"],
+                           "source_frame_sha256": sha(frame_bytes), "pair_id": draw["pair_id"],
+                           "toolchain_sha256": toolchain_sha, "status": "unavailable"}
+                try:
+                    require(all(row[s]["status"] == "translated" for s in STAGES), "stage_translation_or_abi_unavailable")
+                    lowering = None
+                    if assembler is not None:
+                        lowering = plan(row["vertex"]["binding_remap"], row["fragment"]["binding_remap"],
+                                        reflections["fragment"]["fragment_parameters"], command[-1],
+                                        row["first_vertex"], row["vertex_count"])
+                    if lowering is not None:
+                        row["unlowered_stage_keys"] = [row[stage]["translation_key"] for stage in STAGES]
+                        row["barycentric_lowering"] = sidecar["barycentric_lowering"] = lowering
+                        for stage in STAGES:
+                            row[stage] = make_stage(stage, lowering)
+                            require(row[stage]["status"] == "translated", "barycentric_stage_translation_unavailable")
+                    check_varyings(row["vertex"]["binding_remap"], row["fragment"]["binding_remap"],
+                                   reflections["fragment"]["fragment_parameters"], lowering)
+                    artifact, digest = link(*(row[s] for s in STAGES))
+                    sidecar.update(status="translated", artifact_path=artifact, artifact_sha256=digest)
+                    for stage in STAGES:
+                        sidecar[stage] = {k: row[stage][k] for k in (
+                            "request_sha256", "module_sha256", "entry_point", "binding_remap", "translation_key")}
+                        if lowering is not None:
+                            for field in ("translated_spirv_path", "translated_spirv_sha256"):
+                                sidecar[stage][field] = row[stage][field]
+                        sidecar[stage].update(artifact_path=artifact, artifact_sha256=digest)
+                    row["status"] = "translated"
+                except (ValueError, OSError) as error:
+                    sidecar["reason"] = str(error)
+                    row["reason"] = str(error)
+                path = output / row["metal_translation_manifest"]
+                if path.exists():
+                    require(path.read_bytes() == json_bytes(sidecar), "conflicting_pair_sidecar")
+                else:
+                    save_json(path, sidecar)
+                row["metal_translation_manifest_sha256"] = sha(path.read_bytes())
+            else:
+                row["reason"] = "source_pair_unavailable"
+            rows.append(row)
+        translated = sum(row["status"] == "translated" for row in rows)
+        save_json(output / "pack.json", {
+            "version": 1, "capture_sha256": manifest["capture_sha256"], "source_frame_sha256": sha(frame_bytes),
+            "origin": manifest["origin"], "submit_pc": manifest["submit_pc"],
+            "queue": manifest["queue"], "sequence": manifest["sequence"],
+            "toolchain": toolchain, "toolchain_sha256": toolchain_sha, "draws": rows,
+            "draw_count": len(rows), "translated_pairs": translated,
+            "unique_stage_attempts": len(stage_cache), "unique_linked_libraries": len(pair_cache),
+            "bound": False, "rendered": False, "presented": False,
+        })
+        print(f"ordered Metal pack draws={len(rows)} translated_pairs={translated} "
+              f"stage_attempts={len(stage_cache)} linked_libraries={len(pair_cache)}")
+        return 0 if rows and translated == len(rows) else 3
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("capture", "frame", "output", "helper", "validator"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--metal", type=Path)
+    parser.add_argument("--metallib", type=Path)
+    parser.add_argument("--spirv-as", type=Path, help="Enable verified triangle-list barycentric lowering")
+    parser.add_argument("--spirv-dis", type=Path, help="Required alongside --spirv-as")
+    args = parser.parse_args()
+    os.umask(0o077)
+    try:
+        metal = args.metal or Path(run("xcrun", "--find", "metal"))
+        metallib = args.metallib or metal.with_name("metallib")
+        require((args.spirv_as is None) == (args.spirv_dis is None), "supply_both_spirv_assembly_tools")
+        return pack(args.capture, args.frame, args.output.resolve(), args.helper.resolve(),
+                    args.validator.resolve(), metal.resolve(), metallib,
+                    args.spirv_as.resolve() if args.spirv_as else None,
+                    args.spirv_dis.resolve() if args.spirv_dis else None)
+    except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
+        print(f"metal_pack_error={error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

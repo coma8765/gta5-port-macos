@@ -49,3 +49,197 @@ are packed as bytes starting at `memory_offset_dword * 4` in the stage push
 constants when push constants are present. A renderer must map that ABI and the
 descriptor arrays through its SPIR-V translator and verify backing ranges
 against the captured resources before issuing the draw.
+
+## Ordered frame export and renderer contract
+
+`first_draw --frame CAPTURE.ps5s NEW_DIRECTORY` reduces the capture once and
+emits `frame.json` with one row per automatic draw, in packet order. Use the
+same private directory and `umask 077` precautions as for the paired tool.
+A successful process exit means every row has both stages and passed the
+exporter's input checks. Exit 3 means the manifest contains diagnostics or
+unavailable stages. Exit 1 means the capture or export failed. A consumer
+must require a complete, parseable manifest, including the final counts.
+
+Each row identifies the draw by ordinal, packet word offset, vertex count
+and first vertex. The frame identifies the origin, submit PC, queue,
+sequence, pinned compiler revision, and SHA-256 of the exact PS5S bytes.
+Check these fields against a fresh reduction of the input. A renderer
+should never match rows by ordinal alone. Both stage entries must match
+the draw's bound guest program addresses. Stage JSON retains the paired
+tool's version 2 reflection and draw identity and names the capture and
+module hashes. Validate each SPIR-V module and match its bytes, hash,
+word count, execution model and entry point before use.
+
+Stage compilation reuses an exact capture-local key for the pinned
+plain Vertex/Fragment route. It includes the verified code/header
+identities, the compiler's stage context, active linked stage and user
+words, descriptor context and binding layout. The capture is immutable
+for the lifetime of the cache. Independent stage keys form the pair ID.
+The fully reflected inputs stay specific to each draw even when module
+bytes are identical. The same SHA-256-named SPIR-V file can serve multiple
+rows. Keep each row's reflection when binding resources for that draw.
+
+The row has one of these statuses.
+
+- `available` has both modules and passed the exporter's varying and
+  captured static-input checks.
+- `blocked_inputs` has both modules, with inputs or varying linkage
+  still unresolved. The reasons and, when available, guest byte ranges
+  are in `missing_or_unsupported_inputs`.
+- `unavailable` is missing one or both stages. Inspect the row's input
+  diagnostics and stage `error` values. An error response retains its
+  ordered row and never stands in for a module.
+
+The `pair_id` is SHA-256 of the concatenated ASCII capture SHA-256,
+vertex request SHA-256 and fragment request SHA-256, in that order.
+`metal_translation_manifest` gives the relative handoff path
+`metal/<pair_id>.json` for rows with both modules. The exporter leaves
+that file to the Metal translation step. The renderer can translate a
+`blocked_inputs` row for diagnostics while retaining its input status.
+
+A version 1 Metal sidecar at that path carries `capture_sha256`,
+`pair_id`, `status` and `vertex` and `fragment` objects when translated.
+Each stage object records the source `request_sha256` and `module_sha256`,
+the relative translated artifact path, its `artifact_sha256`, its
+`entry_point`, and the translator's resource and binding remap.
+Use `status: "unavailable"` with a `reason` when translation fails.
+Record translator identity and options with the translation. The
+renderer must verify both source identities, translated artifact hashes
+and the stage remap. Draw-specific resource addresses and push data
+come from the producer's per-draw reflection. Do not construct Metal
+pipeline state from a pair ID alone.
+
+The exporter's byte-range checks cover vertex payload and reflected
+statically bounded guest reads. Dynamic or unbounded reads can still
+require ownership checks. Images produced by earlier draws or fills
+must be resolved against ordered surface versions, and stage exports
+give no dispatch, GPU completion, flip or presentation credit.
+`APS5_SRT_DEBUG=1` adds private per-stage trace boundaries for compiler
+descriptor reads. Protect that trace as capture-derived data.
+
+Run the offline regression with an authorized capture and a built
+`spirv-val` executable. The test independently inspects the draw packets,
+checks module and reflection identity for both stages and verifies that
+a failed export cannot replace an existing manifest.
+
+```sh
+python3 tools/anyps5/test_frame_export.py FIRST_DRAW CAPTURE.ps5s SPIRV_VAL
+```
+
+## Offline Metal pack
+
+Use the reviewed SPIRV-Cross build at revision
+`d8e3e2b141b8c8a167b2e3984736a6baacff316c`. This optional producer uses
+native SPIRV-Cross libraries for discrete macOS MSL 2.3 and the Apple
+Metal compiler and linker. Run with an authorized PS5S and its exact
+ordered export. Keep inputs and artifacts in private directories.
+
+```sh
+cmake -S tools/anyps5/metal -B METAL_HELPER_BUILD \
+  -DSPIRV_CROSS_ROOT=CROSS_SOURCE -DSPIRV_CROSS_BUILD=CROSS_BUILD
+cmake --build METAL_HELPER_BUILD
+python3 tools/anyps5/metal_pack.py CAPTURE.ps5s SOURCE_FRAME_DIR/frame.json \
+  NEW_PACK_DIRECTORY METAL_HELPER_BUILD/translate_stage SPIRV_VAL
+python3 tools/anyps5/test_metal_pack.py NEW_PACK_DIRECTORY CAPTURE.ps5s SOURCE_FRAME_DIR/frame.json
+```
+
+`NEW_PACK_DIRECTORY/pack.json` is the ordered index. Resolve the producer's
+`metal_translation_manifest` relative to the **pack directory**. The
+stage's source `reflection_path` is relative to the **source frame
+directory**. The pack records both the PS5S digest and exact source
+`frame.json` digest. The renderer must validate both, plus each
+ordered draw's identity, the sidecar hash, the stage request and module
+digests, the source reflection hash and the linked Metal artifact hash.
+
+A `translated` row has compatible reflected stage varyings and an
+offline-linked metallib containing the two named entry points. A row can
+translate while retaining `source_status: "blocked_inputs"`. Resolve
+those diagnostics before binding. An `unavailable` row records source
+failure, translation failure, ABI rejection or an incompatible pair
+interface. It retains any independently translated stages for diagnosis.
+Exit 3 means one or more rows are unavailable. Exit 1 means input
+verification or pack publication failed. Require a complete `pack.json`.
+
+The ABI records the Metal index of every descriptor array element in its
+buffer, texture or sampler namespace. Match each set/binding and array
+element against the per-draw source reflection and ordered resource state.
+Where present, the SSBO size table takes **the visible byte length after
+the binding offset** at the recorded uint index for each element. Read
+bounds from reflection are separate. Reserve every buffer index in
+`occupied_buffer_indices` before assigning vertex streams. If a push
+argument is present, upload the declared block size with the producer
+bytes at offset zero and preserve the required active dwords. The
+reviewed flat-dword layout permits zero padding past the supplied
+payload after all active reads are verified. If the generated function
+has no push argument, skip that upload. Match function constants and
+stage I/O to the reflected draw state.
+
+Physical artifacts deduplicate only when the source module bytes, stage
+and toolchain/options agree. Linked libraries also key both translated
+stages. Distinct draw reflection, captures and request identities keep
+their own binding records. The pack records translation and offline
+linking. Pipeline creation, resource binding, GPU execution and
+presentation require separate evidence.
+
+For inter-stage user varyings, the pack compares the original shader
+parameter location and source location with the vertex export, checks
+scalar type, width and vector size, and checks fragment interpolation
+decorations against the producer and the emitted MSL. An emulated
+barycentric input is a synthetic varying and needs its own producer.
+A numerically matching location occupied by an ordinary vertex
+parameter cannot supply that value. Such pairs remain explicitly
+unavailable even when their individual AIR files compile.
+
+### Perspective barycentrics for triangle lists
+
+Pass the pinned SPIRV-Tools executables `--spirv-as SPIRV_AS --spirv-dis SPIRV_DIS`
+to enable the optional triangle-list lowering. The pack verifies the original
+SPIR-V and confirms the pinned compiler's emulated smooth barycentric symbol.
+For the supported non-indexed triangle list, it creates a new vertex float3
+output, writes one-hot weights in input-vertex order, and moves the matching
+fragment input to that free location. Ordinary guest parameters stay at their
+original locations. The rasterizer applies center-perspective interpolation
+to the three weights. The pack declines custom or per-vertex payloads and
+any other synthetic interpolation input it cannot prove.
+
+A lowered pair records `barycentric_lowering` and both original and transformed
+SPIR-V digests. The renderer must issue a non-indexed triangle list using the
+recorded `vertex_start` and `vertex_count`. The transformed stages require
+no additional textures or buffers. They add one interpolated varying, and
+the vertex receives Metal's vertex ID. Keep source reflection associated with
+the original module; use the derived Metal sidecar for transformed linkage.
+
+`test_barycentric.py` builds a generated two-triangle control through the
+same rewriter. Compile `metal/test_barycentric.mm` with Foundation and Metal,
+then pass it the generated metallib and the genuine draw 20 and 22 metallibs.
+The test verifies unequal-W perspective weights with a nonzero vertex start
+and creates the genuine triangle PSOs using the corresponding attachment
+formats. The genuine PSO checks do not draw game pixels.
+
+For a descriptor ownership audit without Metal execution, call
+`sample_sources.descriptor_sources` with the active pixel user words,
+producer reflection, Metal binding ABI, known direct SGPR offsets and
+known SRT windows. The callback must resolve a single complete owned
+snapshot for each table. The audit joins descriptors in reflected array
+order, validates the image-to-sampler masks and returns each Metal slot
+with direct, table or null provenance. It does not materialize textures
+or assign surface versions. Run `test_sample_sources.py` for direct,
+table, null, incorrect ownership and incorrect sampler controls.
+
+## Dynamic storage proof for a renderer
+
+`prove_dynamic_storage.py CAPTURE.ps5s FRAME.json NEW_PROOF.json --packet-word OFFSET`
+requires `spirv-val` and `spirv-dis` (or their explicit paths). It validates the
+capture, reflected fragment binding and module identities and proves a narrow
+pattern in the unmodified SPIR-V. The dynamic element must be a captured,
+read-only type-0 strided storage view. Each dword load must be in the sole true
+successor of an unsigned index check against that same element's
+`OpArrayLength`, possibly as one term in a conjunction. The tool rejects
+pointer escapes, unmatched lengths, and views with insufficient captured bytes.
+
+The proof is separate from the ordered manifest and does not change its
+statuses. Consumers must check the four digests and the draw and binding
+identities. The Metal translation has to preserve the SPIR-V guard and bind
+the proved range at that array element. Its size-table entry must use exactly
+`range_bytes`, even if the host allocation is padded. Do not treat an arbitrary
+dynamic buffer diagnostic as covered by this proof.

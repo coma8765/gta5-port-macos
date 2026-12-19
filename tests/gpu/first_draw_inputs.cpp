@@ -60,9 +60,12 @@ void rewrite_window_register(SubmissionCapture& capture, bool present, Word valu
             Word reg = 0;
             std::memcpy(&reg, resource.bytes.data() + i, sizeof(reg));
             if (reg != 0x80) continue;
-            const Word replacement = present ? 0x80 : 0x81;
+            // Keep the context table length fixed by repeating its shader
+            // mask write when the fixture omits the window offset.
+            const Word replacement = present ? 0x80 : 0x8f;
+            const Word data = present ? value : 15;
             std::memcpy(resource.bytes.data() + i, &replacement, sizeof(replacement));
-            std::memcpy(resource.bytes.data() + i + sizeof(Word), &value, sizeof(value));
+            std::memcpy(resource.bytes.data() + i + sizeof(Word), &data, sizeof(data));
         }
 }
 

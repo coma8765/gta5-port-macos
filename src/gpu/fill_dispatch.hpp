@@ -9,6 +9,7 @@ namespace ps5::gpu {
 inline constexpr Word max_fill_threads = max_submission_bytes / 16;
 
 inline constexpr std::size_t max_fill_steps = 64;
+enum class FillBudget { snapshot, ordered_frame };
 
 struct FillFootprint {
     Address program{};
@@ -66,8 +67,9 @@ class FillDispatch {
     BufferExtent output;
     std::array<Word, 4> data;
 public:
-    explicit FillDispatch(const CommandEvent& cmd) {
-        if (cmd.count > max_fill_threads) throw Error{"invalid_fill_grid", cmd.offset};
+    explicit FillDispatch(const CommandEvent& cmd, FillBudget budget = FillBudget::snapshot) {
+        constexpr Word max_frame_threads = (32u * 1024u * 1024u) / 16;
+        if (cmd.count > (budget == FillBudget::ordered_frame ? max_frame_threads : max_fill_threads)) throw Error{"invalid_fill_grid", cmd.offset};
         const auto footprint = decode_fill_footprint(cmd);
         program = footprint.program;
         output = footprint.output;

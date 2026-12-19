@@ -61,6 +61,22 @@ int main() {
         auto events = CommandReducer{}.reduce_ordered({commands,state},0x8000);
         return tiled_target(std::get<CommandEvent>(events.at(0)));
     };
+    std::array<Word,8> half_image{Word(base >> 8), Word(base >> 40) | 0xc4700000u,
+        (179u << 14) | 79u, 0x91b00fac, 0, 0x700000u, 0, 0};
+    const auto half = tiled_image_geometry(half_image, TiledFormatPolicy::compiled);
+    check(half.format == TiledPixelFormat::rgba16_float && half.width == 320 &&
+          half.height == 180 && half.size == 589824 && half.row_bytes() == 2560);
+    const BufferExtent half_fill{base,16,36864,589824};
+    half.check_clear(half_fill, {1,2,1,2});
+    reject([&] { half.check_clear(half_fill, {1,2,2,1}); }, "nonuniform_clear");
+    reject([&] { (void)tiled_image_geometry(half_image); }, "unsupported_tiled_image");
+    half_image[1] = Word(base >> 40) | 0xc1d00000u;
+    half_image[3] = 0x91b0022c;
+    const auto rg = tiled_image_geometry(half_image, TiledFormatPolicy::compiled);
+    check(rg.format == TiledPixelFormat::rg16_float && rg.size == 393216 && rg.row_bytes() == 1280);
+    half_image[3] = 0x91b00fac;
+    reject([&] { (void)tiled_image_geometry(half_image, TiledFormatPolicy::compiled); }, "unsupported_tiled_image");
+
     check(target() == surface);
     for (Word i : {5,7,9,11,15}) {
         regs[i] ^= 1;

@@ -3,6 +3,28 @@
 #include "gpu/raster.hpp"
 
 namespace ps5::gpu {
+inline void configure_blend(MTLRenderPipelineColorAttachmentDescriptor* color,
+                            const BlendEquations& blend) {
+    constexpr MTLBlendFactor factors[]{
+        MTLBlendFactorZero, MTLBlendFactorOne, MTLBlendFactorSourceColor,
+        MTLBlendFactorOneMinusSourceColor, MTLBlendFactorSourceAlpha,
+        MTLBlendFactorOneMinusSourceAlpha, MTLBlendFactorDestinationAlpha,
+        MTLBlendFactorOneMinusDestinationAlpha, MTLBlendFactorDestinationColor,
+        MTLBlendFactorOneMinusDestinationColor, MTLBlendFactorSourceAlphaSaturated
+    };
+    constexpr MTLBlendOperation operations[]{
+        MTLBlendOperationAdd, MTLBlendOperationSubtract, MTLBlendOperationMin,
+        MTLBlendOperationMax, MTLBlendOperationReverseSubtract
+    };
+    color.blendingEnabled = blend.enabled;
+    color.sourceRGBBlendFactor = factors[static_cast<Word>(blend.color.source)];
+    color.destinationRGBBlendFactor = factors[static_cast<Word>(blend.color.destination)];
+    color.rgbBlendOperation = operations[static_cast<Word>(blend.color.operation)];
+    color.sourceAlphaBlendFactor = factors[static_cast<Word>(blend.alpha.source)];
+    color.destinationAlphaBlendFactor = factors[static_cast<Word>(blend.alpha.destination)];
+    color.alphaBlendOperation = operations[static_cast<Word>(blend.alpha.operation)];
+}
+
 inline void configure_blend(MTLRenderPipelineColorAttachmentDescriptor* color, BlendMode blend) {
     color.blendingEnabled = blend != BlendMode::disabled;
     color.rgbBlendOperation = MTLBlendOperationAdd;

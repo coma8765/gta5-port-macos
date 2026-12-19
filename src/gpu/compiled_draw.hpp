@@ -24,6 +24,8 @@ struct CompiledBinding {
     bool read_only;
     std::vector<Word> guest_descriptor, buffer_extent, buffer_read_bound;
     std::vector<bool> buffer_written, buffer_atomic;
+    std::vector<uint64_t> image_samplers;
+    std::optional<Word> image_shape;
 };
 
 struct CompiledSpecialization {
@@ -47,6 +49,8 @@ struct CompiledModule {
     Word push_offset;
     std::vector<uint8_t> push_constants;
     bool physical_addresses;
+    Word runtime_image_count, memory_offset_dword, shader_data_dwords;
+    std::vector<Word> shader_data_user_words;
 };
 
 struct CompiledDraw {
@@ -58,5 +62,6 @@ inline constexpr std::size_t max_compiled_draw_bytes = 4 * 1024 * 1024;
 
 struct BoundCompiledDraw { CommandEvent draw; Word reset_state; };
 
+void validate_compiled_draw(const CompiledDraw&, const SubmissionCapture&, const CommandEvent&);
 BoundCompiledDraw bind_compiled_draw(const CompiledDraw&, const SubmissionCapture&);
 }

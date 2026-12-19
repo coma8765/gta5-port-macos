@@ -4,6 +4,7 @@
 #include "filter_submission.hpp"
 #include "procedural_submission.hpp"
 #include "streamed_viewports.hpp"
+#include "mixed_sequence.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -15,6 +16,28 @@ using namespace ps5::gpu;
 int main(int argc, char** argv) {
     if (argc != 2) return 1;
     const std::string_view mode = argv[1];
+    if (mode == "ordered_frame" || mode == "ordered_manifest_rows" ||
+        mode == "ordered_sampled_release" || mode == "ordered_target_release" ||
+        mode == "ordered_unknown_release" || mode == "ordered_slot1" ||
+        mode == "ordered_stale_flip") {
+        const bool manifest_rows = mode == "ordered_manifest_rows";
+        auto ordered = mixed_sequence::fixture(false, manifest_rows ? 1 : 6,
+                                               mode == "ordered_sampled_release", manifest_rows);
+        if (mode == "ordered_slot1") ordered.commands.words[4] = 1;
+        if (mode == "ordered_stale_flip") {
+            mixed_sequence::acquire(ordered);
+            mixed_sequence::clear(ordered, mixed_sequence::combined, 0x001e140a);
+        }
+        if (mode == "ordered_target_release" || mode == "ordered_unknown_release") {
+            const auto target = mixed_sequence::image(mixed_sequence::combined);
+            const Word control = mode == "ordered_unknown_release" ? 0xa0000000 : 0x20000000;
+            ordered.commands.words.insert(ordered.commands.words.end(),
+                {0xc0064900, 0x52d, control, static_cast<Word>(target), static_cast<Word>(target >> 32), 1, 0, 0});
+        }
+        const auto bytes = encode_submission(ordered);
+        std::cout.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        return std::cout ? 0 : 1;
+    }
     auto c = observed_fixture();
     auto bytes = [&](Address address) -> auto& {
         auto r = std::ranges::find(c.resources, address, &Resource::address);

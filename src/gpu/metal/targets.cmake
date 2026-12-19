@@ -2,8 +2,8 @@
 # Objective-C++, a device, a window or a CPU execution backend.
 add_library(ps5_gpu_metal STATIC
     src/gpu/metal/fill_renderer.mm
-    src/gpu/metal/batch_renderer.mm)
-target_compile_options(ps5_gpu_metal PRIVATE -fobjc-arc)
+    src/gpu/metal/batch_renderer.mm src/gpu/metal/ordered_frame.cpp)
+target_compile_options(ps5_gpu_metal PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
 target_link_libraries(ps5_gpu_metal PUBLIC ps5_gpu PRIVATE
     "-framework Metal" "-framework Foundation")
 
@@ -125,4 +125,12 @@ if(BUILD_TESTING)
     target_link_libraries(gpu_mixed_color_test PRIVATE ps5_gpu_metal)
     add_test(NAME gpu.metal.mixed_color COMMAND gpu_mixed_color_test)
     set_tests_properties(gpu.metal.mixed_color PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+endif()
+
+if(BUILD_TESTING)
+    add_executable(gpu_compiled_sampling_test tests/gpu/compiled_sampling.mm)
+    target_compile_options(gpu_compiled_sampling_test PRIVATE -fobjc-arc)
+    target_link_libraries(gpu_compiled_sampling_test PRIVATE ps5_gpu_metal)
+    add_test(NAME gpu.compiled.sampling COMMAND gpu_compiled_sampling_test)
+    set_tests_properties(gpu.compiled.sampling PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 endif()

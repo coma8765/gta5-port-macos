@@ -1,10 +1,13 @@
 #include "live.hpp"
 #include "macos/runtime_worker.hpp"
+#include "runtime/submission_registration.hpp"
 #include <fcntl.h>
 #include "../gpu/diagnostics.hpp"
 #include "../gpu/save.hpp"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
+#include <sstream>
 #include <cerrno>
 #include <csignal>
 #include <iomanip>
@@ -46,8 +49,41 @@ bool qualify(bool pad) {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+// Serialize from the same bytes written by --capture-submission. Extra
+// receipt fields remain compatible with the ordered replay registration input.
+std::string registration_receipt(const ps5::runtime::Result& result, std::span<const uint8_t> bytes) {
+    const auto& registration = result.submission_registration;
+    if (!registration) return R"({"status":"registration_not_observed"})";
+
+    std::ostringstream out;
+    try {
+        const auto& capture = *result.submission_for_file();
+        const auto decoded = ps5::runtime::decode_dynamic_frame_metadata(capture);
+        const auto& frame = *decoded.frame;
+        const auto attachment = ps5::runtime::match_registered_attachment(frame, *registration);
+        std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> digest{};
+        CC_SHA256(bytes.data(), static_cast<CC_LONG>(bytes.size()), digest.data());
+        out << R"({"status":"matched","version":1,"capture_sha256":")" << std::hex << std::setfill('0');
+        for (const auto byte : digest) out << std::setw(2) << unsigned(byte);
+        out << std::dec << R"(","queue":)" << capture.queue_id
+            << R"(,"sequence":)" << capture.sequence << R"(,"submit_pc":)" << capture.submit_pc
+            << R"(,"dcb_address":)" << capture.commands.address
+            << R"(,"dcb_words":)" << capture.commands.words.size()
+            << R"(,"handle":)" << registration->handle << R"(,"slot":)" << frame.flip.buffer
+            << R"(,"slot_addresses":[)" << registration->addresses[0] << ',' << registration->addresses[1]
+            << R"(],"flip_packet_word_offset":)" << frame.flip.offset
+            << R"(,"attachment_draw_word_offset":)" << attachment.draw_offset
+            << R"(,"address":)" << attachment.surface.address << R"(,"width":)" << attachment.surface.width
+            << R"(,"height":)" << attachment.surface.height
+            << R"(,"row_bytes":)" << attachment.surface.width * 4 << '}';
+    } catch (const ps5::gpu::Error& error) {
+        out << R"({"status":"rejected","reason":)" << std::quoted(error.reason) << '}';
+    }
+    return out.str();
+}
+
 void print(const ps5::runtime::LiveReport& report, const char* file_status = "none",
-           std::optional<bool> user_initiated = {}) {
+           std::optional<bool> user_initiated = {}, std::string_view receipt = {}) {
     const auto& r = report.result;
     auto number = [](std::optional<uint64_t> n) { return n ? std::to_string(*n) : "null"; };
     auto reason = r.reason;
@@ -145,6 +181,7 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
         : (r.graphics_error ? "rejected" : r.submission ? "decoded" : "not_reached");
     std::cout << R"(,"graphics_submission":)" << std::quoted(status)
               << R"(,"capture_file":)" << std::quoted(file_status);
+    if (!receipt.empty()) std::cout << R"(,"submission_registration":)" << receipt;
     if (r.dynamic_frame) {
         const auto& frame = *r.dynamic_frame;
         std::cout << R"(,"frame_decoded":)" << frame.decoded
@@ -162,6 +199,10 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
             std::cout << R"(,"frame_geometry_reason":)" << std::quoted(frame.geometry_reason);
         if (frame.fragment_phase_prefix_reason)
             std::cout << R"(,"frame_fragment_phase_prefix_reason":)" << std::quoted(frame.fragment_phase_prefix_reason);
+        if (frame.frame_descriptor_reason)
+            std::cout << R"(,"frame_descriptor_reason":)" << std::quoted(frame.frame_descriptor_reason);
+        if (frame.frame_descriptor_ranges)
+            std::cout << R"(,"frame_descriptor_ranges":)" << *frame.frame_descriptor_ranges;
         if (frame.reason)
             std::cout << R"(,"frame_reason":)" << std::quoted(frame.reason);
     }
@@ -291,16 +332,19 @@ int main(int argc, char** argv) {
     limits.dynamic_agc = dynamic_agc;
     auto report = ps5::runtime::live(argv[1], mode, limits);
     const char* file_status = "none";
+    std::string receipt;
     if (capture && report.result.submission) {
         try {
-        ps5::gpu::save_capture(capture_file, ps5::gpu::encode_submission(*report.result.submission_for_file()));
+            const auto bytes = ps5::gpu::encode_submission(*report.result.submission_for_file());
+            ps5::gpu::save_capture(capture_file, bytes);
             file_status = "saved";
+            receipt = registration_receipt(report.result, bytes);
         } catch (const std::runtime_error& error) {
             print(report, error.what(), user_initiated);
             return 1;
         }
     }
-    print(report, file_status, user_initiated);
+    print(report, file_status, user_initiated, receipt);
     return std::cout && report.unchanged == true &&
            (execute ? report.verified : report.result.reason == "prepared") ? 0 : 1;
 }

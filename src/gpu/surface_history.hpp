@@ -14,10 +14,13 @@ struct SurfaceState {
 };
 
 // Value snapshots stay valid across overwrites and destruction of the history.
-struct SurfaceDependencies {
-    const std::array<std::optional<SurfaceState>, 3> sampled;
+template<size_t Slots>
+struct SurfaceVersions {
+    const std::array<std::optional<SurfaceState>, Slots> sampled;
     const SurfaceState before, after;
 };
+
+using SurfaceDependencies = SurfaceVersions<3>;
 
 // One ordered PS5S frame. Tracks dependencies for encoding only. Neither a
 // validated acquire nor a recorded writer establishes actual GPU completion.
@@ -37,8 +40,8 @@ class SurfaceHistory {
     }
 
     Entry& lookup(TiledSurface surface, std::size_t offset) {
-        const auto [address, width, height, size] = surface;
-        if (surface != rgba_tiles(address, width, height))
+        const auto [address, width, height, size, format] = surface;
+        if (surface != color_tiles(address, width, height, format))
             throw Error{"tiled_extent", offset, address, size, "resource"};
         for (auto& entry : entries) {
             if (entry.extent.address != address) {
@@ -106,10 +109,16 @@ public:
     }
 
     SurfaceDependencies draw(std::array<std::optional<TiledSurface>, 3> sampled,
-                             TiledSurface target, std::size_t offset) try {
+                             TiledSurface target, std::size_t offset) {
+        return draw_slots(sampled, target, offset);
+    }
+
+    template<size_t Slots>
+    SurfaceVersions<Slots> draw_slots(const std::array<std::optional<TiledSurface>, Slots>& sampled,
+                                     TiledSurface target, std::size_t offset) try {
         ordered(offset);
-        std::array<Entry*, 3> sources{};
-        std::array<std::optional<SurfaceState>, 3> reads{};
+        std::array<Entry*, Slots> sources{};
+        std::array<std::optional<SurfaceState>, Slots> reads{};
         for (std::size_t i = 0; i < sampled.size(); ++i) {
             if (!sampled[i]) continue;
             const auto& surface = *sampled[i];

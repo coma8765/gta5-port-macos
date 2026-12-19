@@ -64,7 +64,8 @@ struct FillProducer {
 // Resolve only the earliest real draw. This deliberately does not decode or
 // require later fragment profiles: a later unsupported draw cannot invalidate
 // an independently provable first-draw dependency plan.
-inline FirstDrawInputs first_draw_inputs(const SubmissionCapture& capture) {
+inline FirstDrawInputs first_draw_inputs(const SubmissionCapture& capture,
+                                        bool full_fragment_phase_view = false) {
     validate_submission(capture, runtime_layout(capture.origin));
 
     std::vector<Snapshot> memory;
@@ -141,7 +142,9 @@ inline FirstDrawInputs first_draw_inputs(const SubmissionCapture& capture) {
         const auto phase = phase_buffer(*draw);
         const auto load = phase.load_address<1>(0x570);
         add(FirstDrawDependencyKind::fragment_phase, load, sizeof(Word));
-        const BufferRange prefix{phase.address(), load - phase.address() + sizeof(Word)};
+        const auto size = full_fragment_phase_view ? phase.size_bytes()
+                                                   : load - phase.address() + sizeof(Word);
+        const BufferRange prefix{phase.address(), size};
         const auto write_may_alias = [&](const OrderedEvent& event) {
             const auto* sync = std::get_if<SyncEvent>(&event);
             if (!sync || sync->offset >= draw->offset) return false;
@@ -212,7 +215,8 @@ inline FirstDrawInputs first_draw_inputs(const SubmissionCapture& capture) {
         // when this reducer verified reset_state == 0; explicit CX writes win.
         (void)resolve_raster(*draw, target_surface.width, target_surface.height,
                              frame.reset_state == 0 ? WindowOffset::verified_reset_zero
-                                                    : WindowOffset::unknown);
+                                                    : WindowOffset::unknown,
+                             FramePolicy::generic);
         try {
             surface_dependencies.emplace(history.draw(surfaces, target_surface, draw->offset));
             result.surface_history_valid = true;
