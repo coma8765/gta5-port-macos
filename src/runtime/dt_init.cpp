@@ -489,6 +489,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (nid(acquire_nid)) return Service::acquire;
             if (nid(draw_auto_nid)) return Service::draw_auto;
             if (suspended_dcbs && services::rand_binding(binding, event.exit.trap_pc)) return Service::random;
+            if (suspended_dcbs && services::ngs2_voice_get_port_info_binding(binding, event.exit.trap_pc))
+                return Service::port_info;
+            if (suspended_dcbs && services::pad_set_vibration_binding(binding, event.exit.trap_pc))
+                return Service::pad_vibration;
             if (suspended_dcbs && services::ngs2_voice_run_binding(binding, event.exit.trap_pc) &&
                 stack_word(engine, event.exit.state.rsp) == main.topology_bias + 0x184be)
                 return Service::sampler_gain;
@@ -646,6 +650,33 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         case Service::random: {
             const auto ok = run(services::rand_binding, [&](const auto&) { return random.next(); });
             if (ok) ++continued_calls;
+            return ok;
+        }
+        case Service::port_info:
+        case Service::pad_vibration: {
+            auto owner = std::ranges::find_if(main.update_calls, [&](const auto& candidate) {
+                return candidate.service == *service && candidate.trap_pc == site.trap_pc &&
+                       candidate.return_pc == site.return_pc && candidate.rsp == site.rsp;
+            });
+            if (owner == main.update_calls.end())
+                throw std::runtime_error("unverified_live_platform_caller");
+            const bool port = *service == Service::port_info;
+            const auto ok = run(port ? services::ngs2_voice_get_port_info_binding : services::pad_set_vibration_binding,
+                                [&](const auto& args) {
+                if (!port) {
+                    if (!returned_pad || args.rdi != *returned_pad || args.rsi != owner->output)
+                        throw std::runtime_error("invalid_platform_call");
+                    return pad.set_vibration(engine.memory(), args.rdi, args.rsi);
+                }
+                const auto index = stack_word(engine, args.rsp + 32);
+                if (args.rbp != args.rsp + 72 || args.rdx != owner->output || args.rcx != 24 ||
+                    index >= services::Ngs2::sampler_voices ||
+                    stack_word(engine, args.rsp + 24) != owner->source + 8 * index ||
+                    stack_word(engine, owner->source + 8 * index) != args.rdi)
+                    throw std::runtime_error("invalid_sampler_port_caller");
+                return ngs2.voice_get_port_info(engine.memory(), args.rdi, args.rsi, args.rdx, args.rcx);
+            });
+            if (ok) ++platform_calls;
             return ok;
         }
         case Service::sampler_gain: {
