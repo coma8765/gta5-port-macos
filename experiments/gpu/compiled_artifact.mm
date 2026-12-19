@@ -332,21 +332,33 @@ struct PreparedPipeline {
 
 PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& compiled, const CommandEvent& draw,
                                   Word reset_state, TiledSurface target, const PrimitiveViews& views,
-                                  std::span<const Snapshot> snapshots, std::span<const uint8_t> lib) {
+                                  std::span<const Snapshot> snapshots, std::span<const uint8_t> lib,
+                                  bool after_suspend = false) {
     const auto reject = [&](const char* reason) {
         return Error{reason, draw.offset, 0, 0, "renderer"};
     };
     const auto context = [&](Word reg) {
         const auto explicit_value = draw.get(reg);
         if (explicit_value) return *explicit_value;
-        if (reset_state != 0) throw reject("unknown_compiled_fixed_function_state");
-        return Word{0};
+        if (reset_state == 0) return Word{0};
+        // AnyPS5 7251c7a8 erases queue 0's register state after SuspendPoint.
+        // QueueState.hpp::BuildInitialContextRegisters defines these exact
+        // defaults. Do not model absent SH data or unlisted context registers.
+        if (after_suspend) {
+            switch (reg) {
+            case 0xa200:
+            case 0xa204:
+            case 0xa205: return Word{0};
+            case 0xa292: return Word{2};
+            }
+        }
+        throw reject("unknown_compiled_fixed_function_state");
     };
     if ((context(0xa200) & 0xf) || (context(0xa205) & ~Word{4}) ||
         (context(0xa292) & 1) || (context(0xa204) & 0x0c000000))
         throw reject("unsupported_compiled_fixed_function_state");
     const auto raster = resolve_raster(draw, target.width, target.height,
-        reset_state == 0 ? WindowOffset::verified_reset_zero : WindowOffset::unknown,
+        reset_state == 0 || after_suspend ? WindowOffset::verified_reset_zero : WindowOffset::unknown,
         FramePolicy::generic);
     const auto target_mask = draw.require(0xa08e);
     const auto shader_mask = draw.require(0xa08f);
@@ -783,6 +795,7 @@ struct OrderedArtifact {
 
 struct RegistrationReceipt {
     Word flip_offset, attachment_offset;
+    bool after_suspend{};
 };
 
 RegistrationReceipt read_registration_receipt(NSDictionary* record, const SubmissionCapture& capture,
@@ -804,7 +817,16 @@ RegistrationReceipt read_registration_receipt(NSDictionary* record, const Submis
     const auto second = rgba_tiles(addresses[1], registration.width, registration.height);
     const auto [low, high] = std::minmax(first.address, second.address);
     if (high - low < first.size) fail("ordered_registration_receipt_slot_overlap");
-    return {word(record[@"flip_packet_word_offset"]), word(record[@"attachment_draw_word_offset"])};
+    bool after_suspend = false;
+    if (record[@"queue_initial_state"] || record[@"suspend_after_sequence"]) {
+        if (![@"after_suspend" isEqual:record[@"queue_initial_state"]] ||
+            capture.origin != Origin::live || capture.queue_id != 1 || capture.sequence <= 1 ||
+            word(record[@"suspend_after_sequence"]) != capture.sequence - 1)
+            fail("ordered_registration_suspend_mismatch");
+        after_suspend = true;
+    }
+    return {word(record[@"flip_packet_word_offset"]), word(record[@"attachment_draw_word_offset"]),
+            after_suspend};
 }
 
 std::string artifact_path(const std::filesystem::path& root, id value) {
@@ -1156,7 +1178,7 @@ void export_completion(const char* directory_name, const OrderedFrameReplay& pla
 int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture& capture,
                          std::span<const OrderedArtifact> artifacts, std::vector<uint8_t>& rgba,
                          const char* completion_dir, NSString* capture_hash, NSString* manifest_hash,
-                         NSString* receipt_hash) {
+                         NSString* receipt_hash, bool after_suspend) {
     const auto reject = [](const char* reason, size_t offset = 0) {
         return Error{reason, offset, 0, 0, "renderer"};
     };
@@ -1190,7 +1212,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         const auto fragment = ordered_fragment_resources(compiled.fragment, draw, snapshots, plan.fills, plan.writes,
                                                          proof ? &*proof : nullptr);
         auto pipeline = prepare_pipeline(device, compiled, draw, plan.reset_state, plan.draws[i].target,
-                                         views, snapshots, artifacts[i].library);
+                                         views, snapshots, artifacts[i].library, after_suspend);
         plan.writes.require_unchanged(views.vertex_descriptor_address(), 32, draw.offset);
         plan.writes.require_unchanged(views.selectors_address(), 8, draw.offset);
         plan.writes.require_unchanged(pipeline.vertices.address, pipeline.vertices.bytes.size(), draw.offset);
@@ -1443,6 +1465,9 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                 return sampled.images;
             }, diagnostic_prefix);
         if (plan.complete && !profile_control && plan.draws.size() != entries.count) fail("extra_ordered_draw_artifact");
+        const bool after_suspend = plan.reset_state == no_frame_reset_packet && receipt && receipt->after_suspend;
+        if (plan.reset_state == no_frame_reset_packet && (!after_suspend || profile_control))
+            fail("ordered_frame_missing_reset_provenance");
         if (receipt && plan.flip.offset != receipt->flip_offset)
             throw Error{"ordered_registration_receipt_flip_mismatch", plan.flip.offset, 0, 0, "packet"};
         if (receipt && plan.complete && plan.flip_writer.offset != receipt->attachment_offset)
@@ -1475,7 +1500,7 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
             rc = batch.run_target(renderer, plan.flip_target.address, rgba);
         } else {
             rc = run_ordered_compiled(plan, capture, artifacts, rgba, completion_dir,
-                                      digest(bytes), manifest_hash, digest(receipt_bytes));
+                                      digest(bytes), manifest_hash, digest(receipt_bytes), after_suspend);
         }
         if (rc) {
             std::cerr << "reason=" << (rc == 77 ? "metal_unavailable" : "ordered_execution_failed") << " stage=renderer\n";
