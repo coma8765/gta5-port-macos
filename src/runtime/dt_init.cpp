@@ -795,7 +795,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             throw std::runtime_error("invalid_continuing_device_state");
         const auto& range = *main.continuation;
         const auto sp = event.exit.state.rsp;
-        if (sp < range.stack_begin || sp >= range.stack_end || range.stack_end - sp < 8)
+        if (!continuation_stack_contains(range, sp, 8))
             throw std::runtime_error("invalid_continuing_device_stack");
         const auto ret = stack_word(engine, sp);
         const auto target = direct_call_return_target(init, ret,
@@ -1050,7 +1050,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t save_point{}, formatted_address{};
     std::array<uint8_t, 64> formatted{};
     size_t formatted_length{};
-    bool continuing_save_path_pending = false;
+    std::optional<std::array<PlatformCall, 2>> pending_save_lookup;
     uint64_t continuing_sampler_block_frame{};
     auto format_save_path = [&](const PlatformCall& call, const auto& args) {
         if (!save_point || args.rdi != call.output || args.rsi != call.length ||
@@ -1296,7 +1296,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                    "invalid_agc_suspend_call", "invalid_agc_suspend_return", thunk)) return event;
                 ++suspended_dcbs;
                 copied_pad_history = false;
-                continuing_save_path_pending = false;
+                pending_save_lookup.reset();
                 ++platform_calls;
                 dynamic_agc_state.reset();
                 dynamic_agc_active = false;
@@ -1308,9 +1308,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 suspended_dcbs && mount && event.exit.trap_pc == mount->trap_pc) {
                 const auto& before = event.exit.state;
                 const auto bias = main.topology_bias;
-                if (event.thread != main_thread || joining || !returned_user || *returned_user != 1 ||
+                if (event.thread != main_thread || joining || !returned_user || *returned_user != 1 || !main.continuation ||
                     returned_dcbs != suspended_dcbs || lookup != main.launch_calls.end() ||
-                    before.rsp != mount->rsp || before.rbp != before.rsp + 0x158)
+                    !continuation_stack_contains(*main.continuation, before.rsp, 0x168) ||
+                    before.rbp != before.rsp + 0x158)
                     throw std::runtime_error("invalid_continuing_save_frame");
                 const auto parent = stack_word(engine, before.rbp + 8);
                 uint32_t mode;
@@ -1322,8 +1323,16 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         engine.read(at, bytes);
                     }) != bias + 0x1de30)
                     throw std::runtime_error("invalid_continuing_save_caller");
+                std::optional<std::array<PlatformCall, 2>> following_lookup;
+                if (main.continuing_save_lookup && parent == bias + 0x1e278) {
+                    following_lookup = rebase_save_lookup(*main.continuing_save_lookup, mount->rsp,
+                        before.rsp, stack_word(engine, before.rbp), *main.continuation);
+                    if (!following_lookup) throw std::runtime_error("invalid_continuing_save_lookup_frame");
+                }
+                auto call = *mount;
+                call.rsp = before.rsp;
                 pending_boundary = true;
-                if (!platform_call(*mount, services::save_mount_binding, [&](const auto& args) {
+                if (!platform_call(call, services::save_mount_binding, [&](const auto& args) {
                         if (args.rdi != mount->source || args.rsi != mount->output ||
                             stack_word(engine, args.rdi + 8) != mount->source - 40)
                             throw std::runtime_error("invalid_continuing_save_arguments");
@@ -1335,14 +1344,36 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     save_point = mount->output;
                     formatted_address = 0;
                 }
-                continuing_save_path_pending = mode == 32 && saves.active() && save_point == mount->output &&
-                    (event.exit.state.rax == 0 || event.exit.state.rax == services::SaveMount::busy);
-                if (continuing_save_path_pending) formatted_address = 0;
+                pending_save_lookup.reset();
+                if (following_lookup && saves.active() && save_point == mount->output &&
+                    (event.exit.state.rax == 0 || event.exit.state.rax == services::SaveMount::busy)) {
+                    pending_save_lookup = following_lookup;
+                    formatted_address = 0;
+                }
                 ++platform_calls;
                 continue;
             }
-            if (const auto& lookup_sites = main.continuing_save_lookup;
-                continuing_save_path_pending && lookup_sites &&
+            if (suspended_dcbs && services::save_unmount_binding(binding, event.exit.trap_pc)) {
+                const auto sp = event.exit.state.rsp;
+                if (event.thread != main_thread || joining || !main.continuation ||
+                    returned_dcbs != suspended_dcbs || lookup != main.launch_calls.end() ||
+                    !continuation_stack_contains(*main.continuation, sp, 8))
+                    throw std::runtime_error("invalid_continuing_save_unmount_state");
+                const PlatformCall call{Service::save_unmount, event.exit.trap_pc, stack_word(engine, sp), sp, save_point};
+                pending_boundary = true;
+                if (!platform_call(call, services::save_unmount_binding, [&](const auto& args) {
+                        if (!save_point || args.rsi != save_point)
+                            throw std::runtime_error("invalid_continuing_save_unmount_point");
+                        return saves.unmount(engine.memory(), args.rdi, args.rsi, save_data_initialized());
+                    }, "invalid_continuing_save_unmount", "invalid_continuing_save_unmount_return")) return event;
+                if (!saves.active()) {
+                    save_point = formatted_address = 0;
+                    pending_save_lookup.reset();
+                }
+                ++platform_calls;
+                continue;
+            }
+            if (const auto& lookup_sites = pending_save_lookup; lookup_sites &&
                 (event.exit.trap_pc == lookup_sites->front().trap_pc ||
                  event.exit.trap_pc == lookup_sites->back().trap_pc)) {
                 const auto& [format, stat] = *lookup_sites;
@@ -1373,7 +1404,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     if (!platform_call(stat, services::kernel_stat_binding, [&](const auto& args) {
                             return stat_save_path(stat, args);
                         }, "invalid_continuing_save_stat", "invalid_continuing_save_stat_return")) return event;
-                    continuing_save_path_pending = false;
+                    pending_save_lookup.reset();
                 }
                 ++platform_calls;
                 continue;

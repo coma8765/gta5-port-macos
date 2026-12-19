@@ -990,6 +990,30 @@ void repeated_lookup() {
           "shared mount with separate path buffers");
 }
 
+void save_lookup_frames() {
+    constexpr uint64_t template_mount = 0x7ffe0978;
+    constexpr uint64_t path = template_mount + 0x1f8;
+    const std::array lookup{
+        PlatformCall{Service::format, 0x7000005e, 0x81dc88, template_mount + 0x140, path, 0x900000, 64, 0x920000},
+        PlatformCall{Service::save_stat, 0x70000060, 0x81e2a0, template_mount + 0x160, template_mount + 0x180, path},
+    };
+    LibcContinuation stack{};
+    stack.stack_begin = 0x7ff90000;
+    stack.stack_end = 0x7fff0000;
+    constexpr uint64_t deeper_mount = 0x7ffb9938;
+    const auto caller = deeper_mount + 0x248;
+    const auto calls = rebase_save_lookup(lookup, template_mount, deeper_mount, caller, stack);
+    check(calls && calls->front().rsp == deeper_mount + 0x140 && calls->front().output == deeper_mount + 0x1f8 &&
+          calls->back().rsp == deeper_mount + 0x160 && calls->back().output == deeper_mount + 0x180 &&
+          calls->back().source == calls->front().output && calls->front().options == lookup.front().options,
+          "save lookup changed a fixed argument or used stale stack storage");
+    check(!rebase_save_lookup(lookup, template_mount, deeper_mount, caller + 16, stack),
+          "save lookup accepted a different caller frame");
+    const auto truncated_mount = stack.stack_end - 0x248;
+    check(!rebase_save_lookup(lookup, template_mount, truncated_mount, stack.stack_end, stack),
+          "save lookup admitted an out-of-stack caller frame");
+}
+
 void update_copy() {
     const auto [read, write] = update_copy_sites(0x800000, frame);
     check(read.source == application_storage + 0x754a0 + 0x32fb4 && write.output == read.source &&
@@ -2103,6 +2127,7 @@ int main(int argc, char** argv) try {
     frame_call_order();
     voice_return_counts();
     repeated_lookup();
+    save_lookup_frames();
     update_copy();
     for (const auto& site : state_copy_sites(0x800000, frame)) state_copy(site);
     nested_gain();

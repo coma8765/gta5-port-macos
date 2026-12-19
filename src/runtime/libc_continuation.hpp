@@ -9,6 +9,26 @@
 #include <bit>
 
 namespace ps5::runtime {
+inline bool continuation_stack_contains(const LibcContinuation& range, uint64_t start, uint64_t bytes) {
+    return start >= range.stack_begin && start < range.stack_end && bytes <= range.stack_end - start;
+}
+
+// The saved caller frame owns the formatter and stat buffers even when the
+// same guest code is reached deeper in the stack.
+inline std::optional<std::array<PlatformCall, 2>> rebase_save_lookup(
+        std::array<PlatformCall, 2> calls, uint64_t template_mount, uint64_t mount,
+        uint64_t caller_frame, const LibcContinuation& stack) {
+    const auto caller_offset = calls[1].rsp + 0xe8 - template_mount;
+    if (!continuation_stack_contains(stack, mount, caller_offset + 16) || caller_frame != mount + caller_offset)
+        return std::nullopt;
+    for (auto& call : calls) {
+        call.rsp = mount + (call.rsp - template_mount);
+        call.output = mount + (call.output - template_mount);
+    }
+    calls[1].source = calls[0].output;
+    return calls;
+}
+
 inline constexpr std::array math_bindings{
     std::pair{services::MathOp::log, services::log_binding},
     std::pair{services::MathOp::exp, services::exp_binding},
