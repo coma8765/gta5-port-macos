@@ -510,6 +510,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                 }
                                 auto& launch = startup.main_call->launch_calls;
                                 append_save_lookup(launch, image.bias, inner_frame + 96);
+                                if (progression) {
+                                    const auto save = image.bias + 0x2d77670;
+                                    startup.main_call->continuing_save_mount = PlatformCall{
+                                        Service::save_mount, user_trap + 48, image.bias + 0x1dedd,
+                                        inner_frame - 0x9138, save + 120, save + 40};
+                                }
                                 launch.push_back({Service::language, activate(Through::launch, 0x22529b0, "fZo48un7LK4#J#K"),
                                                   image.bias + 0x1e5f4, inner_frame + 24, inner_frame + 52});
                                 launch.push_back({Service::copy, user_trap + 10, image.bias + 0x16121c, inner_frame + 104,

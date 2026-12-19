@@ -102,6 +102,7 @@ class Session {
     gpu::FrameQueue draw_queue;
     gpu::Word submission_count{};
     unsigned returned_dcbs{}, suspended_dcbs{}, frame_dispatches{}, frame_budget_renewals{};
+    std::optional<std::array<uint32_t, 2>> last_continuing_save_mount;
     std::chrono::milliseconds frame_timeout{};
     uint64_t submitted_counter{}, next_frame_counter_delta{}, submission_backend_us{};
     std::optional<gpu::Capture> recording;
@@ -210,6 +211,7 @@ public:
     }
     unsigned submissions_returned() const { return returned_dcbs; }
     unsigned submission_budget_renewals() const { return frame_budget_renewals; }
+    auto continuing_save_mount_result() const { return last_continuing_save_mount; }
     unsigned prior_suspend() const { return suspended_dcbs; }
     uint64_t frame_counter_delta() const { return next_frame_counter_delta; }
     uint64_t gpu_backend_us() const { return submission_backend_us; }

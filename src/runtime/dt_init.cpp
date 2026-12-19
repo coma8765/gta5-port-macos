@@ -1221,6 +1221,40 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 frame_site = main.frame_calls.begin();
                 continue;
             }
+            if (const auto& mount = main.continuing_save_mount;
+                suspended_dcbs && mount && event.exit.trap_pc == mount->trap_pc) {
+                const auto& before = event.exit.state;
+                const auto bias = main.topology_bias;
+                if (event.thread != main_thread || joining || !returned_user || *returned_user != 1 ||
+                    returned_dcbs != suspended_dcbs || lookup != main.launch_calls.end() ||
+                    before.rsp != mount->rsp || before.rbp != before.rsp + 0x158)
+                    throw std::runtime_error("invalid_continuing_save_frame");
+                const auto parent = stack_word(engine, before.rbp + 8);
+                uint32_t mode;
+                if (parent == bias + 0x1dd8c) mode = 1;
+                else if (parent == bias + 0x1e155 || parent == bias + 0x1e278 ||
+                         parent == bias + 0x1e367) mode = 32;
+                else throw std::runtime_error("unrecognised_continuing_save_caller");
+                if (direct_call_return_target(init, parent, [&](uint64_t at, auto& bytes) {
+                        engine.read(at, bytes);
+                    }) != bias + 0x1de30)
+                    throw std::runtime_error("invalid_continuing_save_caller");
+                pending_boundary = true;
+                if (!platform_call(*mount, services::save_mount_binding, [&](const auto& args) {
+                        if (args.rdi != mount->source || args.rsi != mount->output ||
+                            stack_word(engine, args.rdi + 8) != mount->source - 40)
+                            throw std::runtime_error("invalid_continuing_save_arguments");
+                        return saves.continue_mount(engine.memory(), args.rdi, args.rsi,
+                                                    save_data_initialized(), mode);
+                    }, "invalid_continuing_save_call", "invalid_continuing_save_return")) return event;
+                last_continuing_save_mount = {mode, uint32_t(event.exit.state.rax)};
+                if (event.exit.state.rax == 0) {
+                    save_point = mount->output;
+                    formatted_address = 0;
+                }
+                ++platform_calls;
+                continue;
+            }
             if (suspended_dcbs && !dynamic_agc_active && frame_site != main.frame_calls.end()) {
                 // The preceding DCB has drained and retired. Start from the
                 // regular frame-control callers, without first-frame pending

@@ -40,6 +40,7 @@ struct SaveMount {
 private:
     using Directory = std::array<uint8_t, 32>;
     Directory mounted{};
+    Directory saved{};
     struct MountResult {
         char point[16] = "/savedata0";
         uint64_t required_blocks{};
@@ -50,7 +51,7 @@ private:
     static_assert(sizeof(MountResult) == 64 && offsetof(MountResult, status) == 28);
 
     static Directory request(cpu::GuestMemory& memory, uint64_t input, uint64_t output,
-                             bool initialized, uint32_t mode) {
+                             bool initialized, uint32_t mode, bool may_publish = false) {
         if (!initialized) throw std::runtime_error("save_data_not_initialized");
         if (!output) throw std::runtime_error("invalid_save_mount_result");
         std::array<uint8_t, 80> bytes{};
@@ -71,7 +72,7 @@ private:
         if (end == text.npos || entry.empty() || entry == "." || entry == ".." ||
             entry.find_first_of("/\\:") != text.npos)
             throw std::runtime_error("unsupported_save_name");
-        if (mode == 32) {
+        if (mode == 32 || may_publish) {
             auto overlaps = [&](uint64_t start, size_t length) {
                 return start <= output ? output - start < length : start - output < sizeof(MountResult);
             };
@@ -80,6 +81,15 @@ private:
         }
         std::fill(directory.begin() + end, directory.end(), 0);
         return directory;
+    }
+
+    uint32_t publish(cpu::GuestMemory& memory, uint64_t output, const Directory& directory, uint32_t status) {
+        MountResult result;
+        result.status = status;
+        if (memory.write(output, std::bit_cast<std::array<uint8_t, 64>>(result)) != cpu::CopyResult::ok)
+            throw std::runtime_error("save_mount_result_unwritable");
+        mounted = saved = directory;
+        return 0;
     }
 
 public:
@@ -100,11 +110,19 @@ public:
             if (directory == mounted) return busy;
             throw std::runtime_error("unsupported_save_slot");
         }
-        const auto result = std::bit_cast<std::array<uint8_t, 64>>(MountResult{});
-        if (memory.write(output, result) != cpu::CopyResult::ok)
-            throw std::runtime_error("save_mount_result_unwritable");
-        mounted = directory;
-        return 0;
+        return publish(memory, output, directory, 1);
+    }
+
+    // Resume the checked read-only or CREATE2 caller using this session's
+    // mount record. Existing directories survive unmount within the session.
+    uint32_t continue_mount(cpu::GuestMemory& memory, uint64_t input, uint64_t output,
+                            bool initialized, uint32_t mode) {
+        if (mode != 1 && mode != 32) throw std::runtime_error("unsupported_save_mount");
+        const auto directory = request(memory, input, output, initialized, mode, saved.front() != 0);
+        if (active() && directory == mounted) return busy;
+        if (saved.front() && directory != saved) throw std::runtime_error("unsupported_save_slot");
+        if (mode == 1 && !saved.front()) return not_found;
+        return publish(memory, output, directory, saved.front() ? 0 : 1);
     }
 
     // sceSaveDataUmount2(uint32_t, const SaveDataMountPoint*).

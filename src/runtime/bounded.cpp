@@ -6,6 +6,7 @@
 #include "runtime/agc_first_draw_inputs.hpp"
 #include "runtime/startup.hpp"
 #include "runtime/agc_linear_upload_capture.hpp"
+#include "services/mount.hpp"
 
 #include <algorithm>
 #include <array>
@@ -286,6 +287,32 @@ void boundary(cpu::Engine& engine, const PreparedStartup& startup, Result& resul
         result.caller_word = std::bit_cast<uint64_t>(bytes);
 }
 
+void terminal_service_checkpoint(cpu::Engine& engine, const PreparedStartup& startup, Result& result) {
+    if (!startup.dt_init || !result.submissions_returned) return;
+    const auto& regs = result.exit.state;
+    const auto& init = *startup.dt_init;
+    auto& checkpoint = result.service_checkpoint.emplace();
+    checkpoint.preceding_submission = result.submissions_returned;
+    auto frame = regs.rbp;
+    for (auto& caller : checkpoint.caller_returns) {
+        if (frame < regs.rsp || (frame & 7) || frame > startup.entry.rsp || startup.entry.rsp - frame < 16)
+            break;
+        std::array<uint8_t, 16> bytes{};
+        if (engine.memory().read(frame, bytes) != cpu::CopyResult::ok) break;
+        const auto [parent, ret] = std::bit_cast<std::array<uint64_t, 2>>(bytes);
+        if (ret < init.text_begin || ret >= init.text_end) break;
+        caller = ret;
+        if (parent <= frame) break;
+        frame = parent;
+    }
+    const auto trap = result.exit.trap_pc;
+    if (services::save_mount_binding(*startup.targets.at(trap), trap) && regs.rdi && regs.rdi <= UINT64_MAX - 36) {
+        std::array<uint8_t, 4> mode{};
+        if (engine.memory().read(regs.rdi + 32, mode) == cpu::CopyResult::ok)
+            checkpoint.save_mount_mode = std::bit_cast<uint32_t>(mode);
+    }
+}
+
 // Qualification hands the entry context to the register probe. Bounded
 // execution continues with the same traps, deadline and remaining budget.
 std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& startup,
@@ -442,6 +469,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         result.main_services = session.main_returns();
         result.submissions_returned = session.submissions_returned();
         result.frame_budget_renewals = session.submission_budget_renewals();
+        result.continuing_save_mount_result = session.continuing_save_mount_result();
         result.frame_counter_delta = session.frame_counter_delta();
         result.gpu_backend_us = session.gpu_backend_us();
         result.continued_libc_calls = session.continued_libc_calls();
@@ -478,6 +506,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             result.return_pc.reset();
             result.caller_word.reset();
             boundary(engine, startup, result);
+            if (session.on_dcb && !stopped_at_submission) terminal_service_checkpoint(engine, startup, result);
         }
         if (result.exit.reason != cpu::Reason::service) result.reason = result.exit.detail;
         if (result.main_entered) result.stage = "main";
@@ -568,6 +597,7 @@ void run_prepared(cpu::Engine& engine, const PreparedStartup& startup, Result& r
     // A previous submission must never qualify a new caller or supply its diagnostics.
     result.return_pc.reset();
     result.caller_word.reset();
+    result.service_checkpoint.reset();
     result.clear_submission();
     result.pixel_writer_rejection = nullptr;
     result.event_caller_rejection = nullptr;

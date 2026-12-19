@@ -192,6 +192,15 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
                   << R"(,"arguments":[)" << regs.rdi << ',' << regs.rsi << ',' << regs.rdx
                   << ',' << regs.rcx << ',' << regs.r8 << ',' << regs.r9 << ']';
     }
+    if (const auto& checkpoint = r.service_checkpoint) {
+        const auto& callers = checkpoint->caller_returns;
+        std::cout << R"(,"service_checkpoint":{"preceding_submission":)" << checkpoint->preceding_submission
+                  << R"(,"caller_returns":[)" << callers[0] << ',' << callers[1] << ',' << callers[2]
+                  << ',' << callers[3] << R"(],"save_mount_mode":)" << number(checkpoint->save_mount_mode) << '}';
+    }
+    if (const auto& mount = r.continuing_save_mount_result)
+        std::cout << R"(,"continuing_save_mount":{"mode":)" << (*mount)[0]
+                  << R"(,"status":)" << (*mount)[1] << '}';
     const char* status = r.dynamic_frame
         ? (r.dynamic_frame->decoded ? "frame_decoded" : "rejected")
         : (r.graphics_error ? "rejected" : r.submission ? "decoded" : "not_reached");

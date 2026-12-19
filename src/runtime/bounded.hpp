@@ -128,6 +128,13 @@ struct Result {
     // Selected function at a service boundary, required import at an unresolved call.
     std::optional<loader::SymbolIdentity> target_identity;
     std::optional<uint64_t> return_pc, caller_word;
+    struct ServiceCheckpoint {
+        unsigned preceding_submission{};
+        std::array<uint64_t, 4> caller_returns{};
+        std::optional<uint32_t> save_mount_mode;
+    };
+    std::optional<ServiceCheckpoint> service_checkpoint;
+    std::optional<std::array<uint32_t, 2>> continuing_save_mount_result;
     std::optional<gpu::SubmissionCapture> submission;
     std::optional<DynamicFrameMetadata> dynamic_frame;
     std::optional<gpu::Error> graphics_error;
