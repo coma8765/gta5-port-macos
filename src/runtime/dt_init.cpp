@@ -779,6 +779,58 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::optional<uint64_t> cpu_physical;
     auto lookup = main.launch_calls.begin();
     auto frame_site = main.frame_calls.begin();
+    auto headless_audio_call = [&](const loader::Binding& binding) -> std::optional<bool> {
+        if (!headless_audio || !suspended_dcbs || binding.required.module != "libSceNgs2.prx")
+            return std::nullopt;
+        constexpr std::array audio_services{
+            std::pair{Service::ngs2_query, services::ngs2_query_binding},
+            std::pair{Service::rack_query, services::ngs2_rack_query_binding},
+            std::pair{Service::rack_info, services::ngs2_rack_info_binding},
+            std::pair{Service::voice_handle, services::ngs2_voice_handle_binding},
+            std::pair{Service::voice_control, services::ngs2_voice_control_binding},
+            std::pair{Service::voice_run, services::ngs2_voice_run_binding},
+            std::pair{Service::port_info, services::ngs2_voice_get_port_info_binding},
+        };
+        const auto pc = event.exit.trap_pc;
+        const auto operation = std::ranges::find_if(audio_services, [&](const auto& entry) {
+            return entry.second(binding, pc);
+        });
+        if (operation == audio_services.end()) return std::nullopt;
+        if (!main.continuation || !ngs2_loaded() || !on_dcb || returned_dcbs != suspended_dcbs ||
+            event.thread != main_thread || joining || joined_workers != parked.size() || lookup != main.launch_calls.end())
+            throw std::runtime_error("invalid_headless_audio_state");
+        const auto& range = *main.continuation;
+        const auto sp = event.exit.state.rsp;
+        if (sp < range.stack_begin || sp >= range.stack_end || range.stack_end - sp < 8)
+            throw std::runtime_error("invalid_headless_audio_stack");
+        const auto ret = stack_word(engine, sp);
+        const auto target = direct_call_return_target(init, ret,
+            [&](uint64_t at, auto& bytes) { engine.read(at, bytes); });
+        if (!target) throw std::runtime_error("invalid_headless_audio_call");
+        std::array<uint8_t, 1> opcode{};
+        engine.read(*target, opcode);
+        const PlatformCall call{operation->first, pc, ret, sp, 0};
+        pending_boundary = true;
+        const auto ok = platform_call(call, operation->second, [&](const auto& args) -> uint32_t {
+            auto& memory = engine.memory();
+            switch (operation->first) {
+            case Service::ngs2_query: return services::Ngs2::query(memory, args.rdi, args.rsi);
+            case Service::rack_query: return services::Ngs2::rack_query(memory, args.rdi, args.rsi, args.rdx);
+            case Service::rack_info: return ngs2.rack_info(memory, args.rdi, args.rsi, args.rdx);
+            case Service::voice_handle: return ngs2.voice_handle(memory, args.rdi, args.rsi, args.rdx);
+            case Service::voice_control: return ngs2.headless_voice_control(memory, args.rdi, args.rsi, direct_memory);
+            case Service::voice_run: return ngs2.headless_voice_run(memory, args.rdi, args.rsi, args.rdx);
+            case Service::port_info: return ngs2.voice_get_port_info(memory, args.rdi, args.rsi, args.rdx, args.rcx);
+            default: throw std::logic_error("invalid_headless_audio_operation");
+            }
+        }, "invalid_headless_audio_call", "invalid_headless_audio_return", opcode[0] == 0xe9 ? *target : 0);
+        if (ok) {
+            ++headless_audio_calls;
+            ++platform_calls;
+            playing = ngs2.any_voice_playing();
+        }
+        return ok;
+    };
     bool update_active = false;
     services::StaticGuard update_guard;
     uint64_t update_voice{}, update_gain_sp{};
@@ -1319,6 +1371,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 ++platform_calls;
                 continue;
+            }
+            if (const auto handled = headless_audio_call(binding); handled) {
+                if (*handled) continue;
+                return event;
             }
             // Audio can queue while the next DCB is being recorded. Its
             // ownership follows the retired boundary and the audio call frame.

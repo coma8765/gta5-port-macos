@@ -38,6 +38,7 @@ struct Limits {
     std::function<void(const Result&)> record_submission_attempt{};
     bool record_draw_inputs{}; // Explicit live PS5S file requests only.
     bool dynamic_agc{}; // Opt-in ABI-level AGC dispatch; standard mode is unchanged.
+    bool headless_audio{}; // Silent NGS2 continuation after a verified live suspend.
 };
 
 // A best-effort diagnostic. The engine and allocations must still belong
@@ -95,6 +96,7 @@ struct Result {
     unsigned main_services{}, extra_fills{}, continued_libc_calls{}, verified_releases{};
     unsigned decoded_streams{}, joined_workers{};
     unsigned continued_texture_calls{}, continued_texture_rows{}, continued_texture_uploads{}, created_pixel_shaders{}, continued_shader_calls{}, continued_platform_calls{};
+    unsigned headless_audio_calls{};
     std::optional<uint64_t> allocation, ngs2_handle;
     std::optional<uint64_t> sampler_handle;
     bool mastering_queried{};

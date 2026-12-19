@@ -675,6 +675,34 @@ void create_checks() {
     put(event + 8, 1);
     check(!play_mono() && system.voice_playing(0x1000) && system.voice_playing(0x10ff));
 
+    auto headless_run = [&](uint64_t count = 1) { return system.headless_voice_run(mem, 0x1000, event, count); };
+    check(!system.headless_voice_run(mem, 0x1000, 0, 0));
+    fails("invalid_ngs2_voice", [&] { system.headless_voice_run(mem, 0x1100, 0, 0); });
+    check(!system.headless_voice_control(mem, 0x1000, add, direct)); // queue while playing
+    put(add + 8, 0);
+    fails("invalid_ngs2_sampler_block", [&] { system.headless_voice_control(mem, 0x1000, add, direct); });
+    put(add + 8, data);
+    put(event + 8, 16);
+    put(event + 16, uint64_t{0x400} << 32 | 2);
+    put(event + 24, 99);
+    fails("unsupported_ngs2_voice_event", [&] { headless_run(2); });
+    check(system.voice_playing(0x1000) && system.voice_playing(0x10ff));
+    put(event + 24, 32);
+    check(!headless_run(2) && system.voice_playing(0x1000));
+    check(!headless_run() && !system.voice_playing(0x1000) && system.voice_playing(0x10ff));
+    put(event + 8, 2);
+    check(!headless_run() && system.voice_playing(0x10ff));
+    put(event + 8, 32);
+    check(!headless_run() && !system.voice_playing(0x1000));
+    put(event + 8, 1);
+    check(!headless_run() && system.voice_playing(0x1000));
+    put(event + 8, 8);
+    check(!headless_run() && !system.voice_playing(0x1000) && system.voice_playing(0x10ff));
+    put(event + 8, 1);
+    fails("invalid_ngs2_sampler_sequence", [&] { headless_run(); });
+    check(!system.headless_voice_control(mem, 0x1000, add, direct));
+    check(!headless_run() && system.voice_playing(0x1000) && mem.writes == writes);
+
     Ngs2 fresh;
     check(!fresh.mastering_gain(0));
     check(!fresh.mastering_output(0) && fresh.mastering_channels(1) == 0 && !fresh.voice_playing(0x4000));

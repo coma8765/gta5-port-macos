@@ -158,6 +158,7 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
               << R"(,"continued_libc_calls":)" << r.continued_libc_calls
               << R"(,"continued_shader_calls":)" << r.continued_shader_calls
               << R"(,"continued_platform_calls":)" << r.continued_platform_calls
+              << R"(,"headless_audio_calls":)" << r.headless_audio_calls
               << R"(,"created_pixel_shaders":)" << r.created_pixel_shaders
               << R"(,"continued_texture_calls":)" << r.continued_texture_calls
               << R"(,"continued_texture_rows":)" << r.continued_texture_rows
@@ -293,7 +294,8 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
 int main(int argc, char** argv) {
     using namespace std::literals;
     using ps5::runtime::LiveMode;
-    const bool progression = argc == 6 && std::string_view(argv[3]) == "--dynamic-agc" &&
+    const bool headless_audio = argc == 7 && std::string_view(argv[6]) == "--headless-audio";
+    const bool progression = (argc == 6 || headless_audio) && std::string_view(argv[3]) == "--dynamic-agc" &&
                              std::string_view(argv[4]) == "--continue-submissions";
     const bool capture = (argc == 5 && std::string_view(argv[3]) == "--capture-submission") ||
                          (argc == 6 && std::string_view(argv[3]) == "--dynamic-agc" &&
@@ -308,7 +310,7 @@ int main(int argc, char** argv) {
     using ps5::runtime::live_profile::options;
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
     if (option == std::end(options)) {
-        std::cerr << "usage: ps5_live IMAGE MODE [--capture-submission NEW_FILE | --continue-submissions NEW_DIR | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
+        std::cerr << "usage: ps5_live IMAGE MODE [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
         for (const auto& item : options) std::cerr << "  " << item.flag << '\n';
         return 2;
     }
@@ -361,6 +363,7 @@ int main(int argc, char** argv) {
     limits.cancel = cancel.get_token();
     limits.record_draw_inputs = capture || progression;
     limits.dynamic_agc = dynamic_agc;
+    limits.headless_audio = headless_audio && progression;
     if (progression) {
         const std::filesystem::path directory(argv[5]);
         if (mkdir(directory.c_str(), 0700) != 0) {

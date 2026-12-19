@@ -12,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace ps5::services {
@@ -440,9 +441,9 @@ public:
     // AnyPS5 Ngs2Types.hpp:560-569,579-585. Only a single checked I16
     // block is accepted. The silent service neither reads nor retains PCM.
     uint32_t sampler_block(cpu::GuestMemory& memory, uint64_t handle, uint64_t command,
-                           uint64_t expected_block, const DirectMemory& direct) {
+                           uint64_t expected_block, const DirectMemory& direct, bool headless = false) {
         auto& sample = checked_sample(memory, handle);
-        if (sample.queued || voice_playing(handle))
+        if (!headless && (sample.queued || voice_playing(handle)))
             throw std::runtime_error("invalid_ngs2_sampler_sequence");
         struct AddBlock {
             uint32_t size_next, id;
@@ -467,6 +468,7 @@ public:
             block.frames != block.size / stride || !direct.cpu_contains(p.data, block.size))
             throw std::runtime_error("invalid_ngs2_sampler_block");
         sample.queued = true;
+        sample.has_block = true;
         return 0;
     }
 
@@ -491,6 +493,50 @@ public:
         return 0;
     }
 
+    // Headless continuation uses the same owned handles, typed records and
+    // metadata as startup. A block supplies availability, never PCM samples.
+    uint32_t headless_voice_control(cpu::GuestMemory& memory, uint64_t handle, uint64_t command,
+                                    const DirectMemory& direct) {
+        const auto header = sampler_command<std::array<uint32_t, 2>>(memory, command);
+        if (handle < sampler_id || handle - sampler_id >= sampler_voices)
+            return voice_control(memory, handle, command);
+        switch (header[1]) {
+        case 5:
+        case 0x10000000:
+            return sampler_control(memory, handle, command);
+        case 0x10000001: {
+            const auto block = sampler_command<std::array<uint64_t, 4>>(memory, command)[3];
+            return sampler_block(memory, handle, command, block, direct, true);
+        }
+        case 0x10000005:
+            return sampler_pitch(memory, handle, command);
+        default:
+            throw std::runtime_error("unsupported_headless_ngs2_control");
+        }
+    }
+
+    uint32_t headless_voice_run(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, uint64_t count) {
+        if (!count) {
+            if (handle >= sampler_id && handle - sampler_id < sampler_voices)
+                (void)checked_sampler(memory, handle);
+            else
+                (void)checked_mixer(memory, handle);
+            return 0;
+        }
+        if (count == 1) return headless_command(memory, handle, command);
+        constexpr uint64_t record_bytes = 16, max_commands = 32;
+        if (!command || count > max_commands || command > UINT64_MAX - count * record_bytes)
+            throw std::runtime_error("unsupported_ngs2_voice_count");
+        // Validate the complete bounded batch before publishing logical state.
+        auto staged = *this;
+        for (uint64_t i = 0; i < count; ++i)
+            staged.headless_command(memory, handle, command + i * record_bytes);
+        *this = std::move(staged);
+        return 0;
+    }
+
+    bool any_voice_playing() const { return !playing_.empty(); }
+
 private:
     uint32_t set_gain(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, float maximum) {
         const auto record = sampler_command<std::array<uint32_t, 4>>(memory, command);
@@ -505,6 +551,8 @@ private:
         uint32_t channels{};
         float pitch{1.0f};
         bool queued{};
+        bool has_block{};
+        bool paused{};
     };
     std::array<Sample, sampler_voices> samples_{};
 
@@ -524,6 +572,52 @@ private:
     uint32_t play_command(cpu::GuestMemory& memory, uint64_t handle, uint64_t command) {
         check_voice_event(memory, command, 1);
         playing_.insert(handle);
+        return 0;
+    }
+
+    uint32_t headless_command(cpu::GuestMemory& memory, uint64_t handle, uint64_t command) {
+        const auto words = sampler_command<std::array<uint32_t, 4>>(memory, command);
+        if (handle < sampler_id || handle - sampler_id >= sampler_voices) {
+            if (words[0] == 6) return mixer_gain(memory, handle, command, 1);
+            return voice_run(memory, handle, command, 1);
+        }
+        if (!sampler_ready(handle)) return sampler_run(memory, handle, command, 1);
+        if (words[0] == 6) return sampler_gain(memory, handle, command, 1);
+        // Port zero selects matrix zero in the supported silent routing.
+        if (words[0] == 7 && words[1] == 0x300 && !words[2]) {
+            (void)checked_sample(memory, handle);
+            checked_submixer(memory, voice_destination(handle));
+            return 0;
+        }
+        auto& sample = checked_sample(memory, handle);
+        checked_submixer(memory, voice_destination(handle));
+        if (words[0] != 2 || words[1] != 0x400)
+            throw std::runtime_error("unsupported_ngs2_voice_event");
+        switch (words[2]) {
+        case 1: // PLAY
+            if (!sample.has_block) throw std::runtime_error("invalid_ngs2_sampler_sequence");
+            sample.queued = sample.paused = false;
+            playing_.insert(handle);
+            break;
+        case 2: // STOP
+        case 4: // STOP_IMM
+        case 8: // KILL
+            if (words[2] != 2) sample.has_block = sample.queued = false;
+            sample.paused = false;
+            playing_.erase(handle);
+            break;
+        case 16: // PAUSE
+            if (playing_.erase(handle)) sample.paused = true;
+            break;
+        case 32: // RESUME
+            if (sample.paused) {
+                sample.paused = false;
+                playing_.insert(handle);
+            }
+            break;
+        default:
+            throw std::runtime_error("unsupported_ngs2_voice_event");
+        }
         return 0;
     }
 

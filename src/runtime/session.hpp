@@ -122,6 +122,8 @@ class Session {
     services::Agc agc;
     DynamicAgcState dynamic_agc_state;
     bool dynamic_agc{};
+    bool headless_audio{};
+    unsigned headless_audio_calls{};
     const char* rejected_pixel_writer{};
     const char* rejected_event_caller{};
     std::optional<SamplerHandoffChecks> sampler_handoff;
@@ -209,6 +211,8 @@ public:
         frame_dispatches = dispatches;
         frame_timeout = timeout;
     }
+    void enable_headless_audio() { headless_audio = true; }
+    unsigned headless_audio_returns() const { return headless_audio_calls; }
     unsigned submissions_returned() const { return returned_dcbs; }
     unsigned submission_budget_renewals() const { return frame_budget_renewals; }
     auto continuing_save_mount_result() const { return last_continuing_save_mount; }

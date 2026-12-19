@@ -386,6 +386,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         std::string capture_reason;
         if (live_progression) {
             session.set_frame_budget(limits.max_dispatches, limits.timeout);
+            if (limits.headless_audio) session.enable_headless_audio();
             session.on_dcb = [&](const Event& event, gpu::Word sequence) {
                 result.exit = event.exit;
                 result.return_pc.reset();
@@ -479,6 +480,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         result.verified_releases = session.verified_releases();
         result.continued_shader_calls = session.continued_shader_calls();
         result.continued_platform_calls = session.continued_platform_calls();
+        result.headless_audio_calls = session.headless_audio_returns();
         result.created_pixel_shaders = session.created_pixel_shaders();
         result.continued_texture_calls = session.continued_texture_calls();
         result.continued_texture_rows = session.continued_texture_rows();
