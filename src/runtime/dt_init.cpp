@@ -17,6 +17,7 @@
 #include "runtime/agc_acquire.hpp"
 #include "runtime/agc_scratch.hpp"
 #include "runtime/agc_wait_safe.hpp"
+#include "runtime/agc_submit.hpp"
 #include "runtime/agc_patch.hpp"
 #include "runtime/agc_builder.hpp"
 #include "runtime/agc_relocate.hpp"
@@ -1044,6 +1045,43 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return event;
             }
             const auto& binding = *startup.targets.at(event.exit.trap_pc);
+            if (on_dcb && startup.graphics && event.exit.trap_pc == startup.graphics->trap_pc) {
+                const auto before = event.exit.state;
+                const auto ret = stack_word(engine, before.rsp);
+                std::array<uint8_t, 2> stub{};
+                if (event.thread != main_thread || joining || !dynamic_agc ||
+                    !dynamic_agc_state.capture_active() || !submit_dcb_binding(binding, event.exit.trap_pc) ||
+                    ret != startup.graphics->return_pc || (before.rsp & 15) != 8 ||
+                    engine.memory().read(event.exit.trap_pc, stub) != cpu::CopyResult::ok ||
+                    stub != std::array<uint8_t, 2>{0xcc, 0xc3} || returned_dcbs == UINT32_MAX)
+                    throw std::runtime_error("invalid_live_submit_call");
+                if (cancel.stop_requested() || elapsed == max_ticks ||
+                    std::chrono::steady_clock::now() >= deadline) {
+                    event = dispatch();
+                    return event;
+                }
+                const auto started = std::chrono::steady_clock::now();
+                if (!on_dcb(event, returned_dcbs + 1)) return event;
+                // Backend time is outside the fixed CPU execution slice. A
+                // cancelled backend never authorizes the guest return.
+                deadline += std::chrono::steady_clock::now() - started;
+                if (cancel.stop_requested()) {
+                    engine.cancel();
+                    event.exit.reason = cpu::Reason::cancelled;
+                    event.exit.detail = "cancelled";
+                    return event;
+                }
+                engine.set_rax(event.thread, 0);
+                last_state.rax = 0;
+                event = dispatch({}, ret);
+                if (event.exit.reason != cpu::Reason::stopped) return event;
+                const auto& after = event.exit.state;
+                if (after.rip != ret || after.rsp != before.rsp + 8 ||
+                    after.fs != before.fs || after.rax)
+                    throw std::runtime_error("invalid_live_submit_return");
+                ++returned_dcbs;
+                continue;
+            }
             if (dynamic_agc) {
                 if (const auto handled = dynamic_agc_call(); handled) {
                     if (*handled) continue;

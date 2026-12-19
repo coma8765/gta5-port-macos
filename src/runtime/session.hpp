@@ -98,6 +98,7 @@ class Session {
     services::Files files;
     gpu::FrameQueue draw_queue;
     gpu::Word submission_count{};
+    unsigned returned_dcbs{};
     std::optional<gpu::Capture> recording;
     std::optional<gpu::SubmissionCapture> latest_submission;
     struct InitEnvSite { uint64_t pc, slot, return_pc; };
@@ -192,6 +193,10 @@ public:
     void register_read(Trap);
     void register_init_env(const PreparedStartup&);
     Event run_entry(std::span<const Trap>, const PreparedStartup&, std::stop_token);
+    // This hook is owned by launch() and invoked only at a checked live
+    // SubmitDcb trap. It retains the Engine and Session for the real RET.
+    std::function<bool(const Event&, gpu::Word)> on_dcb;
+    unsigned submissions_returned() const { return returned_dcbs; }
     std::optional<uint64_t> allocation() const { return last_allocation; }
     std::optional<uint64_t> ngs2_handle() const { return returned_system; }
     std::optional<uint64_t> sampler_handle() const { return racks[0].returned; }

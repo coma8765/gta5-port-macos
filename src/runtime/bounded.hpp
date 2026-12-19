@@ -16,6 +16,14 @@
 namespace ps5::services { class DirectMemory; }
 
 namespace ps5::runtime {
+struct Result;
+// A trusted queue backend runs while the sole guest thread is paused.
+// Returning resume requires completed rendering and guest-visible writes,
+// including release labels. A readback-only consumer can stop at the capture.
+enum class SubmissionDisposition { stop, resume };
+using ContinueSubmission = std::function<SubmissionDisposition(
+    const Result&, cpu::Engine&, std::stop_token)>;
+
 struct Limits {
     unsigned max_dispatches{10000};
     std::chrono::milliseconds timeout{5000};
@@ -25,6 +33,7 @@ struct Limits {
     services::Pad::Source pad_input{};
     // Synchronous, borrowed snapshot. Observers must not block guest execution.
     std::function<void(const gpu::SubmissionCapture&, std::array<uint64_t, 2>)> observe_submission{};
+    ContinueSubmission continue_submission{};
     bool record_draw_inputs{}; // Explicit live PS5S file requests only.
     bool dynamic_agc{}; // Opt-in ABI-level AGC dispatch; standard mode is unchanged.
 };
@@ -98,7 +107,7 @@ struct Result {
     unsigned constructors_returned{}, constructor_services{};
     unsigned atexit_returns{}, callbacks_returned{};
     std::string stage{"preflight"}, module, target, reason;
-    unsigned dispatches{}, execution_slices{};
+    unsigned dispatches{}, execution_slices{}, submissions_returned{};
     PostJoinTiming post_join{};
     cpu::Exit exit{cpu::Reason::stopped, {}, {}};
     uint64_t elapsed_us{};
@@ -116,6 +125,14 @@ struct Result {
     std::optional<PostSamplerCopyChecks> post_sampler_copy{};
     const char* uc_copy_contract{};
     RestoreChecks restore_checks{};
+
+    void clear_submission() {
+        submission.reset();
+        submission_registration.reset();
+        dynamic_frame.reset();
+        graphics_error.reset();
+        draw_inputs.reset();
+    }
 
     // Observers borrow the same original snapshot passed to submit_snapshot.
     void notify_submission(const Limits&, std::array<uint64_t, 2> addresses) const noexcept;

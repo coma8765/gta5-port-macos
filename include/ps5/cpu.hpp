@@ -40,6 +40,7 @@ struct Engine {
         throw std::runtime_error("unsupported_data_protection");
     }
     [[nodiscard]] virtual bool gpu_readable(uint64_t, uint64_t) const { return false; }
+    [[nodiscard]] virtual bool gpu_writable(uint64_t, uint64_t) const { return false; }
     // Optional partial RW page and saved-context service ABI.
     virtual void map_tail(uint64_t, uint64_t) { throw std::runtime_error("unsupported_tail"); }
     // Optional second stop for a checked, statically linked service. A

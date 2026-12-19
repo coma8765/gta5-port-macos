@@ -96,11 +96,12 @@ public:
         mappings.emplace(address + size, Mapping{address, flags});
     }
 
-    bool gpu_readable(uint64_t address, uint64_t size) const {
+    bool gpu_readable(uint64_t address, uint64_t size, bool writable = false) const {
         if (!size || size > UINT64_MAX - address) return false;
         const auto end = address + size;
         for (auto it = mappings.upper_bound(address); address < end; ++it) {
-            if (it == mappings.end() || it->second.start > address || !it->second.gpu) return false;
+            if (it == mappings.end() || it->second.start > address || !it->second.gpu ||
+                (writable && it->second.flags != 6)) return false;
             address = it->first;
         }
         return true;
@@ -403,6 +404,10 @@ public:
 
     bool gpu_readable(uint64_t address, uint64_t size) const override {
         return checked.gpu_readable(address, size);
+    }
+
+    bool gpu_writable(uint64_t address, uint64_t size) const override {
+        return checked.gpu_readable(address, size, true);
     }
 
     void write(uint64_t address, std::span<const uint8_t> bytes) override {

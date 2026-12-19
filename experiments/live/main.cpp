@@ -1,4 +1,5 @@
 #include "live.hpp"
+#include "progression.hpp"
 #include "macos/runtime_worker.hpp"
 #include "runtime/submission_registration.hpp"
 #include <fcntl.h>
@@ -16,6 +17,7 @@
 #include <pthread/qos.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <unicorn/unicorn.h>
@@ -49,6 +51,8 @@ bool qualify(bool pad) {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+}
+namespace ps5::runtime::live_profile {
 // Serialize from the same bytes written by --capture-submission. Extra
 // receipt fields remain compatible with the ordered replay registration input.
 std::string registration_receipt(const ps5::runtime::Result& result, std::span<const uint8_t> bytes) {
@@ -82,6 +86,10 @@ std::string registration_receipt(const ps5::runtime::Result& result, std::span<c
     return out.str();
 }
 
+}
+namespace {
+using ps5::runtime::live_profile::registration_receipt;
+
 void print(const ps5::runtime::LiveReport& report, const char* file_status = "none",
            std::optional<bool> user_initiated = {}, std::string_view receipt = {}) {
     const auto& r = report.result;
@@ -93,6 +101,7 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
     std::cout << std::boolalpha
               << R"({"schema_version":1,"track":"live","executed":)" << r.executed
               << R"(,"init_env_returned":)" << r.init_env_returned
+              << R"(,"submissions_returned":)" << r.submissions_returned
               << R"(,"atexit_returns":)" << r.atexit_returns
               << R"(,"callbacks_returned":)" << r.callbacks_returned
               << R"(,"dt_init_entered":)" << r.dt_init_entered
@@ -266,12 +275,14 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
 int main(int argc, char** argv) {
     using namespace std::literals;
     using ps5::runtime::LiveMode;
+    const bool progression = argc == 6 && std::string_view(argv[3]) == "--dynamic-agc" &&
+                             std::string_view(argv[4]) == "--continue-submissions";
     const bool capture = (argc == 5 && std::string_view(argv[3]) == "--capture-submission") ||
                          (argc == 6 && std::string_view(argv[3]) == "--dynamic-agc" &&
                           std::string_view(argv[4]) == "--capture-submission");
     const bool pad = argc == 4 && std::string_view(argv[3]) == "--pad-stdin";
     const bool runtime = argc == 4 && std::string_view(argv[3]) == "--runtime-stdin";
-    const bool dynamic_agc = (argc == 4 && std::string_view(argv[3]) == "--dynamic-agc") ||
+    const bool dynamic_agc = progression || (argc == 4 && std::string_view(argv[3]) == "--dynamic-agc") ||
                              (argc == 6 && std::string_view(argv[3]) == "--dynamic-agc" &&
                               std::string_view(argv[4]) == "--capture-submission");
     const char* capture_file = argc == 6 ? argv[5] : argc == 5 ? argv[4] : nullptr;
@@ -279,7 +290,7 @@ int main(int argc, char** argv) {
     using ps5::runtime::live_profile::options;
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
     if (option == std::end(options)) {
-        std::cerr << "usage: ps5_live IMAGE MODE [--capture-submission NEW_FILE | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
+        std::cerr << "usage: ps5_live IMAGE MODE [--capture-submission NEW_FILE | --continue-submissions NEW_DIR | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
         for (const auto& item : options) std::cerr << "  " << item.flag << '\n';
         return 2;
     }
@@ -328,8 +339,18 @@ int main(int argc, char** argv) {
     limits.max_dispatches = budget;
     limits.timeout = 5s;
     limits.cancel = cancel.get_token();
-    limits.record_draw_inputs = capture;
+    limits.record_draw_inputs = capture || progression;
     limits.dynamic_agc = dynamic_agc;
+    if (progression) {
+        const std::filesystem::path directory(argv[5]);
+        if (mkdir(directory.c_str(), 0700) != 0) {
+            std::cerr << "reason=progression_directory_create_failed\n";
+            return 1;
+        }
+        limits.continue_submission = [directory](const auto& result, auto& engine, auto stop) {
+            return ps5::runtime::live_profile::progress_submission(result, engine, stop, directory);
+        };
+    }
     auto report = ps5::runtime::live(argv[1], mode, limits);
     const char* file_status = "none";
     std::string receipt;
@@ -345,6 +366,8 @@ int main(int argc, char** argv) {
         }
     }
     print(report, file_status, user_initiated, receipt);
+    if (progression)
+        return std::cout && report.unchanged == true && report.result.reason == "live_submission_stopped" ? 0 : 1;
     return std::cout && report.unchanged == true &&
            (execute ? report.verified : report.result.reason == "prepared") ? 0 : 1;
 }
