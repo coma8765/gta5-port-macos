@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime/native_startup.hpp"
 
+#include <array>
 #include <map>
 #include <stdexcept>
 
@@ -44,6 +45,31 @@ public:
         }
         call.source = r.rdi;
         return call;
+    }
+
+    // The block and play wrappers share the same parent frame at any depth.
+    // The owning session supplies the active stack range and pins the block
+    // frame only after its checked RET.
+    std::optional<PlatformCall> select_continuing(std::span<const PlatformCall> sites, const cpu::Exit& exit,
+            uint64_t ret, uint64_t stack_begin, uint64_t stack_end, uint64_t block_frame,
+            const auto& ngs2, auto word) const {
+        if (!accepts(sites, ret) || bool(block_frame) != bool(queued_voice)) return {};
+        const auto base = block_frame ? block_frame : exit.state.rsp;
+        if (base < stack_begin || base >= stack_end || stack_end - base < 224 || (base & 15) != 8)
+            return {};
+        constexpr uint64_t wrapper_frame_offset = 88, parent_frame_offset = 200;
+        const auto wrapper = base + wrapper_frame_offset;
+        const auto& site = sites[block_frame ? 1 : 0];
+        if (exit.state.rbp != wrapper || word(wrapper) != base + parent_frame_offset ||
+            word(wrapper + 8) != site.parent_return) return {};
+
+        std::array shifted{sites[0], sites[1]};
+        for (auto& call : shifted) {
+            call.rsp = base + (call.rsp - sites.front().rsp);
+            call.output = base + (call.output - sites.front().rsp);
+        }
+        shifted.front().options = base + (sites.front().options - sites.front().rsp);
+        return select(shifted, exit, ret, ngs2, word);
     }
 
     void returned(const PlatformCall& call) {

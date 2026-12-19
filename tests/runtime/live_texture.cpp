@@ -439,6 +439,47 @@ void decoded_upload() {
     check(queued.source == 0x104d && run.source == queued.source, "nonconsecutive guest voice");
     upload.returned(run);
     check(!select(play, 0x104d), "replayed completed PLAY");
+
+    auto continuing = sites;
+    continuing[0].parent_return = 0x8100;
+    continuing[1].parent_return = 0x8120;
+    constexpr uint64_t depth = 0x1800;
+    const auto shifted_base = block.rsp - depth;
+    const auto wrapper = shifted_base + 88;
+    const auto shifted_command = block.output - depth;
+    const auto shifted_descriptor = block.options - depth;
+    words[wrapper] = shifted_base + 200;
+    words[wrapper + 8] = continuing[0].parent_return;
+    words[shifted_command + 8] = stereo;
+    words[shifted_command + 24] = shifted_descriptor;
+    words[shifted_descriptor + 8] = 40;
+    words[shifted_descriptor + 24] = 10;
+    voices.playing = 0;
+    auto continuing_call = [&](const PlatformCall& site, uint64_t previous = 0, uint64_t voice = 0x104d) {
+        cpu::Exit exit{cpu::Reason::service,
+            {.rip = site.trap_pc + 1, .rsp = site.rsp - depth, .rdi = voice,
+             .rsi = site.output - depth, .rdx = site.length, .rbp = wrapper}, {}, site.trap_pc};
+        return upload.select_continuing(continuing, exit, site.return_pc, frame - 16384, frame,
+            previous, voices, [&](uint64_t address) { return words.at(address); });
+    };
+    check(!continuing_call(play, shifted_base), "late PLAY accepted without a checked block return");
+    words[wrapper + 8] = 0x8200;
+    check(!continuing_call(block), "unowned late sampler parent accepted");
+    words[wrapper + 8] = continuing[0].parent_return;
+    words[shifted_command + 8] = stereo + 4;
+    check(!continuing_call(block), "unowned late sample address accepted");
+    words[shifted_command + 8] = stereo;
+    const auto late_block = continuing_call(block).value();
+    check(late_block.output == shifted_command && late_block.options == shifted_descriptor,
+          "late block used stale stack addresses");
+    upload.returned(late_block);
+    words[wrapper + 8] = continuing[1].parent_return;
+    check(!continuing_call(play, shifted_base, 0x10fe), "late PLAY changed voice");
+    check(!continuing_call(play, shifted_base - 16), "late PLAY accepted a different stack frame");
+    const auto late_play = continuing_call(play, shifted_base).value();
+    check(late_play.output == play.output - depth && late_play.source == late_block.source,
+          "late PLAY used stale stack addresses");
+    upload.returned(late_play);
 }
 
 void sample_decoder() {

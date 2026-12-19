@@ -993,6 +993,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::array<uint8_t, 64> formatted{};
     size_t formatted_length{};
     bool continuing_save_path_pending = false;
+    uint64_t continuing_sampler_block_frame{};
     auto format_save_path = [&](const PlatformCall& call, const auto& args) {
         if (!save_point || args.rdi != call.output || args.rsi != call.length ||
             args.rdx != call.source || args.rcx != call.options || args.rcx != save_point)
@@ -1225,7 +1226,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
             if (startup.agc_suspend_point && event.exit.trap_pc == startup.agc_suspend_point->trap_pc) {
                 const auto [pc, ret, thunk] = *startup.agc_suspend_point;
-                if (event.thread != main_thread || joining || !on_dcb || returned_dcbs != suspended_dcbs + 1)
+                if (event.thread != main_thread || joining || !on_dcb || continuing_sampler_block_frame ||
+                    returned_dcbs != suspended_dcbs + 1)
                     throw std::runtime_error("invalid_agc_suspend_order");
                 pending_boundary = true;
                 const PlatformCall suspend{Service::reset_queue, pc, ret, event.exit.state.rsp, 0};
@@ -1317,6 +1319,47 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 ++platform_calls;
                 continue;
+            }
+            if (suspended_dcbs && !dynamic_agc_active && main.continuation && main.update_upload.size() == 2 &&
+                (event.exit.trap_pc == main.update_upload.front().trap_pc ||
+                 event.exit.trap_pc == main.update_upload.back().trap_pc)) {
+                const auto& before = event.exit.state;
+                const auto ret = stack_word(engine, before.rsp);
+                const auto& sites = main.update_upload;
+                if (ret == sites.front().return_pc || ret == sites.back().return_pc) {
+                    if (event.thread != main_thread || joining || returned_dcbs != suspended_dcbs ||
+                        joined_workers != parked.size() || lookup != main.launch_calls.end())
+                        throw std::runtime_error("invalid_continuing_sampler_state");
+                    const auto& range = *main.continuation;
+                    const auto word = [&](uint64_t address) { return stack_word(engine, address); };
+                    const auto call = decoded.select_continuing(sites, event.exit, ret, range.stack_begin,
+                        range.stack_end, continuing_sampler_block_frame, ngs2, word);
+                    const auto wrapper_entry = main.topology_bias +
+                        (ret == sites.front().return_pc ? 0x18760u : 0x173d0u);
+                    if (!call || direct_call_return_target(init, call->parent_return,
+                            [&](uint64_t at, auto& bytes) { engine.read(at, bytes); }) != wrapper_entry)
+                        throw std::runtime_error("invalid_continuing_sampler_frame");
+                    pending_boundary = true;
+                    if (call->service == Service::sampler_block) {
+                        if (!platform_call(*call, services::ngs2_voice_control_binding, [&](const auto& args) {
+                                return ngs2.sampler_block(engine.memory(), args.rdi, args.rsi,
+                                                         call->options, direct_memory);
+                            }, "invalid_continuing_sampler_block", "invalid_continuing_sampler_block_return"))
+                            return event;
+                        continuing_sampler_block_frame = call->rsp;
+                        ++configured;
+                    } else {
+                        if (!platform_call(*call, services::ngs2_voice_run_binding, [&](const auto& args) {
+                                return ngs2.sampler_play(engine.memory(), args.rdi, args.rsi, args.rdx);
+                            }, "invalid_continuing_sampler_play", "invalid_continuing_sampler_play_return"))
+                            return event;
+                        continuing_sampler_block_frame = 0;
+                        playing = ngs2.voice_playing(call->source);
+                        ++play_count;
+                    }
+                    decoded.returned(*call);
+                    continue;
+                }
             }
             if (suspended_dcbs && !dynamic_agc_active && frame_site != main.frame_calls.end()) {
                 // The preceding DCB has drained and retired. Start from the
