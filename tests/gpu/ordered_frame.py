@@ -84,6 +84,8 @@ for changes, reason in (
     (dict(status="rejected"), "ordered_registration_receipt_unmatched"),
     (dict(slot_addresses=[early, latest]), "ordered_registration_receipt_slot_mismatch"),
     (dict(slot_addresses=[latest, latest]), "ordered_registration_receipt_slot_mismatch"),
+    (dict(slot_addresses=[latest, early + 1]), "tiled_alignment"),
+    (dict(slot_addresses=[latest, latest + 65536]), "ordered_registration_receipt_slot_overlap"),
     (dict(queue=receipt["queue"] + 1), "ordered_registration_receipt_submission_mismatch"),
     (dict(sequence=receipt["sequence"] + 1), "ordered_registration_receipt_submission_mismatch"),
     (dict(submit_pc=receipt["submit_pc"] + 4), "ordered_registration_receipt_submission_mismatch"),

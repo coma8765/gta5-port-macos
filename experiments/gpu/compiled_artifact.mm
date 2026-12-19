@@ -799,6 +799,10 @@ RegistrationReceipt read_registration_receipt(NSDictionary* record, const Submis
     if (!addresses[0] || !addresses[1] || addresses[0] == addresses[1] ||
         addresses[registration.slot] != registration.address)
         fail("ordered_registration_receipt_slot_mismatch");
+    const auto first = rgba_tiles(addresses[0], registration.width, registration.height);
+    const auto second = rgba_tiles(addresses[1], registration.width, registration.height);
+    const auto [low, high] = std::minmax(first.address, second.address);
+    if (high - low < first.size) fail("ordered_registration_receipt_slot_overlap");
     return {word(record[@"flip_packet_word_offset"]), word(record[@"attachment_draw_word_offset"])};
 }
 
