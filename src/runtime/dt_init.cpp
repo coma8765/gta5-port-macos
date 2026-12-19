@@ -491,8 +491,6 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (suspended_dcbs && services::rand_binding(binding, event.exit.trap_pc)) return Service::random;
             if (suspended_dcbs && services::ngs2_voice_get_port_info_binding(binding, event.exit.trap_pc))
                 return Service::port_info;
-            if (suspended_dcbs && services::pad_set_vibration_binding(binding, event.exit.trap_pc))
-                return Service::pad_vibration;
             if (suspended_dcbs && services::ngs2_voice_run_binding(binding, event.exit.trap_pc) &&
                 stack_word(engine, event.exit.state.rsp) == main.topology_bias + 0x184be)
                 return Service::sampler_gain;
@@ -652,22 +650,14 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (ok) ++continued_calls;
             return ok;
         }
-        case Service::port_info:
-        case Service::pad_vibration: {
+        case Service::port_info: {
             auto owner = std::ranges::find_if(main.update_calls, [&](const auto& candidate) {
                 return candidate.service == *service && candidate.trap_pc == site.trap_pc &&
                        candidate.return_pc == site.return_pc && candidate.rsp == site.rsp;
             });
             if (owner == main.update_calls.end())
                 throw std::runtime_error("unverified_live_platform_caller");
-            const bool port = *service == Service::port_info;
-            const auto ok = run(port ? services::ngs2_voice_get_port_info_binding : services::pad_set_vibration_binding,
-                                [&](const auto& args) {
-                if (!port) {
-                    if (!returned_pad || args.rdi != *returned_pad || args.rsi != owner->output)
-                        throw std::runtime_error("invalid_platform_call");
-                    return pad.set_vibration(engine.memory(), args.rdi, args.rsi);
-                }
+            const auto ok = run(services::ngs2_voice_get_port_info_binding, [&](const auto& args) {
                 const auto index = stack_word(engine, args.rsp + 32);
                 if (args.rbp != args.rsp + 72 || args.rdx != owner->output || args.rcx != 24 ||
                     index >= services::Ngs2::sampler_voices ||
@@ -779,10 +769,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     std::optional<uint64_t> cpu_physical;
     auto lookup = main.launch_calls.begin();
     auto frame_site = main.frame_calls.begin();
-    auto headless_audio_call = [&](const loader::Binding& binding) -> std::optional<bool> {
-        if (!headless_audio || !suspended_dcbs || binding.required.module != "libSceNgs2.prx")
-            return std::nullopt;
-        constexpr std::array audio_services{
+    auto continuing_device_call = [&](const loader::Binding& binding) -> std::optional<bool> {
+        const bool audio = headless_audio && binding.required.module == "libSceNgs2.prx";
+        const bool feedback = binding.required.module == "libScePad.prx";
+        if (!suspended_dcbs || (!audio && !feedback)) return std::nullopt;
+        constexpr std::array device_services{
             std::pair{Service::ngs2_query, services::ngs2_query_binding},
             std::pair{Service::rack_query, services::ngs2_rack_query_binding},
             std::pair{Service::rack_info, services::ngs2_rack_info_binding},
@@ -790,23 +781,26 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             std::pair{Service::voice_control, services::ngs2_voice_control_binding},
             std::pair{Service::voice_run, services::ngs2_voice_run_binding},
             std::pair{Service::port_info, services::ngs2_voice_get_port_info_binding},
+            std::pair{Service::pad_light_bar, services::pad_set_light_bar_binding},
+            std::pair{Service::pad_reset_light_bar, services::pad_reset_light_bar_binding},
+            std::pair{Service::pad_vibration, services::pad_set_vibration_binding},
         };
         const auto pc = event.exit.trap_pc;
-        const auto operation = std::ranges::find_if(audio_services, [&](const auto& entry) {
+        const auto operation = std::ranges::find_if(device_services, [&](const auto& entry) {
             return entry.second(binding, pc);
         });
-        if (operation == audio_services.end()) return std::nullopt;
-        if (!main.continuation || !ngs2_loaded() || !on_dcb || returned_dcbs != suspended_dcbs ||
+        if (operation == device_services.end()) return std::nullopt;
+        if (!main.continuation || (audio && !ngs2_loaded()) || !on_dcb || returned_dcbs != suspended_dcbs ||
             event.thread != main_thread || joining || joined_workers != parked.size() || lookup != main.launch_calls.end())
-            throw std::runtime_error("invalid_headless_audio_state");
+            throw std::runtime_error("invalid_continuing_device_state");
         const auto& range = *main.continuation;
         const auto sp = event.exit.state.rsp;
         if (sp < range.stack_begin || sp >= range.stack_end || range.stack_end - sp < 8)
-            throw std::runtime_error("invalid_headless_audio_stack");
+            throw std::runtime_error("invalid_continuing_device_stack");
         const auto ret = stack_word(engine, sp);
         const auto target = direct_call_return_target(init, ret,
             [&](uint64_t at, auto& bytes) { engine.read(at, bytes); });
-        if (!target) throw std::runtime_error("invalid_headless_audio_call");
+        if (!target) throw std::runtime_error("invalid_continuing_device_call");
         std::array<uint8_t, 1> opcode{};
         engine.read(*target, opcode);
         const PlatformCall call{operation->first, pc, ret, sp, 0};
@@ -821,13 +815,25 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             case Service::voice_control: return ngs2.headless_voice_control(memory, args.rdi, args.rsi, direct_memory);
             case Service::voice_run: return ngs2.headless_voice_run(memory, args.rdi, args.rsi, args.rdx);
             case Service::port_info: return ngs2.voice_get_port_info(memory, args.rdi, args.rsi, args.rdx, args.rcx);
-            default: throw std::logic_error("invalid_headless_audio_operation");
+            case Service::pad_light_bar:
+            case Service::pad_reset_light_bar:
+            case Service::pad_vibration:
+                if (!returned_pad || args.rdi != *returned_pad)
+                    throw std::runtime_error("invalid_continuing_pad_handle");
+                if (operation->first == Service::pad_light_bar) return pad.set_light_bar(memory, args.rdi, args.rsi);
+                if (operation->first == Service::pad_reset_light_bar) return pad.reset_light_bar(args.rdi);
+                return pad.set_vibration(memory, args.rdi, args.rsi);
+            default: throw std::logic_error("invalid_continuing_device_operation");
             }
-        }, "invalid_headless_audio_call", "invalid_headless_audio_return", opcode[0] == 0xe9 ? *target : 0);
+        }, "invalid_continuing_device_call", "invalid_continuing_device_return", opcode[0] == 0xe9 ? *target : 0);
         if (ok) {
-            ++headless_audio_calls;
             ++platform_calls;
-            playing = ngs2.any_voice_playing();
+            if (audio) {
+                ++headless_audio_calls;
+                playing = ngs2.any_voice_playing();
+            } else {
+                ++pad_feedback_calls;
+            }
         }
         return ok;
     };
@@ -1372,7 +1378,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 ++platform_calls;
                 continue;
             }
-            if (const auto handled = headless_audio_call(binding); handled) {
+            if (const auto handled = continuing_device_call(binding); handled) {
                 if (*handled) continue;
                 return event;
             }

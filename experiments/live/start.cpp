@@ -219,6 +219,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool initialize = through >= Through::constructors;
     const bool registration = through >= Through::callbacks;
     auto plan = plan_typed(result.module, reader, profile(through, prep.limits.dynamic_agc, progression));
+    const auto pad_resets = std::ranges::count_if(plan.bindings, [](const auto& binding) {
+        return services::pad_reset_light_bar_binding(binding, pad_reset_light_bar_trap);
+    });
     result.stage = "static_check";
     prep.check();
     auto blockers = startup_blockers(plan);
@@ -281,6 +284,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                 "unexpected_agc_suspend_import");
         engine->write(pc + 1, std::array<uint8_t, 1>{0xc3});
         startup.agc_suspend_point = {pc, bias + 0x1d285, bias + 0x228e0};
+        if (pad_resets) {
+            const auto reset = startup.targets.find(pad_reset_light_bar_trap);
+            require(reset != startup.targets.end() && !startup.targets.contains(pad_reset_light_bar_trap + 1) &&
+                        services::pad_reset_light_bar_binding(*reset->second, pad_reset_light_bar_trap),
+                    "unexpected_pad_reset_import");
+            engine->write(pad_reset_light_bar_trap + 1, std::array<uint8_t, 1>{0xc3});
+        }
     }
     for (const auto& b : plan.bindings) {
         prep.check();
@@ -300,7 +310,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
             ++report.eager;
         }
     }
-    const unsigned expected_deferred = 403 - registration - 4 * initialize - intent - video - user - extra;
+    const unsigned expected_deferred = 403 - registration - 4 * initialize - intent - video - user - extra - pad_resets;
     require(report.relative == 2812 && report.eager == 5 && report.lazy == 406 &&
             report.deferred == expected_deferred &&
             startup.targets.at(first)->target == prefix.slot,

@@ -38,6 +38,12 @@ checked returns under `headless_audio_calls`. Unknown imports or malformed
 command records still stop at their checked boundary. The normal startup path,
 registered graphics completions and session save isolation are unchanged.
 
+After the same live suspend, controller light-bar changes, light-bar reset and
+vibration update the connected virtual pad. These calls validate the imported
+service, connected handle and typed payload. They leave the pad input sample
+untouched and perform no host peripheral I/O. The report counts their verified
+returns under `pad_feedback_calls`.
+
 ## E2. Record comparable runs
 
 Create a private manifest per run. The fields below are a proposed reporting format. Instrumentation that does not yet exist must report unavailable measurements explicitly.

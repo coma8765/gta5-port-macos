@@ -97,6 +97,7 @@ struct Result {
     unsigned decoded_streams{}, joined_workers{};
     unsigned continued_texture_calls{}, continued_texture_rows{}, continued_texture_uploads{}, created_pixel_shaders{}, continued_shader_calls{}, continued_platform_calls{};
     unsigned headless_audio_calls{};
+    unsigned pad_feedback_calls{};
     std::optional<uint64_t> allocation, ngs2_handle;
     std::optional<uint64_t> sampler_handle;
     bool mastering_queried{};

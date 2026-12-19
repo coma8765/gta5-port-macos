@@ -91,6 +91,7 @@ int main() {
     binding_checks("gjP9-KQzoUk#M#N", services::pad_controller_information_binding);
     binding_checks("q1cHNfGycLI#M#N", services::pad_read_binding);
     binding_checks("RR4novUEENY#M#N", services::pad_set_light_bar_binding);
+    binding_checks("DscD1i9HX1w#M#N", services::pad_reset_light_bar_binding);
     binding_checks("yFVnOdGxvZY#M#N", services::pad_set_vibration_binding);
     services::Pad pad, other;
     Memory memory;
@@ -167,6 +168,12 @@ int main() {
     check(pad.outputs().motors == std::array<uint8_t, 2>{30, 40});
     check(other.outputs().rgb == std::array<uint8_t, 3>{});
     check(other.outputs().motors == std::array<uint8_t, 2>{});
+    rejects("invalid_pad_handle", [&] { pad.reset_light_bar(2); });
+    check(pad.reset_light_bar(1) == 0);
+    check(pad.outputs().rgb == std::array<uint8_t, 3>{});
+    check(pad.outputs().motors == std::array<uint8_t, 2>{30, 40});
+    check(pad.read(memory, 1, 8, 1) == 1);
+    check(std::equal(sample.begin(), sample.end(), memory.bytes.begin() + 8));
     pad = {};
     check(!pad.connected(1) && !pad.initialized());
     check(pad.initialize() == 0 && pad.open(1, 0, 0, 0) == 1);
