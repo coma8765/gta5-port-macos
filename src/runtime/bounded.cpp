@@ -441,6 +441,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         result.main_entered = session.main_entered();
         result.main_services = session.main_returns();
         result.submissions_returned = session.submissions_returned();
+        result.frame_budget_renewals = session.submission_budget_renewals();
         result.frame_counter_delta = session.frame_counter_delta();
         result.gpu_backend_us = session.gpu_backend_us();
         result.continued_libc_calls = session.continued_libc_calls();

@@ -121,7 +121,7 @@ struct Result {
     unsigned constructors_returned{}, constructor_services{};
     unsigned atexit_returns{}, callbacks_returned{};
     std::string stage{"preflight"}, module, target, reason;
-    unsigned dispatches{}, execution_slices{}, submissions_returned{};
+    unsigned dispatches{}, execution_slices{}, submissions_returned{}, frame_budget_renewals{};
     PostJoinTiming post_join{};
     cpu::Exit exit{cpu::Reason::stopped, {}, {}};
     uint64_t elapsed_us{}, frame_counter_delta{}, gpu_backend_us{};

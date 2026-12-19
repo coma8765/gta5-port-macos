@@ -238,10 +238,11 @@ int main() {
     post_join_timing();
     upload_slices();
     auto launch = [](bool executed, bool verified, unsigned count, unsigned ticks, bool released,
-                     unsigned uploads, const char* reason, bool valid) {
+                     unsigned uploads, const char* reason, bool valid, unsigned returned = 0,
+                     unsigned renewals = 0, unsigned budget = 10) {
         LiveReport report;
         try {
-            checkpoints(report, std::array{LiveMode::launch}, 10, [&](auto, auto& next, unsigned) {
+            checkpoints(report, std::array{LiveMode::launch}, budget, [&](auto, auto& next, unsigned) {
                 next.result.executed = executed;
                 next.verified = verified;
                 next.texture_source_released = released;
@@ -249,6 +250,8 @@ int main() {
                 next.result.execution_slices = count;
                 next.result.dispatches = ticks;
                 next.result.reason = reason;
+                next.result.submissions_returned = returned;
+                next.result.frame_budget_renewals = renewals;
             });
             return valid && report.verified == verified && report.result.reason == reason;
         } catch (const std::runtime_error& error) {
@@ -267,6 +270,12 @@ int main() {
         if (!launch(true, false, 3, 22, true, 1, reason, true) ||
             !launch(false, false, 0, 0, false, 0, reason, true)) return 1;
     }
+    // The finite startup allowance must not overwrite a later guest boundary.
+    if (!launch(true, false, 5, 18'032'479, true, 20, "unexpected_boundary", true, 961, 961, 65'536) ||
+        !launch(true, false, 1, 31, false, 0, "unexpected_boundary", false, 2, 2) ||
+        !launch(true, false, 1, 20, false, 0, "invalid_live_submit_return", true, 0, 1) ||
+        !launch(true, false, 1, 20, false, 0, "unexpected_boundary", false, 2, 1) ||
+        !launch(true, false, 1, 20, false, 0, "unexpected_boundary", false, 0, 2)) return 1;
     using ps5::services::MathOp;
     if (guest_math(MathOp::sin, 0) != 0 || guest_math(MathOp::cos, 0) != 1) return 1;
     if (guest_math(MathOp::log, 1) != 0 || guest_math(MathOp::exp, 0) != 1 ||

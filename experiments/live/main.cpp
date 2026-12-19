@@ -106,6 +106,7 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
               << R"({"schema_version":1,"track":"live","executed":)" << r.executed
               << R"(,"init_env_returned":)" << r.init_env_returned
               << R"(,"submissions_returned":)" << r.submissions_returned
+              << R"(,"frame_budget_renewals":)" << r.frame_budget_renewals
               << R"(,"frame_counter_delta":)" << r.frame_counter_delta
               << R"(,"gpu_backend_us":)" << r.gpu_backend_us
               << R"(,"atexit_returns":)" << r.atexit_returns

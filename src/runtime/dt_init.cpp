@@ -1189,6 +1189,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     throw std::runtime_error("live_frame_dispatch_overflow");
                 max_ticks = elapsed + frame_dispatches;
                 deadline = completed + frame_timeout;
+                ++frame_budget_renewals;
                 engine.set_rax(event.thread, 0);
                 last_state.rax = 0;
                 event = dispatch({}, ret);

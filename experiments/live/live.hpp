@@ -118,11 +118,16 @@ inline void checkpoints(LiveReport& report, std::span<const LiveMode> stages,
             throw;
         }
         report = std::move(current);
-        // A launch can stop at an unverified diagnostic boundary after
-        // several slices. Check its accounting before returning that result.
+        // Startup upload slices and verified frame retirements each grant
+        // a bounded dispatch window. A grant can precede a failed guest RET.
         if (mode == LiveMode::launch && stages.size() == 1 && report.result.executed) {
-            const auto slices = report.result.execution_slices;
-            if (!slices || slices > UploadSlices::cap || report.result.dispatches > uint64_t(budget) * slices ||
+            const auto& result = report.result;
+            const auto slices = result.execution_slices;
+            const auto renewals = uint64_t(result.frame_budget_renewals);
+            const auto returned = uint64_t(result.submissions_returned);
+            const auto consumed = (uint64_t(result.dispatches) + budget - 1) / budget;
+            if (!slices || slices > UploadSlices::cap || consumed > slices + renewals ||
+                renewals < returned || renewals > returned + 1 ||
                 (slices > 1 && (!report.texture_source_released || slices - 2 > report.result.continued_texture_uploads))) {
                 report.verified = false;
                 throw std::runtime_error("dispatch_limit");
