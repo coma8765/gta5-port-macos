@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu/fill_dispatch.hpp"
+#include "gpu/metal/replay_writes.hpp"
 #include "gpu/submission.hpp"
 #include "gpu/tiled.hpp"
 #include "services/direct_memory.hpp"
@@ -11,14 +12,16 @@ namespace ps5::runtime {
 // the entire upload and the submitted queue never writes into it.
 inline std::optional<LinearSampledBacking> capture_linear_upload(cpu::Engine& engine, const services::DirectMemory& direct,
                                   const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame,
-                                  gpu::BufferRange upload) {
+                                  const LinearTextureUpload& completed) {
     using namespace gpu;
+    const auto& upload = completed.range;
     if (!direct.mapped(upload.address, upload.bytes) || !engine.gpu_readable(upload.address, upload.bytes))
         throw Error{"unowned_linear_texture_upload", 0, upload.address, upload.bytes, "resource"};
     constexpr std::size_t maximum = 8 * 1024 * 1024;
     if (!upload.bytes || upload.bytes > maximum)
         throw Error{"invalid_linear_texture_extent", 0, upload.address, upload.bytes, "resource"};
     std::optional<std::array<Word, 8>> selected;
+    metal::ReplayWrites sync_writes;
     const BufferExtent image{upload.address, 0, 0, upload.bytes};
     auto writable = [&](Address base, std::size_t bytes, std::size_t offset) {
         if (bytes && fill_overlaps(image, base, bytes))
@@ -37,6 +40,7 @@ inline std::optional<LinearSampledBacking> capture_linear_upload(cpu::Engine& en
                     if (descriptor[1] != 0xc3800000 || (descriptor[2] & 0x3000) ||
                         descriptor[3] != 0xd0000fac || descriptor[4] || descriptor[5] != 0x700000 ||
                         descriptor[6] || descriptor[7] || width % 64 ||
+                        uint64_t(width) * 4 != completed.row_bytes ||
                         std::size_t(width) * height * 4 != upload.bytes ||
                         (selected && *selected != descriptor))
                         throw Error{"invalid_linear_texture_descriptor", command->offset, address, upload.bytes, "resource"};
@@ -49,14 +53,11 @@ inline std::optional<LinearSampledBacking> capture_linear_upload(cpu::Engine& en
                 writable(target.address, target.size, command->offset);
             }
         } else {
-            const auto& sync = std::get<SyncEvent>(event);
-            if (sync.kind == SyncOp::write_data || sync.kind == SyncOp::release_mem)
-                writable(sync.address, sync.bytes, sync.offset);
-            if (sync.kind == SyncOp::standalone_release)
-                writable(sync.address, 4 * std::size_t(sync.mask >> 29), sync.offset);
+            sync_writes.observe(std::get<SyncEvent>(event));
         }
     }
     if (!selected) return {};
+    sync_writes.require_unchanged(upload.address, upload.bytes, capture.commands.words.size());
     for (const auto* words : {&capture.commands, &capture.vertex, &capture.fragment})
         writable(words->address, words->words.size() * sizeof(Word), 0);
     for (const auto& existing : capture.resources)

@@ -6,6 +6,7 @@
 #include "sync.hpp"
 #include "embedded_sites.hpp"
 #include "runtime/agc_flip.hpp"
+#include "runtime/agc_linear_upload_capture.hpp"
 #include "agc_indirect.hpp"
 #include "agc_post_draw.hpp"
 #include "agc_prim.hpp"
@@ -303,6 +304,56 @@ void reset_queue() {
     store(initial);
     engine->protect_data(desc, 16384, 4);
     reject(); // Restore the previous packet if cursor publication fails.
+}
+
+void linear_sampled_capture() {
+    using namespace ps5::gpu;
+    constexpr Address atlas = services::DirectMemory::base;
+    constexpr uint64_t size = 65536, page = 0x210000;
+    auto engine = cpu::unicorn();
+    engine->map(page, 4096, 6);
+    services::DirectMemory direct;
+    direct.allocate(engine->memory(), size, size, 12, page);
+    direct.map_named(engine->memory(), page + 8, size, 0x32, 0, 0, size, page + 16,
+                     [&](uint64_t address, auto data) {
+                         engine->map(address, data.size(), 6);
+                         engine->protect_data(address, data.size(), 6);
+                     });
+    const std::vector<Word> words{
+        0xc0087600, 0xc, Word(atlas >> 8), 0xc3800000, (255u << 14) | 15, 0xd0000fac,
+        0, 0x700000, 0, 0,
+        0xc0039f00, 0x110000, 0, 0x80000000, 8,
+        0xc0012d00, 3, 2};
+    const Word targets[] = {
+        0x318, Word((atlas + 65536) >> 8), 0x31b, 0, 0x31c, 0x8028, 0x31d, 0,
+        0x31e, 0x48, 0x390, 0, 0x3b0, 0, 0x3b8, 0x4dc6c000};
+    const auto target_bytes = std::as_bytes(std::span(targets));
+    const Snapshot target{0x110000, std::span(reinterpret_cast<const uint8_t*>(target_bytes.data()),
+                                              target_bytes.size())};
+    SubmissionCapture capture{Origin::live, 1, 1, 0x800000, {0x100000, words}};
+    FrameCommands frame{};
+    for (const auto& draw : CommandReducer{}.reduce({words, std::span(&target, 1)}))
+        frame.events.emplace_back(draw);
+    auto take = [&](uint64_t pitch) {
+        return capture_linear_upload(*engine, direct, capture, frame, {{atlas, size}, pitch});
+    };
+    auto reject = [&](uint64_t pitch, std::string_view reason) {
+        try {
+            (void)take(pitch);
+        } catch (const Error& e) {
+            check(reason == e.reason, "wrong linear sampled capture rejection");
+            return;
+        }
+        throw std::runtime_error("invalid linear sampled capture accepted");
+    };
+    check(take(256).has_value(), "matching linear pitch rejected");
+    reject(512, "invalid_linear_texture_descriptor");
+    frame.events.emplace_back(SyncEvent{SyncOp::standalone_release, 1, atlas - 8, 0, 0, 4u << 29});
+    check(take(256).has_value(), "disjoint qword release rejected");
+    std::get<SyncEvent>(frame.events.back()).address = atlas;
+    reject(256, "replay_memory_write_alias");
+    std::get<SyncEvent>(frame.events.back()).mask = 5u << 29;
+    reject(256, "unsupported_replay_memory_write");
 }
 
 void secondary_heap() {
@@ -1990,6 +2041,7 @@ int main(int argc, char** argv) try {
     test_stream_copy();
     test_agc_copy_guard();
     secondary_heap();
+    linear_sampled_capture();
     decoded_upload();
     layout();
     mapping();

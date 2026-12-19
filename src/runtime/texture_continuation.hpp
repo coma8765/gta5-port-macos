@@ -1,5 +1,5 @@
 #pragma once
-#include "gpu/submission.hpp"
+#include "runtime/bounded.hpp"
 #include "runtime/native_startup.hpp"
 #include "services/direct_memory.hpp"
 #include "services/heap.hpp"
@@ -200,12 +200,12 @@ public:
     }
 
     // Publish only after the regular row comparison and real free return.
-    std::optional<gpu::BufferRange> completed_linear_upload() const {
+    std::optional<LinearTextureUpload> completed_linear_upload() const {
         if (!pinned->capture_linear_upload) return {};
         if (step != Step::release || !width || width != pitch || row != size / pitch ||
             size % pitch || bytes != size)
             throw std::runtime_error("invalid_linear_texture_upload");
-        return gpu::BufferRange{destination, size};
+        return LinearTextureUpload{{destination, size}, pitch};
     }
 
     bool awaiting_view() const { return step == Step::view_owner; }

@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/post_join.hpp"
+#include "runtime/bounded.hpp"
 #include "gpu/capture.hpp"
 #include "gpu/submission.hpp"
 #include "ps5/cpu.hpp"
@@ -57,7 +58,7 @@ struct PreparedStartup;
 struct DrawInputRecording;
 DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine&, const services::DirectMemory&,
         const services::Shader&, gpu::SubmissionCapture&, const DynamicAgcState&, DrawInputRecording*,
-        bool after_suspend = false, std::optional<gpu::BufferRange> linear_upload = {});
+        bool after_suspend = false, std::optional<LinearTextureUpload> linear_upload = {});
 struct AtexitSite;
 
 // Borrowed only while the guest is paused at the submission boundary.
@@ -161,7 +162,7 @@ class Session {
     // Only a DCB that returned from the checked queue reset is eligible.
     uint64_t command_buffer{}, command_base{};
     AgcVertices vertex_capture;
-    std::optional<gpu::BufferRange> linear_upload;
+    std::optional<LinearTextureUpload> linear_upload;
     PublishedDraws published_draws;
     services::Counter counter;
     services::SystemStatus system_status;

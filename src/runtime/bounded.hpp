@@ -42,6 +42,11 @@ struct Limits {
 
 // A best-effort diagnostic. The engine and allocations must still belong
 // to the paused session that produced the checked register snapshot.
+struct LinearTextureUpload {
+    gpu::BufferRange range;
+    uint64_t row_bytes;
+};
+
 struct LinearSampledBacking {
     std::array<gpu::Word, 8> descriptor;
     gpu::Resource resource;

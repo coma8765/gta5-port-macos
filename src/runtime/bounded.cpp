@@ -115,7 +115,7 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         const services::DirectMemory& direct_memory, const services::Shader& shaders,
         gpu::SubmissionCapture& capture, const DynamicAgcState& dynamic_agc_state,
         DrawInputRecording* recording, bool after_suspend,
-        std::optional<gpu::BufferRange> linear_upload) {
+        std::optional<LinearTextureUpload> linear_upload) {
     DynamicCaptureStatus status{};
 #ifdef PS5_PRIVATE_SMEM_COLLECTOR
     const bool full_frame_capture = recording != nullptr;
