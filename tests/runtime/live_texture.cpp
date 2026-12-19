@@ -455,20 +455,27 @@ void decoded_upload() {
     words[shifted_descriptor + 8] = 40;
     words[shifted_descriptor + 24] = 10;
     voices.playing = 0;
+    const char* rejection{};
     auto continuing_call = [&](const PlatformCall& site, uint64_t previous = 0, uint64_t voice = 0x104d) {
+        rejection = nullptr;
         cpu::Exit exit{cpu::Reason::service,
             {.rip = site.trap_pc + 1, .rsp = site.rsp - depth, .rdi = voice,
              .rsi = site.output - depth, .rdx = site.length, .rbp = wrapper}, {}, site.trap_pc};
         return upload.select_continuing(continuing, exit, site.return_pc, frame - 16384, frame,
-            previous, voices, [&](uint64_t address) { return words.at(address); });
+            previous, voices, [&](uint64_t address) { return words.at(address); }, &rejection);
     };
     check(!continuing_call(play, shifted_base), "late PLAY accepted without a checked block return");
     words[wrapper + 8] = 0x8200;
     check(!continuing_call(block), "unowned late sampler parent accepted");
     words[wrapper + 8] = continuing[0].parent_return;
     words[shifted_command + 8] = stereo + 4;
-    check(!continuing_call(block), "unowned late sample address accepted");
+    check(!continuing_call(block) && rejection && std::string_view(rejection) == "invalid_continuing_sampler_extent",
+          "unowned late sample address was not identified");
     words[shifted_command + 8] = stereo;
+    voices.playing = 0x104d;
+    check(!continuing_call(block) && rejection && std::string_view(rejection) == "invalid_continuing_sampler_voice",
+          "late upload accepted or misreported a playing voice");
+    voices.playing = 0;
     const auto late_block = continuing_call(block).value();
     check(late_block.output == shifted_command && late_block.options == shifted_descriptor,
           "late block used stale stack addresses");

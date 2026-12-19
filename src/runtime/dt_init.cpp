@@ -1320,7 +1320,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 ++platform_calls;
                 continue;
             }
-            if (suspended_dcbs && !dynamic_agc_active && main.continuation && main.update_upload.size() == 2 &&
+            // Audio can queue while the next DCB is being recorded. Its
+            // ownership follows the retired boundary and the audio call frame.
+            if (suspended_dcbs && main.continuation && main.update_upload.size() == 2 &&
                 (event.exit.trap_pc == main.update_upload.front().trap_pc ||
                  event.exit.trap_pc == main.update_upload.back().trap_pc)) {
                 const auto& before = event.exit.state;
@@ -1332,11 +1334,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         throw std::runtime_error("invalid_continuing_sampler_state");
                     const auto& range = *main.continuation;
                     const auto word = [&](uint64_t address) { return stack_word(engine, address); };
+                    const char* rejection = "invalid_continuing_sampler_frame";
                     const auto call = decoded.select_continuing(sites, event.exit, ret, range.stack_begin,
-                        range.stack_end, continuing_sampler_block_frame, ngs2, word);
+                        range.stack_end, continuing_sampler_block_frame, ngs2, word, &rejection);
                     const auto wrapper_entry = main.topology_bias +
                         (ret == sites.front().return_pc ? 0x18760u : 0x173d0u);
-                    if (!call || direct_call_return_target(init, call->parent_return,
+                    if (!call) throw std::runtime_error(rejection);
+                    if (direct_call_return_target(init, call->parent_return,
                             [&](uint64_t at, auto& bytes) { engine.read(at, bytes); }) != wrapper_entry)
                         throw std::runtime_error("invalid_continuing_sampler_frame");
                     pending_boundary = true;
@@ -1358,6 +1362,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         ++play_count;
                     }
                     decoded.returned(*call);
+                    ++platform_calls;
                     continue;
                 }
             }

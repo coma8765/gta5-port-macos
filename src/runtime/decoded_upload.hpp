@@ -24,13 +24,18 @@ public:
     }
 
     std::optional<PlatformCall> select(std::span<const PlatformCall> sites, const cpu::Exit& exit,
-                                       uint64_t ret, const auto& ngs2, auto word) const {
+                                       uint64_t ret, const auto& ngs2, auto word,
+                                       const char** rejection = nullptr) const {
         if (!accepts(sites, ret) || exit.reason != cpu::Reason::service) return {};
         auto call = sites[queued_voice ? 1 : 0];
         const auto& r = exit.state;
         if (exit.trap_pc != call.trap_pc || r.rip != call.trap_pc + 1 || r.rsp != call.rsp ||
-            r.rsi != call.output || !r.rdi || !ngs2.sampler_ready(r.rdi) || ngs2.voice_playing(r.rdi))
+            r.rsi != call.output)
             return {};
+        if (!r.rdi || !ngs2.sampler_ready(r.rdi) || ngs2.voice_playing(r.rdi)) {
+            if (rejection) *rejection = "invalid_continuing_sampler_voice";
+            return {};
+        }
         if (queued_voice) {
             if (call.service != Service::sampler_play || r.rdi != queued_voice || r.rdx != call.length)
                 return {};
@@ -41,7 +46,10 @@ public:
             // The direct mapping is padded. Match the actual decoder output,
             // including the frame count so mono and stereo cannot be swapped.
             if (it == decoded.end() || word(call.options + 8) != it->second.bytes ||
-                word(call.options + 24) != it->second.frames) return {};
+                word(call.options + 24) != it->second.frames) {
+                if (rejection) *rejection = "invalid_continuing_sampler_extent";
+                return {};
+            }
         }
         call.source = r.rdi;
         return call;
@@ -52,7 +60,7 @@ public:
     // frame only after its checked RET.
     std::optional<PlatformCall> select_continuing(std::span<const PlatformCall> sites, const cpu::Exit& exit,
             uint64_t ret, uint64_t stack_begin, uint64_t stack_end, uint64_t block_frame,
-            const auto& ngs2, auto word) const {
+            const auto& ngs2, auto word, const char** rejection = nullptr) const {
         if (!accepts(sites, ret) || bool(block_frame) != bool(queued_voice)) return {};
         const auto base = block_frame ? block_frame : exit.state.rsp;
         if (base < stack_begin || base >= stack_end || stack_end - base < 224 || (base & 15) != 8)
@@ -69,7 +77,7 @@ public:
             call.output = base + (call.output - sites.front().rsp);
         }
         shifted.front().options = base + (sites.front().options - sites.front().rsp);
-        return select(shifted, exit, ret, ngs2, word);
+        return select(shifted, exit, ret, ngs2, word, rejection);
     }
 
     void returned(const PlatformCall& call) {
