@@ -14,16 +14,18 @@ capture_hash = hashlib.sha256(capture).hexdigest()
 
 def run(address, *, slot=0, hash_value=capture_hash, renderer="generated_profiles",
         draws=(), data=capture, prefix=None, plan=False, files=None,
-        registration_hash=None, row_bytes=1280):
+        registration_hash=None, row_bytes=1280, receipt=None, embedded=False):
     with tempfile.TemporaryDirectory() as directory:
         base = Path(directory)
         submission, manifest, registration = (base / name for name in ("capture.ps5s", "frame.json", "registration.json"))
         submission.write_bytes(data)
         manifest.write_text(json.dumps(dict(version=1, capture_sha256=hash_value, renderer=renderer,
                                            queue=1, sequence=1, draws=draws)))
-        registration.write_text(json.dumps(dict(
+        record = dict(
             version=1, capture_sha256=registration_hash or hashlib.sha256(data).hexdigest(),
-            handle=1, slot=slot, address=address, width=320, height=180, row_bytes=row_bytes)))
+            handle=1, slot=slot, address=address, width=320, height=180, row_bytes=row_bytes)
+        record.update(receipt or {})
+        registration.write_text(json.dumps(dict(submission_registration=record) if embedded else record))
         if files:
             for name, payload in files.items():
                 (base / name).write_bytes(payload)
@@ -58,6 +60,41 @@ reject(run(latest, renderer="compiled"), "missing_ordered_draw_artifact")
 reject(run(latest, renderer="compiled", prefix=1), "missing_ordered_draw_artifact")
 reject(run(latest, renderer="compiled", prefix=0), "invalid_ordered_prefix_count")
 reject(run(latest, prefix=1), "ordered_prefix_requires_compiled_artifacts")
+def receipt_for(data, address_order, writer):
+    queue, sequence, submit_pc = struct.unpack_from("<IIQ", data, 12)
+    dcb_address, dcb_words = struct.unpack_from("<QI", data, 32)
+    return dict(status="matched", queue=queue, sequence=sequence, submit_pc=submit_pc,
+                dcb_address=dcb_address, dcb_words=dcb_words, slot_addresses=address_order,
+                flip_packet_word_offset=2, attachment_draw_word_offset=writer)
+
+
+baseline = run(latest, plan=True)
+assert baseline.returncode == 0 and not baseline.stdout, baseline.stderr
+writer = int(dict(field.split("=", 1) for field in baseline.stderr.decode().split()[1:])["writer_offset"])
+receipt = receipt_for(capture, [latest, early], writer)
+slot1_receipt = receipt_for(slot1_capture, [early, latest], writer)
+for result in (
+    run(latest, plan=True, receipt=receipt, embedded=True),
+    run(latest, plan=True, slot=1, data=slot1_capture, hash_value=slot1_hash, receipt=slot1_receipt),
+):
+    assert result.returncode == 0 and not result.stdout, result.stderr
+    assert b"registration_receipt=verified" in result.stderr, result.stderr
+for changes, reason in (
+    (dict(status="rejected"), "ordered_registration_receipt_unmatched"),
+    (dict(slot_addresses=[early, latest]), "ordered_registration_receipt_slot_mismatch"),
+    (dict(slot_addresses=[latest, latest]), "ordered_registration_receipt_slot_mismatch"),
+    (dict(queue=receipt["queue"] + 1), "ordered_registration_receipt_submission_mismatch"),
+    (dict(sequence=receipt["sequence"] + 1), "ordered_registration_receipt_submission_mismatch"),
+    (dict(submit_pc=receipt["submit_pc"] + 4), "ordered_registration_receipt_submission_mismatch"),
+    (dict(dcb_address=receipt["dcb_address"] + 4), "ordered_registration_receipt_submission_mismatch"),
+    (dict(dcb_words=receipt["dcb_words"] - 1), "ordered_registration_receipt_submission_mismatch"),
+    (dict(flip_packet_word_offset=3), "ordered_registration_receipt_flip_mismatch"),
+    (dict(attachment_draw_word_offset=writer - 1), "ordered_registration_receipt_writer_mismatch"),
+):
+    reject(run(latest, plan=True, receipt=dict(receipt, **changes)), reason)
+reject(run(latest, plan=True, receipt=receipt, registration_hash="0" * 64),
+       "ordered_registration_capture_mismatch")
+
 manifest_capture = subprocess.check_output([sys.argv[2], "ordered_manifest_rows"], timeout=5)
 manifest_hash = hashlib.sha256(manifest_capture).hexdigest()
 
@@ -159,8 +196,9 @@ for result in (first, last):
     assert fields["presented"] == "false", fields
     assert fields["row_bytes"] == "1280" and fields["bytes"] == str(320 * 180 * 4), fields
 assert first.stdout != last.stdout, "Both registrations selected the same image"
-slot1 = run(latest, slot=1, data=slot1_capture, hash_value=slot1_hash)
+slot1 = run(latest, slot=1, data=slot1_capture, hash_value=slot1_hash, receipt=slot1_receipt)
 assert slot1.returncode == 0 and slot1.stdout == last.stdout, slot1.stderr
 assert b"flip_slot=1" in slot1.stderr, slot1.stderr
+assert b"registration_receipt=verified" in slot1.stderr, slot1.stderr
 again = run(latest)
 assert (again.returncode, again.stdout, again.stderr) == (last.returncode, last.stdout, last.stderr)

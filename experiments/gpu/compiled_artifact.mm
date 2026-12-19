@@ -780,6 +780,28 @@ struct OrderedArtifact {
     std::optional<StorageProof> storage_proof;
 };
 
+struct RegistrationReceipt {
+    Word flip_offset, attachment_offset;
+};
+
+RegistrationReceipt read_registration_receipt(NSDictionary* record, const SubmissionCapture& capture,
+                                              const ReplayRegistration& registration) {
+    if (word(record[@"queue"]) != capture.queue_id || word(record[@"sequence"]) != capture.sequence ||
+        integer(record[@"submit_pc"], UINT64_MAX) != capture.submit_pc ||
+        integer(record[@"dcb_address"], UINT64_MAX) != capture.commands.address ||
+        word(record[@"dcb_words"]) != capture.commands.words.size())
+        fail("ordered_registration_receipt_submission_mismatch");
+    const auto slots = array(record[@"slot_addresses"], 2);
+    if (slots.count != 2 || registration.slot >= slots.count)
+        fail("ordered_registration_receipt_slot_mismatch");
+    constexpr Address max_address = (Address{1} << 48) - 1;
+    const std::array<Address, 2> addresses{integer(slots[0], max_address), integer(slots[1], max_address)};
+    if (!addresses[0] || !addresses[1] || addresses[0] == addresses[1] ||
+        addresses[registration.slot] != registration.address)
+        fail("ordered_registration_receipt_slot_mismatch");
+    return {word(record[@"flip_packet_word_offset"]), word(record[@"attachment_draw_word_offset"])};
+}
+
 std::string artifact_path(const std::filesystem::path& root, id value) {
     if (![value isKindOfClass:NSString.class] || ![value length])
         fail("invalid_ordered_artifact_path");
@@ -1127,12 +1149,22 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
         const auto manifest_hash = digest(manifest_bytes);
         if (word(manifest[@"version"]) != 1) fail("unsupported_ordered_frame_manifest");
         if (![digest(bytes) isEqual:manifest[@"capture_sha256"]]) fail("ordered_frame_capture_mismatch");
-        const auto registered = json_file(registration_path);
+        const auto document = json_file(registration_path);
+        id embedded_receipt = document[@"submission_registration"];
+        const auto registered = embedded_receipt ? object(embedded_receipt) : document;
+        const bool has_receipt = embedded_receipt || registered[@"status"];
+        if (has_receipt && ![@"matched" isEqual:registered[@"status"]])
+            fail("ordered_registration_receipt_unmatched");
+        if (capture.origin == Origin::live && !plan_only && !diagnostic_prefix &&
+            !validate_storage_only && !has_receipt)
+            fail("missing_ordered_registration_receipt");
         if (word(registered[@"version"]) != 1 || ![digest(bytes) isEqual:registered[@"capture_sha256"]])
             fail("ordered_registration_capture_mismatch");
         const ReplayRegistration registration{word(registered[@"handle"]), word(registered[@"slot"]),
             integer(registered[@"address"], (Address{1} << 48) - 1), word(registered[@"width"]),
             word(registered[@"height"]), word(registered[@"row_bytes"])};
+        std::optional<RegistrationReceipt> receipt;
+        if (has_receipt) receipt = read_registration_receipt(registered, capture, registration);
         const bool profile_control = [@"generated_profiles" isEqual:manifest[@"renderer"]];
         if (profile_control && diagnostic_prefix) fail("ordered_prefix_requires_compiled_artifacts");
         if (profile_control && capture.origin != Origin::generated) fail("ordered_profile_control_requires_generated_capture");
@@ -1258,10 +1290,16 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                 return sampled.images;
             }, diagnostic_prefix);
         if (plan.complete && !profile_control && plan.draws.size() != entries.count) fail("extra_ordered_draw_artifact");
+        if (receipt && plan.flip.offset != receipt->flip_offset)
+            throw Error{"ordered_registration_receipt_flip_mismatch", plan.flip.offset, 0, 0, "packet"};
+        if (receipt && plan.complete && plan.flip_writer.offset != receipt->attachment_offset)
+            throw Error{"ordered_registration_receipt_writer_mismatch", plan.flip_writer.offset, 0, 0, "packet"};
         if (plan_only) {
             std::cerr << "ordered_plan validated=true draws=" << plan.draws.size()
                       << " fills=" << plan.fills.dispatches() << " flip_slot=" << plan.flip.buffer
                       << " width=" << plan.flip_target.width << " height=" << plan.flip_target.height
+                      << " writer_offset=" << plan.flip_writer.offset
+                      << " registration_receipt=" << (receipt ? "verified" : "absent")
                       << " target_version=" << plan.flip_writer.version << '\n';
             return 0;
         }
@@ -1305,6 +1343,7 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                   << " row_bytes=" << plan.flip_target.width * 4 << " bytes=" << rgba.size()
                   << " writer_offset=" << plan.flip_writer.offset << " target_version=" << plan.flip_writer.version
                   << " flip_slot=" << plan.flip.buffer << " queue=" << capture.queue_id << " sequence=" << capture.sequence
+                  << " registration_receipt=" << (receipt ? "verified" : "absent")
                   << " presented=false\n";
         return 0;
     }

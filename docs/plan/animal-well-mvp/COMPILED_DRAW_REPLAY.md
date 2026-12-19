@@ -49,12 +49,15 @@ gpu_observed_metal --submission capture.ps5s --ordered-frame frame.json \
   --registration registration.json
 ```
 
-The registration record contains `version: 1`, `capture_sha256`, `handle`,
-`slot`, `address`, `width`, `height` and `row_bytes`. It must come from the
-registration evidence for this capture. Replay checks the handle and slot
-against the reduced flip request, then selects the most recent draw writer
-of that exact address and geometry. The record is separate because the
-shader exporter does not observe video registration. The supported live
+For live full-frame readback, pass the JSON report from `ps5_live`
+`--capture-submission`, or its extracted `submission_registration` object.
+Replay checks the saved capture digest, queue, sequence, submit PC and
+command buffer identity, then checks the slot order and flip packet. The
+receipt's attachment draw must match the final writer of the registered
+surface before execution. A verified receipt is reported as
+`registration_receipt=verified`. Legacy registration records containing
+only the capture digest and surface fields remain usable for diagnostics
+and generated fixtures. The supported live
 registration is RGBA8 UNORM and readback is tightly packed, with
 `row_bytes = width * 4`. At 3840 × 2160 that is 15,360 bytes per row and
 33,177,600 output bytes. The guest tiled allocation instead occupies
