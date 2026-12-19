@@ -1334,6 +1334,36 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                         throw std::runtime_error("invalid_continuing_sampler_state");
                     const auto& range = *main.continuation;
                     const auto word = [&](uint64_t address) { return stack_word(engine, address); };
+                    const auto bias = main.topology_bias;
+                    const auto sp = before.rsp;
+                    // STOP shares the event wrapper with PLAY, with a distinct
+                    // caller and a voice selected from the installed sampler table.
+                    if (ret == sites.back().return_pc && sp >= range.stack_begin && sp < range.stack_end &&
+                        range.stack_end - sp >= 112 && before.rbp == sp + 56 &&
+                        word(before.rbp + 8) == bias + 0x178f3) {
+                        const auto parent = word(before.rbp);
+                        if (continuing_sampler_block_frame || parent != sp + 104 || (sp & 15) != 8 ||
+                            direct_call_return_target(init, bias + 0x178f3,
+                                [&](uint64_t at, auto& bytes) { engine.read(at, bytes); }) != bias + 0x173d0)
+                            throw std::runtime_error("invalid_continuing_sampler_stop_frame");
+                        const auto index = word(parent - 8);
+                        if (index >= services::Ngs2::sampler_voices)
+                            throw std::runtime_error("invalid_continuing_sampler_stop_voice");
+                        const auto slot = bias + 0x2271ce8 + index * sizeof(uint64_t);
+                        if (word(parent - 16) != slot || word(slot) != before.rdi || word(sp + 24) != before.rdi)
+                            throw std::runtime_error("invalid_continuing_sampler_stop_voice");
+                        const PlatformCall stop{Service::voice_run, sites.back().trap_pc, ret, sp, sp + 32,
+                                                before.rdi, 1};
+                        pending_boundary = true;
+                        if (!platform_call(stop, services::ngs2_voice_run_binding, [&](const auto& args) {
+                                if (args.rdi != stop.source || args.rsi != stop.output || args.rdx != stop.length)
+                                    throw std::runtime_error("invalid_continuing_sampler_stop_arguments");
+                                return ngs2.sampler_stop(engine.memory(), args.rdi, args.rsi, args.rdx);
+                            }, "invalid_continuing_sampler_stop", "invalid_continuing_sampler_stop_return"))
+                            return event;
+                        ++platform_calls;
+                        continue;
+                    }
                     const char* rejection = "invalid_continuing_sampler_frame";
                     const auto call = decoded.select_continuing(sites, event.exit, ret, range.stack_begin,
                         range.stack_end, continuing_sampler_block_frame, ngs2, word, &rejection);

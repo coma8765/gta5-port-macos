@@ -661,6 +661,20 @@ void create_checks() {
     check(!add_stereo() && !system.sampler_play(mem, 0x10ff, event, 1));
     check(system.voice_playing(0x10ff) && mem.writes == writes);
 
+    auto stop_mono = [&] { return system.sampler_stop(mem, 0x1000, event, 1); };
+    fails("unsupported_ngs2_voice_event", stop_mono);
+    check(system.voice_playing(0x1000) && system.voice_playing(0x10ff));
+    put(event + 8, uint64_t{0xa5} << 32 | 2);
+    fails("unsupported_ngs2_voice_count", [&] { system.sampler_stop(mem, 0x1000, event, 2); });
+    fails("invalid_ngs2_sampler_sequence", [&] { system.sampler_stop(mem, 0x1001, event, 1); });
+    check(system.voice_playing(0x1000) && system.voice_playing(0x10ff));
+    check(!stop_mono() && !system.voice_playing(0x1000) && system.voice_playing(0x10ff));
+    check(!stop_mono() && mem.writes == writes);
+    put(block + 24, 16);
+    check(!add_mono());
+    put(event + 8, 1);
+    check(!play_mono() && system.voice_playing(0x1000) && system.voice_playing(0x10ff));
+
     Ngs2 fresh;
     check(!fresh.mastering_gain(0));
     check(!fresh.mastering_output(0) && fresh.mastering_channels(1) == 0 && !fresh.voice_playing(0x4000));

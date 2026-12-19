@@ -480,6 +480,17 @@ public:
         return result;
     }
 
+    // AnyPS5 Voice.cpp SetEvent(STOP) changes only the selected voice's
+    // playback state. The silent service has no rendered transition to drain.
+    uint32_t sampler_stop(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, uint64_t count) {
+        if (count != 1) throw std::runtime_error("unsupported_ngs2_voice_count");
+        (void)checked_sample(memory, handle);
+        checked_submixer(memory, voice_destination(handle));
+        check_voice_event(memory, command, 2);
+        playing_.erase(handle);
+        return 0;
+    }
+
 private:
     uint32_t set_gain(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, float maximum) {
         const auto record = sampler_command<std::array<uint32_t, 4>>(memory, command);
@@ -503,14 +514,15 @@ private:
         return samples_[handle - lookup_rack(sampler_handle)->first_voice];
     }
 
-    uint32_t play_command(cpu::GuestMemory& memory, uint64_t handle, uint64_t command) {
-        std::array<uint8_t, 16> bytes{};
-        if (!command || memory.read(command, bytes) != cpu::CopyResult::ok)
-            throw std::runtime_error("ngs2_command_unreadable");
-        const auto words = std::bit_cast<std::array<uint32_t, 4>>(bytes);
+    static void check_voice_event(cpu::GuestMemory& memory, uint64_t command, uint32_t event) {
+        const auto words = sampler_command<std::array<uint32_t, 4>>(memory, command);
         // flags 0, type 4, count 0. The event union consumes its low u32 only.
-        if (words[0] != 2 || words[1] != 0x400 || words[2] != 1)
+        if (words[0] != 2 || words[1] != 0x400 || words[2] != event)
             throw std::runtime_error("unsupported_ngs2_voice_event");
+    }
+
+    uint32_t play_command(cpu::GuestMemory& memory, uint64_t handle, uint64_t command) {
+        check_voice_event(memory, command, 1);
         playing_.insert(handle);
         return 0;
     }
