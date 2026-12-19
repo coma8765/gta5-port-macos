@@ -450,14 +450,45 @@ bool captured_descriptor(const CommandEvent& draw, const std::array<Word,N>& des
 struct CompiledSamples {
     metal::SampledSurfaces images;
     CompiledSampler sampler;
+    std::array<Address, metal::ordered_image_slots> linear;
 };
+
+struct LinearImageBacking {
+    std::array<Word, 8> descriptor;
+    Address address;
+    Word width, height, row_bytes;
+    std::size_t size;
+    std::vector<uint8_t> bytes;
+};
+
+using LinearImages = std::map<Address, LinearImageBacking>;
+inline constexpr size_t max_linear_image_bytes = 32u * 1024 * 1024;
+
+LinearImageBacking linear_image_layout(std::array<Word, 8> image, size_t offset) {
+    // Pinned AnyPS5 selects slice 0 of a 2D array for an Image2D binding.
+    // This profile covers the identity-mapped, single-level RGBA8 atlas.
+    if ((image[1] & ~0xc00000ffu) != (56u << 20) || (image[2] & ~0x0fffcfffu) ||
+        image[3] != 0xd0000facu || image[4] || image[5] != 0x700000u || image[6] || image[7])
+        throw Error{"unsupported_linear_sampled_image", offset, 0, 0, "resource"};
+    const Address address = (Address(image[0]) << 8) | (Address(image[1] & 255) << 40);
+    const Word width = 1 + (image[1] >> 30) + ((image[2] & 4095) << 2);
+    const Word height = 1 + (image[2] >> 14);
+    const Word row_bytes = (width * 4 + 255) & ~Word{255};
+    const size_t bytes = size_t(row_bytes) * height;
+    if (!address || bytes > max_linear_image_bytes)
+        throw Error{"invalid_linear_sampled_extent", offset, address, bytes, "resource"};
+    check_resource_range(address, bytes);
+    return {image, address, width, height, row_bytes, bytes, {}};
+}
 
 CompiledSamples compiled_samples(const CompiledModule& fragment, const CommandEvent& draw,
                                  std::span<const Snapshot> snapshots = {},
-                                 const metal::ReplayWrites* writes = nullptr) {
+                                 const metal::ReplayWrites* writes = nullptr,
+                                 const LinearImages* linear_images = nullptr) {
     const auto& images = binding(fragment, CompiledBindingKind::sampled_image, CompiledBindingRole::guest_images, 68, draw.offset);
     const auto& samplers = binding(fragment, CompiledBindingKind::sampler, CompiledBindingRole::guest_samplers, 122, draw.offset);
     metal::SampledSurfaces result{};
+    std::array<Address, metal::ordered_image_slots> linear{};
     std::array<Word,4> sampling{};
     if (!images.count || images.count > result.size() || images.image_shape != 1 || samplers.count != 1 ||
         images.guest_descriptor.size() != images.count * 8 || samplers.guest_descriptor.size() != sampling.size() ||
@@ -476,11 +507,19 @@ CompiledSamples compiled_samples(const CompiledModule& fragment, const CommandEv
         if (null_compiled_image(image)) {
             if (!supports_compiled_null_sampling(fragment.spirv))
                 throw Error{"unsupported_compiled_null_image_operation", draw.offset, 0, 0, "renderer"};
+        } else if (image[3] == 0xd0000facu && linear_images) {
+            const auto image_layout = linear_image_layout(image, draw.offset);
+            const auto found = linear_images->find(image_layout.address);
+            if (found == linear_images->end())
+                throw Error{"missing_linear_sampled_backing", draw.offset, image_layout.address, image_layout.size, "resource"};
+            if (found->second.descriptor != image)
+                throw Error{"linear_sampled_descriptor_mismatch", draw.offset, image_layout.address, image_layout.size, "resource"};
+            linear[i] = image_layout.address;
         } else {
             result[i] = tiled_image_geometry(image, TiledFormatPolicy::compiled);
         }
     }
-    return {result, sampler};
+    return {result, sampler, linear};
 }
 
 struct StorageProof {
@@ -791,6 +830,7 @@ struct OrderedArtifact {
     std::vector<uint8_t> library;
     CompiledSampler sampler{};
     std::optional<StorageProof> storage_proof;
+    std::array<Address, metal::ordered_image_slots> linear{};
 };
 
 struct RegistrationReceipt {
@@ -840,6 +880,64 @@ std::string artifact_path(const std::filesystem::path& root, id value) {
     if (relative.is_absolute() || std::ranges::find(relative, "..") != relative.end())
         fail("invalid_ordered_artifact_path");
     return (root / relative).string();
+}
+
+LinearImages read_linear_images(NSArray* records, const std::filesystem::path& root) {
+    LinearImages result;
+    size_t remaining = max_linear_image_bytes;
+    for (id value in array(records, 8)) {
+        const auto row = object(value);
+        const auto descriptor = words(row[@"descriptor"]);
+        std::array<Word, 8> image{};
+        if (descriptor.size() != image.size()) fail("invalid_linear_sampled_descriptor");
+        std::ranges::copy(descriptor, image.begin());
+        auto backing = linear_image_layout(image, 0);
+        if (integer(row[@"address"], (Address{1} << 48) - 1) != backing.address ||
+            integer(row[@"bytes"], max_linear_image_bytes) != backing.size || backing.size > remaining)
+            fail("linear_sampled_backing_extent_mismatch");
+        const std::filesystem::path path = artifact_path(root, row[@"file"]);
+        if (path.parent_path() != root || !std::filesystem::is_regular_file(std::filesystem::symlink_status(path)))
+            fail("invalid_linear_sampled_backing_path");
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        if (!file || file.tellg() != static_cast<std::streamoff>(backing.size))
+            fail("linear_sampled_backing_extent_mismatch");
+        backing.bytes.resize(backing.size);
+        if (!file.seekg(0).read(reinterpret_cast<char*>(backing.bytes.data()), backing.bytes.size()) ||
+            file.peek() != std::char_traits<char>::eof() || ![digest(backing.bytes) isEqual:row[@"sha256"]])
+            fail("linear_sampled_backing_hash_mismatch");
+        remaining -= backing.size;
+        if (!result.try_emplace(backing.address, std::move(backing)).second)
+            fail("duplicate_linear_sampled_backing");
+    }
+    return result;
+}
+
+void validate_linear_images(const OrderedFrameReplay& plan, const LinearImages& images,
+                            const std::set<Address>& sampled, const SubmissionCapture& capture) {
+    for (const auto& [address, image] : images) {
+        if (!sampled.contains(address)) fail("unused_linear_sampled_backing");
+        const auto overlaps = [&](Address base, size_t size) {
+            return size && (address <= base ? base - address < image.size : address - base < size);
+        };
+        for (const auto* buffer : {&capture.commands, &capture.vertex, &capture.fragment})
+            if (overlaps(buffer->address, buffer->words.size() * sizeof(Word)))
+                throw Error{"linear_sampled_backing_alias", 0, address, image.size, "resource"};
+        for (const auto& resource : capture.resources)
+            if (overlaps(resource.address, resource.bytes.size()))
+                throw Error{"linear_sampled_backing_alias", 0, address, image.size, "resource"};
+        for (const auto& [tiled_address, surface] : plan.textures)
+            if (overlaps(tiled_address, surface.size))
+                throw Error{"linear_sampled_backing_alias", 0, address, image.size, "resource"};
+        for (const auto& [other_address, other] : images)
+            if (address != other_address && overlaps(other_address, other.size))
+                throw Error{"linear_sampled_backing_alias", 0, address, image.size, "resource"};
+        for (size_t i = 0; i < plan.fills.dispatches(); ++i) {
+            const auto fill = plan.fills.step(i);
+            if (overlaps(fill.extent.address, fill.extent.size))
+                throw Error{"linear_sampled_backing_alias", fill.offset, address, image.size, "resource"};
+        }
+        plan.writes.require_unchanged(address, image.size, capture.commands.words.size());
+    }
 }
 
 StorageProof load_storage_proof(const char* path, const SubmissionCapture& capture,
@@ -1178,7 +1276,7 @@ void export_completion(const char* directory_name, const OrderedFrameReplay& pla
 int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture& capture,
                          std::span<const OrderedArtifact> artifacts, std::vector<uint8_t>& rgba,
                          const char* completion_dir, NSString* capture_hash, NSString* manifest_hash,
-                         NSString* receipt_hash, bool after_suspend) {
+                         NSString* receipt_hash, bool after_suspend, const LinearImages& linear_images) {
     const auto reject = [](const char* reason, size_t offset = 0) {
         return Error{reason, offset, 0, 0, "renderer"};
     };
@@ -1242,6 +1340,19 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         if (!texture) throw reject("compiled_metal_texture_allocation");
         textures.emplace(address, texture);
     }
+    for (const auto& [address, image] : linear_images) {
+        if (image.size > remaining) throw reject("ordered_texture_budget");
+        remaining -= image.size;
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                         width:image.width height:image.height mipmapped:NO];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        auto texture = [device newTextureWithDescriptor:desc];
+        if (!texture) throw reject("compiled_metal_texture_allocation");
+        [texture replaceRegion:MTLRegionMake2D(0, 0, image.width, image.height) mipmapLevel:0
+                     withBytes:image.bytes.data() bytesPerRow:image.row_bytes];
+        textures.emplace(address, texture);
+    }
     auto zero_texture = metal::compiled_null_texture(device);
     if (!zero_texture) throw reject("compiled_metal_texture_allocation");
 
@@ -1286,7 +1397,8 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         auto samples = [NSMutableArray<id<MTLTexture>> arrayWithCapacity:image.count];
         for (size_t slot = 0; slot < image.count; ++slot) {
             const auto& sample = draw.sampled[slot];
-            [samples addObject:sample ? textures.at(sample->address) : zero_texture];
+            const auto address = sample ? sample->address : artifacts[i].linear[slot];
+            [samples addObject:address ? textures.at(address) : zero_texture];
         }
         encode_draw(device, commands, draw.packet, ready.graphics, ready.vertex, ready.fragment,
                     textures.at(draw.target.address), samples, artifacts[i].sampler);
@@ -1319,7 +1431,8 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
         const auto manifest = json_bytes(manifest_bytes);
         const auto manifest_hash = digest(manifest_bytes);
         if (word(manifest[@"version"]) != 1) fail("unsupported_ordered_frame_manifest");
-        if (![digest(bytes) isEqual:manifest[@"capture_sha256"]]) fail("ordered_frame_capture_mismatch");
+        NSString* capture_hash = digest(bytes);
+        if (![capture_hash isEqual:manifest[@"capture_sha256"]]) fail("ordered_frame_capture_mismatch");
         const auto receipt_bytes = read(registration_path);
         const auto document = json_bytes(receipt_bytes);
         id embedded_receipt = document[@"submission_registration"];
@@ -1338,6 +1451,15 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
         std::optional<RegistrationReceipt> receipt;
         if (has_receipt) receipt = read_registration_receipt(registered, capture, registration);
         const bool profile_control = [@"generated_profiles" isEqual:manifest[@"renderer"]];
+        LinearImages linear_images;
+        std::set<Address> used_linear_images;
+        if (registered[@"sampled_backings"]) {
+            if (!has_receipt || capture.origin != Origin::live || profile_control || diagnostic_prefix ||
+                ![capture_hash isEqual:registered[@"capture_sha256"]])
+                fail("linear_sampled_backing_requires_full_live_receipt");
+            linear_images = read_linear_images(registered[@"sampled_backings"],
+                                               std::filesystem::path(registration_path).parent_path());
+        }
         if (completion_dir && (capture.origin != Origin::live || profile_control || !has_receipt ||
                                plan_only || diagnostic_prefix || validate_storage_only))
             fail("ordered_completion_requires_full_live_replay");
@@ -1447,7 +1569,9 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                 // Only a proof for this row's sole storage diagnostic may clear its block.
                 if (blocked && !artifact.storage_proof)
                     throw Error{"ordered_draw_inputs_blocked", draw.offset, 0, 0, "packet"};
-                const auto sampled = compiled_samples(pair.fragment, draw, snapshots, &writes);
+                const auto sampled = compiled_samples(pair.fragment, draw, snapshots, &writes, &linear_images);
+                for (const auto address : sampled.linear)
+                    if (address) used_linear_images.insert(address);
                 if (metal_pack) {
                     artifact.library = load_pack_library(pack_root, metal_pack, object(packed_draws[index]),
                                                          entry, root, pair, proof);
@@ -1461,6 +1585,7 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
                 if (artifact.library.size() > artifact_budget) fail("ordered_frame_artifact_budget");
                 artifact_budget -= artifact.library.size();
                 artifact.sampler = sampled.sampler;
+                artifact.linear = sampled.linear;
                 artifacts.push_back(std::move(artifact));
                 return sampled.images;
             }, diagnostic_prefix);
@@ -1468,6 +1593,7 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
         const bool after_suspend = plan.reset_state == no_frame_reset_packet && receipt && receipt->after_suspend;
         if (plan.reset_state == no_frame_reset_packet && (!after_suspend || profile_control))
             fail("ordered_frame_missing_reset_provenance");
+        validate_linear_images(plan, linear_images, used_linear_images, capture);
         if (receipt && plan.flip.offset != receipt->flip_offset)
             throw Error{"ordered_registration_receipt_flip_mismatch", plan.flip.offset, 0, 0, "packet"};
         if (receipt && plan.complete && plan.flip_writer.offset != receipt->attachment_offset)
@@ -1500,7 +1626,7 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
             rc = batch.run_target(renderer, plan.flip_target.address, rgba);
         } else {
             rc = run_ordered_compiled(plan, capture, artifacts, rgba, completion_dir,
-                                      digest(bytes), manifest_hash, digest(receipt_bytes), after_suspend);
+                                      capture_hash, manifest_hash, digest(receipt_bytes), after_suspend, linear_images);
         }
         if (rc) {
             std::cerr << "reason=" << (rc == 77 ? "metal_unavailable" : "ordered_execution_failed") << " stage=renderer\n";
