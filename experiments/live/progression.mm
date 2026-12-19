@@ -272,6 +272,15 @@ bool apply(NSDictionary* document, const Path& completed, const Result& result, 
 }
 }
 
+void LiveProgression::record(const Result& result) {
+    const auto& capture = *result.submission_for_file();
+    const auto frame = directory / std::to_string(capture.sequence);
+    require(mkdir(frame.c_str(), 0700) == 0, "progression_frame_directory_failed");
+    const auto bytes = encode_submission(capture);
+    save_capture((frame / "frame.ps5s").c_str(), bytes);
+    save(frame / "registration.json", registration_receipt(result, bytes) + "\n");
+}
+
 SubmissionDisposition LiveProgression::submit(const Result& result, cpu::Engine& engine,
                                               std::stop_token cancel) {
     @autoreleasepool {
@@ -297,14 +306,14 @@ SubmissionDisposition LiveProgression::submit(const Result& result, cpu::Engine&
         require(!wait || wait->index < slots.size(), "invalid_live_rendering_wait");
         const auto wait_ticket = wait ? slots.at(wait->index).issued : 0;
         const auto frame = directory / std::to_string(capture.sequence);
-        require(mkdir(frame.c_str(), 0700) == 0, "progression_frame_directory_failed");
         const auto bytes = encode_submission(capture);
         const auto receipt = registration_receipt(result, bytes);
-        save_capture((frame / "frame.ps5s").c_str(), bytes);
-        const auto receipt_bytes = receipt + "\n";
-        save(frame / "registration.json", receipt_bytes);
-        const auto receipt_digest = sha256({reinterpret_cast<const uint8_t*>(receipt_bytes.data()),
-                                            receipt_bytes.size()});
+        const auto persisted = read_file(frame / "frame.ps5s", bytes.size(), bytes.size());
+        require(persisted == bytes, "progression_capture_changed");
+        const auto receipt_file = read_file(frame / "registration.json", 65536);
+        const std::string receipt_text(receipt_file.begin(), receipt_file.end());
+        require(receipt_text == receipt + "\n", "progression_registration_changed");
+        const auto receipt_digest = sha256(receipt_file);
         require(receipt.starts_with(R"({"status":"matched")"), "live_submission_registration_unmatched");
         save(frame / "ready", "1\n");
 

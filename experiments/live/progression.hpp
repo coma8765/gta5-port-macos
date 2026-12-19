@@ -17,6 +17,7 @@ class LiveProgression {
     gpu::Word last_sequence{};
 public:
     explicit LiveProgression(std::filesystem::path run_directory) : directory(std::move(run_directory)) {}
+    void record(const Result&);
     SubmissionDisposition submit(const Result&, cpu::Engine&, std::stop_token);
 };
 std::string registration_receipt(const Result&, std::span<const uint8_t>);

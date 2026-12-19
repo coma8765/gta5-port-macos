@@ -350,6 +350,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         auto progression_state = std::make_shared<ps5::runtime::live_profile::LiveProgression>(directory);
+        limits.record_submission_attempt = [progression_state](const auto& result) { progression_state->record(result); };
         limits.continue_submission = [progression_state](const auto& result, auto& engine, auto stop) {
             return progression_state->submit(result, engine, stop);
         };

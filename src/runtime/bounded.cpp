@@ -342,6 +342,8 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                 capture_at_boundary(session, sequence);
                 stopped_at_submission = true;
                 capture_reason = result.reason;
+                if (limits.record_submission_attempt && result.submission)
+                    limits.record_submission_attempt(result);
                 if (!result.dynamic_frame || !result.dynamic_frame->decoded ||
                     result.dynamic_frame->frame_descriptor_reason ||
                     result.dynamic_frame->fragment_phase_prefix_reason ||

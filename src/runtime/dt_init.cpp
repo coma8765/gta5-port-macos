@@ -1111,6 +1111,38 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 // The preceding DCB has drained and retired. Start from the
                 // regular frame-control callers, without first-frame pending
                 // shader, copy or resource checks surviving the boundary.
+                if (event.thread != main_thread || joining || !returned_user_service)
+                    throw std::runtime_error("invalid_post_suspend_thread");
+                if (frame_site->service == Service::reset_queue) {
+                    const auto ret = stack_word(engine, event.exit.state.rsp);
+                    const auto local = next_libc_call(*main.continuation, heap, binding, event.exit, ret,
+                                                      main.update_calls);
+                    if (local && (local->service == Service::copy || local->service == Service::fill) &&
+                        !reserved_register_copy(main, ret)) {
+                        pending_boundary = true;
+                        const bool clear = local->service == Service::fill;
+                        if (!platform_call(*local, clear ? services::memset_binding : services::memcpy_binding,
+                            [&](const auto& a) {
+                                return clear ? services::guest_memset(engine.memory(), a.rdi, a.rsi, a.rdx)
+                                             : services::guest_memcpy(engine.memory(), a.rdi, a.rsi, a.rdx);
+                            }, "invalid_post_suspend_dcb_prelude", "invalid_post_suspend_dcb_prelude_return"))
+                            return event;
+                        ++continued_calls;
+                        continue;
+                    }
+                    const auto next = std::next(frame_site);
+                    if (next != main.frame_calls.end() && next->service == Service::set_flip &&
+                        next->return_pc == ret && next->trap_pc == event.exit.trap_pc) {
+                        std::array<uint8_t, 1> guest_reset_once{};
+                        if (engine.memory().read(main.topology_bias + 0x226eb80, guest_reset_once) !=
+                                cpu::CopyResult::ok || (guest_reset_once[0] & 1))
+                            throw std::runtime_error("invalid_post_suspend_reset_skip");
+                        // The guest's one-time RESET_QUEUE site can be
+                        // skipped after suspend. Keep the original packets.
+                        frame_site = next;
+                        command_buffer = frame_site->output;
+                    }
+                }
                 const bool copying_pad_history = frame_site->service == Service::pad_read &&
                                                  main.pad_history_copy && !copied_pad_history;
                 const auto& call = copying_pad_history ? *main.pad_history_copy : *frame_site;
