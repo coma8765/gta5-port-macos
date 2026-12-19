@@ -392,6 +392,46 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         ++main_services;
         return true;
     };
+    auto run_scalar = [&](Service service, uint64_t operation, auto run) -> std::optional<bool> {
+        switch (service) {
+        case Service::scalar_math: {
+            const auto& [op, match] = math_bindings.at(operation);
+            return run(match, [&](const auto& args) {
+                const double b = op == services::MathOp::pow ? engine.double_arg(event.thread, 1) : 0;
+                engine.set_double_result(event.thread, services::guest_math(op, engine.double_arg(event.thread), b));
+                return args.rax;
+            });
+        }
+        case Service::ldexp:
+            return run(services::ldexp_binding, [&](const auto& args) {
+                engine.set_double_result(event.thread, services::guest_ldexp(engine.double_arg(event.thread), args.rdi));
+                return args.rax;
+            });
+        case Service::powf:
+            return run(services::powf_binding, [&](const auto& args) {
+                const auto [base, exponent] = engine.scalar_args(event.thread);
+                engine.set_scalar_result(event.thread, services::guest_powf(base, exponent));
+                return args.rax;
+            });
+        case Service::sinf:
+        case Service::cosf: {
+            const bool sine = service == Service::sinf;
+            return run(sine ? services::sinf_binding : services::cosf_binding, [&](const auto& args) {
+                const auto value = engine.scalar_args(event.thread)[0];
+                engine.set_scalar_result(event.thread, sine ? services::guest_sinf(value) : services::guest_cosf(value));
+                return args.rax;
+            });
+        }
+        case Service::fmodf:
+            return run(services::fmodf_binding, [&](const auto& args) {
+                const auto [value, divisor] = engine.scalar_args(event.thread);
+                engine.set_scalar_result(event.thread, services::guest_fmodf(value, divisor));
+                return args.rax;
+            });
+        default:
+            return std::nullopt;
+        }
+    };
     // Opt-in ABI path. It derives the return site from the live guest frame
     // and uses only import identity plus guest arguments. The profiled path
     // below remains the default and retains all phase-specific checks.
@@ -404,6 +444,20 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         const auto binding_it = startup.targets.find(event.exit.trap_pc);
         if (binding_it == startup.targets.end()) return std::nullopt;
         const auto& binding = *binding_it->second;
+        if (suspended_dcbs && main.continuation) {
+            const auto ret = stack_word(engine, event.exit.state.rsp);
+            const auto call = next_libc_call(*main.continuation, heap, binding, event.exit, ret, main.update_calls);
+            if (call) {
+                const auto scalar = run_scalar(call->service, call->output, [&](auto matches, auto invoke) {
+                    pending_boundary = true;
+                    return platform_call(*call, matches, invoke, "invalid_live_scalar_call", "invalid_live_scalar_return");
+                });
+                if (scalar) {
+                    if (*scalar) ++continued_calls;
+                    return scalar;
+                }
+            }
+        }
         const auto& symbol = binding.symbol;
         auto service = [&]() -> std::optional<Service> {
             auto nid = [&](std::string_view value) {
@@ -3326,45 +3380,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return services::current_thread_id(engine.memory(), args.fs);
             })) return event;
             break;
-        case Service::scalar_math: {
-            const auto& [op, match] = math_bindings.at(call.output);
-            if (!run(match, [&](const auto& args) {
-                const double b = op == services::MathOp::pow ? engine.double_arg(event.thread, 1) : 0;
-                engine.set_double_result(event.thread, services::guest_math(op, engine.double_arg(event.thread), b));
-                return args.rax;
-            })) return event;
-            break;
-        }
+        case Service::scalar_math:
         case Service::ldexp:
-            if (!run(services::ldexp_binding, [&](const auto& args) {
-                const auto value = engine.double_arg(event.thread);
-                engine.set_double_result(event.thread, services::guest_ldexp(value, args.rdi));
-                return args.rax;
-            })) return event;
-            break;
         case Service::powf:
-            if (!run(services::powf_binding, [&](const auto& args) {
-                const auto [base, exponent] = engine.scalar_args(event.thread);
-                engine.set_scalar_result(event.thread, services::guest_powf(base, exponent));
-                return args.rax;
-            })) return event;
-            break;
         case Service::sinf:
-        case Service::cosf: {
-            const bool sine = call.service == Service::sinf;
-            if (!run(sine ? services::sinf_binding : services::cosf_binding, [&](const auto& args) {
-                const auto value = engine.scalar_args(event.thread)[0];
-                engine.set_scalar_result(event.thread, sine ? services::guest_sinf(value) : services::guest_cosf(value));
-                return args.rax;
-            })) return event;
-            break;
-        }
+        case Service::cosf:
         case Service::fmodf:
-            if (!run(services::fmodf_binding, [&](const auto& args) {
-                const auto [value, divisor] = engine.scalar_args(event.thread);
-                engine.set_scalar_result(event.thread, services::guest_fmodf(value, divisor));
-                return args.rax;
-            })) return event;
+            if (!run_scalar(call.service, call.output, run).value()) return event;
             break;
         case Service::language:
             if (!run(services::system_param_binding, [&](const auto& args) {
