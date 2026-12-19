@@ -98,7 +98,7 @@ class Session {
     services::Files files;
     gpu::FrameQueue draw_queue;
     gpu::Word submission_count{};
-    unsigned returned_dcbs{};
+    unsigned returned_dcbs{}, suspended_dcbs{};
     uint64_t submitted_counter{}, next_frame_counter_delta{}, submission_backend_us{};
     std::optional<gpu::Capture> recording;
     std::optional<gpu::SubmissionCapture> latest_submission;
@@ -198,6 +198,7 @@ public:
     // SubmitDcb trap. It retains the Engine and Session for the real RET.
     std::function<bool(const Event&, gpu::Word)> on_dcb;
     unsigned submissions_returned() const { return returned_dcbs; }
+    unsigned prior_suspend() const { return suspended_dcbs; }
     uint64_t frame_counter_delta() const { return next_frame_counter_delta; }
     uint64_t gpu_backend_us() const { return submission_backend_us; }
     std::optional<uint64_t> allocation() const { return last_allocation; }

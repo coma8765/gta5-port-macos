@@ -294,6 +294,9 @@ SubmissionDisposition LiveProgression::submit(const Result& result, cpu::Engine&
         const auto decoded = decode_dynamic_frame_metadata(capture);
         require(decoded.decoded && decoded.frame, "invalid_completion_frame");
         (void)match_registered_attachment(*decoded.frame, registered);
+        require(decoded.frame->reset_state != no_frame_reset_packet ||
+                (capture.sequence > 1 && result.submission_suspend_after == capture.sequence - 1),
+                "live_frame_initial_state_unverified");
         auto& slot = slots.at(decoded.frame->flip.buffer);
         require(slot.issued == slot.retired, "live_flip_slot_still_reserved");
         const auto ticket = ++slot.issued;

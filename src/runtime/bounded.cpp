@@ -340,6 +340,8 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                 result.caller_word.reset();
                 boundary(engine, startup, result);
                 capture_at_boundary(session, sequence);
+                if (sequence > 1 && session.prior_suspend() == sequence - 1)
+                    result.submission_suspend_after = session.prior_suspend();
                 stopped_at_submission = true;
                 capture_reason = result.reason;
                 if (limits.record_submission_attempt && result.submission)

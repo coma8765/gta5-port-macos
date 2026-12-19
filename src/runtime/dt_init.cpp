@@ -437,7 +437,6 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     // below remains the default and retains all phase-specific checks.
     bool dynamic_agc_active = false;
     DynamicScratchState dynamic_scratch;
-    unsigned suspended_dcbs = 0;
     services::Random random;
     auto dynamic_agc_call = [&]() -> std::optional<bool> {
         if (!dynamic_agc || !dynamic_agc_active || event.exit.reason != cpu::Reason::service)

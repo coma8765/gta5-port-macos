@@ -121,6 +121,7 @@ struct Result {
     std::optional<gpu::Error> graphics_error;
     std::optional<DrawInputRecording> draw_inputs;
     std::optional<services::VideoBuffers::Registration> submission_registration;
+    std::optional<gpu::Word> submission_suspend_after;
     const char* pixel_writer_rejection{};
     const char* event_caller_rejection{};
     std::optional<SamplerHandoffChecks> sampler_handoff{};
@@ -131,6 +132,7 @@ struct Result {
     void clear_submission() {
         submission.reset();
         submission_registration.reset();
+        submission_suspend_after.reset();
         dynamic_frame.reset();
         graphics_error.reset();
         draw_inputs.reset();

@@ -79,7 +79,11 @@ std::string registration_receipt(const ps5::runtime::Result& result, std::span<c
             << R"(,"attachment_draw_word_offset":)" << attachment.draw_offset
             << R"(,"address":)" << attachment.surface.address << R"(,"width":)" << attachment.surface.width
             << R"(,"height":)" << attachment.surface.height
-            << R"(,"row_bytes":)" << attachment.surface.width * 4 << '}';
+            << R"(,"row_bytes":)" << attachment.surface.width * 4;
+        if (result.submission_suspend_after)
+            out << R"(,"queue_initial_state":"after_suspend","suspend_after_sequence":)"
+                << *result.submission_suspend_after;
+        out << '}';
     } catch (const ps5::gpu::Error& error) {
         out << R"({"status":"rejected","reason":)" << std::quoted(error.reason) << '}';
     }

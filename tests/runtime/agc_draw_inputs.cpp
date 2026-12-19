@@ -761,6 +761,24 @@ int main() try {
     second_submit_snapshot(true);
     second_submit_snapshot(false);
     surface_append_consumption();
+    {
+        const auto ordinary = fixture(false);
+        std::vector<Snapshot> snapshots;
+        for (const auto& resource : ordinary.resources) snapshots.push_back({resource.address, resource.bytes});
+        auto commands = ordinary.commands.words;
+        const auto reset = CommandReducer{}.reduce_frame({commands, snapshots}, dcb, FramePolicy::generic);
+        check(reset.reset_state == 0 && reset.flip.offset == 2, "explicit reset fixture changed");
+        commands.erase(commands.begin(), commands.begin() + 2);
+        const auto followup = CommandReducer{}.reduce_frame({commands, snapshots}, dcb + 8, FramePolicy::generic);
+        check(followup.reset_state == no_frame_reset_packet && followup.flip.offset == 0 &&
+              followup.events.size() == reset.events.size(), "bare flip lost packet offsets");
+        try {
+            CommandReducer{}.reduce_frame({commands, snapshots}, dcb + 8);
+            throw std::runtime_error("strict reducer accepted a missing reset packet");
+        } catch (const Error& e) {
+            check(std::string_view(e.reason) == "unsupported_frame_reset", "wrong strict reset diagnostic");
+        }
+    }
     boundary(Origin::live,false,true);
     boundary(Origin::live,true,true);
     boundary(Origin::generated,true,true);

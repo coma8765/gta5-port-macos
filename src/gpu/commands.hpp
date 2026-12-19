@@ -139,8 +139,9 @@ struct RenderingWaitRequest {
     std::size_t offset;
     Word handle, index;
 };
+inline constexpr Word no_frame_reset_packet = UINT32_MAX;
 struct FrameCommands {
-    Word reset_state;
+    Word reset_state; // no_frame_reset_packet means the submitted prefix has no explicit reset.
     FlipRequest flip;
     std::optional<RenderingWaitRequest> rendering_wait;
     std::vector<OrderedEvent> events;
@@ -166,8 +167,10 @@ public:
     explicit CommandReducer(bool (*filter)(Word) = nullptr) : allowed(filter) {}
     std::vector<CommandEvent> reduce(Submission input);
     std::vector<OrderedEvent> reduce_ordered(Submission input, Address commands);
-    // Consume the checked reset + flip prefix and reduce the body from
-    // unknown registers. Packet offsets refer to the complete submission.
+    // Consume the checked flip prefix and reduce the body from unknown
+    // registers. Generic frames may omit the reset packet. Actual retained
+    // state remains a separate responsibility of the execution consumer.
+    // Packet offsets refer to the complete submission.
     FrameCommands reduce_frame(Submission input, Address commands,
                                FramePolicy policy = FramePolicy::profiled);
     void reset() { state.reset(); }
