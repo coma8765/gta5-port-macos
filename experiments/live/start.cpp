@@ -501,6 +501,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     standalone_sites(image.bias, inner_frame),
                                     standalone_sites(image.bias, inner_frame - 16),
                                     direct_sites(image.bias, inner_frame)};
+                                if (startup.secondary_heap_mapped) {
+                                    // The main atlas loader invokes the same RGBA upload
+                                    // one 48-byte guest frame below the first texture.
+                                    startup.main_call->alternate_textures.push_back(
+                                        texture_sites(image.bias, inner_frame - 48));
+                                }
                                 auto& launch = startup.main_call->launch_calls;
                                 append_save_lookup(launch, image.bias, inner_frame + 96);
                                 launch.push_back({Service::language, activate(Through::launch, 0x22529b0, "fZo48un7LK4#J#K"),
