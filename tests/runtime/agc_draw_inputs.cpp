@@ -767,7 +767,7 @@ int main() try {
         for (const auto& resource : ordinary.resources) snapshots.push_back({resource.address, resource.bytes});
         auto commands = ordinary.commands.words;
         const auto reset = CommandReducer{}.reduce_frame({commands, snapshots}, dcb, FramePolicy::generic);
-        check(reset.reset_state == 0 && reset.flip.offset == 2, "explicit reset fixture changed");
+        check(reset.reset_state == commands.at(1) && reset.flip.offset == 2, "explicit reset fixture changed");
         commands.erase(commands.begin(), commands.begin() + 2);
         const auto followup = CommandReducer{}.reduce_frame({commands, snapshots}, dcb + 8, FramePolicy::generic);
         check(followup.reset_state == no_frame_reset_packet && followup.flip.offset == 0 &&
