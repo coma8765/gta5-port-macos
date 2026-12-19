@@ -8,11 +8,15 @@ namespace ps5::runtime {
 struct UploadSlices {
     using Clock = std::chrono::steady_clock;
     static constexpr unsigned cap = 8;
+    static constexpr auto max_timeout(bool live_progression) {
+        return std::chrono::milliseconds(live_progression ? 8000 : 5000);
+    }
     unsigned dispatches{};
     std::chrono::milliseconds timeout{};
     unsigned count{1}, start_tick{}, releases{}, joins{}, last_tick{}, state_clears{};
 
     bool preserve_join_time{};
+    bool live_progression{};
     Clock::time_point issued_deadline{};
     unsigned join_slice{};
 
@@ -44,7 +48,7 @@ private:
                   unsigned& max_ticks, Clock::time_point& deadline, Clock::time_point now,
                   bool state_clear = false) {
         if (!dispatches || dispatches > 65536 || timeout <= std::chrono::milliseconds::zero() ||
-            timeout > std::chrono::seconds(5) || count >= cap ||
+            timeout > max_timeout(live_progression) || count >= cap ||
             elapsed <= last_tick || elapsed > max_ticks || elapsed > count * dispatches ||
             cancel.stop_requested() || now >= deadline) return;
         // A shortened caller deadline is authoritative. Never carry a

@@ -375,13 +375,16 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         Session session(engine, std::array{thread}, 4, limits.max_dispatches - result.dispatches,
                         deadline, false, limits.dynamic_agc);
         session.bind_pad(limits.pad_input);
-        if (!result.in_initializer && limits.upload_slices)
-            session.enable_upload_slices(limits.max_dispatches, std::min(limits.timeout, std::chrono::milliseconds(5000)),
-                                         limits.preserve_join_time);
+        const bool live_progression = !result.in_initializer && startup.origin == gpu::Origin::live &&
+            limits.dynamic_agc && limits.continue_submission;
+        if (!result.in_initializer && limits.upload_slices) {
+            const auto slice_cap = UploadSlices::max_timeout(live_progression);
+            session.enable_upload_slices(limits.max_dispatches, std::min(limits.timeout, slice_cap),
+                                         limits.preserve_join_time, live_progression);
+        }
         bool stopped_at_submission = false;
         std::string capture_reason;
-        if (!result.in_initializer && startup.origin == gpu::Origin::live &&
-            limits.dynamic_agc && limits.continue_submission) {
+        if (live_progression) {
             session.set_frame_budget(limits.max_dispatches, limits.timeout);
             session.on_dcb = [&](const Event& event, gpu::Word sequence) {
                 result.exit = event.exit;

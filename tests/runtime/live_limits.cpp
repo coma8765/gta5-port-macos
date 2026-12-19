@@ -22,6 +22,23 @@ void upload_slices() {
     if (slices.count != 1 || end != 10 || deadline != start + 5s)
         throw std::logic_error("renewed cancelled, expired or skipped release");
 
+    {
+        auto until = start + 8s;
+        unsigned limit = 100;
+        UploadSlices progression{100, 8s};
+        progression.released(1, 3, {}, limit, until, start + 1s);
+        if (progression.count != 1 || limit != 100 || until != start + 8s)
+            throw std::logic_error("accepted the live upload allowance without progression");
+        progression.live_progression = true;
+        progression.released(1, 3, {}, limit, until, start + 1s);
+        if (progression.count != 2 || limit != 103 || until != start + 9s)
+            throw std::logic_error("shortened the verified live progression upload slice");
+        progression.timeout = 8001ms;
+        progression.released(2, 103, {}, limit, until, start + 7s);
+        if (progression.count != 2 || limit != 103 || until != start + 9s)
+            throw std::logic_error("accepted an oversized progression slice");
+    }
+
     for (unsigned i = 1; i < UploadSlices::cap; ++i) {
         const auto now = start + i * 1s;
         slices.released(i, 8 * i, {}, end, deadline, now);

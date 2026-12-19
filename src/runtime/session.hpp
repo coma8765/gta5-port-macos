@@ -286,10 +286,12 @@ public:
     void retire(unsigned thread);
     unsigned switches() const { return changes; }
     unsigned ticks() const { return elapsed; }
-    void enable_upload_slices(unsigned dispatches, std::chrono::milliseconds timeout, bool preserve_join_time) {
+    void enable_upload_slices(unsigned dispatches, std::chrono::milliseconds timeout,
+                              bool preserve_join_time, bool live_progression) {
         if (elapsed) throw std::logic_error("session_already_running");
         slices = {dispatches, timeout};
         slices.preserve_join_time = preserve_join_time;
+        slices.live_progression = live_progression;
     }
     PostJoinTiming post_join_timing() const { return post_join; }
     unsigned execution_slices() const { return slices.count; }
