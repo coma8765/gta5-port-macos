@@ -1236,6 +1236,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                                    "invalid_agc_suspend_call", "invalid_agc_suspend_return", thunk)) return event;
                 ++suspended_dcbs;
                 copied_pad_history = false;
+                continuing_save_path_pending = false;
                 ++platform_calls;
                 dynamic_agc_state.reset();
                 dynamic_agc_active = false;
