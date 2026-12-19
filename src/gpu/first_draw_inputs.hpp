@@ -211,12 +211,12 @@ inline FirstDrawInputs first_draw_inputs(const SubmissionCapture& capture,
     std::optional<SurfaceDependencies> surface_dependencies;
     if (tiled_target_valid) {
         resolve_write_mask(*draw);
-        // Pinned AnyPS5 7251c7a8: libSceAgcDriver/Execution/src/Pm4.cpp
-        // clears context registers before the first draw. Use that fact only
-        // when this reducer verified reset_state == 0; explicit CX writes win.
+        // A verified suspend supplies the window default for a bare flip.
+        // When present, the guest's explicit reset state governs the default.
+        const bool zero_window = frame.reset_state == 0 ||
+            (frame.reset_state == no_frame_reset_packet && initial_window_offset == WindowOffset::verified_reset_zero);
         (void)resolve_raster(*draw, target_surface.width, target_surface.height,
-                             frame.reset_state == 0 ? WindowOffset::verified_reset_zero
-                                                    : initial_window_offset,
+                             zero_window ? WindowOffset::verified_reset_zero : WindowOffset::unknown,
                              FramePolicy::generic);
         try {
             surface_dependencies.emplace(history.draw(surfaces, target_surface, draw->offset));

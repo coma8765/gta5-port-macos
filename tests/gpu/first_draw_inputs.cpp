@@ -217,6 +217,15 @@ void reset_window_contract() {
     unknown.commands.words[1] = 1;
     rewrite_window_register(unknown, false, 0);
     expect_error([&] { (void)first_draw_inputs(unknown); }, "unknown_window_offset");
+    expect_error([&] { (void)first_draw_inputs(unknown, false, WindowOffset::verified_reset_zero); },
+                 "unknown_window_offset");
+
+    auto followup = missing;
+    followup.commands.words.erase(followup.commands.words.begin(), followup.commands.words.begin() + 2);
+    followup.commands.address += 2 * sizeof(Word);
+    expect_error([&] { (void)first_draw_inputs(followup); }, "unknown_window_offset");
+    check(first_draw_inputs(followup, false, WindowOffset::verified_reset_zero).surface_history_valid,
+          "verified suspend did not permit missing window state in a bare flip");
 
     auto explicit_window = mixed_sequence::fixture(false, 1);
     explicit_window.commands.words[1] = 0;
