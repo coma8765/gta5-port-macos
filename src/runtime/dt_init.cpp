@@ -992,6 +992,28 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     uint64_t save_point{}, formatted_address{};
     std::array<uint8_t, 64> formatted{};
     size_t formatted_length{};
+    bool continuing_save_path_pending = false;
+    auto format_save_path = [&](const PlatformCall& call, const auto& args) {
+        if (!save_point || args.rdi != call.output || args.rsi != call.length ||
+            args.rdx != call.source || args.rcx != call.options || args.rcx != save_point)
+            throw std::runtime_error("invalid_platform_call");
+        return services::guest_snprintf(engine.memory(), args.rdi, args.rsi, args.rdx,
+                                        args.rcx, args.r8, args.rax);
+    };
+    auto retain_save_path = [&](const PlatformCall& call) {
+        formatted_length = event.exit.state.rax;
+        if (formatted_length >= call.length || formatted_length >= formatted.size() ||
+            engine.memory().read(call.output, std::span(formatted).first(formatted_length + 1)) != cpu::CopyResult::ok ||
+            formatted[formatted_length]) throw std::runtime_error("invalid_save_path");
+        formatted_address = call.output;
+    };
+    auto stat_save_path = [&](const PlatformCall& call, const auto& args) {
+        if (!save_point || !formatted_address || args.rdi != formatted_address ||
+            args.rdi != call.source || args.rsi != call.output)
+            throw std::runtime_error("invalid_platform_call");
+        return services::save_stat(engine.memory(), args.rdi, args.rsi,
+            {reinterpret_cast<const char*>(formatted.data()), formatted_length});
+    };
     TextureUpload upload;
     MappedBuffers buffers;
     ShaderUpload shader_upload;
@@ -1251,6 +1273,46 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 if (event.exit.state.rax == 0) {
                     save_point = mount->output;
                     formatted_address = 0;
+                }
+                continuing_save_path_pending = mode == 32 && saves.active() && save_point == mount->output &&
+                    (event.exit.state.rax == 0 || event.exit.state.rax == services::SaveMount::busy);
+                if (continuing_save_path_pending) formatted_address = 0;
+                ++platform_calls;
+                continue;
+            }
+            if (const auto& lookup_sites = main.continuing_save_lookup;
+                continuing_save_path_pending && lookup_sites &&
+                (event.exit.trap_pc == lookup_sites->front().trap_pc ||
+                 event.exit.trap_pc == lookup_sites->back().trap_pc)) {
+                const auto& [format, stat] = *lookup_sites;
+                const auto& before = event.exit.state;
+                const auto bias = main.topology_bias;
+                const auto parent_frame = stat.rsp + 0xe8;
+                if (event.thread != main_thread || joining || !saves.active() ||
+                    returned_dcbs != suspended_dcbs || lookup != main.launch_calls.end())
+                    throw std::runtime_error("invalid_continuing_save_lookup");
+                pending_boundary = true;
+                if (event.exit.trap_pc == format.trap_pc) {
+                    const auto parent = bias + 0x1e286;
+                    if (formatted_address || before.rsp != format.rsp || before.rbp != format.rsp + 0x18 ||
+                        stack_word(engine, before.rbp) != parent_frame ||
+                        stack_word(engine, before.rbp + 8) != parent ||
+                        direct_call_return_target(init, parent, [&](uint64_t at, auto& bytes) {
+                            engine.read(at, bytes);
+                        }) != bias + 0x1dc50 || before.r8 != bias + 0x21f332b ||
+                        stack_word(engine, bias + 0x226eb88) != before.r8)
+                        throw std::runtime_error("invalid_continuing_save_format_frame");
+                    if (!platform_call(format, services::snprintf_binding, [&](const auto& args) {
+                            return format_save_path(format, args);
+                        }, "invalid_continuing_save_format", "invalid_continuing_save_format_return")) return event;
+                    retain_save_path(format);
+                } else {
+                    if (before.rbp != parent_frame || formatted_address != format.output)
+                        throw std::runtime_error("invalid_continuing_save_stat_frame");
+                    if (!platform_call(stat, services::kernel_stat_binding, [&](const auto& args) {
+                            return stat_save_path(stat, args);
+                        }, "invalid_continuing_save_stat", "invalid_continuing_save_stat_return")) return event;
+                    continuing_save_path_pending = false;
                 }
                 ++platform_calls;
                 continue;
@@ -3269,25 +3331,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             break;
         case Service::format:
             if (!run(services::snprintf_binding, [&](const auto& args) {
-                if (!save_point || args.rdi != call.output || args.rsi != call.length ||
-                    args.rdx != call.source || args.rcx != call.options || args.rcx != save_point)
-                    throw std::runtime_error("invalid_platform_call");
-                return services::guest_snprintf(engine.memory(), args.rdi, args.rsi, args.rdx,
-                                                args.rcx, args.r8, args.rax);
+                return format_save_path(call, args);
             })) return event;
-            formatted_length = event.exit.state.rax;
-            if (formatted_length >= call.length || formatted_length >= formatted.size() ||
-                engine.memory().read(call.output, std::span(formatted).first(formatted_length + 1)) != cpu::CopyResult::ok ||
-                formatted[formatted_length]) throw std::runtime_error("invalid_save_path");
-            formatted_address = call.output;
+            retain_save_path(call);
             break;
         case Service::save_stat:
             if (!run(services::kernel_stat_binding, [&](const auto& args) {
-                if (!save_point || !formatted_address || args.rdi != formatted_address ||
-                    args.rdi != call.source || args.rsi != call.output)
-                    throw std::runtime_error("invalid_platform_call");
-                return services::save_stat(engine.memory(), args.rdi, args.rsi,
-                    {reinterpret_cast<const char*>(formatted.data()), formatted_length});
+                return stat_save_path(call, args);
             })) return event;
             break;
         case Service::save_unmount:

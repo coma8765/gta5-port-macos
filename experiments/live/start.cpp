@@ -515,6 +515,12 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                     startup.main_call->continuing_save_mount = PlatformCall{
                                         Service::save_mount, user_trap + 48, image.bias + 0x1dedd,
                                         inner_frame - 0x9138, save + 120, save + 40};
+                                    const auto path = inner_frame - 0x8f40;
+                                    startup.main_call->continuing_save_lookup = std::array{
+                                        PlatformCall{Service::format, user_trap + 50, image.bias + 0x1dc88,
+                                            inner_frame - 0x8ff8, path, image.bias + 0x21f12d7, 64, save + 120},
+                                        PlatformCall{Service::save_stat, user_trap + 52, image.bias + 0x1e2a0,
+                                            inner_frame - 0x8fd8, inner_frame - 0x8fb8, path}};
                                 }
                                 launch.push_back({Service::language, activate(Through::launch, 0x22529b0, "fZo48un7LK4#J#K"),
                                                   image.bias + 0x1e5f4, inner_frame + 24, inner_frame + 52});
