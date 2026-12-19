@@ -56,7 +56,8 @@ using PresentFrame = std::function<int(unsigned)>;
 struct PreparedStartup;
 struct DrawInputRecording;
 DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine&, const services::DirectMemory&,
-        const services::Shader&, gpu::SubmissionCapture&, const DynamicAgcState&, DrawInputRecording*, bool after_suspend = false);
+        const services::Shader&, gpu::SubmissionCapture&, const DynamicAgcState&, DrawInputRecording*,
+        bool after_suspend = false, std::optional<gpu::BufferRange> linear_upload = {});
 struct AtexitSite;
 
 // Borrowed only while the guest is paused at the submission boundary.
@@ -160,6 +161,7 @@ class Session {
     // Only a DCB that returned from the checked queue reset is eligible.
     uint64_t command_buffer{}, command_base{};
     AgcVertices vertex_capture;
+    std::optional<gpu::BufferRange> linear_upload;
     PublishedDraws published_draws;
     services::Counter counter;
     services::SystemStatus system_status;

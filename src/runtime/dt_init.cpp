@@ -4920,6 +4920,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             ++shader_calls;
             if (call.service == Service::shader) ++pixel_shaders;
         } else if (texture) {
+            if (call.service == Service::deallocate) {
+                if (const auto completed = upload.completed_linear_upload()) linear_upload = completed;
+            }
             upload.returned(engine, call, last_allocation.value_or(0), allocation_size);
             if (call.service == Service::direct_map && upload.mapped_buffer())
                 buffers.record(upload.mapped_buffer(), upload.extent());

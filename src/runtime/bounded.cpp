@@ -5,6 +5,7 @@
 #include "runtime/agc_draw_inputs.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
 #include "runtime/startup.hpp"
+#include "runtime/agc_linear_upload_capture.hpp"
 
 #include <algorithm>
 #include <array>
@@ -113,7 +114,8 @@ void DrawInputRecording::stage(cpu::Engine& engine, const services::DirectMemory
 DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         const services::DirectMemory& direct_memory, const services::Shader& shaders,
         gpu::SubmissionCapture& capture, const DynamicAgcState& dynamic_agc_state,
-        DrawInputRecording* recording, bool after_suspend) {
+        DrawInputRecording* recording, bool after_suspend,
+        std::optional<gpu::BufferRange> linear_upload) {
     DynamicCaptureStatus status{};
 #ifdef PS5_PRIVATE_SMEM_COLLECTOR
     const bool full_frame_capture = recording != nullptr;
@@ -199,6 +201,19 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         }
     }
 #endif
+    if (recording && linear_upload) {
+        try {
+            const auto frame = decode_dynamic_frame_metadata(capture);
+            if (!frame.frame) throw gpu::Error{"missing_linear_upload_frame", 0};
+            recording->sampled_backing = capture_linear_upload(
+                engine, direct_memory, capture, *frame.frame, *linear_upload);
+        } catch (const gpu::Error& error) {
+            status.verified = false;
+            status.authority_reason = error.reason;
+            recording->reason = error.reason;
+            return status;
+        }
+    }
     if (recording && !geometry_arithmetic_unavailable) {
         try {
             recording->enriched = capture_agc_draw_inputs(
@@ -218,7 +233,8 @@ DynamicCaptureStatus Session::capture_register_resources(gpu::SubmissionCapture&
     if (dynamic_agc && dynamic_agc_state.capture_active())
         return capture_dynamic_draw_resources(engine, direct_memory, shaders, capture,
                                               dynamic_agc_state, recording,
-                                              capture.sequence > 1 && prior_suspend() == capture.sequence - 1);
+                                              capture.sequence > 1 && prior_suspend() == capture.sequence - 1,
+                                              linear_upload);
     PausedRegisterCapture{engine, command_buffer, command_base, published_draws, vertex_capture,
                           shaders, direct_memory}.append(capture, recording);
     return {};

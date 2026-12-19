@@ -42,7 +42,13 @@ struct Limits {
 
 // A best-effort diagnostic. The engine and allocations must still belong
 // to the paused session that produced the checked register snapshot.
+struct LinearSampledBacking {
+    std::array<gpu::Word, 8> descriptor;
+    gpu::Resource resource;
+};
+
 struct DrawInputRecording {
+    std::optional<LinearSampledBacking> sampled_backing;
     std::optional<gpu::SubmissionCapture> enriched;
     const char* reason{"unverified_dcb"};
     void stage(cpu::Engine&, const services::DirectMemory&, const gpu::SubmissionCapture&,

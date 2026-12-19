@@ -38,6 +38,28 @@ std::string sha256(std::span<const uint8_t> bytes) {
     return value.str();
 }
 
+constexpr auto sampled_file = "linear-sampled-0.rgba";
+
+std::string progression_receipt(const Result& result, std::span<const uint8_t> bytes) {
+    auto receipt = registration_receipt(result, bytes);
+    if (!result.draw_inputs || !result.draw_inputs->sampled_backing ||
+        !receipt.starts_with(R"({"status":"matched")")) return receipt;
+    const auto& backing = *result.draw_inputs->sampled_backing;
+    std::ostringstream suffix;
+    suffix << R"(,"sampled_backings":[{"descriptor":[)";
+    for (size_t i = 0; i < backing.descriptor.size(); ++i) {
+        if (i) suffix << ',';
+        suffix << backing.descriptor[i];
+    }
+    suffix << R"(],"address":)" << backing.resource.address
+           << R"(,"bytes":)" << backing.resource.bytes.size()
+           << R"(,"file":")" << sampled_file
+           << R"(","sha256":")" << sha256(backing.resource.bytes) << R"("}]})";
+    require(!receipt.empty() && receipt.back() == '}', "invalid_registration_receipt");
+    receipt.pop_back();
+    return receipt + suffix.str();
+}
+
 std::vector<uint8_t> read_file(const Path& path, size_t maximum, size_t expected = 0) {
     const auto fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     require(fd >= 0, "completion_file_open_failed");
@@ -278,7 +300,11 @@ void LiveProgression::record(const Result& result) {
     require(mkdir(frame.c_str(), 0700) == 0, "progression_frame_directory_failed");
     const auto bytes = encode_submission(capture);
     save_capture((frame / "frame.ps5s").c_str(), bytes);
-    save(frame / "registration.json", registration_receipt(result, bytes) + "\n");
+    const auto receipt = progression_receipt(result, bytes);
+    if (result.draw_inputs && result.draw_inputs->sampled_backing &&
+        receipt.starts_with(R"({"status":"matched")"))
+        save_capture((frame / sampled_file).c_str(), result.draw_inputs->sampled_backing->resource.bytes);
+    save(frame / "registration.json", receipt + "\n");
 }
 
 SubmissionDisposition LiveProgression::submit(const Result& result, cpu::Engine& engine,
@@ -310,7 +336,7 @@ SubmissionDisposition LiveProgression::submit(const Result& result, cpu::Engine&
         const auto wait_ticket = wait ? slots.at(wait->index).issued : 0;
         const auto frame = directory / std::to_string(capture.sequence);
         const auto bytes = encode_submission(capture);
-        const auto receipt = registration_receipt(result, bytes);
+        const auto receipt = progression_receipt(result, bytes);
         const auto persisted = read_file(frame / "frame.ps5s", bytes.size(), bytes.size());
         require(persisted == bytes, "progression_capture_changed");
         const auto receipt_file = read_file(frame / "registration.json", 65536);
