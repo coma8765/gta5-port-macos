@@ -324,6 +324,12 @@ if(APPLE)
         target_link_libraries(gpu_observed_test PRIVATE gpu_batch_renderer)
         add_test(NAME gpu.observed.batch COMMAND gpu_observed_test)
 
+        add_executable(gpu_compiled_scissor_test ../../tests/gpu/compiled_scissor.mm)
+        target_compile_options(gpu_compiled_scissor_test PRIVATE -fobjc-arc)
+        target_link_libraries(gpu_compiled_scissor_test PRIVATE gpu_batch_renderer)
+        add_test(NAME gpu.compiled.scissor COMMAND gpu_compiled_scissor_test)
+        set_tests_properties(gpu.compiled.scissor PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
         add_executable(gpu_first_draw_batch_test ../../tests/gpu/first_draw_batch.mm)
         target_link_libraries(gpu_first_draw_batch_test PRIVATE gpu_batch_renderer)
         add_test(NAME gpu.first_draw.batch COMMAND gpu_first_draw_batch_test)

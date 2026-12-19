@@ -112,22 +112,39 @@ inline RasterState resolve_raster(const CommandEvent& draw, Word width, Word hei
     if (fp(0xa113) != 1 || fp(0xa114) != 0)
         throw Error{"unsupported_viewport", draw.offset};
 
-    // A clear WINDOW_OFFSET_DISABLE bit makes PA_SC_WINDOW_OFFSET live.
-    // An explicit register write supersedes any verified initial state.
-    const Word tl = draw.require(0xa094), br = draw.require(0xa095);
-    const Word left = tl & 0x7fff, top = (tl >> 16) & 0x7fff;
-    const Word right = br & 0x7fff, bottom = br >> 16;
-    if ((tl & 0x8000) || (br & 0x80008000) ||
-        right <= left || bottom <= top)
-        throw Error{"unsupported_scissor", draw.offset};
-
-    if (!(tl & 0x80000000)) {
-        const auto window = draw.get(0xa080);
-        if (!window && initial != WindowOffset::verified_reset_zero)
-            throw Error{"unknown_window_offset", draw.offset};
-        if (window && *window != 0)
-            throw Error{"unsupported_window_offset", draw.offset};
+    Word left = 0, top = 0, right = width, bottom = height;
+    const auto intersect_scissor = [&](Word tl, Word br, bool screen) {
+        const Word mask = screen ? 0xffff : 0x7fff;
+        const Word x = tl & mask, y = (tl >> 16) & mask;
+        const Word end_x = br & mask, end_y = (br >> 16) & mask;
+        if (!screen) {
+            if ((tl & 0x8000) || (br & 0x80008000))
+                throw Error{"unsupported_scissor", draw.offset};
+            if (!(tl & 0x80000000)) {
+                const auto window = draw.get(0xa080);
+                if (!window && initial != WindowOffset::verified_reset_zero)
+                    throw Error{"unknown_window_offset", draw.offset};
+                if (window && *window != 0)
+                    throw Error{"unsupported_window_offset", draw.offset};
+            }
+        }
+        if (policy == FramePolicy::profiled && (end_x > width || end_y > height))
+            throw Error{"unsupported_scissor", draw.offset};
+        left = std::max(left, x);
+        top = std::max(top, y);
+        right = std::min(right, end_x);
+        bottom = std::min(bottom, end_y);
+    };
+    if (policy == FramePolicy::generic) {
+        for (const Word base : {0xa00cu, 0xa081u, 0xa090u}) {
+            if (draw.get(base) || draw.get(base + 1))
+                intersect_scissor(draw.require(base), draw.require(base + 1), base == 0xa00c);
+        }
     }
+    // Older captures omit the mode register and carry only viewport scissor 0.
+    if (policy == FramePolicy::profiled || (draw.get(0xa292).value_or(2) & 2u))
+        intersect_scissor(draw.require(0xa094), draw.require(0xa095), false);
+    if (right <= left || bottom <= top) throw Error{"unsupported_scissor", draw.offset};
 
     // AMD PAL gfx9_plus_merged_registers.h CB_BLEND0_CONTROL and
     // gfx9_plus_merged_enum.h CombFunc. All enabled profiles use RGB
