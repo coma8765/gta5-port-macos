@@ -467,7 +467,7 @@ void scalar_multiply_rhs_alias() {
 }
 
 void scalar_fma() {
-    auto trial = [](uint32_t dst, uint32_t lhs, uint32_t rhs, uint32_t expected, uint32_t flags) {
+    auto trial = [](uint32_t dst, uint32_t lhs, uint32_t rhs, uint32_t expected, uint32_t flags, uint32_t initial_flags = 0) {
         auto cpu = program({
             0xc5, 0xfe, 0x6f, 0x07,       // vmovdqu (%rdi),%ymm0
             0xc5, 0xfe, 0x6f, 0x4f, 0x20, // vmovdqu 32(%rdi),%ymm1
@@ -483,12 +483,14 @@ void scalar_fma() {
         cpu->write(data, std::bit_cast<Ymm>(Words{dst, 1, 2, 3, 4, 5, 6, 7}));
         cpu->write(data + 32, std::bit_cast<Ymm>(a));
         cpu->write(data + 64, std::bit_cast<Ymm>(b));
-        cpu->write(data + 96, std::bit_cast<Ymm>(Words{0x1f81}));
+        cpu->write(data + 96, std::bit_cast<Ymm>(Words{0x1f80 | initial_flags}));
         const auto thread = cpu->create({.rip = code, .rdi = data});
         std::fenv_t saved;
         check(!std::fegetenv(&saved) && !std::fesetround(FE_UPWARD) &&
               !std::feraiseexcept(FE_DIVBYZERO), "host FP setup");
-        const auto step = run(*cpu, thread, 5);
+        const auto before = run(*cpu, thread, 4);
+        check(before.reason == Reason::budget && before.state.rip == code + 18, "VFMADD213SS stop before instruction");
+        const auto step = run(*cpu, thread, 1);
         const bool preserved = std::fegetround() == FE_UPWARD && std::fetestexcept(FE_DIVBYZERO);
         check(!std::fesetenv(&saved) && preserved, "VFMADD213SS host environment");
         check(step.reason == Reason::budget && step.state.rip == code + 23, "VFMADD213SS budget");
@@ -496,9 +498,9 @@ void scalar_fma() {
         check(read(*cpu, data) == std::bit_cast<Ymm>(Words{expected, 1, 2, 3}), "VFMADD213SS lanes");
         check(read(*cpu, data + 32) == std::bit_cast<Ymm>(a) &&
               read(*cpu, data + 64) == std::bit_cast<Ymm>(b), "VFMADD213SS sources");
-        check(std::bit_cast<Words>(read(*cpu, data + 96))[0] == (0x1f81 | flags), "VFMADD213SS MXCSR");
+        check(std::bit_cast<Words>(read(*cpu, data + 96))[0] == (0x1f80 | flags | initial_flags), "VFMADD213SS MXCSR");
     };
-    trial(0x40000000, 0x40400000, 0x40a00000, 0x41300000, 0); // 2 * 3 + 5 = 11
+    trial(0x40000000, 0x40400000, 0x40a00000, 0x41300000, 0, 1); // 2 * 3 + 5 = 11
     // (1 + 2^-23) * (1 - 2^-23) - 1 = -2^-46. Separate MUL + ADD would yield zero.
     trial(0x3f800001, 0x3f7ffffe, 0xbf800000, 0xa8800000, 0);
     trial(0x3f800000, 0x3f800000, 0x33800000, 0x3f800000, 0x20); // tie rounds to even
@@ -509,6 +511,14 @@ void scalar_fma() {
     trial(0x00800001, 0x3f000000, 0, 0x00400000, 0x30); // tiny and inexact
     trial(0x00800000, 0x3f000000, 0, 0x00400000, 0);    // exact subnormal
     trial(0x7f7fffff, 0x40000000, 0, 0x7f800000, 0x28); // overflow and inexact
+    trial(0x7fc00011, 0xffc00022, 0x7fc00033, 0xffc00022, 0); // priority and payload
+    trial(0x7f800044, 0xffc00022, 0x7fc00033, 0xffc00022, 1); // signaling operand
+    trial(0x7fc00011, 0xff800055, 0x7fc00033, 0xffc00055, 1); // quiet signaling result
+    trial(0x7f800000, 0, 0x7fc00033, 0x7fc00033, 0); // addend NaN suppresses invalid product
+    trial(0x7f800000, 0, 0x3f800000, 0xffc00000, 1); // infinity times zero
+    trial(0x7f800000, 1, 0xff800000, 0xffc00000, 1); // opposite infinities
+    trial(0x7f800000, 1, 0x3f800000, 0x7f800000, 2); // denormal multiplicand
+    trial(0x3f800000, 0xbf800000, 0xff800000, 0xff800000, 0); // infinite addend
 }
 
 void scalar_fma_double() {
