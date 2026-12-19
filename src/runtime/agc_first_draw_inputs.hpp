@@ -143,11 +143,12 @@ inline gpu::SubmissionCapture capture_impl(
         cpu::Engine& engine, const services::DirectMemory& direct,
         const gpu::SubmissionCapture& capture, uint64_t dcb_top,
         const DynamicAgcState& state, const DynamicVertexAuthority& authority,
-        std::optional<ScalarCaptureFailure>& prefix_failure, bool full_fragment_phase_view) {
+        std::optional<ScalarCaptureFailure>& prefix_failure, bool full_fragment_phase_view,
+                                          gpu::WindowOffset initial_window_offset) {
     if (authority.top != dcb_top)
         throw gpu::Error{"unverified_dcb", 0};
     validate_authority(engine, direct, capture, state, authority);
-    const auto plan = gpu::first_draw_inputs(capture, full_fragment_phase_view);
+    const auto plan = gpu::first_draw_inputs(capture, full_fragment_phase_view, initial_window_offset);
 
     std::vector<gpu::Snapshot> snapshots;
     snapshots.reserve(capture.resources.size());
@@ -266,11 +267,12 @@ inline FirstDrawCaptureResult capture_agc_first_draw_inputs(
         cpu::Engine& engine, const services::DirectMemory& direct,
         const gpu::SubmissionCapture& capture, uint64_t dcb_top,
         const DynamicAgcState& state, const DynamicVertexAuthority& authority,
-        bool full_fragment_phase_view = false) {
+        bool full_fragment_phase_view = false,
+        gpu::WindowOffset initial_window_offset = gpu::WindowOffset::unknown) {
     try {
         FirstDrawCaptureResult result{capture, std::nullopt};
         result.capture = first_draw_capture_detail::capture_impl(
-            engine, direct, capture, dcb_top, state, authority, result.prefix_failure, full_fragment_phase_view);
+            engine, direct, capture, dcb_top, state, authority, result.prefix_failure, full_fragment_phase_view, initial_window_offset);
         return result;
     } catch (const gpu::Error& error) {
         return {capture, ScalarCaptureFailure{error.reason, error.address, error.bytes}};

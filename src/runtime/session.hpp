@@ -42,6 +42,7 @@ struct DynamicCaptureStatus {
     bool verified{}; // Command/resource provenance for legacy enrichment and frame metadata.
     const char* authority_reason{};
     const char* geometry_reason{};
+    const char* first_draw_scalar_reason{};
     const char* fragment_phase_prefix_reason{};
     const char* frame_descriptor_reason{};
     std::optional<std::size_t> frame_descriptor_ranges;
@@ -55,7 +56,7 @@ using PresentFrame = std::function<int(unsigned)>;
 struct PreparedStartup;
 struct DrawInputRecording;
 DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine&, const services::DirectMemory&,
-        const services::Shader&, gpu::SubmissionCapture&, const DynamicAgcState&, DrawInputRecording*);
+        const services::Shader&, gpu::SubmissionCapture&, const DynamicAgcState&, DrawInputRecording*, bool after_suspend = false);
 struct AtexitSite;
 
 // Borrowed only while the guest is paused at the submission boundary.

@@ -65,7 +65,8 @@ struct FillProducer {
 // require later fragment profiles: a later unsupported draw cannot invalidate
 // an independently provable first-draw dependency plan.
 inline FirstDrawInputs first_draw_inputs(const SubmissionCapture& capture,
-                                        bool full_fragment_phase_view = false) {
+                                        bool full_fragment_phase_view = false,
+                                        WindowOffset initial_window_offset = WindowOffset::unknown) {
     validate_submission(capture, runtime_layout(capture.origin));
 
     std::vector<Snapshot> memory;
@@ -215,7 +216,7 @@ inline FirstDrawInputs first_draw_inputs(const SubmissionCapture& capture,
         // when this reducer verified reset_state == 0; explicit CX writes win.
         (void)resolve_raster(*draw, target_surface.width, target_surface.height,
                              frame.reset_state == 0 ? WindowOffset::verified_reset_zero
-                                                    : WindowOffset::unknown,
+                                                    : initial_window_offset,
                              FramePolicy::generic);
         try {
             surface_dependencies.emplace(history.draw(surfaces, target_surface, draw->offset));

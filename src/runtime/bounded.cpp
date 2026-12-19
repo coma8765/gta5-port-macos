@@ -113,7 +113,7 @@ void DrawInputRecording::stage(cpu::Engine& engine, const services::DirectMemory
 DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         const services::DirectMemory& direct_memory, const services::Shader& shaders,
         gpu::SubmissionCapture& capture, const DynamicAgcState& dynamic_agc_state,
-        DrawInputRecording* recording) {
+        DrawInputRecording* recording, bool after_suspend) {
     DynamicCaptureStatus status{};
 #ifdef PS5_PRIVATE_SMEM_COLLECTOR
     const bool full_frame_capture = recording != nullptr;
@@ -138,8 +138,10 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         // any successful scalar snapshot even when dimensions/viewport are
         // not renderable, but never run the full capture in that case.
         const auto first = capture_agc_first_draw_inputs(
-            engine, direct_memory, capture, authority.top, dynamic_agc_state, authority, full_frame_capture);
+            engine, direct_memory, capture, authority.top, dynamic_agc_state, authority, full_frame_capture,
+            after_suspend ? gpu::WindowOffset::verified_reset_zero : gpu::WindowOffset::unknown);
         if (!first.failure) capture = first.capture;
+        else status.first_draw_scalar_reason = first.failure->reason;
         if (first.prefix_failure)
             status.fragment_phase_prefix_reason = first.prefix_failure->reason;
         if (geometry.primitive_failure) {
@@ -215,7 +217,8 @@ DynamicCaptureStatus Session::capture_register_resources(gpu::SubmissionCapture&
                                                          DrawInputRecording* recording) {
     if (dynamic_agc && dynamic_agc_state.capture_active())
         return capture_dynamic_draw_resources(engine, direct_memory, shaders, capture,
-                                              dynamic_agc_state, recording);
+                                              dynamic_agc_state, recording,
+                                              capture.sequence > 1 && prior_suspend() == capture.sequence - 1);
     PausedRegisterCapture{engine, command_buffer, command_base, published_draws, vertex_capture,
                           shaders, direct_memory}.append(capture, recording);
     return {};
@@ -300,6 +303,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                     result, *result.submission, dynamic_status.verified,
                     dynamic_status.authority_reason, dynamic_status.geometry_reason);
                 if (result.dynamic_frame) {
+                    result.dynamic_frame->first_draw_scalar_reason = dynamic_status.first_draw_scalar_reason;
                     result.dynamic_frame->fragment_phase_prefix_reason = dynamic_status.fragment_phase_prefix_reason;
                     result.dynamic_frame->frame_descriptor_reason = dynamic_status.frame_descriptor_reason;
                     result.dynamic_frame->frame_descriptor_ranges = dynamic_status.frame_descriptor_ranges;
@@ -348,6 +352,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                     limits.record_submission_attempt(result);
                 if (!result.dynamic_frame || !result.dynamic_frame->decoded ||
                     result.dynamic_frame->frame_descriptor_reason ||
+                    result.dynamic_frame->first_draw_scalar_reason ||
                     result.dynamic_frame->fragment_phase_prefix_reason ||
                     !result.submission_registration)
                     return false;
