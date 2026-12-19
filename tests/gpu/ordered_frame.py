@@ -6,6 +6,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 
 capture = subprocess.check_output([sys.argv[2], "ordered_frame"], timeout=5)
@@ -94,6 +95,17 @@ for changes, reason in (
     reject(run(latest, plan=True, receipt=dict(receipt, **changes)), reason)
 reject(run(latest, plan=True, receipt=receipt, registration_hash="0" * 64),
        "ordered_registration_capture_mismatch")
+
+# Mark a generated submission as live to exercise the receipt requirement
+# before any shader artifacts or Metal work are needed.
+live_control = bytearray(capture)
+struct.pack_into("<I", live_control, 8, 2)
+struct.pack_into("<I", live_control, len(live_control) - 4, zlib.crc32(live_control[:-4]))
+live_control_hash = hashlib.sha256(live_control).hexdigest()
+reject(run(latest, data=live_control, hash_value=live_control_hash, renderer="compiled"),
+       "missing_ordered_registration_receipt")
+reject(run(latest, data=live_control, hash_value=live_control_hash, renderer="compiled", receipt=receipt),
+       "missing_ordered_draw_artifact")
 
 manifest_capture = subprocess.check_output([sys.argv[2], "ordered_manifest_rows"], timeout=5)
 manifest_hash = hashlib.sha256(manifest_capture).hexdigest()
