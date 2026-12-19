@@ -42,6 +42,24 @@ static void ordering() {
           "incorrect presentation counts");
 }
 
+static void reused_submission_payload() {
+    auto channel = std::make_unique<RuntimeChannel>();
+    const RuntimeChannel::Addresses targets{0x100000000, 0x200000000};
+    const auto first = generated(1);
+    auto next = first;
+    next.sequence = 2;
+    check(channel->publish(first, targets) && channel->publish(next, targets),
+          "reused command and registration addresses blocked the next sequence");
+
+    RuntimeChannel::Addresses addresses{};
+    check(channel->take(addresses) == first && addresses == targets, "lost first receipt");
+    check(channel->retire(first.sequence, true), "failed to retire first receipt");
+    check(channel->take(addresses) == next && addresses == targets, "reused the first receipt");
+    check(!channel->retire(first.sequence, true), "credited the stale receipt to the next sequence");
+    check(channel->retire(next.sequence, true) && channel->presented() == 2,
+          "the second sequence did not earn its own presentation");
+}
+
 static void boundaries() {
     auto skipped = std::make_unique<RuntimeChannel>();
     check(!skipped->publish(generated(2), {}) && skipped->cancelled(), "started after sequence 1");
@@ -136,6 +154,7 @@ static void processes() {
 
 int main() try {
     ordering();
+    reused_submission_payload();
     boundaries();
     invalid(generated(1));
     invalid(generated(3));
