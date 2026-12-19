@@ -345,7 +345,9 @@ int main(int argc, char** argv) {
     }
     limits.preserve_join_time = execute && mode == LiveMode::launch;
     limits.max_dispatches = budget;
-    limits.timeout = 5s;
+    // The live continuation can decode and verify an 8 MiB atlas during
+    // startup. Keep a bounded slice while allowing the longer genuine upload.
+    limits.timeout = progression ? 8s : 5s;
     limits.cancel = cancel.get_token();
     limits.record_draw_inputs = capture || progression;
     limits.dynamic_agc = dynamic_agc;
