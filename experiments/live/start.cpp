@@ -273,7 +273,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                     it->second->target == bias + 0x2252c08 && agc_suspend_point_binding(*it->second, pc),
                 "unexpected_agc_suspend_import");
         engine->write(pc + 1, std::array<uint8_t, 1>{0xc3});
-        startup.agc_suspend_point = {pc, bias + 0x1d285};
+        startup.agc_suspend_point = {pc, bias + 0x1d285, bias + 0x228e0};
     }
     for (const auto& b : plan.bindings) {
         prep.check();

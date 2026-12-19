@@ -1083,8 +1083,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 ++returned_dcbs;
                 continue;
             }
-            if (startup.agc_suspend_point && event.exit.trap_pc == startup.agc_suspend_point->first) {
-                const auto [pc, ret] = *startup.agc_suspend_point;
+            if (startup.agc_suspend_point && event.exit.trap_pc == startup.agc_suspend_point->trap_pc) {
+                const auto [pc, ret, thunk] = *startup.agc_suspend_point;
                 if (event.thread != main_thread || joining || !on_dcb || returned_dcbs != suspended_dcbs + 1)
                     throw std::runtime_error("invalid_agc_suspend_order");
                 pending_boundary = true;
@@ -1093,7 +1093,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 // work and reset graphics before the next submission. This
                 // synchronous path has already drained work and labels.
                 if (!platform_call(suspend, agc_suspend_point_binding, [&](const auto&) { return 0; },
-                                   "invalid_agc_suspend_call", "invalid_agc_suspend_return")) return event;
+                                   "invalid_agc_suspend_call", "invalid_agc_suspend_return", thunk)) return event;
                 ++suspended_dcbs;
                 ++platform_calls;
                 dynamic_agc_state.reset();

@@ -436,12 +436,20 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         result.executed = engine.began_execution();
         if (result.executed) result.stage = result.in_initializer ? "initializer" : "execution";
         if (result.dt_init_entered && !result.dt_init_returned) result.stage = "dt_init";
-        if (result.exit.reason == cpu::Reason::service) {
+        if (session.on_dcb) {
+            result.return_pc.reset();
+            result.caller_word.reset();
+            result.target.clear();
+            result.slot.reset();
+            result.target_identity.reset();
+        }
+        if (result.exit.reason == cpu::Reason::service ||
+            (session.on_dcb && result.exit.trap_pc && startup.targets.contains(result.exit.trap_pc))) {
             result.return_pc.reset();
             result.caller_word.reset();
             boundary(engine, startup, result);
         }
-        else result.reason = result.exit.detail;
+        if (result.exit.reason != cpu::Reason::service) result.reason = result.exit.detail;
         if (result.main_entered) result.stage = "main";
 
         if (!session.on_dcb) capture_at_boundary(session, 1);

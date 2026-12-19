@@ -56,7 +56,8 @@ struct PreparedStartup {
     std::optional<MainCall> main_call;
     gpu::Origin origin{gpu::Origin::generated};
     std::optional<GraphicsSite> graphics;
-    std::optional<std::pair<uint64_t, uint64_t>> agc_suspend_point; // trap, checked caller
+    struct SuspendPoint { uint64_t trap_pc, return_pc, thunk; };
+    std::optional<SuspendPoint> agc_suspend_point;
     // Eager function slots may feed a registered callback. Keep these
     // distinct from the canonical JUMP_SLOT used for trap reporting.
     std::map<uint64_t, uint64_t> function_slots{};
