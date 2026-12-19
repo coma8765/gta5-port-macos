@@ -268,11 +268,30 @@ bool apply(NSDictionary* document, const Path& completed, const Result& result, 
 }
 }
 
-SubmissionDisposition progress_submission(const Result& result, cpu::Engine& engine,
-                                           std::stop_token cancel, const Path& run_directory) {
+SubmissionDisposition LiveProgression::submit(const Result& result, cpu::Engine& engine,
+                                              std::stop_token cancel) {
     @autoreleasepool {
         const auto& capture = *result.submission_for_file();
-        const auto frame = run_directory / std::to_string(capture.sequence);
+        const auto& registered = *result.submission_registration;
+        require(capture.sequence == last_sequence + 1 && capture.sequence > last_sequence,
+                "live_submission_out_of_order");
+        if (!registration) registration = registered;
+        require(registration->handle == registered.handle && registration->addresses == registered.addresses &&
+                registration->attribute == registered.attribute, "live_registration_changed");
+        const auto decoded = decode_dynamic_frame_metadata(capture);
+        require(decoded.decoded && decoded.frame, "invalid_completion_frame");
+        (void)match_registered_attachment(*decoded.frame, registered);
+        auto& slot = slots.at(decoded.frame->flip.buffer);
+        require(slot.issued == slot.retired, "live_flip_slot_still_reserved");
+        const auto ticket = ++slot.issued;
+
+        // The driver captures the rendering wait after reserving the flip
+        // at its earlier packet offset. A wait for the current slot may
+        // name this ticket. The synchronous completion retires it before
+        // the modeled terminal wait can allow another submission.
+        const auto& wait = decoded.frame->rendering_wait;
+        const auto wait_ticket = wait ? slots.at(wait->index).issued : 0;
+        const auto frame = directory / std::to_string(capture.sequence);
         require(mkdir(frame.c_str(), 0700) == 0, "progression_frame_directory_failed");
         const auto bytes = encode_submission(capture);
         const auto receipt = registration_receipt(result, bytes);
@@ -297,6 +316,14 @@ SubmissionDisposition progress_submission(const Result& result, cpu::Engine& eng
         NSData* data = [NSData dataWithBytes:json.data() length:json.size()];
         const bool nonblack = apply(object([NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr]),
                                     completed, result, engine, sha256(bytes), receipt_digest, cancel);
+        slot.retired = ticket;
+        require(!wait || slots.at(wait->index).retired >= wait_ticket, "live_rendering_wait_pending");
+        last_sequence = capture.sequence;
+        std::ostringstream lifecycle;
+        lifecycle << R"({"slot":)" << decoded.frame->flip.buffer << R"(,"ticket":)" << ticket
+                  << R"(,"readback_retired":true,"presented":false,"render_wait_ticket":)" << wait_ticket
+                  << "}\n";
+        save(frame / "flip-lifecycle.json", lifecycle.str());
         save(frame / "accepted", nonblack ? "nonblack\n" : "black\n");
         return nonblack ? SubmissionDisposition::stop : SubmissionDisposition::resume;
     }

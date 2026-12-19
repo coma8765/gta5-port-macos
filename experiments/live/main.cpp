@@ -347,8 +347,9 @@ int main(int argc, char** argv) {
             std::cerr << "reason=progression_directory_create_failed\n";
             return 1;
         }
-        limits.continue_submission = [directory](const auto& result, auto& engine, auto stop) {
-            return ps5::runtime::live_profile::progress_submission(result, engine, stop, directory);
+        auto progression_state = std::make_shared<ps5::runtime::live_profile::LiveProgression>(directory);
+        limits.continue_submission = [progression_state](const auto& result, auto& engine, auto stop) {
+            return progression_state->submit(result, engine, stop);
         };
     }
     auto report = ps5::runtime::live(argv[1], mode, limits);

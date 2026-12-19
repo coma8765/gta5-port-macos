@@ -889,6 +889,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     unsigned texture_releases{};
     const TextureSites* sites = main.texture ? &*main.texture : nullptr;
     auto site = main.calls.begin();
+    unsigned suspended_dcbs = 0;
     for (;;) {
         if (cancel.stop_requested() && post_sampler_tail)
             post_sampler_tail.reset();
@@ -1080,6 +1081,25 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     after.fs != before.fs || after.rax)
                     throw std::runtime_error("invalid_live_submit_return");
                 ++returned_dcbs;
+                continue;
+            }
+            if (startup.agc_suspend_point && event.exit.trap_pc == startup.agc_suspend_point->first) {
+                const auto [pc, ret] = *startup.agc_suspend_point;
+                if (event.thread != main_thread || joining || !on_dcb || returned_dcbs != suspended_dcbs + 1)
+                    throw std::runtime_error("invalid_agc_suspend_order");
+                pending_boundary = true;
+                const PlatformCall suspend{Service::reset_queue, pc, ret, event.exit.state.rsp, 0};
+                // AnyPS5 enqueues an empty driver boundary to drain deferred
+                // work and reset graphics before the next submission. This
+                // synchronous path has already drained work and labels.
+                if (!platform_call(suspend, agc_suspend_point_binding, [&](const auto&) { return 0; },
+                                   "invalid_agc_suspend_call", "invalid_agc_suspend_return")) return event;
+                ++suspended_dcbs;
+                ++platform_calls;
+                dynamic_agc_state.reset();
+                dynamic_agc_active = false;
+                dynamic_scratch.reset();
+                frame_site = main.frame_calls.begin();
                 continue;
             }
             if (dynamic_agc) {

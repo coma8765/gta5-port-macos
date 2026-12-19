@@ -697,7 +697,57 @@ static void color_inputs(Paused& paused) {
     save_only(paused,missing,"stale_draw_input");
 }
 
+// Use two generated CALLs to the same INT3/RET stub in one Unicorn
+// context. The failed second snapshot must not expose any first-attempt
+// bytes or metadata to the common terminal file selection.
+static void second_submit_snapshot_failure() {
+    using namespace std::chrono_literals;
+    constexpr Address text = 0x10000, stack = 0x20000, commands = 0x30000;
+    constexpr Address trap = text + 0x20, first_return = text + 5;
+    auto engine = cpu::unicorn();
+    engine->map(text,4096,5);
+    engine->map(stack,4096,6);
+    engine->map(commands,4096,6);
+    engine->write(text,std::array<uint8_t,10>{0xe8,0x1b,0,0,0,0xe8,0x16,0,0,0});
+    engine->write(trap,std::array<uint8_t,2>{0xcc,0xc3});
+    engine->write(commands,std::bit_cast<std::array<uint8_t,8>>(std::array<Word,2>{0xc000ff00,1}));
+    const auto initial_sp = stack + 4096;
+    const auto thread = engine->create({.rip = text, .rsp = initial_sp});
+    runtime::Session session(*engine,std::array{thread},4,32,std::chrono::steady_clock::now()+5s);
+    const auto allowed = std::array{runtime::Trap{trap,trap+1}};
+    auto event = session.dispatch(allowed);
+    check(event.exit.reason == cpu::Reason::service && event.exit.trap_pc == trap,
+          "first generated submit missing");
+    runtime::Result result;
+    result.snapshot_attempt(engine->memory(),Origin::generated,trap,1,{1,{commands,8},{},{},{}});
+    result.draw_inputs.emplace().enriched = *result.submission;
+    result.dynamic_frame.emplace();
+    result.submission_registration.emplace();
+    result.graphics_error.emplace("previous_error",0);
+    const auto first_file = encode_submission(*result.submission_for_file());
+    engine->set_rax(thread,0);
+    event = session.dispatch({},first_return);
+    check(event.exit.reason == cpu::Reason::stopped && event.exit.state.rip == first_return &&
+          event.exit.state.rsp == initial_sp && event.exit.state.rax == 0,
+          "first generated RET did not complete");
+    event = session.dispatch(allowed);
+    check(event.exit.reason == cpu::Reason::service && event.exit.trap_pc == trap,
+          "second generated submit missing");
+    try {
+        result.snapshot_attempt(engine->memory(),Origin::generated,trap,2,
+                                {1,{commands+4096,8},{},{},{}});
+        throw std::runtime_error("unmapped second command range accepted");
+    } catch (const Error& error) {
+        check(std::string_view(error.reason) == "command_range" && error.draw_index == 1,
+              "failure did not identify the second attempt");
+    }
+    check(!result.submission_for_file() && !result.submission_registration && !result.dynamic_frame &&
+          !result.graphics_error && !result.draw_inputs &&
+          decode_submission(first_file).sequence == 1, "second attempt could publish the first frame");
+}
+
 int main() try {
+    second_submit_snapshot_failure();
     surface_append_consumption();
     boundary(Origin::live,false,true);
     boundary(Origin::live,true,true);

@@ -205,7 +205,8 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool voice = through >= Through::voice;
     const bool control = through >= Through::control;
     const bool voices = through >= Through::voices;
-    const unsigned extra = pad + initial + opened + info + copy + module + query + create +
+    const bool progression = through == Through::launch && bool(prep.limits.continue_submission);
+    const unsigned extra = progression + pad + initial + opened + info + copy + module + query + create +
                            sampler + sampler_create + rack_info + voice + control + run +
                            std::ranges::count_if(adapters, [&](const Adapter& a) {
                                return a.since > Through::voice_run && a.since <= through && a.since != Through::reader_free &&
@@ -217,7 +218,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const bool enter_main = intent || mode == LiveMode::prepare_main || mode == LiveMode::guest_main;
     const bool initialize = through >= Through::constructors;
     const bool registration = through >= Through::callbacks;
-    auto plan = plan_typed(result.module, reader, profile(through, prep.limits.dynamic_agc));
+    auto plan = plan_typed(result.module, reader, profile(through, prep.limits.dynamic_agc, progression));
     result.stage = "static_check";
     prep.check();
     auto blockers = startup_blockers(plan);
@@ -263,6 +264,16 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                     wait_safe_binding(*it->second, user_trap + 224),
                 "unexpected_wait_safe_import");
         engine->write(user_trap + 225, std::array<uint8_t, 1>{0xc3});
+    }
+    if (progression) {
+        const auto pc = user_trap + 226;
+        const auto it = startup.targets.find(pc);
+        const auto bias = plan.modules.front().bias;
+        require(it != startup.targets.end() && !startup.targets.contains(pc + 1) &&
+                    it->second->target == bias + 0x2252c08 && agc_suspend_point_binding(*it->second, pc),
+                "unexpected_agc_suspend_import");
+        engine->write(pc + 1, std::array<uint8_t, 1>{0xc3});
+        startup.agc_suspend_point = {pc, bias + 0x1d285};
     }
     for (const auto& b : plan.bindings) {
         prep.check();

@@ -4,9 +4,20 @@
 #include <filesystem>
 
 namespace ps5::runtime::live_profile {
-// The path is a new private run directory. A trusted renderer and the guest
-// runner exchange the capture, registration and completed writes locally.
-SubmissionDisposition progress_submission(const Result&, cpu::Engine&, std::stop_token,
-                                           const std::filesystem::path& run_directory);
+// The path is a new private run directory. The headless consumer holds
+// at most one flip reservation and retires it after verified readback and
+// guest-visible effects. It never claims a native presentation.
+class LiveProgression {
+    std::filesystem::path directory;
+    std::optional<services::VideoBuffers::Registration> registration;
+    struct Slot {
+        uint64_t issued{}, retired{};
+    };
+    std::array<Slot, 2> slots{};
+    gpu::Word last_sequence{};
+public:
+    explicit LiveProgression(std::filesystem::path run_directory) : directory(std::move(run_directory)) {}
+    SubmissionDisposition submit(const Result&, cpu::Engine&, std::stop_token);
+};
 std::string registration_receipt(const Result&, std::span<const uint8_t>);
 }

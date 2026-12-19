@@ -17,6 +17,7 @@ namespace ps5::services { class DirectMemory; }
 
 namespace ps5::runtime {
 struct Result;
+struct SubmissionRanges;
 // A trusted queue backend runs while the sole guest thread is paused.
 // Returning resume requires completed rendering and guest-visible writes,
 // including release labels. A readback-only consumer can stop at the capture.
@@ -133,6 +134,9 @@ struct Result {
         graphics_error.reset();
         draw_inputs.reset();
     }
+
+    void snapshot_attempt(cpu::GuestMemory&, gpu::Origin, gpu::Address pc, gpu::Word sequence,
+                          const SubmissionRanges&);
 
     // Observers borrow the same original snapshot passed to submit_snapshot.
     void notify_submission(const Limits&, std::array<uint64_t, 2> addresses) const noexcept;

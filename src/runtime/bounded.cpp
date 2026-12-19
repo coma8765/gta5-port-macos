@@ -288,7 +288,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             return;
         }
         try {
-            result.submission = snapshot_submission(engine.memory(), startup.origin,
+            result.snapshot_attempt(engine.memory(), startup.origin,
                 site->trap_pc, sequence, site->ranges(result.exit.state));
             DrawInputRecording* recording = nullptr;
             if (limits.record_draw_inputs && startup.origin == gpu::Origin::live)
@@ -517,6 +517,12 @@ void attempt(Result& result, const loader::Reader& read, const loader::LinkOptio
     auto startup = prepare_generated(*engine, plan, files, std::array{result.module});
     if (!interrupted()) run_prepared(*engine, startup, result, limits, deadline);
 }
+}
+
+void Result::snapshot_attempt(cpu::GuestMemory& memory, gpu::Origin origin, gpu::Address pc,
+                              gpu::Word sequence, const SubmissionRanges& ranges) {
+    clear_submission();
+    submission = snapshot_submission(memory, origin, pc, sequence, ranges);
 }
 
 void run_prepared(cpu::Engine& engine, const PreparedStartup& startup, Result& result,
