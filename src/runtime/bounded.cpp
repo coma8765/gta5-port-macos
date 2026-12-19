@@ -349,7 +349,8 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                         deadline, false, limits.dynamic_agc);
         session.bind_pad(limits.pad_input);
         if (!result.in_initializer && limits.upload_slices)
-            session.enable_upload_slices(limits.max_dispatches, limits.timeout, limits.preserve_join_time);
+            session.enable_upload_slices(limits.max_dispatches, std::min(limits.timeout, std::chrono::milliseconds(5000)),
+                                         limits.preserve_join_time);
         bool stopped_at_submission = false;
         std::string capture_reason;
         if (!result.in_initializer && startup.origin == gpu::Origin::live &&
