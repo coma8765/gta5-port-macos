@@ -438,6 +438,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     bool dynamic_agc_active = false;
     DynamicScratchState dynamic_scratch;
     unsigned suspended_dcbs = 0;
+    services::Random random;
     auto dynamic_agc_call = [&]() -> std::optional<bool> {
         if (!dynamic_agc || !dynamic_agc_active || event.exit.reason != cpu::Reason::service)
             return std::nullopt;
@@ -487,6 +488,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (nid(payload_nid)) return Service::payload;
             if (nid(acquire_nid)) return Service::acquire;
             if (nid(draw_auto_nid)) return Service::draw_auto;
+            if (suspended_dcbs && services::rand_binding(binding, event.exit.trap_pc)) return Service::random;
             if (suspended_dcbs && services::ngs2_voice_run_binding(binding, event.exit.trap_pc) &&
                 stack_word(engine, event.exit.state.rsp) == main.topology_bias + 0x184be)
                 return Service::sampler_gain;
@@ -641,6 +643,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             });
             return ok ? std::optional<bool>{true} : std::optional<bool>{false};
         }
+        case Service::random: {
+            const auto ok = run(services::rand_binding, [&](const auto&) { return random.next(); });
+            if (ok) ++continued_calls;
+            return ok;
+        }
         case Service::sampler_gain: {
             // Same gain builder as startup, now called at ordinary update
             // depth. The stored command frame and NGS2's owned voice routing
@@ -743,7 +750,6 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     auto frame_site = main.frame_calls.begin();
     bool update_active = false;
     services::StaticGuard update_guard;
-    services::Random random;
     uint64_t update_voice{}, update_gain_sp{};
     std::optional<VertexDescriptors> staged_vertices, drawn_vertices;
     uint64_t tail_cursor{}, views_cursor{}, stream_cursor{};
