@@ -1551,8 +1551,9 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
 
 LiveReport live(const std::filesystem::path& source, LiveMode mode, Limits limits) {
     auto start = Clock::now();
-    const Preparation prep{limits, start + std::clamp(limits.timeout, milliseconds::zero(),
-                                                       milliseconds(5000))};
+    const auto limit = mode == LiveMode::launch && limits.dynamic_agc && limits.continue_submission
+        ? milliseconds(8000) : milliseconds(5000);
+    const Preparation prep{limits, start + std::clamp(limits.timeout, milliseconds::zero(), limit)};
     LiveReport report;
     auto& result = report.result;
     try {
