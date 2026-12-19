@@ -4,6 +4,7 @@
 
 #include "compiled_artifact.hpp"
 #include "gpu/tiled.hpp"
+#include "gpu/guest_surface_write.hpp"
 #include "gpu/metal/metal_blend.hpp"
 #include "gpu/metal/compiled_sampling.hpp"
 #include "gpu/metal/tiled_formats.hpp"
@@ -1023,8 +1024,139 @@ std::vector<uint8_t> load_pack_library(const std::filesystem::path& root, NSDict
     return bytes;
 }
 
+struct ReplayLabel {
+    Address address;
+    std::size_t offset;
+    std::size_t bytes;
+    Address value;
+};
+
+std::vector<ReplayLabel> resolve_completion_labels(const OrderedFrameReplay& plan, const SubmissionCapture& capture) {
+    std::vector<ReplayLabel> labels;
+    for (const auto& event : plan.memory_writes) {
+        Address value = event.value;
+        std::size_t count = event.bytes;
+        if (event.kind == SyncOp::standalone_release) {
+            const auto select = event.mask >> 29;
+            if (((event.mask >> 24) & 7) || select > 2)
+                throw Error{"unsupported_completion_release_payload", event.offset, event.address, 0, "packet"};
+            if (!select || !event.address) continue;
+            count = select == 1 ? 4 : 8;
+            value = event.standalone_value;
+        } else {
+            const auto command_bytes = capture.commands.words.size() * sizeof(Word);
+            if (count != 4 || command_bytes < count || event.address < capture.commands.address ||
+                event.address - capture.commands.address > command_bytes - count)
+                throw Error{"completion_label_outside_dcb_scratch", event.offset, event.address, count, "packet"};
+        }
+        if (!count || count > sizeof(value) || !event.address || event.address % count)
+            throw Error{"unsupported_completion_label", event.offset, event.address, count, "packet"};
+        check_resource_range(event.address, count);
+        const auto overlaps = [&](const FillBatch::StepInfo& step) {
+            return fill_overlaps(step.extent, event.address, count);
+        };
+        for (std::size_t i = 0; i < plan.fills.dispatches(); ++i)
+            if (overlaps(plan.fills.step(i)))
+                throw Error{"completion_label_resource_alias", event.offset, event.address, count, "packet"};
+        labels.push_back({event.address, event.offset, count, value});
+    }
+    return labels;
+}
+
+void completion_file(const std::filesystem::path& path, std::span<const uint8_t> bytes) {
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    out.close();
+    if (!out) fail("ordered_completion_export_write_failed");
+}
+
+void export_completion(const char* directory_name, const OrderedFrameReplay& plan,
+                       const SubmissionCapture& capture, std::span<const ReplayLabel> labels,
+                       NSString* capture_hash, NSString* manifest_hash, NSString* receipt_hash,
+                       const std::map<Address, id<MTLTexture>>& textures,
+                       const FillEncoder& encoder) {
+    std::filesystem::path directory{directory_name};
+    std::error_code error;
+    if (!std::filesystem::create_directory(directory, error))
+        fail("ordered_completion_directory_must_be_new");
+    auto resources = [NSMutableArray<NSDictionary*> array];
+    for (std::size_t slot = 0; slot < encoder.destinations().size(); ++slot) {
+        const auto& output = encoder.destinations()[slot];
+        const auto extent = plan.fills.extent(slot);
+        const auto& state = plan.final_writers.at(extent.address);
+        if (output.address != extent.address || output.buffer.length != extent.size)
+            fail("ordered_completion_extent_mismatch");
+        const auto* contents = static_cast<const uint8_t*>(output.buffer.contents);
+        if (!contents) fail("ordered_completion_inaccessible_buffer");
+        std::vector<uint8_t> tiled;
+        std::span<const uint8_t> payload(contents, extent.size);
+        auto entry = [NSMutableDictionary dictionary];
+        entry[@"layout"] = @"raw";
+        const auto it = plan.textures.find(extent.address);
+        if (it != plan.textures.end()) {
+            const auto& surface = it->second;
+            if (surface.size != extent.size) fail("ordered_completion_extent_mismatch");
+            if (state.writer == SurfaceWriter::draw) {
+                std::vector<uint8_t> packed(std::size_t(surface.row_bytes()) * surface.height);
+                [textures.at(extent.address) getBytes:packed.data() bytesPerRow:surface.row_bytes()
+                     fromRegion:MTLRegionMake2D(0,0,surface.width,surface.height) mipmapLevel:0];
+                tiled.assign(payload.begin(), payload.end());
+                write_guest_surface(surface, packed, tiled);
+                payload = tiled;
+            }
+            entry[@"layout"] = @"sw_64kb_r_x";
+            entry[@"width"] = @(surface.width);
+            entry[@"height"] = @(surface.height);
+            entry[@"pixel_bytes"] = @(surface.pixel_bytes());
+            switch (surface.format) {
+            case TiledPixelFormat::rgba8_unorm: entry[@"format"] = @"rgba8_unorm"; break;
+            case TiledPixelFormat::rg16_float: entry[@"format"] = @"rg16_float"; break;
+            case TiledPixelFormat::rgba16_float: entry[@"format"] = @"rgba16_float"; break;
+            }
+        }
+        const auto name = "resource-" + std::to_string(slot) + ".bin";
+        completion_file(directory / name, payload);
+        entry[@"address"] = @(extent.address);
+        entry[@"bytes"] = @(extent.size);
+        entry[@"version"] = @(state.version);
+        entry[@"writer_packet_word_offset"] = @(state.offset);
+        entry[@"writer"] = state.writer == SurfaceWriter::draw ? @"draw" : @"fill";
+        entry[@"file"] = [NSString stringWithUTF8String:name.c_str()];
+        entry[@"sha256"] = digest(payload);
+        [resources addObject:entry];
+    }
+    auto writes = [NSMutableArray<NSDictionary*> array];
+    for (const auto& label : labels) {
+        auto bytes = [NSMutableArray<NSNumber*> arrayWithCapacity:label.bytes];
+        for (std::size_t i = 0; i < label.bytes; ++i)
+            [bytes addObject:@((label.value >> (i * 8)) & 0xff)];
+        [writes addObject:@{@"address":@(label.address), @"packet_word_offset":@(label.offset),
+                           @"bytes":bytes}];
+    }
+    const auto document = @{
+        @"version":@1, @"status":@"gpu_completed", @"origin":@"live",
+        @"capture_sha256":capture_hash, @"manifest_sha256":manifest_hash,
+        @"registration_sha256":receipt_hash,
+        @"queue":@(capture.queue_id), @"sequence":@(capture.sequence), @"submit_pc":@(capture.submit_pc),
+        @"dcb_address":@(capture.commands.address), @"dcb_words":@(capture.commands.words.size()),
+        @"flip":@{@"handle":@(plan.flip.handle), @"slot":@(plan.flip.buffer), @"packet_word_offset":@(plan.flip.offset),
+                  @"attachment_writer_packet_word_offset":@(plan.flip_writer.offset), @"address":@(plan.flip_target.address),
+                  @"width":@(plan.flip_target.width), @"height":@(plan.flip_target.height),
+                  @"row_bytes":@(plan.flip_target.row_bytes())},
+        @"presented":@NO, @"resources":resources, @"labels":writes,
+    };
+    NSError* json_error = nil;
+    NSData* bytes = [NSJSONSerialization dataWithJSONObject:document options:NSJSONWritingSortedKeys error:&json_error];
+    if (!bytes) fail("ordered_completion_manifest_encode_failed");
+    completion_file(directory / "completion.json.tmp", {static_cast<const uint8_t*>(bytes.bytes), bytes.length});
+    std::filesystem::rename(directory / "completion.json.tmp", directory / "completion.json", error);
+    if (error) fail("ordered_completion_manifest_publish_failed");
+}
+
 int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture& capture,
-                         std::span<const OrderedArtifact> artifacts, std::vector<uint8_t>& rgba) {
+                         std::span<const OrderedArtifact> artifacts, std::vector<uint8_t>& rgba,
+                         const char* completion_dir, NSString* capture_hash, NSString* manifest_hash,
+                         NSString* receipt_hash) {
     const auto reject = [](const char* reason, size_t offset = 0) {
         return Error{reason, offset, 0, 0, "renderer"};
     };
@@ -1065,6 +1197,15 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         prepared.push_back({std::move(pipeline), vertex, fragment});
     }
 
+    std::vector<ReplayLabel> labels;
+    if (completion_dir) {
+        labels = resolve_completion_labels(plan, capture);
+        for (std::size_t i = 0; i < plan.fills.destinations(); ++i) {
+            const auto extent = plan.fills.extent(i);
+            plan.writes.require_unchanged(extent.address, extent.size, capture.commands.words.size(),
+                                          plan.final_writers.at(extent.address).offset);
+        }
+    }
     std::map<Address, id<MTLTexture>> textures;
     size_t remaining = 128u * 1024 * 1024;
     for (const auto& [address, surface] : plan.textures) {
@@ -1139,13 +1280,17 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     rgba.resize(size_t(output.width) * output.height * 4);
     [textures.at(output.address) getBytes:rgba.data() bytesPerRow:output.width * 4
           fromRegion:MTLRegionMake2D(0,0,output.width,output.height) mipmapLevel:0];
+    if (completion_dir)
+        export_completion(completion_dir, plan, capture, labels, capture_hash, manifest_hash,
+                          receipt_hash, textures, encoder);
     return 0;
 }
 }
 
 int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8_t> bytes,
                          const char* manifest_path, const char* registration_path, bool plan_only, size_t diagnostic_prefix,
-                         const char* metal_pack_path, const char* storage_proof_path, bool validate_storage_only) {
+                         const char* metal_pack_path, const char* storage_proof_path, bool validate_storage_only,
+                         const char* completion_dir) {
     @autoreleasepool {
         const auto root = std::filesystem::path(manifest_path).parent_path();
         const auto manifest_bytes = read(manifest_path);
@@ -1153,7 +1298,8 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
         const auto manifest_hash = digest(manifest_bytes);
         if (word(manifest[@"version"]) != 1) fail("unsupported_ordered_frame_manifest");
         if (![digest(bytes) isEqual:manifest[@"capture_sha256"]]) fail("ordered_frame_capture_mismatch");
-        const auto document = json_file(registration_path);
+        const auto receipt_bytes = read(registration_path);
+        const auto document = json_bytes(receipt_bytes);
         id embedded_receipt = document[@"submission_registration"];
         const auto registered = embedded_receipt ? object(embedded_receipt) : document;
         const bool has_receipt = embedded_receipt || registered[@"status"];
@@ -1170,6 +1316,9 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
         std::optional<RegistrationReceipt> receipt;
         if (has_receipt) receipt = read_registration_receipt(registered, capture, registration);
         const bool profile_control = [@"generated_profiles" isEqual:manifest[@"renderer"]];
+        if (completion_dir && (capture.origin != Origin::live || profile_control || !has_receipt ||
+                               plan_only || diagnostic_prefix || validate_storage_only))
+            fail("ordered_completion_requires_full_live_replay");
         if (profile_control && diagnostic_prefix) fail("ordered_prefix_requires_compiled_artifacts");
         if (profile_control && capture.origin != Origin::generated) fail("ordered_profile_control_requires_generated_capture");
         if (!profile_control && manifest[@"renderer"] && ![@"compiled" isEqual:manifest[@"renderer"]])
@@ -1325,7 +1474,8 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
             BatchRenderer renderer;
             rc = batch.run_target(renderer, plan.flip_target.address, rgba);
         } else {
-            rc = run_ordered_compiled(plan, capture, artifacts, rgba);
+            rc = run_ordered_compiled(plan, capture, artifacts, rgba, completion_dir,
+                                      digest(bytes), manifest_hash, digest(receipt_bytes));
         }
         if (rc) {
             std::cerr << "reason=" << (rc == 77 ? "metal_unavailable" : "ordered_execution_failed") << " stage=renderer\n";
