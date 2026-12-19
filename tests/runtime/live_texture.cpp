@@ -1456,6 +1456,7 @@ void stack_buffer_copy(cpu::Engine& engine, const MappedBuffers& buffers, const 
 void heap_buffer_copy(cpu::Engine& engine, const MappedBuffers& buffers, const services::DirectMemory& direct) {
     constexpr uint64_t sp = frame - 0x108, dst = services::DirectMemory::base, bytes = 1456;
     services::Heap heap;
+    heap.enable_secondary_arena();
     engine.map(services::Heap::base, 4096, 6);
     const auto slot = heap.malloc(8), descriptor = heap.malloc(16), source = heap.malloc(bytes);
     PlatformCall site{Service::copy, 0x4040, 0x800020, sp, 0, source, bytes, slot};
@@ -1568,6 +1569,26 @@ void heap_buffer_copy(cpu::Engine& engine, const MappedBuffers& buffers, const s
     store(descriptor, view);
     store(descriptor + 8, records);
     check(!select(), "heap address used as an image record");
+    auto expanded = heap;
+    constexpr auto extra = services::Heap::secondary_base;
+    engine.map(extra, 4096, 6);
+    store(extra, view);
+    store(extra + 8, records);
+    site.image_descriptor = extra;
+    bind(extra);
+    check(!buffers.copy(site, exit, expanded, direct, engine, true),
+          "unused secondary heap accepted as an image record");
+    check(expanded.malloc(services::Heap::capacity / 2) != 0 &&
+          expanded.malloc(services::Heap::capacity / 2) == extra,
+          "secondary descriptor test setup failed");
+    check(!buffers.copy(site, exit, expanded, direct, engine, true),
+          "live secondary heap accepted as an image record");
+    site.image_descriptor = 0;
+    check(buffers.copy(site, exit, expanded, direct, engine, true).has_value(),
+          "live secondary heap descriptor rejected");
+    expanded.free(extra);
+    check(!buffers.copy(site, exit, expanded, direct, engine, true),
+          "released secondary heap descriptor accepted");
     bind(owner);
     site.image_descriptor = owner;
     for (auto released : {slot, source}) {

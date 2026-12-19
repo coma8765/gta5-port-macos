@@ -56,6 +56,7 @@ private:
     // requested lengths so callers cannot claim the allocator's padding.
     std::map<uint64_t, uint64_t> available_{{base, capacity}};
     std::map<uint64_t, uint64_t> live_;
+    bool secondary_enabled_{};
 
     static constexpr uint64_t extent(uint64_t size) {
         return size ? (size + alignment - 1) & ~(alignment - 1) : alignment;
@@ -68,6 +69,17 @@ public:
         if (!live_.empty() || available_.size() != 1 ||
             !available_.emplace(secondary_base, secondary_capacity).second)
             throw std::logic_error("invalid_secondary_heap");
+        secondary_enabled_ = true;
+    }
+
+    [[nodiscard]] bool overlaps_arena(uint64_t address, uint64_t size) const {
+        if (!size) return false;
+        const auto overlaps = [&](uint64_t start, uint64_t length) {
+            if (address < start) return size > start - address;
+            return address - start < length;
+        };
+        return overlaps(base, capacity) ||
+               (secondary_enabled_ && overlaps(secondary_base, secondary_capacity));
     }
 
     // Unlike a span check, ownership requires the original allocation base.
