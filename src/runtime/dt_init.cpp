@@ -397,6 +397,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     // below remains the default and retains all phase-specific checks.
     bool dynamic_agc_active = false;
     DynamicScratchState dynamic_scratch;
+    unsigned suspended_dcbs = 0;
     auto dynamic_agc_call = [&]() -> std::optional<bool> {
         if (!dynamic_agc || !dynamic_agc_active || event.exit.reason != cpu::Reason::service)
             return std::nullopt;
@@ -432,6 +433,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             if (nid(payload_nid)) return Service::payload;
             if (nid(acquire_nid)) return Service::acquire;
             if (nid(draw_auto_nid)) return Service::draw_auto;
+            if (suspended_dcbs && services::ngs2_voice_run_binding(binding, event.exit.trap_pc) &&
+                stack_word(engine, event.exit.state.rsp) == main.topology_bias + 0x184be)
+                return Service::sampler_gain;
             if (services::memset_binding(binding, event.exit.trap_pc)) return Service::fill;
             if (services::memcpy_binding(binding, event.exit.trap_pc)) return Service::copy;
             return std::nullopt;
@@ -582,6 +586,22 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 return agc_pixel_mapping(engine, args.rdi, geometry, args.rdx);
             });
             return ok ? std::optional<bool>{true} : std::optional<bool>{false};
+        }
+        case Service::sampler_gain: {
+            // Same gain builder as startup, now called at ordinary update
+            // depth. The stored command frame and NGS2's owned voice routing
+            // authorize the update instead of the first-frame stack address.
+            const auto ok = run(services::ngs2_voice_run_binding, [&](const auto& args) {
+                if (args.rsp > UINT64_MAX - 56 || args.rbp != args.rsp + 56 ||
+                    args.rsi != args.rsp + 32 || stack_word(engine, args.rsp + 24) != args.rdi ||
+                    args.rdx != 1)
+                    throw std::runtime_error("invalid_live_ngs2_gain_frame");
+                if (ngs2.sampler_ready(args.rdi))
+                    return ngs2.sampler_gain(engine.memory(), args.rdi, args.rsi, args.rdx);
+                return ngs2.mixer_gain(engine.memory(), args.rdi, args.rsi, args.rdx);
+            });
+            if (ok) ++platform_calls;
+            return ok;
         }
         case Service::draw_auto: {
             uint64_t dcb{}, draw_packet{};
@@ -889,7 +909,6 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
     unsigned texture_releases{};
     const TextureSites* sites = main.texture ? &*main.texture : nullptr;
     auto site = main.calls.begin();
-    unsigned suspended_dcbs = 0;
     bool copied_pad_history = false;
     for (;;) {
         if (cancel.stop_requested() && post_sampler_tail)
