@@ -173,6 +173,13 @@ and the exact image in the plan. Keep its reports local.
 For live rendering, `--execute-launch` defaults to real-time Metal with Unicorn and native ARM64 loop batching.
 Prepare the [shader library](docs/plan/animal-well-mvp/EXECUTION.md#default-metal-launch-and-legacy-verification)
 in `optimized/` beside the build directory or pass `--shader-library DIR`.
+The realtime Metal worker shares validated shader modules, reuses admitted
+frame metadata, packs vertex uploads and caches unchanged sampled data by
+default. Eligible 4K flips use GPU tiling with a CPU fallback if setup fails.
+Pass `--no-worker-optimizations` to compare against the previous realtime
+worker. This keeps frame lag, asynchronous GPU splitting and the CPU backend
+unchanged. Each `RT_FRAME` reports `worker_optimizations`.
+
 For the original verification flow use `--legacy-gpu-support`.
 For either GPU mode, put at most one CPU flag immediately after `--execute-launch`.
 The real-time default uses [ARM64 batching](docs/native-arm64-batching.md)

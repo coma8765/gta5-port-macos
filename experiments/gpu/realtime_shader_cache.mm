@@ -4,8 +4,10 @@
 #include "realtime_shader_cache.hpp"
 #include "realtime_shader_cache_entries.hpp"
 
+#include <cstdlib>
 #include <fstream>
 #include <map>
+#include <string_view>
 #include <unordered_set>
 
 namespace ps5::gpu {
@@ -60,11 +62,27 @@ using LibraryDigest = std::array<unsigned char, CC_SHA256_DIGEST_LENGTH>;
 }
 
 struct RealtimeShaderCache::State {
-    RealtimeShaderCacheEntries entries;
+    static bool enabled(const char* name) {
+        const char* value = std::getenv(name);
+        return value && std::string_view(value) == "1";
+    }
+    const bool extended = enabled("PS5_RT_RENDER_16MS") && enabled("PS5_RT_EXTENDED_INDEX");
+    explicit State(bool optimized) : share(optimized) {}
+    const bool share;
+    using Capacity = RealtimeShaderCacheEntries::Capacity;
+    RealtimeShaderCacheEntries entries{extended ? Capacity::extended : Capacity::standard};
+
+    OrderedReplayArtifact shared(OrderedReplayArtifact artifact) const {
+        artifact.shared_draw = std::make_shared<const CompiledDraw>(std::move(artifact.draw));
+        artifact.draw = {};
+        artifact.draw.first_vertex = artifact.shared_draw->first_vertex;
+        artifact.draw.vertex_count = artifact.shared_draw->vertex_count;
+        return artifact;
+    }
 };
 
-RealtimeShaderCache::RealtimeShaderCache(const std::filesystem::path& directory, Bootstrap bootstrap)
-    : state(std::make_unique<State>()) {
+RealtimeShaderCache::RealtimeShaderCache(const std::filesystem::path& directory, Bootstrap bootstrap, bool optimized)
+    : state(std::make_unique<State>(optimized)) {
     @autoreleasepool {
         const auto index_path = directory / "index.json";
         if (realtime_shader_index_missing(directory)) {
@@ -77,7 +95,7 @@ RealtimeShaderCache::RealtimeShaderCache(const std::filesystem::path& directory,
             [NSData dataWithBytes:index.data() length:index.size()] options:0 error:nil]);
         if (![@2 isEqual:document[@"version"]]) fail("unsupported_realtime_shader_index");
         std::map<LibraryDigest, Library> libraries;
-        for (id item in rows(document[@"sources"], 128)) {
+        for (id item in rows(document[@"sources"], state->extended ? 512 : 128)) @autoreleasepool {
             const auto source = object(item);
             const auto root = std::filesystem::path(string_field(source[@"frame_directory"]));
             if (!root.is_absolute()) fail("invalid_realtime_shader_source");
@@ -98,7 +116,7 @@ RealtimeShaderCache::RealtimeShaderCache(const std::filesystem::path& directory,
             auto artifacts = import_realtime_shader_artifacts(capture, bytes, path.c_str(), pack.c_str(),
                 std::filesystem::exists(proof) ? proof.c_str() : nullptr);
             const auto snapshots = resources(capture);
-            RealtimeShaderKeys keys(capture, snapshots);
+            RealtimeShaderKeys keys(capture, snapshots, state->share);
             const auto frame = CommandReducer{}.reduce_frame({capture.commands.words, snapshots},
                 capture.commands.address, FramePolicy::generic);
             size_t ordinal = 0;
@@ -118,7 +136,9 @@ RealtimeShaderCache::RealtimeShaderCache(const std::filesystem::path& directory,
                 if (!inserted && *existing->second != library)
                     fail("conflicting_realtime_shader_library", draw->offset);
                 artifact.library = existing->second;
-                if (state->entries.size() >= RealtimeShaderCacheEntries::limit) fail("realtime_shader_index_entry_limit");
+                if (state->entries.size() >= state->entries.capacity()) fail("realtime_shader_index_entry_limit");
+                if (artifact.shared_draw) fail("expected_owned_realtime_shader");
+                if (state->share) artifact = state->shared(std::move(artifact));
                 if (!state->entries.seed(key, std::move(artifact)))
                     fail("duplicate_realtime_shader_index_key", draw->offset);
             }
@@ -132,14 +152,27 @@ RealtimeShaderCache::~RealtimeShaderCache() = default;
 
 void RealtimeShaderCache::remember(const SubmissionCapture& capture, const CommandEvent& event,
                                    const OrderedReplayArtifact& artifact) {
+    if (artifact.shared_draw) fail("expected_owned_realtime_shader");
     const auto snapshots = resources(capture);
-    state->entries.remember(realtime_shader_key(capture, event, snapshots), artifact);
+    const auto key = realtime_shader_key(capture, event, snapshots);
+    if (state->share) state->entries.remember(key, state->shared(artifact));
+    else state->entries.remember(key, artifact);
 }
 
 RealtimeShaderCache::Frame::Frame(const RealtimeShaderCache& cache, const SubmissionCapture& capture)
-    : cache(cache), capture(capture), snapshots(resources(capture)), keys(capture, snapshots) {}
+    : cache(cache), capture(capture), snapshots(resources(capture)), keys(capture, snapshots, cache.state->share) {}
 
 OrderedReplayArtifact RealtimeShaderCache::Frame::bind(const CommandEvent& event) {
+    auto result = bind_for_replay(event);
+    if (result.shared_draw) {
+        result.draw.vertex = result.shared_draw->vertex;
+        result.draw.fragment = result.shared_draw->fragment;
+        result.shared_draw.reset();
+    }
+    return result;
+}
+
+OrderedReplayArtifact RealtimeShaderCache::Frame::bind_for_replay(const CommandEvent& event) {
     const auto key = keys.key(event);
     const auto* found = cache.state->entries.lookup(key);
     if (!found) fail("realtime_shader_cache_miss", event.offset);
@@ -148,8 +181,12 @@ OrderedReplayArtifact RealtimeShaderCache::Frame::bind(const CommandEvent& event
     result.draw.queue = capture.queue_id;
     result.draw.sequence = capture.sequence;
     result.draw.packet_word_offset = event.offset;
-    result.draw.first_vertex = event.first_vertex();
-    result.draw.vertex_count = event.count;
+    // The key includes first/count. Preserve the imported values on shared
+    // hits so the live binding check also verifies the exact range.
+    if (!result.shared_draw) {
+        result.draw.first_vertex = event.first_vertex();
+        result.draw.vertex_count = event.count;
+    }
     return result;
 }
 

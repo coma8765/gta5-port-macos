@@ -73,7 +73,7 @@ FillBatch::FillBatch(const SubmissionCapture& capture, FillScope scope, FramePol
     : FillBatch(capture, scope, policy, nullptr) {}
 
 FillBatch::FillBatch(const SubmissionCapture& capture, FillScope scope, FramePolicy policy,
-                     FrameCommands* ordered_frame) {
+                     FrameCommands* ordered_frame, const FrameCommands* admitted) {
     validate_submission(capture);
     if (!capture.vertex.words.empty() || !capture.fragment.words.empty())
         throw Error{"unexpected_shader_fields", 0};
@@ -84,7 +84,9 @@ FillBatch::FillBatch(const SubmissionCapture& capture, FillScope scope, FramePol
     // Always reduce the complete frame. Original command offsets and draw
     // ordinals let the consumer place each overwrite at its actual boundary.
     std::size_t draws = 0;
-    auto frame = CommandReducer{}.reduce_frame(input, capture.commands.address, policy);
+    FrameCommands owned;
+    if (!admitted) owned = CommandReducer{}.reduce_frame(input, capture.commands.address, policy);
+    const auto& frame = admitted ? *admitted : owned;
     for (const auto& event : frame.events) try {
         const auto* cmd = std::get_if<CommandEvent>(&event);
         if (!cmd) continue;
@@ -134,7 +136,7 @@ FillBatch::FillBatch(const SubmissionCapture& capture, FillScope scope, FramePol
         }
         throw;
     }
-    if (ordered_frame) *ordered_frame = std::move(frame);
+    if (ordered_frame && !admitted) *ordered_frame = std::move(owned);
 }
 
 struct FillRenderer::Resources {

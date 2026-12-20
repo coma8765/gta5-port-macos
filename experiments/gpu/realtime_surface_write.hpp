@@ -17,11 +17,9 @@ struct RealtimeSurfaceWrite {
 
 namespace realtime_detail {
 template<Word PixelBytes, Word TileHeight>
-void tile_rows(TiledSurface surface, std::span<const uint8_t> linear, std::span<uint8_t> guest,
-               std::span<const uint8_t> padding_source, Word first_row, Word end_row) {
+const auto& tile_offsets() {
     constexpr Word tile_width = 128;
-    constexpr Word block_bytes = 16;
-    constexpr Word block_pixels = block_bytes / PixelBytes;
+    constexpr Word block_pixels = 16 / PixelBytes;
     // The low four swizzle bits are the byte index within a 16-byte
     // block. The upper bits are identical for every pixel in the block.
     static const auto offsets = [] {
@@ -34,6 +32,49 @@ void tile_rows(TiledSurface surface, std::span<const uint8_t> linear, std::span<
         return result;
     }();
 
+    return offsets;
+}
+
+// Inverse of tile_rows. Read only active pixels from the initial backing.
+// The source and destination belong to separate, checked allocations.
+template<Word PixelBytes, Word TileHeight>
+void unpack_tiles(TiledSurface surface, std::span<const uint8_t> tiled, std::span<uint8_t> linear) {
+    constexpr Word block = 16 / PixelBytes;
+    const auto& offsets = tile_offsets<PixelBytes, TileHeight>();
+    const auto pitch = surface.row_bytes();
+    const uint8_t* source = tiled.data();
+    for (Word top = 0; top < surface.height; top += TileHeight) {
+        const auto rows = std::min(TileHeight, surface.height - top);
+        for (Word left = 0; left < surface.width; left += 128) {
+            const auto columns = std::min(128u, surface.width - left);
+            for (Word y = 0; y < rows; ++y) {
+                auto* row = linear.data() + size_t(top + y) * pitch + left * PixelBytes;
+                for (Word b = 0; b < columns / block; ++b)
+                    std::memcpy(row + b * 16, source + offsets[y][b], 16);
+                if (columns % block)
+                    std::memcpy(row + columns / block * 16, source + offsets[y][columns / block],
+                                (columns % block) * PixelBytes);
+            }
+            source += 65536;
+        }
+    }
+}
+
+inline void unpack_attachment(TiledSurface surface, std::span<const uint8_t> tiled, std::span<uint8_t> linear) {
+    if (surface != color_tiles(surface.address, surface.width, surface.height, surface.format) ||
+        tiled.size() != surface.size || linear.size() != size_t(surface.row_bytes()) * surface.height)
+        throw Error{"invalid_initial_attachment_extent", 0, surface.address, surface.size, "resource"};
+    if (surface.pixel_bytes() == 8) unpack_tiles<8,64>(surface, tiled, linear);
+    else unpack_tiles<4,128>(surface, tiled, linear);
+}
+
+template<Word PixelBytes, Word TileHeight>
+void tile_rows(TiledSurface surface, std::span<const uint8_t> linear, std::span<uint8_t> guest,
+               std::span<const uint8_t> padding_source, Word first_row, Word end_row) {
+    constexpr Word tile_width = 128;
+    constexpr Word block_bytes = 16;
+    constexpr Word block_pixels = block_bytes / PixelBytes;
+    const auto& offsets = tile_offsets<PixelBytes, TileHeight>();
     const auto pitch = surface.row_bytes();
     const size_t tiles_per_row = (surface.width + tile_width - 1) / tile_width;
     auto* target = guest.data() + (first_row / TileHeight) * tiles_per_row * 65536;
@@ -72,7 +113,8 @@ struct TileRows {
 
 // Destination allocations must be disjoint. Each job owns whole tile rows,
 // including their padding. Join all jobs before publishing any of the bytes.
-inline void write_realtime_guest_surfaces(std::span<const RealtimeSurfaceWrite> writes) {
+inline void write_realtime_guest_surfaces(std::span<const RealtimeSurfaceWrite> writes,
+                                           bool parallel_small = false) {
     size_t bytes = 0;
     for (const auto& [surface, linear, guest, padding] : writes) {
         if (surface != color_tiles(surface.address, surface.width, surface.height, surface.format) ||
@@ -82,7 +124,7 @@ inline void write_realtime_guest_surfaces(std::span<const RealtimeSurfaceWrite> 
         bytes += linear.size();
     }
 #ifdef __APPLE__
-    if (bytes >= 16u * 1024 * 1024) {
+    if (bytes >= (parallel_small ? 1u : 16u) * 1024 * 1024) {
         std::vector<realtime_detail::TileRows> jobs;
         for (const auto& write : writes) {
             const auto height = write.surface.height;

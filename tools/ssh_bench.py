@@ -280,6 +280,10 @@ def score(run, mode, args, *, peak_peers=None):
                     and (split or prefix == 0) and not (synchronous and split),
                     "inconsistent asynchronous GPU timing")
     custom = getattr(args, "custom_args", ())
+    optimized = "--no-worker-optimizations" not in custom
+    if not optimized or any("worker_optimizations" in f for f in frames):
+        require(all(f.get("worker_optimizations") is optimized for f in frames),
+                "wrong realtime worker mode")
     explicit = "--cross-frame" in custom or "--experimental-frame-lag=1" in custom
     zero = "--experimental-frame-lag=0" in custom
     reports_lag = any("frame_lag" in f for f in frames)

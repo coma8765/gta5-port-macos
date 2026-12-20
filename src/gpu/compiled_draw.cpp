@@ -3,7 +3,8 @@
 #include "gpu/shader/fragment_resource.hpp"
 
 namespace ps5::gpu {
-CompiledDrawBindings::CompiledDrawBindings(const SubmissionCapture& capture) : capture(capture) {
+CompiledDrawBindings::CompiledDrawBindings(const SubmissionCapture& capture, bool filter)
+    : capture(capture), prefilter(filter) {
     fragment_resource::validate_capture(capture);
 }
 
@@ -13,7 +14,7 @@ Address CompiledDrawBindings::entry(const CommandEvent& draw, bool is_vertex) {
     const auto key = std::pair{binding.lo, binding.hi};
     const auto found = stage.find(key);
     if (found != stage.end()) return found->second;
-    const auto address = fragment_resource::lookup(capture, binding, is_vertex).binding.entry();
+    const auto address = fragment_resource::lookup(capture, binding, is_vertex, prefilter).binding.entry();
     stage.emplace(key, address);
     return address;
 }

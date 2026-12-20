@@ -5,6 +5,8 @@
 
 #include <memory>
 
+namespace ps5::gpu::metal { class AdmittedFrame; }
+
 namespace ps5::runtime::live_profile {
 
 struct RealtimeSubmission {
@@ -15,6 +17,7 @@ struct RealtimeSubmission {
     std::span<const LinearSampledBacking> sampled_backings;
     bool after_suspend;
     const Result& result;
+    const gpu::metal::AdmittedFrame* admitted{};
 };
 
 struct RealtimeResource {

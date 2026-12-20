@@ -43,7 +43,9 @@ class Renderer {
 public:
     Renderer(const RealtimeOptions& options, const std::filesystem::path& requests)
         : shaders(options.shader_library, requests.empty() ? gpu::RealtimeShaderCache::Bootstrap::require_index
-                                                          : gpu::RealtimeShaderCache::Bootstrap::on_demand),
+                                                          : gpu::RealtimeShaderCache::Bootstrap::on_demand,
+                  options.worker_optimizations),
+          replay(options.worker_optimizations),
           async_gpu(options.async_gpu), shader_requests(requests) {}
 
     RealtimeCompletion render(const RealtimeSubmission& input, std::stop_token stop) {
@@ -63,10 +65,11 @@ public:
         gpu::RealtimeShaderCache::Frame shader_frame(shaders, input.capture);
         std::vector<gpu::OrderedReplayArtifact> fresh;
         auto frame = replay.run(input.capture,
-            {registration, flip.offset, input.attachment.draw_offset, input.after_suspend, backings, initial, async_gpu},
+            {registration, flip.offset, input.attachment.draw_offset, input.after_suspend, backings,
+             initial, async_gpu, input.admitted},
             [&](const gpu::CommandEvent& draw, size_t ordinal) {
                 try {
-                    return shader_frame.bind(draw);
+                    return shader_frame.bind_for_replay(draw);
                 } catch (const gpu::Error& error) {
                     if (std::string_view(error.reason) != "realtime_shader_cache_miss") throw;
                     if (shader_requests.empty()) throw std::runtime_error("realtime_shader_compiler_unavailable");
@@ -119,6 +122,7 @@ struct RunTiming {
     std::optional<RealtimeFrameTiming> frame;
     std::unique_ptr<RealtimeGameplay> gameplay;
     bool frame_lag{};
+    bool worker_optimizations{};
     uint64_t checked_return{};
     ps5::cpu::Engine* pending_engine{};
     std::stop_token pending_stop;
@@ -153,6 +157,7 @@ struct RunTiming {
             << R"(,"flip_offset":)" << t.flip_offset
             << R"(,"resume_ns":)" << resume_ns << R"(,"submit_ns":)" << t.submit_ns
             << R"(,"retire_ns":)" << t.retire_ns << R"(,"guest_ret_ns":)" << after_ret
+            << R"(,"worker_optimizations":)" << (worker_optimizations ? "true" : "false")
             << R"(,"frame_lag":)" << unsigned(frame_lag)
             << R"(,"join_ns":)" << t.join_ns
             << R"(,"cross_frame":)" << (after_ret < t.join_ns ? "true" : "false")
@@ -198,6 +203,7 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
 
     auto timing = std::make_shared<RunTiming>();
     timing->frame_lag = options.frame_lag;
+    timing->worker_optimizations = options.worker_optimizations;
     timing->sample_directory = options.sample_directory;
     if (!options.gameplay_directory.empty()) {
         timing->gameplay = std::make_unique<RealtimeGameplay>(options.gameplay_directory, options.compact_readbacks,

@@ -529,6 +529,45 @@ void masked_resources() {
     corrupt(42, "missing_mask_end");
 }
 
+void program_prefilter() {
+    auto c = fixture();
+    const auto program = fragment_resource::binding(c, 0);
+    // A different entry in the same allocation must never count as a match.
+    c.resources.push_back(relocated(header + 0x1000, allocation));
+    auto& r = c.resources[1];
+    // Put the matching pair at the very end of the SH section and header.
+    put(r, 32, header + 344, 8);
+    r.bytes[92] = 3;
+    pair(r, 352, entry);
+    for (bool filter : {false, true}) {
+        const auto result = fragment_resource::lookup(c, program, false, filter);
+        check(&result.resource == &c.resources[2] && result.binding.entry() == entry &&
+              result.word(0) == shader[0]);
+    }
+    const auto fails = [&](std::string_view reason) {
+        for (bool filter : {false, true}) {
+            try {
+                fragment_resource::lookup(c, program, false, filter);
+                throw std::runtime_error("invalid program header accepted");
+            } catch (const Error& e) {
+                check(e.reason == reason && e.offset == program.offset && e.address == entry);
+            }
+        }
+    };
+    // The filter sees both values, but the exact HI register must still match.
+    put(r, 360, 10);
+    fails("missing_fragment_header");
+    put(r, 360, 9);
+    r.bytes[92] = 4;
+    fails("missing_fragment_header");
+    r.bytes[92] = 3;
+    put(r, 32, header - 8, 8);
+    fails("missing_fragment_header");
+    put(r, 32, header + 344, 8);
+    pair(c.resources.back(), 152, entry);
+    fails("ambiguous_fragment_header");
+}
+
 void resources() {
     for (auto byte : {0, 4, 8, 32, 64, 68, 90, 152, 156, 160, 167})
         reject("missing_fragment_header", [=](auto& f){ f.resources[1].bytes[byte] ^= 1; });
@@ -570,6 +609,7 @@ void resources() {
 
 int main() try {
     bindings();
+    program_prefilter();
     resources();
     resets();
     user_sections();

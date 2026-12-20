@@ -5,6 +5,8 @@
 #include "compiled_artifact.hpp"
 #include "realtime_surface_write.hpp"
 #include "realtime_light_mask.hpp"
+#include "realtime_tiled_readback.hpp"
+#include "realtime_upload.hpp"
 #include "gpu/tiled.hpp"
 #include "gpu/guest_surface_write.hpp"
 #include "gpu/metal/metal_blend.hpp"
@@ -298,6 +300,7 @@ struct DrawUpload {
 
 class DrawUploads {
 public:
+    bool compact{};
     void begin_frame() {
         next = 0;
         tried = false;
@@ -306,9 +309,10 @@ public:
     DrawUpload copy(id<MTLDevice> device, std::span<const uint8_t> bytes, size_t prefix) {
         // A buffer binding must be aligned for both constant and device
         // address spaces. Each draw gets a distinct range until GPU retirement.
-        constexpr size_t alignment = 256;
         constexpr size_t capacity = 4u * 1024 * 1024;
-        const auto offset = (next + alignment - 1) & ~(alignment - 1);
+        // Only the fixed-function vertex stream has a nonzero prefix.
+        // vertexStart is unchanged, including the guest vertex ID.
+        const auto offset = realtime_detail::upload_offset(next, compact ? prefix : 0);
         const auto length = prefix + bytes.size();
         if (offset <= capacity && length <= capacity - offset) {
             if (!buffer && !tried) {
@@ -396,6 +400,10 @@ uint64_t elapsed_us(ReplayClock::time_point since) {
 
 struct CompletionBytes {
     id<MTLBuffer> packed;
+    id<MTLBuffer> tiled_flip;
+    // When a completion is held, keep its fill allocations out of the
+    // reusable pool just like the packed and tiled output buffers.
+    std::unique_ptr<FillRenderer> leased_fills;
     std::vector<std::vector<uint8_t>> resources;
 };
 
@@ -408,6 +416,13 @@ struct ReplayCache {
     id<MTLTexture> zero_texture = metal::compiled_null_texture(device);
     FillRenderer fills;
     DrawUploads uploads;
+    id<MTLBuffer> initial_upload;
+    explicit ReplayCache(bool optimize = false) : optimized(optimize) {}
+    const bool optimized;
+    RealtimeTiledReadback tiler;
+    // Retain only CPU snapshots of read-only sampled textures. Never trust
+    // the guest address as evidence that bytes survived the last frame.
+    std::map<Address, std::vector<uint8_t>> sampled_bytes;
     std::map<CompiledSampler, id<MTLSamplerState>> samplers;
     std::map<Address, id<MTLTexture>> textures;
     Address previous_flip{};
@@ -426,6 +441,7 @@ struct ReplayCache {
     size_t program_bytes{}, pipeline_count{};
 
     void begin_frame() {
+        uploads.compact = optimized;
         uploads.begin_frame();
         // The previous frame has retired. Bound retention even when the
         // selected title changes libraries or creates new fixed-function states.
@@ -477,6 +493,7 @@ struct ReplayCache {
                                          width:width height:height mipmapped:NO];
         desc.storageMode = storage;
         desc.usage = usage;
+        sampled_bytes.erase(address);
         texture = [device newTextureWithDescriptor:desc];
         return texture;
     }
@@ -800,6 +817,29 @@ StageResources ordered_fragment_resources(const CompiledModule& fragment, const 
     return result;
 }
 
+// The caller has checked the full extent and uniform packed pixel with
+// check_clear(). Only UNorm endpoints are independent of rounding.
+std::optional<MTLClearColor> immediate_flip_clear(const metal::OrderedFrameReplay& plan, size_t i,
+                                                  TiledSurface surface, const FillBatch::StepInfo& step) {
+    if (!plan.complete || i >= plan.draws.size() || step.prior_draws != i ||
+        surface != plan.flip_target || surface.format != TiledPixelFormat::rgba8_unorm)
+        return {};
+    const auto& next = plan.draws[i];
+    const auto& before = next.versions.before;
+    if (next.target != surface || before.writer != SurfaceWriter::clear ||
+        before.address != surface.address || before.offset != step.offset ||
+        std::ranges::any_of(next.sampled, [&](const auto& sample) {
+            return sample && fill_overlaps(step.extent, sample->address, sample->size);
+        }))
+        return {};
+    std::array<double, 4> rgba{};
+    for (unsigned c = 0; c < rgba.size(); ++c) {
+        const auto channel = (step.expected[0] >> (8 * c)) & 255u;
+        if (channel == 255) rgba[c] = 1.0; else if (channel != 0) return {};
+    }
+    return MTLClearColorMake(rgba[0], rgba[1], rgba[2], rgba[3]);
+}
+
 id<MTLRenderCommandEncoder> begin_compiled_render(id<MTLCommandBuffer> commands, id<MTLTexture> target,
                                                  id<MTLBuffer> visibility, size_t offset) {
     auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -863,10 +903,9 @@ void encode_draw(id<MTLDevice> device, id<MTLCommandBuffer> commands, const Comm
 
 }
 
-static CompiledDraw read_compiled_draw_with_proof(std::span<const uint8_t> capture,
+static CompiledDraw read_compiled_draw_with_proof(NSString* hash,
                                                   const char* const paths[4], const StorageProof* proof) {
     @autoreleasepool {
-        const auto hash = digest(capture);
         auto vertex = stage(hash, CompiledStage::vertex, paths[0], paths[1]);
         auto fragment = stage(hash, CompiledStage::fragment, paths[2], paths[3],
                               proof ? proof->fragment_reflection_hash : nil,
@@ -885,7 +924,7 @@ static CompiledDraw read_compiled_draw_with_proof(std::span<const uint8_t> captu
 }
 
 CompiledDraw read_compiled_draw(std::span<const uint8_t> capture, const char* const paths[4]) {
-    return read_compiled_draw_with_proof(capture, paths, nullptr);
+    return read_compiled_draw_with_proof(digest(capture), paths, nullptr);
 }
 
 int replay_compiled_draw(const CompiledDraw& compiled, const SubmissionCapture& capture,
@@ -1051,6 +1090,8 @@ struct OrderedArtifact {
     std::optional<StorageProof> storage_proof;
     std::array<Address, metal::ordered_image_slots> linear{};
     ReplayCache::LibraryBytes stable_library;
+    std::shared_ptr<const CompiledDraw> shared_draw{};
+    const CompiledDraw& modules() const { return shared_draw ? *shared_draw : draw; }
 };
 
 struct RegistrationReceipt {
@@ -1197,7 +1238,7 @@ StorageProof load_storage_proof(const char* path, const SubmissionCapture& captu
     const auto vs = artifact_path(root, vertex[@"module"]), vm = artifact_path(root, vertex[@"reflection"]);
     const auto fs = artifact_path(root, fragment[@"module"]), fm = artifact_path(root, fragment[@"reflection"]);
     const char* stage_paths[]{vs.c_str(), vm.c_str(), fs.c_str(), fm.c_str()};
-    const auto pair = read_compiled_draw_with_proof(capture_bytes, stage_paths, &result);
+    const auto pair = read_compiled_draw_with_proof(digest(capture_bytes), stage_paths, &result);
     if (pair.queue != word(identity[@"queue"]) || pair.sequence != word(identity[@"sequence"]) ||
         pair.packet_word_offset != result.offset || pair.first_vertex != word(identity[@"first_vertex"]) ||
         pair.vertex_count != word(identity[@"vertex_count"]) ||
@@ -1563,7 +1604,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     const auto prepare_draws = [&] {
         for (size_t i = 0; i < plan.draws.size(); ++i) {
             const auto& draw = plan.draws[i].packet;
-            const auto& compiled = artifacts[i].draw;
+            const auto& compiled = artifacts[i].modules();
             if (compiled.vertex.physical_addresses || compiled.fragment.physical_addresses ||
                 compiled.vertex.physical_address_abi || compiled.fragment.physical_address_abi)
                 throw reject("unsupported_metal_physical_address_abi", draw.offset);
@@ -1581,7 +1622,8 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             const auto fragment = ordered_fragment_resources(compiled.fragment, draw, snapshots, plan.fills, plan.writes,
                                                              proof ? &*proof : nullptr);
             auto pipeline = prepare_pipeline(device, compiled, draw, plan.reset_state, plan.draws[i].target,
-                                             views, snapshots, artifacts[i].library, after_suspend, &cache, artifacts[i].stable_library);
+                                             views, snapshots, artifacts[i].library, after_suspend, &cache, artifacts[i].stable_library,
+                                             PipelineVariant::normal);
             plan.writes.require_unchanged(views.vertex_descriptor_address(), 32, draw.offset);
             plan.writes.require_unchanged(views.selectors_address(), 8, draw.offset);
             plan.writes.require_unchanged(pipeline.vertices.address, pipeline.vertices.bytes.size(), draw.offset);
@@ -1603,7 +1645,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                     const auto& packet = item.packet;
                     return LightMaskPass{item.target, item.versions.before, item.versions.after,
                         packet.require(0xa08e), packet.require(0xa08f), packet.require(0xa1e0),
-                        packet.count, artifacts[index].draw.fragment.guest_entry};
+                        packet.count, artifacts[index].modules().fragment.guest_entry};
                 };
                 const auto tiles = pass(i - 1);
                 if (needs_mask_coverage(tiles, pass(i), snapshots,
@@ -1652,14 +1694,31 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                                      completion ? MTLStorageModePrivate : MTLStorageModeShared);
         if (!texture) throw reject("compiled_metal_texture_allocation");
     }
+    if (!cache.sampled_bytes.empty()) {
+        std::erase_if(cache.sampled_bytes, [&](const auto& item) {
+            return !linear_images.contains(item.first);
+        });
+    }
+    size_t snapshot_budget = completion && cache.optimized ? max_linear_image_bytes : 0;
     for (const auto& [address, image] : linear_images) {
         if (image.size > remaining) throw reject("ordered_texture_budget");
         remaining -= image.size;
         auto texture = cache.texture(address, MTLPixelFormatRGBA8Unorm, image.width, image.height,
                                      MTLTextureUsageShaderRead);
         if (!texture) throw reject("compiled_metal_texture_allocation");
+        const auto bytes = image.payload();
+        const bool retain = image.size <= snapshot_budget && bytes.size() == image.size;
+        if (retain) {
+            snapshot_budget -= image.size;
+            auto prior = cache.sampled_bytes.find(address);
+            if (prior != cache.sampled_bytes.end() && prior->second.size() == bytes.size() &&
+                std::memcmp(prior->second.data(), bytes.data(), bytes.size()) == 0)
+                continue;
+        }
+        cache.sampled_bytes.erase(address);
         [texture replaceRegion:MTLRegionMake2D(0, 0, image.width, image.height) mipmapLevel:0
-                     withBytes:image.payload().data() bytesPerRow:image.row_bytes];
+                     withBytes:bytes.data() bytesPerRow:image.row_bytes];
+        if (retain) cache.sampled_bytes.try_emplace(address, bytes.begin(), bytes.end());
     }
     if (!cache.zero_texture) throw reject("compiled_metal_texture_allocation");
     auto commands = [cache.queue commandBuffer];
@@ -1667,20 +1726,34 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     if (!initial_attachments.empty()) {
         auto blit = [commands blitCommandEncoder];
         if (!blit) throw reject("compiled_metal_blit_failed");
+        // One buffer per retained worker, reused only after synchronous retirement.
+        // The initial attachment planner has already bounded the aggregate to 8 MiB.
+        const bool reuse = retained && completion && cache.optimized;
+        if (reuse && !cache.initial_upload)
+            cache.initial_upload = [device newBufferWithLength:8u * 1024 * 1024 options:MTLResourceStorageModeShared];
+        size_t next_offset = 0;
         for (const auto& backing : initial_attachments) {
             const auto& surface = backing.surface;
             const auto pitch = surface.row_bytes();
             const size_t size = size_t(pitch) * surface.height;
             if (pitch % 256) throw reject("unsupported_initial_attachment_pitch");
-            auto staging = [device newBufferWithLength:size options:MTLResourceStorageModeShared];
-            if (!staging) throw reject("compiled_initial_attachment_allocation_failed");
-            auto* linear = static_cast<uint8_t*>(staging.contents);
-            const auto pixel = surface.pixel_bytes();
-            for (Word y = 0; y < surface.height; ++y)
-                for (Word x = 0; x < surface.width; ++x)
-                    std::memcpy(linear + size_t(y) * pitch + size_t(x) * pixel,
-                                backing.bytes.data() + guest_surface_offset(surface, x, y), pixel);
-            [blit copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:pitch
+            auto staging = reuse ? cache.initial_upload :
+                [device newBufferWithLength:size options:MTLResourceStorageModeShared];
+            if (!staging || next_offset > staging.length || size > staging.length - next_offset)
+                throw reject("compiled_initial_attachment_allocation_failed");
+            auto* linear = static_cast<uint8_t*>(staging.contents) + next_offset;
+            if (reuse) {
+                realtime_detail::unpack_attachment(surface, backing.bytes, {linear, size});
+            } else {
+                const auto pixel = surface.pixel_bytes();
+                for (Word y = 0; y < surface.height; ++y)
+                    for (Word x = 0; x < surface.width; ++x)
+                        std::memcpy(linear + size_t(y) * pitch + size_t(x) * pixel,
+                                    backing.bytes.data() + guest_surface_offset(surface, x, y), pixel);
+            }
+            const auto offset = next_offset;
+            if (reuse) next_offset += size;
+            [blit copyFromBuffer:staging sourceOffset:offset sourceBytesPerRow:pitch
                   sourceBytesPerImage:size sourceSize:MTLSizeMake(surface.width, surface.height, 1)
                   toTexture:textures.at(surface.address) destinationSlice:0 destinationLevel:0
                   destinationOrigin:MTLOriginMake(0, 0, 0)];
@@ -1688,7 +1761,15 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         [blit endEncoding];
     }
     FillEncoder encoder;
-    if (plan.fills.dispatches() && encoder.prepare(cache.fills, commands, plan.fills, completion != nullptr))
+    auto* fills = &cache.fills;
+    if (completion && cache.optimized && plan.fills.dispatches()) {
+        if (cache.completion_bytes.use_count() != 1)
+            cache.completion_bytes = std::make_shared<CompletionBytes>();
+        auto& pool = cache.completion_bytes->leased_fills;
+        if (!pool) pool = std::make_unique<FillRenderer>();
+        fills = pool.get();
+    }
+    if (plan.fills.dispatches() && encoder.prepare(*fills, commands, plan.fills, completion != nullptr))
         throw reject("compiled_ordered_fill_failed");
 
     // Only the independent leading compute/blit pass may run ahead. Keep
@@ -1698,6 +1779,17 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         ReplayClock::time_point commit{};
         ~Prefix() { if (buffer) [buffer waitUntilCompleted]; }
     } prefix;
+    // The completion-only realtime path creates a fresh encoder at every
+    // existing boundary. Reuse only the immutable pass settings within this
+    // command buffer, changing the texture after the prior encoder ends.
+    MTLRenderPassDescriptor* realtime_pass = nil;
+    MTLRenderPassColorAttachmentDescriptor* realtime_color = nil;
+    if (completion && cache.optimized) {
+        realtime_pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        realtime_color = realtime_pass.colorAttachments[0];
+        realtime_color.loadAction = MTLLoadActionLoad;
+        realtime_color.storeAction = MTLStoreActionStore;
+    }
     auto group = plan.groups.begin();
     id<MTLRenderCommandEncoder> open_pass = nil;
     Address open_target{};
@@ -1707,6 +1799,8 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         open_target = 0;
     };
     for (size_t i = 0; i <= plan.draws.size(); ++i) {
+        // A replacement clear cannot outlive this fill-to-draw boundary.
+        std::optional<MTLClearColor> clear;
         if (group != plan.groups.end() && group->prior_draws == i) {
             close_pass();
             if (encoder.group(group->first, group->count, completion != nullptr))
@@ -1724,6 +1818,13 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                 // even though the tile-invariant clear makes row ordering free.
                 if (pitch % 256) throw reject("unsupported_ordered_clear_pitch", step.offset);
                 auto source = encoder.destinations().at(step.slot).buffer;
+                // Retain the actual compute output, including guest padding.
+                // Replace only the initialization blit into the next attachment.
+                if (completion && cache.optimized && surface == plan.flip_target &&
+                    source.length == surface.size && tex->second.pixelFormat == MTLPixelFormatRGBA8Unorm) {
+                    clear = immediate_flip_clear(plan, i, surface, step);
+                    if (clear) continue;
+                }
                 [blit copyFromBuffer:source sourceOffset:0 sourceBytesPerRow:pitch
                       sourceBytesPerImage:pitch * surface.height sourceSize:MTLSizeMake(surface.width,surface.height,1)
                       toTexture:tex->second destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
@@ -1744,7 +1845,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         if (i == plan.draws.size()) break;
         const auto& draw = plan.draws[i];
         const auto& ready = prepared[i];
-        const auto& image = binding(artifacts[i].draw.fragment, CompiledBindingKind::sampled_image,
+        const auto& image = binding(artifacts[i].modules().fragment, CompiledBindingKind::sampled_image,
                                     CompiledBindingRole::guest_images, 68, draw.packet.offset);
         std::array<id<MTLTexture>, metal::ordered_image_slots> samples;
         for (size_t slot = 0; slot < image.count; ++slot) {
@@ -1764,7 +1865,23 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         // ordered plan rejects attachment feedback before encoding.
         if (completion && (!open_pass || open_target != draw.target.address)) {
             close_pass();
-            open_pass = begin_compiled_render(commands, target, nil, draw.packet.offset);
+            if (clear) {
+                // A one-use descriptor keeps the cached load action untouched.
+                auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                auto color = pass.colorAttachments[0];
+                color.texture = target;
+                color.loadAction = MTLLoadActionClear;
+                color.clearColor = *clear;
+                color.storeAction = MTLStoreActionStore;
+                open_pass = [commands renderCommandEncoderWithDescriptor:pass];
+                if (!open_pass) throw reject("compiled_metal_render_encoder", draw.packet.offset);
+            } else if (realtime_color) {
+                realtime_color.texture = target;
+                open_pass = [commands renderCommandEncoderWithDescriptor:realtime_pass];
+                if (!open_pass) throw reject("compiled_metal_render_encoder", draw.packet.offset);
+            } else {
+                open_pass = begin_compiled_render(commands, target, nil, draw.packet.offset);
+            }
             open_target = draw.target.address;
         }
         encode_draw(device, commands, draw.packet, ready.graphics, ready.vertex, ready.fragment,
@@ -1773,6 +1890,24 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     }
     close_pass();
     const auto readback = completion ? OrderedReadback(cache, plan, commands) : OrderedReadback{};
+    // The packed image remains available as native RGBA. The independently
+    // leased tiled buffer replaces the host swizzle only for full-width tiles.
+    const auto& flip_target = plan.flip_target;
+    id<MTLBuffer> tiled_flip = nil;
+    if (completion && cache.optimized && flip_target.pixel_bytes() == 4 &&
+        flip_target.width % 128 == 0 && flip_target.size >= 16u * 1024 * 1024 &&
+        readback.offsets.contains(flip_target.address)) {
+        for (const auto& dst : encoder.destinations()) {
+            if (dst.address != flip_target.address) continue;
+            auto& leased = cache.completion_bytes->tiled_flip;
+            if (!leased || leased.length != flip_target.size)
+                leased = [device newBufferWithLength:flip_target.size options:MTLResourceStorageModeShared];
+            if (cache.tiler.encode(device, commands, flip_target, readback.buffer,
+                                   readback.offsets.at(flip_target.address), dst.buffer, leased))
+                tiled_flip = leased;
+            break;
+        }
+    }
     const double encode_end = prefix.buffer ? NSProcessInfo.processInfo.systemUptime : 0;
     const auto wait_start = ReplayClock::now();
     [commands commit];
@@ -1835,6 +1970,17 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             if (!bytes || destination.address != extent.address || destination.buffer.length != extent.size)
                 throw reject("ordered_completion_extent_mismatch");
             const auto writer = plan.final_writers.at(extent.address);
+            if (cache.optimized && writer.writer == SurfaceWriter::clear) {
+                completion->resources.push_back({extent.address, {bytes, extent.size}, writer});
+                continue;
+            }
+            if (tiled_flip && extent.address == flip_target.address) {
+                const auto* guest = static_cast<const uint8_t*>(tiled_flip.contents);
+                if (!guest || extent.size != tiled_flip.length || writer.writer != SurfaceWriter::draw)
+                    throw reject("realtime_swizzle_output_failed");
+                completion->resources.push_back({extent.address, {guest, extent.size}, writer});
+                continue;
+            }
             auto& payload = payloads[i];
             if (payload.size() != extent.size) payload = std::vector<uint8_t>(extent.size);
             if (writer.writer == SurfaceWriter::draw) {
@@ -1852,7 +1998,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             tiled_writes.push_back({surface, readback.pixels(surface), payload, backing->bytes});
             completion->resources.push_back({surface.address, payload, plan.final_writers.at(surface.address)});
         }
-        write_realtime_guest_surfaces(tiled_writes);
+        write_realtime_guest_surfaces(tiled_writes, tiled_flip != nil);
         completion->byte_storage = cache.completion_bytes;
         completion->labels = std::move(labels);
         completion->readback_us = elapsed_us(readback_start);
@@ -1960,7 +2106,7 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
             const auto fragment_spv = artifact_path(root, fragment[@"module"]);
             const auto fragment_json = artifact_path(root, fragment[@"reflection"]);
             const char* paths[]{vertex_spv.c_str(), vertex_json.c_str(), fragment_spv.c_str(), fragment_json.c_str()};
-            auto pair = read_compiled_draw_with_proof(bytes, paths, proof);
+            auto pair = read_compiled_draw_with_proof(digest(bytes), paths, proof);
             if (![digest(pair.vertex.spirv) isEqual:vertex[@"module_sha256"]] ||
                 ![digest(pair.fragment.spirv) isEqual:fragment[@"module_sha256"]])
                 fail("ordered_frame_artifact_identity_mismatch");
@@ -2106,10 +2252,11 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
 
 namespace ps5::gpu {
 struct PersistentOrderedReplay::State {
+    explicit State(bool optimized) : cache(optimized) {}
     ReplayCache cache;
 };
 
-PersistentOrderedReplay::PersistentOrderedReplay() : state(std::make_unique<State>()) {}
+PersistentOrderedReplay::PersistentOrderedReplay(bool optimized) : state(std::make_unique<State>(optimized)) {}
 PersistentOrderedReplay::~PersistentOrderedReplay() = default;
 
 OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& capture,
@@ -2149,27 +2296,38 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
             initial_budget -= surface.size;
             initial.push_back(surface);
         }
-        CompiledDrawBindings bindings(capture);
+        CompiledDrawBindings bindings(capture, state->cache.optimized);
         std::vector<OrderedArtifact> artifacts;
         std::set<Address> used;
         size_t budget = 64u * 1024 * 1024;
         const OrderedFrameReplay plan(capture, input.registration,
             [&](const CommandEvent& packet, size_t index, const FillBatch&, const metal::ReplayWrites& writes) {
                 auto artifact = resolve(packet, index);
+                const auto& compiled = artifact.shared_draw ? *artifact.shared_draw : artifact.draw;
+                if (artifact.shared_draw) {
+                    if (!state->cache.optimized) fail("shared_realtime_draw_disabled");
+                    // Validate the entries we actually render, never substitute
+                    // the current packet's shader addresses for the cached ones.
+                    artifact.draw.vertex.guest_entry = compiled.vertex.guest_entry;
+                    artifact.draw.fragment.guest_entry = compiled.fragment.guest_entry;
+                    if (compiled.first_vertex != artifact.draw.first_vertex ||
+                        compiled.vertex_count != artifact.draw.vertex_count)
+                        throw Error{"compiled_draw_packet_mismatch", packet.offset, 0, 0, "packet"};
+                }
                 bindings.validate(artifact.draw, packet);
                 if (!artifact.library || artifact.library->empty())
                     throw Error{"ordered_pack_translation_unavailable", packet.offset, 0, 0, "packet"};
-                const size_t code_bytes = artifact.draw.vertex.spirv.size() * sizeof(Word) +
-                    artifact.draw.fragment.spirv.size() * sizeof(Word);
+                const size_t code_bytes = compiled.vertex.spirv.size() * sizeof(Word) +
+                    compiled.fragment.spirv.size() * sizeof(Word);
                 if (code_bytes > budget || artifact.library->size() > budget - code_bytes)
                     fail("ordered_frame_artifact_budget");
                 budget -= code_bytes + artifact.library->size();
-                const auto sampled = compiled_samples(artifact.draw.fragment, packet, snapshots, &writes, &linear,
+                const auto sampled = compiled_samples(compiled.fragment, packet, snapshots, &writes, &linear,
                                                        &state->cache, artifact.library);
                 std::optional<StorageProof> proof;
                 if (artifact.storage) {
                     const auto [element, bytes] = *artifact.storage;
-                    const auto& module = artifact.draw.fragment;
+                    const auto& module = compiled.fragment;
                     const auto& ssbo = binding(module, CompiledBindingKind::storage_buffer,
                                                CompiledBindingRole::guest_buffers, 65, packet.offset);
                     if (element >= ssbo.count || ssbo.guest_descriptor.size() != ssbo.count * 4ull ||
@@ -2180,11 +2338,11 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
                     proof = StorageProof{static_cast<Word>(packet.offset), element, bytes, nil, nil};
                 }
                 artifacts.push_back({std::move(artifact.draw), {}, sampled.sampler, proof,
-                                     sampled.linear, std::move(artifact.library)});
+                                     sampled.linear, std::move(artifact.library), std::move(artifact.shared_draw)});
                 for (const auto address : sampled.linear)
                     if (address) used.insert(address);
                 return sampled.images;
-            }, 0, initial);
+            }, 0, initial, state->cache.optimized ? input.admitted : nullptr);
         for (const auto& surface : initial) {
             const auto actual = plan.textures.find(surface.address);
             const auto writer = plan.final_writers.find(surface.address);
@@ -2227,6 +2385,8 @@ std::vector<OrderedReplayArtifact> import_realtime_shader_artifacts(
         const auto pack = json_file(pack_path);
         const auto manifest_hash = digest(manifest_bytes);
         const auto capture_hash = digest(bytes);
+        // The input bytes are immutable for the whole import. Use the very
+        // same capture hash already checked against both manifests.
         const auto current = [&](NSDictionary* document) {
             return word(document[@"version"]) == 1 && word(document[@"queue"]) == capture.queue_id &&
                 word(document[@"sequence"]) == capture.sequence &&
@@ -2266,7 +2426,7 @@ std::vector<OrderedReplayArtifact> import_realtime_shader_artifacts(
             const auto vs = artifact_path(root, vertex[@"module"]), vm = artifact_path(root, vertex[@"reflection"]);
             const auto fs = artifact_path(root, fragment[@"module"]), fm = artifact_path(root, fragment[@"reflection"]);
             const char* stage_paths[]{vs.c_str(), vm.c_str(), fs.c_str(), fm.c_str()};
-            auto draw = read_compiled_draw_with_proof(bytes, stage_paths, range_proof);
+            auto draw = read_compiled_draw_with_proof(capture_hash, stage_paths, range_proof);
             validate_compiled_draw(draw, capture, *packet);
             if (![digest(draw.vertex.spirv) isEqual:vertex[@"module_sha256"]] ||
                 ![digest(draw.fragment.spirv) isEqual:fragment[@"module_sha256"]])

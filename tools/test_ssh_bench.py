@@ -209,6 +209,18 @@ class BenchTests(unittest.TestCase):
             self.assertIn("concurrent timing", warning.getvalue())
             self.assertEqual(concurrent["windows"]["warm"], w)
             self.assertEqual(json.loads((self.root / "summary.json").read_text())["peak_other_runners"], 2)
+            for f in frames:
+                f["worker_optimizations"] = True
+            score()
+            args.custom_args = ["--no-worker-optimizations"]
+            with self.assertRaisesRegex(ValueError, "wrong realtime worker mode"):
+                score()
+            for f in frames:
+                f["worker_optimizations"] = False
+            score()
+            for f in frames:
+                del f["worker_optimizations"]
+            del args.custom_args
             self.assertAlmostEqual(w["fps"], 1000 / 30)
             self.assertEqual(w["phases"]["unicorn"]["p95_ms"], 0.6)
             self.assertEqual(w["phases"]["gpu"]["p95_ms"], 0.3)

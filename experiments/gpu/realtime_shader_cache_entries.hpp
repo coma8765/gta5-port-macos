@@ -17,13 +17,20 @@ class RealtimeShaderCacheEntries {
     };
     std::unordered_map<std::string, Entry> entries;
     uint64_t clock = 0;
+    const size_t capacity_;
 
 public:
     static constexpr size_t limit = 1024;
+    enum class Capacity { standard, extended };
+
+    explicit RealtimeShaderCacheEntries(Capacity capacity = Capacity::standard)
+        : capacity_(capacity == Capacity::extended ? 4096 : limit) {}
+
+    size_t capacity() const { return capacity_; }
     size_t size() const { return entries.size(); }
 
     bool seed(const std::string& key, OrderedReplayArtifact&& artifact) {
-        return size() < limit && entries.try_emplace(key, Entry{std::move(artifact), 0}).second;
+        return size() < capacity() && entries.try_emplace(key, Entry{std::move(artifact), 0}).second;
     }
 
     const OrderedReplayArtifact* lookup(const std::string& key) {
@@ -35,7 +42,7 @@ public:
 
     void remember(std::string key, const OrderedReplayArtifact& artifact) {
         if (lookup(key)) return;
-        if (size() == limit) {
+        if (size() == capacity()) {
             // Scan only on cold admission. A hit needs no extra allocation.
             auto oldest = entries.end();
             for (auto it = entries.begin(); it != entries.end(); ++it) {

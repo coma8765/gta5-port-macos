@@ -23,6 +23,9 @@ struct OrderedReplayArtifact {
     // The resolver obtains these immutable bytes from a validated shader pack.
     std::shared_ptr<const std::vector<uint8_t>> library;
     std::optional<OrderedStorageRange> storage;
+    // For shared replay only, draw holds the live packet identity and
+    // shared_draw owns both immutable modules from the validated import.
+    std::shared_ptr<const CompiledDraw> shared_draw{};
 };
 
 // Import verified shader artifacts before live replay begins. The resolver
@@ -48,6 +51,7 @@ struct OrderedReplayInput {
     std::span<const OrderedReplayBacking> sampled_backings;
     std::span<const OrderedReplayAttachment> initial_attachments;
     bool async_gpu{};
+    const metal::AdmittedFrame* admitted{};
 };
 
 struct OrderedReplayResource {
@@ -86,7 +90,7 @@ class PersistentOrderedReplay {
 
 public:
     using ResolveDraw = std::function<OrderedReplayArtifact(const CommandEvent&, size_t)>;
-    PersistentOrderedReplay();
+    explicit PersistentOrderedReplay(bool optimized = false);
     ~PersistentOrderedReplay();
     OrderedReplayCompletion run(const SubmissionCapture&, const OrderedReplayInput&, const ResolveDraw&);
 };
