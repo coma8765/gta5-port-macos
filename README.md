@@ -180,6 +180,10 @@ By default, real-time Metal can start the leading fills and blits while the
 host prepares draws for the same frame. Use `--sync-gpu` after the shader
 library arguments for single-buffer execution. Both paths wait for successful
 GPU completion before publishing guest writes, release labels or a flip.
+Use `--cross-frame` to let the guest start the next CPU slice while Metal
+finishes the previous frame. It allows one pending frame and waits on
+dependent guest accesses, input decisions, or the next submission.
+It cannot be combined with `--sync-gpu`.
 See the [SSH comparison instructions](docs/ssh-bench.md).
 
 ```sh

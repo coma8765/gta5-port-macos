@@ -61,19 +61,20 @@ struct RealtimeFrameTiming {
     uint64_t display_ticket, render_wait_ticket;
     uint64_t prefix_encode_us{}, gpu_overlap_us{};
     bool split{};
+    uint64_t join_ns{};
 };
-using RealtimeFrameObserver = std::function<void(const RealtimeFrameTiming&, std::span<const uint8_t>)>;
+using RealtimeFrameObserver = std::function<void(const RealtimeFrameTiming&, std::span<const uint8_t>, const Result&)>;
 
-// Called only by the paused guest's execution thread. One submission and one
-// completion can occupy the channel, and each flip retires before guest resume.
+// The guest thread enqueues at most one owned submission. In cross-frame
+// mode the next guest slice runs behind a write fence until retirement.
 class RealtimeProgression {
     struct State;
-    std::unique_ptr<State> state;
+    std::shared_ptr<State> state;
 
 public:
     explicit RealtimeProgression(RealtimeRender, RealtimeFrameObserver = {});
     ~RealtimeProgression();
-    SubmissionDisposition submit(const Result&, cpu::Engine&, std::stop_token);
+    SubmissionDisposition submit(const Result&, cpu::Engine&, std::stop_token, bool defer = false);
 };
 
 }

@@ -212,7 +212,11 @@ def unique_pngs(run, width=3840, height=2160):
 
 def window(frames, first, last, deadline):
     measured = frames[first-1:last]
-    ms = [(f["guest_ret_ns"] - prev["guest_ret_ns"]) / 1e6
+
+    def completed(f):
+        return max(f["guest_ret_ns"], f["retire_ns"])
+
+    ms = [(completed(f) - completed(prev)) / 1e6
           for f, prev in zip(measured, frames[first-2:last-1])]
 
     def stats(values):
@@ -221,6 +225,11 @@ def window(frames, first, last, deadline):
 
     phases = {k[:-3]: stats([f[k] / 1000 for f in measured])
               for k in measured[0] if k.endswith("_us")}
+    # Commit-to-completion is an in-flight interval and can include queue idle time.
+    if all("join_ns" in f for f in measured):
+        overlap = [max(0, min(f["join_ns"], f["gpu_complete_ns"])
+                       - max(f["guest_ret_ns"], f["gpu_commit_ns"])) / 1e6 for f in measured]
+        phases["cross_frame_in_flight"] = stats(overlap)
     return dict(first=first, last=last, frames=len(ms), fps=1000 / statistics.mean(ms),
                 within_ms=deadline, within_count=sum(t <= deadline for t in ms),
                 phases=phases, **stats(ms))
@@ -270,22 +279,36 @@ def score(run, mode, args):
             require(type(split) is bool and 0 <= overlap <= prefix <= f["encode_us"]
                     and (split or prefix == 0) and not (synchronous and split),
                     "inconsistent asynchronous GPU timing")
-    previous, ticket = 0, 0
+    cross = "--cross-frame" in getattr(args, "custom_args", ())
+    previous, retired, ticket, deferred = 0, 0, 0, 0
     for seq, f in enumerate(frames, 1):
+        early = f.get("cross_frame", False)
+        require(type(early) is bool and retired <= f["submit_ns"], "unordered GPU retirement")
+        if cross or "join_ns" in f:
+            require(f["submit_ns"] <= f.get("join_ns", -1) <= f["retire_ns"], "invalid GPU join")
+        if early:
+            require(cross and seq < args.frames and f["submit_ns"] <= f["guest_ret_ns"]
+                    < f["join_ns"] <= f["retire_ns"], "unexpected deferred frame")
+            deferred += 1
+        else:
+            require(f["retire_ns"] <= f["guest_ret_ns"], "unverified synchronous frame")
+        retired = f["retire_ns"]
         require(f["sequence"] == seq and f["queue"] == frames[0]["queue"] > 0
                 and f["ticket"] > ticket and f["slot"] in (0, 1) and f["gpu_us"] > 0
                 and f["origin"] == "live" and f["backend"] == "metal"
                 and f["status"] == "gpu_completed" and f["output_reused"] is False
                 and f["clock"] == "monotonic" and previous <= f["resume_ns"] <= f["submit_ns"]
-                <= f["gpu_commit_ns"] < f["gpu_complete_ns"] <= f["retire_ns"] <= f["guest_ret_ns"],
+                <= f["gpu_commit_ns"] < f["gpu_complete_ns"] <= f["retire_ns"],
                 f"unverified frame {seq}")
         previous, ticket = f["guest_ret_ns"], f["ticket"]
+    require(not cross or args.frames == 1 or deferred, "no cross-frame progress")
     samples = {seq: digest(run / "samples" / f"{seq}.rgba") for seq in CHECKPOINTS if seq <= args.frames}
     check_samples(samples)
     windows = {"warm": window(frames, args.warmup + 1, len(frames), args.within_ms)}
     if len(frames) >= 965:
         windows["post_menu"] = window(frames, 965, len(frames), args.within_ms)
-    result = dict(mode=mode, windows=windows, samples=samples, helpers=helpers, batches=batches, blocks=blocks,
+    result = dict(mode=mode, cross_frame_count=deferred, windows=windows, samples=samples,
+                  helpers=helpers, batches=batches, blocks=blocks,
                   nonblack=sum(f["nonblack_pixels"] > 0 for f in frames))
     if has_split_metrics:
         result["gpu_split_frames"] = sum(f["gpu_split"] for f in frames)
@@ -391,6 +414,10 @@ def execute(root, folder, args, lock):
                     stats = w["phases"][phase]
                     label = "CPU" if phase == "unicorn" else "GPU"
                     print(f"{name} {key} {label} mean {stats['mean_ms']:.3f} ms, p95 {stats['p95_ms']:.3f} ms")
+            if result["cross_frame_count"]:
+                metrics = w["phases"]["cross_frame_in_flight"]
+                print(f"{name} {key} cross-frame in-flight mean {metrics['mean_ms']:.3f} ms, "
+                      f"p95 {metrics['p95_ms']:.3f} ms")
             print(f"{name} {key} {w['fps']:.2f} FPS, mean {w['mean_ms']:.2f} ms, "
                   f"p95 {w['p95_ms']:.2f} ms, {w['within_count']}/{w['frames']} "
                   f"within {args.within_ms:g} ms", flush=True)

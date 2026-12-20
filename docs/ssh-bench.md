@@ -101,7 +101,7 @@ python3 tools/ssh_bench.py user@mac --backend native --custom-args="--sync-gpu"
 On eligible frames, the default submits the initial compute and blit work
 before CPU draw preparation. A second command buffer on the same Metal queue
 contains the remaining work and readback. Frames without an initial fill group
-follow the original path. The guest resumes only after both buffers succeed.
+follow the original path. By default the guest waits for both buffers.
 
 In each RT_FRAME record, `gpu_split` indicates an early submission.
 `prefix_encode_us` measures the time between commits and `gpu_overlap_us`
@@ -109,6 +109,38 @@ estimates the portion spent executing the first buffer during host encoding.
 These intervals overlap `encode_us`. GPU time counts the union of both GPU
 execution intervals and `wait_us` starts at the final commit. Compare total
 frame times to account for the cost of splitting command buffers.
+
+### Cross-frame execution
+
+Compare the default and cross-frame runs with the same build and frame count.
+
+```sh
+python3 tools/ssh_bench.py user@mac --backend native --frames 1803
+python3 tools/ssh_bench.py user@mac --backend native --frames 1803 --custom-args="--cross-frame"
+```
+
+The Metal worker owns an immutable submission snapshot. One submission may
+remain outstanding while the guest runs. Reads and writes to
+pending data outputs and release labels wait for completion, including
+host copies. Permission changes, new submissions and shutdown also
+drain outstanding work. The guest thread validates the completion and writes
+the outputs before publishing labels. The menu decision, interactive stepping
+after the menu and the final frame still wait for retirement.
+
+`cross_frame_count` counts guest returns before the guest thread started
+waiting for the previous submission (`join_ns`). A return can precede the
+first Metal commit. To measure the time the GPU was in flight during the
+next guest slice, the scorer reports `cross_frame_in_flight`. It intersects
+`[guest_ret_ns, join_ns]` with `[gpu_commit_ns, gpu_complete_ns]`. This
+wall time can include idle gaps. `unicorn_us` includes waits triggered
+inside emulated memory accesses.
+
+In one M1 Pro comparison using the same unprofiled Release binary for both
+runs, frames 31–1803 averaged 18.30 FPS by default and 17.88 FPS with
+`--cross-frame`. The median time from an early return to the next wait
+was 31 microseconds. No measured guest slice overlapped a Metal command
+buffer from the prior frame. The opening reads a release label almost
+immediately, so this option stays off by default.
 
 For runs beyond frame 963 the tool supplies `--benchmark-advance`. After
 the verified menu press, subsequent changes advance with neutral input
@@ -171,7 +203,8 @@ how much work the helper performed. Metal and the main process remain native.
 
 The scorer requires consecutive fresh GPU completions, monotonic checked guest
 returns, an unchanged image, the expected stop and matching checkpoint hashes.
-The deadline uses the gap between consecutive checked returns including pauses.
+The deadline uses consecutive completion times including pauses. Each frame
+completes at the later of its checked guest return and its retirement.
 FPS is the number of measured intervals divided by their elapsed wall time.
 The post-menu window starts at 965 when available. GPU execution overlaps
 host wait. Do not add their timings. This is an offscreen 4K opening and loading

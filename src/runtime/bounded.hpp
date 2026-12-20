@@ -21,9 +21,9 @@ namespace ps5::runtime {
 struct Result;
 struct SubmissionRanges;
 // A trusted queue backend runs while the sole guest thread is paused.
-// Returning resume requires completed rendering and guest-visible writes,
-// including release labels. A readback-only consumer can stop at the capture.
-enum class SubmissionDisposition { stop, resume };
+// Resume means published. Pending requires an owned snapshot and a CPU
+// write fence covering every resource and label before the guest can run.
+enum class SubmissionDisposition { stop, resume, pending };
 using ContinueSubmission = std::function<SubmissionDisposition(
     const Result&, cpu::Engine&, std::stop_token)>;
 

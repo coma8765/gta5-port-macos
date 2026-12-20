@@ -29,6 +29,7 @@ public:
 };
 struct RealtimeFrameTiming;
 class RealtimeGameplay {
+    static constexpr gpu::Word menu_sequence = 963;
     std::filesystem::path directory;
     std::filesystem::path cross_frame;
     CrossPulse cross_pulse{};
@@ -43,6 +44,9 @@ public:
     bool finish{};
     size_t nonblack_pixels{};
     explicit RealtimeGameplay(std::filesystem::path, bool compact_readbacks, bool advance, bool record);
+    bool can_defer(gpu::Word sequence) const {
+        return menu_seen ? benchmark_advance && !benchmark_record : sequence < menu_sequence;
+    }
     void retired(const Result&, cpu::Engine&, std::stop_token, const RealtimeFrameTiming&,
                  std::span<const uint8_t>);
     void failed(const Result&, std::string_view);

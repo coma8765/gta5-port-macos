@@ -194,6 +194,31 @@ class BenchTests(unittest.TestCase):
             self.assertAlmostEqual(w["fps"], 1000 / 30)
             self.assertEqual(w["phases"]["unicorn"]["p95_ms"], 0.6)
             self.assertEqual(w["phases"]["gpu"]["p95_ms"], 0.3)
+            for f in frames:
+                f["join_ns"] = f["submit_ns"]
+            original = frames[0].copy()
+            frames[0].update(guest_ret_ns=999000, join_ns=999200, cross_frame=True)
+            with self.assertRaisesRegex(ValueError, "deferred"):
+                score()
+            args.custom_args = ["--cross-frame"]
+            join = frames[0].pop("join_ns")
+            with self.assertRaisesRegex(ValueError, "invalid GPU join"):
+                score()
+            frames[0]["join_ns"] = join
+            async_result = score()
+            self.assertEqual(async_result["cross_frame_count"], 1)
+            self.assertAlmostEqual(async_result["windows"]["warm"]["mean_ms"], 30.00005)
+            self.assertAlmostEqual(bench.window(frames, 2, 3, 20)["phases"]["cross_frame_in_flight"]["mean_ms"], 0)
+            frames[1].update(cross_frame=True, guest_ret_ns=20998900, join_ns=20999200)
+            self.assertAlmostEqual(score()["windows"]["warm"]["phases"]["cross_frame_in_flight"]["mean_ms"], .00015)
+            frames[1].update(cross_frame=False, guest_ret_ns=21000000, join_ns=frames[1]["submit_ns"])
+            frames[0]["retire_ns"] = frames[1]["submit_ns"] + 1
+            with self.assertRaisesRegex(ValueError, "unordered"):
+                score()
+            frames[0] = original
+            with self.assertRaisesRegex(ValueError, "no cross-frame"):
+                score()
+            args.custom_args = []
             marker = ("arm64_batches=1 arm64_hits=42 arm64_misses=1 arm64_blocks=43 "
                       "arm64_bytes=2048 arm64_instructions=3000")
             both = marker + "\nnative_block_iterations=0 native_string_bytes=0 plain_instruction_hits=123"

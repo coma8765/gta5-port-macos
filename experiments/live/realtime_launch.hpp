@@ -15,6 +15,7 @@ struct RealtimeOptions {
     bool pad_stdin{};
     bool compact_readbacks{};
     bool async_gpu{true};
+    bool cross_frame{};
     bool benchmark_advance{}, benchmark_record{};
 };
 
