@@ -26,6 +26,9 @@ public:
         CC_SHA256_CTX hash;
         CC_SHA256_Init(&hash);
         constexpr char version[] = "plan-v3/f11af159d180c7f906b43c4fa3fd660f493ee18f/"
+#ifdef PS5_FEX_CHECKED_IR
+            "checked-mov-v1/"
+#endif
             "arm64/avx-split/64bit/4096/rx/checked-memory/linked8/" __clang_version__;
         CC_SHA256_Update(&hash, version, sizeof(version));
         char model[256]{};

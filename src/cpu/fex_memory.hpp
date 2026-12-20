@@ -44,6 +44,13 @@ class FexMemory final {
         return fill(address, size, required, forbidden);
     }
 public:
+    // Read-only for the lifetime of one ExecuteThread call. No guest
+    // address or guest code can choose the table's backing address.
+    uintptr_t checked_table() const {
+        static_assert(page == 4096 && sizeof(Translation) == 16 &&
+                      offsetof(Translation, host) == 8 && sizeof(tlb) == 4096);
+        return reinterpret_cast<uintptr_t>(tlb.data());
+    }
     template<class Visitor> void executable_regions(Visitor visit) const {
         for (const auto& [end, region] : regions)
             if ((region.permissions.front() & 3) == 1)

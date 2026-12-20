@@ -37,6 +37,17 @@ struct ConfigLifetime {
 };
 
 struct Hooks final : HLE::SyscallHandler {
+#ifdef PS5_FEX_CHECKED_IR
+#ifndef FEXCORE_CHECKED_MOVE_V1
+#error PS5_FEX_CHECKED_IR requires the FEX build with experiments/fex/runtime.patch
+#endif
+    // Compile-time only. A private RIP always names one immutable recipe.
+    std::unordered_map<uint64_t, HLE::CheckedMove> moves;
+    const HLE::CheckedMove* QueryCheckedMove(uint64_t pc) override {
+        auto it = moves.find(pc);
+        return it == moves.end() ? nullptr : &it->second;
+    }
+#endif
     uint64_t base{}, length{};
     Hooks() { OSABI = HLE::SyscallOSABI::OS_GENERIC; }
     uint64_t HandleSyscall(Core::CpuStateFrame*, HLE::SyscallArguments*) override {
@@ -62,6 +73,13 @@ struct Fragment {
     bool entered{}, precompiled{}, conditional{}, call{}, ret{};
     FexFloat fp{};
     uint16_t zero_high{};
+#ifdef PS5_FEX_CHECKED_IR
+    struct Tail {
+        HLE::CheckedMove move{};
+        uint16_t prefix_writes{};
+        unsigned length{};
+    } ir;
+#endif
     // Optional private chain of eight copies with a precise exit per copy.
     std::vector<uint8_t> loop;
     bool loop_entered{};
@@ -304,6 +322,26 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
             }
             if (b.nmem == b.accesses.size()) break;
             const unsigned dependencies = ((1u << m.base) | (1u << m.index)) & b.regs.write;
+#ifdef PS5_FEX_CHECKED_IR
+            // Close a straight-line region with a dependent MOV. Only
+            // checked IR may dereference this operand. Never copy its bytes.
+            if (dependencies && !m.vex && (m.opcode == 0x89 || m.opcode == 0x8b) &&
+                !m.relative && !((m.inputs | (1u << m.reg)) & reserved) &&
+                (m.width == 4 || m.width == 8) && b.emitted + 2 <= 128) {
+                b.ir.move = {0, m.displacement, m.base, m.index, m.shift,
+                             uint8_t(m.reg), uint8_t(m.width), m.store};
+                b.ir.prefix_writes = b.regs.write;
+                b.ir.length = m.length;
+                b.regs.read |= m.inputs & ~b.regs.write;
+                if (!m.store) b.regs.write |= 1u << m.reg;
+                b.bytes[b.emitted++] = 0x0f; // private UD2, never a raw access
+                b.bytes[b.emitted] = 0x0b;
+                b.size += m.length;
+                ++b.count;
+                std::memcpy(b.source, src, b.size);
+                return true;
+            }
+#endif
             if (dependencies) {
                 if (!b.nmem) break;
                 const auto& prior = b.accesses[b.nmem - 1];
@@ -423,6 +461,9 @@ struct FexExecutor::Impl {
     };
     std::vector<std::unique_ptr<Pair>> pairs;
     uint64_t fused{}, side_exits{}, memory_links{}, fallthrough_links{};
+#ifdef PS5_FEX_CHECKED_IR
+    uint64_t ir_hits{}, ir_misses{};
+#endif
     struct Slot {
         uint64_t pc{};
         Fragment* block{};
@@ -563,6 +604,15 @@ struct FexExecutor::Impl {
             b.bytes = code.allocate(b.emitted + 1);
             std::memcpy(b.bytes, emitted, b.emitted + 1);
             block = pool.emplace_back(std::make_unique<Fragment>(std::move(b))).get();
+#ifdef PS5_FEX_CHECKED_IR
+            if (block->ir.length) {
+                auto recipe = block->ir.move;
+                recipe.Table = memory.checked_table();
+                const auto marker = reinterpret_cast<uint64_t>(block->bytes + block->emitted - 1);
+                if (!hooks.moves.emplace(marker, recipe).second)
+                    throw std::logic_error("fex_ir_marker_alias");
+            }
+#endif
             ++used;
             intern.emplace(key(*block), block);
         }
@@ -584,6 +634,9 @@ struct FexExecutor::Impl {
         if (!next.block || &slot == &next || pairs.size() == 4096) return;
         const auto& head = *slot.block;
         const auto& tail = *next.block;
+#ifdef PS5_FEX_CHECKED_IR
+        if (head.ir.length || tail.ir.length) return;
+#endif
         // A tail can use ordinary checked pointers, but cannot capture a
         // speculative MOV or depend on a register whose value isn't known.
         if (head.fp.length || head.call || head.ret || !head.loop.empty() ||
@@ -717,6 +770,9 @@ struct FexExecutor::Impl {
             loads, stores, refused, branches, links, services, fp_insns, fallback_calls, fallback_ns, fex_ns, block_exits, chained, fused, side_exits,
             memory_links, fallthrough_links);
         std::fprintf(stderr, "FEX_CODE pages=%zu\n", code.pages());
+#ifdef PS5_FEX_CHECKED_IR
+        std::fprintf(stderr, "FEX_IR hits=%llu misses=%llu\n", ir_hits, ir_misses);
+#endif
         report("total");
         std::fprintf(stderr, "FEX_STATS {\"native_instructions\":%llu,\"fallback_instructions\":%llu,"
             "\"fallback_calls\":%llu,\"fallback_ns\":%llu,\"dispatches\":%llu,\"native_calls\":%llu,"
@@ -894,6 +950,9 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             return decline(checkpoint ? Decline::checkpoint :
                            b.count > r.remaining ? Decline::budget : Decline::poll);
         }
+#ifdef PS5_FEX_CHECKED_IR
+        if (b.ir.length && r.gpu_pending) return decline(Decline::memory_gpu);
+#endif
         FexRegs need;
         need.read = b.regs.read & ~live.read;
         need.vread = b.regs.vread & ~live.vread;
@@ -1062,6 +1121,35 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             const bool head_exit = b.conditional && offset && offset < x.hooks.length &&
                                    (chain ? offset % b.emitted == 0 : offset == b.emitted);
             const bool tail_exit = pair && pair->tail->conditional && offset + 1 == x.hooks.length;
+#ifdef PS5_FEX_CHECKED_IR
+            if (b.ir.length && frame.SynchronousFaultData.TrapNo == 14 && offset + 2 == x.hooks.length) {
+                // All prefix side effects are committed. Retry exactly the
+                // consumer through ordinary checked translation or fallback.
+                ++x.ir_misses;
+                ++x.calls;
+                if (b.entered) ++x.hits;
+                else { b.entered = true; x.cold_ns += ns; }
+                for (unsigned i = 0; i < b.nmem; ++i) {
+                    const auto& op = b.accesses[i].op;
+                    if (!op.lea) ++(op.store ? x.stores : x.loads);
+                }
+                auto prefix = b.regs;
+                prefix.write = b.ir.prefix_writes;
+                commit(prefix);
+                r.remaining -= b.count - 1;
+                x.native += b.count - 1;
+                if (b.precompiled) x.precompiled_insns += b.count - 1;
+                r.pc += b.size - b.ir.length;
+                ++x.block_exits;
+                ++slot->visits;
+                slot = nullptr;
+                continue;
+            }
+            if (b.ir.length && full) {
+                ++x.ir_hits;
+                ++(b.ir.move.Store ? x.stores : x.loads);
+            }
+#endif
             if (frame.SynchronousFaultData.TrapNo != 3 || !(full || head_exit || tail_exit))
                 throw std::runtime_error("fex_unexpected_exit");
             taken = pair ? pair->taken != head_exit : b.terminal && full;
