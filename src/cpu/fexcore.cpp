@@ -15,6 +15,7 @@
 #include <cstring>
 #include <unordered_map>
 #include <string_view>
+#include <string>
 
 namespace ps5::cpu {
 namespace {
@@ -340,6 +341,7 @@ struct FexExecutor::Impl {
         unsigned visits{};
         Slot* edges[2]{};
         bool known{};
+        Decline decline{Decline::unsupported};
     };
     std::array<Slot, 131072> slots{};
     uint64_t chained{}, jumps{}, loads{}, stores{}, refused{}, branches{}, links{}, services{}, fp_insns{},
@@ -349,19 +351,61 @@ struct FexExecutor::Impl {
     bool aot{}, prepared{};
     FexProfile profile;
     uint64_t compiled{}, precompiled_insns{};
-    Fragment* plan(uint64_t pc) {
+    struct Cost { uint64_t calls{}, instructions{}, ns{}; };
+    std::array<std::array<Cost, size_t(Decline::count)>, size_t(Policy::count)> costs{};
+    Cost* current{};
+
+    void report(const std::string& label) const {
+        static constexpr const char* policies[]{"normal", "repeat_pc", "exit_limit"};
+        static constexpr const char* reasons[]{
+            "unsupported", "unsupported_vex", "unsupported_0f", "unsupported_lock", "code_fetch",
+            "mutable_code", "changed_code", "cache_full", "single_step", "checkpoint", "budget", "poll",
+            "memory_read", "memory_write", "memory_gpu", "memory_alignment", "fp_mode", "fp_input"};
+        static_assert(std::size(policies) == size_t(Policy::count));
+        static_assert(std::size(reasons) == size_t(Decline::count));
+        std::string row;
+        for (size_t i = 0; i < costs.size(); ++i) {
+            for (size_t j = 0; j < costs[i].size(); ++j) {
+                const auto& c = costs[i][j];
+                if (!c.calls) continue;
+                if (!row.empty()) row += ',';
+                row += '"';
+                row += policies[i];
+                row += '.';
+                row += reasons[j];
+                row += "\":[";
+                row += std::to_string(c.calls) + "," + std::to_string(c.instructions) +
+                       "," + std::to_string(c.ns) + "]";
+            }
+        }
+        std::fprintf(stderr, "FEX_FALLBACK %s {%s}\n", label.c_str(), row.c_str());
+    }
+
+    Fragment* plan(uint64_t pc, Decline& decline) {
         Fragment* block{};
         Fragment b{};
         const unsigned span = std::min<uint64_t>(64, 4096 - (pc & 4095));
         auto* src = memory.lookup(pc, span, 1);
-        if (!src || !memory.immutable(pc, span)) return nullptr;
-        if (!translate(b, src, span, aot)) return nullptr;
+        if (!src || !memory.immutable(pc, span)) {
+            decline = src ? Decline::mutable_code : Decline::code_fetch;
+            return nullptr;
+        }
+        if (!translate(b, src, span, aot)) {
+            // Classify the leading encoding only, without extra guest fetches.
+            switch (*src) {
+            case 0xc4: case 0xc5: decline = Decline::unsupported_vex; break;
+            case 0x0f: decline = Decline::unsupported_0f; break;
+            case 0xf0: decline = Decline::unsupported_lock; break;
+            default: decline = Decline::unsupported; break;
+            }
+            return nullptr;
+        }
         auto key = [](const Fragment& f) {
             return std::string_view(reinterpret_cast<const char*>(f.source), f.size);
         };
         if (auto it = intern.find(key(b)); it != intern.end()) block = it->second;
         else {
-            if (used >= 65536) return nullptr;
+            if (used >= 65536) { decline = Decline::cache_full; return nullptr; }
             block = pool.emplace_back(std::make_unique<Fragment>(b)).get();
             ++used;
             intern.emplace(key(*block), block);
@@ -371,7 +415,8 @@ struct FexExecutor::Impl {
     Slot& lookup(uint64_t pc) {
         auto& slot = slots[(pc ^ (pc >> 16)) % slots.size()];
         if (!slot.known || slot.pc != pc) {
-            slot = {pc, plan(pc)};
+            slot = {pc};
+            slot.block = plan(pc, slot.decline);
             slot.known = true;
         }
         return slot;
@@ -383,7 +428,8 @@ struct FexExecutor::Impl {
         fenv_t saved;
         fegetenv(&saved);
         auto seed = [&](uint64_t pc) {
-            auto* block = plan(pc);
+            Decline ignored{};
+            auto* block = plan(pc, ignored);
             if (!block || block->fp.length) return;
             lookup(pc);
             if (block->precompiled) return;
@@ -452,6 +498,7 @@ struct FexExecutor::Impl {
         std::fprintf(stderr, "FEX_REGIONS loads=%llu stores=%llu refused=%llu branches=%llu links=%llu "
             "services=%llu fp=%llu fallback_calls=%llu fallback_ns=%llu fex_ns=%llu blocks=%llu chained=%llu\n",
             loads, stores, refused, branches, links, services, fp_insns, fallback_calls, fallback_ns, fex_ns, block_exits, chained);
+        report("total");
         std::fprintf(stderr, "FEX_STATS {\"native_instructions\":%llu,\"fallback_instructions\":%llu,"
             "\"fallback_calls\":%llu,\"fallback_ns\":%llu,\"dispatches\":%llu,\"native_calls\":%llu,"
             "\"native_ns\":%llu,\"cold_ns\":%llu,\"fragments\":%llu,\"hits\":%llu,\"budget_exits\":%llu,"
@@ -471,6 +518,7 @@ void FexExecutor::invalidate() {
 
 void FexExecutor::frame(uint64_t sequence) {
     auto& x = *impl;
+    x.report(std::to_string(sequence));
     std::fprintf(stderr, "FEX_FRAME %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
         sequence, x.total, x.native, x.calls, x.native_ns, x.fallback, x.elapsed - x.native_ns,
         x.dispatches, x.budgets, x.callbacks, x.used, x.hits, x.cold_ns, x.rejected, x.short_span,
@@ -505,7 +553,20 @@ bool FexExecutor::entry(uint64_t pc) {
     return code && (*code == 0xcc || x.lookup(pc).block);
 }
 
-void FexExecutor::fallback_time(uint64_t ns) {
+void FexExecutor::select_fallback(Decline why, Policy policy) {
+    impl->current = &impl->costs[size_t(policy)][size_t(why)];
+}
+
+void FexExecutor::charge_invalid() {
+    // An invalid instruction can bypass UC_HOOK_CODE and be charged after resume.
+    ++impl->current->instructions;
+}
+
+void FexExecutor::record_fallback(uint64_t instructions, uint64_t ns) {
+    auto& c = *impl->current;
+    ++c.calls;
+    c.instructions += instructions;
+    c.ns += ns;
     impl->fallback_ns += ns;
     ++impl->fallback_calls;
 }
@@ -519,7 +580,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
     bool have_mxcsr = false, changed_fp = false;
     if (uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags) != UC_ERR_OK)
         throw std::runtime_error("fex_flags");
-    if (flags & 0x100) return Boundary::fallback;
+    if (flags & 0x100) { r.decline = Decline::single_step; return Boundary::fallback; }
     const auto start = now();
     fenv_t env;
     fegetenv(&env);
@@ -532,11 +593,15 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
         x.native_ns += now() - start;
         return result;
     };
+    auto decline = [&](Decline why) {
+        r.decline = why;
+        return finish(Boundary::fallback);
+    };
     Impl::Slot* slot{};
     bool have_flags = false;
     for (;;) {
         auto* code = x.memory.lookup(r.pc, 1, 1);
-        if (!code) return finish(Boundary::fallback);
+        if (!code) return decline(Decline::code_fetch);
         if (r.pc && (r.pc == r.stop || r.pc == r.service)) return finish(Boundary::stop);
         if (!r.remaining) return finish(Boundary::budget);
         if (std::atomic_ref(r.cancelled).load(std::memory_order_relaxed))
@@ -554,17 +619,19 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
         auto* block = slot->block;
         if (!block) {
             ++x.rejected;
-            return finish(Boundary::fallback);
+            return decline(slot->decline);
         }
         auto& b = *block;
         if (!x.memory.immutable(r.pc, b.size) || std::memcmp(code, b.source, b.size)) {
             slot->known = false;
-            return finish(Boundary::fallback);
+            return decline(Decline::changed_code);
         }
-        if ((r.stop && r.stop - r.pc < b.size) || (r.service && r.service - r.pc < b.size) ||
-            b.count > (until_poll ? until_poll : 1)) {
+        const bool checkpoint = (r.stop && r.stop - r.pc < b.size) ||
+                                (r.service && r.service - r.pc < b.size);
+        if (checkpoint || b.count > (until_poll ? until_poll : 1)) {
             ++x.short_span;
-            return finish(Boundary::fallback);
+            return decline(checkpoint ? Decline::checkpoint :
+                           b.count > r.remaining ? Decline::budget : Decline::poll);
         }
         FexRegs need;
         need.read = b.regs.read & ~live.read;
@@ -582,7 +649,8 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
                 auto* host = x.memory.lookup(address, a.op.width, a.op.store ? 2 : 4);
                 if (!host || r.gpu_pending || (address & (a.op.width - 1))) {
                     ++x.refused;
-                    return finish(Boundary::fallback);
+                    if (!host) return decline(a.op.store ? Decline::memory_write : Decline::memory_read);
+                    return decline(r.gpu_pending ? Decline::memory_gpu : Decline::memory_alignment);
                 }
                 values[i] = reinterpret_cast<uint64_t>(host);
             }
@@ -594,7 +662,8 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             if (!have_mxcsr && uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr) != UC_ERR_OK)
                 throw std::runtime_error("fex_mxcsr");
             have_mxcsr = true;
-            if (!b.fp.execute(s.xmm.sse.data, mxcsr)) return finish(Boundary::fallback);
+            if (!b.fp.execute(s.xmm.sse.data, mxcsr))
+                return decline((mxcsr & ~63u) != 0x1f80 ? Decline::fp_mode : Decline::fp_input);
             std::memset(s.avx_high[b.fp.dest], 0, 16);
             changed_fp = true;
             ++x.fp_insns;

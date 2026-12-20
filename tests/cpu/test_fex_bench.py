@@ -1,12 +1,18 @@
 """Run with python3 -B tests/cpu/test_fex_bench.py. No guest image needed."""
 
+import csv
 import json
+import tempfile
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import fex_bench as bench
+
+
+REGIONS = Path(sys.argv.pop()) if len(sys.argv) == 2 and Path(sys.argv[1]).is_file() else None
 
 
 def frame(seq):
@@ -31,6 +37,28 @@ class FallbackTests(unittest.TestCase):
                         sample(3, [4, 9, 40], [2, 9, 20]),
                         sample("total", [4, 9, 40], [2, 9, 20])]
 
+    @unittest.skipUnless(REGIONS, "requires the FEX region test executable")
+    def test_region_counters(self):
+        run = subprocess.run([REGIONS], capture_output=True, check=True, text=True)
+        start = None
+        seen = []
+        for line in run.stderr.splitlines():
+            if line.startswith("CPU_BACKEND "):
+                start = [line]
+            elif start is not None:
+                start.append(line)
+                if line.startswith("FEX_STATS "):
+                    backend = start[0].split()[1]
+                    stats = bench.check_backend(start, backend)["fallback_reasons"]
+                    for reason in ("memory_gpu", "memory_alignment", "memory_read", "memory_write",
+                                   "budget", "checkpoint", "poll"):
+                        self.assertGreater(stats["normal." + reason]["instructions"], 0)
+                    self.assertEqual(stats["normal.code_fetch"]["instructions"], 0)
+                    self.assertGreater(stats["normal.code_fetch"]["calls"], 0)
+                    seen.append(backend)
+                    start = None
+        self.assertEqual(seen, ["fexcore", "fexcore-aot"])
+
     def test_shares(self):
         lines = self.legacy + self.samples
         totals = bench.check_backend(lines, "fexcore")["fallback_reasons"]
@@ -40,6 +68,18 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual(stats["fallback_reasons"]["repeat_pc.memory_gpu"],
                          dict(calls=1, instructions=4.5, ns=10, instruction_fraction=.75,
                               time_fraction=.5))
+
+    def test_csv(self):
+        stats = bench.steady(self.legacy + self.samples, 1, 2)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "fallback.csv"
+            bench.write_fallback_csv(path, stats)
+            with path.open() as stream:
+                rows = list(csv.DictReader(stream))
+        self.assertEqual(rows[0]["policy"], "repeat_pc")
+        self.assertEqual(float(rows[0]["fallback_time_pct"]), 90)
+        self.assertEqual(float(rows[0]["engine_time_pct"]), 45)
+        self.assertAlmostEqual(float(rows[0]["guest_instruction_pct"]), 400 / 15)
 
     def test_legacy(self):
         self.assertNotIn("fallback_reasons", bench.check_backend(self.legacy, "fexcore"))

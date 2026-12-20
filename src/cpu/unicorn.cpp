@@ -1120,9 +1120,10 @@ public:
 #endif
 #ifdef PS5_FEXCORE
             if (PrimaryFex && mixed_loop) {
+                const auto before = remaining;
                 auto start = Clock::now();
                 result = resume_execution(retry_pc);
-                executor->fallback_time(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                executor->record_fallback(before - remaining, std::chrono::duration_cast<std::chrono::nanoseconds>(
                     Clock::now() - start).count());
             } else if constexpr (PrimaryFex) {
                 uint64_t pc{};
@@ -1150,12 +1151,16 @@ public:
                 for (unsigned i = 0; i < exits_seen; ++i)
                     if (recent_exits[i] == run.pc) mixed_loop = true;
                 recent_exits[exits_seen++] = run.pc;
-                if (exits_seen == recent_exits.size()) mixed_loop = true;
+                using Policy = FexExecutor::Policy;
+                const auto policy = mixed_loop ? Policy::repeat_pc :
+                    exits_seen == recent_exits.size() ? Policy::exit_limit : Policy::normal;
+                mixed_loop = policy != Policy::normal;
+                executor->select_fallback(run.decline, policy);
                 fallback_start = remaining;
                 reenter = false;
                 auto start = Clock::now();
                 result = resume_execution(run.pc);
-                executor->fallback_time(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                executor->record_fallback(fallback_start - remaining, std::chrono::duration_cast<std::chrono::nanoseconds>(
                     Clock::now() - start).count());
                 if (gpu_failure) std::rethrow_exception(gpu_failure);
                 if (reenter && result == UC_ERR_OK) continue;
@@ -1175,6 +1180,9 @@ public:
             if (instruction_pc != pc) {
                 if (!remaining) { reason = Reason::budget; result = UC_ERR_OK; break; }
                 --remaining;
+#ifdef PS5_FEXCORE
+                if constexpr (PrimaryFex) executor->charge_invalid();
+#endif
                 instruction_pc = pc;
                 mark_started();
             }

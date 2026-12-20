@@ -142,6 +142,9 @@ if(PS5_FEXCORE)
     if(BUILD_TESTING)
         add_test(NAME cpu.fex_profile COMMAND "${Python3_EXECUTABLE}"
             "${PROJECT_SOURCE_DIR}/tests/cpu/fex_profile.py" "$<TARGET_FILE:fex_vectors_test>")
+        add_test(NAME cpu.fex_fallback COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/cpu/test_fex_bench.py" "$<TARGET_FILE:fex_regions_test>")
+        set_tests_properties(cpu.fex_fallback PROPERTIES TIMEOUT 30 ENVIRONMENT "PS5_FEX_AOT_CACHE=")
         set_tests_properties(cpu.fex_profile PROPERTIES TIMEOUT 30)
         foreach(case IN ITEMS fex_memory fex_vectors fex_regions fex_float)
             add_executable(${case}_test tests/cpu/${case}.cpp)

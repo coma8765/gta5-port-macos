@@ -7,6 +7,7 @@ The existing RT_FRAME unicorn_us field measures the entire CPU engine interval.
 """
 
 import argparse
+import csv
 import json
 import math
 import os
@@ -148,6 +149,20 @@ def steady(lines, first, last):
     return result
 
 
+def write_fallback_csv(path, steady):
+    buckets = steady["fallback_reasons"]
+    with path.open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("policy", "reason", "calls_per_frame", "instructions_per_frame",
+                         "ms_per_frame", "fallback_instruction_pct", "fallback_time_pct",
+                         "guest_instruction_pct", "engine_time_pct"))
+        for key, row in sorted(buckets.items(), key=lambda item: -item[1]["ns"]):
+            writer.writerow((*key.split(".", 1), row["calls"], row["instructions"],
+                             row["ns"] / 1e6, 100 * row["instruction_fraction"],
+                             100 * row["time_fraction"], 100 * row["instructions"] / steady["charged"],
+                             100 * row["ns"] / steady["engine_ns"]))
+
+
 def score(args, peers, rss):
     run = args.output
     log = run / "stderr.log"
@@ -201,6 +216,8 @@ def score(args, peers, rss):
         def guest(folder):
             return stable_guest(json.loads((folder / "stdout.log").read_text()))
         require(guest(ref) == guest(run), "guest summary changed")
+    if "fallback_reasons" in report.get("steady", {}):
+        write_fallback_csv(run / "fallback.csv", report["steady"])
     bench.save(run / "gameplay.json", report)
     print(json.dumps(report, indent=2))
 

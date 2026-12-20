@@ -190,6 +190,50 @@ submission interval including services. First frame time starts at the first
 process monitor sample and includes launch qualification. Cold and warm
 refer to the entry plan, not OS file caches.
 
+## Fallback attribution
+
+Each FEX engine emits cumulative `FEX_FALLBACK <sequence> <json>` records
+alongside `FEX_FRAME` and a final `FEX_FALLBACK total <json>` before
+`FEX_STATS`. Each `policy.reason` entry holds three integers in order,
+Unicorn resumes, charged guest instructions and elapsed nanoseconds.
+Absent keys have zero cost. The counters require no additional clock
+reads, per-instruction hooks or guest memory reads.
+
+The reason identifies the FEX exit that initiated the resume. It covers
+all instructions executed during that resume, including compatible code
+following the triggering instruction. It is **not an opcode histogram**.
+The policy records how long the dispatcher allows compatibility execution.
+
+* `normal` allows re-entry at the next eligible full hook.
+* `repeat_pc` keeps the remainder of a quantum in Unicorn after a repeated
+  fallback PC. This takes precedence when both limits apply.
+* `exit_limit` does the same on the sixteenth distinct exit.
+
+Resumes after an invalid instruction in a retained quantum inherit the
+original reason and policy. Instruction counts use budget deltas including
+invalid-instruction charges made after a resume. Time spans the same
+Unicorn resume and hooks as `fallback_ns`. Corrections outside the resume,
+FEX preflight and adapter transfers are outside this timer. A fault can
+consume time with zero guest instructions.
+
+| Reason | First condition that prevented FEX execution |
+|---|---|
+| unsupported_vex, unsupported_0f, unsupported_lock, unsupported | No admitted instruction starting with C4/C5, 0F, F0 or another leading byte, including page-truncated forms |
+| code_fetch, mutable_code, changed_code | Missing executable span, writable code or failed source revalidation |
+| cache_full, single_step | Fragment capacity reached or guest trap flag set |
+| checkpoint, budget, poll | Block crosses a stop, remaining instruction budget or deadline poll |
+| memory_read, memory_write | Full-width access could not obtain an authorized backing pointer |
+| memory_gpu, memory_alignment | Pending GPU retirement or misaligned operand after pointer validation |
+| fp_mode, fp_input | Unsupported MXCSR mode or scalar helper decline |
+
+The benchmark checks cumulative monotonicity and reconciles the three
+integer totals at every frame and shutdown before reporting. In
+`gameplay.json`, `launch_fex_counters.fallback_reasons` contains totals
+and `steady.fallback_reasons` contains per-frame means. Both include
+fractions of fallback instructions and fallback time. The adjacent
+`fallback.csv` ranks steady rows by time and adds percentages of all
+charged instructions and all engine time. Legacy logs omit the breakdown.
+
 ## Primary dispatcher gameplay result
 
 One lag-zero Release development pair on the local Apple M3 Pro, on AC
