@@ -154,6 +154,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             value = cxx.dispatch(nid, engine.memory(), regs);
         else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_memory_nids, nid))
             value = services::scoped_memory(nid, heap, engine.memory(), regs);
+        else if (b.required.module == "libc.prx" && nid == services::scoped_printf_nid)
+            value = services::scoped_printf(engine.memory(), regs);
         else if (b.required.module == "libc.prx" && nid == "1D0H2KNjshE") {
             const auto [base, exponent] = engine.scalar_args(thread);
             engine.set_scalar_result(thread, services::guest_powf(base, exponent));
