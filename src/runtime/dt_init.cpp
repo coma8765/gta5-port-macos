@@ -781,6 +781,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             std::pair{Service::voice_control, services::ngs2_voice_control_binding},
             std::pair{Service::voice_run, services::ngs2_voice_run_binding},
             std::pair{Service::port_info, services::ngs2_voice_get_port_info_binding},
+            std::pair{Service::voice_state_flags, services::ngs2_voice_get_state_flags_binding},
             std::pair{Service::pad_light_bar, services::pad_set_light_bar_binding},
             std::pair{Service::pad_reset_light_bar, services::pad_reset_light_bar_binding},
             std::pair{Service::pad_vibration, services::pad_set_vibration_binding},
@@ -815,6 +816,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             case Service::voice_control: return ngs2.headless_voice_control(memory, args.rdi, args.rsi, direct_memory);
             case Service::voice_run: return ngs2.headless_voice_run(memory, args.rdi, args.rsi, args.rdx);
             case Service::port_info: return ngs2.voice_get_port_info(memory, args.rdi, args.rsi, args.rdx, args.rcx);
+            case Service::voice_state_flags: return ngs2.headless_voice_state_flags(memory, args.rdi, args.rsi);
             case Service::pad_light_bar:
             case Service::pad_reset_light_bar:
             case Service::pad_vibration:

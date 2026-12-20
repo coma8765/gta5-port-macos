@@ -703,6 +703,16 @@ void create_checks() {
     check(!system.headless_voice_control(mem, 0x1000, add, direct));
     check(!headless_run() && system.voice_playing(0x1000) && mem.writes == writes);
 
+    constexpr auto flags = event + 32;
+    put(flags, 0xaa55aa5500000000ull);
+    check(!system.headless_voice_state_flags(mem, 0x1000, flags) && word(flags) == 0xaa55aa5500000003ull);
+    put(event + 8, 16);
+    check(!headless_run() && !system.headless_voice_state_flags(mem, 0x1000, flags) && uint32_t(word(flags)) == 5);
+    put(event + 8, 2);
+    check(!headless_run() && !system.headless_voice_state_flags(mem, 0x1000, flags) && uint32_t(word(flags)) == 9);
+    fails("invalid_ngs2_voice", [&] { system.headless_voice_state_flags(mem, 0x1100, flags); });
+    check(uint32_t(word(flags)) == 9);
+
     Ngs2 fresh;
     check(!fresh.mastering_gain(0));
     check(!fresh.mastering_output(0) && fresh.mastering_channels(1) == 0 && !fresh.voice_playing(0x4000));

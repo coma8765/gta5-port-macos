@@ -78,6 +78,13 @@ inline bool ngs2_voice_run_binding(const loader::Binding& binding, uint64_t trap
 }
 
 inline constexpr auto ngs2_voice_get_port_info_nid = "WCayTgob7-o";
+// shadPS4 547a7f54 ngs2.cpp and AnyPS5 Voice.cpp sceNgs2VoiceGetStateFlags.
+inline constexpr auto ngs2_voice_get_state_flags_nid = "rEh728kXk3w";
+
+inline bool ngs2_voice_get_state_flags_binding(const loader::Binding& binding, uint64_t trap) {
+    return trap && trap != UINT64_MAX &&
+           runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_voice_get_state_flags_nid);
+}
 inline bool ngs2_voice_get_port_info_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX &&
            runtime_function_binding(binding, trap, "libSceNgs2.prx", ngs2_voice_get_port_info_nid);
@@ -537,6 +544,20 @@ public:
 
     bool any_voice_playing() const { return !playing_.empty(); }
 
+    uint32_t headless_voice_state_flags(cpu::GuestMemory& memory, uint64_t handle, uint64_t output) {
+        constexpr uint32_t in_use = 1, playing = 2, paused = 4, stopped = 8;
+        uint32_t flags{};
+        if (handle >= sampler_id && handle - sampler_id < sampler_voices) {
+            (void)checked_sampler(memory, handle);
+            const auto& sample = samples_[handle - sampler_id];
+            if (sample.paused) flags = in_use | paused;
+            if (sample.stopped) flags = in_use | stopped;
+        } else (void)checked_mixer(memory, handle);
+        if (voice_playing(handle)) flags = in_use | playing;
+        write_result(memory, output, std::bit_cast<std::array<uint8_t, 4>>(flags));
+        return 0;
+    }
+
 private:
     uint32_t set_gain(cpu::GuestMemory& memory, uint64_t handle, uint64_t command, float maximum) {
         const auto record = sampler_command<std::array<uint32_t, 4>>(memory, command);
@@ -553,6 +574,7 @@ private:
         bool queued{};
         bool has_block{};
         bool paused{};
+        bool stopped{};
     };
     std::array<Sample, sampler_voices> samples_{};
 
@@ -597,12 +619,15 @@ private:
         case 1: // PLAY
             if (!sample.has_block) throw std::runtime_error("invalid_ngs2_sampler_sequence");
             sample.queued = sample.paused = false;
+            sample.stopped = false;
             playing_.insert(handle);
             break;
         case 2: // STOP
         case 4: // STOP_IMM
         case 8: // KILL
-            if (words[2] != 2) sample.has_block = sample.queued = false;
+            if (words[2] != 2) {
+                sample.has_block = sample.queued = sample.stopped = false;
+            } else if (voice_playing(handle) || sample.paused) sample.stopped = true;
             sample.paused = false;
             playing_.erase(handle);
             break;
