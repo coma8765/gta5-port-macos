@@ -49,6 +49,14 @@ public:
     bool overlaps_physical(uint64_t start, uint64_t size) const {
         return std::ranges::any_of(mappings, [&](auto m) { return overlaps(start, size, m.physical, m.size); });
     }
+    // A submitted command extent must belong to one mapping. Engine
+    // permissions are independent and must be checked at the time of use.
+    bool owns_virtual(uint64_t address, uint64_t size) const {
+        return size && std::ranges::any_of(mappings, [&](const Mapping& m) {
+            return address >= m.address && size <= m.size && address - m.address <= m.size - size;
+        });
+    }
+
     bool overlaps_virtual(uint64_t start, uint64_t size) const {
         return std::ranges::any_of(mappings, [&](auto m) { return overlaps(start, size, m.address, m.size); });
     }
