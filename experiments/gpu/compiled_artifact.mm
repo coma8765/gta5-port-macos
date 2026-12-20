@@ -7,6 +7,7 @@
 #include "realtime_light_mask.hpp"
 #include "realtime_tiled_readback.hpp"
 #include "realtime_upload.hpp"
+#include "realtime_zero.hpp"
 #include "gpu/tiled.hpp"
 #include "gpu/guest_surface_write.hpp"
 #include "gpu/metal/metal_blend.hpp"
@@ -419,6 +420,25 @@ struct ReplayCache {
     id<MTLBuffer> initial_upload;
     explicit ReplayCache(bool optimize = false) : optimized(optimize) {}
     const bool optimized;
+    static bool enabled(const char* name) {
+        const char* value = std::getenv(name);
+        return value && std::string_view(value) == "1";
+    }
+    const bool variants = optimized && enabled("PS5_RT_RENDER_16MS");
+    const bool inline_stages = variants && enabled("PS5_RT_SHADER_SPECIALIZATION");
+    const bool zero_modulation = variants && enabled("PS5_RT_ZERO_MODULATION");
+    const bool composition = variants && enabled("PS5_RT_COMPOSITION_OPT");
+    enum class Shader { original, terminal, inlined, zero };
+    struct Pipeline {
+        id<MTLRenderPipelineState> state;
+        Shader shader;
+    };
+    uint64_t terminal_draws{}, inline_draws{}, zero_draws{};
+    void count(Shader shader) {
+        terminal_draws += shader == Shader::terminal;
+        inline_draws += shader == Shader::inlined;
+        zero_draws += shader == Shader::zero;
+    }
     RealtimeTiledReadback tiler;
     // Retain only CPU snapshots of read-only sampled textures. Never trust
     // the guest address as evidence that bytes survived the last frame.
@@ -428,10 +448,12 @@ struct ReplayCache {
     Address previous_flip{};
     std::shared_ptr<CompletionBytes> completion_bytes;
 
-    using PipelineKey = std::tuple<MTLPixelFormat, size_t, Word, Word, PipelineVariant>;
+    using PipelineKey = std::tuple<MTLPixelFormat, size_t, Word, Word, PipelineVariant, std::string>;
     struct Program {
         id<MTLLibrary> library;
-        std::map<PipelineKey, id<MTLRenderPipelineState>> pipelines;
+        std::map<PipelineKey, Pipeline> pipelines;
+        std::string identity, fragment_id;
+        std::vector<Word> last_fragment;
         std::vector<Word> guarded_spirv;
         std::vector<Word> null_sampling_spirv;
         Word guarded_element{};
@@ -441,6 +463,7 @@ struct ReplayCache {
     size_t program_bytes{}, pipeline_count{};
 
     void begin_frame() {
+        terminal_draws = inline_draws = zero_draws = 0;
         uploads.compact = optimized;
         uploads.begin_frame();
         // The previous frame has retired. Bound retention even when the
@@ -510,7 +533,8 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
                                   std::span<const Snapshot> snapshots, std::span<const uint8_t> lib,
                                   bool after_suspend = false, ReplayCache* cache = nullptr,
                                   const ReplayCache::LibraryBytes& stable_library = {},
-                                  PipelineVariant variant = PipelineVariant::normal) {
+                                  PipelineVariant variant = PipelineVariant::normal, bool composition = false,
+                                  bool specialize = false, bool nearest_linear = false) {
     const auto reject = [&](const char* reason) {
         return Error{reason, draw.offset, 0, 0, "renderer"};
     };
@@ -556,13 +580,46 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
     }
 
     const auto format = metal::metal_tiled_format(target.format);
-    const ReplayCache::PipelineKey key{format, vertices.stride, write_mask, draw.require(0xa1e0), variant};
+    // Byte-identical linked libraries can have distinct input modules.
+    // Keep composition pipelines scoped to the exact terminal fragment.
+    auto* program = cache && stable_library ? &cache->program_for(stable_library) : nullptr;
+    bool zero = false;
+    const bool precise = program && specialize && cache->inline_stages;
+    std::string module, vertex;
+    if (composition) {
+        module = digest(compiled.fragment.spirv).UTF8String;
+    } else if (program && specialize && (precise || cache->zero_modulation)) {
+        if (program->identity.empty()) program->identity = digest(*stable_library).UTF8String;
+        // One library can correspond to multiple SPIR-V modules. Cache a
+        // digest only alongside an exact immutable copy of its input.
+        if (program->last_fragment != compiled.fragment.spirv || program->fragment_id.empty()) {
+            cache->program_bytes -= program->last_fragment.size() * sizeof(Word);
+            program->last_fragment = compiled.fragment.spirv;
+            cache->program_bytes += program->last_fragment.size() * sizeof(Word);
+            program->fragment_id = digest(program->last_fragment).UTF8String;
+        }
+        module = program->fragment_id;
+        // The audited vertex passes normalized color unchanged to location 0.
+        // The single nearest RGBA8 sample is finite. The specialized fragment
+        // keeps the chroma key and replaces only the proven zero products.
+        if (cache->zero_modulation && nearest_linear && write_mask == 15 &&
+            format == MTLPixelFormatRGBA8Unorm && draw.require(0xa1e0) == 0x61010104 &&
+            program->identity == "6ba17e2dce84ab6123cc5f10d05a4e44b88b4bcfae8151628a84ab8cdbe33c8c" &&
+            module == "163f8e4f2f39c687c0f3369705965bc5bf939c4c1a98811dce79421eb8d13a7e" &&
+            realtime_detail::zero_modulation(vertices, draw.count, views)) {
+            vertex = digest(compiled.vertex.spirv).UTF8String;
+            zero = vertex == "76f7a78fdd57501ee259882291ad754add8a75d2b6e838077cfdbe252e78b924";
+        }
+    }
+    const ReplayCache::PipelineKey key{format, vertices.stride, write_mask, draw.require(0xa1e0), variant,
+        zero ? "zero:" + module : precise ? "inline:" + module : composition ? module : ""};
     id<MTLLibrary> library = nil;
-    ReplayCache::Program* program = nullptr;
-    if (cache && stable_library) {
-        program = &cache->program_for(stable_library);
+    if (program) {
         const auto found = program->pipelines.find(key);
-        if (found != program->pipelines.end()) return {found->second, vertices, raster};
+        if (found != program->pipelines.end()) {
+            cache->count(found->second.shader);
+            return {found->second.state, vertices, raster};
+        }
         library = program->library;
         lib = *stable_library;
     }
@@ -586,7 +643,34 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
     auto descriptor = [MTLRenderPipelineDescriptor new];
     descriptor.vertexDescriptor = vertex_descriptor;
     descriptor.vertexFunction = [library newFunctionWithName:@"vertex_main"];
-    descriptor.fragmentFunction = [library newFunctionWithName:@"fragment_main"];
+    auto selected = ReplayCache::Shader::original;
+    id<MTLLibrary> fragment_library = library;
+    if (composition || precise || zero) {
+        const char* directory = std::getenv(zero ? "PS5_RT_ZERO_LIBRARY" :
+                                           precise ? "PS5_RT_SHADER_LIBRARY" : "PS5_RT_COMPOSITION_LIBRARY");
+        if (!directory || !*directory) throw reject("missing_composition_directory");
+        const std::string linked = composition ? digest(lib).UTF8String : program->identity;
+        const auto stem = zero ? linked + "-" + vertex + "-" + module : linked + "-" + module;
+        const auto path = std::filesystem::path(directory) /
+            (stem + (zero ? ".rt16-zero" : precise ? ".rt16-inline" : ".rt16"));
+        if (std::filesystem::exists(path)) {
+            const auto file = read(path.c_str());
+            const std::string prefix = zero ? "RT16zero1 " + linked + " " + vertex + " " + module + " " :
+                (precise ? "RT16inline1 " : "RT16v1 ") + linked + " " + module + " ";
+            const auto offset = prefix.size() + 65;
+            if (file.size() <= offset) throw reject("invalid_composition_artifact");
+            const auto data = std::span(file).subspan(offset);
+            const auto header = prefix + digest(data).UTF8String + "\n";
+            if (std::memcmp(file.data(), header.data(), offset))
+                throw reject("composition_identity_mismatch");
+            auto bytes = dispatch_data_create(data.data(), data.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            fragment_library = [device newLibraryWithData:bytes error:&error];
+            if (!fragment_library) throw reject("composition_library_failed");
+            selected = zero ? ReplayCache::Shader::zero :
+                precise ? ReplayCache::Shader::inlined : ReplayCache::Shader::terminal;
+        }
+    }
+    descriptor.fragmentFunction = [fragment_library newFunctionWithName:@"fragment_main"];
     if (!descriptor.vertexFunction || !descriptor.fragmentFunction)
         throw reject("compiled_metal_entry_missing");
     descriptor.rasterSampleCount = 1;
@@ -601,7 +685,8 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
     auto pipeline = [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
     if (!pipeline) throw reject("compiled_metal_pipeline_failed");
     if (program) {
-        program->pipelines.emplace(key, pipeline);
+        program->pipelines.emplace(key, ReplayCache::Pipeline{pipeline, selected});
+        cache->count(selected);
         ++cache->pipeline_count;
     }
     return {pipeline, vertices, raster};
@@ -1623,7 +1708,11 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                                                              proof ? &*proof : nullptr);
             auto pipeline = prepare_pipeline(device, compiled, draw, plan.reset_state, plan.draws[i].target,
                                              views, snapshots, artifacts[i].library, after_suspend, &cache, artifacts[i].stable_library,
-                                             PipelineVariant::normal);
+                                             PipelineVariant::normal,
+                                             completion && !ephemeral && cache.composition && i + 1 == plan.draws.size(),
+                                             completion && !ephemeral && i + 1 < plan.draws.size(),
+                                             artifacts[i].linear[0] && !plan.draws[i].sampled[0] &&
+                                             artifacts[i].sampler == CompiledSampler::nearest_clamp);
             plan.writes.require_unchanged(views.vertex_descriptor_address(), 32, draw.offset);
             plan.writes.require_unchanged(views.selectors_address(), 8, draw.offset);
             plan.writes.require_unchanged(pipeline.vertices.address, pipeline.vertices.bytes.size(), draw.offset);
@@ -1925,6 +2014,9 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
         completion->wait_us = std::chrono::duration_cast<std::chrono::microseconds>(readback_start - wait_start).count();
         completion->gpu_commit_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             (head ? prefix.commit : wait_start).time_since_epoch()).count();
+        completion->terminal_draws = cache.terminal_draws;
+        completion->inline_draws = cache.inline_draws;
+        completion->zero_draws = cache.zero_draws;
         completion->gpu_complete_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             readback_start.time_since_epoch()).count();
         if (commands.GPUStartTime > 0 && commands.GPUEndTime >= commands.GPUStartTime)
