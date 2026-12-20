@@ -85,6 +85,122 @@ void json_lifecycle(cpu::Engine& engine) {
     engine.write(slots, original);
 }
 
+void np_manager_lifecycle(cpu::Engine& engine) {
+    constexpr std::array<std::string_view, 11> expected{
+        "3Zl8BePTh9Y", "GpLQDNKICac", "KfGZg2y73oM", "O80NrhUOPGY", "Oad3rvY-NJQ",
+        "P6piso307SE", "S7QTn72PrDw", "VgYczPGB5ss", "XDncXQIJUSk", "rbknaUjpqWo", "qQJfO8HAiaY"};
+    check(services::scoped_np_manager_nids == expected, "NP Manager export identity");
+    const auto& [poll, create, reach, premium, signup, notify, remove, user, online, account, registration] = expected;
+    constexpr uint32_t invalid = 0x80550003, offline = 0x80550006, missing = 0x80550014;
+    constexpr uint32_t first = 0x20000001;
+    constexpr uint64_t params = slots + 0xb00, result = params + 64;
+    const auto original = load<std::array<uint8_t, 4096>>(engine, slots);
+    services::ScopedNpManager manager, independent;
+    auto call = [&](std::string_view nid, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0) {
+        return manager.dispatch(nid, engine.memory(), {.rdi = a, .rsi = b, .rdx = c});
+    };
+    check(call(registration) == invalid && call(registration, text) == 0x8055001d, "offline callback slots");
+    stops("unsupported_np_manager_call", [&] { call("unknown", text); });
+    check(!call(poll) && call(reach, first, 1) == missing && call(create) == first &&
+          independent.dispatch(reach, engine.memory(), {.rdi = first, .rsi = 1}) == missing &&
+          call(reach, first, 1) == offline && call(reach, first, UINT32_MAX) == invalid &&
+          call(reach, 0, 1) == invalid && call(remove, UINT32_MAX) == invalid,
+          "NP Manager synchronous request isolation");
+    constexpr uint64_t sentinel = 0xdeadbeef12345678ULL;
+    engine.write(result, std::bit_cast<std::array<uint8_t, 8>>(sentinel));
+    for (auto nid : {online, account})
+        check(call(nid, 1, result) == offline && call(nid, UINT32_MAX, result) == invalid &&
+              call(nid, 1) == invalid, "NP Manager offline identity");
+    check(call(user, 1ULL << 32, result) == offline && call(user, 0, result) == invalid &&
+          call(user, 1) == invalid, "NP Manager account width");
+
+    using Premium = std::array<uint64_t, 7>;
+    auto write = [&](Premium fields) {
+        engine.write(params, std::bit_cast<std::array<uint8_t, 56>>(fields));
+    };
+    write({56, 1, 1});
+    check(!call(notify, params) && call(premium, first, params, result) == offline &&
+          call(premium, first, params) == invalid && call(premium, first + 1, params, result) == missing,
+          "NP Manager premium lookup");
+    write({56, 1, 1, 3});
+    check(!call(notify, params) && call(premium, first, params, result) == invalid,
+          "NP Manager notification properties");
+    for (Premium bad : {Premium{56, UINT32_MAX, 1}, Premium{56, 1, 2}, Premium{56, 1, 1, 4},
+                        Premium{56, 1, 1, 0, 0, 0, 1}}) {
+        write(bad);
+        check(call(notify, params) == invalid && call(premium, first, params, result) == invalid,
+              "NP Manager malformed premium fields");
+    }
+    write({55, 1, 1});
+    engine.write(slots + 4088, std::array<uint8_t, 8>{56});
+    check(call(notify, params) == 0x80550011 && call(premium, first, params, result) == 0x80550011 &&
+          call(notify, slots + 4088) == invalid && load<uint64_t>(engine, result) == sentinel,
+          "NP Manager premium extent or modified offline result");
+    check(call(signup, 1) == invalid && call(signup, 1, text) == invalid &&
+          !call(signup, 1, result) && load<uint64_t>(engine, result) == (sentinel & ~0xffULL),
+          "NP Manager signed-up bool width");
+    for (uint32_t i = 1; i < 32; ++i) check(call(create) == first + i, "NP Manager request ID");
+    check(call(create) == 0x80550013 && !call(remove, first + 31) &&
+          call(remove, first + 31) == missing && call(reach, first + 31, 1) == missing &&
+          call(create) == first + 31 && call(create) == 0x80550013, "NP Manager request slot reuse");
+    engine.write(slots, original);
+}
+
+void game_update_lifecycle(cpu::Engine& engine) {
+    constexpr std::array<std::string_view, 5> expected{
+        "YJtKLttI9fM", "NSH-C-OmoNI", "UvcvKaFvupA", "LYVV9z8+owM", "bcCyjHN5sn0"};
+    check(services::scoped_game_update_nids == expected, "GameUpdate export identity");
+    const auto& [init, term, create, query, remove] = expected;
+    constexpr uint32_t first = 0x20000000, inactive = 0x80412801, invalid = 0x80412803,
+                       bad_size = 0x80412804, missing = 0x80412805;
+    constexpr uint64_t params = slots + 0xb00, result = params + 64;
+    using Block = std::array<uint8_t, 48>;
+    const auto original = load<std::array<uint8_t, 128>>(engine, params);
+    services::ScopedGameUpdate updates, independent;
+    auto call = [&](std::string_view nid, uint64_t id = 0, uint64_t p = 0, uint64_t out = 0) {
+        return updates.dispatch(nid, engine.memory(), {.rdi = id, .rsi = p, .rdx = out});
+    };
+    Block input{48}, reply{48};
+    std::fill(reply.begin() + 10, reply.end(), 0xa5);
+    reply[8] = reply[9] = 1;
+    engine.write(params, input);
+    engine.write(result, reply);
+    check(call(term) == inactive && call(create) == inactive && call(remove, first) == inactive &&
+          call(query, 0) == missing && call(query, UINT32_MAX) == missing &&
+          call(query, first) == invalid && call(query, first, params, result) == inactive,
+          "GameUpdate request validation order");
+    check(!call(init) && call(init) == 0x80412802 && call(create) == first &&
+          independent.dispatch(create, engine.memory(), {}) == inactive, "GameUpdate session state");
+    stops("unsupported_game_update_call", [&] { call("d1CNGEOaK28", first); });
+    check(call(query, first, params) == invalid && call(query, first, slots + 4088, result) == invalid &&
+          call(query, first, params, slots + 4088) == invalid, "GameUpdate incomplete buffers");
+    for (size_t offset : {0u, 8u, 47u}) {
+        auto bad = input;
+        bad[offset] = 1;
+        engine.write(params, bad);
+        check(call(query, first, params, result) == (offset ? invalid : bad_size),
+              "GameUpdate size, option or reserved bytes");
+    }
+    engine.write(params, input);
+    check(load<Block>(engine, result) == reply, "GameUpdate rejected check mutated result");
+    reply[0] = 47;
+    engine.write(result, reply);
+    check(call(query, first, params, result) == bad_size && load<Block>(engine, result) == reply,
+          "GameUpdate malformed result size");
+    reply[0] = 48;
+    engine.write(result, reply);
+    reply[8] = reply[9] = 0;
+    check(!call(query, first, params, result) && load<Block>(engine, result) == reply &&
+          load<Block>(engine, params) == input, "GameUpdate only clears the two found flags");
+    for (uint32_t i = 1; i < 8; ++i) check(call(create) == first + i, "GameUpdate request ID");
+    check(call(create) == 0x80412806 && !call(remove, first) && call(remove, first) == missing &&
+          call(create) == first + 8 && call(query, first, params, result) == missing,
+          "GameUpdate stale ID after slot reuse");
+    check(!call(term) && !call(init) && call(remove, first + 8) == missing &&
+          call(create) == first + 9 && !call(term), "GameUpdate termination invalidates requests");
+    engine.write(params, original);
+}
+
 loader::Plan make_plan() {
     using namespace loader;
     Plan plan;
@@ -196,6 +312,17 @@ int main() try {
     engine->map(text, 4096, 5);
     engine->map(slots, 4096, 6);
     json_lifecycle(*engine);
+    np_manager_lifecycle(*engine);
+    {
+        ScopedUpdateModule update;
+        stops("game_update_not_loaded", [&] { update.dispatch("YJtKLttI9fM", engine->memory(), {}); });
+        stops("unsupported_sysmodule_id", [&] { update.unload(0x100cc); });
+        check(update.unload(0xcc) == 0x805a1001 && !update.load() && !update.load() &&
+              !update.unload(0xcc) && !update.dispatch("YJtKLttI9fM", engine->memory(), {}) &&
+              !update.unload(0xcc) && !update.load() &&
+              !update.dispatch("YJtKLttI9fM", engine->memory(), {}), "GameUpdate module reload");
+    }
+    game_update_lifecycle(*engine);
     {
         ScopedUds uds;
         auto call = [&](auto nid, uint64_t a, uint64_t b = 0) {

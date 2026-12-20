@@ -20,6 +20,8 @@
 #include "services/scoped_offline.hpp"
 #include "services/scoped_np.hpp"
 #include "services/scoped_json.hpp"
+#include "services/scoped_np_manager.hpp"
+#include "services/scoped_game_update.hpp"
 #include "services/scoped_process.hpp"
 #include "services/native_libc.hpp"
 #include "services/native_objects.hpp"
@@ -99,6 +101,30 @@ public:
     }
 };
 
+// AnyPS5 7251c7a8 libSceSysmodule/ModuleTable.hpp and Export.cpp.
+struct ScopedUpdateModule {
+    static constexpr uint64_t id = 0xcc;
+    static constexpr std::string_view unload_nid = "eR2bZFAAU0Q";
+    uint32_t count{};
+    services::ScopedGameUpdate update;
+
+    uint32_t load() {
+        if (count == UINT32_MAX) throw std::runtime_error("sysmodule_load_limit");
+        ++count;
+        return 0;
+    }
+    uint32_t unload(uint64_t module) {
+        if (module != id) throw std::runtime_error("unsupported_sysmodule_id");
+        if (!count) return 0x805a1001;
+        if (!--count) update = {};
+        return 0;
+    }
+    uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
+        if (!count) throw std::runtime_error("game_update_not_loaded");
+        return update.dispatch(nid, memory, r);
+    }
+};
+
 inline constexpr uint64_t web_first = scoped_services + 0x500;
 inline bool scoped_web_call(uint64_t pc, std::string_view module, std::string_view nid) {
     if (pc < web_first || (pc - web_first) % 2) return false;
@@ -150,6 +176,18 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             for (auto nid : services::scoped_wide_nids) install(nid);
             for (auto nid : services::ScopedProcess::operator_nids)
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
+        }
+        if (dep.dependency == "libSceSysmodule.prx" && dep.library == "libSceSysmodule")
+            install_group(std::array{ScopedUpdateModule::unload_nid}, 0x580);
+        if (dep.startup == NativeStartup::offline_lazy && dep.exports.empty() &&
+            dep.module == dep.library && dep.dependency == dep.module + ".prx") {
+            if (dep.library == "libSceGameUpdate") {
+                dep.startup = NativeStartup::stateless;
+                install_group(services::scoped_game_update_nids, 0x560);
+            } else if (dep.library == "libSceNpManager") {
+                dep.startup = NativeStartup::stateless;
+                install_group(services::scoped_np_manager_nids, 0x590);
+            }
         }
         if (dep.dependency == "libSceJson2.prx" && dep.module == "libSceJson" &&
             dep.library == "libSceJson2" && dep.startup == NativeStartup::offline_lazy && dep.exports.empty()) {

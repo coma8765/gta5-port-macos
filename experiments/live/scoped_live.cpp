@@ -90,6 +90,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedOffline offline;
     services::ScopedNp np;
     services::ScopedJson json;
+    services::ScopedNpManager manager;
+    ScopedUpdateModule updates;
     ScopedUds uds;
     services::Agc agc;
     services::SystemStatus system;
@@ -236,7 +238,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("scoped_submission_pending_execution");
         }
         try {
-            if (b.required.module == "libSceJson2.prx") {
+            if (b.required.module == "libSceGameUpdate.prx")
+                value = updates.dispatch(nid, engine.memory(), regs);
+            else if (b.required.module == "libSceNpManager.prx")
+                value = manager.dispatch(nid, engine.memory(), regs);
+            else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::unload_nid)
+                value = updates.unload(regs.rdi);
+            else if (b.required.module == "libSceJson2.prx") {
                 check(np.json_loaded(), "json_module_not_loaded");
                 value = json.dispatch(nid, engine.memory(), regs, json_allocator_vptr);
             } else if (b.required.module == "libSceNpCppWebApi.prx" && std::ranges::count(services::scoped_np_nids, nid))
@@ -359,6 +367,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = dialogs.dispatch(nid, engine.memory(), regs.rdi);
             else if (b.required.module == "libSceSysmodule.prx" && nid == services::sysmodule_load_nid) {
                 switch (regs.rdi) {
+                case ScopedUpdateModule::id: value = updates.load(); break;
                 case services::uds_module_id: value = uds.load(regs.rdi); break;
                 case services::share_module_id: value = offline.load_share(); break;
                 case services::ScopedPlayGo::module_id: value = playgo.load(regs.rdi); break;
