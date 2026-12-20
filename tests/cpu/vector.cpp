@@ -660,6 +660,99 @@ void integer_lanes() {
     arithmetic({0xc5, 0xf9, 0x70, 0xd1, 0xb1}, {31, 0, 33, 32}, "VPSHUFD pair swap");
 }
 
+void avx2_integer_moves() {
+    auto aligned = program({
+        0xc5, 0xfd, 0x6f, 0x0d, 0xf8, 0x0f, 0, 0, // vmovdqa 4088(%rip), %ymm1
+        0xc5, 0xfe, 0x7f, 0x0f,                   // vmovdqu %ymm1, (%rdi)
+        0xcc,
+    });
+    const auto bits = pattern(131);
+    aligned->write(data, bits);
+    const auto thread = aligned->create({.rip = code, .rdi = data + 65});
+    check(run(*aligned, thread, 3).trap_pc == code + 12 && read(*aligned, data + 65) == bits,
+          "VMOVDQA aligned RIP-relative YMM load");
+
+
+    // Each source ends exactly at the last readable byte.
+    auto cpu = program({
+        0xc4, 0xe2, 0x7d, 0x58, 0x05, 0xf3, 0x1f, 0, 0, // vpbroadcastd 8179(%rip), %ymm0
+        0xc5, 0xfe, 0x7f, 0x07,                         // vmovdqu %ymm0, (%rdi)
+        0xc4, 0xe2, 0x7d, 0x21, 0x4c, 0x8a, 0xf8,       // vpmovsxbd -8(%rdx,%rcx,4), %ymm1
+        0xc5, 0xfe, 0x7f, 0x4f, 0x20,                   // vmovdqu %ymm1, 32(%rdi)
+        0xcc,
+    });
+    constexpr auto end = data + page;
+    const std::array<uint8_t, 8> bytes{0x80, 0xff, 0, 127, 1, 0xfe, 0x81, 42};
+    cpu->write(end - 8, bytes);
+    const auto id = cpu->create({.rip = code, .rdi = data, .rdx = end - 12, .rcx = 3});
+    const auto result = run(*cpu, id, 5);
+    check(result.reason == Reason::service && result.trap_pc == code + 25, "AVX2 memory instruction lengths");
+    Words broadcast;
+    broadcast.fill(0x2a81fe01);
+    check(read(*cpu, data) == std::bit_cast<Ymm>(broadcast), "VPBROADCASTD RIP m32 to YMM");
+    const Words extended{0xffffff80, UINT32_MAX, 0, 127, 1, 0xfffffffe, 0xffffff81, 42};
+    check(read(*cpu, data + 32) == std::bit_cast<Ymm>(extended), "VPMOVSXBD SIB m64 to YMM");
+    const auto bad = cpu->create({.rip = code + 13, .rdx = end - 11, .rcx = 3});
+    const auto fault = run(*cpu, bad);
+    check(fault.reason == Reason::fault && fault.detail == "read_unmapped" &&
+          fault.fault_address == end - 7 && fault.state.rip == code + 13, "VPMOVSXBD short operand");
+}
+
+void avx2_integer_registers() {
+    // Binary operations overwrite their second source (ymm1). Verify the
+    // other input too, especially for VPSLLW where vvvv encodes the result.
+    auto trial = [](std::initializer_list<uint8_t> instruction, Ymm a, Ymm b, Ymm expected, const char* name) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x07,       // vmovdqu (%rdi), %ymm0
+            0xc5, 0xfe, 0x6f, 0x4f, 0x20, // vmovdqu 32(%rdi), %ymm1
+        });
+        cpu->write(code + 9, {instruction.begin(), instruction.size()});
+        cpu->write(code + 9 + instruction.size(), std::array<uint8_t, 11>{
+            0xc5, 0xfe, 0x7f, 0x47, 0x40, // vmovdqu %ymm0, 64(%rdi)
+            0xc5, 0xfe, 0x7f, 0x4f, 0x60, // vmovdqu %ymm1, 96(%rdi)
+            0xcc,
+        });
+        cpu->write(data, a);
+        cpu->write(data + 32, b);
+        const auto id = cpu->create({.rip = code, .rdi = data});
+        const auto result = run(*cpu, id, 6);
+        check(result.reason == Reason::service && read(*cpu, data + 64) == a &&
+              read(*cpu, data + 96) == expected, name);
+    };
+    const auto a = std::bit_cast<Ymm>(Words{UINT32_MAX, 0x80000001, 32, 11, 1, 0xfffffffe, 3, 0x400080ff});
+    const auto b = std::bit_cast<Ymm>(Words{2, 31, 32, 33, 5, 6, 7, 8});
+    trial({0xc5, 0xfd, 0xfe, 0xc9}, a, b,
+          std::bit_cast<Ymm>(Words{1, 0x80000020, 64, 44, 6, 4, 10, 0x40008107}), "VPADDD YMM wrap");
+    trial({0xc4, 0xe2, 0x7d, 0x3b, 0xc9}, a, b,
+          std::bit_cast<Ymm>(Words{2, 31, 32, 11, 1, 6, 3, 8}), "VPMINUD YMM unsigned");
+    trial({0xc5, 0xfd, 0xdb, 0xc9}, a, b,
+          std::bit_cast<Ymm>(Words{2, 1, 32, 1, 1, 6, 3, 8}), "VPAND YMM");
+    trial({0xc5, 0xfd, 0xfc, 0xc9}, a, b,
+          std::bit_cast<Ymm>(Words{0xffffff01, 0x80000020, 64, 44, 6, 0xffffff04, 10, 0x40008007}),
+          "VPADDB YMM byte wrap");
+    trial({0xc4, 0xe3, 0xfd, 0x00, 0xc9, 0x1b}, a, b,
+          std::bit_cast<Ymm>(Words{7, 8, 5, 6, 32, 33, 2, 31}), "VPERMQ in-place reverse");
+    trial({0xc4, 0xe2, 0x7d, 0x21, 0xc9}, b, a,
+          std::bit_cast<Ymm>(Words{UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 1, 0, 0, 0xffffff80}),
+          "VPMOVSXBD aliased XMM source");
+    trial({0xc5, 0xf5, 0x71, 0xf0, 1}, a, b,
+          std::bit_cast<Ymm>(Words{0xfffefffe, 2, 64, 22, 2, 0xfffefffc, 6, 0x800001fe}),
+          "VPSLLW YMM vvvv destination");
+    trial({0xc5, 0xf5, 0x71, 0xf1, 16}, a, b, {}, "VPSLLW count at word width");
+
+    using Shorts = std::array<int16_t, 16>;
+    trial({0xc5, 0xfd, 0x6b, 0xc9},
+          std::bit_cast<Ymm>(std::array<int32_t, 8>{-32769, -32768, 32767, 32768, 9, -10, INT32_MIN, INT32_MAX}),
+          std::bit_cast<Ymm>(std::array<int32_t, 8>{1, 2, 3, 4, 50000, -50000, 7, -8}),
+          std::bit_cast<Ymm>(Shorts{-32768, -32768, 32767, 32767, 1, 2, 3, 4,
+                                     9, -10, -32768, 32767, 32767, -32768, 7, -8}), "VPACKSSDW lane order");
+    trial({0xc5, 0xfd, 0x63, 0xc9},
+          std::bit_cast<Ymm>(Shorts{-129, -128, 127, 128, 0, 1, -2, 3, 9, 10, 11, 12, 13, 14, 15, 16}),
+          std::bit_cast<Ymm>(Shorts{21, 22, 23, 24, 25, 26, 27, 28, -32768, 32767, -1, 0, 4, 5, 6, 7}),
+          Ymm{128, 128, 127, 127, 0, 1, 254, 3, 21, 22, 23, 24, 25, 26, 27, 28,
+              9, 10, 11, 12, 13, 14, 15, 16, 128, 127, 255, 0, 4, 5, 6, 7}, "VPACKSSWB lane order");
+}
+
 void packed_xor() {
     const Words narrow{UINT32_MAX, 0x8000001e, 0, 42};
     const Words wide{UINT32_MAX, 0x8000001e, 0, 42, 4, 4, 4, 12};
@@ -1350,6 +1443,8 @@ int main(int argc, char** argv) try {
     scalar_fma();
     scalar_fma_double();
     integer_lanes();
+    avx2_integer_moves();
+    avx2_integer_registers();
     packed_xor();
     broadcast_indirect();
     dword_loads();
