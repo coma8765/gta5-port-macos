@@ -86,6 +86,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     };
     ScopedVideo video;
     services::ScopedUser users;
+    services::ScopedWeb web;
     services::Agc agc;
     services::SystemStatus system;
     services::ScopedDialogs dialogs;
@@ -229,7 +230,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("scoped_submission_pending_execution");
         }
         try {
-            if (b.required.module == "libSceUserService.prx" && std::ranges::count(services::scoped_user_nids, nid))
+            if (b.required.module && scoped_web_call(pc, *b.required.module, nid))
+                value = web.dispatch(nid, engine.memory(), regs, context.error_slot);
+            else if (b.required.module == "libSceUserService.prx" && std::ranges::count(services::scoped_user_nids, nid))
                 value = users.dispatch(nid, engine.memory(), regs);
             else if (pc == user_trap + 66 && b.required.module == "libSceAgc.prx" && nid == services::agc_init_nid)
                 value = agc.initialize(engine.memory(), regs.rdi, regs.rsi);

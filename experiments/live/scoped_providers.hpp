@@ -16,6 +16,7 @@
 #include "services/scoped_map.hpp"
 #include "services/scoped_posix.hpp"
 #include "services/scoped_user.hpp"
+#include "services/scoped_web.hpp"
 #include "services/scoped_process.hpp"
 #include "services/native_libc.hpp"
 #include "services/native_objects.hpp"
@@ -58,6 +59,18 @@ inline constexpr auto scoped_calls = [] {
     for (auto nid : scoped_ampr_nids) add("libSceAmpr.prx", nid, false);
     return calls;
 }();
+
+// Offline handle management only. No connections or request operations.
+inline constexpr std::array<std::string_view, 8> web_modules{
+    "libSceNet.prx", "libSceNet.prx", "libSceSsl.prx", "libSceSsl.prx",
+    "libSceHttp.prx", "libSceHttp.prx", "libSceHttp.prx", "libSceHttp.prx"
+};
+inline constexpr uint64_t web_first = scoped_services + 0x480;
+inline bool scoped_web_call(uint64_t pc, std::string_view module, std::string_view nid) {
+    if (pc < web_first || (pc - web_first) % 2) return false;
+    const auto index = (pc - web_first) / 2;
+    return index < web_modules.size() && module == web_modules[index] && nid == services::scoped_web_nids[index];
+}
 
 inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects) {
     using namespace loader;
@@ -103,6 +116,15 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             for (auto nid : services::scoped_wide_nids) install(nid);
             for (auto nid : services::ScopedProcess::operator_nids)
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
+        }
+        if (dep.startup == NativeStartup::offline_lazy && dep.module == dep.library &&
+            dep.dependency == dep.module + ".prx" && dep.exports.empty()) {
+            for (size_t i = 0; i < web_modules.size(); ++i) {
+                if (dep.dependency != web_modules[i]) continue;
+                dep.startup = NativeStartup::stateless;
+                dep.exports.push_back({std::string(services::scoped_web_nids[i]),
+                                       SymbolKind::function, web_first + 2 * i});
+            }
         }
         if (dep.library == "libSceUserService" && dep.dependency == "libSceUserService.prx") {
             // Keep the primary initialization and initial-user traps.
