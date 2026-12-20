@@ -168,6 +168,7 @@ else:
             ("--execute-launch", ["--legacy-gpu-support", "--realtime-frames", "5"]),
             ("--execute-launch", ["--legacy-gpu-support", "--legacy-gpu-support"]),
             ("--execute-launch", ["--shader-library"]),
+            ("--execute-launch", ["--sync-gpu", "--sync-gpu"]),
             ("--execute-launch", ["--realtime-frames", "0"]),
             ("--execute-launch", ["--experimental-realtime"]),
             ("--execute-launch", ["--experimental-realtime", scratch, "--realtime-frames", "0"]),

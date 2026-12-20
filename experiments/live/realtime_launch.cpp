@@ -21,6 +21,7 @@ uint64_t monotonic_ns() {
 class Renderer {
     gpu::RealtimeShaderCache shaders;
     gpu::PersistentOrderedReplay replay;
+    bool async_gpu;
     std::filesystem::path shader_requests;
 
     std::vector<gpu::OrderedReplayArtifact> request_shaders(const RealtimeSubmission& input, std::stop_token stop) {
@@ -46,7 +47,7 @@ class Renderer {
     }
 
 public:
-    explicit Renderer(const RealtimeOptions& options) : shaders(options.shader_library) {
+    explicit Renderer(const RealtimeOptions& options) : shaders(options.shader_library), async_gpu(options.async_gpu) {
         if (!options.gameplay_directory.empty()) shader_requests = options.gameplay_directory / "shader-requests";
     }
 
@@ -67,7 +68,7 @@ public:
         gpu::RealtimeShaderCache::Frame shader_frame(shaders, input.capture);
         std::vector<gpu::OrderedReplayArtifact> fresh;
         auto frame = replay.run(input.capture,
-            {registration, flip.offset, input.attachment.draw_offset, input.after_suspend, backings, initial},
+            {registration, flip.offset, input.attachment.draw_offset, input.after_suspend, backings, initial, async_gpu},
             [&](const gpu::CommandEvent& draw, size_t ordinal) {
                 try {
                     return shader_frame.bind(draw);
@@ -103,6 +104,9 @@ public:
         result.wait_us = frame.wait_us;
         result.readback_us = frame.readback_us;
         result.gpu_us = frame.gpu_us;
+        result.split = frame.split;
+        result.prefix_encode_us = frame.prefix_encode_us;
+        result.gpu_overlap_us = frame.gpu_overlap_us;
         result.gpu_commit_ns = frame.gpu_commit_ns;
         result.gpu_complete_ns = frame.gpu_complete_ns;
         return result;
@@ -148,6 +152,9 @@ struct RunTiming {
             << R"(,"renderer_us":)" << t.renderer_us << R"(,"gpu_us":)" << t.gpu_us
             << R"(,"guest_writes_us":)" << t.guest_writes_us << R"(,"plan_us":)" << t.plan_us
             << R"(,"encode_us":)" << t.encode_us << R"(,"wait_us":)" << t.wait_us
+            << R"(,"gpu_split":)" << (t.split ? "true" : "false")
+            << R"(,"prefix_encode_us":)" << t.prefix_encode_us
+            << R"(,"gpu_overlap_us":)" << t.gpu_overlap_us
             << R"(,"readback_us":)" << t.readback_us
             << R"(,"unicorn_us":)" << c.unicorn_us << R"(,"dispatches":)" << c.dispatches
             << R"(,"fast_service_returns":)" << c.fast_service_returns

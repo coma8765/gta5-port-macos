@@ -51,7 +51,7 @@ inline GpuLaunch select_launch(int& argc, char** argv, const std::filesystem::pa
     }
     auto launch = gpu_launch(argc, argv, build);
     launch.rosetta = cpu == "--experimental-rosetta";
-    launch.native_blocks = cpu == "--experimental-native-blocks";
+    launch.native_blocks = cpu == "--experimental-native-blocks" || (launch.realtime && !selector(cpu));
     launch.arm64_batches = execute && !launch.rosetta && cpu != "--unset-experimental-arm64-batching";
     return launch;
 }

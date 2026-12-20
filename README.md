@@ -169,11 +169,18 @@ Prepare the [shader library](docs/plan/animal-well-mvp/EXECUTION.md#default-meta
 in `optimized/` beside the build directory or pass `--shader-library DIR`.
 For the original verification flow use `--legacy-gpu-support`.
 For either GPU mode, put at most one CPU flag immediately after `--execute-launch`.
-The default [ARM64 batching](docs/native-arm64-batching.md) runs two checked
-byte loops in process. Use `--unset-experimental-arm64-batching` for the original
-Unicorn control, `--experimental-native-blocks` to add the experimental register
-and string batches, or [`--experimental-rosetta`](docs/rosetta-cpu.md) to switch
-to the isolated Rosetta helper. All modes use Unicorn for other guest code.
+The real-time default uses [ARM64 batching](docs/native-arm64-batching.md)
+with instruction caching, register loops and string operations. Use
+`--experimental-arm64-batching` for the two checked byte loops alone,
+`--unset-experimental-arm64-batching` for the Unicorn control, or
+[`--experimental-rosetta`](docs/rosetta-cpu.md) for the isolated helper.
+All modes use Unicorn for other guest code.
+
+By default, real-time Metal can start the leading fills and blits while the
+host prepares draws for the same frame. Use `--sync-gpu` after the shader
+library arguments for single-buffer execution. Both paths wait for successful
+GPU completion before publishing guest writes, release labels or a flip.
+See the [SSH comparison instructions](docs/ssh-bench.md).
 
 ```sh
 build/ps5_live "$SOURCE" --prepare-launch

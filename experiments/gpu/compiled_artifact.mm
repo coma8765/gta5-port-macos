@@ -1507,12 +1507,21 @@ struct OrderedReadback {
     }
 };
 
+// Both intervals use Metal's host timebase. Count overlapping execution once
+// and exclude any gap between completion of the prefix and start of the tail.
+constexpr double gpu_busy_seconds(double a, double b, double c, double d) {
+    return (b - a) + (d - c) - std::max(0.0, std::min(b, d) - std::max(a, c));
+}
+static_assert(gpu_busy_seconds(1, 2, 4, 6) == 3);
+static_assert(gpu_busy_seconds(1, 4, 3, 6) == 5);
+static_assert(gpu_busy_seconds(1, 6, 2, 3) == 5);
+
 int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture& capture,
                          std::span<const OrderedArtifact> artifacts, std::vector<uint8_t>* rgba,
                          const char* completion_dir, NSString* capture_hash, NSString* manifest_hash,
                          NSString* receipt_hash, bool after_suspend, const LinearImages& linear_images,
                          std::span<const OrderedReplayAttachment> initial_attachments = {},
-                         ReplayCache* retained = nullptr, OrderedReplayCompletion* completion = nullptr) {
+                         ReplayCache* retained = nullptr, OrderedReplayCompletion* completion = nullptr, bool async_gpu = false) {
     const auto reject = [](const char* reason, size_t offset = 0) {
         return Error{reason, offset, 0, 0, "renderer"};
     };
@@ -1530,32 +1539,37 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     };
     std::vector<PreparedDraw> prepared;
     prepared.reserve(plan.draws.size());
-    for (size_t i = 0; i < plan.draws.size(); ++i) {
-        const auto& draw = plan.draws[i].packet;
-        const auto& compiled = artifacts[i].draw;
-        if (compiled.vertex.physical_addresses || compiled.fragment.physical_addresses ||
-            compiled.vertex.physical_address_abi || compiled.fragment.physical_address_abi)
-            throw reject("unsupported_metal_physical_address_abi", draw.offset);
-        if (compiled.vertex.runtime_abi != 14 || compiled.fragment.runtime_abi != 14)
-            throw reject("unsupported_metal_compiled_runtime_abi", draw.offset);
-        if (!compiled.vertex.specialization.empty() || !compiled.fragment.specialization.empty())
-            throw reject("unsupported_metal_compiled_specialization", draw.offset);
-        if (compiled.vertex.bindings.size() != 1)
-            throw reject("unsupported_metal_compiled_binding_layout", draw.offset);
-        const PrimitiveViews views(draw, snapshots, FramePolicy::generic);
-        const auto vertex = stage_resources(compiled.vertex,
-            binding(compiled.vertex, CompiledBindingKind::storage_buffer, CompiledBindingRole::guest_buffers, 0, draw.offset),
-            snapshots, plan.fills, {views.viewport_buffer(), views.dimensions_buffer()}, draw.offset, &plan.writes);
-        const auto& proof = artifacts[i].storage_proof;
-        const auto fragment = ordered_fragment_resources(compiled.fragment, draw, snapshots, plan.fills, plan.writes,
-                                                         proof ? &*proof : nullptr);
-        auto pipeline = prepare_pipeline(device, compiled, draw, plan.reset_state, plan.draws[i].target,
-                                         views, snapshots, artifacts[i].library, after_suspend, &cache, artifacts[i].stable_library);
-        plan.writes.require_unchanged(views.vertex_descriptor_address(), 32, draw.offset);
-        plan.writes.require_unchanged(views.selectors_address(), 8, draw.offset);
-        plan.writes.require_unchanged(pipeline.vertices.address, pipeline.vertices.bytes.size(), draw.offset);
-        prepared.push_back({std::move(pipeline), vertex, fragment});
-    }
+    const auto prepare_draws = [&] {
+        for (size_t i = 0; i < plan.draws.size(); ++i) {
+            const auto& draw = plan.draws[i].packet;
+            const auto& compiled = artifacts[i].draw;
+            if (compiled.vertex.physical_addresses || compiled.fragment.physical_addresses ||
+                compiled.vertex.physical_address_abi || compiled.fragment.physical_address_abi)
+                throw reject("unsupported_metal_physical_address_abi", draw.offset);
+            if (compiled.vertex.runtime_abi != 14 || compiled.fragment.runtime_abi != 14)
+                throw reject("unsupported_metal_compiled_runtime_abi", draw.offset);
+            if (!compiled.vertex.specialization.empty() || !compiled.fragment.specialization.empty())
+                throw reject("unsupported_metal_compiled_specialization", draw.offset);
+            if (compiled.vertex.bindings.size() != 1)
+                throw reject("unsupported_metal_compiled_binding_layout", draw.offset);
+            const PrimitiveViews views(draw, snapshots, FramePolicy::generic);
+            const auto vertex = stage_resources(compiled.vertex,
+                binding(compiled.vertex, CompiledBindingKind::storage_buffer, CompiledBindingRole::guest_buffers, 0, draw.offset),
+                snapshots, plan.fills, {views.viewport_buffer(), views.dimensions_buffer()}, draw.offset, &plan.writes);
+            const auto& proof = artifacts[i].storage_proof;
+            const auto fragment = ordered_fragment_resources(compiled.fragment, draw, snapshots, plan.fills, plan.writes,
+                                                             proof ? &*proof : nullptr);
+            auto pipeline = prepare_pipeline(device, compiled, draw, plan.reset_state, plan.draws[i].target,
+                                             views, snapshots, artifacts[i].library, after_suspend, &cache, artifacts[i].stable_library);
+            plan.writes.require_unchanged(views.vertex_descriptor_address(), 32, draw.offset);
+            plan.writes.require_unchanged(views.selectors_address(), 8, draw.offset);
+            plan.writes.require_unchanged(pipeline.vertices.address, pipeline.vertices.bytes.size(), draw.offset);
+            prepared.push_back({std::move(pipeline), vertex, fragment});
+        }
+    };
+    const bool split = async_gpu && completion && !plan.draws.empty() &&
+                       !plan.groups.empty() && plan.groups.front().prior_draws == 0;
+    if (!split) prepare_draws();
 
     std::vector<OrderedReplayLabel> labels;
     if (completion_dir || completion) {
@@ -1623,6 +1637,13 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     if (plan.fills.dispatches() && encoder.prepare(cache.fills, commands, plan.fills, completion != nullptr))
         throw reject("compiled_ordered_fill_failed");
 
+    // Only the independent leading compute/blit pass may run ahead. Keep
+    // cache-backed allocations leased even if later draw preparation throws.
+    struct Prefix {
+        id<MTLCommandBuffer> buffer = nil;
+        ReplayClock::time_point commit{};
+        ~Prefix() { if (buffer) [buffer waitUntilCompleted]; }
+    } prefix;
     auto group = plan.groups.begin();
     id<MTLRenderCommandEncoder> open_pass = nil;
     Address open_target{};
@@ -1655,6 +1676,16 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             }
             [blit endEncoding];
             ++group;
+            if (split && i == 0) {
+                auto tail = [cache.queue commandBuffer];
+                if (!tail) throw reject("compiled_metal_command_buffer_failed");
+                prefix.commit = ReplayClock::now();
+                [commands commit];
+                prefix.buffer = commands;
+                if (!encoder.continue_on(tail)) throw reject("compiled_fill_continuation_failed");
+                commands = tail;
+                prepare_draws();
+            }
         }
         if (i == plan.draws.size()) break;
         const auto& draw = plan.draws[i];
@@ -1680,19 +1711,38 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     }
     close_pass();
     const auto readback = completion ? OrderedReadback(cache, plan, commands) : OrderedReadback{};
+    const double encode_end = prefix.buffer ? NSProcessInfo.processInfo.systemUptime : 0;
     const auto wait_start = ReplayClock::now();
     [commands commit];
     [commands waitUntilCompleted];
+    auto head = prefix.buffer;
+    if (head) {
+        [head waitUntilCompleted];
+        prefix.buffer = nil;
+        if (head.status != MTLCommandBufferStatusCompleted)
+            throw reject("compiled_ordered_prefix_failed");
+    }
     const auto readback_start = ReplayClock::now();
     if (completion) {
         completion->encode_us = std::chrono::duration_cast<std::chrono::microseconds>(wait_start - encode_start).count();
         completion->wait_us = std::chrono::duration_cast<std::chrono::microseconds>(readback_start - wait_start).count();
         completion->gpu_commit_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            wait_start.time_since_epoch()).count();
+            (head ? prefix.commit : wait_start).time_since_epoch()).count();
         completion->gpu_complete_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             readback_start.time_since_epoch()).count();
         if (commands.GPUStartTime > 0 && commands.GPUEndTime >= commands.GPUStartTime)
             completion->gpu_us = uint64_t((commands.GPUEndTime - commands.GPUStartTime) * 1'000'000);
+        if (head) {
+            completion->split = true;
+            completion->prefix_encode_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                wait_start - prefix.commit).count();
+            if (head.GPUStartTime > 0 && head.GPUEndTime >= head.GPUStartTime && completion->gpu_us) {
+                completion->gpu_overlap_us = std::min(completion->prefix_encode_us, uint64_t(
+                    std::max(0.0, std::min(encode_end, head.GPUEndTime) - head.GPUStartTime) * 1'000'000));
+                completion->gpu_us = uint64_t(gpu_busy_seconds(head.GPUStartTime, head.GPUEndTime,
+                    commands.GPUStartTime, commands.GPUEndTime) * 1'000'000);
+            } else completion->gpu_us = 0;
+        }
     }
     if (commands.status != MTLCommandBufferStatusCompleted) {
         const auto offset = plan.complete ? plan.flip_writer.offset : plan.draws.back().packet.offset;
@@ -2096,7 +2146,7 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
         output.writer = plan.flip_writer;
         output.plan_us = elapsed_us(start);
         const int rc = run_ordered_compiled(plan, capture, artifacts, nullptr, nullptr, nil, nil, nil,
-                                            after_suspend, linear, input.initial_attachments, &state->cache, &output);
+                                            after_suspend, linear, input.initial_attachments, &state->cache, &output, input.async_gpu);
         if (rc) throw Error{rc == 77 ? "metal_unavailable" : "ordered_execution_failed", 0, 0, 0, "renderer"};
         return output;
     }

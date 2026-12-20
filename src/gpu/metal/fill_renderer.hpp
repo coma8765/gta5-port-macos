@@ -84,6 +84,15 @@ struct FillEncoder {
     FillEncoder& operator=(const FillEncoder&) = delete;
     int prepare(FillRenderer&, id<MTLCommandBuffer>, const FillBatch&);
     int prepare(FillRenderer&, id<MTLCommandBuffer>, const FillBatch&, bool recycle_outputs);
+    // Keep the prepared destinations and next dispatch across a queue-ordered split.
+    bool continue_on(id<MTLCommandBuffer> tail) {
+        if (!commands || !next || commands.status < MTLCommandBufferStatusCommitted ||
+            commands.status == MTLCommandBufferStatusError ||
+            !tail || tail.commandQueue != commands.commandQueue ||
+            tail.status != MTLCommandBufferStatusNotEnqueued) return false;
+        commands = tail;
+        return true;
+    }
     int group(std::size_t first, std::size_t count);
     int group(std::size_t first, std::size_t count, bool concurrent_if_disjoint);
     const std::vector<Destination>& destinations() const { return buffers; }

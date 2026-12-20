@@ -236,7 +236,7 @@ void cpu_gpu_selection() {
         char* plain[]{bin, image, action, nullptr};
         int argc = 3;
         const auto launch = live_profile::select_launch(argc, plain, "/local/build");
-        if (launch.arm64_batches != (action == mode) || launch.rosetta || launch.native_blocks || argc != 3)
+        if (launch.arm64_batches != (action == mode) || launch.rosetta || launch.native_blocks != (action == mode) || argc != 3)
             throw std::logic_error("incorrect CPU default");
     }
     char legacy[] = "--legacy-gpu-support";

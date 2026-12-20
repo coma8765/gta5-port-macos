@@ -1,7 +1,8 @@
 # Native ARM64 batching and caching
 
-The live launcher enables native ARM64 loop batching by default. The existing
-`--experimental-arm64-batching` selector still explicitly enables it. Set at most
+The live launcher enables native ARM64 loop batching by default. Real-time
+launches also enable the extended paths described below. Use
+`--experimental-arm64-batching` for the two byte loops alone. Set at most
 one CPU selector immediately after `--execute-launch`. Preparation modes do not
 enable batching. The low-level engine API still requires explicit activation.
 
@@ -43,8 +44,8 @@ Run `ctest --test-dir BUILD -R 'cpu\.(arm64_batches|complement_copy|rosetta)$'` 
 
 ## Experimental platform paths
 
-Select `--experimental-native-blocks` to keep the default batching and additionally
-try these operations on immutable guest code.
+Real-time mode enables the following operations on immutable guest code.
+Use `--experimental-native-blocks` to select them explicitly, including in legacy mode.
 
 * The engine profiles short backward JNZ edges. After eight visits it decodes
   a register-only body of up to twelve 32-bit operations ending in SUB by one.
@@ -110,8 +111,7 @@ The 150-frame live training input used neither the new register executor nor
 the REP batches. It did reuse 463,284,205 immutable instruction decisions.
 Classification calls fell from 488,465,924 to 25,181,719. These are adapter
 counts over the full launch. Concurrent host work and training instrumentation
-limit timing comparisons. Keep the extended paths opt-in until a representative
-workload shows an end-to-end benefit.
+limit timing comparisons. The SSH results below use separate, non-instrumented builds.
 
 ### SSH comparison on Apple M1 Pro
 

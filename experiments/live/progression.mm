@@ -649,7 +649,8 @@ SubmissionDisposition RealtimeProgression::submit(const Result& result, cpu::Eng
                    capture.sequence, ns(start), ns(retired), work.renderer_us, completed.gpu_us,
                    us(retired - writes_start), completed.plan_us, completed.encode_us,
                    completed.wait_us, completed.readback_us, completed.gpu_commit_ns,
-                   completed.gpu_complete_ns, slot_ticket, wait_ticket}, completed.rgba);
+                   completed.gpu_complete_ns, slot_ticket, wait_ticket, completed.prefix_encode_us, completed.gpu_overlap_us,
+                   completed.split}, completed.rgba);
     }
     return SubmissionDisposition::resume;
 } catch (const gpu::Error& e) {

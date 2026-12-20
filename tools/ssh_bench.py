@@ -235,9 +235,8 @@ def score(run, mode, args):
         require(not helpers, "unexpected Rosetta helper")
     # A legacy native runner can predate batching counters. Explicit
     # feature comparisons must prove which acceleration paths were enabled.
-    if mode == "native":
-        require(not blocks, "unexpected native blocks")
     if blocks:
+        require(bool(batches), "native blocks without ARM64 batching")
         required = {"native_block_iterations", "native_string_bytes", "plain_instruction_hits"}
         require(all(required <= b.keys() for b in blocks), "incomplete native block counters")
     if mode in ("unbatched", "rosetta"):
@@ -246,7 +245,17 @@ def score(run, mode, args):
         required = {"arm64_hits", "arm64_misses", "arm64_blocks", "arm64_bytes", "arm64_instructions"}
         require(batches and all(b.get("arm64_batches") == 1 and required <= b.keys() for b in batches),
                 "missing ARM64 batching marker")
-        require(bool(blocks) == (mode == "blocks"), "wrong native block mode")
+        if mode != "native":
+            require(bool(blocks) == (mode == "blocks"), "wrong native block mode")
+    synchronous = "--sync-gpu" in getattr(args, "custom_args", ())
+    has_split_metrics = any("gpu_split" in f for f in frames)
+    if synchronous or has_split_metrics:
+        for f in frames:
+            split = f.get("gpu_split")
+            overlap, prefix = f.get("gpu_overlap_us", -1), f.get("prefix_encode_us", -1)
+            require(type(split) is bool and 0 <= overlap <= prefix <= f["encode_us"]
+                    and (split or prefix == 0) and not (synchronous and split),
+                    "inconsistent asynchronous GPU timing")
     previous, ticket = 0, 0
     for seq, f in enumerate(frames, 1):
         require(f["sequence"] == seq and f["queue"] == frames[0]["queue"] > 0
@@ -265,6 +274,8 @@ def score(run, mode, args):
         windows["post_menu"] = window(frames, 965, len(frames), args.within_ms)
     result = dict(mode=mode, windows=windows, helpers=helpers, batches=batches, blocks=blocks,
                   nonblack=sum(f["nonblack_pixels"] > 0 for f in frames))
+    if has_split_metrics:
+        result["gpu_split_frames"] = sum(f["gpu_split"] for f in frames)
     if args.capture_unique:
         result["unique_images"] = unique_pngs(run)
     save(run / "summary.json", result)
@@ -288,11 +299,10 @@ def preflight():
         raise SystemExit(BUSY)
 
 
-def measure(root, build, run, mode, args, lock):
-    preflight()
-    run.mkdir()
+def live_command(root, build, run, mode, args):
     cmd = [build / "ps5_live", root / "input.ffpfsc", "--execute-launch"]
     options = {"rosetta": "--experimental-rosetta",
+               "batched": "--experimental-arm64-batching",
                "unbatched": "--unset-experimental-arm64-batching",
                "blocks": "--experimental-native-blocks"}
     if mode in options:
@@ -300,6 +310,13 @@ def measure(root, build, run, mode, args, lock):
     cmd += ["--shader-library", root / "shaders", "--headless-audio",
             "--realtime-gameplay", run / "observations", "--realtime-frames", str(args.frames),
             "--realtime-samples", run / "samples"]
+    return cmd + args.custom_args
+
+
+def measure(root, build, run, mode, args, lock):
+    preflight()
+    run.mkdir()
+    cmd = live_command(root, build, run, mode, args)
     save(run / "context.json", dict(command=list(map(str, cmd)), power=output("pmset", "-g"),
                                     thermal=output("pmset", "-g", "therm")))
     with (run / "stdout.log").open("w") as out, (run / "stderr.log").open("w") as err, \
@@ -421,6 +438,10 @@ def parse(argv):
     p.add_argument("-p", "--port", type=int)
     p.add_argument("--root", default="awbench", help="private directory name under remote home")
     p.add_argument("--prepare", type=Path, metavar="BUILD", help="install a portable Release build")
+    p.add_argument("--custom-args", type=shlex.split, default=[], metavar="ARGS",
+                   help="extra ps5_live runtime arguments for every mode")
+    p.add_argument("--custom-build-args", type=shlex.split, metavar="ARGS",
+                   help="configure and build --prepare locally, separating CMake configure and build options with --")
     p.add_argument("--image", type=Path, help="seed an absent remote game image")
     p.add_argument("--shaders", type=Path, help="seed a v2 shader library")
     p.add_argument("--prepare-only", action="store_true")
@@ -442,14 +463,34 @@ def parse(argv):
         p.error("require 1 <= warmup < frames <= 1803, positive runs and finite positive deadline")
     if a.prepare_only and not (a.prepare or a.image or a.shaders):
         p.error("specify --prepare, --image or --shaders")
+    if a.custom_build_args is not None and not a.prepare:
+        p.error("--custom-build-args requires --prepare BUILD")
+    reserved = {"--execute-launch", "--shader-library", "--experimental-realtime", "--headless-audio",
+                "--realtime-gameplay", "--realtime-frames", "--realtime-samples",
+                "--experimental-rosetta", "--experimental-arm64-batching",
+                "--unset-experimental-arm64-batching", "--experimental-native-blocks"}
+    for arg in a.custom_args:
+        if arg.split("=", 1)[0] in reserved:
+            p.error(f"{arg} is managed by the benchmark, use --backend or --frames for overrides")
     return a
+
+
+def build_local(build, options):
+    split = options.index("--") if "--" in options else len(options)
+    src = Path(__file__).resolve().parents[1]
+    subprocess.run(["cmake", "-S", src, "-B", build, "-DCMAKE_BUILD_TYPE=Release",
+                    "-DPS5_CPU=ON", "-DPS5_SSH_BENCH=ON", *options[:split]], check=True)
+    subprocess.run(["cmake", "--build", build, "--target", "ps5_live", *options[split+1:]], check=True)
 
 
 def client(argv):
     args = parse(argv)
+    if args.custom_build_args is not None:
+        build_local(args.prepare, args.custom_build_args)
     source = Path(__file__).read_bytes()
     # Keep payload paths local. Only send flags denoting which inputs are present.
     remote_args = dict(vars(args), prepare=bool(args.prepare), image=bool(args.image), shaders=bool(args.shaders))
+    remote_args.pop("custom_build_args")
     bootstrap = (f"import sys; source=sys.stdin.buffer.read({len(source)}); "
                  "exec(compile(source,'ssh_bench.py','exec'))")
     ssh = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes"]
