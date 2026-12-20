@@ -5,6 +5,9 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#ifdef PS5_TEST_RO_TLB
+#include <unicorn/x86-checked-guard.h>
+#endif
 
 using namespace ps5::cpu;
 using namespace std::chrono_literals;
@@ -65,6 +68,57 @@ void transitions() {
     check(cpu->gpu_readable(base, 3 * page), "splitting removed GPU permission");
     check(memory.write(base, marker) == CopyResult::ok &&
           memory.write(target, marker) == CopyResult::protected_access, "checked permission split");
+}
+
+#ifdef PS5_TEST_RO_TLB
+// The adapter only exposes R/RW transitions. Exercise read revocation
+// directly on the same checked engine and translated load.
+void revoke_read(unsigned perms) {
+    // Use a different TLB index from code so the exit fetch cannot evict the load.
+    constexpr auto data_page = base + 4096;
+    uc_x86_checked_guard guard{};
+    guard.eligible = [](const uint8_t*, size_t) { return false; };
+    uc_engine* uc{};
+    check(uc_open(UC_ARCH_X86, UC_MODE_64, &uc) == UC_ERR_OK, "open engine");
+    check(uc_x86_set_checked_guard_v3(uc, &guard) == UC_ERR_OK, "checked guard");
+    check(uc_mem_map(uc, code, 4096, UC_PROT_READ | UC_PROT_EXEC) == UC_ERR_OK &&
+          uc_mem_map(uc, data_page, 4096, perms) == UC_ERR_OK, "map checked pages");
+    constexpr uint8_t load[]{0x8b, 0x07, 0x8b, 0x07}; // mov eax,[rdi] twice
+    check(uc_mem_write(uc, code, load, sizeof(load)) == UC_ERR_OK &&
+          uc_reg_write(uc, UC_X86_REG_RDI, &data_page) == UC_ERR_OK, "prepare load");
+    const auto run_load = [&] { return uc_emu_start(uc, code, code + sizeof(load), 0, 0); };
+    check(run_load() == UC_ERR_OK, "warm read translation");
+    check(uc_mem_protect(uc, data_page, 4096, perms & ~UC_PROT_READ) == UC_ERR_OK, "revoke read");
+    check(run_load() == UC_ERR_READ_PROT, "stale readable TLB entry");
+    check(uc_close(uc) == UC_ERR_OK, "close engine");
+}
+#endif
+
+void checked_read_only() {
+    auto cpu = unicorn();
+    enable_native_instruction_guard(*cpu);
+    cpu->map(code, page, 5);
+    // mov eax, [rdi]; add eax, [rdi]; int3; mov [rdi], eax; int3
+    cpu->write(code, std::array<uint8_t, 8>{0x8b, 0x07, 0x03, 0x07, 0xcc, 0x89, 0x07, 0xcc});
+    cpu->map(base, page, 6);
+    const auto at = base + page - 5;
+    cpu->write(at, std::array<uint8_t, 4>{7, 0, 0, 0});
+    cpu->protect_data(base, page, 4);
+    const auto load = run(*cpu, code, at);
+    check(load.reason == Reason::service && load.state.rax == 14, "repeated read-only load");
+    const auto denied = run(*cpu, code + 5, at);
+    check(denied.reason == Reason::fault && denied.detail == "write_protected" &&
+          denied.fault_address == at, "warm read-only page writable");
+    const auto cross = run(*cpu, code, base + page - 2);
+    check(cross.reason == Reason::fault && cross.detail == "read_unmapped",
+          "read-only page crossing missed fault");
+    cpu->protect_data(base, page, 6);
+    cpu->write(at, std::array<uint8_t, 4>{9, 0, 0, 0});
+    cpu->protect_data(base, page, 4);
+    const auto again = run(*cpu, code, at);
+    check(again.reason == Reason::service && again.state.rax == 18, "stale read-only translation");
+    const auto text = run(*cpu, code, code);
+    check(text.reason == Reason::service && text.state.rax == 0x0e060f16, "read executable text");
 }
 
 void gpu_dependencies() {
@@ -257,6 +311,11 @@ void invalid_ranges() {
 
 int main() try {
     transitions();
+    checked_read_only();
+#ifdef PS5_TEST_RO_TLB
+    revoke_read(UC_PROT_READ);
+    revoke_read(UC_PROT_READ | UC_PROT_EXEC);
+#endif
     invalid_ranges();
     gpu_dependencies();
 } catch (const std::runtime_error& error) {

@@ -311,16 +311,19 @@ static void vectors() {
            result.state.rip == code + 9, "unqualified_division");
 }
 
-static void partial_page(uint64_t size) {
+static void partial_page(uint64_t size, bool guarded) {
     constexpr uint64_t base = code + 4096;
     const auto end = base + size;
     auto cpu = unicorn();
     cpu->map(code, 4096, 5);
     cpu->map_tail(base, size);
+    if (guarded) enable_native_instruction_guard(*cpu);
     constexpr uint8_t program[] = {
         0x48, 0x89, 0x07, 0xcc, // mov [rdi],rax
         0x48, 0x8b, 0x07, 0xcc, // mov rax,[rdi]
         0xc5, 0xf8, 0x11, 0x07, 0xcc, // vmovups [rdi],xmm0
+        0x48, 0x89, 0x07, // mov [rdi],rax
+        0x48, 0x89, 0x47, 0x04, // mov [rdi+4],rax
         0xff, 0xd0, // call rax
     };
     cpu->write(code, program);
@@ -337,7 +340,14 @@ static void partial_page(uint64_t size) {
         auto thread = cpu->create({.rip = pc, .rax = payload, .rdi = address});
         return cpu->run(thread, 4, Clock::now() + 1s);
     };
-    expect(run(code + 4, end - 8).state.rax == 0, "tail_partial_copy");
+    auto first = cpu->create({.rip = code + 4, .rax = payload, .rdi = end - 8});
+    expect(cpu->run(first, 4, Clock::now() - 1s).reason == Reason::cancelled &&
+           !cpu->began_execution(), "tail_initial_deadline");
+    expect(cpu->run(first, 4, Clock::now() + 1s, code + 4).reason == Reason::stopped &&
+           !cpu->began_execution(), "tail_initial_stop");
+    auto load_once = cpu->run(first, 4, Clock::now() + 1s, code + 7);
+    expect(load_once.reason == Reason::stopped && load_once.state.rax == 0 &&
+           cpu->began_execution(), "tail_partial_copy");
     expect(run(code, end - 8).reason == Reason::service &&
            mem.read(end - 8, word) == CopyResult::ok && std::bit_cast<uint64_t>(word) == payload,
            "tail_guest_store");
@@ -360,6 +370,12 @@ static void partial_page(uint64_t size) {
     auto denied = run(code, end);
     expect(denied.reason == Reason::fault && denied.detail == "write_protected" &&
            denied.fault_address == end, "tail_store_allowed");
+
+    // Only the second store can be rolled back, even in a single TB.
+    auto second = run(code + sizeof(program) - 9, end - 8);
+    expect(second.reason == Reason::fault && second.fault_address == end &&
+           mem.read(end - 8, word) == CopyResult::ok &&
+           std::bit_cast<uint64_t>(word) == payload, "tail_second_store");
 
     // The next fetch can fault before the next instruction hook runs.
     constexpr auto call = code + sizeof(program) - 2;
@@ -391,8 +407,10 @@ static void replace_translated_text() {
 int main() try {
     replace_translated_text();
     vectors();
-    partial_page(32);
-    partial_page(31);
+    for (bool guarded : {false, true}) {
+        partial_page(32, guarded);
+        partial_page(31, guarded);
+    }
     smoke();
     permissions();
     isolation();

@@ -1,0 +1,92 @@
+--- a/qemu/include/exec/cpu-defs.h
++++ b/qemu/include/exec/cpu-defs.h
+@@ -116,6 +116,10 @@
+             /* Addend to virtual address to get host address.  IO accesses
+                use the corresponding iotlb value.  */
+             uintptr_t addend;
++#if defined(PS5_EXPERIMENTAL_PAGE_HOOK_TLB) && defined(TARGET_X86_64) && defined(__aarch64__)
++            /* Uses existing padding. Copied and flushed with the entry. */
++            target_ulong checked_load;
++#endif
+         };
+         /* padding to get a power of two size */
+         uint8_t dummy[1 << CPU_TLB_ENTRY_BITS];
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -355,6 +355,12 @@
+ static inline bool tlb_hit_page_anyprot(struct uc_struct *uc, CPUTLBEntry *tlb_entry,
+                                         target_ulong page)
+ {
++#if defined(PS5_EXPERIMENTAL_PAGE_HOOK_TLB) && defined(TARGET_X86_64) && defined(__aarch64__)
++    /* The ordinary comparators may all have TLB_INVALID_MASK set. */
++    if (tlb_entry->checked_load == page) {
++        return true;
++    }
++#endif
+     return tlb_hit_page(uc, tlb_entry->addr_read, page) ||
+            tlb_hit_page(uc, tlb_addr_write(tlb_entry), page) ||
+            tlb_hit_page(uc, tlb_entry->addr_code, page);
+@@ -985,10 +991,20 @@
+        permissions and invokes hooks normally after refilling. Never mark
+        the code comparison, which is independent of READ/WRITE hooks. */
+     const int rw = UC_PROT_READ | UC_PROT_WRITE;
+-    if ((section->mr->perms & rw) != rw || hook_engine->snapshot_level ||
++    const bool blocked = hook_engine->snapshot_level ||
+         memory_hook_on_page(hook_engine->hook[UC_HOOK_MEM_READ_IDX].head, paddr_page) ||
+         memory_hook_on_page(hook_engine->hook[UC_HOOK_MEM_READ_AFTER_IDX].head, paddr_page) ||
+-        memory_hook_on_page(hook_engine->hook[UC_HOOK_MEM_WRITE_IDX].head, paddr_page)) {
++        memory_hook_on_page(hook_engine->hook[UC_HOOK_MEM_WRITE_IDX].head, paddr_page);
++#if defined(PS5_EXPERIMENTAL_PAGE_HOOK_TLB) && defined(TARGET_X86_64)
++    /* Only a normal translated load may use this comparator. Never relax
++       addr_read or addr_write for atomic_mmu_lookup or helper accesses.
++       Reject short pages, MMIO, watchpoints and byte swapping by requiring
++       the original read comparator to match the unmodified page. */
++    const bool direct_ro = hook_engine->x86_checked_guard && is_ram &&
++        !blocked && (section->mr->perms & rw) == UC_PROT_READ &&
++        tn.addr_read == vaddr_page;
++#endif
++    if ((section->mr->perms & rw) != rw || blocked) {
+         /* Keep the read and write comparison flags consistent for RMW. */
+         tn.addr_read |= TLB_INVALID_MASK;
+         tn.addr_write |= TLB_INVALID_MASK;
+@@ -1005,6 +1021,9 @@
+     }
+ #endif
+
++#if defined(PS5_EXPERIMENTAL_PAGE_HOOK_TLB) && defined(TARGET_X86_64) && defined(__aarch64__)
++    tn.checked_load = direct_ro ? vaddr_page : tn.addr_read;
++#endif
+     copy_tlb_helper_locked(te, &tn);
+     tlb_n_used_entries_inc(env, mmu_idx);
+ }
+--- a/qemu/tcg/aarch64/tcg-target.inc.c
++++ b/qemu/tcg/aarch64/tcg-target.inc.c
+@@ -1753,7 +1753,11 @@
+
+     /* Load the tlb comparator into X0, and the fast path addend into X1.  */
+     tcg_out_ld(s, TCG_TYPE_TL, TCG_REG_X0, TCG_REG_X1, is_read
++#if defined(PS5_EXPERIMENTAL_PAGE_HOOK_TLB) && defined(TARGET_X86_64)
++               ? offsetof(CPUTLBEntry, checked_load)
++#else
+                ? offsetof(CPUTLBEntry, addr_read)
++#endif
+                : offsetof(CPUTLBEntry, addr_write));
+     tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_X1, TCG_REG_X1,
+                offsetof(CPUTLBEntry, addend));
+--- a/uc.c
++++ b/uc.c
+@@ -1836,8 +1836,14 @@
+                 ((perms & UC_PROT_EXEC) == 0)) {
+                 remove_exec = true;
+             }
++            const bool revoke_read = (mr->perms & UC_PROT_READ) && !(perms & UC_PROT_READ);
+             mr->perms = perms;
+             uc->readonly_mem(mr, (perms & UC_PROT_WRITE) == 0);
++            /* RO -> NONE and RX -> X leave readonly unchanged. Invalidate
++               immediately, even if a later region fails to split. */
++            if (uc->arch == UC_ARCH_X86 && revoke_read) {
++                uc->tcg_flush_tlb(uc);
++            }
+
+         } else {
+             if (!split_mmio_region(uc, mr, addr, len, false)) {

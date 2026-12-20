@@ -1,6 +1,7 @@
 # Keep configuration offline. The documented prerequisite is the source
 # archive, which also accompanies existing prepared benchmark prefixes.
 option(PS5_OPTIMIZED_UNICORN "Prefer the checked Apple Silicon Unicorn build" ON)
+option(PS5_CPU_RO_TLB "Use direct checked ARM64 loads on read-only RAM pages" ON)
 set(PS5_UNICORN_ARCHIVE "" CACHE FILEPATH "Pinned Unicorn 2.1.4 source tarball")
 set(archive "${PS5_UNICORN_ARCHIVE}")
 if(NOT archive)
@@ -15,6 +16,10 @@ set(prefix "${UNICORN_ROOT}")
 if(PS5_OPTIMIZED_UNICORN AND archive AND CMAKE_BUILD_TYPE STREQUAL "Release")
     set(recipe "${CMAKE_CURRENT_LIST_DIR}/../jit-lock")
     set(inputs "${archive}" "${recipe}/build.sh" "${recipe}/runtime.patch" "${recipe}/dispatch.patch")
+    if(PS5_CPU_RO_TLB)
+        set(PS5_CPU_RO_TLB ON)
+        list(APPEND inputs "${recipe}/ro-tlb.patch")
+    endif()
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${inputs})
     set(key "${CMAKE_CXX_COMPILER}:${CMAKE_CXX_COMPILER_VERSION}:${CMAKE_OSX_SYSROOT}")
     foreach(input IN LISTS inputs)
@@ -30,7 +35,7 @@ if(PS5_OPTIMIZED_UNICORN AND archive AND CMAKE_BUILD_TYPE STREQUAL "Release")
     if(NOT prefix OR NOT EXISTS "${prefix}/lib/libunicorn.a" OR
        NOT EXISTS "${prefix}/include/unicorn/x86-resident-dispatch.h")
         message(STATUS "Building pinned Unicorn with checked dispatch and JIT protection")
-        execute_process(COMMAND bash "${recipe}/build.sh" "${archive}" install "${deps}"
+        execute_process(COMMAND bash "${recipe}/build.sh" "${archive}" install "${deps}" "${PS5_CPU_RO_TLB}"
             COMMAND_ERROR_IS_FATAL ANY)
         file(STRINGS "${deps}/prefix" prefix LIMIT_COUNT 1)
     endif()

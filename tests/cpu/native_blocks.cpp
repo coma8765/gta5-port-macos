@@ -29,7 +29,7 @@ struct Machine {
         if (fast) enable_native_blocks(*cpu);
     }
     unsigned prepare(const Bytes& program, uint64_t count, uint64_t dst) {
-        cpu->write(code,program);
+        if (!program.empty()) cpu->write(code,program);
         std::array<uint8_t,8192> seed{};
         for (unsigned i=0; i<seed.size(); ++i) seed[i] = uint8_t(i*13+17);
         cpu->write(data,seed);
@@ -151,6 +151,33 @@ void decision_cache() {
     if (m.step(next(),10,code+3).reason!=Reason::stopped ||
         native_block_stats(*m.cpu).plain_hits!=4)
         throw std::runtime_error("near checkpoint was cached");
+}
+
+void register_boundaries() {
+    // Chain dependent register operations, observe flags and fault after
+    // materializing the result. Force a deadline poll on each successive op.
+    const Bytes program{0x01,0xd0, 0x48,0x89,0xc1, 0x31,0xca, 0x48,0x29,0xd1,
+                        0x39,0xca, 0x9c,0x5f, 0x48,0x8b,0x00};
+    Machine ref(false,false), checked(true,true);
+    // Keep the same translated block as checkpoint and budget change.
+    ref.cpu->write(code,program);
+    checked.cpu->write(code,program);
+    unsigned index = 0;
+    for (unsigned offset : {0,2,5,7,10,12,13,14}) {
+        ++index;
+        for (unsigned budget : {index,1024+index,2000u}) {
+            auto a = ref.prepare({},1,data), b = checked.prepare({},1,data);
+            const auto stop = budget == 2000 ? code+offset : 0;
+            auto x = ref.step(a,budget,stop), y = checked.step(b,budget,stop);
+            if (x != y) throw std::runtime_error("register boundary diverged");
+            if (x.reason != Reason::fault) {
+                x = ref.step(a,100);
+                y = checked.step(b,100);
+            }
+            if (x != y || x.reason != Reason::fault || !x.fault)
+                throw std::runtime_error("resumed register state diverged");
+        }
+    }
 }
 
 void controls(bool guard) {
@@ -298,6 +325,7 @@ void bench(const char* name, const Bytes& program, unsigned count, bool fast, un
 }
 
 int main(int argc,char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--register-reuse") register_boundaries();
     profile_policy();
     warm_loops();
     decision_cache();

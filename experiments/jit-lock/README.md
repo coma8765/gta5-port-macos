@@ -55,3 +55,37 @@ They include API boundaries and any translation work inside the sample.
 Timing varied with host load. Treat small control differences as noise.
 These loops isolate specific paths and do not predict frame time. Measure
 the full workload centrally before adopting the optional library.
+
+## Checked read-only RAM loads
+
+Pinned Release builds use direct ARM64 loads from ordinary readable, non-writable RAM, including readable
+executable pages. This option only affects the checked
+Unicorn build and requires the native instruction guard at run time.
+
+Generated loads compare a separate tag in existing TLB padding. The tag
+travels with the entry through victim swaps and participates in page
+invalidation. Stores, helper reads and atomic operations keep their original
+permission tags. Snapshot, hooked and special pages keep the slow path.
+Run `cpu.protect` to check repeated loads, protection transitions, denied
+stores and a fault crossing into an unmapped page.
+
+## Register reuse
+
+By default, the checked ARM64 translator retains TCG globals across code hooks on a
+subset of immutable x86 register operations.
+The adapter qualifies only register forms of ADD, OR, AND, SUB, XOR, CMP,
+TEST and MOV with an optional REX prefix. Their code callbacks cannot
+apply guest corrections, including on the deadline path. TCG still
+synchronizes globals to memory before callbacks and preserves the existing
+PC, cancellation, stop and budget checks. Run `ctest --test-dir BUILD -R
+cpu.register_reuse` for the stop, resume, fault and flags comparison.
+
+## Opt-outs for comparison
+
+Set `PS5_TCG_REGISTER_REUSE=0` to discard register assignments at checked
+hooks or `PS5_CLASSIC_GUARD_STORES=1` to emit the original execution and
+rollback stores. Both variables are read when installing the guard.
+Configure with `-DPS5_CPU_RO_TLB=OFF` to disable direct read-only loads or
+`-DPS5_CPU_REUSE_MXCSR=OFF` to restore scalar flag checks and writes.
+The original external Unicorn path remains available via
+`-DPS5_OPTIMIZED_UNICORN=OFF` and a matching `UNICORN_ROOT`.

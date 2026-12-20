@@ -1,3 +1,8 @@
+option(PS5_CPU_REUSE_MXCSR "Skip redundant sticky flag work in checked scalar VEX operations" ON)
+if(NOT PS5_CPU_REUSE_MXCSR)
+    add_compile_definitions(PS5_CPU_CLASSIC_MXCSR)
+endif()
+
 if(BUILD_TESTING AND PS5_CPU)
     add_test(NAME cpu_serialized_report COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/cpu/test_serialized.py")
@@ -48,6 +53,11 @@ if(BUILD_TESTING)
     ps5_sign_cpu(native_blocks_test)
     add_test(NAME cpu.native_blocks COMMAND native_blocks_test)
     set_tests_properties(cpu.native_blocks PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+    if(PS5_BUILT_CHECKED_CPU)
+        add_test(NAME cpu.register_reuse COMMAND native_blocks_test --register-reuse)
+        set_tests_properties(cpu.register_reuse PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            ENVIRONMENT "PS5_TCG_REGISTER_REUSE=1")
+    endif()
     add_executable(shifts_test tests/cpu/shifts.cpp)
     target_link_libraries(shifts_test PRIVATE ps5_cpu)
     ps5_sign_cpu(shifts_test)
