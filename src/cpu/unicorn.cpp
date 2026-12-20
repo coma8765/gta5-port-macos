@@ -282,6 +282,18 @@ class Unicorn final : public Engine, private CheckedInstructionState {
     // this instruction, conservatively declining any possible pattern.
     static bool native_guard_eligible(const uint8_t* op, size_t size) {
         if (size < 3 || size > 9 || size == 7) return true;
+        // Only decoded C5 forms that correct_vex always delegates. VMOVUPS
+        // cannot encode the extended SIB handled by vector_step. Preserve
+        // reserved-vvvv rejection and the wide VMOVUPD memory correction.
+        if (op[0] == 0xc5 && size >= 4) {
+            if (op[2] == 0x10 || op[2] == 0x11) {
+                const auto pp = op[1] & 3;
+                return pp >= 2 || (pp == 0 && (op[1] & 0x78) == 0x78) ||
+                    (pp == 1 && (!(op[1] & 4) || op[3] >= 0xc0));
+            }
+            if (op[2] == 0x28 || op[2] == 0x29 || op[2] == 0x2a || op[2] == 0x2c)
+                return true;
+        }
         if ((op[0] & 0xfe) == 0xc4) return false;
         if (size == 3)
             return !((op[0] == 0x8b && op[1] == 0x45) ||
