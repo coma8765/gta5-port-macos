@@ -305,7 +305,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (map == 1 && pp == 1 && wide && direct && opcode == 0xfc) {
         kind = Kind::add_bytes;
     } else if (map == 2 && pp == 1 && !w &&
-               ((opcode == 0x58 && (!wide || relative)) || (opcode == 0x18 && !wide && relative))) {
+               ((opcode == 0x58 && (!wide || relative)) || (opcode == 0x18 && relative))) {
         if (lhs) return {};
         kind = Kind::broadcast; // VPBROADCASTD or RIP-relative VBROADCASTSS
         length = 4;

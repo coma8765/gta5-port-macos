@@ -783,6 +783,18 @@ void avx2_integer_moves() {
           "VMOVDQA aligned RIP-relative YMM load");
 
 
+    auto ss = program({
+        0xc4, 0xe2, 0x7d, 0x18, 0x05, 0xf3, 0x1f, 0, 0, // vbroadcastss 8179(%rip), %ymm0
+        0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+    });
+    const auto scalar = std::bit_cast<std::array<uint8_t, 4>>(uint32_t{0xffc00001});
+    ss->write(data + page - 4, scalar);
+    const auto ss_thread = ss->create({.rip = code, .rdi = data});
+    Words repeated;
+    repeated.fill(0xffc00001);
+    check(run(*ss, ss_thread, 3).trap_pc == code + 13 && read(*ss, data) == std::bit_cast<Ymm>(repeated),
+          "VBROADCASTSS bounded m32 load preserves NaN payload");
+
     // Each source ends exactly at the last readable byte.
     auto cpu = program({
         0xc4, 0xe2, 0x7d, 0x58, 0x05, 0xf3, 0x1f, 0, 0, // vpbroadcastd 8179(%rip), %ymm0
