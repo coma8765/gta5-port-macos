@@ -45,7 +45,7 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     target_link_libraries(live_backing_test PRIVATE ps5_runtime)
     add_test(NAME runtime.live_backing COMMAND live_backing_test)
 
-    foreach(name IN ITEMS scoped_memory scoped_cxx scoped_posix scoped_printf scoped_direct scoped_map scoped_vm scoped_process scoped_entry scoped_callback)
+    foreach(name IN ITEMS scoped_memory scoped_cxx scoped_posix scoped_printf scoped_direct scoped_map scoped_batch scoped_vm scoped_process scoped_entry scoped_callback)
         set(group services)
         if(name STREQUAL "scoped_entry" OR name STREQUAL "scoped_callback")
             set(group runtime)

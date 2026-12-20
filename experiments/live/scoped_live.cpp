@@ -1,5 +1,6 @@
 #include "scoped_live.hpp"
 #include "scoped_entry.hpp"
+#include "services/scoped_batch.hpp"
 #include "scoped_callback.hpp"
 #include "runtime/module_read.hpp"
 #include "runtime/session.hpp"
@@ -13,7 +14,7 @@ namespace ps5::runtime::live_profile {
 namespace {
 struct Progress {
     uint64_t calls{}, pc{}, trap{}, caller{}, fault{};
-    uint64_t fill_bytes{};
+    uint64_t fill_bytes{}, batches{}, batch_result{};
     std::string nid;
     bool executed{};
     void print(std::string_view reason) const {
@@ -22,6 +23,7 @@ struct Progress {
             reason = "scoped_execution_error";
         std::cout << std::boolalpha << "{\"executed\":" << executed
                   << ",\"reason\":\"" << reason << "\",\"service_count\":" << calls
+                  << ",\"batches\":" << batches << ",\"batch_result\":" << batch_result
                   << ",\"fill_bytes\":" << fill_bytes
                   << ",\"guest_pc\":" << pc << ",\"trap_pc\":" << trap << ",\"return_pc\":" << caller
                   << ",\"fault_address\":" << fault << ",\"nid\":\""
@@ -49,6 +51,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedVm vm;
     services::ScopedDirect direct;
     services::ScopedMap mappings;
+    const auto map_direct = [&](const cpu::Registers& args) {
+        return mappings.map(engine, args,
+            [&](auto start, auto size) { return vm.contains(start, size); },
+            [&](auto start, auto size) { return direct.contains(start, size); });
+    };
     services::ScopedPosix posix;
     services::Heap heap;
     engine.map(heap.base, heap.capacity, 6);
@@ -140,10 +147,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         else if (b.required.module == "libkernel.prx" && nid == services::munmap_nid)
             value = mappings.overlaps_virtual(regs.rdi, regs.rsi) ? 0x80020010u : vm.munmap(regs.rdi, regs.rsi);
         else if (b.required.module == "libkernel.prx" && nid == services::scoped_map_nid)
-            value = mappings.map(engine, regs,
-                [&](auto start, auto size) { return vm.contains(start, size); },
-                [&](auto start, auto size) { return direct.contains(start, size); });
-        else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_direct_nids, nid)) {
+            value = map_direct(regs);
+        else if (b.required.module == "libkernel.prx" && nid == services::scoped_batch_nid) {
+            ++progress.batches;
+            value = progress.batch_result = services::scoped_batch(engine, regs, map_direct);
+        } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_direct_nids, nid)) {
             if (nid == services::scoped_direct_nids[2] && direct.valid_span(regs.rdi, regs.rsi) &&
                 mappings.overlaps_physical(regs.rdi, regs.rsi))
                 value = 0x80020010u; // EBUSY, active mapping
@@ -155,8 +163,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_cxx_nids, nid))
             value = cxx.dispatch(nid, engine.memory(), regs);
         else if (b.required.module == "libc.prx" && nid == services::memset_nid &&
-                 regs.rdx > services::max_memset_bytes && mappings.overlaps_virtual(regs.rdi, regs.rdx))
-        {
+                 regs.rdx > services::max_memset_bytes && mappings.overlaps_virtual(regs.rdi, regs.rdx)) {
             progress.fill_bytes = regs.rdx;
             check(vm.contains(regs.rdi, regs.rdx), "cross_reservation_fill");
             value = mappings.fill(engine.memory(), regs.rdi, regs.rsi, regs.rdx);

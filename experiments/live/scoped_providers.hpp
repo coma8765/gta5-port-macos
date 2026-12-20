@@ -5,6 +5,7 @@
 #include "services/scoped_cxx.hpp"
 #include "services/scoped_memory.hpp"
 #include "services/scoped_vm.hpp"
+#include "services/scoped_batch.hpp"
 #include "services/scoped_printf.hpp"
 #include "services/scoped_direct.hpp"
 #include "services/scoped_map.hpp"
@@ -81,7 +82,7 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
         if (dep.library == "libkernel") {
             install_group(services::scoped_pthread_nids, 0x300);
             install_group(services::scoped_direct_nids, 0x400);
-            install_group(std::array{services::scoped_map_nid}, 0x410);
+            install_group(std::array{services::scoped_map_nid, services::scoped_batch_nid}, 0x410);
             dep.exports.push_back({std::string(services::reserve_virtual_range_nid),
                                    SymbolKind::function, scoped_services + 0x100});
             dep.exports.push_back({std::string(services::munmap_nid),
