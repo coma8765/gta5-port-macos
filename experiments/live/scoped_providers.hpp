@@ -23,6 +23,8 @@
 #include "services/scoped_np_manager.hpp"
 #include "services/scoped_game_update.hpp"
 #include "services/scoped_modules.hpp"
+#include "services/scoped_optional.hpp"
+#include "services/scoped_trophy.hpp"
 #include "services/scoped_process.hpp"
 #include "services/native_libc.hpp"
 #include "services/native_objects.hpp"
@@ -182,13 +184,17 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             install_group(std::array{ScopedUpdateModule::unload_nid}, 0x580);
         if (dep.startup == NativeStartup::offline_lazy && dep.exports.empty() &&
             dep.module == dep.library && dep.dependency == dep.module + ".prx") {
-            if (dep.library == "libSceGameUpdate") {
+            auto offline = [&](std::string_view library, const auto& nids, uint64_t offset) {
+                if (dep.library != library) return;
                 dep.startup = NativeStartup::stateless;
-                install_group(services::scoped_game_update_nids, 0x560);
-            } else if (dep.library == "libSceNpManager") {
-                dep.startup = NativeStartup::stateless;
-                install_group(services::scoped_np_manager_nids, 0x590);
-            }
+                install_group(nids, offset);
+            };
+            offline("libSceGameUpdate", services::scoped_game_update_nids, 0x560);
+            offline("libSceNpManager", services::scoped_np_manager_nids, 0x590);
+            offline("libSceGameLiveStreaming", services::scoped_stream_nids, 0x5b0);
+            offline("libSceNpSessionSignaling", services::scoped_signaling_nids, 0x5c0);
+            offline("libSceErrorDialog", services::scoped_error_nids, 0x5d0);
+            offline("libSceNpTrophy2", services::scoped_trophy_nids, 0x5e0);
         }
         if (dep.dependency == "libSceJson2.prx" && dep.module == "libSceJson" &&
             dep.library == "libSceJson2" && dep.startup == NativeStartup::offline_lazy && dep.exports.empty()) {

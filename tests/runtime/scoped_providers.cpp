@@ -201,11 +201,46 @@ void game_update_lifecycle(cpu::Engine& engine) {
     engine.write(params, original);
 }
 
+void trophy_lifecycle(cpu::Engine& engine) {
+    constexpr std::array<std::string_view, 7> expected{
+        "Bagshr7OQ6Q", "Gz1rmUZpROM", "bIDov3wBu5Q", "d8P11CI40KE",
+        "sUXGfNMalIo", "sysY2FHYff4", "wVqxM58sIKs"};
+    check(services::scoped_trophy_nids == expected, "Trophy2 export identity");
+    const auto& [context, handle, reg, free_handle, subscribe, free_context, unsubscribe] = expected;
+    services::ScopedTrophy trophy, independent;
+    auto call = [&](std::string_view nid, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0, uint64_t d = 0) {
+        return trophy.dispatch(nid, engine.memory(), {.rdi = a, .rsi = b, .rdx = c, .rcx = d});
+    };
+    constexpr uint64_t out = slots + 4096 - 16;
+    using Words = std::array<uint32_t, 4>;
+    const auto original = load<std::array<uint8_t, 16>>(engine, out);
+    constexpr Words poison{UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    engine.write(out, std::bit_cast<std::array<uint8_t, 16>>(poison));
+    for (auto nid : {context, handle}) {
+        for (auto address : std::array<uint64_t, 4>{0, text, out + 13, UINT64_MAX - 1})
+            stops("invalid_trophy_memory", [&] { call(nid, address); });
+    }
+    check(load<Words>(engine, out) == poison, "Trophy2 failed output modified guest memory");
+    check(!call(context, out, 1, 5, 7) && !call(handle, out + 12) &&
+          load<Words>(engine, out) == Words{1, UINT32_MAX, UINT32_MAX, 1},
+          "Trophy2 initial IDs or output width");
+    check(!call(reg, 1, 1) && !call(free_handle, 1) && !call(free_context, 1) &&
+          !call(reg, 1, UINT32_MAX, 1) && !call(free_context, 1), "Trophy2 offline registration");
+    check(!call(context, out + 4, 2, 6) && !call(handle, out + 8) &&
+          load<Words>(engine, out) == Words{1, 2, 1, 1}, "Trophy2 sequential contexts and fixed handle");
+    check(!independent.dispatch(context, engine.memory(), {.rdi = out + 4, .rsi = 2}) &&
+          load<uint32_t>(engine, out + 4) == 1, "Trophy2 session isolation");
+    check(!call(subscribe) && !call(subscribe, text, token) && !call(unsubscribe) &&
+          !engine.began_execution(), "Trophy2 offline callbacks");
+    stops("unsupported_trophy_call", [&] { call("4IzqhhUQ3nk"); }); // GetGameInfo
+    engine.write(out, original);
+}
+
 void scoped_module_counts() {
     using Modules = services::ScopedModules;
-    constexpr std::array<uint64_t, 16> ids{
+    constexpr std::array<uint64_t, 17> ids{
         0x06, 0x0b, 0x1b, 0x81, 0x88, 0x96, 0xa0, 0xa5,
-        0xa8, 0xa9, 0xab, 0xac, 0xcf, 0x10b, 0x10d, 0x112};
+        0xa8, 0xa9, 0xab, 0xac, 0xcf, 0x10b, 0x10d, 0x110, 0x112};
     static_assert(Modules::supports(0x112) && !Modules::supports(0x100000112ULL));
     constexpr uint32_t unloaded = 0x805a1001;
     Modules modules, independent;
@@ -233,6 +268,65 @@ void scoped_module_counts() {
         check(!modules.unload(id) && modules.loaded(id) && !modules.unload(id) &&
               !modules.loaded(id) && modules.unload(id) == unloaded,
               "scoped module unbalanced reference count");
+}
+
+void optional_lifecycle() {
+    auto engine = cpu::unicorn();
+    engine->map(slots, 8192, 6);
+    constexpr uint64_t end = slots + 8192, params = end - 40;
+    services::ScopedOptional service, independent;
+    auto call = [&](std::string_view nid, uint64_t arg = 0) {
+        return service.dispatch(nid, engine->memory(), {.rdi = arg});
+    };
+    constexpr std::array<std::string_view, 4> streaming{
+        "kvYEw2lBndk", "9yK6Fk8mKOQ", "OIIm19xu+NM", "lK8dLBNp9OE"};
+    constexpr std::array<std::string_view, 2> signaling{"ysmw6J-P8Ak", "CqJuNXo5yiM"};
+    constexpr std::string_view dialog = "I88KChlynSs";
+    check(services::scoped_stream_nids == streaming && services::scoped_signaling_nids == signaling &&
+          services::scoped_error_nids == std::array{dialog}, "optional export identity");
+    const auto& [start, stop, program, status] = streaming;
+    const auto& [signal_init, signal_term] = signaling;
+    constexpr uint32_t invalid = 0x80a00002, inactive = 0x80a00004;
+    check(call(stop) == inactive && call(program) == inactive && call(status) == inactive &&
+          call(start, 0x100004000ULL) == invalid && !call(start, 0x4000) &&
+          call(start) == invalid && call(start, 0x4000) == 0x80a00003, "streaming initialization");
+    using Image = std::array<uint8_t, 8192>;
+    Image expected;
+    expected.fill(0xa5);
+    engine->write(slots, expected);
+    check(call(program) == invalid && call(status) == invalid &&
+          call(program, end - 0x134c + 1) == invalid && call(status, end - 71) == invalid &&
+          load<Image>(*engine, slots) == expected, "streaming partial write");
+    std::fill_n(expected.begin() + 8, 0x134c, 0);
+    check(!call(program, slots + 8) && load<Image>(*engine, slots) == expected,
+          "streaming program info extent");
+    std::fill_n(expected.begin() + 0x1400, 4, 0xff);
+    std::fill_n(expected.begin() + 0x1404, 68, 0);
+    check(!call(status, slots + 0x1400) && load<Image>(*engine, slots) == expected,
+          "streaming offline user and status extent");
+
+    using Init = std::array<uint64_t, 5>;
+    engine->write(params, std::bit_cast<std::array<uint8_t, 40>>(Init{1, 0, 1}));
+    check(call(signal_term) == 0x80553301 && call(signal_init) == 0x80553303 &&
+          call(signal_init, params) == 0x80553303 && call(signal_init, params + 1) == 0x80553303,
+          "signaling requires a complete parameter and nonzero pool size");
+    constexpr Init valid{0, 1ULL << 32};
+    engine->write(params, std::bit_cast<std::array<uint8_t, 40>>(valid));
+    check(!call(signal_init, params) && call(signal_init) == 0x80553302 &&
+          load<Init>(*engine, params) == valid, "signaling full-width pool size");
+    check(!call(dialog) && call(dialog) == 0x80ed0002 &&
+          !independent.dispatch(dialog, engine->memory(), {}), "error dialog session isolation");
+    stops("unsupported_optional_call", [&] { call("unknown"); });
+    service.reset(0x81);
+    check(call(stop) == inactive && call(signal_init) == 0x80553302 && call(dialog) == 0x80ed0002 &&
+          !call(start, 0x4000), "streaming reset isolation");
+    service.reset(0x112);
+    check(call(signal_term) == 0x80553301 && !call(signal_init, params) && call(dialog) == 0x80ed0002,
+          "signaling reset isolation");
+    service.reset(0xac);
+    check(!call(dialog) && !call(stop) && call(stop) == inactive &&
+          !call(signal_term) && call(signal_term) == 0x80553301, "optional termination and reset");
+    check(!engine->began_execution(), "optional service executed guest code");
 }
 
 loader::Plan make_plan() {
@@ -265,6 +359,7 @@ loader::Plan make_plan() {
 
 int main() try {
     scoped_module_counts();
+    optional_lifecycle();
     // Only an absent function on a qualified pair can receive a fallback.
     using namespace loader;
     LinkOptions options;
@@ -358,6 +453,7 @@ int main() try {
               !update.dispatch("YJtKLttI9fM", engine->memory(), {}), "GameUpdate module reload");
     }
     game_update_lifecycle(*engine);
+    trophy_lifecycle(*engine);
     {
         ScopedUds uds;
         auto call = [&](auto nid, uint64_t a, uint64_t b = 0) {

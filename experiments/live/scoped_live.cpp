@@ -93,6 +93,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedNpManager manager;
     ScopedUpdateModule updates;
     services::ScopedModules modules;
+    services::ScopedOptional optional;
+    services::ScopedTrophy trophy;
     ScopedUds uds;
     services::Agc agc;
     services::SystemStatus system;
@@ -243,9 +245,26 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = updates.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libSceNpManager.prx")
                 value = manager.dispatch(nid, engine.memory(), regs);
-            else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::unload_nid)
-                value = regs.rdi == ScopedUpdateModule::id ? updates.unload(regs.rdi) : modules.unload(regs.rdi);
-            else if (b.required.module == "libSceJson2.prx") {
+            else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::unload_nid) {
+                if (regs.rdi == ScopedUpdateModule::id) value = updates.unload(regs.rdi);
+                else {
+                    value = modules.unload(regs.rdi);
+                    if (!value && !modules.loaded(regs.rdi)) {
+                        optional.reset(regs.rdi);
+                        if (regs.rdi == 0x110) trophy = {};
+                    }
+                }
+            } else if (b.required.module == "libSceNpTrophy2.prx") {
+                check(modules.loaded(0x110), "trophy_module_not_loaded");
+                value = trophy.dispatch(nid, engine.memory(), regs);
+            } else if (b.required.module == "libSceGameLiveStreaming.prx" ||
+                       b.required.module == "libSceNpSessionSignaling.prx" ||
+                       b.required.module == "libSceErrorDialog.prx") {
+                const auto id = b.required.module == "libSceGameLiveStreaming.prx" ? 0x81 :
+                                b.required.module == "libSceNpSessionSignaling.prx" ? 0x112 : 0xac;
+                check(modules.loaded(id), "optional_module_not_loaded");
+                value = optional.dispatch(nid, engine.memory(), regs);
+            } else if (b.required.module == "libSceJson2.prx") {
                 check(np.json_loaded(), "json_module_not_loaded");
                 value = json.dispatch(nid, engine.memory(), regs, json_allocator_vptr);
             } else if (b.required.module == "libSceNpCppWebApi.prx" && std::ranges::count(services::scoped_np_nids, nid))

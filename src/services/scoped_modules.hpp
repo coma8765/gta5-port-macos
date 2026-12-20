@@ -10,11 +10,12 @@ namespace ps5::services {
 // Session-local reference counts only. Loading does not execute module code
 // or grant access to any additional service imports.
 class ScopedModules {
-    static constexpr std::array<uint64_t, 16> ids{
+    static constexpr std::array<uint64_t, 17> ids{
         0x06, 0x0b, 0x1b, 0x81,   // Fiber, Ngs2, VoiceQos, GameLiveStreaming
         0x88, 0x96, 0xa0, 0xa5,   // Audiodec, ImeDialog, SaveDataDialog, AvPlayer
         0xa8, 0xa9, 0xab, 0xac,   // NpCommerce, Mouse, WebBrowserDialog, ErrorDialog
-        0xcf, 0x10b, 0x10d, 0x112 // Videodec2, Acm, PlayerInvitationDialog, NpSessionSignaling
+        0xcf, 0x10b, 0x10d,       // Videodec2, Acm, PlayerInvitationDialog
+        0x110, 0x112              // NpTrophy2, NpSessionSignaling
     };
     std::array<int32_t, ids.size()> counts{};
 
