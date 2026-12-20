@@ -144,3 +144,84 @@ First use includes compilation and execution. Thread time spans the full
 submission interval including services. First frame time starts at the first
 process monitor sample and includes launch qualification. Cold and warm
 refer to the entry plan, not OS file caches.
+
+## Local gameplay results
+
+Apple M3 Pro, Release, automatic PGO, register reuse requested, headless
+audio, lag zero. Control bb0c2053 and the experimental adapter used the
+same local game image, shader index and input. Each row is one development
+run with 120 frames after loading. Frame 1804 began the transition. The
+scored window was 1821–1940 inclusive. All times below are milliseconds
+unless marked otherwise.
+
+| Mode | CPU median | p95 | p99 | GPU median / p95 | Mean frame | FPS |
+|---|---:|---:|---:|---:|---:|---:|
+| Optimized Unicorn | 101.328 | 105.399 | 106.058 | 21.079 / 23.317 | 141.946 | 7.04 |
+| FEX JIT hybrid | 109.510 | 112.435 | 117.220 | 18.533 / 23.801 | 152.962 | 6.54 |
+| FEX AOT cold | 109.316 | 114.418 | 118.480 | 18.944 / 23.686 | 153.191 | 6.53 |
+| FEX AOT warm | 108.562 | 115.681 | 117.218 | 19.072 / 23.986 | 152.635 | 6.55 |
+
+| Mode | First retirement (s) | Preparation | Precompiled fragments | Native FEX share | Precompiled share of all instructions | FEX time per frame | Residual per frame |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Optimized Unicorn | 101.056 | — | — | 0% | 0% | — | — |
+| FEX JIT hybrid | 102.197 | — | 0 | 0.4988% | 0% | 7.117 | 101.315 |
+| FEX AOT cold | 85.287 | 5.561 | 173 | 0.4988% | 0.4942% | 6.859 | 101.911 |
+| FEX AOT warm | 99.681 | 1.837 | 376 | 0.4988% | 0.4988% | 6.974 | 101.287 |
+
+Preparation includes discovery, profile validation and CompileRIP. The
+warm run read 1,526 PCs from 12,240 bytes. Persisted native code size was
+zero. Warm AOT used precompiled fragments for all 121,896 native guest
+instructions per frame. First-use time in its steady window was zero.
+None of the three variants eliminated the need for fallback in any of the
+15,208 engine runs per frame. About 24.31 million of 24.44 million charged
+instructions remained outside FEX. Each hybrid averaged about 960,082
+instruction callbacks, 1,400 budget exits and 121,892 FEX entries per
+frame. Native and residual times are means of disjoint measured intervals,
+so they need not sum to the CPU median.
+
+The 32 ms target was missed. Warm AOT still spent 101.29 ms per frame
+outside its native fragments. A faster compiler cannot remove that cost.
+The present register-only grammar executes about one instruction per
+FEX entry. Avoiding those frequent transfers and moving checked memory
+accesses and control flow into longer regions are the main priorities.
+
+All scored runs matched across 1,940 frame records for dispatches, checked
+returns, queue slot, tickets and nonblack pixel counts. The stable guest
+summary matched. All four supplied capture points (1, 21, 962 and 963)
+matched byte for byte. No post-load RGBA sample was available. No measured
+window had a new shader request or sampled contention. One prior JIT run
+was excluded by the process gate. A sleeping zero-CPU scoped process was
+subsequently distinguished from a renderer. Background activity occurred
+outside the scored windows. A control CPU spike 1.31 seconds before loading
+was outside the final load-through-gameplay gate. The control started on
+AC and the experimental runs reported battery at launch. The Mac switched
+power sources during the series with low power mode off. First retirement
+includes qualification and is particularly sensitive to those differences.
+These are development observations. The small differences between hybrids
+do not establish a speedup. Slower candidates were not advanced to repeated
+alternating comparisons or asynchronous validation. Unicorn remains the
+production choice.
+
+## Ranked ARM64 execution candidates
+
+1. **Checked loads and stores in long basic blocks.** Add guest-address
+   translation inside FEX IR before permitting general memory operands.
+   Cache a checked guest page tag, mapping generation, permission bits
+   and host addend. Reject cross-page, protected, GPU-pending and executable
+   writes before any effect. A host pointer supplied by the guest must
+   never reach a native memory operation.
+2. **Register-resident arithmetic, compare and branch chains.** Form a
+   control-flow graph from observed edges. Keep GPRs, vectors and pending
+   flags in host registers across safe links. Commit only live outputs at
+   exits, including precise faults. Charge original instruction counts at
+   block boundaries and split blocks before a budget, checkpoint or poll.
+3. **Scalar AVX and FMA inside those blocks.** Start with VADDSS, VMULSS,
+   VFMADD213SS/SD and VDIVSS. Handle guest rounding, sticky exceptions,
+   denormals, NaNs, signed zeros and VEX lane semantics before enabling
+   any new lowering. Use differential traces for exceptional inputs.
+4. **Loops with proven side exits.** Optimize only after memory and
+   register handling can support multiple iterations without a round trip.
+   Check cancellation and deadlines independently of branch direction.
+5. **Native artifact restoration.** Treat this as a startup project. It
+   cannot close the measured gameplay gap when all steady native entries
+   already reuse compiled fragments.
