@@ -43,9 +43,9 @@ This static check selects the existing exact catalog for its original dependency
 | Entry | Profile | Eager data | Eager functions | Terminal traps | Unresolved eager | Matched eager slots | Deferred slots | Dependencies awaiting qualification |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | Animal Well | exact | 2 | 2 | 0 | 0 | 5 | 270 | 0 |
-| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,328 | 0 |
+| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,322 | 0 |
 
-Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 308 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
+Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 314 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
 
 ### Adaptation and limits
 
@@ -74,6 +74,8 @@ The scoped AppContent provider supports the modern initialization contract and o
 Scoped file adapters open regular files and enumerate directories under `/app0/` for reading only. Directory cursors count entries in a per-handle snapshot. Guest records use the same session inode numbers as stat. The libc stream adapter accepts `r` and `rb` and limits individual transfers to 1 MiB. The primary `fread`, `ftell` and `fclose` handlers select the stream owner before I/O. The guest receives an opaque token and no host file pointer. Writes remain unsupported. APR path resolution shares file metadata with ordinary stat calls. It returns stable per-session IDs for regular files under `/app0/` and reports failures through a guest errno slot. Other file adapters do not yet propagate errno. The scoped AMPR adapter records native file reads in guest buffers. APR snapshots up to 1 MiB of commands and executes up to 64 MiB of read output synchronously per submission. Wait returns the recorded completion status. Completion events are delivered to session-owned queues in stream order. Other command types stop before submission. Empty queues support zero-time polls. A blocking wait without a pending event stops explicitly.
 
 The scoped thread attribute services retain validated requests within a session. The kernel and POSIX interfaces share attribute and thread-key state. Condition waits release the owned mutex and reacquire it after signal or broadcast. Scheduling policy and priority are per-thread guest values. They do not change host scheduling.
+
+C++ mutex and condition handles have a separate session-local registry. A blocked worker keeps its call pending until it can reclaim the mutex. A recursive C++ wait at depth greater than one leaves the lock untouched, following [AnyPS5 Threads.cpp](https://github.com/boykopovar/AnyPS5/blob/7251c7a862859da6026950850db2287ae027ba14/core/libs/prx/libc/src/Threads.cpp#L442-L463).
 
 Named and unnamed POSIX workers run cooperatively with separate stacks, TLS, errno slots and callback state. The session supports up to 64 creations because CPU contexts cannot be reclaimed. Joins and contended locks park at the service trap until another thread progresses. An all-waiting session stops with `scoped_workers_blocked`. Live thread-key destructors and explicit worker affinity attributes remain unsupported.
 
