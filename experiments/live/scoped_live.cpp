@@ -173,7 +173,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("scoped_submission_pending_execution");
         }
         if (pc >= fallback_base && pc < fallback_end) {
-            value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files);
+            value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread);
             ++progress.fallback_calls;
         } else if (b.required.module == "libkernel.prx" && nid == services::reserve_virtual_range_nid)
             value = vm.reserve(engine.memory(), regs.rdi, regs.rsi, uint32_t(regs.rdx), regs.rcx);

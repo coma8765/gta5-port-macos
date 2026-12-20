@@ -83,9 +83,14 @@ int main() try {
     excluded([](auto& d) { d.startup = NativeStartup::offline_lazy; });
     offer_missing_calls(options);
     offer_missing_calls(options);
-    check(dep.exports.size() == services::fallback_libc_nids.size() &&
+    check(dep.exports.size() == services::fallback_libc_nids.size() + services::fallback_math_nids.size() &&
           dep.exports[0].address == 0x1234 && dep.exports[1].address == 0x5678 &&
           dep.exports[1].kind == SymbolKind::data, "primary binding replaced");
+    for (auto nid : services::fallback_math_nids)
+        check(std::isfinite(services::fallback_math(nid, 1.f, 2.f)), "scalar offer");
+    check(services::fallback_math("RQXLbdT2lc4", 1.f, 0.f) == 0.f &&
+          services::fallback_math("Q+xU11-h0xQ", 9.f, 0.f) == 3.f, "scalar result");
+    stops("unsupported_float_math_arguments", [] { services::fallback_math("RQXLbdT2lc4", 0.f, 0.f); });
     const auto actual = scoped_profile(nullptr);
     for (const auto& d : actual.native_dependencies)
         for (const auto& e : d.exports)
