@@ -200,6 +200,36 @@ def make_native(root, llvm):
         assert name + b"XXXX" in data
         data = data.replace(name + b"XXXX", name + suffix)
     (root / "native").write_bytes(data)
+    # Collapse the second dependency into a second library. Its descriptor
+    # precedes the first library, and both ID namespaces use 63 independently.
+    multi = bytearray(data)
+    struct.pack_into("<H", multi, 7, 0x209)
+    struct.pack_into("<H", multi, needed[1] + 14, 63)
+    struct.pack_into("<H", multi, needed[2] + 14, 63)
+    struct.pack_into("<H", multi, needed[5] + 14, 26)
+    struct.pack_into("<H", multi, needed[5] + 12, 9)
+    struct.pack_into("<Q", multi, needed[3], 0x60000001)
+    struct.pack_into("<Q", multi, needed[4], 0x60000002)
+    multi[needed[2]:needed[3]], multi[needed[5]:needed[5]+16] = (
+        multi[needed[5]:needed[5]+16], multi[needed[2]:needed[3]])
+    multi = multi.replace(b"#D#E", b"#-#-").replace(b"CurrentTime#A#C", b"PrintNumber#a#-")
+    (root / "scoped").write_bytes(multi)
+    (root / "scoped-unknown").write_bytes(multi.replace(b"#a#-", b"#b#-"))
+    (root / "scoped-invalid").write_bytes(multi.replace(b"#a#-", b"#a!-"))
+    (root / "scoped-eager").write_bytes(multi.replace(b"SharedValue#-#-", b"SharedValue#a#-"))
+    for name, pos, fmt, value in (
+            ("scoped-duplicate", needed[2] + 14, "H", 63),
+            ("scoped-alias", needed[2] + 8, "I", struct.unpack_from("<I", multi, needed[5] + 8)[0]),
+            ("scoped-wide", needed[2] + 14, "H", 64),
+            ("scoped-legacy", needed[3], "Q", 0x6100000f),
+            ("scoped-now", needed[3], "Q", 24)):
+        variant = multi.copy()
+        struct.pack_into("<" + fmt, variant, pos, value)
+        (root / name).write_bytes(variant)
+    # The lazy call is the second PLT slot.
+    pos = multi.index(struct.pack("<Q", 0x3598) + b"\x07\0\0\0")
+    struct.pack_into("<q", multi, pos + 16, 1)
+    (root / "scoped-addend").write_bytes(multi)
     # Change only st_other in each undefined .dynsym record. Cover a
     # matching function, a lazy-only call and a matching data provider.
     hidden = data.copy()

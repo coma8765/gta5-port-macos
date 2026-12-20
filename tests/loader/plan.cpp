@@ -492,6 +492,113 @@ static void check_native_profile(const fs::path& root) {
     check(build(files, options).blockers.at(0) == "ambiguous_native_tags");
 }
 
+static void check_scoped_native(const fs::path& root) {
+    Files files{{"eboot.bin", load(root / "scoped")}};
+    LinkOptions options;
+    options.native_dependencies = {
+        {"audio.prx", "AudioModule", "AudioLibrary", 0x102, 7, 0x209, NativeStartup::stateless,
+         {{"PrintNumber", SymbolKind::function, 0x60000000}, {"SharedValue", SymbolKind::data, 0x62000000}}},
+        {"unused.prx", "Unused", "Unused", 0x102, 7, 0x209, NativeStartup::stateless, {}}};
+    check(build(files, options).blockers.at(0) == "invalid_native_tags");
+    options.select_requested_dependencies = true;
+    check(build(files, options).blockers.at(0) == "invalid_native_tags");
+    options.scoped_native = true;
+    auto partial = build(files, options);
+    check(partial.blockers.empty() && partial.stateless_dependencies == std::set<std::string>{"audio.prx"});
+    check(partial.bindings.size() == 5);
+    for (const auto& b : partial.bindings) {
+        check(b.required.module == "audio.prx" && b.required.abi == 0x209);
+        if (b.symbol == "PrintNumber#a#-") {
+            check(b.required.version == "258/9" && !b.selected && b.deferred && b.type == 7);
+        } else {
+            check(b.required.version == "258/7" && b.selected && !b.deferred);
+            check(b.value == (b.symbol == "SharedValue#-#-" ? 0x62000000 : 0x60000000));
+        }
+    }
+    auto full = options;
+    full.select_requested_dependencies = false;
+    full.native_dependencies.insert(full.native_dependencies.begin(),
+        {"audio.prx", "AudioModule", "TimeLibrary", 0x102, 9, 0x209, NativeStartup::stateless,
+         {{"PrintNumber", SymbolKind::function, 0x61000000}}});
+    auto complete = build(files, full);
+    auto memory = apply_plan(files, complete);
+    check_word(memory, 0x803590, 0x60000000);
+    check_word(memory, 0x803598, 0x61000000);
+    check_word(memory, 0x803560, 0x62000000);
+
+    auto reject = [&](auto change, std::string_view why) {
+        auto trial = full;
+        change(trial.native_dependencies.front());
+        auto bad = build(files, trial);
+        check(bad.blockers.at(0) == why && bad.stateless_dependencies.empty());
+        for (const auto& b : bad.bindings) check(!b.selected && !b.deferred);
+    };
+    reject([](auto& d) { ++d.abi; }, "abi_mismatch");
+    reject([](auto& d) { ++d.module_bits; }, "version_mismatch");
+    reject([](auto& d) { ++d.library_bits; }, "version_mismatch");
+    reject([](auto& d) { d.module = "TimeModule"; }, "module_mismatch");
+    reject([](auto& d) { d.startup = NativeStartup::unknown; }, "unsupported_native_startup");
+    reject([](auto& d) { d.exports.push_back(d.exports.front()); }, "ambiguous_provider");
+    reject([](auto& d) { d.exports.front().address = 0x60000000; }, "invalid_provider_address");
+    auto duplicate = full;
+    duplicate.native_dependencies.push_back(full.native_dependencies.front());
+    check(build(files, duplicate).blockers.at(0) == "ambiguous_dependency");
+    auto mixed = full;
+    mixed.providers.push_back(*complete.bindings.front().selected);
+    check(build(files, mixed).blockers.at(0) == "mixed_native_providers");
+    auto wrong_kind = full;
+    wrong_kind.native_dependencies.front().exports.front().kind = SymbolKind::data;
+    check(build(files, wrong_kind).blockers.at(0) == "eboot.bin:incompatible_callable:7:PrintNumber#a#-");
+
+    auto variant = [&](const char* name) {
+        return build({{"eboot.bin", load(root / name)}}, options);
+    };
+    for (auto name : {"scoped-wide", "scoped-duplicate", "scoped-unknown", "scoped-invalid",
+                      "scoped-legacy", "native-duplicate", "native-visibility"})
+        check(variant(name).blockers.at(0) == "invalid_native_tags");
+    check(variant("scoped-alias").blockers.at(0) == "ambiguous_native_tags");
+    check(variant("scoped-addend").blockers.at(0) == "invalid_native_plt");
+    check(variant("scoped-now").blockers.at(0) == "eboot.bin:unresolved_symbol:7:PrintNumber#a#-");
+    auto eager = variant("scoped-eager");
+    check(eager.blockers.at(0) == "eboot.bin:unresolved_symbol:1:SharedValue#a#-");
+    for (const auto& b : eager.bindings)
+        if (b.symbol == "PrintNumber#-#-") check(b.selected && b.value == 0x60000000);
+
+    files["audio.prx"] = load(root / "audio.prx");
+    files["audio.prx"][7] = 9;
+    files["audio.prx"][8] = 2;
+    auto guest = build(files, full);
+    check(guest.modules.size() == 2 && guest.blockers.at(0) == "ambiguous_dependency");
+    check(guest.stateless_dependencies.empty());
+
+    auto nested = files.extract("audio.prx");
+    nested.mapped()[16] = 0x18;
+    nested.mapped()[17] = 0xfe;
+    nested.key() = "sce_module/audio.prx";
+    files.insert(std::move(nested));
+    auto inventory = build(files, full);
+    check(inventory.blockers.empty() && inventory.modules.size() == 1);
+    const auto& c = inventory.modules.front().module.candidates.at(0);
+    check(c.reason == "unsupported_library_type" && c.elf_type == 0xfe18 && c.abi == 0x209);
+    check(inventory.stateless_dependencies == partial.stateless_dependencies);
+    check_word(apply_plan(files, inventory), 0x803598, 0x61000000);
+    LinkOptions empty;
+    empty.scoped_native = true;
+    auto missing = build(files, empty);
+    check(missing.stateless_dependencies.empty() &&
+          missing.blockers.at(0) == "eboot.bin:unsupported_library_type:sce_module/audio.prx");
+    for (const auto& b : missing.bindings) check(!b.selected && b.deferred == (b.type == 7));
+    files["sce_module/audio.prx"][8] ^= 1;
+    check(build(files, full).blockers.at(0) == "abi_mismatch");
+    files["sce_module/audio.prx"][8] ^= 1;
+    files["audio.prx"] = files.at("sce_module/audio.prx");
+    check(build(files, full).blockers.at(0) == "ambiguous_dependency");
+    files.erase("sce_module/audio.prx");
+    check(build(files, full).blockers.at(0) == "ambiguous_dependency");
+    files.erase("audio.prx");
+    check(build(files, empty).blockers.at(0) == "eboot.bin:missing_dependency:audio.prx");
+}
+
 static void check_console_lazy(const fs::path& root) {
     Files files{{"eboot.bin", load(root/"calls/lazy")},
                 {"libfixture.so", load(root/"calls/libfixture.so")}};
@@ -705,6 +812,7 @@ int main(int argc, char** argv) {
     check_typed_calls(extra);
     check_typed_data(extra);
     check_native_profile(extra);
+    check_scoped_native(extra);
     check_console_lazy(extra);
     check_console_imports(extra);
     check_calls(extra/"calls");

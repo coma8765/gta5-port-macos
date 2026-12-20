@@ -51,6 +51,7 @@ struct Candidate {
     std::vector<std::string> dependencies;
     size_t exports{};
     std::optional<CandidateStartup> startup; // Observed metadata only, even on rejected images.
+    uint16_t elf_type{};
 };
 
 // Untrusted tag evidence. An opt-in profile must independently match both

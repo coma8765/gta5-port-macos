@@ -1,10 +1,14 @@
 #pragma once
 #include "ps5/loader.hpp"
+#include "loader/relocation_inventory.hpp"
 
 namespace ps5::loader {
 using LegacyServices = std::map<std::string, uint64_t>;
 bool valid_runtime_address(const Plan&, const Provider&);
 std::string qualify_native(const Plan&, const std::vector<NativeDependency>&, LinkOptions&);
-void link(Plan&, const LinkOptions&, const LegacyServices&);
+Module inspect_scoped(std::span<const uint8_t>, NativeImports&);
+std::string qualify_scoped(const Plan&, const NativeImports&, const std::vector<NativeDependency>&,
+                           LinkOptions&, std::set<std::string>&);
+void link(Plan&, const LinkOptions&, const LegacyServices&, const NativeImports&);
 std::vector<Provider> guest_exports(const Mapping&);
 }

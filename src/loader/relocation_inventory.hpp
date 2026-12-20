@@ -13,7 +13,8 @@ struct RelocationInventory {
     std::map<uint32_t, size_t> rela, plt;
 };
 
-// Opt-in diagnostic only. Keep the two ID spaces independent of import_hints.
+// Opt-in parsed evidence, shared by inventory and scoped qualification.
+// The linker must independently qualify catalog entries before binding.
 struct NativeImports {
     struct Tag {
         std::string name, dependency;
@@ -23,6 +24,7 @@ struct NativeImports {
         std::string nid;
         uint8_t library, module, type;
         bool eager;
+        uint32_t symbol_index;
     };
     std::map<uint8_t, Tag> modules, libraries;
     std::vector<Reference> symbols;
