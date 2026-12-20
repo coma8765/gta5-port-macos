@@ -438,10 +438,11 @@ public:
                                  uint64_t output, uint64_t size) {
         std::array<uint8_t, 24> info{};
         if (port || size < info.size()) throw std::runtime_error("unsupported_ngs2_port_info");
-        checked_sample(memory, handle);
+        const auto& sample = checked_sample(memory, handle);
         const auto destination = voice_destination(handle);
         checked_submixer(memory, destination);
         const auto volume = gain(handle);
+        std::memcpy(info.data(), &sample.matrix, sizeof(sample.matrix));
         std::memcpy(info.data() + 4, &volume, sizeof(volume));
         std::memcpy(info.data() + 16, &destination, sizeof(destination));
         write_result(memory, output, info);
@@ -668,6 +669,7 @@ private:
     struct Sample {
         uint32_t channels{};
         float pitch{1.0f};
+        int32_t matrix{};
         bool queued{};
         bool has_block{};
         bool paused{};
@@ -696,16 +698,30 @@ private:
 
     uint32_t headless_command(cpu::GuestMemory& memory, uint64_t handle, uint64_t command) {
         const auto words = sampler_command<std::array<uint32_t, 4>>(memory, command);
+        if (words[0] == 5) { // Matrix zero. Rack defaults reserve one matrix.
+            if (handle >= sampler_id && handle - sampler_id < sampler_voices)
+                (void)checked_sampler(memory, handle);
+            else (void)checked_mixer(memory, handle);
+            constexpr size_t max_levels = 37 * 37;
+            const auto count = words[1] >> 16;
+            const auto address = uint64_t(words[2]) | (uint64_t(words[3]) << 32);
+            if ((words[1] & 0xffff) != 0x1100 || !count || count > max_levels || !address)
+                throw std::runtime_error("invalid_silent_ngs2_matrix");
+            std::array<uint8_t, max_levels * sizeof(float)> levels{};
+            if (memory.read(address, std::span(levels).first(count * sizeof(float))) != cpu::CopyResult::ok)
+                throw std::runtime_error("ngs2_command_unreadable");
+            return 0; // Validation only. Silent playback does not use matrix levels.
+        }
         if (handle < sampler_id || handle - sampler_id >= sampler_voices) {
             if (words[0] == 6) return mixer_gain(memory, handle, command, 1);
             return voice_run(memory, handle, command, 1);
         }
         if (!sampler_ready(handle)) return sampler_run(memory, handle, command, 1);
         if (words[0] == 6) return sampler_gain(memory, handle, command, 1);
-        // Port zero selects matrix zero in the supported silent routing.
-        if (words[0] == 7 && words[1] == 0x300 && !words[2]) {
-            (void)checked_sample(memory, handle);
+        if (words[0] == 7 && words[1] == 0x300 && (words[2] == 0 || words[2] == UINT32_MAX)) {
+            auto& sample = checked_sample(memory, handle);
             checked_submixer(memory, voice_destination(handle));
+            sample.matrix = std::bit_cast<int32_t>(words[2]);
             return 0;
         }
         auto& sample = checked_sample(memory, handle);

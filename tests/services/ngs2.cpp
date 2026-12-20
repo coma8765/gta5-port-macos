@@ -731,6 +731,19 @@ void create_checks() {
     put(scratch + 200, 1023);
     fails("invalid_ngs2_silent_output", [&] { system.headless_system_render(mem, 1, scratch + 192, 1); });
 
+    put(event, uint64_t{0x41100} << 32 | 5);
+    put(event + 8, scratch + 64);
+    const auto before_matrix = mem.writes;
+    check(!headless_run() && mem.writes == before_matrix);
+    put(event + 8, UINT64_MAX);
+    fails("ngs2_command_unreadable", [&] { headless_run(); });
+    check(mem.writes == before_matrix);
+    put(event, uint64_t{0x300} << 32 | 7);
+    put(event + 8, UINT32_MAX);
+    check(!headless_run());
+    check(!system.voice_get_port_info(mem, 0x1000, 0, scratch + 160, 24));
+    check(uint32_t(word(scratch + 160)) == UINT32_MAX);
+
     Ngs2 fresh;
     check(!fresh.mastering_gain(0));
     check(!fresh.mastering_output(0) && fresh.mastering_channels(1) == 0 && !fresh.voice_playing(0x4000));
