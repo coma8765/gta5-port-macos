@@ -1,0 +1,170 @@
+#pragma once
+
+#include "ps5/cpu.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <new>
+#include <stdexcept>
+#include <string_view>
+#include <type_traits>
+#include <vector>
+
+namespace ps5::services {
+// libkernel.prx: sceKernelGetDirectMemorySize, sceKernelAllocateMainDirectMemory,
+// sceKernelReleaseDirectMemory. The caller qualifies the scoped binding.
+inline constexpr std::array<std::string_view, 3> scoped_direct_nids{
+    "pO96TwzOm5E", "B+vc2AO2Zrc", "MBuItvba6z8"};
+
+// AnyPS5 7251c7a8 core/libs/prx/libkernel/DirectMemory/DirectMemory.hpp:11-13,
+// Export.cpp:314-348,408-410,525-533 and MemoryPool.cpp:60-90,302-328.
+// One serialized session, default physical pool. Offsets are not guest
+// addresses. This service creates no backing pages, mappings or AMM claims.
+class ScopedDirect {
+public:
+    static constexpr uint64_t page = 0x4000;
+    static constexpr uint64_t capacity = 13824ull << 20;
+    static constexpr size_t max_blocks = 4096;
+
+    uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& regs) {
+        if (nid == scoped_direct_nids[0]) return capacity;
+        if (nid == scoped_direct_nids[1])
+            return allocate(memory, regs.rdi, regs.rsi, uint32_t(regs.rdx), regs.rcx);
+        if (nid == scoped_direct_nids[2]) return release(regs.rdi, regs.rsi);
+        throw std::runtime_error("unsupported_scoped_direct");
+    }
+
+    // Check allocation ownership only. A separate mapping owner must guard
+    // against aliases and overlapping releases if it doesn't use map().
+    [[nodiscard]] bool contains(uint64_t start, uint64_t size) const {
+        return valid_span(start, size) && allocation(start, start + size);
+    }
+
+    // The caller owns virtual placement, permissions and the engine map.
+    // Install must return void and throw on failure. A successful installation
+    // pins exactly these physical pages for the remaining session lifetime.
+    template<class Install>
+    void map(uint64_t physical, uint64_t length, Install&& install) {
+        static_assert(std::is_void_v<std::invoke_result_t<Install&, uint32_t>>);
+        if (!valid_span(physical, length)) throw std::runtime_error("invalid_direct_range");
+        const auto end = physical + length;
+        const auto* owner = allocation(physical, end);
+        if (!owner) throw std::runtime_error("invalid_direct_allocation");
+        if (installing || overlaps_mapping(physical, end))
+            throw std::runtime_error("overlapping_direct_mapping");
+        if (mapped.size() == max_blocks) throw std::runtime_error("direct_mapping_limit");
+        const auto type = owner->type;
+        mapped.push_back({physical, end});
+        installing = true;
+        try {
+            install(type);
+        } catch (...) {
+            installing = false;
+            mapped.pop_back();
+            throw;
+        }
+        installing = false;
+    }
+
+private:
+    // libkernel/KernelErrors.hpp: EINVAL, EFAULT, EBUSY, EAGAIN, ENOMEM.
+    static constexpr uint32_t invalid = 0x80020016, fault = 0x8002000e;
+    static constexpr uint32_t busy = 0x80020010;
+    static constexpr uint32_t exhausted = 0x80020023, no_memory = 0x8002000c;
+    struct Block {
+        uint64_t start, end;
+        uint32_t type;
+    };
+    std::vector<Block> blocks; // Sorted, disjoint, half-open physical ranges.
+
+    struct Mapping { uint64_t start, end; };
+    std::vector<Mapping> mapped;
+    bool installing{};
+
+    static bool valid_span(uint64_t start, uint64_t length) {
+        return length && !(start % page) && !(length % page) &&
+               length <= capacity && start <= capacity - length;
+    }
+
+    const Block* allocation(uint64_t start, uint64_t end) const {
+        const auto after = std::ranges::upper_bound(blocks, start, {}, &Block::start);
+        if (after == blocks.begin() || (after - 1)->end < end) return nullptr;
+        return &*(after - 1);
+    }
+
+    bool overlaps_mapping(uint64_t start, uint64_t end) const {
+        return std::ranges::any_of(mapped, [&](const Mapping& m) {
+            return start < m.end && m.start < end;
+        });
+    }
+
+    uint32_t allocate(cpu::GuestMemory& memory, uint64_t length, uint64_t alignment,
+                      uint32_t type, uint64_t output) {
+        if (!output || !length || length % page || alignment % page) return invalid;
+        if (length > capacity) return exhausted;
+        if (!alignment) alignment = page;
+
+        // Physical alignment can be any page multiple. Offset zero satisfies
+        // even an alignment larger than the pool.
+        uint64_t start = 0;
+        auto next = blocks.begin();
+        for (; next != blocks.end(); ++next) {
+            if (start <= next->start && length <= next->start - start) break;
+            if (start >= next->end) continue;
+            start = next->end;
+            if (auto remainder = start % alignment) {
+                const auto padding = alignment - remainder;
+                if (padding > capacity - start) return exhausted;
+                start += padding;
+            }
+        }
+        if (length > capacity - start) return exhausted;
+        if (blocks.size() == max_blocks) return no_memory;
+        if (output > UINT64_MAX - 7) return fault;
+
+        // Secure metadata space before copy-out. Inserting a trivial Block
+        // into the reserved capacity cannot fail after the guest sees it.
+        const auto index = next - blocks.begin();
+        try {
+            if (blocks.size() == blocks.capacity())
+                blocks.reserve(std::min(max_blocks, blocks.size() * 2 + 1));
+        } catch (const std::bad_alloc&) {
+            return no_memory;
+        }
+        static_assert(std::endian::native == std::endian::little);
+        const auto bytes = std::bit_cast<std::array<uint8_t, 8>>(start);
+        if (memory.write(output, bytes) != cpu::CopyResult::ok) return fault;
+        blocks.insert(blocks.begin() + index, Block{start, start + length, type});
+        return 0;
+    }
+
+    uint32_t release(uint64_t start, uint64_t length) {
+        if (!valid_span(start, length)) return invalid;
+        const auto end = start + length;
+        // Without engine unmap support, releasing a live mapping would let
+        // an unrelated allocation inherit an alias. Reject the entire request.
+        if (overlaps_mapping(start, end)) return busy;
+        // The unchecked release API ignores free pages. Only a cut wholly
+        // inside one block can grow the table, so stage that split first.
+        for (auto it = blocks.begin(); it != blocks.end() && it->start < end; ++it) {
+            if (it->end <= start) continue;
+            if (it->start < start && it->end > end) {
+                if (blocks.size() == max_blocks) return no_memory;
+                try {
+                    auto right = blocks.insert(it + 1, Block{end, it->end, it->type});
+                    (right - 1)->end = start;
+                } catch (const std::bad_alloc&) {
+                    return no_memory;
+                }
+                return 0;
+            }
+            if (it->start < start) it->end = start;
+            else if (it->end > end) it->start = end;
+        }
+        std::erase_if(blocks, [&](const Block& b) { return b.start >= start && b.end <= end; });
+        return 0;
+    }
+};
+}
