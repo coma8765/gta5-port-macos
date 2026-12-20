@@ -29,6 +29,65 @@ void differential(bool aot) {
     }
 
     uint64_t pc = code;
+    auto packed = [&](const char* name, std::initializer_list<uint8_t> op, Vector dst,
+                      Vector src, uint32_t mode, Vector expected = {}) {
+        std::vector<uint8_t> program{
+            0xc5,0xfe,0x6f,0x07,       // vmovdqu ymm0,[rdi]
+            0xc5,0xfe,0x6f,0x4f,0x20,  // vmovdqu ymm1,[rdi+32]
+            0x0f,0xae,0x57,0x60,       // ldmxcsr [rdi+96]
+        };
+        const auto entry = pc + program.size();
+        program.insert(program.end(), op);
+        program.insert(program.end(), {
+            0xc5,0xfe,0x7f,0x07,
+            0xc5,0xfe,0x7f,0x4f,0x20,
+            0x0f,0xae,0x5f,0x60,0xcc,
+        });
+        State initial{{dst, {0x3f800000, 0, 12, 13}, src, {mode}}};
+        State reference{};
+        for (auto* cpu : {ref.get(), fex.get()}) {
+            cpu->write(pc, program);
+            cpu->write(data, std::bit_cast<Bytes>(initial));
+            auto id = cpu->create({.rip = pc, .rdi = data});
+            const auto deadline = std::chrono::steady_clock::now() + 3s;
+            auto before = cpu->run(id, 3, deadline);
+            check(before.reason == Reason::budget && before.state.rip == entry, "before packed");
+            auto after = cpu->run(id, 1, deadline);
+            check(after.reason == Reason::budget && after.state.rip == entry + op.size(), name);
+            auto end = cpu->run(id, 4, deadline);
+            check(end.reason == Reason::service && end.state.rip == pc + program.size(), "packed return");
+            Bytes saved;
+            cpu->read(data, saved);
+            auto result = std::bit_cast<State>(saved);
+            if (cpu == ref.get()) reference = result;
+            else check(reference == result, name);
+            if (expected != Vector{}) {
+                auto exact = initial;
+                exact[0] = expected;
+                check(result == exact, name);
+            }
+        }
+        pc += program.size();
+    };
+    const std::initializer_list<uint8_t> add{0xc5,0xf8,0x58,0x47,0x40};
+    const std::initializer_list<uint8_t> mul{0xc5,0xf8,0x59,0x47,0x40};
+    const Vector a{0xbf80000040000000, 0x8000000000000000}; // 2, -1, +0, -0
+    const Vector b{0x3f800000c0000000, 0x80000000bf800000}; // -2, 1, -1, -0
+    packed("VADDPS exact", add, a, b, 0x1f84, {0, 0x80000000bf800000});
+    packed("VMULPS exact", mul, a, b, 0x1f84, {0xbf800000c0800000, 0x80000000});
+    packed("VADDPS C4", {0xc4,0xe1,0x78,0x58,0x47,0x40}, a, b, 0x1f84, {0, 0x80000000bf800000});
+    packed("VMULPS different lhs", {0xc5,0xf0,0x59,0x47,0x40}, a, b, 0x1f80);
+    packed("VADDPS dirty high", add, {1ULL << 30, 0, 1, 2}, b, 0x1f80);
+    packed("VADDPS rounding", add, a, {0x33000000}, 0x5f80);
+    packed("VADDPS inexact", add, a, {0x33000000}, 0x1f80);
+    packed("VADDPS sticky precision", add, a, {0x33000000}, 0x1fa0);
+    packed("VADDPS last lane sNaN", add, a, {0, 0x7f81234500000000}, 0x1f80);
+    packed("VMULPS infinity by zero", mul, a, {0, 0x7f800000}, 0x1f80);
+    packed("VMULPS denormal", mul, a, {1}, 0x1f80);
+    packed("VMULPS overflow", mul, a, {0x7f7fffff}, 0x1fa0);
+    packed("VMULPS exact tiny", mul, {0x00800000}, {0x3f000000}, 0x1fa0);
+    packed("VMULPS rounded tiny", mul, {0x00800001}, {0x3f000000}, 0x1fa0);
+
     auto trial = [&](const char* name, std::initializer_list<uint8_t> op, uint64_t dst, uint64_t lhs,
                      uint64_t rhs, uint64_t value, uint32_t sticky, unsigned merge = 0,
                      bool fp64 = false, bool legacy_alias = false, bool memory = false, bool pair = false,

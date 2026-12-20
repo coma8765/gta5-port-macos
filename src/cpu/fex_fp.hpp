@@ -2,15 +2,63 @@
 #include "vector.hpp"
 #include "fex_operand.hpp"
 #include <bit>
+#include <cstring>
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace ps5::cpu {
-// Scalar operations run on the resident split-AVX frame. The caller clears
+// Floating-point operations run on the resident split-AVX frame. The caller clears
 // YMMH only on success. A decline leaves both the frame and MXCSR untouched.
 struct FexFloat {
     unsigned length{}, dest{};
     uint16_t inputs{};
     unsigned lhs{}, rhs{}, opcode{};
-    bool fp64{};
+    bool fp64{}, packed{};
+
+    // Like VSUBSS, the reference can use destructive SSE semantics. Only
+    // commit if every lane agrees and the guest exception flags cannot change.
+    bool packed_memory(uint64_t (*xmm)[2], const uint8_t* host, uint32_t mxcsr) const {
+#if defined(__APPLE__) && defined(__aarch64__)
+        auto& dst = xmm[dest];
+        if (lhs != dest && (dst[0] != xmm[lhs][0] || dst[1] != xmm[lhs][1])) return false;
+        auto unusual = [](uint32x4_t bits) {
+            auto mag = vandq_u32(bits, vdupq_n_u32(0x7fffffff));
+            // Subtracting one wraps both signed zeros out of the subnormal range.
+            return vorrq_u32(vcltq_u32(vsubq_u32(mag, vdupq_n_u32(1)), vdupq_n_u32(0x007fffff)),
+                             vcgeq_u32(mag, vdupq_n_u32(0x7f800000)));
+        };
+        uint32x4_t a, b, result;
+        std::memcpy(&a, dst, sizeof(a));
+        // Preserve guest load ordering, including unaligned m128 operands.
+        asm volatile("ldr %q0, [%1]\n\tdmb ishld" : "=w"(b) : "r"(host) : "memory");
+        if (vmaxvq_u32(vorrq_u32(unusual(a), unusual(b)))) return false;
+        uint64_t control, saved, flags;
+        asm volatile("mrs %0, fpcr" : "=r"(control));
+        if (control) return false;
+        if (opcode == 0x58) {
+            asm volatile("mrs %0, fpsr\n\tmsr fpsr, xzr\n\t"
+                         "fadd %2.4s, %3.4s, %4.4s\n\t"
+                         "mrs %1, fpsr\n\tmsr fpsr, %0"
+                         : "=&r"(saved), "=r"(flags), "=w"(result)
+                         : "w"(a), "w"(b) : "memory");
+        } else {
+            asm volatile("mrs %0, fpsr\n\tmsr fpsr, xzr\n\t"
+                         "fmul %2.4s, %3.4s, %4.4s\n\t"
+                         "mrs %1, fpsr\n\tmsr fpsr, %0"
+                         : "=&r"(saved), "=r"(flags), "=w"(result)
+                         : "w"(a), "w"(b) : "memory");
+        }
+        // Only IXC is safe when guest PE is already sticky. Exact
+        // subnormal results need a separate check even with a clear FPSR.
+        if ((flags & ~16ULL) || ((flags & 16) && !(mxcsr & 32)) ||
+            vmaxvq_u32(unusual(result))) return false;
+        std::memcpy(dst, &result, sizeof(result));
+        return true;
+#else
+        return false;
+#endif
+    }
 
     // VCVTSI2SS is decoded as destructive SSE in the reference. Only
     // convert when the VEX merge lanes agree and no precision flag can
@@ -159,14 +207,15 @@ inline FexFloat decode_float(std::span<const uint8_t> bytes) {
 }
 
 // Keep legacy SSE compatibility checks separate from folded VMOV pairs.
-inline FexFloat decode_legacy_scalar(std::span<const uint8_t> bytes, FexOperand& access) {
+inline FexFloat decode_legacy_float(std::span<const uint8_t> bytes, FexOperand& access) {
     if (bytes.size() < 4) return {};
     const bool c4 = bytes[0] == 0xc4;
     const unsigned i = c4 ? 4 : 3;
     if (c4 ? (bytes.size() <= i || (bytes[1] & 31) != 1 || (bytes[2] & 128))
            : bytes[0] != 0xc5) return {};
     const auto op = bytes[i - 1];
-    if ((op != 0x5c && op != 0x2a) || (bytes[i - 2] & 7) != 2) return {};
+    const bool packed = (op == 0x58 || op == 0x59) && (bytes[i - 2] & 7) == 0 && bytes[i] < 0xc0;
+    if (!packed && ((op != 0x5c && op != 0x2a) || (bytes[i - 2] & 7) != 2)) return {};
     const unsigned rex = (~bytes[1] >> 5) & (c4 ? 7 : 4);
     const unsigned dst = ((bytes[i] >> 3) & 7) | ((rex & 4) << 1);
     const unsigned lhs = (~bytes[i - 2] & 120) >> 3;
@@ -174,7 +223,7 @@ inline FexFloat decode_legacy_scalar(std::span<const uint8_t> bytes, FexOperand&
     unsigned inputs = (1u << dst) | (1u << lhs);
     unsigned length = i + 1;
     if (bytes[i] < 0xc0) {
-        access = decode_address(bytes, i, rex, {.width = 4});
+        access = decode_address(bytes, i, rex, {.width = packed ? 16u : 4u, .unaligned = packed});
         if (!access.length) return {};
         length = access.length;
     } else if (op == 0x2a) {
@@ -182,7 +231,7 @@ inline FexFloat decode_legacy_scalar(std::span<const uint8_t> bytes, FexOperand&
     } else {
         inputs |= 1u << rhs; // VSUBSS reads an XMM register
     }
-    return {length, dst, uint16_t(inputs), lhs, rhs, op, false};
+    return {length, dst, uint16_t(inputs), lhs, rhs, op, false, packed};
 }
 
 // Memory scalar arithmetic is delegated to legacy SSE in the reference.
