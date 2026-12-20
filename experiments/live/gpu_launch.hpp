@@ -10,6 +10,7 @@ struct GpuLaunch {
     bool realtime{};
     bool legacy{};
     bool rosetta{};
+    bool arm64_batches{};
     int first_option{3};
     std::filesystem::path library;
 };
@@ -33,14 +34,20 @@ inline GpuLaunch gpu_launch(int argc, const char* const* argv, const std::filesy
 // The CPU selector precedes the GPU mode, including the legacy and stepped protocols.
 inline GpuLaunch select_launch(int& argc, char** argv, const std::filesystem::path& build) {
     const bool rosetta = argc > 3 && std::string_view(argv[3]) == "--experimental-rosetta";
-    if (rosetta) {
+    const bool arm64_batches = argc > 3 && std::string_view(argv[3]) == "--experimental-arm64-batching";
+    if (rosetta || arm64_batches) {
         if (std::string_view(argv[2]) != "--execute-launch")
-            throw std::invalid_argument("rosetta_requires_execute_launch");
+            throw std::invalid_argument(rosetta ? "rosetta_requires_execute_launch" :
+                                                   "arm64_batches_require_execute_launch");
+        if (argc > 4 && (std::string_view(argv[4]) == "--experimental-arm64-batching" ||
+                         std::string_view(argv[4]) == "--experimental-rosetta"))
+            throw std::invalid_argument("multiple_cpu_selectors");
         std::move(argv + 4, argv + argc + 1, argv + 3);
         --argc;
     }
     auto launch = gpu_launch(argc, argv, build);
     launch.rosetta = rosetta;
+    launch.arm64_batches = arm64_batches;
     return launch;
 }
 }

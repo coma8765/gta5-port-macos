@@ -166,8 +166,10 @@ For live rendering, `--execute-launch` defaults to real-time Metal with Unicorn.
 Prepare the [shader library](docs/plan/animal-well-mvp/EXECUTION.md#default-metal-launch-and-legacy-verification)
 in `optimized/` beside the build directory or pass `--shader-library DIR`.
 For the original verification flow use `--legacy-gpu-support`.
-The optional [Rosetta loop helper](docs/rosetta-cpu.md) works with either
-GPU mode. Put `--experimental-rosetta` immediately after `--execute-launch`.
+For either GPU mode, optionally put one CPU flag immediately after `--execute-launch`.
+Use [`--experimental-arm64-batching`](docs/native-arm64-batching.md) to batch two
+byte loops in process, or [`--experimental-rosetta`](docs/rosetta-cpu.md) to use the
+isolated Rosetta helper. Both keep Unicorn for the rest of the guest code.
 
 ```sh
 build/ps5_live "$SOURCE" --prepare-launch

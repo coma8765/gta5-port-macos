@@ -229,16 +229,20 @@ static void post_join_timing() {
 
 void cpu_gpu_selection() {
     char bin[] = "ps5_live", image[] = "image", mode[] = "--execute-launch";
-    char cpu[] = "--experimental-rosetta", legacy[] = "--legacy-gpu-support";
+    char rosetta[] = "--experimental-rosetta", native[] = "--experimental-arm64-batching";
+    char legacy[] = "--legacy-gpu-support";
     char agc[] = "--dynamic-agc", library[] = "--shader-library", dir[] = "cache";
     auto check = [&](int count, char* first, char* second, bool realtime, bool old) {
-        char* args[]{bin, image, mode, cpu, first, second, nullptr};
-        auto argc = count;
-        const auto launch = live_profile::select_launch(argc, args, "/local/build");
-        if (!launch.rosetta || launch.realtime != realtime || launch.legacy != old ||
-            argc != count - 1 || args[argc] || args[3] != first ||
-            (first == library && (launch.first_option != 5 || launch.library != dir)))
-            throw std::logic_error("CPU selector changed the GPU protocol");
+        for (char* cpu : {rosetta, native}) {
+            char* args[]{bin, image, mode, cpu, first, second, nullptr};
+            auto argc = count;
+            const auto launch = live_profile::select_launch(argc, args, "/local/build");
+            if (launch.rosetta != (cpu == rosetta) || launch.arm64_batches != (cpu == native) ||
+                launch.realtime != realtime || launch.legacy != old ||
+                argc != count - 1 || args[argc] || args[3] != first ||
+                (first == library && (launch.first_option != 5 || launch.library != dir)))
+                throw std::logic_error("CPU selector changed the GPU protocol");
+        }
     };
     check(4, nullptr, nullptr, true, false);
     check(5, legacy, nullptr, false, true);

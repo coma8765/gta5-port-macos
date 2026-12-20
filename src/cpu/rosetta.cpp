@@ -65,7 +65,8 @@ bool launch(int socket, pid_t& pid) {
 }
 }
 
-Worker::Worker() {
+Worker::Worker(Backend selected) : backend(selected) {
+    if (native()) return;
     int pair[2], one = 1;
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) throw std::runtime_error("rosetta_socket");
     fd = pair[0];
@@ -81,7 +82,7 @@ Worker::Worker() {
 }
 
 void Worker::close_worker() {
-    close(fd);
+    if (fd >= 0) close(fd);
     fd = -1;
     if (pid > 0) {
         kill(pid, SIGKILL);
@@ -96,6 +97,12 @@ Worker::~Worker() {
     last_requests = request.sequence;
     last_hits = hits;
 #endif
+    if (native()) {
+        std::fprintf(stderr, "arm64_batches=1 arm64_misses=%u arm64_hits=%llu arm64_blocks=%llu "
+                     "arm64_bytes=%llu arm64_instructions=%llu\n",
+                     request.sequence, hits, batches, iterations, instructions);
+        return;
+    }
     std::fprintf(stderr, "rosetta_translated=1 rosetta_requests=%u rosetta_hits=%llu rosetta_blocks=%llu "
                  "rosetta_bytes=%llu rosetta_instructions=%llu rosetta_failures=%llu\n",
                  request.sequence, hits, batches, iterations, instructions, failures);
@@ -103,7 +110,7 @@ Worker::~Worker() {
 
 bool Worker::cached(bool update, uint32_t index, std::span<const uint8_t> input,
                     std::span<const uint8_t> old) {
-    if (fd < 0 || input.empty() || (update && old.size() != input.size())) return false;
+    if ((!native() && fd < 0) || input.empty() || (update && old.size() != input.size())) return false;
     // Several versions of the same range may coexist. A hit must cover the
     // entire requested slice, never truncate it to fit a stale short reply.
     for (unsigned step = 0; step < slots; ++step) {
@@ -125,7 +132,7 @@ bool Worker::cached(bool update, uint32_t index, std::span<const uint8_t> input,
 
 bool Worker::compute(bool update, uint32_t index, std::span<const uint8_t> input,
                      std::span<const uint8_t> old) {
-    if (fd < 0 || input.empty() || input.size() > capacity ||
+    if ((!native() && fd < 0) || input.empty() || input.size() > capacity ||
         (update && old.size() != input.size())) return false;
     // Evict only on miss. Publish the new key after validating the full reply.
     auto victim = std::ranges::min_element(keys, {}, &Key::used);
@@ -137,6 +144,17 @@ bool Worker::compute(bool update, uint32_t index, std::span<const uint8_t> input
     ++request.sequence;
     memcpy(source.data(), input.data(), input.size());
     if (update) memcpy(previous.data(), old.data(), old.size());
+    if (native()) {
+        // Fixed-width arithmetic on owned snapshots only. Clang vectorizes
+        // the two independent passes on arm64. Change flags must be 0 or 1.
+        for (size_t i = 0; i < input.size(); ++i)
+            values[i] = uint8_t(~source[i]);
+        if (update)
+            for (size_t i = 0; i < input.size(); ++i)
+                changes[i] = previous[i] != values[i];
+        *victim = {index, request.count, update, ++accesses};
+        return true;
+    }
     auto deadline = Clock::now() + std::chrono::milliseconds(100);
     Header reply{};
     bool ok = exchange(fd, true, &request, sizeof request, deadline) &&
