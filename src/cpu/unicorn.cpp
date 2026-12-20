@@ -385,7 +385,7 @@ class Unicorn final : public Engine, private CheckedInstructionState {
             }
         case 2:
             switch (opcode) {
-            case 0x18: case 0x21: case 0x31: case 0x3b: case 0x3f: case 0x45: case 0x47: case 0x58:
+            case 0x18: case 0x1a: case 0x21: case 0x31: case 0x3b: case 0x3f: case 0x45: case 0x47: case 0x58:
             case 0xa9: case 0xab: case 0xad: case 0xaf:
                 return true;
             default:

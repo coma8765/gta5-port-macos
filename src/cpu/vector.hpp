@@ -306,6 +306,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::shift_words; // VPSLLW /6: VEX.vvvv is the destination.
     } else if (map == 1 && pp == 1 && wide && direct && opcode == 0xfc) {
         kind = Kind::add_bytes;
+    } else if (map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a) {
+        kind = Kind::broadcast_lane; // VBROADCASTF128 ymm, m128
+        length = 16;
     } else if (map == 2 && pp == 1 && !w &&
                ((opcode == 0x58 && (!wide || relative)) || (opcode == 0x18 && relative))) {
         if (lhs) return {};
@@ -436,7 +439,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (store) return {next};
     }
     if (kind == Kind::broadcast) std::fill_n(value.begin(), wide ? 8 : 4, rhs[0]);
-    else if (kind == Kind::sign_extend) {
+    else if (kind == Kind::broadcast_lane) {
+        std::copy_n(rhs.begin(), 4, value.begin());
+        std::copy_n(rhs.begin(), 4, value.begin() + 4);
+    } else if (kind == Kind::sign_extend) {
         const auto bytes = std::bit_cast<std::array<int8_t, 32>>(rhs);
         for (unsigned i = 0; i < 8; ++i) value[i] = static_cast<uint32_t>(bytes[i]);
     } else if (kind == Kind::permute_qwords) {

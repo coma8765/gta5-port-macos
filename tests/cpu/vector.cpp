@@ -797,6 +797,20 @@ void avx2_integer_moves() {
     const auto short_load = permute->create({.rip = code, .rdi = input + 1});
     check(run(*permute, short_load).fault_address == input + 1, "short VPERMPD operand");
 
+    auto lane = program({
+        0xc4, 0xe2, 0x7d, 0x1a, 0x05, 0xe7, 0x1f, 0, 0, // vbroadcastf128 m128, %ymm0
+        0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+    });
+    lane->write(data + page - 16, std::span(bits).first(16));
+    const auto lane_thread = lane->create({.rip = code, .rdi = data});
+    auto doubled = bits;
+    std::copy_n(bits.begin(), 16, doubled.begin() + 16);
+    check(run(*lane, lane_thread, 3).trap_pc == code + 13 && read(*lane, data) == doubled,
+          "VBROADCASTF128 bounded m128 copies both lanes");
+    auto short_lane = program({0xc4, 0xe2, 0x7d, 0x1a, 0x07});
+    auto missing = short_lane->create({.rip = code, .rdi = data + page - 15});
+    check(run(*short_lane, missing).fault_address == data + page - 15, "short VBROADCASTF128");
+
     auto ss = program({
         0xc4, 0xe2, 0x7d, 0x18, 0x05, 0xf3, 0x1f, 0, 0, // vbroadcastss 8179(%rip), %ymm0
         0xc5, 0xfe, 0x7f, 0x07, 0xcc,
