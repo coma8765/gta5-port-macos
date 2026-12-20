@@ -132,6 +132,32 @@ void stack_and_services(Pair& p) {
         check(fault.fault_address == (pushes ? sp - 8 : sp) && fault.state.rip == pc &&
               fault.state.rsp == sp, "stack fault");
     }
+    // Mixed PUSH and POP operations alias the same slots. Check both
+    // use-after-pop and the case where R14 is a genuine guest operand.
+    constexpr auto saves = entry + 64;
+    constexpr uint8_t sequence[]{
+        0x41,0x50, 0x52, 0x58, 0x41,0x59, // push r8, push rdx, pop rax, pop r9
+        0x50, 0x41,0x5e, 0x41,0x56, 0x59, // push rax, pop r14, push r14, pop rcx
+        0xcc,
+    };
+    for (auto* e : {p.control.get(), p.trial.get()}) e->write(saves, sequence);
+    auto saved = start;
+    saved.rip = saves;
+    for (unsigned split = 0; split <= 8; ++split) {
+        p.start(saved);
+        if (split) p.step(split, Reason::budget);
+        auto out = p.step(9 - split, Reason::service);
+        check(out.state.rax == start.rdx && out.state.r9 == start.r8 &&
+              out.state.rcx == start.rdx && out.state.rsp == top, "stack group");
+    }
+    p.start(saved);
+    p.step(10, Reason::stopped, saves + 3);
+    p.step(7, Reason::service);
+    saved.rsp = data + 8;
+    p.start(saved);
+    auto bad = p.step(10, Reason::fault);
+    check(bad.state.rip == saves + 2 && bad.state.rsp == data &&
+          bad.fault_address == data - 8, "later stack store fault");
 }
 
 void linked_branches(Pair& p) {

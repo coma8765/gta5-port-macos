@@ -271,43 +271,70 @@ void optimize(Fragment& b) {
     }
 }
 
-// Lower a stack operation without giving FEX the guest RSP as a pointer.
-// The only data address in the generated code is a checked scratch GPR.
-// A return target is just a guest value until the next dispatch preflight.
+// Preflight every slot relative to the original RSP. Only pointers are
+// prepared here. FEX performs the actual loads and stores in program order,
+// including a POP that reads a just-pushed value. A failed preflight falls
+// back at the original PC before any changes have been made.
 bool stack_op(Fragment& b, const uint8_t* p, unsigned span) {
-    const bool call = p[0] == 0xe8, ret = p[0] == 0xc3;
-    const unsigned prefix = p[0] == 0x41;
-    if (span <= prefix) return false;
-    const uint8_t op = p[prefix];
-    if (!call && !ret && (op & 0xf0) != 0x50) return false;
-    const unsigned reg = call || ret ? 14 : (op & 7) + prefix * 8;
-    if (reg == 4 || (call && span < 5)) return false;
-    const bool push = call || (!ret && op < 0x58);
-    const unsigned scratch = reg == 15 ? 11 : 15;
-    b.size = call ? 5 : 1 + prefix;
-    b.count = 1;
-    b.call = call;
-    b.ret = ret;
-    if (call) std::memcpy(&b.displacement, p + 1, 4);
-    if (call || ret) b.terminal = b.size;
-    b.regs.read = b.regs.write = 1u << 4;
-    if (!call && !ret) (push ? b.regs.read : b.regs.write) |= 1u << reg;
-    FexOperand m;
-    m.base = 4;
-    m.width = 8;
-    m.store = push;
-    m.displacement = push ? -8 : 0;
-    b.accesses[b.nmem++] = {m, 0, scratch};
-    b.bytes[0] = 0x49 | ((reg & 8) >> 1);
-    b.bytes[1] = push ? 0x89 : 0x8b;
-    b.bytes[2] = ((reg & 7) << 3) | (scratch & 7);
-    // lea rsp,[rsp +/- 8] leaves condition codes unchanged.
-    b.bytes[3] = 0x48;
-    b.bytes[4] = 0x8d;
-    b.bytes[5] = 0x64;
-    b.bytes[6] = 0x24;
-    b.bytes[7] = push ? 0xf8 : 8;
-    b.emitted = 8;
+    int delta = 0;
+    FexRegs regs{};
+    regs.read = regs.write = 1u << 4;
+    while (b.size < span && b.nmem < b.accesses.size()) {
+        const auto* q = p + b.size;
+        const unsigned prefix = q[0] == 0x41;
+        if (span - b.size <= prefix) break;
+        const bool call = q[0] == 0xe8, ret = q[0] == 0xc3;
+        const uint8_t op = q[prefix];
+        if (!call && !ret && (op & 0xf0) != 0x50) break;
+        // Calls use a temporary return address in R14. Dispatch restores
+        // R14 after a return as well, so never alias a preceding stack op.
+        if ((call || ret) && ((regs.read | regs.write) & (1u << 14))) break;
+        const unsigned reg = call || ret ? 14 : (op & 7) + prefix * 8;
+        if (reg == 4 || (call && span - b.size < 5)) break;
+        const bool push = call || (!ret && op < 0x58);
+        if (!call && !ret) {
+            if (push) regs.read |= (1u << reg) & ~regs.write;
+            else regs.write |= 1u << reg;
+        }
+        FexOperand m;
+        m.reg = reg;
+        m.base = 4;
+        m.width = 8;
+        m.store = push;
+        m.displacement = delta - (push ? 8 : 0);
+        delta += push ? -8 : 8;
+        b.accesses[b.nmem++] = {m, b.size};
+        b.size += call ? 5 : 1 + prefix;
+        ++b.count;
+        if (call || ret) {
+            b.call = call;
+            b.ret = ret;
+            if (call) std::memcpy(&b.displacement, q + 1, 4);
+            b.terminal = call ? 5 : 1;
+            break;
+        }
+    }
+    if (!b.count) return false;
+    b.regs = regs;
+    // At most four guest operands leave at least eight encodable scratch
+    // registers. Exclude RSP/R12 and RBP/R13 to avoid SIB and disp32.
+    unsigned free = 0xcfcf & ~(regs.read | regs.write);
+    if (b.call || b.ret) free &= ~(1u << 14);
+    for (unsigned i = 0; i < b.nmem; ++i) {
+        auto& a = b.accesses[i];
+        a.scratch = std::bit_width(free) - 1;
+        free &= ~(1u << a.scratch);
+        a.output = b.emitted;
+        b.bytes[b.emitted++] = 0x48 | ((a.op.reg & 8) >> 1) | (a.scratch >> 3);
+        b.bytes[b.emitted++] = a.op.store ? 0x89 : 0x8b;
+        b.bytes[b.emitted++] = ((a.op.reg & 7) << 3) | (a.scratch & 7);
+    }
+    if (delta) {
+        // One flag-preserving RSP adjustment for the whole sequence.
+        const uint8_t lea[]{0x48, 0x8d, 0x64, 0x24, static_cast<uint8_t>(delta)};
+        std::memcpy(b.bytes + b.emitted, lea, sizeof(lea));
+        b.emitted += sizeof(lea);
+    }
     b.bytes[b.emitted] = 0xcc;
     std::memcpy(b.source, p, b.size);
     return true;
