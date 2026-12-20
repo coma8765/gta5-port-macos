@@ -4,7 +4,7 @@
 #include "ps5/cpu.hpp"
 
 #include <array>
-#include <map>
+#include "services/scoped_file_meta.hpp"
 #include <string>
 
 namespace ps5::services {
@@ -13,12 +13,10 @@ namespace ps5::services {
 // and prx/libc/src/General.cpp CopyGuestPath. One instance per session.
 class ScopedStat {
     const content::Tree& tree;
-    // Tree exposes no host identity. Assign a nonzero guest inode per exact
-    // relative path, including the root. Bound retained names per session.
-    std::map<std::string, uint32_t, std::less<>> inodes;
+    ScopedFileMeta& metadata;
 
 public:
-    explicit ScopedStat(const content::Tree& source) : tree(source) {}
+    ScopedStat(const content::Tree& source, ScopedFileMeta& meta) : tree(source), metadata(meta) {}
 
     uint32_t stat(cpu::GuestMemory& memory, uint64_t path, uint64_t output) {
         constexpr auto error = [](unsigned n) { return 0x80020000u | n; };
@@ -55,32 +53,7 @@ public:
         }
         if (!entry) return error(2);
         if (directory && !entry->directory) return error(20);
-        if (entry->size > INT64_MAX) return error(84); // EOVERFLOW
-
-        // Explicit little-endian layout. Device, ownership, timestamps,
-        // flags, generation and padding remain zero. Use 512-byte regular
-        // file blocks and the archive directory transfer size.
-        std::array<uint8_t, 120> result{};
-        if (!output || output > UINT64_MAX - (result.size() - 1)) return error(14);
-        auto inode = inodes.find(name);
-        const bool fresh = inode == inodes.end();
-        if (fresh) {
-            if (inodes.size() >= 65536) return error(12);
-            inode = inodes.emplace(std::string(name), uint32_t(inodes.size() + 1)).first;
-        }
-        auto put = [&](size_t offset, auto value) {
-            for (size_t i = 0; i < sizeof(value); ++i)
-                result[offset + i] = uint8_t(value >> (8 * i));
-        };
-        put(4, inode->second);
-        put(8, uint16_t(entry->directory ? 0040555 : 0100444));
-        put(10, uint16_t(entry->directory ? 2 : 1));
-        put(72, entry->size);
-        put(80, (entry->size + 511) / 512);
-        put(88, uint32_t(entry->directory ? 0x10000 : 512));
-        if (memory.write(output, result) == cpu::CopyResult::ok) return 0;
-        if (fresh) inodes.erase(inode);
-        return error(14);
+        return metadata.copy_out(memory, output, name, entry->size, entry->directory);
     }
 };
 }

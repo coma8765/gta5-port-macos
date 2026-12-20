@@ -50,7 +50,8 @@ struct Memory final : cpu::GuestMemory {
 
 int main() {
     Tree tree;
-    services::ScopedStat service(tree);
+    services::ScopedFileMeta metadata;
+    services::ScopedStat service(tree, metadata);
     Memory mem;
     constexpr uint64_t output = 1927;
     auto call = [&](std::string name, uint64_t target = 1927) {

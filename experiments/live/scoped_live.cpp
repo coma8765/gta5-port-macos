@@ -79,7 +79,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::Counter counter;
     services::FallbackKernel kernel;
     services::FallbackFiles files(tree);
-    services::ScopedStat file_stat(tree);
+    services::ScopedStat file_stat(tree, files.metadata);
     services::Heap heap;
     engine.map(heap.base, heap.capacity, 6);
     engine.map(heap.secondary_base, heap.secondary_capacity, 6);

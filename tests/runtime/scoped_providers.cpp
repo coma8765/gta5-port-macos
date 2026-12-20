@@ -83,7 +83,7 @@ int main() try {
     excluded([](auto& d) { d.startup = NativeStartup::offline_lazy; });
     offer_missing_calls(options);
     offer_missing_calls(options);
-    check(dep.exports.size() == services::fallback_libc_nids.size() + services::fallback_math_nids.size() + services::fallback_stdio_nids.size() + locale_nids.size() + 1 &&
+    check(dep.exports.size() == services::fallback_libc_nids.size() + services::fallback_math_nids.size() + services::fallback_stdio_nids.size() + locale_nids.size() + services::scoped_position_nids.size() + 1 &&
           dep.exports[0].address == 0x1234 && dep.exports[1].address == 0x5678 &&
           dep.exports[1].kind == SymbolKind::data, "primary binding replaced");
     for (auto nid : services::fallback_math_nids)
@@ -143,7 +143,7 @@ int main() try {
         auto b = seed;
         b.symbol = std::string(locale_nids[i]) + "#A#B";
         b.required.identifier = b.selected->identity.identifier = b.symbol;
-        b.value = b.selected->address = fallback_end - 2 * (locale_nids.size() - i);
+        b.value = b.selected->address = locale_first_trap + 2 * i;
         const auto addr = fallback_dispatch(kernel, engine->memory(), b.value, b, {});
         auto entry = [&](int c) { return load<uint16_t>(*engine, addr + 2 * c); };
         check(entry(-1) == (i ? 65535 : 0) && entry(255) == (i ? 255 : 0), "locale limits");

@@ -43,7 +43,7 @@ struct FallbackOffer {
 };
 inline constexpr auto fallback_offers = [] {
     using namespace services;
-    std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + locale_nids.size() + 1> out{};
+    std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + locale_nids.size() + scoped_fd_meta_nids.size() + scoped_position_nids.size() + 1> out{};
     size_t i = 0;
     for (auto nid : fallback_libc_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : fallback_kernel_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
@@ -53,9 +53,13 @@ inline constexpr auto fallback_offers = [] {
     out[i++] = {"libc.prx", "libc", srand_nid};
     for (auto nid : fallback_stdio_nids) out[i++] = {"libc.prx", "libc", nid, true};
     for (auto nid : locale_nids) out[i++] = {"libc.prx", "libc", nid};
+    for (auto nid : scoped_fd_meta_nids) out[i++] = {"libkernel.prx", "libkernel", nid, true};
+    for (auto nid : scoped_position_nids) out[i++] = {"libc.prx", "libc", nid, true};
     return out;
 }();
 inline constexpr uint64_t fallback_end = fallback_base + 2 * fallback_offers.size();
+inline constexpr uint64_t locale_first_trap = fallback_base + 2 *
+    (std::ranges::find(fallback_offers, locale_nids.front(), &FallbackOffer::nid) - fallback_offers.begin());
 static_assert(fallback_end <= traps + 3 * page);
 
 // Apply once, after the entire primary catalog is installed. The loader
