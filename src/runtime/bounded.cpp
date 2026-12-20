@@ -469,6 +469,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                     prior_ticks = session.ticks();
                     engine_time = {};
                 }
+                if (limits.optimize_guest_cpu && sequence == 1) cpu::enable_loop_batching(engine);
                 // The consumer has taken ownership of the accepted capture.
                 // No later fault may be published with those earlier bytes.
                 result.clear_submission();

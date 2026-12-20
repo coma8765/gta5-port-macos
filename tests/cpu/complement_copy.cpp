@@ -1,0 +1,142 @@
+#include "ps5/cpu.hpp"
+#include "instruction_pattern.hpp"
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+
+#include <stdexcept>
+#include <string_view>
+#include <vector>
+
+namespace ps5::cpu {
+extern thread_local unsigned deadline_polls, complement_batches;
+extern thread_local uint32_t observed_flags;
+}
+
+using namespace ps5::cpu;
+using Clock = std::chrono::steady_clock;
+
+namespace {
+constexpr uint64_t code = 0x100000, stack = 0x200000, data = 0x300000, direct = data + 0x3000;
+constexpr uint64_t sp = stack + 0x800;
+constexpr uint8_t counter = uint8_t(-32), pointer = uint8_t(-28), flag = uint8_t(-7);
+constexpr unsigned length = 7000;
+
+template<bool update>
+auto program() {
+    Pattern<132> p;
+    p.emit({0x48,0x63,0x44,0x24,counter,0x48,0x3d});  // movsxd rax,[rsp+index]; cmp rax,length
+    p.word(length);
+    p.emit({0x0f,0x83}); p.branch(update ? 121 : 67);  // jae done
+    auto lea_direct = [&] {
+        p.emit({0x48,0x8d,0x05});                     // lea rax,[rip+direct]
+        p.word(int32_t(direct - (code + p.cursor + 4)));
+    };
+    if constexpr (update) {
+        p.emit({0x48,0x63,0x4c,0x24,counter});
+        lea_direct();
+        p.emit({0x0f,0xb6,0x04,0x08,0x48,0x8b,0x4c,0x24,pointer,
+                0x48,0x63,0x54,0x24,counter,0x0f,0xb6,0x0c,0x11,
+                0x83,0xf1,0xff,0x0f,0xb6,0xc9,0x39,0xc8}); // Compare input and inverted output.
+        p.emit({0x0f,0x84}); p.branch(100);
+        p.emit({0x48,0x63,0x4c,0x24,counter});
+        lea_direct();
+        p.emit({0x0f,0xb6,0x04,0x08,0x83,0xf0,0xff,0x88,0xc2,
+                0x48,0x8b,0x44,0x24,pointer,0x48,0x63,0x4c,0x24,counter,
+                0x88,0x14,0x08,0xc6,0x44,0x24,flag,1});
+        if (p.cursor != 100) throw std::runtime_error("fixture branch");
+        p.emit({0xe9}); p.branch(105);
+    } else {
+        p.emit({0x48,0x8b,0x44,0x24,pointer,0x48,0x63,0x4c,0x24,counter,
+                0x0f,0xb6,0x04,0x08,0x83,0xf0,0xff,0x88,0xc2,0x48,0x63,0x4c,0x24,counter});
+        lea_direct();
+        p.emit({0x88,0x14,0x08});
+    }
+    p.emit({0x8b,0x44,0x24,counter,0x83,0xc0,1,0x89,0x44,0x24,counter,0xe9});
+    p.branch(0);
+    if (p.cursor != (update ? 121 : 67)) throw std::runtime_error("fixture width");
+    p.emit({0x9c,0x5f,0xcc}); // pushfq; pop rdi; int3
+    return p.code;
+}
+
+struct Observation {
+    Reason reason;
+    uint64_t pc, rsp, rax, rcx, rdx, flags;
+    unsigned polls;
+    std::array<uint8_t, 32> locals;
+    std::vector<uint8_t> backing;
+    bool operator==(const Observation&) const = default;
+};
+
+template<bool update>
+Observation run(bool batched, uint64_t quantum, uint64_t checkpoint,
+                                  uint64_t indirect = data, bool all_equal = false,
+                                  bool full = false, uint64_t service_stop = 0) {
+    auto cpu = unicorn();
+    if (batched) enable_loop_batching(*cpu);
+    cpu->map(code, 0x1000, 1);
+    cpu->map(data, 0x5000, 6);
+    cpu->map(stack, 0x1000, 6);
+    cpu->write(code, program<update>());
+    std::vector<uint8_t> initial(0x5000);
+    for (unsigned i = 0; i < length; ++i) {
+        initial[i] = static_cast<uint8_t>(i*13);
+        initial[direct-data+i] = (all_equal || i%5) ? ~initial[i] : initial[i];
+    }
+    cpu->write(data, initial);
+    cpu->write(sp - 28, std::bit_cast<std::array<uint8_t, 8>>(indirect));
+    const auto id = cpu->create({.rip = code, .rsp = sp, .rdx = 0xf00df00fdeadULL});
+    if (service_stop) cpu->set_service_stop(id, service_stop);
+    deadline_polls = complement_batches = 0;
+    const auto deadline = Clock::now() + std::chrono::seconds(1);
+    Exit end;
+    do {
+        end = cpu->run(id, quantum, deadline, checkpoint);
+    } while (full && end.reason == Reason::budget);
+    Observation snapshot{end.reason, end.state.rip, end.state.rsp, end.state.rax, end.state.rcx,
+                         end.state.rdx, observed_flags, deadline_polls, {},
+                         std::vector<uint8_t>(initial.size())};
+    cpu->read(sp - 32, snapshot.locals);
+    cpu->read(data, snapshot.backing);
+    return snapshot;
+
+}
+
+template<bool update>
+void controls() {
+    auto compare = [](uint64_t budget, uint64_t stop = 0, uint64_t indirect = data, bool all_equal = false) {
+        if (run<update>(true, budget, stop, indirect, all_equal) !=
+            run<update>(false, budget, stop, indirect, all_equal))
+            throw std::runtime_error("complement loop state mismatch");
+    };
+    for (const unsigned budget : {1,14,15,16,17,18,27,28,29,30,31,42,1023,1024,1025,2048,4096,16384}) {
+        compare(budget);
+        compare(budget, 0, data, true);
+    }
+    compare(4096, code + 45);
+    if (run<update>(true, 4096, 0, data, false, false, code + 45) !=
+        run<update>(false, 4096, 0, data, false, false, code + 45))
+        throw std::runtime_error("byte loop crossed a service stop");
+    for (unsigned q = 990; q < 1070; ++q) {
+        compare(q);
+        compare(q, 0, data, true);
+    }
+    compare(4096, 0, direct + 5); // overlapping read/write ranges
+    compare(4096, 0, sp - 64);   // aliases frame
+    compare(4096, 0, data + 0x4ff0); // partially unmapped operand
+    const auto scalar = run<update>(false, 16384, 0, data, false, true);
+    if (complement_batches) throw std::runtime_error("scalar control batched");
+    const auto batch = run<update>(true, 16384, 0, data, false, true);
+    if (!complement_batches || scalar != batch || batch.reason != Reason::service)
+        throw std::runtime_error("completed byte loop differs");
+}
+}
+
+int main() try {
+    controls<false>();
+    controls<true>();
+} catch (const std::runtime_error& error) {
+    if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
+    throw;
+}

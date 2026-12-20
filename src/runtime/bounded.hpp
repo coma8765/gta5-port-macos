@@ -41,6 +41,7 @@ struct Limits {
     bool record_draw_inputs{}; // Explicit live PS5S file requests only.
     bool dynamic_agc{}; // Opt-in ABI-level AGC dispatch; standard mode is unchanged.
     bool headless_audio{}; // Silent NGS2 continuation after a verified live suspend.
+    bool optimize_guest_cpu{}; // Enable guarded loop batching after the first live submission.
     bool optimize_live_capture{}; // Reuse checks within one paused dynamic submission.
     bool profile_live_cpu{}; // Collect phase timings in the synchronous submission callback.
 };

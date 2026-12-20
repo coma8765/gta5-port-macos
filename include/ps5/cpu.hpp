@@ -67,4 +67,5 @@ struct Engine {
     virtual void cancel() = 0;
 };
 std::unique_ptr<Engine> unicorn();
+void enable_loop_batching(Engine&);
 }

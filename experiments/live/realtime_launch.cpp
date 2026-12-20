@@ -130,6 +130,7 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
     auto consumer = std::make_shared<RealtimeProgression>(
         [renderer](const RealtimeSubmission& input, auto stop) { return renderer->render(input, stop); },
         [timing](const auto& frame, auto rgba) { timing->retired(frame, rgba); });
+    limits.optimize_guest_cpu = true;
     limits.optimize_live_capture = true;
     limits.profile_live_cpu = true;
     limits.continue_submission = [consumer, timing](const Result& result, auto& engine, auto stop) {
