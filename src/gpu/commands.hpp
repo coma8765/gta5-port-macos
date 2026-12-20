@@ -145,6 +145,13 @@ struct FrameCommands {
     FlipRequest flip;
     std::optional<RenderingWaitRequest> rendering_wait;
     std::vector<OrderedEvent> events;
+
+    // Supply the selected slot from the current registration on every use.
+    // The terminal wait shares the port but may refer to a different index.
+    bool matches_flip_registration(Word handle, Word slot) const {
+        return flip.handle == handle && flip.buffer == slot &&
+               (!rendering_wait || rendering_wait->handle == handle);
+    }
 };
 
 enum class FramePolicy { profiled, generic };

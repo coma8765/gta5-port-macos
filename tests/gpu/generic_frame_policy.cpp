@@ -66,6 +66,36 @@ void test_generic_acceptance_and_default_isolation() {
             "failed generic reduction leaked reducer state");
 }
 
+void test_flip_requests() {
+    FrameFixture fixture(3, 0);
+    auto& words = fixture.words;
+    CommandReducer reducer;
+    const auto decode = [&](FramePolicy policy = FramePolicy::generic) {
+        return reducer.reduce_frame({words, fixture.snapshots}, 0x100000, policy);
+    };
+    words[3] = 17;
+    reject("unsupported_frame_flip", [&] { decode(FramePolicy::profiled); },
+           "profiled decoder accepted alternate port");
+    words[4] = 2;
+    const auto frame = decode();
+    require(frame.flip.offset == 2 && frame.matches_flip_registration(17, 2) &&
+                !frame.matches_flip_registration(1, 2) && !frame.matches_flip_registration(17, 0),
+            "generic flip ignored selected registration");
+
+    for (const auto [index, value] : std::array<std::pair<size_t, Word>, 6>{{
+             {3, 0}, {3, UINT32_MAX}, {4, UINT32_MAX}, {5, 2}, {6, 1}, {7, 1}}}) {
+        const auto saved = std::exchange(words[index], value);
+        reject("unsupported_frame_flip", [&] { decode(); }, "malformed generic flip accepted");
+        words[index] = saved;
+    }
+    words.erase(words.begin(), words.begin() + 2);
+    words[1] = 8;
+    words[2] = 1;
+    const auto next = decode();
+    require(next.flip.offset == 0 && next.matches_flip_registration(8, 1) &&
+                !next.matches_flip_registration(17, 2), "resetless frame reused prior flip");
+}
+
 void test_geometry_skips_dispatch_events() {
     const auto capture = observed_fixture();
     const auto requirements = draw_detail::collect_geometry(capture);
@@ -298,6 +328,7 @@ void test_generic_fragment_table_containment() {
 
 int main() {
     test_generic_acceptance_and_default_isolation();
+    test_flip_requests();
     test_geometry_skips_dispatch_events();
     test_arithmetic_and_table_budget();
     test_generic_sync_metadata();
