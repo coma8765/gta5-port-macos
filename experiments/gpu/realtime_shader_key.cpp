@@ -6,6 +6,8 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <array>
 #include <bit>
+#include <cstdlib>
+#include <string_view>
 #include <map>
 
 namespace ps5::gpu {
@@ -22,12 +24,12 @@ void append(std::vector<uint8_t>& bytes, std::span<const uint8_t> value) {
 }
 
 void append_program(std::vector<uint8_t>& bytes, const SubmissionCapture& capture,
-                    fragment_resource::Binding program, bool vertex) {
+                    fragment_resource::Binding program, bool vertex, bool prefilter) {
     const auto stage = vertex ? fragment_resource::Stage::primitive : fragment_resource::Stage::pixel;
     const Resource* header = nullptr;
     fragment_resource::Allocation allocation{};
     for (const auto& resource : capture.resources) {
-        const auto candidate = fragment_resource::match(resource, program, stage);
+        const auto candidate = fragment_resource::match(resource, program, stage, prefilter);
         if (!candidate) continue;
         if (header) throw Error{"ambiguous_realtime_shader_header", program.offset};
         header = &resource;
@@ -61,17 +63,19 @@ struct RealtimeShaderKeys::State {
     std::span<const Snapshot> snapshots;
     std::map<std::array<Word, 4>, CC_SHA256_CTX> prefixes;
     std::vector<uint8_t> bytes;
+    bool prefilter{};
 };
 
-RealtimeShaderKeys::RealtimeShaderKeys(const SubmissionCapture& capture, std::span<const Snapshot> snapshots)
-    : state(new State{capture, snapshots, {}, {}}) {
+RealtimeShaderKeys::RealtimeShaderKeys(const SubmissionCapture& capture, std::span<const Snapshot> snapshots,
+                                       bool prefilter)
+    : state(new State{capture, snapshots, {}, {}, prefilter}) {
     state->bytes.reserve(8192);
 }
 
 RealtimeShaderKeys::~RealtimeShaderKeys() = default;
 
 std::string RealtimeShaderKeys::key(const CommandEvent& draw) {
-    auto& [capture, snapshots, prefixes, bytes] = *state;
+    auto& [capture, snapshots, prefixes, bytes, prefilter] = *state;
     const auto& commands = capture.commands.words;
     if (!draw.is_reduced_draw() || draw.offset > commands.size() || commands.size() - draw.offset < 3 ||
         commands[draw.offset] != 0xc0012d00 || commands[draw.offset + 1] != draw.count ||
@@ -82,8 +86,8 @@ std::string RealtimeShaderKeys::key(const CommandEvent& draw) {
     if (prefix == prefixes.end()) {
         bytes.clear();
         append(bytes, 2);
-        append_program(bytes, capture, {programs[0], programs[1], draw.offset}, true);
-        append_program(bytes, capture, {programs[2], programs[3], draw.offset}, false);
+        append_program(bytes, capture, {programs[0], programs[1], draw.offset}, true, prefilter);
+        append_program(bytes, capture, {programs[2], programs[3], draw.offset}, false, prefilter);
         CC_SHA256_CTX hash;
         CC_SHA256_Init(&hash);
         CC_SHA256_Update(&hash, bytes.data(), static_cast<CC_LONG>(bytes.size()));

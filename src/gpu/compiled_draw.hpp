@@ -68,12 +68,13 @@ struct BoundCompiledDraw { CommandEvent draw; Word reset_state; };
 // against the complete capture once, and packet identity on every draw.
 class CompiledDrawBindings {
     const SubmissionCapture& capture;
+    const bool prefilter;
     std::map<std::pair<Word, Word>, Address> vertex, fragment;
 
     Address entry(const CommandEvent&, bool is_vertex);
 
 public:
-    explicit CompiledDrawBindings(const SubmissionCapture&);
+    explicit CompiledDrawBindings(const SubmissionCapture&, bool prefilter = false);
     void validate(const CompiledDraw&, const CommandEvent&);
 };
 

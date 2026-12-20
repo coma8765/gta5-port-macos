@@ -135,8 +135,18 @@ else:
         prepare(path, False)
         prepare(path, False, "--prepare-atexit")
         prepare(path, False, "--prepare-launch")
-        if subprocess.run([sys.argv[1], path], timeout=5).returncode != 2:
+        usage = subprocess.run([sys.argv[1], path], stderr=subprocess.PIPE, timeout=5)
+        if usage.returncode != 2:
             raise ValueError("missing mode accepted")
+        if b"--no-worker-optimizations" not in usage.stderr:
+            raise ValueError("worker optimization switch missing from usage")
+        # Trigger the post-parse gameplay check without starting the GPU or guest.
+        for flags in (["--no-worker-optimizations", "--experimental-frame-lag=0"],
+                      ["--experimental-frame-lag=1", "--no-worker-optimizations"]):
+            parsed = subprocess.run([sys.argv[1], path, "--execute-launch", *flags, "--compact-readbacks"],
+                                    stderr=subprocess.PIPE, timeout=5)
+            if parsed.returncode != 2 or b"reason=invalid_realtime_gameplay_configuration" not in parsed.stderr:
+                raise ValueError("worker optimization switch rejected with frame lag")
         for args in (["--prepare-launch", "--unset-experimental-arm64-batching"],
                      ["--prepare-launch", "--experimental-native-blocks"],
                      ["--execute-launch", "--experimental-native-blocks", "--experimental-rosetta"],
@@ -176,6 +186,7 @@ else:
             ("--execute-launch", ["--benchmark-advance"]),
             ("--execute-launch", ["--benchmark-record"]),
             ("--execute-launch", ["--sync-gpu", "--sync-gpu"]),
+            ("--execute-launch", ["--no-worker-optimizations", "--no-worker-optimizations"]),
             ("--execute-launch", ["--experimental-realtime", scratch, "--experimental-frame-lag=2"]),
             ("--execute-launch", ["--experimental-realtime", scratch, "--experimental-frame-lag="]),
             ("--execute-launch", ["--experimental-realtime", scratch, "--experimental-frame-lag=0", "--experimental-frame-lag=1"]),

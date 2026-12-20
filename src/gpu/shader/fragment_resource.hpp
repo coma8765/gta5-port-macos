@@ -88,7 +88,7 @@ inline Address read(const Resource& r, std::size_t pos, unsigned bytes) {
 enum class Stage : uint8_t { compute = 0, pixel = 1, primitive = 2 };
 
 inline std::optional<Allocation> match(const Resource& r, const Binding& program,
-                                       Stage stage = Stage::pixel) {
+                                       Stage stage = Stage::pixel, bool prefilter = false) {
     constexpr Address limit = Address{1} << 48;
     const auto size = r.bytes.size();
     const bool embedded = (stage == Stage::compute && (size == 304 || size == 328)) ||
@@ -110,6 +110,24 @@ inline std::optional<Allocation> match(const Resource& r, const Binding& program
     } else if (length > 65536 || (r.address & 0xffff) + size > 65536 ||
                (code & 0xffff) + length > 65536 || (code >> 16) == (r.address >> 16)) {
         return {};
+    }
+
+    // A miss can be rejected before building the section occupancy map.
+    // Never accept on this filter alone. Exact section and pair validation
+    // below still applies to all candidates, including ambiguous headers.
+    if (prefilter) {
+        const auto start = read(r, 32, 8) - r.address;
+        const auto pairs = r.bytes[92];
+        if (start > size || pairs > (size - start) / 8) return {};
+        bool possible = false;
+        for (unsigned i = 0; i + 1 < pairs; ++i) {
+            const auto pos = start + i * 8;
+            if (word(pos) == lo && word(pos + 4) == program.lo && word(pos + 12) == program.hi) {
+                possible = true;
+                break;
+            }
+        }
+        if (!possible) return {};
     }
 
     // Empty sections can point one past the header. Nonempty sections
@@ -185,12 +203,12 @@ struct RegisteredEntry {
     }
 };
 
-inline RegisteredEntry lookup(const SubmissionCapture& capture, Binding program, bool vertex) {
+inline RegisteredEntry lookup(const SubmissionCapture& capture, Binding program, bool vertex, bool prefilter = false) {
     const auto stage = vertex ? Stage::primitive : Stage::pixel;
     const auto entry = program.entry();
     std::optional<Allocation> allocation;
     for (const auto& resource : capture.resources) {
-        auto candidate = match(resource, program, stage);
+        auto candidate = match(resource, program, stage, prefilter);
         if (!candidate) continue;
         if (allocation)
             throw Error{vertex ? "ambiguous_primitive_header" : "ambiguous_fragment_header", program.offset, entry};

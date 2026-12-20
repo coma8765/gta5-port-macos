@@ -26,7 +26,7 @@ class RealtimeShaderCache {
 public:
     enum class Bootstrap { require_index, on_demand };
     explicit RealtimeShaderCache(const std::filesystem::path& directory,
-                                 Bootstrap = Bootstrap::require_index);
+                                 Bootstrap = Bootstrap::require_index, bool optimized = false);
     ~RealtimeShaderCache();
     void remember(const SubmissionCapture&, const CommandEvent&, const OrderedReplayArtifact&);
     class Frame {
@@ -38,6 +38,7 @@ public:
     public:
         Frame(const RealtimeShaderCache&, const SubmissionCapture&);
         OrderedReplayArtifact bind(const CommandEvent&);
+        OrderedReplayArtifact bind_for_replay(const CommandEvent&);
     };
 };
 

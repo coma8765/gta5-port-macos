@@ -85,6 +85,8 @@ ps5::runtime::live_profile::RealtimeOptions realtime_options(
         } else if (option == "--sync-gpu" && options.async_gpu && !(lag_set && options.frame_lag)) {
             options.async_gpu = false;
             options.frame_lag = false;
+        } else if (option == "--no-worker-optimizations" && options.worker_optimizations) {
+            options.worker_optimizations = false;
         } else if (option == "--pad-stdin" && !options.pad_stdin) {
             options.pad_stdin = true;
         } else if (option == "--realtime-frames" && !frame_limit_set && index + 1 < argc) {
@@ -435,7 +437,7 @@ int main(int argc, char** argv) {
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
     if (option == std::end(options) || (extended_after && !step_input)) {
         std::cerr << "usage: ps5_live IMAGE --execute-scoped\n       ps5_live IMAGE MODE [--experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
-        std::cerr << "  --execute-launch [--experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--shader-library DIR | --experimental-realtime DIR] [--shader-requests NEW_DIR] [--realtime-frames N] [--realtime-samples NEW_DIR] [--experimental-frame-lag=0|1] [--sync-gpu] [--headless-audio] [--pad-stdin]\n";
+        std::cerr << "  --execute-launch [--experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--shader-library DIR | --experimental-realtime DIR] [--shader-requests NEW_DIR] [--realtime-frames N] [--realtime-samples NEW_DIR] [--experimental-frame-lag=0|1] [--sync-gpu] [--no-worker-optimizations] [--headless-audio] [--pad-stdin]\n";
         std::cerr << "    --headless-audio --realtime-gameplay NEW_DIR [--compact-readbacks] [--benchmark-advance | --benchmark-record] [--long-frame-after SEQUENCE]\n";
         std::cerr << "  --execute-launch [--experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] --legacy-gpu-support [original launch options]\n";
         for (const auto& item : options) std::cerr << "  " << item.flag << '\n';

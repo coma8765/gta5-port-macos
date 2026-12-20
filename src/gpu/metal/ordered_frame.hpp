@@ -7,7 +7,25 @@
 #include <functional>
 #include <map>
 
+namespace ps5::runtime::live_profile { class RealtimeProgression; }
+
 namespace ps5::gpu::metal {
+
+// Borrow only the generic decode made at admission. The submitter owns
+// both immutable objects until synchronous retirement of this same ticket.
+class AdmittedFrame {
+    friend class ps5::runtime::live_profile::RealtimeProgression;
+    const SubmissionCapture& capture;
+    const FrameCommands& frame;
+    AdmittedFrame(const SubmissionCapture& input, const FrameCommands& decoded)
+        : capture(input), frame(decoded) {}
+public:
+    AdmittedFrame(const AdmittedFrame&) = delete;
+    const FrameCommands& for_capture(const SubmissionCapture& input) const {
+        if (&input != &capture) throw Error{"foreign_admitted_frame", 0};
+        return frame;
+    }
+};
 
 struct ReplayRegistration {
     Word handle, slot;
@@ -46,12 +64,12 @@ struct OrderedFrameReplay {
 
     using SampleResolver = std::function<SampledSurfaces(const CommandEvent&, size_t, const FillBatch&, const ReplayWrites&)>;
     OrderedFrameReplay(const SubmissionCapture&, ReplayRegistration, const SampleResolver&, size_t diagnostic_prefix = 0,
-                       std::span<const TiledSurface> initial = {});
+                       std::span<const TiledSurface> initial = {}, const AdmittedFrame* = nullptr);
 
 private:
     // FillBatch validates and reduces this same submission before planning.
     OrderedFrameReplay(const SubmissionCapture&, ReplayRegistration, const SampleResolver&, size_t diagnostic_prefix,
-                       std::span<const TiledSurface>, FrameCommands);
+                       std::span<const TiledSurface>, FrameCommands, const FrameCommands*);
 };
 
 }

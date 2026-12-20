@@ -35,7 +35,7 @@ class FillBatch {
     friend struct FillEncoder;
     friend struct ps5::gpu::metal::OrderedFrameReplay;
     FillBatch(const ps5::gpu::SubmissionCapture&, FillScope, ps5::gpu::FramePolicy,
-              ps5::gpu::FrameCommands*);
+              ps5::gpu::FrameCommands*, const ps5::gpu::FrameCommands* = nullptr);
 public:
     struct StepInfo {
         ps5::gpu::BufferExtent extent;

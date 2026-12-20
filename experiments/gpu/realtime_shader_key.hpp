@@ -19,7 +19,7 @@ class RealtimeShaderKeys {
     std::unique_ptr<State> state;
 
 public:
-    RealtimeShaderKeys(const SubmissionCapture&, std::span<const Snapshot>);
+    RealtimeShaderKeys(const SubmissionCapture&, std::span<const Snapshot>, bool prefilter = false);
     ~RealtimeShaderKeys();
     std::string key(const CommandEvent&);
 };

@@ -67,6 +67,19 @@ int main() {
     pinned.remember("extra", first);
     if (pinned.size() != 1024 || pinned.lookup("extra") || pinned.seed("extra", {})) return 9;
 
+    RealtimeShaderCacheEntries extended(RealtimeShaderCacheEntries::Capacity::extended);
+    if (cache.capacity() != 1024 || extended.capacity() != 4096) return 12;
+    for (size_t i = 0; i < 4095; ++i)
+        if (!extended.seed(std::to_string(i), {})) return 13;
+    OrderedReplayArtifact shared{};
+    shared.shared_draw = std::make_shared<const CompiledDraw>();
+    extended.remember("cold", shared);
+    if (extended.seed("overflow", {}) || extended.size() != 4096) return 14;
+    extended.remember("replacement", shared);
+    const auto* replacement = extended.lookup("replacement");
+    if (extended.lookup("cold") || !extended.lookup("4094") || !replacement ||
+        replacement->shared_draw != shared.shared_draw || extended.size() != 4096) return 15;
+
     char root[] = "shader-cache-XXXXXX";
     if (!mkdtemp(root)) return 10;
     const bool passed = test_requests(std::filesystem::path(root) / "requests");

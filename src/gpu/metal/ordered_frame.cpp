@@ -6,13 +6,16 @@ namespace ps5::gpu::metal {
 
 OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayRegistration registration,
                                        const SampleResolver& sampled_at, size_t diagnostic_prefix,
-                                       std::span<const TiledSurface> initial)
-    : OrderedFrameReplay(capture, registration, sampled_at, diagnostic_prefix, initial, {}) {}
+                                       std::span<const TiledSurface> initial, const AdmittedFrame* admitted)
+    : OrderedFrameReplay(capture, registration, sampled_at, diagnostic_prefix, initial, {},
+                         admitted ? &admitted->for_capture(capture) : nullptr) {}
 
 OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayRegistration registration,
                                        const SampleResolver& sampled_at, size_t diagnostic_prefix,
-                                       std::span<const TiledSurface> initial, FrameCommands frame)
-    : fills(capture, FillScope::ordered_frame, FramePolicy::generic, &frame) {
+                                       std::span<const TiledSurface> initial, FrameCommands owned,
+                                       const FrameCommands* admitted)
+    : fills(capture, FillScope::ordered_frame, FramePolicy::generic, &owned, admitted) {
+    const auto& frame = admitted ? *admitted : owned;
     std::vector<Snapshot> memory;
     for (const auto& resource : capture.resources) memory.push_back({resource.address, resource.bytes});
     reset_state = frame.reset_state;

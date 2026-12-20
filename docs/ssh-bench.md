@@ -114,6 +114,24 @@ These intervals overlap `encode_us`. GPU time counts the union of both GPU
 execution intervals and `wait_us` starts at the final commit. Compare total
 frame times to account for the cost of splitting command buffers.
 
+### Realtime worker comparison
+
+Run the same Release binary, index and frame window twice. Compare
+`RT_FRAME.worker_optimizations` and check for concurrent runners.
+
+```sh
+python3 tools/ssh_bench.py user@mac --backend native --frames 1803 --custom-args="--no-worker-optimizations"
+python3 tools/ssh_bench.py user@mac --backend native --frames 1803
+```
+
+Both settings keep the same guest CPU, verification checks and GPU scheduling.
+Shared draws retain the registered entry and vertex range. Cached texture
+uploads require identical bytes. Deferred work owns its decoded frame through
+retirement. The standard shader index accepts 128 source packs and 1,024
+keys. Existing private experiments with `PS5_RT_RENDER_16MS=1` and
+`PS5_RT_EXTENDED_INDEX=1` can use 512 source packs and 4,096 keys in
+either mode. Shader variants are outside this comparison.
+
 ### Cross-frame execution
 
 The default is `--experimental-frame-lag=1`. Compare it with zero lag

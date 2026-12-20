@@ -5,6 +5,7 @@
 #include "progression.hpp"
 #include "realtime.hpp"
 #include "gpu/fill_dispatch.hpp"
+#include "gpu/metal/ordered_frame.hpp"
 #include "macos/guest_tiles.hpp"
 #include "runtime/submission_registration.hpp"
 #include "../gpu/save.hpp"
@@ -504,6 +505,8 @@ struct RealtimeProgression::State {
         std::shared_ptr<const Result> snapshot;
         DynamicFrameMetadata decoded;
         RegisteredAttachment attachment;
+        // Deferred submissions borrow this ticket and its decoded frame until retirement.
+        std::unique_ptr<const gpu::metal::AdmittedFrame> admitted;
         std::optional<RealtimeSubmission> submission;
         std::stop_token cancel;
         RealtimeCompletion completion;
@@ -614,8 +617,10 @@ SubmissionDisposition RealtimeProgression::submit(const Result& input, cpu::Engi
     const bool after_suspend = frame.reset_state == no_frame_reset_packet;
     require(!after_suspend || (capture.sequence > 1 && result.submission_suspend_after == capture.sequence - 1),
             "live_frame_initial_state_unverified");
+    request->admitted.reset(new gpu::metal::AdmittedFrame(capture, frame));
     const auto& submission = request->submission.emplace(RealtimeSubmission{
-        capture, registered, frame, attachment, result.draw_inputs->sampled_backings, after_suspend, result});
+        capture, registered, frame, attachment, result.draw_inputs->sampled_backings, after_suspend,
+        result, request->admitted.get()});
 
     auto expected = effects(frame, capture);
     const auto final = expected.resources.find(attachment.surface.address);
