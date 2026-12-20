@@ -1,0 +1,164 @@
+"""Local checks. No SSH, Metal, or private game data needed."""
+import argparse
+import contextlib
+import hashlib
+import io
+import json
+from pathlib import Path
+import struct
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+import zlib
+
+from tools import ssh_bench as bench
+
+
+class BenchTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_order(self):
+        self.assertEqual(list(bench.modes("both", 2)), ["native", "rosetta", "rosetta", "native"])
+        self.assertEqual(list(bench.modes("native", 2)), ["native"] * 2)
+        self.assertEqual(list(bench.modes("rosetta", 2)), ["rosetta"] * 2)
+
+    def test_arguments(self):
+        args = bench.parse(["user@host", "--runs", "2", "--within-ms", "16.67", "--port", "2222"])
+        self.assertEqual((args.runs, args.within_ms, args.port), (2, 16.67, 2222))
+        for argv in (["user@host;cmd"], ["host", "--root", "../outside"], ["host", "--runs", "0"],
+                     ["host", "--frames", "12"], ["host", "--within-ms", "nan"],
+                     ["host", "--port", "66000"], ["host", "--frames", "1804"]):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                bench.parse(argv)
+
+    def test_busy(self):
+        with bench.acquire(self.root) as lock:
+            print("first-job", file=lock, flush=True)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as e:
+                bench.acquire(self.root)
+            self.assertEqual(e.exception.code, 75)
+            self.assertIn("first-job", err.getvalue())
+        with bench.acquire(self.root):
+            pass
+
+    def test_receive_preserves_installed_data(self):
+        def archive(name):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+                member = tarfile.TarInfo(name)
+                member.size = 3
+                tar.addfile(member, io.BytesIO(b"abc"))
+            buf.seek(0)
+            return buf
+
+        bench.receive(self.root, archive("input.ffpfsc"))
+        with self.assertRaises(ValueError):
+            bench.receive(self.root, archive("input.ffpfsc"))
+        self.assertEqual((self.root / "input.ffpfsc").read_bytes(), b"abc")
+        with self.assertRaises(ValueError):
+            bench.receive(self.root, archive("runner/../escape"))
+
+    def test_seed_and_relocate(self):
+        shaders = self.root / "source"
+        package = shaders / "one"
+        (package / "export").mkdir(parents=True)
+        (package / "pack").mkdir()
+        for filename in ("frame.ps5s", "export/frame.json", "pack/pack.json", "pack/private.log"):
+            (package / filename).write_bytes(b"test")
+        bench.save(shaders / "index.json", dict(version=2, sources=[dict(frame_directory=str(package))]))
+        image = self.root / "image"
+        image.write_bytes(b"fixture")
+        staged = self.root / "stage"
+        staged.mkdir()
+        args = argparse.Namespace(prepare=None, image=image, shaders=shaders)
+        bench.stage_inputs(args, staged)
+        (staged / "runner").mkdir()
+        (staged / "runner/CTestTestfile.cmake").write_text("${CMAKE_CURRENT_LIST_DIR}/cpu_test")
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode="w:gz") as tar:
+            for f in staged.rglob("*"):
+                if f.is_file():
+                    tar.add(f, str(f.relative_to(staged)))
+        stream.seek(0)
+        remote = self.root / "server"
+        remote.mkdir()
+        bench.receive(remote, stream)
+        source = json.loads((remote / "shaders/index.json").read_text())["sources"][0]
+        self.assertEqual(source["frame_directory"], str(remote / "shaders/0"))
+        self.assertTrue((remote / "shaders/0/export/frame.json").exists())
+        self.assertFalse((remote / "shaders/0/pack/private.log").exists())
+        self.assertEqual((remote / "input.ffpfsc").read_bytes(), b"fixture")
+        build = (remote / "ssh-current").resolve()
+        self.assertEqual((build / "CTestTestfile.cmake").read_text(), str(build / "cpu_test"))
+
+    def test_busy_without_lock(self):
+        with patch.object(bench, "output", side_effect=["arm64", "AC Power", "lowpowermode 0"]), \
+                patch.object(bench.shutil, "disk_usage", return_value=argparse.Namespace(free=9 * 1024**3)), \
+                patch.object(bench.subprocess, "run", return_value=argparse.Namespace(returncode=0)), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            bench.preflight()
+        self.assertEqual(error.exception.code, 75)
+
+    def test_png_dedup_all_frames(self):
+        samples = self.root / "samples"
+        samples.mkdir()
+        pixels = b"\x11\x22\x33\xff" * 2
+        (samples / "1.rgba").write_bytes(pixels)
+        for i, raw in enumerate([pixels, bytes(8), pixels], 2):
+            folder = self.root / "observations" / str(i)
+            folder.mkdir(parents=True)
+            (folder / "selected-flip.rgba").write_bytes(raw)
+        self.assertEqual(bench.unique_pngs(self.root, 2, 1), 2)
+        folder = self.root / "unique"
+        self.assertEqual(sorted(f.name for f in folder.glob("*.png")), ["000001.png", "000003.png"])
+        data = (folder / "000001.png").read_bytes()
+        self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+        n = struct.unpack(">I", data[33:37])[0]
+        self.assertEqual(zlib.decompress(data[41:41+n]), b"\0" + pixels)
+
+    def test_score_checks_clock_ownership_and_helper(self):
+        args = argparse.Namespace(warmup=1, frames=3, within_ms=20, capture_unique=False)
+        frames = []
+        for i, ms in enumerate([1, 21, 61], 1):
+            t = ms * 1_000_000
+            frames.append(dict(sequence=i, ticket=i, slot=i % 2, queue=1, gpu_us=1, origin="live",
+                               backend="metal", status="gpu_completed", output_reused=False, clock="monotonic",
+                               resume_ns=t-2000, submit_ns=t-1800, gpu_commit_ns=t-1500, gpu_complete_ns=t-500,
+                               retire_ns=t-100, guest_ret_ns=t, nonblack_pixels=0))
+        bench.save(self.root / "stdout.log", dict(executed=True, source_unchanged=True, submissions_returned=3,
+                                                reason="live_frame_limit"))
+        (self.root / "samples").mkdir()
+        (self.root / "samples/1.rgba").write_bytes(b"test")
+
+        def score(mode="native", helper=""):
+            rows = ["RT_FRAME " + json.dumps(f) for f in frames]
+            (self.root / "stderr.log").write_text("\n".join(rows + [helper]))
+            return bench.score(self.root, mode, args)
+
+        with patch.object(bench, "CHECKPOINTS", {1: hashlib.sha256(b"test").hexdigest()}):
+            w = score()["windows"]["warm"]
+            self.assertEqual((w["mean_ms"], w["p95_ms"], w["within_count"]), (30, 40, 1))
+            self.assertAlmostEqual(w["fps"], 1000 / 30)
+            with self.assertRaises(ValueError):
+                score("rosetta")
+            score("rosetta", "rosetta_translated=1 rosetta_failures=0")
+            with self.assertRaises(ValueError):
+                score("rosetta", "rosetta_translated=1 rosetta_failures=1")
+            for key, value in [("output_reused", True), ("ticket", 1), ("sequence", 3), ("resume_ns", 0)]:
+                original = frames[1][key]
+                frames[1][key] = value
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    score()
+                frames[1][key] = original
+            (self.root / "samples/1.rgba").write_bytes(b"wrong")
+            with self.assertRaises(ValueError):
+                score()
+
+
+if __name__ == "__main__":
+    unittest.main()

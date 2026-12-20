@@ -5,6 +5,9 @@
 #include "macos/runtime_worker.hpp"
 #include "runtime/submission_registration.hpp"
 #include <fcntl.h>
+#ifdef PS5_SSH_BENCH
+#include <mach-o/dyld.h>
+#endif
 #include "../gpu/diagnostics.hpp"
 #include "../gpu/save.hpp"
 
@@ -38,7 +41,16 @@ bool qualify(bool pad) {
     if (std::string_view(LIVE_CONFIG) != "Release" ||
         (uc_version(nullptr, nullptr) >> 8) != 0x020104) return false;
     std::string id = live_build_id, controls = LIVE_CONTROLS;
+#ifdef PS5_SSH_BENCH
+    char path[PATH_MAX];
+    uint32_t size = sizeof(path);
+    if (_NSGetExecutablePath(path, &size)) return false;
+    const auto root = std::filesystem::canonical(path).parent_path();
+    std::string python = "/usr/bin/python3", script = (root / "tests/cpu/serialized.py").string();
+    std::string build = root.string();
+#else
     std::string python = LIVE_PYTHON, script = LIVE_SCRIPT, build = LIVE_BUILD;
+#endif
     char* args[] = {python.data(), script.data(), build.data(), id.data(), controls.data(), nullptr};
     posix_spawn_file_actions_t actions;
     if (posix_spawn_file_actions_init(&actions)) return false;

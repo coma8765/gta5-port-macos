@@ -102,6 +102,12 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         LIVE_PYTHON="${Python3_EXECUTABLE}"
         LIVE_SCRIPT="${PROJECT_SOURCE_DIR}/tests/cpu/serialized.py"
         LIVE_BUILD="${CMAKE_BINARY_DIR}")
+    option(PS5_SSH_BENCH "Resolve the Release qualification bundle beside ps5_live" OFF)
+    if(PS5_SSH_BENCH)
+        target_compile_definitions(ps5_live PRIVATE PS5_SSH_BENCH=1)
+        file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/ssh-controls.txt"
+             CONTENT "$<JOIN:${controls},:>:ps5_live")
+    endif()
     ps5_sign_cpu(ps5_live)
     add_test(NAME runtime.live_gate COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/integration/live.py" "$<TARGET_FILE:ps5_live>")
