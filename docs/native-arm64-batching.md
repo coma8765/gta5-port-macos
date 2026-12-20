@@ -90,3 +90,25 @@ BUILD/native_blocks_test --benchmark
 
 PGO specializes the host CPU adapter at build time. It does not compile guest
 binaries ahead of time. Clear both options to return to a standard build.
+
+### Generated CPU measurements
+
+Each row uses a generated 4,096-iteration loop or a 4,096-byte string operation
+with Unicorn's native instruction guard enabled. Each cell is the median of
+three run medians, in microseconds per invocation. Each run omits ten warm-ups
+and measures 101 invocations. Engine creation and thread setup are outside the
+timer. The PGO training data includes these workloads, so this measures the
+trained cases only.
+
+| Operation | Release control | Release blocks | PGO control | PGO blocks |
+|---|---:|---:|---:|---:|
+| Register ADD/XOR loop | 26.000 | 17.292 | 26.000 | 10.125 |
+| REP MOVSB | 9.250 | 0.792 | 9.084 | 0.750 |
+| REP STOSB | 8.833 | 0.667 | 8.833 | 0.667 |
+
+The 150-frame live training input used neither the new register executor nor
+the REP batches. It did reuse 463,284,205 immutable instruction decisions.
+Classification calls fell from 488,465,924 to 25,181,719. These are adapter
+counts over the full launch. Concurrent host work and training instrumentation
+limit timing comparisons. Keep the extended paths opt-in until a representative
+workload shows an end-to-end benefit.
