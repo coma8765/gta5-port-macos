@@ -9,7 +9,10 @@
 namespace ps5::cpu::detail {
 enum class VectorKind { load, store, to_gpr, xor_bits, equal, add, maximum, shift_left, shift_right, and_not,
                       broadcast, blend, from_gpr, insert, extract, shuffle, bit_and, subtract, unpack_low, expand_bytes,
-                      sign_extend, permute_qwords, minimum, pack_dwords, pack_words, shift_words, add_bytes };
+                      sign_extend, permute_qwords, minimum, pack_dwords, pack_words, shift_words, add_bytes,
+                      blend_immediate, broadcast_lane, broadcast_qword, duplicate_high, extract_lane128,
+                      insert_half, insert_word, mask_to_gpr, mix, pack_unsigned_bytes,
+                      shuffle_pairs, unpack_low_qword };
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
 inline bool packed_binary(VectorKind kind) {
