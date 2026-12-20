@@ -469,7 +469,7 @@ class Unicorn final : public Engine, private CheckedInstructionState {
             return;
         }
         case Correction::vex:
-            const auto step = correct_vex(uc, self.checked, pc, size);
+            const auto step = correct_vex(uc, self.checked, pc, size, self.resident_dispatch);
             if (step.next) {
                 if (uc_reg_write(uc, UC_X86_REG_RIP, &step.next) != UC_ERR_OK)
                     self.halt(Reason::fault, "invalid_instruction");
@@ -857,7 +857,7 @@ public:
                 result = UC_ERR_OK;
                 break;
             }
-            auto step = vector_step(engine.get(), checked, pc);
+            auto step = vector_step(engine.get(), checked, pc, 0, resident_dispatch);
             if (!step.next && !step.detail) step = bmi_step(engine.get(), checked, pc);
             if (!step.next) {
                 if (step.detail && std::string_view(step.detail) != "invalid_instruction") {
