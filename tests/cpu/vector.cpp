@@ -192,6 +192,73 @@ void displacements() {
     check(read(*cpu, to + 19) == pattern(120), "VMOVUPS disp32 load or disp8 store");
 }
 
+void stack_vector_moves() {
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x04, 0x24,       // vmovdqu (%rsp), %ymm0
+        0xc5, 0xfc, 0x11, 0x04, 0x24,       // vmovups %ymm0, (%rsp)
+        0xc5, 0xf8, 0x57, 0xc0,             // vxorps %xmm0, %xmm0, %xmm0
+        0xc5, 0xfc, 0x11, 0x44, 0x24, 0x40, // vmovups %ymm0, 64(%rsp)
+        0xc5, 0xfc, 0x10, 0x4c, 0x24, 0xe0, // vmovups -32(%rsp), %ymm1
+        0xc5, 0xfc, 0x29, 0x4c, 0x24, 0x20, // vmovaps %ymm1, 32(%rsp)
+        0xc5, 0xfc, 0x28, 0x14, 0x24,       // vmovaps (%rsp), %ymm2
+        0xc5, 0xfe, 0x7f, 0x14, 0x24,       // vmovdqu %ymm2, (%rsp)
+        0xcc,
+    });
+    constexpr auto stack = data + 128;
+    const auto bits = pattern(37), other = pattern(53);
+    cpu->write(stack - 32, other);
+    cpu->write(stack, bits);
+    cpu->write(stack + 64, bits);
+    auto id = cpu->create({.rip = code, .rsp = stack});
+    auto result = run(*cpu, id, 1);
+    check(result.reason == Reason::budget && result.state.rip == code + 5, "stack VMOVDQU load");
+    cpu->write(stack, other);
+    result = run(*cpu, id, 2);
+    check(result.reason == Reason::budget && result.state.rip == code + 14 &&
+          read(*cpu, stack) == bits && read(*cpu, stack + 64) == bits, "stack load lost upper half");
+    result = run(*cpu, id, 1);
+    check(result.reason == Reason::budget && result.state.rip == code + 20 &&
+          read(*cpu, stack + 64) == Ymm{}, "stack VMOVUPS did not store both zero halves");
+    check(run(*cpu, id).trap_pc == code + 42 && read(*cpu, stack + 32) == other &&
+          read(*cpu, stack) == bits, "stack vector round trip");
+}
+
+void wide_sib_controls() {
+    auto cpu = program({
+        0xc4, 0xe1, 0x7c, 0x10, 0x84, 0x8c, 0, 1, 0, 0, // vmovups 256(%rsp,%rcx,4), %ymm0
+        0xc5, 0xfc, 0x29, 0xc1,                         // vmovaps %ymm0, %ymm1
+        0xc5, 0xfc, 0x11, 0x0c, 0x25, 1, 0x10, 0x10, 0, // vmovups %ymm1, absolute data+1
+        0xc5, 0xf5, 0x57, 0xc9,                         // vxorpd %ymm1, %ymm1, %ymm1
+        0xc5, 0xfe, 0x7f, 0x4c, 0x24, 0x40,             // vmovdqu %ymm1, 64(%rsp)
+        0xcc,
+    });
+    const auto bits = pattern(93);
+    cpu->write(data + 268, bits);
+    cpu->write(data + 64, bits);
+    auto result = run(*cpu, cpu->create({.rip = code, .rsp = data, .rcx = 3}));
+    check(result.trap_pc == code + 33 && read(*cpu, data + 1) == bits &&
+          read(*cpu, data + 64) == Ymm{}, "scaled or baseless YMM move");
+
+    auto fault = program({
+        0xc5, 0xfc, 0x11, 0x44, 0x24, 0x40, // vmovups %ymm0, 64(%rsp)
+        0xc5, 0xfc, 0x29, 0x04, 0x24,       // vmovaps %ymm0, (%rsp)
+        0xcc,
+    });
+    fault->map(source, page, 6);
+    fault->map(source + page, page, 4);
+    const auto edge = source + page - 16;
+    fault->write(edge, bits);
+    result = run(*fault, fault->create({.rip = code, .rsp = edge - 64}));
+    check(result.reason == Reason::fault && result.detail == "write_protected" &&
+          result.fault_address == edge && result.state.rip == code && read(*fault, edge) == bits,
+          "partial stack store on protected page");
+    fault->write(data + 1, bits);
+    result = run(*fault, fault->create({.rip = code + 6, .rsp = data + 1}));
+    check(result.reason == Reason::fault && result.detail == "unaligned_vmovaps" &&
+          result.fault_address == data + 1 && result.state.rip == code + 6 && read(*fault, data + 1) == bits,
+          "unaligned VMOVAPS committed");
+}
+
 void indexed_single_moves() {
     auto cpu = program({
         0x48, 0x89, 0xd3,                   // mov %rdx, %rbx
@@ -1266,6 +1333,8 @@ int main(int argc, char** argv) try {
     unpack_low();
     interleaved();
     displacements();
+    stack_vector_moves();
+    wide_sib_controls();
     indexed_single_moves();
     unaligned_double_moves();
     lanes();

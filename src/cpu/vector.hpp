@@ -135,7 +135,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     auto read = [&](int id, auto& value) { return uc_reg_read(uc, id, &value) == UC_ERR_OK; };
     auto write = [&](int id, const auto& value) { return uc_reg_write(uc, id, &value) == UC_ERR_OK; };
     constexpr VectorStep delegate{0, {}, nullptr};
-    std::array<uint8_t, 9> op{};
+    std::array<uint8_t, 10> op{};
     auto fetch = [&](size_t n) { return memory.fetch(pc, std::span(op).first(n)) == CopyResult::ok; };
     if (!fetch(3) || (op[0] != 0xc5 && op[0] != 0xc4)) return delegate;
     if (op[0] == 0xc5 && op[1] == 0xf8 && op[2] == 0x77) {
@@ -185,11 +185,12 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool direct = mod == 3;
     const bool extended_index = vex3 && !(op[1] & 64);
     const bool sib = !direct && low == 4;
-    // VMOVUPS ymm, [base + extended index], with no displacement or scale.
-    // Other SIB forms and uses of VEX.X still belong to the backend.
-    if ((sib || extended_index) &&
-        !(sib && extended_index && mod == 0 && map == 1 && pp == 0 && wide && opcode == 0x10))
-        return delegate;
+    const bool aligned_move = map == 1 && wide && pp == 0 && (opcode == 0x28 || opcode == 0x29);
+    const bool move = aligned_move || (map == 1 &&
+        (((pp == 0 || (wide && pp == 1)) && (opcode == 0x10 || opcode == 0x11)) ||
+         (pp == 2 && (opcode == 0x6f || opcode == 0x7f))));
+    const bool wide_move = wide && move;
+    if ((sib || extended_index) && !wide_move) return delegate;
     // Unicorn decodes two-byte VMULSS as destructive SSE. Read both
     // sources before writing, preserving XMM lanes 1..3 from VEX.vvvv.
     if (!vex3 && pp == 2 && !wide && direct && opcode == 0x59) {
@@ -247,15 +248,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                       broadcast, blend, from_gpr, insert, extract, shuffle, bit_and, subtract, unpack_low, expand_bytes };
     Kind kind;
     unsigned length = wide ? 32 : 16;
-    if (map == 1 && ((pp == 2 && (opcode == 0x6f || opcode == 0x7f)) ||
-                     (pp == 0 && (opcode == 0x10 || opcode == 0x11)))) {
+    if (move) {
         if (lhs) return {};
-        if (direct || (decoded_size && !sib)) return delegate;
-        kind = opcode == 0x7f || opcode == 0x11 ? Kind::store : Kind::load;
-    } else if (map == 1 && pp == 1 && wide && !direct && (opcode == 0x10 || opcode == 0x11)) {
-        // VMOVUPD ymm/m256 transfers raw bits, including unaligned operands.
-        if (lhs) return {};
-        kind = opcode == 0x11 ? Kind::store : Kind::load;
+        if (!wide_move && (direct || decoded_size)) return delegate;
+        kind = opcode == 0x7f || opcode == 0x11 || opcode == 0x29 ? Kind::store : Kind::load;
     } else if (map == 1 && pp == 1 && opcode == 0x62 && !wide && direct) {
         kind = Kind::unpack_low;
     } else if (map == 1 && pp == 0 && opcode == 0x13 && !direct) {
@@ -300,9 +296,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (map == 1 && pp == 1 && opcode == 0x7e && direct) {
         if (lhs || wide) return {};
         kind = Kind::to_gpr;
-    } else if (map == 1 && ((pp == 0 && opcode == 0x57 && direct) ||
+    } else if (map == 1 && ((pp <= 1 && opcode == 0x57 && direct) ||
                             (pp == 1 && opcode == 0xef))) {
-        kind = Kind::xor_bits; // VXORPS register or VPXOR xmm/ymm, xmm/ymm, xmm/ymm/mem
+        kind = Kind::xor_bits; // VXORPS/VXORPD register or VPXOR xmm/ymm, xmm/ymm, xmm/ymm/mem
     } else if (map == 1 && pp == 1 && opcode == 0x76 && direct) {
         kind = Kind::equal;
     } else if (map == 1 && pp == 1 && opcode == 0xfe && !wide && (direct || relative)) {
@@ -313,7 +309,10 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = opcode == 0x3f ? Kind::maximum : opcode == 0x47 ? Kind::shift_left : Kind::shift_right;
     } else return delegate;
 
-    const unsigned displacement = relative || mod == 2 ? 4 : mod == 1 ? 1 : 0;
+    if (sib && !fetch(prefix + 3)) return {};
+    const auto operand = op[prefix + 2];
+    const bool no_base = sib && mod == 0 && (operand & 7) == 5;
+    const unsigned displacement = relative || no_base || mod == 2 ? 4 : mod == 1 ? 1 : 0;
     const bool immediate = kind == Kind::insert || kind == Kind::extract ||
                            kind == Kind::shuffle || kind == Kind::blend;
     const unsigned size = prefix + 2 + sib + displacement + immediate;
@@ -339,21 +338,30 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         return {next};
     }
     if (direct) {
+        if (kind == Kind::store) {
+            if (!read(UC_X86_REG_YMM0 + reg, rhs) || !write(UC_X86_REG_YMM0 + rm, rhs)) return {};
+            return {next};
+        }
         if (!read(UC_X86_REG_YMM0 + rm, rhs)) return {};
     } else {
         uint64_t address = next;
         if (sib) {
-            const auto operand = op[prefix + 2];
-            if (operand >> 6 || (operand & 7) == 5) return delegate;
+            // SIB base 5 without a base register uses disp32, never RIP.
+            // Index 4 denotes no index unless VEX.X selects r12.
             const auto base = (operand & 7) | (rm & 8);
-            const auto index = ((operand >> 3) & 7) | 8;
-            uint64_t offset{};
-            if (!read(bases[base], address) || !read(bases[index], offset)) return {};
-            address += offset;
+            const auto index = ((operand >> 3) & 7) | (extended_index ? 8 : 0);
+            address = 0;
+            if (!no_base && !read(bases[base], address)) return {};
+            if (index != 4) {
+                uint64_t offset{};
+                if (!read(bases[index], offset)) return {};
+                address += offset << (operand >> 6);
+            }
         } else if (!relative && !read(bases[rm], address)) return {};
-        const auto* d = op.data() + prefix + 2;
+        const auto* d = op.data() + prefix + 2 + sib;
         if (displacement == 1) address += static_cast<int8_t>(*d);
         if (displacement == 4) address += std::bit_cast<int32_t>(std::array{d[0], d[1], d[2], d[3]});
+        if (aligned_move && address % 32) return {0, address, "unaligned_vmovaps"};
         auto data = std::span(reinterpret_cast<uint8_t*>(rhs.data()), length);
         const bool store = kind == Kind::store;
         if (store && !read(UC_X86_REG_YMM0 + reg, rhs)) return {};
