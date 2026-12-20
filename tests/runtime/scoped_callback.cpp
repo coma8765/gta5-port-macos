@@ -1,0 +1,201 @@
+#include "scoped_callback.hpp"
+#include "runtime/session.hpp"
+
+#include <chrono>
+#include <iostream>
+#include <string_view>
+
+using namespace ps5;
+using runtime::live_profile::ScopedCallbacks;
+
+namespace {
+constexpr uint64_t entry = 0x400000, outer = entry + 0x100, inner = 0x71000000;
+constexpr uint64_t stack = 0x500000, top = stack + 4096;
+constexpr uint64_t first = 0x70003000, second = first + 16;
+
+void check(bool valid, const char* reason) {
+    if (!valid) throw std::runtime_error(reason);
+}
+
+void reject(std::string_view expected, auto invoke) {
+    try {
+        invoke();
+    } catch (const std::runtime_error& e) {
+        if (expected == e.what()) return;
+        throw;
+    }
+    throw std::runtime_error("invalid callback accepted");
+}
+
+void put(cpu::Engine& engine, uint64_t address, uint64_t value) {
+    engine.write(address, std::bit_cast<std::array<uint8_t, 8>>(value));
+}
+
+void stub(cpu::Engine& engine, uint64_t pc) {
+    engine.write(pc, std::array<uint8_t, 2>{0xcc, 0xc3});
+}
+
+void limits() {
+    auto engine = cpu::unicorn();
+    engine->map(first, 4096, 5);
+    engine->map(stack, 4096, 6);
+    engine->map(entry, 4096, 5);
+    ScopedCallbacks callbacks;
+    for (unsigned i = 0; i <= 16; ++i) {
+        const auto pc = first + 16 * i;
+        stub(*engine, pc);
+        callbacks.install(*engine, pc, entry + i);
+    }
+    auto enter = [&](unsigned i, unsigned level) {
+        const auto sp = top - 8 - 32 * level;
+        put(*engine, sp, entry + 32);
+        callbacks.enter(first + 16 * i, {first + 16 * i + 1, sp, stack}, entry + 32);
+    };
+    enter(0, 0);
+    reject("recursive_scoped_callback", [&] { enter(0, 1); });
+    reject("invalid_scoped_callback_nesting", [&] { enter(1, 0); });
+    for (unsigned i = 1; i < 16; ++i) enter(i, i);
+    reject("scoped_callback_depth", [&] { enter(16, 16); });
+}
+
+void execute(bool tail) {
+    auto engine = cpu::unicorn();
+    auto& memory = engine->memory();
+    engine->map(entry, 4096, 5);
+    engine->map(inner, 4096, 5);
+    engine->map(stack, 4096, 6);
+    engine->map(first, 4096, 5);
+    stub(*engine, first);
+    stub(*engine, second);
+    stub(*engine, second + 16);
+    ScopedCallbacks callbacks;
+    for (auto pc : {first - 16, first + 1, first + 4096, UINT64_MAX})
+        reject("invalid_scoped_callback_slot", [&] { callbacks.install(*engine, pc, outer); });
+    for (auto target : std::array<uint64_t, 4>{0, first, 1ull << 31, UINT64_MAX})
+        reject("invalid_scoped_callback_target", [&] { callbacks.install(*engine, first, target); });
+    reject("invalid_scoped_callback_stub", [&] { callbacks.install(*engine, first + 64, outer); });
+    engine->write(first + 15, std::array<uint8_t, 1>{0xcc});
+    reject("invalid_scoped_callback_stub", [&] { callbacks.install(*engine, first, outer); });
+    std::array<uint8_t, 16> before{};
+    engine->read(first, before);
+    check(before[0] == 0xcc && before[1] == 0xc3 && before[15] == 0xcc && !callbacks.installed(first),
+          "rejected install changed slot");
+    engine->write(first + 15, std::array<uint8_t, 1>{0});
+
+    // Real guest calls exercise both signs of rel32. The inner callback
+    // returns a marker in RAX. The outer guest consumes it before returning.
+    auto branch = [&](uint64_t pc, uint64_t target, uint8_t op) {
+        engine->write(pc, std::array<uint8_t, 1>{op});
+        const auto delta = int32_t(int64_t(target) - int64_t(pc + 5));
+        engine->write(pc + 1, std::bit_cast<std::array<uint8_t, 4>>(delta));
+    };
+    branch(entry, first, 0xe8);
+    engine->write(entry + 5, std::array<uint8_t, 1>{0xcc});
+    constexpr auto service = second + 16;
+    if (tail) {
+        branch(outer, second, 0xe9); // callback -> callback
+        branch(inner, service, 0xe9); // callback -> ordinary service
+    } else {
+        engine->write(outer, std::array<uint8_t, 4>{0x48, 0x83, 0xec, 8});
+        branch(outer + 4, second, 0xe8);
+        engine->write(outer + 9, std::array<uint8_t, 7>{0x48, 0x83, 0xc4, 8, 0xff, 0xc0, 0xc3});
+        engine->write(inner, std::array<uint8_t, 6>{0xb8, 41, 0, 0, 0, 0xc3});
+    }
+    callbacks.install(*engine, first, outer);
+    callbacks.install(*engine, second, inner);
+    check(callbacks.installed(first) && callbacks.installed(second) && !callbacks.installed(first + 14),
+          "invalid install registry");
+    reject("invalid_scoped_callback_slot", [&] { callbacks.install(*engine, first, outer); });
+    reject("unsolicited_scoped_callback_return", [&] { callbacks.finish(first + 14, {}, memory); });
+    check(!callbacks.finish(first, {}, memory) && !callbacks.finish(0, {}, memory), "claimed unrelated trap");
+
+    const auto thread = engine->create({entry, top, stack, 7});
+    runtime::Session session(*engine, std::array{thread}, 4, 64,
+                             std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    const runtime::Trap traps[]{{first, first + 1}, {first + 14, first + 15},
+                                {second, second + 1}, {second + 14, second + 15},
+                                {service, service + 1}, {entry + 5, entry + 6}};
+    auto run = [&](uint64_t expected) {
+        const auto event = session.dispatch(traps);
+        check(event.thread == thread && event.exit.reason == cpu::Reason::service &&
+              event.exit.trap_pc == expected && event.exit.state.rip == expected + 1, "wrong guest trap");
+        return event.exit.state;
+    };
+    const auto start = run(first);
+    check(start.rsp == top - 8 && start.rax == 7, "bad outer call");
+    reject("invalid_scoped_callback_slot", [&] { callbacks.install(*engine, second + 16, inner); });
+    reject("invalid_scoped_callback_entry", [&] { callbacks.enter(first, start, entry + 6); });
+    callbacks.enter(first, start, entry + 5);
+    const auto nested = run(second);
+    check(nested.rsp == top - (tail ? 24 : 40) && nested.rax == 7, "bad nested call");
+    check(callbacks.accepts_tail(nested, first + 10) == tail, "wrong tail classification");
+    check(callbacks.accepts_nested_call(nested) == !tail, "wrong nested service classification");
+    if (tail) {
+        auto wrong = nested;
+        ++wrong.fs;
+        check(!callbacks.accepts_tail(wrong, first + 10), "foreign FS accepted");
+        reject("invalid_scoped_callback_nesting", [&] { callbacks.enter(second, wrong, first + 10); });
+        wrong = nested;
+        wrong.rsp -= 16;
+        put(*engine, wrong.rsp, first + 10);
+        check(!callbacks.accepts_tail(wrong, first + 10), "copied return link accepted");
+        reject("invalid_scoped_callback_nesting", [&] { callbacks.enter(second, wrong, first + 10); });
+        put(*engine, nested.rsp, outer + 9);
+        check(!callbacks.accepts_tail(nested, first + 10) && !callbacks.accepts_nested_call(nested), "changed link accepted");
+        reject("invalid_scoped_callback_nesting", [&] { callbacks.enter(second, nested, outer + 9); });
+        put(*engine, nested.rsp, first + 10);
+        put(*engine, start.rsp, entry);
+        check(!callbacks.accepts_tail(nested, first + 10), "changed caller accepted");
+        put(*engine, start.rsp, entry + 5);
+    }
+    const auto caller = tail ? first + 10 : outer + 9;
+    callbacks.enter(second, nested, caller);
+    if (tail) {
+        const auto ordinary = run(service);
+        check(callbacks.accepts_tail(ordinary, second + 10) &&
+              !callbacks.accepts_tail(ordinary, first + 10) && !callbacks.accepts_tail(nested, first + 10),
+              "tail continuation was not exclusive to innermost frame");
+        engine->set_rax(thread, 42);
+    }
+    const auto reply = run(second + 14);
+    check(reply.rax == (tail ? 42 : 41), "nested result lost");
+    auto bad = reply;
+    auto invalid = [&] {
+        reject("invalid_scoped_callback_return", [&] { callbacks.finish(second + 14, bad, memory); });
+    };
+    bad.rsp += 16;
+    invalid();
+    bad = reply;
+    ++bad.fs;
+    invalid();
+    bad = reply;
+    ++bad.rip;
+    invalid();
+    bad = reply;
+    reject("invalid_scoped_callback_return", [&] { callbacks.finish(first + 14, reply, memory); });
+    auto other = cpu::unicorn();
+    reject("unsolicited_scoped_callback_return", [&] { callbacks.finish(second + 14, reply, other->memory()); });
+    put(*engine, reply.rsp, entry);
+    invalid();
+    put(*engine, reply.rsp, caller);
+    put(*engine, reply.rsp - 16, first + 10);
+    invalid();
+    put(*engine, reply.rsp - 16, second + 10);
+    check(callbacks.finish(second + 14, reply, memory), "missed nested callback");
+    const auto done = run(first + 14);
+    check(done.rax == 42 && callbacks.finish(first + 14, done, memory), "missed outer callback");
+    reject("unsolicited_scoped_callback_return", [&] { callbacks.finish(first + 14, done, memory); });
+    check(!callbacks.accepts_tail(nested, first + 10), "retired tail accepted");
+    const auto after = run(entry + 5);
+    check(after.rsp == top && after.rax == 42 && after.fs == stack, "caller state lost");
+}
+}
+
+int main() try {
+    limits();
+    execute(false);
+    execute(true);
+} catch (const std::runtime_error& e) {
+    std::cerr << e.what() << '\n';
+    return std::string_view(e.what()) == "unicorn_host_cache_unavailable" ? 77 : 1;
+}

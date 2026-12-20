@@ -374,25 +374,25 @@ class Unicorn final : public Engine, private CheckedInstructionState {
             switch (opcode) {
             case 0x58: case 0x59: case 0x5e:
                 return !vex3 && size == 4 && (op[1] & 7) == 2 && op[3] >= 0xc0;
-            case 0x10: case 0x11: case 0x13:
-            case 0x57: case 0x62: case 0x6e: case 0x6f: case 0x70:
-            case 0x76: case 0x77:
+            case 0x10: case 0x11: case 0x13: case 0x28: case 0x29:
+            case 0x57: case 0x62: case 0x63: case 0x6b: case 0x6e: case 0x6f: case 0x70:
+            case 0x71: case 0x76: case 0x77:
             case 0x7e: case 0x7f: case 0xd6: case 0xdb: case 0xdf:
-            case 0xef: case 0xfa: case 0xfe:
+            case 0xef: case 0xfa: case 0xfc: case 0xfe:
                 return true;
             default:
                 return false;
             }
         case 2:
             switch (opcode) {
-            case 0x18: case 0x31: case 0x3f: case 0x45: case 0x47: case 0x58:
+            case 0x18: case 0x21: case 0x31: case 0x3b: case 0x3f: case 0x45: case 0x47: case 0x58:
             case 0xa9: case 0xab: case 0xad: case 0xaf:
                 return true;
             default:
                 return false;
             }
         case 3:
-            return opcode == 0x16 || opcode == 0x22 || opcode == 0x4a;
+            return opcode == 0x00 || opcode == 0x16 || opcode == 0x22 || opcode == 0x4a;
         default:
             return false;
         }
@@ -408,18 +408,16 @@ class Unicorn final : public Engine, private CheckedInstructionState {
     }
 
     static bool native_guard_eligible(const uint8_t* op, size_t size) {
-        if (size < 3 || size > 9 || size == 7) return true;
-        // Only decoded C5 forms that correct_vex always delegates. VMOVUPS
-        // cannot encode the extended SIB handled by vector_step. Preserve
-        // reserved-vvvv rejection and the wide VMOVUPD memory correction.
+        if (size < 3 || size > 10) return true;
+        // Wide moves, including stack SIB operands, need checked 32-byte
+        // transfers even when Unicorn reports a complete SSE translation.
         if (op[0] == 0xc5 && size >= 4) {
             if (op[2] == 0x10 || op[2] == 0x11) {
                 const auto pp = op[1] & 3;
-                return pp >= 2 || (pp == 0 && (op[1] & 0x78) == 0x78) ||
-                    (pp == 1 && (!(op[1] & 4) || op[3] >= 0xc0));
+                return pp >= 2 || (!(op[1] & 4) && (pp == 1 || (op[1] & 0x78) == 0x78));
             }
-            if (op[2] == 0x28 || op[2] == 0x29 || op[2] == 0x2a || op[2] == 0x2c)
-                return true;
+            if (op[2] == 0x28 || op[2] == 0x29) return (op[1] & 7) != 4;
+            if (op[2] == 0x2a || op[2] == 0x2c) return true;
         }
         if ((op[0] & 0xfe) == 0xc4) return !vex_may_need_hook(op, size);
         if (size == 3)
@@ -548,7 +546,7 @@ class Unicorn final : public Engine, private CheckedInstructionState {
             }
             return;
         }
-        if (size < 3 || size > 9 || size == 7) return;
+        if (size < 3 || size > 10) return;
         const auto* op = self.checked.cached_text(pc);
         // Cache only a static rejection. Stops, cancellation and accounting
         // have already run and a failed dynamic fast path is never cached.

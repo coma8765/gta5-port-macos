@@ -1,5 +1,7 @@
 #include "loader/internal.hpp"
 
+#include <algorithm>
+
 namespace ps5::loader {
 namespace {
 bool valid_nid(std::string_view name) {
@@ -95,6 +97,49 @@ std::string qualify_native(const Plan& plan, const std::vector<NativeDependency>
     return {};
 }
 
+namespace {
+// No-load policies are for an entire dependency. A second catalog provider,
+// another library on the same module, or a guest candidate defeats that proof.
+std::string qualify_offline(const NativeDependency& dep, const NativeImports& imports,
+                            const std::vector<NativeDependency>& catalog,
+                            const std::set<std::string_view>& observed,
+                            std::set<std::string>& stateless) {
+    auto module = std::ranges::find_if(imports.modules, [&](const auto& item) {
+        return item.second.dependency == dep.dependency;
+    });
+    if (module == imports.modules.end()) return {}; // Unrequested catalog entry.
+    if (observed.contains(dep.dependency) || std::ranges::count(catalog, dep.dependency,
+            &NativeDependency::dependency) != 1) return "ambiguous_dependency";
+    if (!dep.exports.empty()) return "invalid_offline_exports";
+    // Without a referenced suffix there is no independent pairing evidence.
+    // Require the same exact name in both namespaces and the dependency stem.
+    if (dep.startup == NativeStartup::offline_unused &&
+        (dep.module != dep.library || dep.dependency != dep.module + ".prx"))
+        return "module_mismatch";
+    auto library = std::ranges::find_if(imports.libraries, [&](const auto& item) {
+        return item.second.name == dep.library;
+    });
+    if (dep.module != module->second.name || library == imports.libraries.end())
+        return "module_mismatch";
+    if (dep.module_bits != module->second.version || dep.library_bits != library->second.version)
+        return "version_mismatch";
+    if (dep.abi != imports.abi) return "abi_mismatch";
+
+    bool referenced = false;
+    for (const auto& ref : imports.symbols) {
+        if (ref.module != module->first && ref.library != library->first) continue;
+        if (ref.module != module->first || ref.library != library->first)
+            return "module_mismatch";
+        if (ref.eager || ref.type != 2) return "unsupported_native_startup";
+        referenced = true;
+    }
+    if (referenced != (dep.startup == NativeStartup::offline_lazy))
+        return "unsupported_native_startup";
+    stateless.insert(dep.dependency);
+    return {};
+}
+}
+
 // Module and library IDs are separate namespaces. The undefined symbol
 // selects a pair; descriptor order does not associate a library with a module.
 std::string qualify_scoped(const Plan& plan, const NativeImports& imports,
@@ -145,6 +190,11 @@ std::string qualify_scoped(const Plan& plan, const NativeImports& imports,
     std::set<Pair> selected;
     std::set<uint64_t> addresses;
     for (const auto& dep : catalog) {
+        if (dep.startup == NativeStartup::offline_lazy || dep.startup == NativeStartup::offline_unused) {
+            if (auto error = qualify_offline(dep, imports, catalog, observed, stateless); !error.empty())
+                return error;
+            continue;
+        }
         const Pair pair{dep.dependency, dep.library};
         auto it = requested.find(pair);
         if (it == requested.end()) continue;

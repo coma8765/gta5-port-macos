@@ -1,0 +1,118 @@
+#pragma once
+
+#include "ps5/cpu.hpp"
+
+#include <array>
+#include <bit>
+#include <cstring>
+#include <stdexcept>
+
+namespace ps5::runtime::live_profile {
+// One instance per session. The launcher verifies immutable main text and
+// reserves RX slots before creating a thread. Engine has no public query for
+// executable ranges. Only the guest executes CALL, the callback and both RETs.
+// AnyPS5 7251c7a8 core/libs/prx/libc/src/ApplicationHeap.cpp:28,203-204
+// declares Initialize as void(). Do not synthesize a status in RAX.
+class ScopedCallbacks {
+    static constexpr uint64_t base = 0x70003000, page = 4096, stride = 16;
+    static constexpr uint64_t limit = 1ull << 47;
+    using Stub = std::array<uint8_t, stride>;
+    struct Frame {
+        uint64_t pc, rsp, fs, caller;
+    };
+    cpu::GuestMemory* owner{};
+    std::array<uint64_t, page / stride> targets{};
+    std::array<Frame, 16> frames{};
+    size_t depth{};
+
+    static bool slot(uint64_t pc) {
+        return pc >= base && pc < base + page && pc % stride == 0;
+    }
+
+    static uint64_t word(cpu::GuestMemory& memory, uint64_t address) {
+        std::array<uint8_t, 8> data;
+        if (memory.read(address, data) != cpu::CopyResult::ok)
+            throw std::runtime_error("scoped_callback_stack_unreadable");
+        return std::bit_cast<uint64_t>(data);
+    }
+
+public:
+    ScopedCallbacks() = default;
+    ScopedCallbacks(const ScopedCallbacks&) = delete;
+    ScopedCallbacks& operator=(const ScopedCallbacks&) = delete;
+
+    bool installed(uint64_t pc) const {
+        return slot(pc) && targets[(pc - base) / stride] != 0;
+    }
+
+    void install(cpu::Engine& engine, uint64_t pc, uint64_t target) {
+        static_assert(std::endian::native == std::endian::little);
+        auto& memory = engine.memory();
+        if (!slot(pc) || installed(pc) || engine.began_execution() || depth || (owner && owner != &memory))
+            throw std::runtime_error("invalid_scoped_callback_slot");
+        if (!target || target >= (1ull << 31) || (target >= base && target < base + page))
+            throw std::runtime_error("invalid_scoped_callback_target");
+        const auto delta = int64_t(target) - int64_t(pc + 10);
+        if (delta < INT32_MIN || delta > INT32_MAX)
+            throw std::runtime_error("scoped_callback_out_of_range");
+        Stub original{};
+        if (memory.read(pc, original) != cpu::CopyResult::ok || original != Stub{0xcc, 0xc3})
+            throw std::runtime_error("invalid_scoped_callback_stub");
+        Stub stub{0xcc, 0x48, 0x83, 0xec, 8,  // INT3; sub rsp,8
+                  0xe8, 0, 0, 0, 0,          // call rel32
+                  0x48, 0x83, 0xc4, 8,        // add rsp,8
+                  0xcc, 0xc3};                // INT3; ret
+        const auto rel32 = static_cast<int32_t>(delta);
+        std::memcpy(stub.data() + 6, &rel32, sizeof(rel32));
+        engine.write(pc, stub);
+        owner = &memory;
+        targets[(pc - base) / stride] = target;
+    }
+
+    bool accepts_nested_call(const cpu::Registers& regs) const {
+        return !depth || (regs.fs == frames[depth - 1].fs && regs.rsp < frames[depth - 1].rsp - 16);
+    }
+
+    // A tail JMP leaves the trampoline CALL's return address on top of
+    // the stack. Only the innermost live frame can own this continuation.
+    bool accepts_tail(const cpu::Registers& regs, uint64_t caller) const {
+        if (!depth) return false;
+        const auto& frame = frames[depth - 1];
+        if (regs.fs != frame.fs || regs.rsp != frame.rsp - 16 || caller != frame.pc + 10)
+            return false;
+        std::array<uint8_t, 8> bytes;
+        return owner->read(regs.rsp, bytes) == cpu::CopyResult::ok &&
+               std::bit_cast<uint64_t>(bytes) == caller &&
+               owner->read(frame.rsp, bytes) == cpu::CopyResult::ok &&
+               std::bit_cast<uint64_t>(bytes) == frame.caller;
+    }
+
+    void enter(uint64_t pc, const cpu::Registers& regs, uint64_t caller) {
+        if (!installed(pc) || regs.rip != pc + 1 || regs.rsp < 16 || regs.rsp > limit - 8 ||
+            regs.rsp % 16 != 8 || !caller || caller >= limit || word(*owner, regs.rsp) != caller)
+            throw std::runtime_error("invalid_scoped_callback_entry");
+        if (depth == frames.size()) throw std::runtime_error("scoped_callback_depth");
+        const bool trampoline = caller >= base && caller < base + page;
+        if (trampoline ? !accepts_tail(regs, caller)
+                       : !accepts_nested_call(regs))
+            throw std::runtime_error("invalid_scoped_callback_nesting");
+        for (size_t i = 0; i < depth; ++i)
+            if (targets[(frames[i].pc - base) / stride] == targets[(pc - base) / stride])
+                throw std::runtime_error("recursive_scoped_callback");
+        frames[depth++] = {pc, regs.rsp, regs.fs, caller};
+    }
+
+    bool finish(uint64_t pc, const cpu::Registers& regs, cpu::GuestMemory& memory) {
+        if (pc < 14 || !installed(pc - 14)) return false;
+        if (!depth || owner != &memory) throw std::runtime_error("unsolicited_scoped_callback_return");
+        const auto& frame = frames[depth - 1];
+        // After the callback's RET and the stack adjustment, the original
+        // caller is again on top. The nested CALL left its link two words below.
+        if (pc != frame.pc + 14 || regs.rip != pc + 1 || regs.rsp != frame.rsp || regs.fs != frame.fs ||
+            word(memory, frame.rsp) != frame.caller || word(memory, frame.rsp - 16) != frame.pc + 10)
+            throw std::runtime_error("invalid_scoped_callback_return");
+        --depth;
+        return true;
+    }
+};
+}

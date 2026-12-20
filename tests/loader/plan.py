@@ -244,6 +244,51 @@ def make_native(root, llvm):
     (root / "native-duplicate").write_bytes(data)
 
 
+def make_offline(root, llvm):
+    # Two lazy functions and three declarations without relocation uses.
+    names = ["libSceSsl", "libSceIme", "libSceRandom", "libSceContentExport"]
+    deps = [item for name in names for item in (name + ".prx", name, name + "Pad")]
+    deps.append("policy")
+    for dep in deps:
+        library(root, llvm, dep, ".text\nret")
+    assemble(root, llvm, "offline", """
+        .text
+        .global _start
+        _start: call MissingCallXXXX@PLT
+                call AnotherCallXXXX@PLT
+                ret
+    """, "-pie", "--unresolved-symbols=ignore-all", "-z", "lazy", "--no-as-needed", *deps)
+    data = bytearray((root / "offline").read_bytes()).replace(b"MissingCallXXXX", b"MissingCall#D#A")
+    data = data.replace(b"AnotherCallXXXX", b"AnotherCall#D#A")
+    struct.pack_into("<H", data, 7, 0x209)
+    struct.pack_into("<H", data, 16, 0xfe10)
+    phoff, = struct.unpack_from("<Q", data, 32)
+    count, = struct.unpack_from("<H", data, 56)
+    dynamic, = (struct.unpack_from("<Q", data, h + 8)[0]
+                for h in range(phoff, phoff + count * 56, 56)
+                if struct.unpack_from("<I", data, h)[0] == 2)
+    for i, name in enumerate(names):
+        base = dynamic + i * 48
+        assert all(struct.unpack_from("<Q", data, base + j * 16)[0] == 1 for j in range(3))
+        offset, = struct.unpack_from("<Q", data, base + 24)
+        version = 0x201 if name == "libSceSsl" else 0x101
+        struct.pack_into("<QQQQ", data, base + 16, 0x61000045, i << 48 | version << 32 | offset,
+                         0x61000049, (3 - i) << 48 | 1 << 32 | offset)
+    policy = dynamic + len(names) * 48
+    assert struct.unpack_from("<Q", data, policy)[0] == 1
+    struct.pack_into("<QQ", data, policy, 0x60000001, 0)
+    (root / "offline").write_bytes(data)
+    (root / "offline-unused-call").write_bytes(data.replace(b"AnotherCall#D#A", b"AnotherCall#C#B"))
+    (root / "offline-cross").write_bytes(data.replace(b"#D#A", b"#C#A"))
+    for name, pos, fmt, val in (
+            ("offline-now", policy, "Q", 24),
+            ("offline-wrong-version", dynamic + 48 + 44, "H", 2),
+            ("offline-duplicate", dynamic + 48 + 46, "H", 3)):
+        variant = data.copy()
+        struct.pack_into("<" + fmt, variant, pos, val)
+        (root / name).write_bytes(variant)
+
+
 def make_compact(root, name, count, dependency_tag=0):
     # ET_DYN, RX table storage and a separate writable BSS. Reverse the
     # ordinary records so sorting must keep each signed addend with its slot.
@@ -276,6 +321,7 @@ def make_compact(root, name, count, dependency_tag=0):
 
 
 def generate(root, llvm):
+    make_offline(root, llvm)
     make_compact(root, "compact", 65537)
     make_compact(root, "compact-main", 524288, 1)  # DT_NEEDED
     make_compact(root, "compact-child", 524289, 14)  # DT_SONAME

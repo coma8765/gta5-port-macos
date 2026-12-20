@@ -1,0 +1,235 @@
+#include "scoped_live.hpp"
+#include "scoped_entry.hpp"
+#include "services/scoped_batch.hpp"
+#include "scoped_callback.hpp"
+#include "runtime/module_read.hpp"
+#include "runtime/session.hpp"
+#include "services/init_env.hpp"
+#include "services/scalar_math.hpp"
+
+#include <iostream>
+#include <thread>
+
+namespace ps5::runtime::live_profile {
+namespace {
+struct Progress {
+    uint64_t calls{}, pc{}, trap{}, caller{}, fault{};
+    uint64_t map_prot{}, map_bytes{}, map_result{};
+    uint64_t fill_bytes{}, batches{}, batch_result{};
+    std::string nid;
+    bool executed{};
+    void print(std::string_view reason) const {
+        constexpr std::string_view safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+-";
+        if (reason.empty() || reason.size() > 96 || reason.find_first_not_of(safe) != reason.npos)
+            reason = "scoped_execution_error";
+        std::cout << std::boolalpha << "{\"executed\":" << executed
+                  << ",\"reason\":\"" << reason << "\",\"service_count\":" << calls
+                  << ",\"batches\":" << batches << ",\"batch_result\":" << batch_result
+                  << ",\"map_prot\":" << map_prot << ",\"map_bytes\":" << map_bytes << ",\"map_result\":" << map_result
+                  << ",\"fill_bytes\":" << fill_bytes
+                  << ",\"guest_pc\":" << pc << ",\"trap_pc\":" << trap << ",\"return_pc\":" << caller
+                  << ",\"fault_address\":" << fault << ",\"nid\":\""
+                  << (nid.find_first_not_of(safe) == nid.npos ? nid : "") << "\""
+                  << ",\"graphics_submission\":\"not_reached\",\"frames\":0}\n";
+    }
+};
+
+uint64_t replacement(const services::ScopedProcess& p, std::string_view nid) {
+    if (nid == "bzQExy189ZI") return p.initialize;
+    constexpr std::array<std::string_view, 4> heap_nids{
+        services::malloc_nid, services::free_nid, services::calloc_nid, services::realloc_nid};
+    for (size_t i = 0; i < heap_nids.size(); ++i)
+        if (nid == heap_nids[i]) return p.allocator[i];
+    for (size_t i = 0; i < p.operator_nids.size(); ++i)
+        if (nid == p.operator_nids[i]) return p.operators[i];
+    return 0;
+}
+
+void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartup& startup,
+             const services::NativeObjects& objects, services::ScopedCxx& cxx,
+             const services::ScopedProcess& process, Progress& progress,
+             const std::atomic_bool& interrupted) {
+    using scoped_detail::check;
+    services::ScopedVm vm;
+    services::ScopedDirect direct;
+    services::ScopedMap mappings;
+    const auto map_direct = [&](const cpu::Registers& args) {
+        const auto result = mappings.map(engine, args,
+            [&](auto start, auto size) { return vm.contains(start, size); },
+            [&](auto start, auto size) { return direct.contains(start, size); });
+        if (result && !progress.map_result) {
+            progress.map_prot = uint32_t(args.rdx);
+            progress.map_bytes = args.rsi;
+            progress.map_result = result;
+        }
+        return result;
+    };
+    services::ScopedPosix posix;
+    services::Heap heap;
+    engine.map(heap.base, heap.capacity, 6);
+    engine.map(heap.secondary_base, heap.secondary_capacity, 6);
+    heap.enable_secondary_arena();
+    services::NativeLibc libc;
+    std::vector<Trap> allowed{{callbacks, callbacks + 1}, {callbacks + 1, callbacks + 2}};
+    ScopedCallbacks bridge;
+    uint64_t init_trap{};
+    for (const auto& [pc, binding] : startup.targets) {
+        allowed.push_back({pc, pc + 1});
+        if (binding->deferred || binding->required.module != "libc.prx") continue;
+        const auto nid = std::string_view(binding->symbol).substr(0, 11);
+        if (const auto target = replacement(process, nid)) {
+            bridge.install(engine, pc, target);
+            allowed.push_back({pc + 14, pc + 15});
+            if (nid == "bzQExy189ZI") init_trap = pc;
+        }
+    }
+    for (const auto& [pc, object] : objects.traps()) allowed.push_back({pc, pc + 1});
+    const auto thread = engine.create(startup.entry);
+    const std::array threads{thread};
+    Session session(engine, threads, 100000, 1000000,
+                    std::chrono::steady_clock::now() + std::chrono::seconds(60));
+    // Session::dispatch can execute many budget slices between services.
+    std::jthread cancel([&](std::stop_token stop) {
+        while (!stop.stop_requested() && !interrupted)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (interrupted) engine.cancel();
+    });
+    const auto& image = plan.modules.front();
+    while (!interrupted) {
+        const auto event = session.dispatch(allowed);
+        const auto& exit = event.exit;
+        const auto& regs = exit.state;
+        const auto pc = exit.trap_pc;
+        progress.pc = regs.rip;
+        progress.trap = pc;
+        progress.caller = 0;
+        progress.nid.clear();
+        progress.fault = exit.fault_address.value_or(0);
+        if (exit.reason != cpu::Reason::service) throw std::runtime_error(exit.detail);
+        check(pc != callbacks && pc != callbacks + 1, "scoped_exit");
+        check(!objects.traps().contains(pc), "unsupported_virtual_call");
+        if (bridge.finish(pc, regs, engine.memory())) {
+            if (init_trap && pc == init_trap + 14)
+                cxx.complete_initializer(process.initialize);
+            continue;
+        }
+        const auto& b = *startup.targets.at(pc);
+        progress.nid = b.symbol.substr(0, 11);
+        std::array<uint8_t, 8> bytes{};
+        check(regs.rsp >= top - scoped_stack_size && regs.rsp <= top - 8 &&
+              engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok, "invalid_scoped_stack");
+        progress.caller = std::bit_cast<uint64_t>(bytes);
+        check(bridge.accepts_tail(regs, progress.caller) || (bridge.accepts_nested_call(regs) &&
+              std::ranges::any_of(image.module.segments, [&](const auto& s) {
+            return (s.flags & 3) == 1 && progress.caller >= image.bias + s.vaddr &&
+                   progress.caller - image.bias - s.vaddr < s.filesz;
+        })), "invalid_scoped_return");
+        check(!b.deferred, "unresolved_call");
+        // prepare_scoped_entry qualified the immutable catalog and binding.
+        // Recheck mutable guest state before each provider has side effects.
+        auto live_slot = [&](const loader::Binding& slot) {
+            return slot.value == pc && slot.selected && slot.selected->address == pc &&
+                   slot.symbol == b.symbol && slot.required.module == b.required.module &&
+                   engine.memory().read(slot.target, bytes) == cpu::CopyResult::ok &&
+                   std::bit_cast<uint64_t>(bytes) == pc;
+        };
+        // A PLT reference and an eager function pointer may share one trap.
+        check(live_slot(b) || std::ranges::any_of(plan.bindings, live_slot), "invalid_scoped_call");
+        const auto& nid = progress.nid;
+        if (!progress.calls)
+            check(b.required.module == "libc.prx" && nid == "bzQExy189ZI" &&
+                  progress.caller == startup.entry.rip + 25 &&
+                  (pc == init_trap || services::init_env(engine.memory(), regs, b.target, progress.caller)),
+                  "invalid_scoped_init_env");
+        if (bridge.installed(pc)) {
+            if (pc == init_trap)
+                check(!progress.calls && cxx.begin_initializer(engine.memory()) == process.initialize &&
+                      cxx.allocator_callbacks() == process.allocator, "invalid_scoped_heap_initializer");
+            bridge.enter(pc, regs, progress.caller);
+            ++progress.calls;
+            continue;
+        }
+        uint64_t value;
+        if (b.required.module == "libkernel.prx" && nid == services::reserve_virtual_range_nid)
+            value = vm.reserve(engine.memory(), regs.rdi, regs.rsi, uint32_t(regs.rdx), regs.rcx);
+        else if (b.required.module == "libkernel.prx" && nid == services::munmap_nid)
+            value = mappings.overlaps_virtual(regs.rdi, regs.rsi) ? 0x80020010u : vm.munmap(regs.rdi, regs.rsi);
+        else if (b.required.module == "libkernel.prx" && nid == services::scoped_map_nid)
+            value = map_direct(regs);
+        else if (b.required.module == "libkernel.prx" && nid == services::scoped_batch_nid) {
+            ++progress.batches;
+            value = progress.batch_result = services::scoped_batch(engine, regs, map_direct);
+        } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_direct_nids, nid)) {
+            if (nid == services::scoped_direct_nids[2] && direct.valid_span(regs.rdi, regs.rsi) &&
+                mappings.overlaps_physical(regs.rdi, regs.rsi))
+                value = 0x80020010u; // EBUSY, active mapping
+            else value = direct.dispatch(nid, engine.memory(), regs);
+        } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_nids, nid))
+            value = posix.dispatch(nid, engine.memory(), regs, scoped_fs);
+        else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_pthread_nids, nid))
+            value = posix.dispatch_kernel(nid, engine.memory(), regs, scoped_fs);
+        else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_cxx_nids, nid))
+            value = cxx.dispatch(nid, engine.memory(), regs);
+        else if (b.required.module == "libc.prx" && nid == services::memset_nid &&
+                 regs.rdx > services::max_memset_bytes && mappings.overlaps_virtual(regs.rdi, regs.rdx)) {
+            progress.fill_bytes = regs.rdx;
+            check(vm.contains(regs.rdi, regs.rdx), "cross_reservation_fill");
+            value = mappings.fill(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
+            progress.fill_bytes = 0;
+        } else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_memory_nids, nid))
+            value = services::scoped_memory(nid, heap, engine.memory(), regs);
+        else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_wide_nids, nid))
+            value = services::scoped_wide(nid, engine.memory(), regs);
+        else if (b.required.module == "libc.prx" && nid == services::scoped_printf_nid)
+            value = services::scoped_printf(engine.memory(), regs);
+        else if (b.required.module == "libc.prx" && nid == "1D0H2KNjshE") {
+            const auto [base, exponent] = engine.scalar_args(thread);
+            engine.set_scalar_result(thread, services::guest_powf(base, exponent));
+            value = regs.rax;
+        } else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
+            value = dispatch_scoped(engine, libc, b, pc, regs);
+        else throw std::runtime_error("unsupported_scoped_service");
+        check(engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok &&
+              std::bit_cast<uint64_t>(bytes) == progress.caller, "changed_scoped_return");
+        engine.set_rax(thread, value);
+        ++progress.calls;
+    }
+    throw std::runtime_error("cancelled");
+}
+}
+
+int run_scoped_live(const char* source, const std::atomic_bool& interrupted) {
+    Progress progress;
+    std::unique_ptr<cpu::Engine> engine;
+    try {
+        auto tree = content::open_tree(source);
+        const auto entry = content::describe(*tree).entry;
+        uint64_t remaining = module_read_budget;
+        constexpr std::string_view path = "sce_module/libc.prx";
+        const auto image = read_planned_module(*tree, entry, remaining);
+        const auto libc = read_planned_module(*tree, path, remaining);
+        if (!image || !libc) throw std::runtime_error("missing_scoped_module");
+        services::NativeObjects objects(*libc, object_base);
+        auto plan = loader::plan_typed(entry, [&](std::string_view name) -> std::optional<content::Bytes> {
+            if (name == entry) return image;
+            if (name == path) return libc;
+            return read_planned_module(*tree, name, remaining);
+        }, scoped_profile(&objects));
+        engine = cpu::unicorn();
+        const auto startup = prepare_scoped_entry(*engine, plan, *image, objects);
+        services::ScopedProcess process;
+        try {
+            process = services::scoped_process(plan, *image, &engine->memory());
+        } catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) != "missing_scoped_process") throw;
+        }
+        auto cxx = process.parameters ? services::ScopedCxx(plan, process.parameters, callbacks + 1)
+                                      : services::ScopedCxx(plan, *libc, callbacks + 1);
+        execute(*engine, plan, startup, objects, cxx, process, progress, interrupted);
+    } catch (const std::exception& error) {
+        progress.executed = engine && engine->began_execution();
+        progress.print(error.what());
+    }
+    return 1;
+}
+}

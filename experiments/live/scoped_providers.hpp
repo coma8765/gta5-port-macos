@@ -1,6 +1,17 @@
 #pragma once
 
 #include "profile.hpp"
+#include "offline_dependencies.hpp"
+#include "services/scoped_cxx.hpp"
+#include "services/scoped_memory.hpp"
+#include "services/scoped_vm.hpp"
+#include "services/scoped_batch.hpp"
+#include "services/scoped_printf.hpp"
+#include "services/scoped_wide.hpp"
+#include "services/scoped_direct.hpp"
+#include "services/scoped_map.hpp"
+#include "services/scoped_posix.hpp"
+#include "services/scoped_process.hpp"
 #include "services/native_libc.hpp"
 #include "services/native_objects.hpp"
 #include "services/native_web.hpp"
@@ -36,13 +47,48 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
     using namespace loader;
     auto options = profile(Through::launch, true, true, true);
     options.scoped_native = true;
+    add_offline_dependencies(options);
     auto& catalog = options.native_dependencies;
     catalog.push_back({"libSceNpCppWebApi.prx", "libSceNpCppWebApi", "libSceNpCppWebApi",
                        0x101, 1, 0x209, NativeStartup::stateless, {}});
+    catalog.push_back({"libkernel.prx", "libkernel", "libScePosix",
+                       0x101, 1, 0x209, NativeStartup::stateless, {}});
     for (auto& dep : catalog) {
+        auto install_group = [&](const auto& nids, uint64_t offset) {
+            for (auto nid : nids) {
+                std::erase_if(dep.exports, [&](const auto& e) { return e.nid == nid; });
+                dep.exports.push_back({std::string(nid), SymbolKind::function, scoped_services + offset});
+                offset += 2;
+            }
+        };
         if (objects && dep.dependency == "libc.prx") {
             std::erase_if(dep.exports, [](const auto& e) { return e.kind == SymbolKind::data; });
             dep.exports.insert(dep.exports.end(), objects->exports().begin(), objects->exports().end());
+        }
+        if (dep.dependency == "libc.prx") {
+            // Each callable slot can hold an entire checked callback trampoline.
+            uint64_t next = traps + 3 * page;
+            auto install = [&](std::string_view nid) {
+                std::erase_if(dep.exports, [&](const auto& e) { return e.nid == nid; });
+                dep.exports.push_back({std::string(nid), SymbolKind::function, next});
+                next += 16;
+            };
+            for (auto nid : services::scoped_memory_nids) install(nid);
+            for (auto nid : services::scoped_cxx_nids) install(nid);
+            install(services::scoped_printf_nid);
+            for (auto nid : services::scoped_wide_nids) install(nid);
+            for (auto nid : services::ScopedProcess::operator_nids)
+                if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
+        }
+        if (dep.library == "libScePosix") install_group(services::scoped_posix_nids, 0x200);
+        if (dep.library == "libkernel") {
+            install_group(services::scoped_pthread_nids, 0x300);
+            install_group(services::scoped_direct_nids, 0x400);
+            install_group(std::array{services::scoped_map_nid, services::scoped_batch_nid}, 0x410);
+            dep.exports.push_back({std::string(services::reserve_virtual_range_nid),
+                                   SymbolKind::function, scoped_services + 0x100});
+            dep.exports.push_back({std::string(services::munmap_nid),
+                                   SymbolKind::function, scoped_services + 0x102});
         }
         for (auto call : scoped_calls)
             if (dep.dependency == call.dependency)
