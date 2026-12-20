@@ -75,6 +75,7 @@ struct LinearSampledBacking {
 struct DrawInputRecording {
     std::vector<LinearSampledBacking> sampled_backings;
     std::optional<gpu::SubmissionCapture> enriched;
+    std::optional<gpu::Error> backing_error;
     const char* reason{"unverified_dcb"};
     void stage(cpu::Engine&, const services::DirectMemory&, const gpu::SubmissionCapture&,
                uint64_t dcb_top, bool registered) noexcept;

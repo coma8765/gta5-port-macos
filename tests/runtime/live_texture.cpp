@@ -375,7 +375,7 @@ void linear_sampled_capture() {
         for (const auto& draw : CommandReducer{}.reduce({both, std::span(&target, 1)}))
             frame.events.emplace_back(draw);
         return capture_linear_sampled_backings(*engine, direct, draw_capture, frame,
-                                              LinearTextureUpload{{atlas, size}, 256});
+                                              LinearTextureUpload{{atlas, size}, 256}, {0x100000, 4096});
     };
     const auto captured = collect();
     check(captured.size() == 2 && captured[0].resource.address == atlas && captured[0].resource.bytes[0] == 3 &&
