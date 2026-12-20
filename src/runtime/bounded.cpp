@@ -390,7 +390,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         bool stopped_at_submission = false;
         std::string capture_reason;
         if (live_progression) {
-            session.set_frame_budget(limits.max_dispatches, limits.timeout);
+            session.set_frame_budget(limits.max_dispatches, limits.timeout, limits.extended_cpu_after_submission);
             if (limits.headless_audio) session.enable_headless_audio();
             session.on_dcb = [&](const Event& event, gpu::Word sequence) {
                 result.exit = event.exit;

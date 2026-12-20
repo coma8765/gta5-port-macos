@@ -8,6 +8,7 @@
 
 #include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
+#include <charconv>
 #include <sstream>
 #include <cerrno>
 #include <csignal>
@@ -295,6 +296,18 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
 int main(int argc, char** argv) {
     using namespace std::literals;
     using ps5::runtime::LiveMode;
+    std::optional<ps5::gpu::Word> extended_after;
+    if (argc == 10 && std::string_view(argv[8]) == "--long-frame-after") {
+        const std::string_view sequence = argv[9];
+        ps5::gpu::Word value{};
+        const auto parsed = std::from_chars(sequence.data(), sequence.data() + sequence.size(), value);
+        if (parsed.ec != std::errc{} || parsed.ptr != sequence.data() + sequence.size() || !value) {
+            std::cerr << "reason=invalid_long_frame_sequence\n";
+            return 2;
+        }
+        extended_after = value;
+        argc -= 2;
+    }
     const bool step_input = argc == 8 && std::string_view(argv[7]) == "--step-input" &&
                             std::string_view(argv[6]) == "--headless-audio";
     const bool headless_audio = step_input || (argc == 7 && std::string_view(argv[6]) == "--headless-audio");
@@ -312,8 +325,8 @@ int main(int argc, char** argv) {
     const std::string_view flag = (argc == 3 || capture || pad || runtime || dynamic_agc) ? argv[2] : "";
     using ps5::runtime::live_profile::options;
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
-    if (option == std::end(options)) {
-        std::cerr << "usage: ps5_live IMAGE MODE [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
+    if (option == std::end(options) || (extended_after && !step_input)) {
+        std::cerr << "usage: ps5_live IMAGE MODE [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
         for (const auto& item : options) std::cerr << "  " << item.flag << '\n';
         return 2;
     }
@@ -367,6 +380,7 @@ int main(int argc, char** argv) {
     limits.record_draw_inputs = capture || progression;
     limits.dynamic_agc = dynamic_agc;
     limits.headless_audio = headless_audio && progression;
+    limits.extended_cpu_after_submission = extended_after;
     if (progression) {
         const std::filesystem::path directory(argv[5]);
         if (mkdir(directory.c_str(), 0700) != 0) {

@@ -1280,10 +1280,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 // Only completed, verified work earns a fresh CPU slice.
                 // Keep the cumulative accounting, guest clock and context.
-                if (!frame_dispatches || elapsed > UINT_MAX - frame_dispatches)
+                const auto next = frame_cpu_slice({frame_dispatches, frame_timeout},
+                                                  extended_cpu_after_submission, returned_dcbs + 1);
+                if (!frame_dispatches || elapsed > UINT_MAX - next.dispatches)
                     throw std::runtime_error("live_frame_dispatch_overflow");
-                max_ticks = elapsed + frame_dispatches;
-                deadline = completed + frame_timeout;
+                max_ticks = elapsed + next.dispatches;
+                deadline = completed + next.timeout;
                 ++frame_budget_renewals;
                 engine.set_rax(event.thread, 0);
                 last_state.rax = 0;

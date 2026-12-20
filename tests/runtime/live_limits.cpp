@@ -7,6 +7,20 @@
 
 using namespace ps5::runtime;
 
+void stepped_frame_limits() {
+    using namespace std::chrono_literals;
+    constexpr FrameCpuSlice regular{65536, 8s};
+    constexpr ps5::gpu::Word transition = 1803;
+    for (auto sequence : {transition - 1, transition, transition + 1}) {
+        const auto ordinary = frame_cpu_slice(regular, {}, sequence);
+        const auto configured = frame_cpu_slice(regular, transition, sequence);
+        if (ordinary.dispatches != regular.dispatches || ordinary.timeout != regular.timeout ||
+            configured.dispatches != (sequence == transition ? 2'000'000u : regular.dispatches) ||
+            configured.timeout != (sequence == transition ? 120s : regular.timeout))
+            throw std::logic_error("extended slice applied outside the selected submission");
+    }
+}
+
 void upload_slices() {
     using namespace std::chrono_literals;
     using Clock = UploadSlices::Clock;
@@ -212,6 +226,7 @@ static void post_join_timing() {
 }
 
 int main() {
+    stepped_frame_limits();
     using namespace ps5::runtime::live_profile;
     if (step_control("cross\nreceipt\n", "receipt") != StepControl::cross ||
         step_control("advance\nreceipt\n", "receipt") != StepControl::advance ||
