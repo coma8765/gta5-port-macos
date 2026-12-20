@@ -62,7 +62,7 @@ void relocate_compact(cpu::GuestMemory& memory, const loader::Plan& plan) {
     try {
         compact_batches(plan, [&](uint64_t target, uint64_t bias, auto batch) {
             // Match the linker's modulo-2^64 B + A semantics.
-            for (size_t i = 0; i < batch.size(); ++i) values[i] = bias + uint64_t(batch[i].addend);
+            for (size_t i = 0; i < batch.size(); ++i) values[i] = batch[i].value(bias);
             const auto bytes = batch.size() * sizeof(Word);
             require(memory.write(target, {reinterpret_cast<const uint8_t*>(values.data()), bytes}) ==
                     cpu::CopyResult::ok, "startup_write_denied");
@@ -167,7 +167,7 @@ std::vector<Constructor> constructors(cpu::Engine& engine, const loader::Plan& p
                 const auto it = std::ranges::lower_bound(m.relative, slot - image.bias, {},
                                                          &loader::Relative::vaddr);
                 if (it != m.relative.end() && it->vaddr == slot - image.bias) {
-                    require(address == image.bias + uint64_t(it->addend), "invalid_initializer");
+                    require(address == it->value(image.bias), "invalid_initializer");
                     append(image, address);
                     continue;
                 }

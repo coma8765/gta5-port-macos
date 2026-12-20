@@ -8,6 +8,7 @@ namespace {
 // bindings or an address set. Disjoint mappings make each table local.
 const char* compact_blocker(const loader::Plan& plan) {
     constexpr uint64_t limit = 1ull << 47;
+    size_t remaining = loader::relocation_scan_limit;
     std::map<uint64_t, uint64_t> ranges;
     for (const auto& image : plan.modules) {
         const auto& m = image.module;
@@ -24,6 +25,8 @@ const char* compact_blocker(const loader::Plan& plan) {
             ranges.emplace_hint(next, start, end);
         }
         if (!m.compact_relative) continue;
+        if (m.relative.size() > remaining) return "relocation_scan_limit";
+        remaining -= m.relative.size();
         const auto count = m.relocation_counts.find(8);
         if (count == m.relocation_counts.end() || !count->second || count->second != m.relative.size() ||
             std::ranges::any_of(m.relocations, [](const auto& r) { return r.type == 8; }))
