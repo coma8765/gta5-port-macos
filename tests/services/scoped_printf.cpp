@@ -40,7 +40,11 @@ int main() {
         count("%% %p %p\n", 15, 16) != 7 || count("%%%p", 0x1000) != 5 ||
         count(std::string(4095, 'a')) != 4095)
         throw std::logic_error("printf byte count");
-    for (auto text : {"%", "%s", "%n", "%08p", "%ll", "%p%p%p%p%p%p", "%1$p", "%lp"})
+    memory.bytes = std::string("%s:%s\0abc%\0", 11);
+    if (scoped_printf(memory, {.rdi = 1, .rsi = 7, .rdx = 0}) != 11)
+        throw std::logic_error("printf string length");
+    rejects("scoped_printf_read_denied", [&] { count("%s", UINT64_MAX); });
+    for (auto text : {"%", "%ls", "%n", "%08p", "%ll", "%p%p%p%p%p%p", "%1$p", "%lp"})
         rejects("unsupported_scoped_printf_format", [&] { count(text); });
     rejects("scoped_printf_unterminated", [&] { count(std::string(4096, 'a')); });
     memory.bytes = "abc";

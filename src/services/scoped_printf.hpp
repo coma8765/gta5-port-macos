@@ -28,7 +28,19 @@ inline uint64_t scoped_printf(cpu::GuestMemory& memory, const cpu::Registers& r)
                 continue;
             }
             if (!wide && byte == '%') ++length;
-            else if (!wide && byte == 'p' && used < args.size()) {
+            else if (!wide && byte == 's' && used < args.size()) {
+                const auto address = args[used++];
+                if (!address) length += 6; // (null)
+                else for (unsigned n = 0; ; ++n) {
+                    if (n == 4096) throw std::runtime_error("scoped_printf_unterminated");
+                    uint8_t c{};
+                    if (address > UINT64_MAX - n ||
+                        memory.read(address + n, {&c, 1}) != cpu::CopyResult::ok)
+                        throw std::runtime_error("scoped_printf_read_denied");
+                    if (!c) break;
+                    ++length;
+                }
+            } else if (!wide && byte == 'p' && used < args.size()) {
                 const auto value = args[used++];
                 length += value ? (std::bit_width(value) + 3) / 4 : 1;
             } else if ((byte == 'd' || byte == 'i' || byte == 'u') && used < args.size()) {
