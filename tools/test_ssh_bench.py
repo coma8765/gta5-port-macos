@@ -144,6 +144,19 @@ class BenchTests(unittest.TestCase):
         build = (remote / "ssh-current").resolve()
         self.assertEqual((build / "CTestTestfile.cmake").read_text(), str(build / "cpu_test"))
 
+    def test_concurrent_runner_sample(self):
+        rows = ("  73 97.1 /build/ps5_live\n"
+                "  74  3.0 /other build/ps5_live\n"
+                "  75  1.0 ps5_live_helper\n"
+                "  76  2.5 ps5_live")
+        with patch.object(bench, "output", return_value=rows):
+            sample = bench.sample_load(73)
+        self.assertEqual(sample["other_runners"], 2)
+        self.assertEqual(sample["other_cpu"], 6.5)
+        self.assertNotIn("other build", json.dumps(sample))
+        with patch.object(bench, "output", return_value="73 95.0 ps5_live"):
+            self.assertEqual(bench.sample_load(73)["other_runners"], 0)
+
     def test_busy_without_lock(self):
         with patch.object(bench, "output", side_effect=["arm64", "AC Power", "lowpowermode 0"]), \
                 patch.object(bench.shutil, "disk_usage", return_value=argparse.Namespace(free=9 * 1024**3)), \
@@ -191,6 +204,11 @@ class BenchTests(unittest.TestCase):
         with patch.object(bench, "CHECKPOINTS", {1: hashlib.sha256(b"test").hexdigest()}):
             w = score()["windows"]["warm"]
             self.assertEqual((w["mean_ms"], w["p95_ms"], w["within_count"]), (30, 40, 1))
+            with contextlib.redirect_stdout(io.StringIO()) as warning:
+                concurrent = bench.score(self.root, "native", args, peak_peers=2)
+            self.assertIn("concurrent timing", warning.getvalue())
+            self.assertEqual(concurrent["windows"]["warm"], w)
+            self.assertEqual(json.loads((self.root / "summary.json").read_text())["peak_other_runners"], 2)
             self.assertAlmostEqual(w["fps"], 1000 / 30)
             self.assertEqual(w["phases"]["unicorn"]["p95_ms"], 0.6)
             self.assertEqual(w["phases"]["gpu"]["p95_ms"], 0.3)

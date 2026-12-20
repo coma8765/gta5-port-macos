@@ -34,6 +34,10 @@ different private directory under the remote account's home.
   and propagates failure. A competing invocation prints BUSY and exits 75.
   Requests sharing the directory use the same lock. A running ps5_live
   outside that directory is also checked before starting a measurement.
+  During a run, five-second load samples count other `ps5_live` processes.
+  A nonzero `peak_other_runners` in the result triggers a concurrency warning.
+  Keep those timings separate from isolated results. All frames still count.
+  Short overlaps between samples and other GPU workloads can go undetected.
 
 ## Compare native CPU features
 
