@@ -22,6 +22,7 @@ struct NativeImports {
     struct Reference {
         std::string nid;
         uint8_t library, module, type;
+        bool eager;
     };
     std::map<uint8_t, Tag> modules, libraries;
     std::vector<Reference> symbols;

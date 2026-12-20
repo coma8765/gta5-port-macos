@@ -132,7 +132,7 @@ size_t symbol_count(const Module& m, Bytes file, const std::map<uint64_t, uint64
 
 constexpr std::string_view native_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
 struct References {
-    std::bitset<symbol_limit> used, called;
+    std::bitset<symbol_limit> used, called, eager;
     bool invalid{};
 };
 
@@ -180,7 +180,7 @@ NativeImports native_imports(const Module& m, Bytes dynamic, Bytes strings, cons
         // JUMP_SLOT supplies function evidence for STT_NOTYPE, but an
         // explicit STT_OBJECT in a call slot cannot match either kind.
         if (refs.called[i]) type = type == 1 ? 0 : 2;
-        out.symbols.push_back({name.substr(0, 11), uint8_t(lib), uint8_t(mod), type});
+        out.symbols.push_back({name.substr(0, 11), uint8_t(lib), uint8_t(mod), type, refs.eager[i]});
     }
     out.valid = true;
     return out;
@@ -296,6 +296,8 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
                     else if (index) {
                         refs->used.set(index);
                         if (type == 7) refs->called.set(index);
+                        // A single non-lazy use requires this symbol at startup.
+                        if (!plt || type != 7 || m.bind_now) refs->eager.set(index);
                     }
                 }
                 auto& types = plt ? counts->plt : counts->rela;

@@ -51,7 +51,9 @@ void entry_relocations(const char* source, std::span<const ps5::loader::NativeDe
               << R"(,"libraries":)" << counts.libraries
               << R"(,"exact":)" << counts.exact
               << R"(,"missing":)" << counts.missing
-              << R"(,"incompatible":)" << counts.incompatible << '}';
+              << R"(,"incompatible":)" << counts.incompatible
+              << R"(,"eager":)" << counts.eager
+              << R"(,"eager_unmatched":)" << counts.eager_unmatched << '}';
 }
 }
 

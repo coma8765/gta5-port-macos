@@ -123,7 +123,10 @@ with tempfile.TemporaryDirectory() as scratch:
     multi = patch(pair, dyn + 48, "Q", 0x60000001)
     struct.pack_into("<Q", multi, dyn + 64, 0x60000002)
     multi[dyn + 32:dyn + 48], multi[dyn + 80:dyn + 96] = multi[dyn + 80:dyn + 96], multi[dyn + 32:dyn + 48]
-    expected = dict(referenced=2, dependencies=1, libraries=2, exact=1, missing=1, incompatible=0)
+    expected = dict(referenced=2, dependencies=1, libraries=2, exact=1, missing=1, incompatible=0,
+                    eager=0, eager_unmatched=0)
+    # DT_BIND_NOW makes even PLT-only references eager.
+    assert diagnostic(patch(multi, dyn + 48, "Q", 24)) == dict(expected, eager=2, eager_unmatched=1)
     for mod, lib, suffix in [(26, 52, b"#0#a"), (62, 63, b"#-#+")]:
         scoped = patch(multi, dyn + 30, "H", mod)
         struct.pack_into("<H", scoped, dyn + 94, lib)
@@ -256,7 +259,11 @@ with tempfile.TemporaryDirectory() as scratch:
     native = patch(image, start + 8, "Q", 1 << 32 | 6)
     entry.write_bytes(native)
     assert compare(source)["native_imports"] == dict(referenced=1, dependencies=1, libraries=1,
-                                                     exact=1, missing=0, incompatible=0)
+                                                     exact=1, missing=0, incompatible=0,
+                                                     eager=1, eager_unmatched=0)
+    entry.write_bytes(native.replace(b"rEh728kXk3w", b"XXXXXXXXXXX"))
+    unresolved = compare(source)["native_imports"]
+    assert unresolved["eager"] == unresolved["eager_unmatched"] == 1
     entry.write_bytes(image)
 
     def corrupt(offset, value, reason, scan_fails=True):

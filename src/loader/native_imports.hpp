@@ -6,6 +6,7 @@ namespace ps5::loader {
 // Static entry-module observations only. Never produces providers or bindings.
 struct NativeImportCounts {
     size_t referenced{}, dependencies{}, libraries{}, exact{}, missing{}, incompatible{};
+    size_t eager{}, eager_unmatched{};
 };
 
 inline NativeImportCounts compare_native_imports(const NativeImports& imports,
@@ -26,6 +27,10 @@ inline NativeImportCounts compare_native_imports(const NativeImports& imports,
                      (symbol.type == 1 && offer.kind == SymbolKind::data)))
                     exact = true;
             }
+        }
+        if (symbol.eager) {
+            ++counts.eager;
+            if (!exact) ++counts.eager_unmatched;
         }
         if (exact) ++counts.exact;
         else if (known) ++counts.incompatible;
