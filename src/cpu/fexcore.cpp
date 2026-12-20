@@ -560,7 +560,7 @@ struct FexExecutor::Impl {
     std::vector<std::unique_ptr<Pair>> pairs;
     uint64_t fused{}, triples{}, packed_ops{}, side_exits{}, memory_links{}, fallthrough_links{};
 #ifdef PS5_FEX_CHECKED_IR
-    uint64_t ir_hits{}, ir_misses{}, ir_continued{}, ir_late_miss{};
+    uint64_t ir_hits{}, ir_misses{}, ir_continued{}, ir_late_miss{}, ir_linked{}, ir_tail_misses{};
 #endif
     struct Slot {
         uint64_t pc{};
@@ -752,13 +752,7 @@ struct FexExecutor::Impl {
             std::memcpy(b.bytes, emitted, b.emitted + 1);
             block = pool.emplace_back(std::make_unique<Fragment>(std::move(b))).get();
 #ifdef PS5_FEX_CHECKED_IR
-            for (const auto& op : block->ir) {
-                auto recipe = op.move;
-                recipe.Table = memory.checked_table();
-                const auto marker = reinterpret_cast<uint64_t>(block->bytes + op.offset);
-                if (!hooks.moves.emplace(marker, recipe).second)
-                    throw std::logic_error("fex_ir_marker_alias");
-            }
+            register_moves(*block, block->bytes);
 #endif
             ++used;
             intern.emplace(key(*block), block);
@@ -778,13 +772,23 @@ struct FexExecutor::Impl {
         }
         return slot;
     }
+#ifdef PS5_FEX_CHECKED_IR
+    // FEX queries by private RIP. Every copy needs its own recipes even
+    // though the checked MOVs use the same guest registers after relocation.
+    void register_moves(const Fragment& block, const uint8_t* bytes) {
+        for (const auto& op : block.ir) {
+            auto recipe = op.move;
+            recipe.Table = memory.checked_table();
+            const auto marker = reinterpret_cast<uint64_t>(bytes + op.offset);
+            if (!hooks.moves.emplace(marker, recipe).second)
+                throw std::logic_error("fex_ir_marker_alias");
+        }
+    }
+#endif
     void link(Slot& slot, const Slot& next, bool taken) {
         if (!next.block || &slot == &next || pairs.size() == 4096) return;
         const auto& head = *slot.block;
         const auto& tail = *next.block;
-#ifdef PS5_FEX_CHECKED_IR
-        if (!head.ir.empty() || !tail.ir.empty()) return;
-#endif
         // A tail can use ordinary checked pointers, but cannot capture a
         // speculative MOV or depend on a register whose value isn't known.
         if (head.fp.length || head.call || head.ret || !head.loop.empty() ||
@@ -869,6 +873,10 @@ struct FexExecutor::Impl {
         };
         relocate(head, pair.bytes, 0);
         relocate(tail, pair.bytes + head.emitted, head.nmem);
+#ifdef PS5_FEX_CHECKED_IR
+        register_moves(head, pair.bytes);
+        register_moves(tail, pair.bytes + head.emitted);
+#endif
         slot.pair = &pair;
     }
 
@@ -954,8 +962,8 @@ struct FexExecutor::Impl {
             memory_links, fallthrough_links, triples, packed_ops);
         std::fprintf(stderr, "FEX_CODE pages=%zu\n", code.pages());
 #ifdef PS5_FEX_CHECKED_IR
-        std::fprintf(stderr, "FEX_IR hits=%llu misses=%llu continued=%llu late_misses=%llu\n",
-                     ir_hits, ir_misses, ir_continued, ir_late_miss);
+        std::fprintf(stderr, "FEX_IR hits=%llu misses=%llu continued=%llu late_misses=%llu linked=%llu tail_misses=%llu\n",
+                     ir_hits, ir_misses, ir_continued, ir_late_miss, ir_linked, ir_tail_misses);
 #endif
         if (profit)
             std::fprintf(stderr, "FEX_PROFIT samples=%llu primary_skips=%llu hook_skips=%llu\n",
@@ -1209,6 +1217,9 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             const auto& tail = *pair->tail;
             const auto pc = pair->pc;
             if (b.count + tail.count > until_poll ||
+#ifdef PS5_FEX_CHECKED_IR
+                (r.gpu_pending && !tail.ir.empty()) ||
+#endif
                 (r.stop && r.stop - pc < tail.size) || (r.service && r.service - pc < tail.size) ||
                 std::memcmp(pair->tail_text, tail.source, tail.size) ||
                 (pair->third && (b.count + tail.count + pair->third->count > until_poll ||
@@ -1434,37 +1445,68 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
                                    (chain ? offset % b.emitted == 0 : offset == b.emitted);
             const bool tail_exit = pair && pair->tail->conditional && offset == b.emitted + pair->tail->emitted;
 #ifdef PS5_FEX_CHECKED_IR
-            if (!b.ir.empty()) {
+            if (!b.ir.empty() || (pair && !pair->tail->ir.empty())) {
                 const bool miss = frame.SynchronousFaultData.TrapNo == 14;
                 const Fragment::Marker* fault{};
-                for (const auto& op : b.ir) {
-                    if (miss && op.offset == offset) {
-                        fault = &op;
-                        break;
+                bool prior_hit = false;
+                auto markers = [&](const Fragment& region, unsigned base, bool onward) {
+                    for (const auto& op : region.ir) {
+                        if (miss && base + op.offset == offset) {
+                            fault = &op;
+                            return;
+                        }
+                        prior_hit = true;
+                        ++x.ir_hits;
+                        ++(op.move.Store ? x.stores : x.loads);
+                        x.ir_continued += onward || op.count + 1 < region.count;
                     }
-                    ++x.ir_hits;
-                    ++(op.move.Store ? x.stores : x.loads);
-                    x.ir_continued += op.count + 1 < b.count;
+                };
+                const bool in_tail = pair && !head_exit && offset > b.emitted;
+                markers(b, 0, in_tail);
+                if (in_tail) {
+                    ++x.ir_linked;
+                    markers(*pair->tail, b.emitted, pair->third && full);
                 }
                 if (miss) {
                     if (!fault) throw std::runtime_error("fex_ir_unknown_exit");
-                    // The miss has no effects. Retain only the prefix,
-                    // then retry the exact MOV via the checked slow path.
+                    // A tail miss commits the entire head exactly once.
+                    // No tail effects exist past the faulting marker.
                     ++x.ir_misses;
-                    x.ir_late_miss += fault != &b.ir.front();
+                    x.ir_late_miss += prior_hit;
                     ++x.calls;
-                    if (b.entered) ++x.hits;
-                    else { b.entered = true; x.cold_ticks += ticks; }
-                    for (unsigned i = 0; i < fault->accesses; ++i) {
-                        const auto& op = b.accesses[i].op;
-                        if (!op.lea) ++(op.store ? x.stores : x.loads);
+                    auto& entered = pair ? pair->entered : b.entered;
+                    if (entered) ++x.hits;
+                    else { entered = true; x.cold_ticks += ticks; }
+                    auto accesses = [&](const Fragment& f, unsigned count) {
+                        for (unsigned i = 0; i < count; ++i) {
+                            const auto& op = f.accesses[i].op;
+                            if (!op.lea) ++(op.store ? x.stores : x.loads);
+                        }
+                    };
+                    if (in_tail) {
+                        commit(b.regs);
+                        accesses(b, b.nmem);
+                        const unsigned jump = b.terminal && !b.conditional;
+                        x.jumps += jump;
+                        x.native += b.count - jump;
+                        x.branches += bool(b.terminal);
+                        if (x.profit) wide_moves += b.wide_moves;
+                        r.remaining -= b.count;
+                        r.pc = pair->pc;
+                        ++x.block_exits;
+                        ++x.fused;
+                        ++x.chained;
+                        ++x.ir_tail_misses;
+                        x.memory_links += pair->tail->nmem != 0;
+                        x.fallthrough_links += !b.terminal;
                     }
+                    accesses(in_tail ? *pair->tail : b, fault->accesses);
                     commit(fault->prefix);
-                    have_flags = previous_flags || fault->prefix.flags;
+                    have_flags = previous_flags || (in_tail && b.regs.flags) || fault->prefix.flags;
                     r.remaining -= fault->count;
                     x.native += fault->count;
                     if (x.profit) wide_moves += fault->wide;
-                    if (b.precompiled) x.precompiled_insns += fault->count;
+                    if (!pair && b.precompiled) x.precompiled_insns += fault->count;
                     r.pc += fault->guest_bytes;
                     ++x.block_exits;
                     ++slot->visits;

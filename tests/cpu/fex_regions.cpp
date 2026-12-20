@@ -556,6 +556,66 @@ void accumulator_immediates(Pair& p) {
     check(fault.state.rip == truncated && fault.state.rax == value, "truncated accumulator immediate");
 }
 
+void linked_moves(Pair& p) {
+    constexpr auto entry = code + 2688, end = data + extent;
+    constexpr uint8_t program[]{
+        0x4c,0x8b,0x1f,         // mov r11,[rdi] (ordinary load warms data TLB)
+        0x48,0x89,0xf0,         // mov rax,rsi
+        0x48,0x8b,0x10,         // mov rdx,[rax] (head marker)
+        0x48,0x85,0xc9,         // test rcx,rcx
+        0x75,0x01,0xcc,         // jnz tail ; int3
+        0x49,0x89,0xd0,         // mov r8,rdx
+        0x4d,0x89,0x18,         // mov [r8],r11 (tail store)
+        0x4d,0x8b,0x48,0x08,    // mov r9,[r8+8] (tail load)
+        0x49,0x01,0xc1,0xcc,    // add r9,rax ; int3
+    };
+    for (auto* e : {p.control.get(), p.trial.get()}) e->write(entry, program);
+    auto put = [&](uint64_t at, uint64_t value) {
+        for (auto* e : {p.control.get(), p.trial.get()})
+            e->write(at, std::bit_cast<std::array<uint8_t,8>>(value));
+    };
+    constexpr Registers hot{.rip = entry, .rdi = data, .rsi = data + 8, .rcx = 1, .r9 = 99};
+    put(data, 12);
+    put(data + 8, data + 16);
+    put(data + 24, 41);
+    for (unsigned i = 0; i < 12; ++i) {
+        p.start(hot);
+        check(p.step(10, Reason::service).state.r9 == hot.rsi + 41, "linked marker load");
+    }
+    for (unsigned split = 1; split < 10; ++split) {
+        p.start(hot);
+        p.step(split, Reason::budget);
+        p.step(10 - split, Reason::service);
+    }
+    p.start(hot);
+    p.step(10, Reason::stopped, entry + 18);
+    p.step(4, Reason::service);
+    auto cold = hot;
+    cold.rsi = end;
+    p.start(cold);
+    check(p.step(10, Reason::fault).state.rip == entry + 6, "linked head miss");
+    put(data + 8, end);
+    cold = hot;
+    cold.rcx = 0;
+    p.start(cold);
+    check(p.step(10, Reason::service).trap_pc == entry + 14, "speculative tail store");
+    p.start(hot);
+    auto fault = p.step(10, Reason::fault);
+    check(fault.state.rip == entry + 18 && fault.state.r8 == end, "linked tail store miss");
+    put(data + 8, end - 8);
+    put(end - 8, 0);
+    // Warm the final data page so the first tail marker can commit
+    // before the second one misses at the unmapped page boundary.
+    p.start({.rip = load, .rdi = end - 8});
+    p.step(2, Reason::service);
+    p.start(hot);
+    fault = p.step(10, Reason::fault);
+    std::array<uint8_t, 8> saved{};
+    p.trial->read(end - 8, saved);
+    check(fault.state.rip == entry + 21 && fault.state.r9 == 99 &&
+          std::bit_cast<uint64_t>(saved) == 12, "linked tail load lost prefix");
+}
+
 void regions(bool aot) {
     Pair p(aot);
     stack_and_services(p);
@@ -566,6 +626,7 @@ void regions(bool aot) {
     dependent_load(p);
     dynamic_moves(p);
     chained_moves(p);
+    linked_moves(p);
     insert_ps(p);
     accumulator_immediates(p);
     unaligned_read_only(p);
