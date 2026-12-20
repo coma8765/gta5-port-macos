@@ -80,7 +80,7 @@ struct FallbackOffer {
 inline constexpr auto fallback_offers = [] {
     using namespace services;
     std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + locale_nids.size() + scoped_fd_meta_nids.size() + scoped_position_nids.size() +
-        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + scoped_system_nids.size() + 5> out{};
+        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + scoped_apr_submit_nids.size() + scoped_system_nids.size() + 5> out{};
     size_t i = 0;
     for (auto nid : fallback_libc_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : fallback_kernel_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
@@ -102,6 +102,7 @@ inline constexpr auto fallback_offers = [] {
     for (auto nid : {scoped_set_affinity, scoped_get_affinity})
         out[i++] = {"libkernel.prx", "libkernel", nid};
     for (auto nid : scoped_system_nids) out[i++] = {"libSceSystemService.prx", "libSceSystemService", nid};
+    for (auto nid : scoped_apr_submit_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
     return out;
 }();
 inline constexpr uint64_t fallback_end = fallback_base + 2 * fallback_offers.size();
@@ -154,7 +155,8 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
         throw std::runtime_error("invalid_fallback_binding");
     if (f.library == "libSceSystemService") return scoped_system(f.nid, memory, regs);
     if (f.nid == scoped_errno_nid) return scoped_errno_address;
-    if (std::ranges::count(services::scoped_apr_nids, f.nid)) {
+    if (std::ranges::count(services::scoped_apr_nids, f.nid) ||
+        std::ranges::count(services::scoped_apr_submit_nids, f.nid)) {
         if (!apr) throw std::runtime_error("missing_fallback_context");
         const auto result = apr->dispatch(f.nid, memory, regs);
         if (result == UINT32_MAX && memory.write(scoped_errno_address,

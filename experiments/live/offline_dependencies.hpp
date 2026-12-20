@@ -15,7 +15,7 @@ inline void add_offline_dependencies(loader::LinkOptions& options) {
         options.native_dependencies.push_back({file + ".prx", std::move(module), std::move(library),
                                                version, 1, 0x209, policy, {}});
     };
-    for (auto name : {"libSceAcm", "libSceAmpr", "libSceAudioIn", "libSceErrorDialog",
+    for (auto name : {"libSceAcm", "libSceAudioIn", "libSceErrorDialog",
                       "libSceFiber", "libSceGameLiveStreaming", "libSceGameUpdate",
                       "libSceHttp", "libSceHttp2", "libSceImeDialog", "libSceMouse",
                       "libSceNet", "libSceNetCtl", "libSceNpAuth", "libSceNpCommerce",

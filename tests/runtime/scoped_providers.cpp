@@ -229,6 +229,34 @@ int main() try {
             if (b.symbol.starts_with(nid)) return *startup.targets.at(load<uint64_t>(*engine, b.target));
         throw std::runtime_error("missing scoped binding");
     };
+    auto constructor = binding("8aI7R7WaOlc");
+    auto construct = [&] {
+        return dispatch_scoped(*engine, libc, constructor, constructor.value, {.rdi = slots + 3000});
+    };
+    engine->write(slots + 3016, std::array<uint8_t,8>{1});
+    check(!construct() && !load<uint64_t>(*engine, slots + 3016), "AMPR constructor");
+    // Round-trip a native record through the two providers and real guest memory.
+    auto ampr_call = [&](std::string_view nid, cpu::Registers regs) {
+        const auto& b = binding(nid);
+        return dispatch_scoped(*engine, libc, b, b.value, regs);
+    };
+    constexpr uint64_t obj = slots + 3000, cmd = slots + 3056, path = slots + 3104;
+    constexpr uint64_t path_ptr = slots + 3120, dest = slots + 3136, ticket = slots + 3168;
+    engine->write(path, std::array<uint8_t,8>{'/', 'a', 'p', 'p', '0', '/', 'x', 0});
+    engine->write(path_ptr, std::bit_cast<std::array<uint8_t,8>>(path));
+    engine->write(dest, std::array<uint8_t,4>{1,2,3,4});
+    engine->write(ticket+16, std::array<uint8_t,8>{});
+    check(!apr_call("WT-5NKy42fw", {.rdi=path_ptr, .rsi=1, .rdx=ticket+4}), "resolve AMPR input");
+    check(!ampr_call("N-FSPA4S3nI", {.rdi=obj, .rsi=cmd, .rdx=24}) &&
+          !ampr_call("mQ16-QdKv7k", {.rsp=ticket+8, .rdi=obj, .rcx=load<uint32_t>(*engine,ticket+4),
+                                     .r8=dest, .r9=4}), "record AMPR read");
+    check(!apr_call("qvMUCyyaCSI", {.rdi=obj, .rdx=ticket}) &&
+          load<uint32_t>(*engine,ticket) == 1 && !apr_call("rqwFKI4PAiM", {.rdi=1}) &&
+          load<uint32_t>(*engine,dest) == 0x807, "APR read and EOF fill");
+    constructor.required.version = constructor.selected->identity.version = "256/1";
+    stops("invalid_scoped_call", construct);
+    check(apr_call("eE4Szl8sil8", {}) == UINT32_MAX &&
+          load<uint32_t>(*engine, err) == 22, "APR submission errno");
     struct LocalTree : content::Tree {
         std::vector<content::Entry> list(std::string_view) const override { return {}; }
         std::optional<content::Entry> stat(std::string_view) const override { return {}; }

@@ -3,11 +3,17 @@
 #include "content/internal.hpp"
 #include "services/scoped_file_meta.hpp"
 
+#include <algorithm>
+
 namespace ps5::services {
 // ps5rs 6122a08e data/stubs/by_library/libkernel.txt. Regular resolve calls
 // only, followed by sceKernelAprGetFileSize and sceKernelAprGetFileStat.
 inline constexpr std::array<std::string_view, 6> scoped_apr_nids{
     "WT-5NKy42fw", "gEpBkcwxUjw", "i3HWvW35jao", "w5fcCG+t31g", "WvEu7yl3Ivg", "ApkYaHb8Sek"
+};
+// SubmitCommandBuffer, AndGetId, AndGetResult, WaitCommandBuffer.
+inline constexpr std::array<std::string_view, 4> scoped_apr_submit_nids{
+    "eE4Szl8sil8", "qvMUCyyaCSI", "ASoW5WE-UPo", "rqwFKI4PAiM"
 };
 
 // AnyPS5 7251c7a8 libkernel/Apr/src/Apr.cpp _entryPath, _resolveAll,
@@ -20,6 +26,8 @@ class ScopedApr {
     std::map<std::string, uint32_t, std::less<>> ids;
     size_t retained{};
     uint32_t error{};
+    uint32_t issued{};
+    std::map<uint32_t, uint32_t> failures;
     static constexpr uint32_t missing = UINT32_MAX;
     static constexpr size_t path_limit = 1024;
 
@@ -80,6 +88,87 @@ class ScopedApr {
         return id;
     }
 
+    struct Read {
+        uint32_t file;
+        uint64_t destination, size, offset;
+    };
+
+    // Apr.cpp _execute, native reads only. Validate the entire immutable
+    // snapshot before publishing outputs or running any command.
+    static std::vector<Read> decode(std::span<const uint8_t> commands) {
+        std::vector<Read> reads;
+        uint64_t budget = 64u << 20; // session work cap per submit
+        while (!commands.empty()) {
+            if (commands.size() < 4) throw std::runtime_error("truncated_apr_command");
+            const content::detail::View view{commands};
+            const auto first = view.get<uint32_t>(0);
+            const auto format = first & 0xc0000fffu;
+            if (format != 0x428 && format != 0x528)
+                throw std::runtime_error("unsupported_apr_command");
+            const size_t length = format == 0x528 ? 24 : 20;
+            if (commands.size() < length) throw std::runtime_error("truncated_apr_command");
+            const auto file = view.get<uint32_t>(8);
+            const auto packed = view.get<uint32_t>(16);
+            const auto high = length == 24 ? view.get<uint32_t>(20) : 0u;
+            if ((file & 0x80000000u) || (packed & 0x30000u) || high > 0xff)
+                throw std::runtime_error("unsupported_apr_read_flags");
+            const uint64_t destination = (uint64_t(packed & 0xffff) << 32) | view.get<uint32_t>(12);
+            const uint64_t size = uint64_t(view.get<uint32_t>(4)) + 1;
+            constexpr uint64_t limit = 0xf00000000000ull;
+            if (destination > limit || size > limit - destination)
+                throw std::runtime_error("invalid_apr_read_range");
+            if (size > budget) throw std::runtime_error("apr_read_budget");
+            budget -= size;
+            const uint64_t offset = (uint64_t(high) << 32) | (packed & 0xfffc0000u) | (first >> 12);
+            reads.push_back({file, destination, size, offset});
+            commands = commands.subspan(length);
+        }
+        return reads;
+    }
+
+    uint32_t execute(cpu::GuestMemory& memory, const Read& read) const {
+        if (read.file >= files.size()) return 2;
+        if (!read.destination) return 14;
+        const auto& file = files[read.file];
+        const auto count = std::min(read.size, file.size - std::min(file.size, read.offset));
+        content::Bytes data;
+        try { if (count) data = tree.read(file.name, read.offset, count); }
+        catch (const std::runtime_error&) { return 5; }
+        if (data.size() != count) return 5;
+        data.resize(read.size, 0); // _readFile zero-fills only the EOF suffix.
+        return memory.write(read.destination, data) == cpu::CopyResult::ok ? 0 : 14;
+    }
+
+    // _submitGuest / _submit. Serialized synchronous completion, so priority
+    // needs no queue and Wait only looks up the first recorded command error.
+    uint32_t submit(cpu::GuestMemory& memory, uint64_t object, uint64_t id_out, uint64_t result_out) {
+        if (!object) return fail(22);
+        std::array<uint8_t, 24> descriptor{};
+        if (object > UINT64_MAX - 23 || memory.read(object, descriptor) != cpu::CopyResult::ok)
+            return fail(14);
+        const content::detail::View view{descriptor};
+        const auto bytes = view.get<uint32_t>(4);
+        const auto base = view.get<uint64_t>(16);
+        if (bytes > view.get<uint32_t>(12) || (bytes && (!base || base > UINT64_MAX - (bytes - 1))))
+            return fail(14);
+        if (bytes > (1u << 20)) throw std::runtime_error("apr_command_budget");
+        content::Bytes commands(bytes);
+        if (bytes && memory.read(base, commands) != cpu::CopyResult::ok) return fail(14);
+        const auto reads = decode(commands);
+        if (issued == UINT32_MAX) throw std::runtime_error("apr_id_limit");
+        const auto id = ++issued;
+        if ((id_out && !store(memory, id_out, 0, id)) ||
+            (result_out && !store(memory, result_out, 0, uint32_t{}))) return fail(14);
+        uint32_t status = 0;
+        for (const auto& read : reads)
+            if (const auto code = execute(memory, read); code && !status) status = 0x80020000u | code;
+        if (status) {
+            failures.emplace(id, status);
+            if (failures.size() > 4096) failures.erase(failures.begin());
+        }
+        return 0;
+    }
+
 public:
     ScopedApr(const content::Tree& source, ScopedFileMeta& meta) : tree(source), metadata(meta) {}
 
@@ -89,6 +178,15 @@ public:
 
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         static_assert(std::endian::native == std::endian::little);
+        const auto& [plain_submit, with_id, with_result, wait] = scoped_apr_submit_nids;
+        if (nid == plain_submit) return submit(memory, r.rdi, 0, 0);
+        if (nid == with_id) return r.rdx ? submit(memory, r.rdi, r.rdx, 0) : fail(22);
+        if (nid == with_result)
+            return r.rdx && r.rcx ? submit(memory, r.rdi, r.rcx, r.rdx) : fail(22);
+        if (nid == wait) {
+            const auto it = failures.find(uint32_t(r.rdi));
+            return it == failures.end() ? 0 : it->second;
+        }
         const auto& [plain, sized, prefixed, both, get_size, get_stat] = scoped_apr_nids;
         if (nid == get_size || nid == get_stat) {
             const auto id = uint32_t(r.rdi);

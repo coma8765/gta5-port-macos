@@ -30,8 +30,12 @@ struct Tree final : content::Tree {
     std::vector<content::Entry> list(std::string_view) const override {
         throw std::logic_error("unexpected list");
     }
-    content::Bytes read(std::string_view, uint64_t, size_t) const override {
-        throw std::logic_error("unexpected file read");
+    content::Bytes read(std::string_view name, uint64_t at, size_t size) const override {
+        check(name == "dir/a");
+        if (at == 0x12345678 && size == 4) return {1, 2, 3, 4};
+        if (at == large - 2 && size == 2) return {5, 6};
+        if (at == 7) throw std::runtime_error("source_io");
+        throw std::logic_error("unexpected file read range");
     }
 };
 
@@ -142,4 +146,77 @@ int main() {
     for (unsigned i = 0; i < 8193; ++i) m.put(4096 + 8*i, 1024);
     rejects([&] { call("WT-5NKy42fw", 4096, 8193, 80000); }, "apr_path_budget");
     check(m.get(80000) == 2 && m.get(80000 + 8191*4) == 2 && m.get(80000 + 8192*4) == untouched);
+
+    constexpr uint64_t object = 120000, base = 121000, out = 122000, id = 123000, result = 124000;
+    const auto& [submit, with_id, with_result, wait] = services::scoped_apr_submit_nids;
+    auto descriptor = [&](uint32_t used, uint32_t capacity, uint64_t address) {
+        m.put(object, uint64_t(used) << 32);
+        m.put(object + 8, uint64_t(capacity) << 32);
+        m.put(object + 16, address);
+    };
+    // First read clobbers the second command header in guest memory.
+    // Second read starts two bytes before EOF at file offset 0x400000015.
+    std::array<uint32_t, 11> commands{
+        0x05678428, 3, 0, uint32_t(base + 20), 0x12340000,
+        0x00015528, 3, 0, uint32_t(out), 0, 4
+    };
+    auto install = [&] {
+        descriptor(sizeof(commands), 64, base);
+        std::memcpy(m.data.data() + base, commands.data(), sizeof(commands));
+    };
+    install();
+    check(!call("ASoW5WE-UPo", object, 2, result, id));
+    check(m.get(id) == 1 && !m.get(result) && m.get(result + 4) == untouched);
+    check(m.get(base + 20) == 0x04030201 && m.get(out) == 0x0605 && m.get(out + 4) == untouched);
+    check(!call("rqwFKI4PAiM", 1, 0) && !call(wait, 99, 0));
+    install();
+    check(!call("eE4Szl8sil8", object, 0, UINT64_MAX, UINT64_MAX));
+    commands[2] = 99;
+    commands[8] = out + 4;
+    install();
+    check(!call("qvMUCyyaCSI", object, 1, id) && m.get(id) == 3 && m.get(out + 4) == 0x0605);
+    check(call(wait, 3, 0) == 0x80020002 && call(wait, (1ull << 32) | 3, 0) == 0x80020002);
+    commands[8] = uint32_t(m.data.size());
+    install();
+    check(!call(with_id, object, 0, id) && call(wait, m.get(id), 0) == 0x80020002);
+    commands[2] = 0;
+    install();
+    check(!call(with_id, object, 0, id) && call(wait, m.get(id), 0) == 0x8002000e);
+    commands[0] = 0x7428;
+    commands[4] = 0;
+    install();
+    check(!call(with_id, object, 0, id) && call(wait, m.get(id), 0) == 0x80020005);
+
+    check(failed(call(submit, 0, 0), 22) && failed(call(submit, UINT64_MAX, 0), 14));
+    check(failed(call(with_id, object, 0), 22) && failed(call(with_result, object, 0, result), 22));
+    check(failed(call(with_result, object, 0, 0, id), 22));
+    descriptor(0, 0, 0);
+    check(!call(with_id, object, 0, id) && m.get(id) == 7);
+    check(failed(call(with_result, object, 0, UINT64_MAX, id), 14) && m.get(id) == 8);
+    descriptor(24, 20, base);
+    check(failed(call(submit, object, 0), 14));
+    descriptor(24, 24, UINT64_MAX);
+    check(failed(call(submit, object, 0), 14));
+    descriptor(24, 24, m.data.size());
+    check(failed(call(submit, object, 0), 14));
+    descriptor(1u << 21, 1u << 21, base);
+    rejects([&] { call(submit, object, 0); }, "apr_command_budget");
+    commands[0] = 0x05678428;
+    commands[4] = 0x12340000;
+    auto reject_command = [&](size_t word, uint32_t bad, std::string_view reason) {
+        install();
+        std::memcpy(m.data.data() + base + word * 4, &bad, 4);
+        const auto before = m.data;
+        rejects([&] { call(with_result, object, 0, result, id); }, reason);
+        check(m.data == before);
+    };
+    reject_command(5, 0x205, "unsupported_apr_command");
+    reject_command(7, 0x80000000, "unsupported_apr_read_flags");
+    reject_command(9, 0x10000, "unsupported_apr_read_flags");
+    reject_command(10, 256, "unsupported_apr_read_flags");
+    reject_command(9, 0xf000, "invalid_apr_read_range");
+    reject_command(6, UINT32_MAX, "apr_read_budget");
+    install();
+    descriptor(43, 64, base);
+    rejects([&] { call(submit, object, 0); }, "truncated_apr_command");
 }
