@@ -531,7 +531,7 @@ struct FexExecutor::Impl {
         bool tail_taken{};
     };
     std::vector<std::unique_ptr<Pair>> pairs;
-    uint64_t fused{}, triples{}, side_exits{}, memory_links{}, fallthrough_links{};
+    uint64_t fused{}, triples{}, packed_ops{}, side_exits{}, memory_links{}, fallthrough_links{};
 #ifdef PS5_FEX_CHECKED_IR
     uint64_t ir_hits{}, ir_misses{}, ir_continued{}, ir_late_miss{};
 #endif
@@ -922,9 +922,9 @@ struct FexExecutor::Impl {
         }
         ctx->DestroyThread(thread);
         std::fprintf(stderr, "FEX_REGIONS loads=%llu stores=%llu refused=%llu branches=%llu links=%llu "
-            "services=%llu fp=%llu fallback_calls=%llu fallback_ns=%llu fex_ns=%llu blocks=%llu chained=%llu fused=%llu side_exits=%llu memory_links=%llu fallthrough_links=%llu triples=%llu\n",
+            "services=%llu fp=%llu fallback_calls=%llu fallback_ns=%llu fex_ns=%llu blocks=%llu chained=%llu fused=%llu side_exits=%llu memory_links=%llu fallthrough_links=%llu triples=%llu packed_ops=%llu\n",
             loads, stores, refused, branches, links, services, fp_insns, fallback_calls, fallback_ns, fex_ns, block_exits, chained, fused, side_exits,
-            memory_links, fallthrough_links, triples);
+            memory_links, fallthrough_links, triples, packed_ops);
         std::fprintf(stderr, "FEX_CODE pages=%zu\n", code.pages());
 #ifdef PS5_FEX_CHECKED_IR
         std::fprintf(stderr, "FEX_IR hits=%llu misses=%llu continued=%llu late_misses=%llu\n",
@@ -1336,6 +1336,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             if (b.fp.packed) {
                 const auto* host = reinterpret_cast<const uint8_t*>(values[0]);
                 if (!b.fp.packed_memory(s.xmm.sse.data, host, mxcsr)) return decline(Decline::fp_input);
+                ++x.packed_ops;
                 ++x.loads;
             } else if (b.fp.opcode == 0x5c) {
                 const uint32_t word = b.nmem

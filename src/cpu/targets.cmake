@@ -155,6 +155,8 @@ if(PS5_FEXCORE)
         add_test(NAME cpu.fex_fallback COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/cpu/test_fex_bench.py" "$<TARGET_FILE:fex_regions_test>")
         set_tests_properties(cpu.fex_fallback PROPERTIES TIMEOUT 30 ENVIRONMENT "PS5_FEX_AOT_CACHE=")
+        set_property(TEST cpu.fex_fallback APPEND PROPERTY ENVIRONMENT
+            "PS5_TEST_FEX_FLOAT=$<TARGET_FILE:fex_float_test>")
         if(PS5_FEX_CHECKED_IR)
             set_property(TEST cpu.fex_fallback APPEND PROPERTY ENVIRONMENT "PS5_TEST_EXPECT_FEX_IR=1")
         endif()

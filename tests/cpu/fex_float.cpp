@@ -30,7 +30,7 @@ void differential(bool aot) {
 
     uint64_t pc = code;
     auto packed = [&](const char* name, std::initializer_list<uint8_t> op, Vector dst,
-                      Vector src, uint32_t mode, Vector expected = {}) {
+                      Vector src, uint32_t mode, Vector expected = {}, unsigned offset = 0) {
         std::vector<uint8_t> program{
             0xc5,0xfe,0x6f,0x07,       // vmovdqu ymm0,[rdi]
             0xc5,0xfe,0x6f,0x4f,0x20,  // vmovdqu ymm1,[rdi+32]
@@ -47,8 +47,8 @@ void differential(bool aot) {
         State reference{};
         for (auto* cpu : {ref.get(), fex.get()}) {
             cpu->write(pc, program);
-            cpu->write(data, std::bit_cast<Bytes>(initial));
-            auto id = cpu->create({.rip = pc, .rdi = data});
+            cpu->write(data + offset, std::bit_cast<Bytes>(initial));
+            auto id = cpu->create({.rip = pc, .rdi = data + offset});
             const auto deadline = std::chrono::steady_clock::now() + 3s;
             auto before = cpu->run(id, 3, deadline);
             check(before.reason == Reason::budget && before.state.rip == entry, "before packed");
@@ -57,7 +57,7 @@ void differential(bool aot) {
             auto end = cpu->run(id, 4, deadline);
             check(end.reason == Reason::service && end.state.rip == pc + program.size(), "packed return");
             Bytes saved;
-            cpu->read(data, saved);
+            cpu->read(data + offset, saved);
             auto result = std::bit_cast<State>(saved);
             if (cpu == ref.get()) reference = result;
             else check(reference == result, name);
@@ -74,6 +74,7 @@ void differential(bool aot) {
     const Vector a{0xbf80000040000000, 0x8000000000000000}; // 2, -1, +0, -0
     const Vector b{0x3f800000c0000000, 0x80000000bf800000}; // -2, 1, -1, -0
     packed("VADDPS exact", add, a, b, 0x1f84, {0, 0x80000000bf800000});
+    packed("VADDPS unaligned", add, a, b, 0x1f84, {0, 0x80000000bf800000}, 1);
     packed("VMULPS exact", mul, a, b, 0x1f84, {0xbf800000c0800000, 0x80000000});
     packed("VADDPS C4", {0xc4,0xe1,0x78,0x58,0x47,0x40}, a, b, 0x1f84, {0, 0x80000000bf800000});
     packed("VMULPS different lhs", {0xc5,0xf0,0x59,0x47,0x40}, a, b, 0x1f80);

@@ -68,6 +68,15 @@ class FallbackTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.check_opcodes([lines[0], lines[1].replace("[2,6,7]", "[2,6,8]")])
 
+    @unittest.skipUnless(os.getenv("PS5_TEST_FEX_FLOAT"), "requires the FEX float test executable")
+    def test_packed_execution(self):
+        run = subprocess.run([os.environ["PS5_TEST_FEX_FLOAT"]], capture_output=True, check=True, text=True)
+        rows = [dict(item.split("=") for item in line.split()[1:])
+                for line in run.stderr.splitlines() if line.startswith("FEX_REGIONS ")]
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertGreaterEqual(int(row["packed_ops"]), 4)
+
     @unittest.skipUnless(REGIONS, "requires the FEX region test executable")
     def test_region_counters(self):
         run = subprocess.run([REGIONS], capture_output=True, check=True, text=True,
@@ -82,6 +91,7 @@ class FallbackTests(unittest.TestCase):
                 if line.startswith("FEX_REGIONS "):
                     regions = dict(field.split("=") for field in line.split()[1:])
                     self.assertGreater(int(regions["fused"]), 0)
+                    self.assertGreaterEqual(int(regions["triples"]), 8)
                     self.assertGreater(int(regions["side_exits"]), 0)
                     self.assertGreater(int(regions["memory_links"]), 0)
                     self.assertGreater(int(regions["fallthrough_links"]), 0)
