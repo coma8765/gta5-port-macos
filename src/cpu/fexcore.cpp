@@ -96,6 +96,17 @@ unsigned decode(const uint8_t* p, FexRegs& r, uint16_t* zero_high = nullptr) {
     unsigned ext = 0, control = 0;
     if (vex) {
         if (p[0] == 0xc4) {
+            if ((p[1] & 31) == 3 && (p[2] & 0x87) == 1 && p[3] == 0x21 && p[4] >= 0xc0) {
+                // VINSERTPS xmm,xmm,xmm,imm8. Include the immediate in the
+                // span check and the emitted stream. FEX applies the mask
+                // after insertion and clears the high half of the full YMM.
+                const unsigned lhs = (~p[2] >> 3) & 15;
+                const unsigned rhs = (p[4] & 7) | ((~p[1] & 0x20) >> 2);
+                const unsigned dst = ((p[4] >> 3) & 7) | ((~p[1] & 0x80) >> 4);
+                r.vread |= ((1u << lhs) | (1u << rhs)) & ~r.vwrite;
+                r.vwrite |= 1u << dst;
+                return 6;
+            }
             if ((p[1] & 31) != 1) return 0;
             ext = (~p[1] >> 5) & 7;
             control = p[2];

@@ -304,6 +304,45 @@ void dynamic_moves(Pair& p) {
     p.step(8, Reason::service);
 }
 
+void insert_ps(Pair& p) {
+    constexpr auto entry = code + 1408;
+    using Words = std::array<uint32_t, 8>;
+    using Bytes = std::array<uint8_t, 32>;
+    constexpr Words x{1,2,3,4,5,6,7,8}, y{11,12,13,14,15,16,17,18};
+    for (const uint8_t dst : {8, 9}) {
+        for (const uint8_t selector : {0x00, 0xe1, 0x52, 0x3f, 0x93}) {
+            const uint8_t program[]{
+                0xc5,0x7e,0x6f,0x07,            // vmovdqu ymm8,[rdi]
+                0xc5,0x7e,0x6f,0x4f,0x20,       // vmovdqu ymm9,[rdi+32]
+                0xc4,0x43,0x39,0x21,uint8_t(0xc1 | (dst & 1) << 3),selector,
+                0xc5,0x7e,0x7f,uint8_t(0x47 | (dst & 1) << 3),0x40,0xcc,
+            };
+            for (auto* e : {p.control.get(), p.trial.get()}) {
+                e->write(entry, program);
+                e->write(data, std::bit_cast<Bytes>(x));
+                e->write(data + 32, std::bit_cast<Bytes>(y));
+            }
+            Words expected{1,2,3,4};
+            expected[(selector >> 4) & 3] = y[selector >> 6];
+            for (unsigned i = 0; i < 4; ++i)
+                if (selector & (1u << i)) expected[i] = 0;
+            for (unsigned split : {0u, 2u, 3u}) {
+                p.start({.rip = entry, .rdi = data});
+                if (split) p.step(split, Reason::budget);
+                p.step(5 - split, Reason::service);
+                Bytes result{};
+                p.trial->read(data + 64, result);
+                check(std::bit_cast<Words>(result) == expected, "VINSERTPS alias, mask or YMMH");
+            }
+        }
+    }
+    constexpr auto truncated = code + 4091;
+    for (auto* e : {p.control.get(), p.trial.get()})
+        e->write(truncated, std::array<uint8_t, 5>{0xc4,0xe3,0x71,0x21,0xc8});
+    p.start({.rip = truncated});
+    check(p.step(2, Reason::fault).state.rip == truncated, "missing VINSERTPS immediate");
+}
+
 void regions(bool aot) {
     Pair p(aot);
     stack_and_services(p);
@@ -312,6 +351,7 @@ void regions(bool aot) {
     dependent_lea(p);
     dependent_load(p);
     dynamic_moves(p);
+    insert_ps(p);
     // Exercise hot backedges, then split on every instruction of the same loop.
     for (unsigned split = 0; split <= 20; ++split) {
         for (auto* e : {p.control.get(), p.trial.get()})
