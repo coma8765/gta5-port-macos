@@ -30,6 +30,7 @@
 #include "runtime/agc_update_guards.hpp"
 #include "runtime/agc_payload.hpp"
 #include "runtime/agc_interpolant.hpp"
+#include "runtime/dynamic_import.hpp"
 #include "runtime/libc_continuation.hpp"
 #include "runtime/texture_continuation.hpp"
 #include "runtime/stream_copy.hpp"
@@ -253,14 +254,7 @@ bool service_call(cpu::Engine& engine, const DtInit& init, uint64_t ret, uint64_
            service_target(engine, init, ret + displacement(call), slot, thunk, shader_guard, queue);
 }
 
-struct DynamicImport {
-    const loader::Binding* binding;
-    std::optional<Service> service;
-    uint64_t operation{};
-    bool matches{};
-    bool scalar{};
-    bool ordinary{};
-};
+} // namespace
 
 DynamicImport dynamic_import(const loader::Binding& binding, uint64_t pc) {
     using Matcher = bool (*)(const loader::Binding&, uint64_t);
@@ -320,6 +314,7 @@ DynamicImport dynamic_import(const loader::Binding& binding, uint64_t pc) {
     return {&binding, std::nullopt};
 }
 
+namespace {
 bool dynamic_scalar_frame(const LibcContinuation& ranges, const cpu::Exit& exit, uint64_t ret) {
     // Keep the reserved callers and frame bounds from next_libc_call. The
     // immutable binding has already matched an exact scalar operation.
