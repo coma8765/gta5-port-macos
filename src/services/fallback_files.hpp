@@ -53,7 +53,9 @@ class FallbackFiles {
     uint32_t open_file(cpu::GuestMemory& memory, uint64_t address, uint32_t flags, bool allow_directory = true) {
         if ((flags & 3) == 3) return error(22);
         if (flags & (3 | 8 | 0x200 | 0x400)) return error(30); // write, append, create, truncate
-        if (flags) return error(22);
+        // FileFlags.hpp: an O_DIRECTORY lookup must never yield a regular fd.
+        constexpr uint32_t directory_only = 0x20000;
+        if (flags & ~directory_only) return error(22);
         if (!address) return error(14);
 
         std::string path;
@@ -90,7 +92,7 @@ class FallbackFiles {
                 files.emplace(next_fd, File{std::move(path), 0, 0, true, std::move(children)});
                 return next_fd++;
             }
-            if (trailing) return error(20);
+            if (trailing || (flags & directory_only)) return error(20);
             if (entry->size > INT64_MAX) return error(84);
             files.emplace(next_fd, File{std::move(path), entry->size});
             return next_fd++;

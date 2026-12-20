@@ -88,7 +88,10 @@ int main() {
     check(!call(cl, open_path("/app0/dir/")));
     check(open_path("/app0/missing") == err + 2);
     const auto root = open_path("/app0");
-    const auto dir = open_path("/app0/dir");
+    check(open_path("/app0/dir/data", 0x20000) == err + 20);
+    check(open_path("/app0/missing", 0x20000) == err + 2);
+    check(open_path("/app0/..", 0x20000) == err + 22);
+    const auto dir = open_path("/app0/dir", 0x20000);
     check(root >= 3 && root <= INT32_MAX && dir >= 3 && dir <= INT32_MAX && root != dir);
     memory.data[128] = 'r';
     memory.data[129] = 0;
