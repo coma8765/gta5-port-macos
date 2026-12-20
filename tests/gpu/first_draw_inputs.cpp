@@ -96,6 +96,30 @@ void positive_and_scalar_needs() {
           "first-draw producer needs were not reported");
 }
 
+void captured_linear_dependency() {
+    auto capture = mixed_sequence::fixture(false, 1);
+    const auto offset = first_draw_inputs(capture).draw_offset;
+    constexpr Address atlas = 0x1750000;
+    constexpr CapturedLinearImage source{{Word(atlas >> 8), 0xc3800000, (255u << 14) | 15,
+                                          0xd0000fac, 0, 0x700000, 0, 0},
+                                         {atlas, 65536}};
+    const std::array<Word, 10> packet{0xc0087600, 0x0c, source.descriptor[0], source.descriptor[1],
+        source.descriptor[2], source.descriptor[3], source.descriptor[4], source.descriptor[5],
+        source.descriptor[6], source.descriptor[7]};
+    capture.commands.words.insert(capture.commands.words.begin() + offset, packet.begin(), packet.end());
+    expect_error([&] { (void)first_draw_inputs(capture); }, "unsupported_tiled_image");
+    auto wrong = source;
+    wrong.descriptor[0]++;
+    expect_error([&] { (void)first_draw_inputs(capture, true, WindowOffset::unknown, std::span{&wrong, 1}); },
+                 "unsupported_tiled_image");
+    const auto plan = first_draw_inputs(capture, true, WindowOffset::unknown, std::span{&source, 1});
+    const auto sampled = std::ranges::find(plan.dependencies, FirstDrawDependencyKind::sampled_image,
+                                           &FirstDrawDependency::kind);
+    check(sampled != plan.dependencies.end() && sampled->address == atlas && sampled->bytes == 65536 &&
+          !sampled->produced_by_fill && !plan.all_dependencies_captured && plan.fragment_phase_prefix.has_value(),
+          "linear input invalidated the separate scalar capture or claimed a fill");
+}
+
 void retain_complete_dependencies_on_invalid_dimensions() {
     auto capture = mixed_sequence::fixture(false, 1);
     const auto dimensions = std::ranges::find(capture.resources, Address{0x14000},
@@ -259,6 +283,7 @@ void later_unknown_fragment_does_not_block() {
 
 void main_test() {
     positive_and_scalar_needs();
+    captured_linear_dependency();
     retain_complete_dependencies_on_invalid_dimensions();
     reject_partial_fill();
     standalone_release_write_provenance();

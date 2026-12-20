@@ -58,7 +58,8 @@ struct PreparedStartup;
 struct DrawInputRecording;
 DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine&, const services::DirectMemory&,
         const services::Shader&, gpu::SubmissionCapture&, const DynamicAgcState&, DrawInputRecording*,
-        bool after_suspend = false, std::optional<LinearTextureUpload> linear_upload = {});
+        bool after_suspend = false, std::optional<LinearTextureUpload> linear_upload = {},
+        LiveCpuTiming* timing = nullptr, bool optimize_capture = false);
 struct AtexitSite;
 
 // Borrowed only while the guest is paused at the submission boundary.
@@ -97,6 +98,8 @@ class Session {
     cpu::Registers last_state{};
     unsigned changes{};
     unsigned elapsed{};
+    bool fast_service_ret{};
+    unsigned fast_service_returns{};
     std::vector<Trap> read_traps;
     services::Files files;
     gpu::FrameQueue draw_queue;
@@ -104,6 +107,8 @@ class Session {
     unsigned returned_dcbs{}, suspended_dcbs{}, frame_dispatches{}, frame_budget_renewals{};
     std::optional<std::array<uint32_t, 2>> last_continuing_save_mount;
     std::chrono::milliseconds frame_timeout{};
+    std::chrono::steady_clock::duration* measured_engine_time{};
+    std::optional<gpu::Word> extended_cpu_after_submission;
     uint64_t submitted_counter{}, next_frame_counter_delta{}, submission_backend_us{};
     std::optional<gpu::Capture> recording;
     std::optional<gpu::SubmissionCapture> latest_submission;
@@ -192,7 +197,10 @@ public:
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
 
-    Event dispatch(std::span<const Trap> allowed = {}, uint64_t stop = 0);
+    Event dispatch(std::span<const Trap> allowed = {}, uint64_t stop = 0,
+                   const Event* checked_return = nullptr);
+    void enable_fast_service_ret() { fast_service_ret = true; }
+    void measure_engine_time(std::chrono::steady_clock::duration& elapsed) { measured_engine_time = &elapsed; }
     // Opt in before first dispatch. Only successfully retired draws are visible.
     void start_capture(gpu::Word queue_id);
     const gpu::Capture& capture() const;
@@ -206,11 +214,14 @@ public:
     // This hook is owned by launch() and invoked only at a checked live
     // SubmitDcb trap. It retains the Engine and Session for the real RET.
     std::function<bool(const Event&, gpu::Word)> on_dcb;
-    void set_frame_budget(unsigned dispatches, std::chrono::milliseconds timeout) {
-        if (elapsed || !dispatches || timeout <= std::chrono::milliseconds::zero())
+    std::function<bool(gpu::Word)> stop_after_dcb_return;
+    void set_frame_budget(unsigned dispatches, std::chrono::milliseconds timeout,
+                          std::optional<gpu::Word> extended_after = {}) {
+        if (elapsed || !dispatches || timeout <= std::chrono::milliseconds::zero() || extended_after == 0u)
             throw std::invalid_argument("invalid_live_frame_budget");
         frame_dispatches = dispatches;
         frame_timeout = timeout;
+        extended_cpu_after_submission = extended_after;
     }
     void enable_headless_audio() { headless_audio = true; }
     unsigned headless_audio_returns() const { return headless_audio_calls; }
@@ -274,7 +285,9 @@ public:
     unsigned continued_shader_calls() const { return shader_calls; }
     unsigned continued_platform_calls() const { return platform_calls; }
     unsigned created_pixel_shaders() const { return pixel_shaders; }
-    DynamicCaptureStatus capture_register_resources(gpu::SubmissionCapture&, DrawInputRecording* = nullptr);
+    DynamicCaptureStatus capture_register_resources(gpu::SubmissionCapture&, DrawInputRecording* = nullptr,
+                                                   LiveCpuTiming* timing = nullptr,
+                                                   bool optimize_capture = false);
     unsigned continued_texture_calls() const { return texture_calls; }
     unsigned continued_texture_rows() const { return texture_rows; }
     unsigned completed_decodes() const { return decoded_streams; }
@@ -292,6 +305,7 @@ public:
     void retire(unsigned thread);
     unsigned switches() const { return changes; }
     unsigned ticks() const { return elapsed; }
+    unsigned fast_service_ret_count() const { return fast_service_returns; }
     void enable_upload_slices(unsigned dispatches, std::chrono::milliseconds timeout,
                               bool preserve_join_time, bool live_progression) {
         if (elapsed) throw std::logic_error("session_already_running");

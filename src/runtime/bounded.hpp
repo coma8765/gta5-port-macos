@@ -7,10 +7,12 @@
 #include "services/pad.hpp"
 #include "services/video_buffers.hpp"
 #include "gpu/submission.hpp"
+#include "gpu/tiled.hpp"
 #include "ps5/loader.hpp"
 
 #include <array>
 #include <functional>
+#include <optional>
 #include <stop_token>
 
 namespace ps5::services { class DirectMemory; }
@@ -25,6 +27,17 @@ enum class SubmissionDisposition { stop, resume };
 using ContinueSubmission = std::function<SubmissionDisposition(
     const Result&, cpu::Engine&, std::stop_token)>;
 
+struct FrameCpuSlice {
+    unsigned dispatches;
+    std::chrono::milliseconds timeout;
+};
+
+inline FrameCpuSlice frame_cpu_slice(FrameCpuSlice regular, std::optional<gpu::Word> extended_after,
+                                     gpu::Word completed_sequence) {
+    if (extended_after == completed_sequence) return {2'000'000, std::chrono::seconds(120)};
+    return regular;
+}
+
 struct Limits {
     unsigned max_dispatches{10000};
     std::chrono::milliseconds timeout{5000};
@@ -35,11 +48,18 @@ struct Limits {
     // Synchronous, borrowed snapshot. Observers must not block guest execution.
     std::function<void(const gpu::SubmissionCapture&, std::array<uint64_t, 2>)> observe_submission{};
     ContinueSubmission continue_submission{};
+    // Invoked after the guest SubmitDcb RET is checked. Request a clean stop by returning true.
+    std::function<bool(gpu::Word)> stop_after_submission_return{};
     std::function<void(const Result&)> record_submission_attempt{};
     bool record_draw_inputs{}; // Explicit live PS5S file requests only.
     bool dynamic_agc{}; // Opt-in ABI-level AGC dispatch; standard mode is unchanged.
-    bool experimental_rosetta{};
     bool headless_audio{}; // Silent NGS2 continuation after a verified live suspend.
+    bool experimental_rosetta{};
+    bool optimize_guest_cpu{}; // Enable guarded loop batching after the first live submission.
+    bool fast_live_service_ret{}; // Opt in only with the experimental realtime launch.
+    bool optimize_live_capture{}; // Reuse checks within one paused dynamic submission.
+    bool profile_live_cpu{}; // Collect phase timings in the synchronous submission callback.
+    std::optional<gpu::Word> extended_cpu_after_submission; // One verified stepped continuation.
 };
 
 // A best-effort diagnostic. The engine and allocations must still belong
@@ -54,9 +74,16 @@ struct LinearSampledBacking {
     gpu::Resource resource;
 };
 
+struct TiledAttachmentBacking {
+    gpu::TiledSurface surface;
+    std::vector<uint8_t> bytes;
+};
+
 struct DrawInputRecording {
     std::vector<LinearSampledBacking> sampled_backings;
+    std::vector<TiledAttachmentBacking> initial_attachments;
     std::optional<gpu::SubmissionCapture> enriched;
+    std::optional<gpu::Error> backing_error;
     const char* reason{"unverified_dcb"};
     void stage(cpu::Engine&, const services::DirectMemory&, const gpu::SubmissionCapture&,
                uint64_t dcb_top, bool registered) noexcept;
@@ -88,6 +115,16 @@ DynamicFrameMetadata decode_dynamic_frame_metadata(const gpu::SubmissionCapture&
 DynamicFrameMetadata route_dynamic_frame_metadata(const gpu::SubmissionCapture&, bool verified,
                                                   const char* authority_reason,
                                                   const char* geometry_reason);
+
+struct LiveCpuTiming {
+    // Present from the second submission onward. Excludes consumer work.
+    std::optional<uint64_t> guest_and_services_us;
+    uint64_t unicorn_us{};
+    unsigned dispatches{};
+    unsigned fast_service_returns{};
+    uint64_t capture_us{}, snapshot_us{}, provenance_us{}, geometry_us{}, first_draw_us{};
+    uint64_t descriptor_us{}, sampled_backings_us{}, draw_inputs_us{}, metadata_us{};
+};
 
 struct Result {
     bool executed{};
@@ -141,6 +178,7 @@ struct Result {
     std::optional<std::array<uint32_t, 2>> continuing_save_mount_result;
     std::optional<gpu::SubmissionCapture> submission;
     std::optional<DynamicFrameMetadata> dynamic_frame;
+    std::optional<LiveCpuTiming> live_cpu_timing;
     std::optional<gpu::Error> graphics_error;
     std::optional<DrawInputRecording> draw_inputs;
     std::optional<services::VideoBuffers::Registration> submission_registration;

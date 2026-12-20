@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps5/cpu.hpp"
+#include "services/heap.hpp"
 #include "services/libc_binding.hpp"
 
 #include <vector>
@@ -9,6 +10,7 @@ namespace ps5::services {
 inline constexpr auto memcpy_nid = "Q3VBxCXhUHs";
 inline constexpr auto memmove_nid = "+P6FRGH4LfA";
 inline constexpr auto memset_nid = "8zTFvBIAIN8";
+inline constexpr uint64_t max_memset_bytes = 1024 * 1024;
 
 inline bool memcpy_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, memcpy_nid);
@@ -54,7 +56,7 @@ inline uint64_t guest_memcpy(cpu::GuestMemory& memory, uint64_t dst, uint64_t sr
 // A single checked write makes the range validation atomic from the guest's
 // perspective, including page tails and wrapped addresses.
 inline uint64_t guest_memset(cpu::GuestMemory& memory, uint64_t dst, uint64_t value, uint64_t length) {
-    if (length > 1024 * 1024) throw std::runtime_error("memset_limit");
+    if (length > max_memset_bytes) throw std::runtime_error("memset_limit");
     const std::vector<uint8_t> bytes(length, static_cast<uint8_t>(value));
     if (memory.write(dst, bytes) != cpu::CopyResult::ok)
         throw std::runtime_error("memset_write_denied");
@@ -75,6 +77,16 @@ inline uint64_t guest_bulk_zero(cpu::GuestMemory& memory, uint64_t dst, uint64_t
     if (memory.write(dst, zeros) != cpu::CopyResult::ok)
         throw std::runtime_error("memset_write_denied");
     return dst;
+}
+
+// The live continuation can use the same bulk-zero operation for an entire
+// currently owned heap span. Ordinary byte fills keep their original limit.
+inline uint64_t guest_owned_memset(cpu::GuestMemory& memory, const Heap& heap, uint64_t dst,
+                                   uint64_t value, uint64_t length) {
+    if (length <= max_memset_bytes) return guest_memset(memory, dst, value, length);
+    if (static_cast<uint8_t>(value) != 0 || !heap.contains(dst, length))
+        throw std::runtime_error("memset_limit");
+    return guest_bulk_zero(memory, dst, length);
 }
 
 inline uint64_t guest_memmove(cpu::GuestMemory& memory, uint64_t dst, uint64_t src, uint64_t length) {

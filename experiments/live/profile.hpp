@@ -62,6 +62,13 @@ inline constexpr uint64_t intent_trap = service_base + 2 * constructor_nids.size
 inline constexpr uint64_t video_trap = intent_trap + 2;
 inline constexpr uint64_t user_trap = video_trap + 2;
 inline constexpr uint64_t pad_reset_light_bar_trap = user_trap + 228;
+inline constexpr uint64_t ngs2_voice_state_flags_trap = user_trap + 230;
+inline constexpr std::array headless_audio_imports{
+    std::pair{services::ngs2_voice_query_nid, user_trap + 232},
+    std::pair{services::ngs2_pan_init_nid, user_trap + 234},
+    std::pair{services::ngs2_pan_matrix_nid, user_trap + 236},
+    std::pair{services::ngs2_system_render_nid, user_trap + 238},
+};
 
 // Only for the existing 0x209, module 257/library 1 dependencies below.
 // Unlisted functions stay on the deferred diagnostic path.
@@ -75,7 +82,7 @@ struct Adapter {
 // profile needs a dedicated INT3/RET pair shared by both malloc references.
 inline constexpr uint64_t free_trap = user_trap + 108;
 inline constexpr uint64_t allocation_trap = user_trap + 16;
-inline constexpr std::array adapters{
+inline constexpr std::array base_adapters{
     Adapter{Through::user_service, "libSceUserService", services::user_service_initialize_nid,
             user_trap, services::user_service_binding},
     Adapter{Through::pad_init, "libScePad", services::pad_init_nid,
@@ -264,7 +271,18 @@ inline constexpr std::array adapters{
     Adapter{Through::launch, "libSceAgc", compute_dispatch_nid, user_trap + 220, compute_dispatch_binding},
     Adapter{Through::launch, "libSceAgc", draw_auto_nid, user_trap + 222, draw_auto_binding},
     Adapter{Through::launch, "libSceAgc", wait_safe_nid, user_trap + 224, wait_safe_binding},
+    Adapter{Through::launch, "libc", services::remainderf_nid, user_trap + 240, services::remainderf_binding},
 };
+inline constexpr auto adapters = [] {
+    std::array<Adapter, base_adapters.size() + services::float_math_imports.size()> result{};
+    for (size_t i = 0; i < base_adapters.size(); ++i) result[i] = base_adapters[i];
+    for (size_t i = 0; i < services::float_math_imports.size(); ++i) {
+        const auto& import = services::float_math_imports[i];
+        result[base_adapters.size() + i] = {Through::launch, "libc", import.nid, user_trap + 242 + 2 * i,
+                                          import.matches};
+    }
+    return result;
+}();
 constexpr bool valid_registry(std::span<const Adapter> entries) {
     for (const auto& a : entries) {
         if (!a.matches || a.nid.size() != 11 || a.module.empty() ||
@@ -279,7 +297,8 @@ constexpr bool valid_registry(std::span<const Adapter> entries) {
     return true;
 }
 static_assert(valid_registry(adapters));
-inline loader::LinkOptions profile(Through through = Through::first_call, bool dynamic_agc = false, bool progression = false) {
+inline loader::LinkOptions profile(Through through = Through::first_call, bool dynamic_agc = false,
+                                   bool progression = false, bool headless_audio = false) {
     using namespace loader;
     LinkOptions options;
     auto add = [&](std::string name, std::string module, std::string library,
@@ -292,6 +311,11 @@ inline loader::LinkOptions profile(Through through = Through::first_call, bool d
             exports.push_back({agc_suspend_point_nid, SymbolKind::function, user_trap + 226});
         if (progression && through == Through::launch && name == "libScePad")
             exports.push_back({services::pad_reset_light_bar_nid, SymbolKind::function, pad_reset_light_bar_trap});
+        if (progression && headless_audio && through == Through::launch && name == "libSceNgs2") {
+            exports.push_back({services::ngs2_voice_get_state_flags_nid, SymbolKind::function, ngs2_voice_state_flags_trap});
+            for (const auto& [nid, trap] : headless_audio_imports)
+                exports.push_back({nid, SymbolKind::function, trap});
+        }
         options.native_dependencies.push_back({name + ".prx", module, library,
             0x101, 1, 0x209, NativeStartup::stateless, std::move(exports)});
     };

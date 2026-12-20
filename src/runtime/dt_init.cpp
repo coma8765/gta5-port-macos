@@ -384,7 +384,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (joining && joining->thread == event.thread) return true;
         engine.set_rax(event.thread, status);
         last_state.rax = status;
-        event = dispatch({}, site.return_pc);
+        // Only a verified ordinary service may request this shortcut. The
+        // separate submission path continues to execute its guest RET.
+        event = dispatch({}, site.return_pc, returned_dcbs ? &event : nullptr);
         if (event.exit.reason != cpu::Reason::stopped) return false;
         const auto& after = event.exit.state;
         if (after.rip != site.return_pc || after.rsp != before.rsp + 8 ||
@@ -400,6 +402,21 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             return run(match, [&](const auto& args) {
                 const double b = op == services::MathOp::pow ? engine.double_arg(event.thread, 1) : 0;
                 engine.set_double_result(event.thread, services::guest_math(op, engine.double_arg(event.thread), b));
+                return args.rax;
+            });
+        }
+        case Service::float_math: {
+            const auto& import = services::float_math_imports.at(operation);
+            return run(import.matches, [&](const auto& args) {
+                const auto [value, second] = engine.scalar_args(event.thread);
+                if (import.operation == services::FloatMathOp::sincos) {
+                    services::guest_sincosf(engine.memory(), value, args.rdi, args.rsi);
+                    return args.rax;
+                }
+                const auto result = import.operation == services::FloatMathOp::frexp
+                    ? services::guest_frexpf(engine.memory(), value, args.rdi)
+                    : services::guest_float_math(import.operation, value, second, args.rdi);
+                engine.set_scalar_result(event.thread, result);
                 return args.rax;
             });
         }
@@ -424,11 +441,15 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             });
         }
         case Service::fmodf:
-            return run(services::fmodf_binding, [&](const auto& args) {
+        case Service::remainderf: {
+            const auto mod = service == Service::fmodf;
+            return run(mod ? services::fmodf_binding : services::remainderf_binding, [&](const auto& args) {
                 const auto [value, divisor] = engine.scalar_args(event.thread);
-                engine.set_scalar_result(event.thread, services::guest_fmodf(value, divisor));
+                engine.set_scalar_result(event.thread, mod ? services::guest_fmodf(value, divisor)
+                                                           : services::guest_remainderf(value, divisor));
                 return args.rax;
             });
+        }
         default:
             return std::nullopt;
         }
@@ -597,6 +618,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
         case Service::fill: {
             const auto ok = run(services::memset_binding, [&](const auto& args) {
+                if (on_dcb && returned_dcbs && returned_dcbs == suspended_dcbs &&
+                    event.thread == main_thread && !joining)
+                    return services::guest_owned_memset(engine.memory(), heap, args.rdi, args.rsi, args.rdx);
                 return services::guest_memset(engine.memory(), args.rdi, args.rsi, args.rdx);
             });
             return ok ? std::optional<bool>{true} : std::optional<bool>{false};
@@ -781,6 +805,11 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             std::pair{Service::voice_control, services::ngs2_voice_control_binding},
             std::pair{Service::voice_run, services::ngs2_voice_run_binding},
             std::pair{Service::port_info, services::ngs2_voice_get_port_info_binding},
+            std::pair{Service::voice_state_flags, services::ngs2_voice_get_state_flags_binding},
+            std::pair{Service::voice_query, services::headless_ngs2_binding<services::ngs2_voice_query_nid>},
+            std::pair{Service::pan_init, services::headless_ngs2_binding<services::ngs2_pan_init_nid>},
+            std::pair{Service::pan_matrix, services::headless_ngs2_binding<services::ngs2_pan_matrix_nid>},
+            std::pair{Service::audio_render, services::headless_ngs2_binding<services::ngs2_system_render_nid>},
             std::pair{Service::pad_light_bar, services::pad_set_light_bar_binding},
             std::pair{Service::pad_reset_light_bar, services::pad_reset_light_bar_binding},
             std::pair{Service::pad_vibration, services::pad_set_vibration_binding},
@@ -815,6 +844,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             case Service::voice_control: return ngs2.headless_voice_control(memory, args.rdi, args.rsi, direct_memory);
             case Service::voice_run: return ngs2.headless_voice_run(memory, args.rdi, args.rsi, args.rdx);
             case Service::port_info: return ngs2.voice_get_port_info(memory, args.rdi, args.rsi, args.rdx, args.rcx);
+            case Service::voice_state_flags: return ngs2.headless_voice_state_flags(memory, args.rdi, args.rsi);
+            case Service::voice_query: return ngs2.headless_voice_query(memory, args.rdi, args.rsi, args.rdx, args.rcx);
+            case Service::pan_init:
+                return ngs2.headless_pan_init(memory, args.rdi, args.rsi, engine.scalar_args(event.thread)[0], args.rdx);
+            case Service::pan_matrix: return ngs2.headless_pan_matrix(memory, args.rdi, args.rsi, args.rdx, args.rcx, args.r8);
+            case Service::audio_render: return ngs2.headless_system_render(memory, args.rdi, args.rsi, args.rdx);
             case Service::pad_light_bar:
             case Service::pad_reset_light_bar:
             case Service::pad_vibration:
@@ -835,6 +870,40 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 ++pad_feedback_calls;
             }
         }
+        return ok;
+    };
+    services::ContinuingStaticGuards continuing_guards;
+    auto continuing_guard_call = [&](const loader::Binding& binding) -> std::optional<bool> {
+        if (!suspended_dcbs) return {};
+        const auto pc = event.exit.trap_pc;
+        const bool enter = services::guard_acquire_binding(binding, pc);
+        const auto matches = enter ? services::guard_acquire_binding : services::guard_release_binding;
+        if (!enter && !matches(binding, pc)) return {};
+        if (!main.continuation || !on_dcb || returned_dcbs != suspended_dcbs ||
+            event.thread != main_thread || joining || joined_workers != parked.size() ||
+            lookup != main.launch_calls.end())
+            throw std::runtime_error("invalid_continuing_guard_state");
+        const auto& range = *main.continuation;
+        const auto sp = event.exit.state.rsp;
+        if (!continuation_stack_contains(range, sp, 8))
+            throw std::runtime_error("invalid_continuing_guard_stack");
+        const auto ret = stack_word(engine, sp);
+        if (std::ranges::any_of(main.update_calls, [&](const PlatformCall& site) {
+                return site.trap_pc == pc && site.return_pc == ret;
+            }))
+            return {};
+        const auto target = direct_call_return_target(init, ret,
+            [&](uint64_t at, auto& bytes) { engine.read(at, bytes); });
+        if (!target) throw std::runtime_error("invalid_continuing_guard_call");
+        std::array<uint8_t, 1> opcode{};
+        engine.read(*target, opcode);
+        const PlatformCall call{enter ? Service::guard_acquire : Service::guard_release, pc, ret, sp, 0};
+        pending_boundary = true;
+        const auto ok = platform_call(call, matches, [&](const auto& args) {
+            return continuing_guards.call(engine.memory(), args.rdi, enter,
+                                          range.static_storage_begin, range.static_storage_end);
+        }, "invalid_continuing_guard_call", "invalid_continuing_guard_return", opcode[0] == 0xe9 ? *target : 0);
+        if (ok) ++continued_calls;
         return ok;
     };
     bool update_active = false;
@@ -1266,10 +1335,12 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 // Only completed, verified work earns a fresh CPU slice.
                 // Keep the cumulative accounting, guest clock and context.
-                if (!frame_dispatches || elapsed > UINT_MAX - frame_dispatches)
+                const auto next = frame_cpu_slice({frame_dispatches, frame_timeout},
+                                                  extended_cpu_after_submission, returned_dcbs + 1);
+                if (!frame_dispatches || elapsed > UINT_MAX - next.dispatches)
                     throw std::runtime_error("live_frame_dispatch_overflow");
-                max_ticks = elapsed + frame_dispatches;
-                deadline = completed + frame_timeout;
+                max_ticks = elapsed + next.dispatches;
+                deadline = completed + next.timeout;
                 ++frame_budget_renewals;
                 engine.set_rax(event.thread, 0);
                 last_state.rax = 0;
@@ -1280,6 +1351,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     after.fs != before.fs || after.rax)
                     throw std::runtime_error("invalid_live_submit_return");
                 ++returned_dcbs;
+                if (stop_after_dcb_return && stop_after_dcb_return(returned_dcbs)) {
+                    event.exit.detail = "live_frame_limit";
+                    return event;
+                }
                 continue;
             }
             if (startup.agc_suspend_point && event.exit.trap_pc == startup.agc_suspend_point->trap_pc) {
@@ -1408,6 +1483,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 ++platform_calls;
                 continue;
+            }
+            if (const auto handled = continuing_guard_call(binding); handled) {
+                if (*handled) continue;
+                return event;
             }
             if (const auto handled = continuing_device_call(binding); handled) {
                 if (*handled) continue;
@@ -3678,11 +3757,13 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             })) return event;
             break;
         case Service::scalar_math:
+        case Service::float_math:
         case Service::ldexp:
         case Service::powf:
         case Service::sinf:
         case Service::cosf:
         case Service::fmodf:
+        case Service::remainderf:
             if (!run_scalar(call.service, call.output, run).value()) return event;
             break;
         case Service::language:
