@@ -131,4 +131,6 @@ target_link_libraries(ps5_inventory_probe PRIVATE ps5_runtime)
 if(BUILD_TESTING)
     add_test(NAME runtime.inventory COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/inventory.py")
+    add_test(NAME runtime.inventory_compare COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/inventory_compare.py" "$<TARGET_FILE:ps5_inventory_probe>" "${FIXTURE_LLVM}")
 endif()
