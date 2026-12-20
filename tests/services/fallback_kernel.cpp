@@ -114,6 +114,26 @@ void aio_parameters() {
 
 int main() {
     aio_parameters();
+    {
+        services::FallbackKernel lane(sample, 123);
+        struct Mask : cpu::GuestMemory {
+            uint64_t value{};
+            cpu::CopyResult read(uint64_t, std::span<uint8_t>) override { throw std::logic_error("read"); }
+            cpu::CopyResult write(uint64_t a, std::span<const uint8_t> buf) override {
+                check(a == 42 && buf.size() == 8);
+                std::memcpy(&value, buf.data(), 8);
+                return cpu::CopyResult::ok;
+            }
+        } m;
+        auto get = [&] { return lane.dispatch("rcrVFJsQWRY", m, {.rdi = 123, .rsi = 42}); };
+        check(!get() && m.value == 0x1fff);
+        check(!lane.dispatch("bt3CTBKmGyI", m, {.rdi = 123, .rsi = 0x8028}));
+        check(lane.dispatch("g0VTBxfJyu0", m, {}) == 3);
+        check(lane.dispatch("bt3CTBKmGyI", m, {.rdi = 123, .rsi = 0x2000}) == 0x80020016);
+        check(lane.dispatch("bt3CTBKmGyI", m, {.rdi = 124, .rsi = 1}) == 0x80020003);
+        check(lane.dispatch("rcrVFJsQWRY", m, {.rdi = 123, .rsi = UINT64_MAX}) == 0x8002000e);
+        check(!get() && m.value == 0x28);
+    }
     thread_specific_data();
     {
         KeyMemory m;

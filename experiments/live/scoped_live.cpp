@@ -80,7 +80,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedPlayGo playgo(tree);
     services::Random random;
     services::Counter counter;
-    services::FallbackKernel kernel;
+    services::FallbackKernel kernel(nullptr, scoped_fs);
     services::FallbackFiles files(tree);
     services::ScopedStat file_stat(tree, files.metadata);
     services::ScopedApr apr(tree, files.metadata);

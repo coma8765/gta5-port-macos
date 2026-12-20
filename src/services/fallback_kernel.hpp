@@ -16,6 +16,7 @@ inline constexpr std::array<std::string_view, 4> scoped_posix_key_nids{
 inline constexpr std::array<std::string_view, 3> scoped_aio_nids{
     "nu4a0-arQis", "vYU8P9Td2Zo", "9WK-vhNXimw"
 };
+inline constexpr std::string_view scoped_set_affinity = "bt3CTBKmGyI", scoped_get_affinity = "rcrVFJsQWRY";
 inline constexpr std::string_view scoped_tid_nid = "EI-5-jlq2dE";
 inline constexpr std::array<std::string_view, 8> fallback_kernel_nids{
     "4J2sUJmuHZQ", counter_nid, counter_frequency_nid, "g0VTBxfJyu0",
@@ -23,10 +24,14 @@ inline constexpr std::array<std::string_view, 8> fallback_kernel_nids{
 };
 
 // AnyPS5 7251c7a8 core/libs/prx/libkernel/Time/Time.cpp:366-379,
-// System/src/Process.cpp:1061-1083. The serialized runtime has one guest
-// CPU, numbered zero. Never query the host processor, PID or wall clock.
+// System/src/Process.cpp:1061-1083. Map serialized execution lane zero
+// to the first allowed guest CPU. Never query the host processor, PID or wall clock.
 class FallbackKernel {
     using Sample = Counter::Time (*)();
+    // Pthread/include/Pthread.hpp DEFAULT_THREAD_AFFINITY and GuestCpuFromHost.
+    static constexpr uint64_t process_mask = 0x1fff;
+    uint64_t affinity = process_mask;
+    const uint64_t self;
     const Sample sample;
     const Counter::Time origin;
 
@@ -39,8 +44,8 @@ class FallbackKernel {
 
 public:
     // Construct once per session. An injected time source must be monotonic.
-    explicit FallbackKernel(Sample now = nullptr)
-        : sample(now ? now : +[]() -> Counter::Time { return Counter::Clock::now(); }),
+    explicit FallbackKernel(Sample now = nullptr, uint64_t thread_identity = 0)
+        : self(thread_identity), sample(now ? now : +[]() -> Counter::Time { return Counter::Clock::now(); }),
           origin(sample()) {}
 
     // AnyPS5 7251c7a8 libkernel/Pthread/Posix/Tsd.cpp shares kernel keys.
@@ -94,7 +99,22 @@ public:
                             uint64_t(origin.time_since_epoch().count());
             return ns / 1000;
         }
-        if (nid == "g0VTBxfJyu0") return 0;
+        if (nid == "g0VTBxfJyu0") return std::countr_zero(affinity);
+        // Pthread/src/Thread.cpp scePthread{Set,Get}affinity. Only the initial
+        // guest thread is registered. No host scheduling state is changed.
+        if (nid == scoped_set_affinity || nid == scoped_get_affinity) {
+            if (!r.rdi || !r.rsi) return 0x80020016;
+            if (r.rdi != self) return 0x80020003;
+            if (nid == scoped_set_affinity) {
+                const auto mask = r.rsi & process_mask;
+                if (!mask) return 0x80020016;
+                affinity = mask;
+                return 0;
+            }
+            const auto bytes = std::bit_cast<std::array<uint8_t, 8>>(affinity);
+            return r.rsi <= UINT64_MAX - 7 && memory.write(r.rsi, bytes) == cpu::CopyResult::ok
+                ? 0 : 0x8002000e;
+        }
         constexpr uint32_t invalid = 0x80020016, fault = 0x8002000e, exhausted = 0x80020023;
         if (nid == fallback_kernel_nids[4]) {
             for (uint32_t i = 0; i < keys.size(); ++i) {
