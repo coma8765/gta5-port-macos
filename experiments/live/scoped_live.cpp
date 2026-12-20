@@ -14,6 +14,7 @@ namespace ps5::runtime::live_profile {
 namespace {
 struct Progress {
     uint64_t calls{}, pc{}, trap{}, caller{}, fault{};
+    uint64_t map_prot{}, map_bytes{}, map_result{};
     uint64_t fill_bytes{}, batches{}, batch_result{};
     std::string nid;
     bool executed{};
@@ -24,6 +25,7 @@ struct Progress {
         std::cout << std::boolalpha << "{\"executed\":" << executed
                   << ",\"reason\":\"" << reason << "\",\"service_count\":" << calls
                   << ",\"batches\":" << batches << ",\"batch_result\":" << batch_result
+                  << ",\"map_prot\":" << map_prot << ",\"map_bytes\":" << map_bytes << ",\"map_result\":" << map_result
                   << ",\"fill_bytes\":" << fill_bytes
                   << ",\"guest_pc\":" << pc << ",\"trap_pc\":" << trap << ",\"return_pc\":" << caller
                   << ",\"fault_address\":" << fault << ",\"nid\":\""
@@ -52,9 +54,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedDirect direct;
     services::ScopedMap mappings;
     const auto map_direct = [&](const cpu::Registers& args) {
-        return mappings.map(engine, args,
+        const auto result = mappings.map(engine, args,
             [&](auto start, auto size) { return vm.contains(start, size); },
             [&](auto start, auto size) { return direct.contains(start, size); });
+        if (result && !progress.map_result) {
+            progress.map_prot = uint32_t(args.rdx);
+            progress.map_bytes = args.rsi;
+            progress.map_result = result;
+        }
+        return result;
     };
     services::ScopedPosix posix;
     services::Heap heap;
@@ -170,6 +178,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             progress.fill_bytes = 0;
         } else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_memory_nids, nid))
             value = services::scoped_memory(nid, heap, engine.memory(), regs);
+        else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_wide_nids, nid))
+            value = services::scoped_wide(nid, engine.memory(), regs);
         else if (b.required.module == "libc.prx" && nid == services::scoped_printf_nid)
             value = services::scoped_printf(engine.memory(), regs);
         else if (b.required.module == "libc.prx" && nid == "1D0H2KNjshE") {

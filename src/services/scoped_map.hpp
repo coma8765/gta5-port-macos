@@ -12,7 +12,7 @@ inline constexpr std::string_view scoped_map_nid = "L-Q3LEjIbgA";
 
 // One paused engine per session. Callers retain ownership of reservations
 // and physical allocations and must reject release while either overlaps.
-// No aliases, backing replacement, GPU registration, or executable pages.
+// No aliases, backing replacement, or executable pages.
 class ScopedMap {
     static constexpr uint64_t page = 0x4000, limit = 1ull << 47;
     static constexpr uint32_t invalid = 0x80020016, fault = 0x8002000e, exhausted = 0x8002000c;
@@ -63,8 +63,10 @@ public:
         const auto slot = r.rdi, length = r.rsi, physical = r.r8, alignment = r.r9 ? r.r9 : page;
         const auto prot = uint32_t(r.rdx), flags = uint32_t(r.rcx);
         constexpr uint32_t fixed = 0x10, no_coalesce = 0x400000;
+        // Only expose shared writable data for full CPU and GPU read/write.
+        const bool shared = (prot & ~0xc1u) == 0x32;
         if ((flags != fixed && flags != (fixed | no_coalesce)) ||
-            (prot != 1 && prot != 2 && prot != 3 && prot != 0xc2) ||
+            (prot != 1 && prot != 2 && prot != 3 && prot != 0xc2 && !shared) ||
             !length || length % page || physical % page || physical > INT64_MAX ||
             length > uint64_t(INT64_MAX) - physical || alignment < page || !std::has_single_bit(alignment))
             return invalid;
@@ -85,6 +87,7 @@ public:
         if (mappings.empty()) mappings.reserve(budget / page);
         // Propagate engine failures so the owner discards a failed session.
         engine.map(address, length, (prot & 2) ? 6 : 4);
+        if (shared) engine.protect_data(address, length, 6);
         mappings.push_back({address, physical, length});
         used += length;
         return 0;

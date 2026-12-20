@@ -34,7 +34,7 @@ int main() try {
     check(map(base, bad) == fault);
     bad.rdi = UINT64_MAX - 3;
     check(mapper.map(*engine, bad, owns, allocated) == fault);
-    for (auto prot : {0, 4, 7, 0x30, 0xc6, 0xff}) {
+    for (auto prot : {0, 4, 7, 0x30, 0x12, 0x36, 0x132, 0xc6, 0xff}) {
         bad = regs;
         bad.rdx = prot;
         check(map(base, bad) == invalid);
@@ -110,6 +110,14 @@ int main() try {
     check(!mapper.map(*engine, regs, all, all));
     check(mapper.fill(memory, slab + 1, 23, last + page + 1 - slab) == slab + 1);
     check(memory.read(last + page + 1, byte) == cpu::CopyResult::ok && byte[0] == 23);
+    for (auto prot : {0x32, 0x33, 0xf2, 0xf3}) {
+        const auto address = base + (192 + uint64_t(prot)) * page;
+        engine->write(slot, std::bit_cast<std::array<uint8_t, 8>>(address));
+        regs.rdx = prot;
+        regs.r8 = address - base;
+        check(!mapper.map(*engine, regs, all, all));
+        check(engine->gpu_readable(address, page) && engine->gpu_writable(address, page));
+    }
     return 0;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;

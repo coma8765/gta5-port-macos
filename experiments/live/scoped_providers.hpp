@@ -7,6 +7,7 @@
 #include "services/scoped_vm.hpp"
 #include "services/scoped_batch.hpp"
 #include "services/scoped_printf.hpp"
+#include "services/scoped_wide.hpp"
 #include "services/scoped_direct.hpp"
 #include "services/scoped_map.hpp"
 #include "services/scoped_posix.hpp"
@@ -75,6 +76,7 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             for (auto nid : services::scoped_memory_nids) install(nid);
             for (auto nid : services::scoped_cxx_nids) install(nid);
             install(services::scoped_printf_nid);
+            for (auto nid : services::scoped_wide_nids) install(nid);
             for (auto nid : services::ScopedProcess::operator_nids)
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
         }
