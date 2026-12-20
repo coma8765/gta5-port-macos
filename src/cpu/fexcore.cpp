@@ -10,6 +10,7 @@
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <chrono>
+#include <mach/mach_time.h>
 #include <algorithm>
 #include <atomic>
 #include <cfenv>
@@ -27,6 +28,17 @@ using namespace FEXCore;
 uint64_t now() {
     using namespace std::chrono;
     return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+}
+// Keep both samples around every FEX entry, including private trap exits.
+// Convert cumulative ticks only at reporting boundaries so the hot path
+// need not scale a monotonic timestamp twice for each short fragment.
+uint64_t ticks_to_ns(uint64_t ticks) {
+    static const auto scale = [] {
+        mach_timebase_info_data_t ratio{};
+        if (mach_timebase_info(&ratio) != KERN_SUCCESS || !ratio.denom) std::terminate();
+        return ratio;
+    }();
+    return static_cast<unsigned __int128>(ticks) * scale.numer / scale.denom;
 }
 struct ConfigLifetime {
     ConfigLifetime() {
@@ -502,9 +514,9 @@ struct FexExecutor::Impl {
     };
     std::array<Slot, 131072> slots{};
     uint64_t chained{}, jumps{}, loads{}, stores{}, refused{}, branches{}, links{}, services{}, fp_insns{},
-             fallback_ns{}, fallback_calls{}, fex_ns{}, block_exits{};
+             fallback_ns{}, fallback_calls{}, fex_ticks{}, block_exits{};
     uint64_t used{}, hits{}, native{}, calls{}, total{}, dispatches{}, fallback{}, elapsed{},
-             start{}, before{}, native_ns{}, cold_ns{}, budgets{}, callbacks{}, rejected{}, short_span{};
+             start{}, before{}, native_ns{}, cold_ticks{}, budgets{}, callbacks{}, rejected{}, short_span{};
     bool aot{}, prepared{};
     FexProfile profile;
     uint64_t compiled{}, precompiled_insns{};
@@ -790,6 +802,8 @@ struct FexExecutor::Impl {
         frame.Pointers.GuestSignal_SIGSEGV = frame.Pointers.ThreadStopHandlerSpillSRA;
     }
     ~Impl() {
+        const auto fex_ns = ticks_to_ns(fex_ticks);
+        const auto cold_ns = ticks_to_ns(cold_ticks);
         if (prepared) {
             try { persist(); } catch (...) { std::fprintf(stderr, "FEX_PROFILE save_failed\n"); }
             std::fprintf(stderr, "FEX_AOT instructions=%llu\n", precompiled_insns);
@@ -830,9 +844,9 @@ void FexExecutor::frame(uint64_t sequence) {
     x.report(std::to_string(sequence));
     std::fprintf(stderr, "FEX_FRAME %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
         sequence, x.total, x.native, x.calls, x.native_ns, x.fallback, x.elapsed - x.native_ns,
-        x.dispatches, x.budgets, x.callbacks, x.used, x.hits, x.cold_ns, x.rejected, x.short_span,
+        x.dispatches, x.budgets, x.callbacks, x.used, x.hits, ticks_to_ns(x.cold_ticks), x.rejected, x.short_span,
         clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), x.precompiled_insns,
-        x.fex_ns, x.fallback_ns, x.fallback_calls, x.elapsed, x.fp_insns, x.services, x.jumps,
+        ticks_to_ns(x.fex_ticks), x.fallback_ns, x.fallback_calls, x.elapsed, x.fp_insns, x.services, x.jumps,
         x.loads, x.stores, x.branches, x.links, x.refused, x.block_exits, x.chained, x.fused, x.side_exits);
 }
 bool FexExecutor::prepare(uint8_t& cancelled, std::chrono::steady_clock::time_point limit) {
@@ -1097,15 +1111,15 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
                         x.hooks.base = s.rip = reinterpret_cast<uint64_t>(b.prefix);
                         x.hooks.length = 4;
                         frame.SynchronousFaultData = {};
-                        auto t = now();
+                        const auto t = mach_absolute_time();
                         x.ctx->ExecuteThread(x.thread);
-                        auto ns = now() - t;
-                        x.fex_ns += ns;
+                        const auto ticks = mach_absolute_time() - t;
+                        x.fex_ticks += ticks;
                         s.gregs[first.scratch] = saved_reg;
                         if (frame.SynchronousFaultData.TrapNo != 3 || s.rip != x.hooks.base + x.hooks.length)
                             throw std::runtime_error("fex_prefix_exit");
                         if (b.prefix_entered) ++x.hits;
-                        else { b.prefix_entered = true; x.cold_ns += ns; }
+                        else { b.prefix_entered = true; x.cold_ticks += ticks; }
                         ++x.calls;
                         ++x.native;
                         ++x.loads;
@@ -1217,10 +1231,10 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             x.hooks.base = s.rip = reinterpret_cast<uint64_t>(pair ? pair->bytes : chain ? b.loop.data() : b.bytes);
             x.hooks.length = (chain ? 8 : 1) * b.emitted + (pair ? pair->tail->emitted : 0) + 1;
             frame.SynchronousFaultData = {};
-            auto t = now();
+            const auto t = mach_absolute_time();
             x.ctx->ExecuteThread(x.thread);
-            auto ns = now() - t;
-            x.fex_ns += ns;
+            const auto ticks = mach_absolute_time() - t;
+            x.fex_ticks += ticks;
             for (unsigned i = 0; i < nmem; ++i) s.gregs[scratch(i)] = saved[i];
             if (b.ret) return_pc = s.gregs[14];
             if (b.call || b.ret) s.gregs[14] = saved_r14;
@@ -1250,7 +1264,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
                     x.ir_late_miss += fault != &b.ir.front();
                     ++x.calls;
                     if (b.entered) ++x.hits;
-                    else { b.entered = true; x.cold_ns += ns; }
+                    else { b.entered = true; x.cold_ticks += ticks; }
                     for (unsigned i = 0; i < fault->accesses; ++i) {
                         const auto& op = b.accesses[i].op;
                         if (!op.lea) ++(op.store ? x.stores : x.loads);
@@ -1289,7 +1303,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             if (entered) ++x.hits;
             else {
                 entered = true;
-                x.cold_ns += ns;
+                x.cold_ticks += ticks;
             }
             if (!pair && b.precompiled) x.precompiled_insns += b.count * runs - jump;
             if (pair && head_exit) ++x.side_exits;
