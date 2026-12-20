@@ -83,7 +83,7 @@ int main() try {
     excluded([](auto& d) { d.startup = NativeStartup::offline_lazy; });
     offer_missing_calls(options);
     offer_missing_calls(options);
-    check(dep.exports.size() == services::fallback_libc_nids.size() + services::fallback_math_nids.size() &&
+    check(dep.exports.size() == services::fallback_libc_nids.size() + services::fallback_math_nids.size() + 1 &&
           dep.exports[0].address == 0x1234 && dep.exports[1].address == 0x5678 &&
           dep.exports[1].kind == SymbolKind::data, "primary binding replaced");
     for (auto nid : services::fallback_math_nids)
@@ -122,6 +122,22 @@ int main() try {
         }
     }
     check(primary_count == 8, "primary math coverage");
+    services::Random random, independent;
+    services::FallbackKernel kernel;
+    const auto libc_dep = std::ranges::find(actual.native_dependencies, "libc.prx", &NativeDependency::dependency);
+    check(libc_dep != actual.native_dependencies.end(), "missing libc dependency");
+    const auto seed_export = std::ranges::find(libc_dep->exports, services::srand_nid, &NativeExport::nid);
+    check(seed_export != libc_dep->exports.end(), "missing srand offer");
+    Binding seed;
+    seed.symbol = "VPbJwTCgME0#A#B";
+    seed.type = 7;
+    seed.required = {"libc.prx", 0x209, "257/1", SymbolKind::function, seed.symbol};
+    seed.selected = Provider{seed.required, ProviderSource::runtime, seed_export->address};
+    seed.decision = BindingDecision::bound;
+    seed.value = seed_export->address;
+    check(fallback_dispatch(kernel, engine->memory(), seed.value, seed,
+                            {.rax = 42, .rdi = 0x100000000ull}, nullptr, nullptr, 0, &random) == 42 &&
+          random.next() == 0 && independent.next() == 0x1851f42d, "srand width and session isolation");
     const auto rtc = [&](int i, uint64_t out, uint64_t in = 0) {
         return services::fallback_rtc(services::fallback_rtc_nids[i], engine->memory(),
                                       {.rdi = out, .rsi = in}, std::chrono::system_clock::time_point{});

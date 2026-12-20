@@ -73,6 +73,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         return result;
     };
     services::ScopedPosix posix;
+    services::Random random;
     services::Counter counter;
     services::FallbackKernel kernel;
     services::FallbackFiles files(tree);
@@ -173,7 +174,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("scoped_submission_pending_execution");
         }
         if (pc >= fallback_base && pc < fallback_end) {
-            value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread);
+            value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread, &random);
             ++progress.fallback_calls;
         } else if (b.required.module == "libkernel.prx" && nid == services::reserve_virtual_range_nid)
             value = vm.reserve(engine.memory(), regs.rdi, regs.rsi, uint32_t(regs.rdx), regs.rcx);
@@ -205,6 +206,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             value = services::scoped_memory(nid, heap, engine.memory(), regs);
         else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_wide_nids, nid))
             value = services::scoped_wide(nid, engine.memory(), regs);
+        else if (b.required.module == "libc.prx" && nid == services::rand_nid)
+            value = random.next();
         else if (b.required.module == "libc.prx" && nid == services::strcmp_nid)
             value = services::guest_strcmp(engine.memory(), regs.rdi, regs.rsi);
         else if (b.required.module == "libc.prx" && nid == services::memcmp_nid)
