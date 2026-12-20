@@ -374,25 +374,26 @@ class Unicorn final : public Engine, private CheckedInstructionState {
             switch (opcode) {
             case 0x58: case 0x59: case 0x5e:
                 return !vex3 && size == 4 && (op[1] & 7) == 2 && op[3] >= 0xc0;
-            case 0x10: case 0x11: case 0x13: case 0x28: case 0x29:
-            case 0x57: case 0x62: case 0x63: case 0x6b: case 0x6e: case 0x6f: case 0x70:
+            case 0x10: case 0x11: case 0x13: case 0x16: case 0x28: case 0x29:
+            case 0x50: case 0x57: case 0x62: case 0x63: case 0x64: case 0x66: case 0x67: case 0x6b: case 0x6c: case 0x6e: case 0x6f: case 0x70:
             case 0x71: case 0x76: case 0x77:
-            case 0x7e: case 0x7f: case 0xd6: case 0xdb: case 0xdf:
-            case 0xef: case 0xfa: case 0xfc: case 0xfe:
+            case 0x7e: case 0x7f: case 0xc6: case 0xd6: case 0xd7: case 0xdb: case 0xdf:
+            case 0xeb: case 0xef: case 0xfa: case 0xfc: case 0xfe:
                 return true;
             default:
                 return false;
             }
         case 2:
             switch (opcode) {
-            case 0x18: case 0x21: case 0x31: case 0x3b: case 0x3f: case 0x45: case 0x47: case 0x58:
+            case 0x00: case 0x18: case 0x19: case 0x1a: case 0x20: case 0x21: case 0x31: case 0x33: case 0x35: case 0x3b: case 0x3f: case 0x45: case 0x47: case 0x58: case 0x59:
             case 0xa9: case 0xab: case 0xad: case 0xaf:
                 return true;
             default:
                 return false;
             }
         case 3:
-            return opcode == 0x00 || opcode == 0x16 || opcode == 0x22 || opcode == 0x4a;
+            return opcode == 0x00 || opcode == 0x01 || opcode == 0x04 || opcode == 0x05 ||
+                   opcode == 0x18 || opcode == 0x21 || opcode == 0x0c || opcode == 0x16 || opcode == 0x22 || opcode == 0x39 || opcode == 0x4a;
         default:
             return false;
         }
@@ -408,7 +409,7 @@ class Unicorn final : public Engine, private CheckedInstructionState {
     }
 
     static bool native_guard_eligible(const uint8_t* op, size_t size) {
-        if (size < 3 || size > 10) return true;
+        if (size < 3 || size > checked_vex_max_size) return true;
         // Wide moves, including stack SIB operands, need checked 32-byte
         // transfers even when Unicorn reports a complete SSE translation.
         if (op[0] == 0xc5 && size >= 4) {
@@ -550,7 +551,7 @@ class Unicorn final : public Engine, private CheckedInstructionState {
             }
             return;
         }
-        if (size < 3 || size > 10) return;
+        if (size < 3 || size > checked_vex_max_size) return;
         const auto* op = self.checked.cached_text(pc);
         // Cache only a static rejection. Stops, cancellation and accounting
         // have already run and a failed dynamic fast path is never cached.

@@ -1,4 +1,6 @@
 #include "scoped_live.hpp"
+#include "scoped_submit.hpp"
+#include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
 #include "services/scoped_batch.hpp"
 #include "scoped_callback.hpp"
@@ -13,9 +15,13 @@
 namespace ps5::runtime::live_profile {
 namespace {
 struct Progress {
-    uint64_t calls{}, pc{}, trap{}, caller{}, fault{};
+    uint64_t fallback_calls{}, calls{}, pc{}, trap{}, caller{}, fault{};
     uint64_t map_prot{}, map_bytes{}, map_result{};
     uint64_t fill_bytes{}, batches{}, batch_result{};
+    const char* capture_path{};
+    const char* submission = "not_reached";
+    bool saved{};
+    uint64_t command_words{};
     std::string nid;
     bool executed{};
     void print(std::string_view reason) const {
@@ -24,13 +30,15 @@ struct Progress {
             reason = "scoped_execution_error";
         std::cout << std::boolalpha << "{\"executed\":" << executed
                   << ",\"reason\":\"" << reason << "\",\"service_count\":" << calls
+                  << ",\"fallback_calls\":" << fallback_calls
                   << ",\"batches\":" << batches << ",\"batch_result\":" << batch_result
                   << ",\"map_prot\":" << map_prot << ",\"map_bytes\":" << map_bytes << ",\"map_result\":" << map_result
                   << ",\"fill_bytes\":" << fill_bytes
                   << ",\"guest_pc\":" << pc << ",\"trap_pc\":" << trap << ",\"return_pc\":" << caller
                   << ",\"fault_address\":" << fault << ",\"nid\":\""
                   << (nid.find_first_not_of(safe) == nid.npos ? nid : "") << "\""
-                  << ",\"graphics_submission\":\"not_reached\",\"frames\":0}\n";
+                  << ",\"graphics_submission\":\"" << submission << "\",\"command_words\":" << command_words
+                  << ",\"capture_file\":\"" << (saved ? "saved" : "none") << "\",\"frames\":0}\n";
     }
 };
 
@@ -47,7 +55,7 @@ uint64_t replacement(const services::ScopedProcess& p, std::string_view nid) {
 
 void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartup& startup,
              const services::NativeObjects& objects, services::ScopedCxx& cxx,
-             const services::ScopedProcess& process, Progress& progress,
+             const services::ScopedProcess& process, const content::Tree& tree, Progress& progress,
              const std::atomic_bool& interrupted) {
     using scoped_detail::check;
     services::ScopedVm vm;
@@ -65,6 +73,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         return result;
     };
     services::ScopedPosix posix;
+    services::Random random;
+    services::Counter counter;
+    services::FallbackKernel kernel;
+    services::FallbackFiles files(tree);
     services::Heap heap;
     engine.map(heap.base, heap.capacity, 6);
     engine.map(heap.secondary_base, heap.secondary_capacity, 6);
@@ -150,7 +162,21 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             continue;
         }
         uint64_t value;
-        if (b.required.module == "libkernel.prx" && nid == services::reserve_virtual_range_nid)
+        if (b.required.module == "libSceAgcDriver.prx" && nid == submit_dcb_nid) {
+            progress.submission = "rejected";
+            const auto capture = scoped_submit(engine, mappings, b, pc, progress.caller, regs);
+            progress.submission = "captured";
+            progress.command_words = capture.commands.words.size();
+            if (progress.capture_path) {
+                gpu::save_capture(progress.capture_path, gpu::encode_submission(capture));
+                progress.saved = true;
+            }
+            throw std::runtime_error("scoped_submission_pending_execution");
+        }
+        if (pc >= fallback_base && pc < fallback_end) {
+            value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread, &random);
+            ++progress.fallback_calls;
+        } else if (b.required.module == "libkernel.prx" && nid == services::reserve_virtual_range_nid)
             value = vm.reserve(engine.memory(), regs.rdi, regs.rsi, uint32_t(regs.rdx), regs.rcx);
         else if (b.required.module == "libkernel.prx" && nid == services::munmap_nid)
             value = mappings.overlaps_virtual(regs.rdi, regs.rsi) ? 0x80020010u : vm.munmap(regs.rdi, regs.rsi);
@@ -180,14 +206,26 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             value = services::scoped_memory(nid, heap, engine.memory(), regs);
         else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_wide_nids, nid))
             value = services::scoped_wide(nid, engine.memory(), regs);
+        else if (b.required.module == "libc.prx" && nid == services::rand_nid)
+            value = random.next();
+        else if (b.required.module == "libc.prx" && nid == services::strcmp_nid)
+            value = services::guest_strcmp(engine.memory(), regs.rdi, regs.rsi);
+        else if (b.required.module == "libc.prx" && nid == services::memcmp_nid)
+            value = services::scoped_memcmp(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
+        else if (b.required.module == "libkernel.prx" && nid == services::counter_frequency_nid)
+            value = counter.frequency();
+        else if (b.required.module == "libkernel.prx" && nid == services::counter_nid)
+            value = counter.read();
         else if (b.required.module == "libc.prx" && nid == services::scoped_printf_nid)
             value = services::scoped_printf(engine.memory(), regs);
         else if (b.required.module == "libc.prx" && nid == "1D0H2KNjshE") {
             const auto [base, exponent] = engine.scalar_args(thread);
             engine.set_scalar_result(thread, services::guest_powf(base, exponent));
             value = regs.rax;
-        } else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
-            value = dispatch_scoped(engine, libc, b, pc, regs);
+        } else if (b.required.module == "libc.prx" && primary_scalar(engine, thread, pc, nid, regs))
+            value = regs.rax;
+        else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
+            value = dispatch_scoped(engine, libc, b, pc, regs, &files);
         else throw std::runtime_error("unsupported_scoped_service");
         check(engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok &&
               std::bit_cast<uint64_t>(bytes) == progress.caller, "changed_scoped_return");
@@ -198,8 +236,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
 }
 }
 
-int run_scoped_live(const char* source, const std::atomic_bool& interrupted) {
+int run_scoped_live(const char* source, const std::atomic_bool& interrupted, const char* capture_path) {
     Progress progress;
+    progress.capture_path = capture_path;
     std::unique_ptr<cpu::Engine> engine;
     try {
         auto tree = content::open_tree(source);
@@ -225,7 +264,10 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted) {
         }
         auto cxx = process.parameters ? services::ScopedCxx(plan, process.parameters, callbacks + 1)
                                       : services::ScopedCxx(plan, *libc, callbacks + 1);
-        execute(*engine, plan, startup, objects, cxx, process, progress, interrupted);
+        execute(*engine, plan, startup, objects, cxx, process, *tree, progress, interrupted);
+    } catch (const gpu::Error& error) {
+        progress.executed = engine && engine->began_execution();
+        progress.print(error.reason);
     } catch (const std::exception& error) {
         progress.executed = engine && engine->began_execution();
         progress.print(error.what());

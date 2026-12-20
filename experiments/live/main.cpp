@@ -381,7 +381,8 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
 int main(int argc, char** argv) {
     using namespace std::literals;
     using ps5::runtime::LiveMode;
-    if (argc == 3 && std::string_view(argv[2]) == "--execute-scoped") {
+    if ((argc == 3 || (argc == 5 && std::string_view(argv[3]) == "--capture-submission")) &&
+        std::string_view(argv[2]) == "--execute-scoped") {
         std::signal(SIGINT, interrupt);
         if (!qualify(false) || interrupted) {
             ps5::runtime::LiveReport blocked;
@@ -389,7 +390,7 @@ int main(int argc, char** argv) {
             print(blocked);
             return 1;
         }
-        return ps5::runtime::live_profile::run_scoped_live(argv[1], interrupted);
+        return ps5::runtime::live_profile::run_scoped_live(argv[1], interrupted, argc == 5 ? argv[4] : nullptr);
     }
     ps5::runtime::live_profile::GpuLaunch launch;
     ps5::runtime::live_profile::RealtimeOptions realtime_config;
@@ -436,7 +437,7 @@ int main(int argc, char** argv) {
     using ps5::runtime::live_profile::options;
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
     if (option == std::end(options) || (extended_after && !step_input)) {
-        std::cerr << "usage: ps5_live IMAGE --execute-scoped\n       ps5_live IMAGE MODE [--experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
+        std::cerr << "usage: ps5_live IMAGE --execute-scoped [--capture-submission NEW_FILE]\n       ps5_live IMAGE MODE [--experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
         std::cerr << "  --execute-launch [--experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--shader-library DIR | --experimental-realtime DIR] [--shader-requests NEW_DIR] [--realtime-frames N] [--realtime-samples NEW_DIR] [--experimental-frame-lag=0|1] [--sync-gpu] [--no-worker-optimizations] [--headless-audio] [--pad-stdin]\n";
         std::cerr << "    --headless-audio --realtime-gameplay NEW_DIR [--compact-readbacks] [--benchmark-advance | --benchmark-record] [--long-frame-after SEQUENCE]\n";
         std::cerr << "  --execute-launch [--experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] --legacy-gpu-support [original launch options]\n";

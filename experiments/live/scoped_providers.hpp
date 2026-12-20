@@ -1,6 +1,6 @@
 #pragma once
 
-#include "profile.hpp"
+#include "scoped_fallback.hpp"
 #include "offline_dependencies.hpp"
 #include "services/scoped_cxx.hpp"
 #include "services/scoped_memory.hpp"
@@ -94,7 +94,34 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             if (dep.dependency == call.dependency)
                 dep.exports.push_back({std::string(call.nid), SymbolKind::function, call.pc});
     }
+    offer_missing_calls(options);
     return options;
+}
+
+// The startup catalog and live slot checks have already qualified the
+// importer. Keep primary XMM services on their original trap addresses.
+inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, std::string_view nid,
+                           const cpu::Registers& regs) {
+    using namespace services;
+    auto adapter = std::ranges::find(adapters, pc, &Adapter::trap);
+    if (adapter == adapters.end() || adapter->module != "libc" || adapter->nid != nid) return false;
+    auto op = std::ranges::find(float_math_imports, nid, &FloatMathImport::nid);
+    if (op == float_math_imports.end() && nid != sinf_nid && nid != cosf_nid &&
+        nid != fmodf_nid && nid != remainderf_nid) return false;
+    const auto [x, y] = engine.scalar_args(thread);
+    if (nid == sincosf_nid) {
+        guest_sincosf(engine.memory(), x, regs.rdi, regs.rsi);
+        return true;
+    }
+    float result;
+    if (nid == sinf_nid) result = guest_sinf(x);
+    else if (nid == cosf_nid) result = guest_cosf(x);
+    else if (nid == fmodf_nid) result = guest_fmodf(x, y);
+    else if (nid == remainderf_nid) result = guest_remainderf(x, y);
+    else if (nid == frexpf_nid) result = guest_frexpf(engine.memory(), x, regs.rdi);
+    else result = guest_float_math(op->operation, x, y, regs.rdi);
+    engine.set_scalar_result(thread, result);
+    return true;
 }
 
 // An absolute relocation may select an interior vtable address. The guest
@@ -112,7 +139,8 @@ inline bool scoped_value(const loader::Binding& b, const services::NativeObjects
 }
 
 inline uint64_t dispatch_scoped(cpu::Engine& engine, services::NativeLibc& libc,
-                                const loader::Binding& b, uint64_t pc, const cpu::Registers& regs) {
+                                const loader::Binding& b, uint64_t pc, const cpu::Registers& regs,
+                                services::FallbackFiles* files = nullptr) {
     using namespace loader;
     constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
     if (b.decision != BindingDecision::bound || b.deferred || !b.selected ||
@@ -133,7 +161,14 @@ inline uint64_t dispatch_scoped(cpu::Engine& engine, services::NativeLibc& libc,
             b.required.module != id.module || b.required.identifier != id.identifier ||
             b.required.abi != id.abi || b.required.version != id.version || b.required.kind != id.kind)
             break;
-        if (call.dependency == "libc.prx") return libc.dispatch(call.nid, engine.memory(), regs);
+        if (call.dependency == "libc.prx") {
+            // Primary fread/ftell/fclose select the stream owner before I/O.
+            // Preopened streams retain their original NativeLibc implementation.
+            if (files && std::ranges::count(services::native_libc_nids, call.nid) &&
+                files->owns_stream(call.nid == services::fread_nid ? regs.rcx : regs.rdi))
+                return files->dispatch(call.nid, engine.memory(), regs);
+            return libc.dispatch(call.nid, engine.memory(), regs);
+        }
         for (size_t i = 0; i < services::native_web_nids.size(); ++i)
             if (call.nid == services::native_web_nids[i])
                 return services::native_web(engine, static_cast<services::NativeWeb>(i), regs);

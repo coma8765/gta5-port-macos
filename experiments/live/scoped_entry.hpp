@@ -166,6 +166,10 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     reserve(services::ScopedVm::base, services::ScopedVm::end);
     reserve(scoped_fs - tls_pages, scoped_fs + page);
     reserve(guard, guard + page);
+    const bool needs_locale = std::ranges::any_of(plan.bindings, [](const auto& binding) {
+        return binding.value >= fallback_end - 2 * locale_nids.size() && binding.value < fallback_end;
+    });
+    if (needs_locale) reserve(locale_base, locale_base + page);
     reserve(object_base, object_base + services::NativeObjects::extent);
     reserve(traps, traps + 4 * page);
     reserve(services::Heap::base, services::Heap::base + services::Heap::capacity);
@@ -210,6 +214,7 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     }
 
     objects.map(engine);
+    if (needs_locale) map_locale_tables(engine);
     std::array<uint8_t, 8> canary;
     arc4random_buf(canary.data(), canary.size());
     engine.map(guard, page, 4);

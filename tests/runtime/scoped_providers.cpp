@@ -59,9 +59,110 @@ loader::Plan make_plan() {
 }
 
 int main() try {
+    // Only an absent function on a qualified pair can receive a fallback.
+    using namespace loader;
+    LinkOptions options;
+    options.native_dependencies.push_back({"libc.prx", "libc", "libc", 0x101, 1, 0x209,
+        NativeStartup::stateless, {{"DfivPArhucg", SymbolKind::function, 0x1234},
+                                   {"Ovb2dSJOAuE", SymbolKind::data, 0x5678}}});
+    auto& dep = options.native_dependencies.front();
+    offer_missing_calls(options);
+    check(dep.exports.size() == 2, "default catalog changed");
+    options.scoped_native = true;
+    auto excluded = [&](auto mutate) {
+        auto copy = options;
+        mutate(copy.native_dependencies.front());
+        offer_missing_calls(copy);
+        check(copy.native_dependencies.front().exports.size() == 2, "unqualified fallback");
+    };
+    excluded([](auto& d) { d.library = "libScePosix"; });
+    excluded([](auto& d) { d.module = "other"; });
+    excluded([](auto& d) { ++d.abi; });
+    excluded([](auto& d) { ++d.module_bits; });
+    excluded([](auto& d) { ++d.library_bits; });
+    excluded([](auto& d) { d.startup = NativeStartup::offline_lazy; });
+    offer_missing_calls(options);
+    offer_missing_calls(options);
+    check(dep.exports.size() == services::fallback_libc_nids.size() + services::fallback_math_nids.size() + services::fallback_stdio_nids.size() + locale_nids.size() + 1 &&
+          dep.exports[0].address == 0x1234 && dep.exports[1].address == 0x5678 &&
+          dep.exports[1].kind == SymbolKind::data, "primary binding replaced");
+    for (auto nid : services::fallback_math_nids)
+        check(std::isfinite(services::fallback_math(nid, 1.f)), "scalar offer");
+    check(services::fallback_math("RQXLbdT2lc4", 1.f) == 0.f &&
+          services::fallback_math("Q+xU11-h0xQ", 9.f) == 3.f, "scalar result");
+    stops("unsupported_float_math_arguments", [] { services::fallback_math("RQXLbdT2lc4", 0.f); });
+    const auto actual = scoped_profile(nullptr);
+    for (const auto& d : actual.native_dependencies)
+        for (const auto& e : d.exports)
+            if (e.nid == services::strcmp_nid || e.nid == services::memcmp_nid ||
+                e.nid == services::counter_nid || e.nid == services::counter_frequency_nid)
+                check(e.address < fallback_base || e.address >= fallback_end, "fallback shadowed primary");
     auto engine = cpu::unicorn();
     engine->map(text, 4096, 5);
     engine->map(slots, 4096, 6);
+    const auto math_thread = engine->create({.rip = text});
+    unsigned primary_count = 0;
+    for (const auto& d : actual.native_dependencies) {
+        if (d.dependency != "libc.prx") continue;
+        for (const auto& e : d.exports) {
+            using namespace services;
+            constexpr std::array<std::string_view, 8> ids{
+                sinf_nid, cosf_nid, fmodf_nid, log2f_nid, exp2f_nid, atan2f_nid, asinf_nid, atanf_nid};
+            if (!std::ranges::count(ids, e.nid)) continue;
+            check(e.address < fallback_base || e.address >= fallback_end, "primary math shadowed");
+            engine->set_scalar_result(math_thread, 1.f);
+            check(!primary_scalar(*engine, math_thread, e.address + 1, e.nid, {}), "wrong primary trap");
+            if (e.nid == fmodf_nid) {
+                stops("unsupported_fmodf_arguments", [&] { primary_scalar(*engine, math_thread, e.address, e.nid, {}); });
+            } else {
+                check(primary_scalar(*engine, math_thread, e.address, e.nid, {}), "primary math missing");
+                if (e.nid == log2f_nid) check(engine->scalar_args(math_thread)[0] == 0.f, "primary log2");
+            }
+            ++primary_count;
+        }
+    }
+    check(primary_count == 8, "primary math coverage");
+    services::Random random, independent;
+    services::FallbackKernel kernel;
+    const auto libc_dep = std::ranges::find(actual.native_dependencies, "libc.prx", &NativeDependency::dependency);
+    check(libc_dep != actual.native_dependencies.end(), "missing libc dependency");
+    const auto seed_export = std::ranges::find(libc_dep->exports, services::srand_nid, &NativeExport::nid);
+    check(seed_export != libc_dep->exports.end(), "missing srand offer");
+    Binding seed;
+    seed.symbol = "VPbJwTCgME0#A#B";
+    seed.type = 7;
+    seed.required = {"libc.prx", 0x209, "257/1", SymbolKind::function, seed.symbol};
+    seed.selected = Provider{seed.required, ProviderSource::runtime, seed_export->address};
+    seed.decision = BindingDecision::bound;
+    seed.value = seed_export->address;
+    check(fallback_dispatch(kernel, engine->memory(), seed.value, seed,
+                            {.rax = 42, .rdi = 0x100000000ull}, nullptr, nullptr, 0, &random) == 42 &&
+          random.next() == 0 && independent.next() == 0x1851f42d, "srand width and session isolation");
+    map_locale_tables(*engine);
+    for (size_t i = 0; i < locale_nids.size(); ++i) {
+        auto b = seed;
+        b.symbol = std::string(locale_nids[i]) + "#A#B";
+        b.required.identifier = b.selected->identity.identifier = b.symbol;
+        b.value = b.selected->address = fallback_end - 2 * (locale_nids.size() - i);
+        const auto addr = fallback_dispatch(kernel, engine->memory(), b.value, b, {});
+        auto entry = [&](int c) { return load<uint16_t>(*engine, addr + 2 * c); };
+        check(entry(-1) == (i ? 65535 : 0) && entry(255) == (i ? 255 : 0), "locale limits");
+        check(i == 0 ? entry(9) == 0x4c0 && entry('A') == 3 && entry('0') == 33 && entry('!') == 8
+                     : entry('A') == (i == 1 ? 'a' : 'A') && entry('z') == (i == 2 ? 'Z' : 'z'),
+              "locale data");
+        check(engine->memory().write(addr, std::array<uint8_t, 1>{0}) != cpu::CopyResult::ok, "locale mutable");
+    }
+    const auto rtc = [&](int i, uint64_t out, uint64_t in = 0) {
+        return services::fallback_rtc(services::fallback_rtc_nids[i], engine->memory(),
+                                      {.rdi = out, .rsi = in}, std::chrono::system_clock::time_point{});
+    };
+    check(!rtc(1, output) && load<uint64_t>(*engine, output) == 62135596800000000ull, "RTC epoch");
+    check(!rtc(2, output, output) &&
+          load<std::array<uint16_t, 8>>(*engine, output) == std::array<uint16_t, 8>{1970,1,1},
+          "RTC tick conversion");
+    check(!rtc(0, output) && rtc(0, 0) == 0x80b50002 && rtc(2, output, 0) == 0x80b50002 &&
+          rtc(1, slots + 4090) == 0x80b50002, "RTC local time and range checks");
+    engine->write(output, std::array<uint8_t, 16>{});
     const auto plan = make_plan();
     runtime::PreparedStartup startup;
     runtime::relocate(*engine, plan, startup);
@@ -72,6 +173,18 @@ int main() try {
         if (b.type == 6) check(startup.function_slots.at(b.target) == pc, "wrong GLOB_DAT slot");
     }
 
+    struct Tree final : content::Tree {
+        std::vector<content::Entry> list(std::string_view) const override { return {}; }
+        std::optional<content::Entry> stat(std::string_view path) const override {
+            check(path == "x", "stream path");
+            return content::Entry{"x", 2};
+        }
+        content::Bytes read(std::string_view path, uint64_t at, size_t n) const override {
+            check(path == "x" && !at && n == 2, "stream read range");
+            return {7, 8};
+        }
+    } tree;
+    services::FallbackFiles files(tree);
     services::NativeLibc libc;
     libc.preopen(token, {1, 2, 3, 4});
     auto binding = [&](std::string_view nid) -> const loader::Binding& {
@@ -81,7 +194,7 @@ int main() try {
     };
     auto call = [&](std::string_view nid, cpu::Registers regs) {
         const auto& b = binding(nid);
-        return dispatch_scoped(*engine, libc, b, b.value, regs);
+        return dispatch_scoped(*engine, libc, b, b.value, regs, &files);
     };
     const cpu::Registers read{.rdi = output, .rsi = 2, .rdx = 2, .rcx = token};
     auto tell = [&] { return call("Qazy8LmXTvw", {.rdi = token}); };
@@ -139,6 +252,11 @@ int main() try {
     check(call("449uAhTZ1oc", {.rdi = model}) == 0, "unexpected representative");
     engine->write(model + 0xc8, std::array<uint8_t, 1>{1});
     check(call("449uAhTZ1oc", {.rdi = model}) == 1, "missing representative");
+    engine->write(output, std::array<uint8_t, 11>{'/', 'a','p','p','0','/','x',0,'r','b',0});
+    const auto opened = files.dispatch("xeYO4u7uyJ0", engine->memory(), {.rdi = output, .rsi = output + 8});
+    check(opened && call(services::fread_nid, {.rdi = output, .rsi = 1, .rdx = 2, .rcx = opened}) == 2 &&
+          load<uint16_t>(*engine, output) == 0x0807 && call(services::ftell_nid, {.rdi = opened}) == 2 &&
+          call(services::fclose_nid, {.rdi = opened}) == 0 && !files.owns_stream(opened), "primary stream routing");
     check(!engine->began_execution(), "unexpected guest execution");
     return 0;
 } catch (const std::runtime_error& error) {

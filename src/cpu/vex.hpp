@@ -19,7 +19,7 @@ inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t,
     // to agree with SSE. Keep the original VDIVSS delegation unchanged.
     if (op[2] == 0x5e && dst == lhs) return true;
 
-    // Only masked, nearest-even arithmetic on normal inputs or zeros
+    // Only masked, nearest-even arithmetic with gradual underflow
     // is qualified. Preserve source lanes 1..3 and clear YMMH.
     uint32_t mxcsr{};
     alignas(uint64_t) std::array<float, 8> result{};
@@ -27,20 +27,30 @@ inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t,
     const int inputs[]{UC_X86_REG_MXCSR, UC_X86_REG_XMM0 + lhs, UC_X86_REG_XMM0 + rhs};
     void* sources[]{&mxcsr, result.data(), second.data()};
     if (uc_reg_read_batch(uc, inputs, sources, lhs == rhs ? 2 : 3) != UC_ERR_OK ||
-        (mxcsr & ~63u) != 0x1f80 || std::fegetround() != FE_TONEAREST ||
-        (!std::isnormal(result[0]) && result[0] != 0)) return false;
+        (mxcsr & ~63u) != 0x1f80 || std::fegetround() != FE_TONEAREST) return false;
     const auto original = mxcsr;
     const float a = result[0], b = lhs == rhs ? a : second[0];
     if (op[2] == 0x58) {
-        if (!std::isnormal(b) && b != 0) return false;
-        result[0] = a + b;
-        if (!std::isnormal(result[0]) && result[0] != 0) return false;
-        // Subtract the larger operand from the rounded result. Even a
-        // small addend lost in a binary64 sum must set precision.
-        const bool first = std::abs(a) >= std::abs(b);
-        if (double(result[0]) - (first ? a : b) != (first ? b : a)) mxcsr |= 0x20;
+        const auto left = std::bit_cast<uint32_t>(a), right = std::bit_cast<uint32_t>(b);
+        auto ordinary = [](uint32_t x) {
+            x &= 0x7fffffffu;
+            return !x || (x >= 0x00800000u && x < 0x7f800000u);
+        };
+        if (!ordinary(left) || !ordinary(right)) {
+            // 1*a + b is exactly one rounded addition. Preserve the first
+            // NaN payload without asking the host to quiet signaling NaNs.
+            uint32_t sum = 0x3f800000;
+            if (!fma213_nonfinite(sum, left, right, mxcsr, 0u, 0u) &&
+                !fused_scalar(sum, left, right, mxcsr)) return false;
+            result[0] = std::bit_cast<float>(sum);
+        } else {
+            result[0] = a + b;
+            const bool first = std::abs(a) >= std::abs(b);
+            if (std::isinf(result[0])) mxcsr |= 0x28; // overflow and precision
+            else if (double(result[0]) - (first ? a : b) != (first ? b : a)) mxcsr |= 0x20;
+        }
     } else {
-        if (!std::isnormal(b)) return false;
+        if ((!std::isnormal(a) && a != 0) || !std::isnormal(b)) return false;
         result[0] = a / b;
         if (a != 0 && !std::isnormal(result[0])) return false;
         if (double(result[0]) * b != a) mxcsr |= 0x20;

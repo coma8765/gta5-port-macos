@@ -605,6 +605,10 @@ void scalar_add() {
         check(out == Words{expected, 11, 12, 13}, "VADDSS source lanes or YMM upper clearing");
         check(std::bit_cast<Words>(read(*cpu, data + 64))[0] == status, "VADDSS sticky flags");
     };
+    trial(0x7f800000, 0xff800000, 0xffc00000, 0x1f81);
+    trial(0xff812345, 0x7fc54321, 0xffc12345, 0x1f81);
+    trial(1, 2, 3, 0x1f83);
+    trial(0x7f7fffff, 0x7f7fffff, 0x7f800000, 0x1fa9);
     trial(0x40400000, 0x3f800000, 0x40800000, 0x1f81); // 3 + 1 = 4
     trial(0x40400000, 0x3f800000, 0x40800000, 0x1f81, true); // dirty YMM0, dst == lhs
     trial(0x3f800000, 0x0d800000, 0x3f800000, 0x1fa1); // 1 + 2^-100 rounds to 1
@@ -637,6 +641,10 @@ void scalar_multiply_rhs_alias() {
         check(read(*cpu, data) == std::bit_cast<Ymm>(lhs), "VMULSS changed lhs");
         check(std::bit_cast<Words>(read(*cpu, data + 64))[0] == (0x1f80 | flags), "VMULSS MXCSR");
     };
+    trial(0x7f800000, 0xc0000000, 0xff800000, 0); // infinity * -2
+    trial(0, 0xff800000, 0xffc00000, 1); // invalid operation
+    trial(0xffc12345, 0x7f800001, 0xffc12345, 1); // qNaN precedence, sNaN invalid
+    trial(0x3f800000, 0x7f812345, 0x7fc12345, 1); // quiet signaling payload
     trial(0x40400000, 0x40000000, 0x40c00000, 0); // 3 * 2 = 6
     trial(0, 0xc0000000, 0x80000000, 0); // +0 * -2 = -0
     trial(0x3f800001, 0x3f800001, 0x3f800002, 0x20); // rounded product
@@ -771,6 +779,108 @@ void integer_lanes() {
 }
 
 void avx2_integer_moves() {
+    auto shuffle = program({
+        0xc5, 0xfe, 0x6f, 0x07,
+        0xc4, 0xe2, 0x7d, 0x00, 0x47, 0x20, // vpshufb 32(%rdi), %ymm0, %ymm0
+        0xc5, 0xfe, 0x7f, 0x47, 0x40,
+        0xc4, 0xe2, 0x7d, 0x33, 0xc0, // vpmovzxwd %xmm0, %ymm0
+        0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+    });
+    auto source = pattern(130);
+    Ymm selectors{}, expected_bytes{};
+    for (unsigned i = 0; i < 32; ++i) {
+        selectors[i] = i % 3 == 0 ? 0x80 : 0x7f - i % 16;
+        expected_bytes[i] = i % 3 == 0 ? 0 : source[i < 16 ? 15 - i : 47 - i];
+    }
+    shuffle->write(data, source);
+    shuffle->write(data + 32, selectors);
+    auto st = shuffle->create({.rip = code, .rdi = data});
+    Words expected_words{};
+    for (unsigned i = 0; i < 8; ++i)
+        expected_words[i] = expected_bytes[2*i] | (uint32_t(expected_bytes[2*i+1]) << 8);
+    check(run(*shuffle, st, 6).reason == Reason::service && read(*shuffle, data + 64) == expected_bytes &&
+          read(*shuffle, data) == std::bit_cast<Ymm>(expected_words), "VPSHUFB masking and VPMOVZXWD alias");
+
+    auto cmp = program({
+        0xc4, 0xe2, 0x7d, 0x19, 0x02, // vbroadcastsd (%rdx), %ymm0
+        0xc4, 0xe2, 0x7d, 0x35, 0x0f, // vpmovzxdq (%rdi), %ymm1
+        0xc5, 0xf5, 0x66, 0xd0, // vpcmpgtd %ymm0, %ymm1, %ymm2
+        0xc5, 0xed, 0xeb, 0xd1, // vpor %ymm1, %ymm2, %ymm2
+        0xc5, 0xfe, 0x7f, 0x17, 0xcc,
+    });
+    cmp->write(data, std::bit_cast<Ymm>(Words{0,1,2,0x80000000}));
+    cmp->write(data + page - 8, std::bit_cast<std::array<uint8_t, 8>>(uint64_t{0xffffffff00000001}));
+    auto ct = cmp->create({.rip = code, .rdi = data, .rdx = data + page - 8});
+    check(run(*cmp, ct, 6).reason == Reason::service &&
+          read(*cmp, data) == std::bit_cast<Ymm>(Words{0,UINT32_MAX,1,UINT32_MAX,UINT32_MAX,UINT32_MAX,0x80000000,UINT32_MAX}),
+          "VBROADCASTSD m64, VPMOVZXDQ, signed VPCMPGTD and VPOR");
+
+    auto pairs = program({
+        0xc5, 0xfe, 0x6f, 0x07, // vmovdqu (%rdi), %ymm0
+        0xc4, 0xe2, 0x7d, 0x59, 0xc0, // vpbroadcastq %xmm0, %ymm0
+        0xc5, 0xfe, 0x7f, 0x47, 0x20,
+        0xc5, 0xfd, 0x6c, 0x07, // vpunpcklqdq (%rdi), %ymm0, %ymm0
+        0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+    });
+    pairs->write(data, std::bit_cast<Ymm>(Words{1,2,3,4,5,6,7,8}));
+    auto pt = pairs->create({.rip = code, .rdi = data});
+    check(run(*pairs, pt, 6).reason == Reason::service &&
+          read(*pairs, data + 32) == std::bit_cast<Ymm>(Words{1,2,1,2,1,2,1,2}) &&
+          read(*pairs, data) == std::bit_cast<Ymm>(Words{1,2,1,2,1,2,5,6}),
+          "VPBROADCASTQ aliased source and VPUNPCKLQDQ independent lanes");
+
+    auto route = program({
+        0xc5, 0xfe, 0x6f, 0x07, // vmovdqu (%rdi), %ymm0
+        0xc4, 0xe3, 0x7d, 0x05, 0xc8, 0x09, // vpermilpd $9, %ymm0, %ymm1
+        0xc5, 0xfe, 0x7f, 0x4f, 0x20,
+        0xc4, 0xe3, 0x71, 0x21, 0xc8, 0xe1, // vinsertps $225, %xmm0, %xmm1, %xmm1
+        0xc5, 0xfe, 0x7f, 0x4f, 0x40,
+        0xc4, 0xe3, 0x7d, 0x18, 0xc1, 0x01, // vinsertf128 $1, %xmm1, %ymm0, %ymm0
+        0xc5, 0xfe, 0x16, 0xd0, // vmovshdup %ymm0, %ymm2
+        0xc5, 0xfc, 0xc6, 0xc2, 0x44, // vshufps $68, %ymm2, %ymm0, %ymm0
+        0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+    });
+    route->write(data, std::bit_cast<Ymm>(Words{1,2,3,4,5,6,7,8}));
+    auto rt = route->create({.rip = code, .rdi = data});
+    check(run(*route, rt, 10).reason == Reason::service &&
+          read(*route, data + 32) == std::bit_cast<Ymm>(Words{3,4,1,2,5,6,7,8}) &&
+          read(*route, data + 64) == std::bit_cast<Ymm>(Words{0,4,4,2}) &&
+          read(*route, data) == std::bit_cast<Ymm>(Words{1,2,2,2,0,4,4,4}),
+          "VPERMILPD, VINSERTPS, VINSERTF128, VMOVSHDUP and VSHUFPS lane routing");
+
+    auto indexed = program({
+        0xc4, 0xe3, 0x79, 0x04, 0x5c, 0x4f, 0x10, 0xe0, // vpermilps $224, 16(%rdi,%rcx,2), %xmm3
+        0xc4, 0xe3, 0x61, 0x0c, 0x1f, 0x05, // vblendps $5, (%rdi), %xmm3, %xmm3
+        0xc5, 0xfe, 0x7f, 0x1f, 0xcc,
+    });
+    indexed->write(data, std::bit_cast<Ymm>(Words{9, 8, 7, 6}));
+    indexed->write(data + page - 32, std::bit_cast<Ymm>(Words{0, 0, 0, 0, 1, 2, 3, 4}));
+    auto ix = indexed->create({.rip = code, .rdi = data, .rcx = (page - 32) / 2});
+    check(run(*indexed, ix, 4).trap_pc == code + 18 &&
+          read(*indexed, data) == std::bit_cast<Ymm>(Words{9, 1, 7, 4}),
+          "VPERMILPS indexed m128, VBLENDPS mask and upper lanes");
+    auto byte_mask = program({
+        0xc5, 0xfe, 0x6f, 0x17,
+        0xc5, 0xf9, 0xd7, 0xca, // vpmovmskb %xmm2, %ecx
+        0xcc,
+    });
+    byte_mask->write(data, std::bit_cast<Ymm>(Words{0x008000ff, 0, 0, 0x80000000, UINT32_MAX}));
+    auto bm = byte_mask->create({.rip = code, .rdi = data, .rcx = UINT64_MAX});
+    check(run(*byte_mask, bm, 3).state.rcx == 0x8005, "VPMOVMSKB XMM byte signs and zero extension");
+
+    auto mask = program({
+        0xc5, 0xfe, 0x6f, 0x17, // vmovdqu (%rdi), %ymm2
+        0xc4, 0xe3, 0x79, 0x04, 0xd2, 0x60, // vpermilps $96, %xmm2, %xmm2
+        0xc5, 0xf9, 0x50, 0xca, // vmovmskpd %xmm2, %ecx
+        0xc5, 0xfe, 0x7f, 0x17, 0xcc,
+    });
+    mask->write(data, std::bit_cast<Ymm>(Words{1, UINT32_MAX, 3, 4, 5, 6, 7, 8}));
+    auto m = mask->create({.rip = code, .rdi = data, .rcx = UINT64_MAX});
+    auto event = run(*mask, m, 5);
+    check(event.trap_pc == code + 18 && event.state.rcx == 2 &&
+          read(*mask, data) == std::bit_cast<Ymm>(Words{1, 1, 3, UINT32_MAX}),
+          "VPERMILPS alias, upper lanes and VMOVMSKPD zero extension");
+
     auto aligned = program({
         0xc5, 0xfd, 0x6f, 0x0d, 0xf8, 0x0f, 0, 0, // vmovdqa 4088(%rip), %ymm1
         0xc5, 0xfe, 0x7f, 0x0f,                   // vmovdqu %ymm1, (%rdi)
@@ -782,6 +892,46 @@ void avx2_integer_moves() {
     check(run(*aligned, thread, 3).trap_pc == code + 12 && read(*aligned, data + 65) == bits,
           "VMOVDQA aligned RIP-relative YMM load");
 
+
+    auto permute = program({
+        0xc4, 0xe3, 0xfd, 0x01, 0x04, 0x4f, 0x4e, // vpermpd $78, (%rdi,%rcx,2), %ymm0
+        0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+    });
+    const auto input = data + page - 32;
+    permute->write(input, bits);
+    auto rotated = bits;
+    std::rotate(rotated.begin(), rotated.begin() + 16, rotated.end());
+    const auto p = permute->create({.rip = code, .rdi = data, .rcx = (page - 32) / 2});
+    check(run(*permute, p, 3).trap_pc == code + 11 && read(*permute, data) == rotated,
+          "VPERMPD memory bit permutation");
+    const auto short_load = permute->create({.rip = code, .rdi = input + 1});
+    check(run(*permute, short_load).fault_address == input + 1, "short VPERMPD operand");
+
+    auto lane = program({
+        0xc4, 0xe2, 0x7d, 0x1a, 0x05, 0xe7, 0x1f, 0, 0, // vbroadcastf128 m128, %ymm0
+        0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+    });
+    lane->write(data + page - 16, std::span(bits).first(16));
+    const auto lane_thread = lane->create({.rip = code, .rdi = data});
+    auto doubled = bits;
+    std::copy_n(bits.begin(), 16, doubled.begin() + 16);
+    check(run(*lane, lane_thread, 3).trap_pc == code + 13 && read(*lane, data) == doubled,
+          "VBROADCASTF128 bounded m128 copies both lanes");
+    auto short_lane = program({0xc4, 0xe2, 0x7d, 0x1a, 0x07});
+    auto missing = short_lane->create({.rip = code, .rdi = data + page - 15});
+    check(run(*short_lane, missing).fault_address == data + page - 15, "short VBROADCASTF128");
+
+    auto ss = program({
+        0xc4, 0xe2, 0x7d, 0x18, 0x05, 0xf3, 0x1f, 0, 0, // vbroadcastss 8179(%rip), %ymm0
+        0xc5, 0xfe, 0x7f, 0x07, 0xcc,
+    });
+    const auto scalar = std::bit_cast<std::array<uint8_t, 4>>(uint32_t{0xffc00001});
+    ss->write(data + page - 4, scalar);
+    const auto ss_thread = ss->create({.rip = code, .rdi = data});
+    Words repeated;
+    repeated.fill(0xffc00001);
+    check(run(*ss, ss_thread, 3).trap_pc == code + 13 && read(*ss, data) == std::bit_cast<Ymm>(repeated),
+          "VBROADCASTSS bounded m32 load preserves NaN payload");
 
     // Each source ends exactly at the last readable byte.
     auto cpu = program({
@@ -851,6 +1001,28 @@ void avx2_integer_registers() {
     trial({0xc5, 0xf5, 0x71, 0xf1, 16}, a, b, {}, "VPSLLW count at word width");
 
     using Shorts = std::array<int16_t, 16>;
+    trial({0xc4, 0xe2, 0x7d, 0x20, 0xc9}, a, Ymm{128, 255, 1, 127},
+          std::bit_cast<Ymm>(Shorts{-128, -1, 1, 127}), "VPMOVSXBW sign extension");
+    trial({0xc5, 0xf9, 0x64, 0xc9}, Ymm{127, 0, 255, 128}, Ymm{128, 255, 255, 127},
+          Ymm{255, 255}, "VPCMPGTB signed bytes");
+    trial({0xc5, 0xf1, 0x71, 0xf1, 7}, a, Ymm{1, 1}, Ymm{128, 128}, "VPSLLW XMM");
+    const auto signed_a = std::bit_cast<Ymm>(Shorts{-1, 0, 1, 127, 128, 254, 255, 256,
+                                                    11, 12, 13, 14, -32768, 32767, 300, 200});
+    const auto signed_b = std::bit_cast<Ymm>(Shorts{21, 22, 23, 24, 25, 26, 27, 28,
+                                                    -3, 42, 255, 256, 231, 232, 233, 234});
+    trial({0xc5, 0xf9, 0x63, 0xc9}, signed_a, signed_b,
+          Ymm{255, 0, 1, 127, 127, 127, 127, 127, 21, 22, 23, 24, 25, 26, 27, 28}, "VPACKSSWB XMM");
+    Ymm packed{0, 0, 1, 127, 128, 254, 255, 255, 21, 22, 23, 24, 25, 26, 27, 28,
+               11, 12, 13, 14, 0, 255, 255, 200, 0, 42, 255, 255, 231, 232, 233, 234};
+    trial({0xc5, 0xfd, 0x67, 0xc9}, signed_a, signed_b, packed, "VPACKUSWB lane-local saturation");
+    std::fill(packed.begin() + 16, packed.end(), 0);
+    trial({0xc5, 0xf9, 0x67, 0xc9}, signed_a, signed_b, packed, "VPACKUSWB XMM upper clearing");
+
+    trial({0xc4, 0xe3, 0x7d, 0x39, 0xc9, 1}, a, b,
+          std::bit_cast<Ymm>(Words{5, 6, 7, 8}), "VEXTRACTI128 high half into aliased XMM");
+    trial({0xc4, 0xe3, 0x7d, 0x39, 0xc1, 0}, a, b,
+          std::bit_cast<Ymm>(Words{UINT32_MAX, 0x80000001, 32, 11}), "VEXTRACTI128 low half into XMM");
+
     trial({0xc5, 0xfd, 0x6b, 0xc9},
           std::bit_cast<Ymm>(std::array<int32_t, 8>{-32769, -32768, 32767, 32768, 9, -10, INT32_MIN, INT32_MAX}),
           std::bit_cast<Ymm>(std::array<int32_t, 8>{1, 2, 3, 4, 50000, -50000, 7, -8}),
@@ -861,6 +1033,72 @@ void avx2_integer_registers() {
           std::bit_cast<Ymm>(Shorts{21, 22, 23, 24, 25, 26, 27, 28, -32768, 32767, -1, 0, 4, 5, 6, 7}),
           Ymm{128, 128, 127, 127, 0, 1, 254, 3, 21, 22, 23, 24, 25, 26, 27, 28,
               9, 10, 11, 12, 13, 14, 15, 16, 128, 127, 255, 0, 4, 5, 6, 7}, "VPACKSSWB lane order");
+}
+
+void avx2_indexed_memory() {
+    constexpr auto edge = data + page;
+    const auto bits = pattern(139), mask = pattern(71), guard = pattern(9);
+    auto cpu = program({
+        0xc5, 0xfe, 0x6f, 0x07,             // vmovdqu (%rdi), %ymm0
+        0xc5, 0xfd, 0xdb, 0x44, 0x8a, 0xf8, // vpand -8(%rdx,%rcx,4), %ymm0, %ymm0
+        0xc5, 0xfe, 0x7f, 0x47, 0x20,       // vmovdqu %ymm0, 32(%rdi)
+        0xcc,
+    });
+    cpu->write(data, bits);
+    cpu->write(edge - 32, mask);
+    Ymm expected{};
+    for (size_t i = 0; i < expected.size(); ++i) expected[i] = bits[i] & mask[i];
+    auto id = cpu->create({.rip = code, .rdi = data, .rdx = edge - 36, .rcx = 3});
+    check(run(*cpu, id).trap_pc == code + 15 && read(*cpu, data + 32) == expected,
+          "VPAND scaled index and negative displacement");
+    id = cpu->create({.rip = code, .rdi = data, .rdx = edge - 35, .rcx = 3});
+    auto fault = run(*cpu, id);
+    check(fault.reason == Reason::fault && fault.detail == "read_unmapped" &&
+          fault.state.rip == code + 4 && fault.fault_address == edge - 31, "VPAND short YMM operand");
+
+    for (uint8_t lane : {0, 1}) {
+        auto extract = program({
+            0xc5, 0xfe, 0x6f, 0x0f,                   // vmovdqu (%rdi), %ymm1
+            0xc4, 0xe3, 0x7d, 0x39, 0x0a, lane,       // vextracti128 $lane, %ymm1, (%rdx)
+            0xc5, 0xfe, 0x7f, 0x4f, 0x20,             // vmovdqu %ymm1, 32(%rdi)
+            0xcc,
+        });
+        extract->write(data, bits);
+        extract->write(edge - 32, guard);
+        auto saved = guard;
+        std::copy_n(bits.begin() + 16 * lane, 16, saved.begin() + 16);
+        id = extract->create({.rip = code, .rdi = data, .rdx = edge - 16});
+        check(run(*extract, id).trap_pc == code + 15 && read(*extract, edge - 32) == saved &&
+              read(*extract, data + 32) == bits, "VEXTRACTI128 memory width or source mutation");
+        extract->write(edge - 32, guard);
+        id = extract->create({.rip = code, .rdi = data, .rdx = edge - 15});
+        fault = run(*extract, id);
+        check(fault.reason == Reason::fault && fault.detail == "write_unmapped" &&
+              fault.state.rip == code + 4 && fault.fault_address == edge - 15 &&
+              read(*extract, edge - 32) == guard, "VEXTRACTI128 partial store");
+    }
+
+    auto moves = program({
+        0xc5, 0xfe, 0x6f, 0x07,             // vmovdqu (%rdi), %ymm0
+        0xc5, 0xfa, 0x6f, 0x44, 0x4a, 0xfc, // vmovdqu -4(%rdx,%rcx,2), %xmm0
+        0xc5, 0xfa, 0x7f, 0x44, 0x24, 0x08, // vmovdqu %xmm0, 8(%rsp)
+        0xc5, 0xfe, 0x7f, 0x47, 0x20,       // vmovdqu %ymm0, 32(%rdi)
+        0xcc,
+    });
+    moves->write(data, bits);
+    moves->write(edge - 32, mask);
+    moves->write(data + 64, guard);
+    id = moves->create({.rip = code, .rsp = data + 64, .rdi = data, .rdx = edge - 18, .rcx = 3});
+    Ymm narrow{}, stored = guard;
+    std::copy_n(mask.begin() + 16, 16, narrow.begin());
+    std::copy_n(narrow.begin(), 16, stored.begin() + 8);
+    check(run(*moves, id).trap_pc == code + 21 && read(*moves, data + 32) == narrow &&
+          read(*moves, data + 64) == stored, "VMOVDQU XMM SIB width and upper clearing");
+    id = moves->create({.rip = code, .rsp = edge - 23, .rdi = data, .rdx = data, .rcx = 3});
+    fault = run(*moves, id);
+    check(fault.reason == Reason::fault && fault.detail == "write_unmapped" &&
+          fault.state.rip == code + 10 && fault.fault_address == edge - 15 &&
+          read(*moves, edge - 32) == mask, "VMOVDQU XMM SIB partial store");
 }
 
 void packed_xor() {
@@ -890,22 +1128,24 @@ void packed_xor() {
 }
 
 void broadcast_indirect() {
-    auto cpu = program({
-        0xc4, 0xe2, 0x79, 0x58, 0x07, // vpbroadcastd (%rdi), %xmm0
-        0xc5, 0xfc, 0x11, 0x02,       // vmovups %ymm0, (%rdx)
-        0xcc,
-    });
-    constexpr uint32_t sample = 0x87654321;
-    const auto source = data + page - 4;
-    cpu->write(source, std::bit_cast<std::array<uint8_t, 4>>(sample));
-    auto id = cpu->create({.rip = code, .rdi = source, .rdx = data});
-    check(run(*cpu, id, 3).reason == Reason::service &&
-          read(*cpu, data) == std::bit_cast<Ymm>(Words{sample, sample, sample, sample}),
-          "indirect broadcast width");
-    id = cpu->create({.rip = code, .rdi = source + 1, .rdx = data});
-    const auto fault = run(*cpu, id);
-    check(fault.reason == Reason::fault && fault.fault_address == source + 1 &&
-          fault.detail == "read_unmapped", "indirect broadcast overrun");
+    for (uint8_t opcode : {0x18, 0x58}) {
+        auto cpu = program({
+            0xc4, 0xe2, 0x79, opcode, 0x07, // broadcast m32 into xmm0
+            0xc5, 0xfc, 0x11, 0x02,       // vmovups %ymm0, (%rdx)
+            0xcc,
+        });
+        constexpr uint32_t sample = 0x87654321;
+        const auto source = data + page - 4;
+        cpu->write(source, std::bit_cast<std::array<uint8_t, 4>>(sample));
+        auto id = cpu->create({.rip = code, .rdi = source, .rdx = data});
+        check(run(*cpu, id, 3).reason == Reason::service &&
+              read(*cpu, data) == std::bit_cast<Ymm>(Words{sample, sample, sample, sample}),
+              "indirect broadcast width");
+        id = cpu->create({.rip = code, .rdi = source + 1, .rdx = data});
+        const auto fault = run(*cpu, id);
+        check(fault.reason == Reason::fault && fault.fault_address == source + 1 &&
+              fault.detail == "read_unmapped", "indirect broadcast overrun");
+    }
 }
 
 void dword_loads() {
@@ -1559,6 +1799,7 @@ int main(int argc, char** argv) try {
     integer_lanes();
     avx2_integer_moves();
     avx2_integer_registers();
+    avx2_indexed_memory();
     packed_xor();
     broadcast_indirect();
     dword_loads();
