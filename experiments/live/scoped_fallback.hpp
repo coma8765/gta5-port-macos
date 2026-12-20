@@ -1,6 +1,7 @@
 #pragma once
 #include "profile.hpp"
 #include "services/fallback_kernel.hpp"
+#include "services/fallback_files.hpp"
 #include "services/fallback_libc.hpp"
 
 namespace ps5::runtime::live_profile {
@@ -9,13 +10,15 @@ namespace ps5::runtime::live_profile {
 inline constexpr uint64_t fallback_base = traps + 2 * page + 0x800;
 struct FallbackOffer {
     std::string_view dependency, library, nid;
+    bool file{};
 };
 inline constexpr auto fallback_offers = [] {
     using namespace services;
-    std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size()> out{};
+    std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size()> out{};
     size_t i = 0;
     for (auto nid : fallback_libc_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : fallback_kernel_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
+    for (auto nid : fallback_file_nids) out[i++] = {"libkernel.prx", "libkernel", nid, true};
     return out;
 }();
 inline constexpr uint64_t fallback_end = fallback_base + 2 * fallback_offers.size();
@@ -42,7 +45,8 @@ inline void offer_missing_calls(loader::LinkOptions& options) {
 // Called only after the live dispatcher has checked both the slot and
 // the guest return address. The trap index is the cached provider choice.
 inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMemory& memory,
-                                  uint64_t pc, const loader::Binding& b, const cpu::Registers& regs) {
+                                  uint64_t pc, const loader::Binding& b, const cpu::Registers& regs,
+                                  services::FallbackFiles* files = nullptr) {
     using namespace loader;
     if (pc < fallback_base || pc >= fallback_end || (pc & 1))
         throw std::runtime_error("invalid_fallback_trap");
@@ -60,6 +64,10 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
         provider.kind != id.kind || provider.version != id.version || provider.abi != id.abi)
         throw std::runtime_error("invalid_fallback_binding");
     if (f.library == "libc") return services::fallback_libc(f.nid, memory, regs);
+    if (f.file) {
+        if (!files) throw std::runtime_error("missing_fallback_files");
+        return files->dispatch(f.nid, memory, regs);
+    }
     return kernel.dispatch(f.nid, memory, regs);
 }
 }

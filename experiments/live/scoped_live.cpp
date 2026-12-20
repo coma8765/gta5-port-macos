@@ -48,7 +48,7 @@ uint64_t replacement(const services::ScopedProcess& p, std::string_view nid) {
 
 void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartup& startup,
              const services::NativeObjects& objects, services::ScopedCxx& cxx,
-             const services::ScopedProcess& process, Progress& progress,
+             const services::ScopedProcess& process, const content::Tree& tree, Progress& progress,
              const std::atomic_bool& interrupted) {
     using scoped_detail::check;
     services::ScopedVm vm;
@@ -68,6 +68,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedPosix posix;
     services::Counter counter;
     services::FallbackKernel kernel;
+    services::FallbackFiles files(tree);
     services::Heap heap;
     engine.map(heap.base, heap.capacity, 6);
     engine.map(heap.secondary_base, heap.secondary_capacity, 6);
@@ -154,7 +155,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         uint64_t value;
         if (pc >= fallback_base && pc < fallback_end) {
-            value = fallback_dispatch(kernel, engine.memory(), pc, b, regs);
+            value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files);
             ++progress.fallback_calls;
         } else if (b.required.module == "libkernel.prx" && nid == services::reserve_virtual_range_nid)
             value = vm.reserve(engine.memory(), regs.rdi, regs.rsi, uint32_t(regs.rdx), regs.rcx);
@@ -239,7 +240,7 @@ int run_scoped_live(const char* source, const std::atomic_bool& interrupted) {
         }
         auto cxx = process.parameters ? services::ScopedCxx(plan, process.parameters, callbacks + 1)
                                       : services::ScopedCxx(plan, *libc, callbacks + 1);
-        execute(*engine, plan, startup, objects, cxx, process, progress, interrupted);
+        execute(*engine, plan, startup, objects, cxx, process, *tree, progress, interrupted);
     } catch (const std::exception& error) {
         progress.executed = engine && engine->began_execution();
         progress.print(error.what());
