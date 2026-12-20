@@ -1,0 +1,1166 @@
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -270,6 +270,8 @@
+ typedef struct TCGContext TCGContext;
+
+ struct uc_struct {
++    struct uc_x86_checked_guard *x86_checked_guard;
++    bool x86_owned_code_ram;
+     uc_arch arch;
+     uc_mode mode;
+     uc_err errnum; // qemu/cpu-exec.c
+@@ -394,6 +396,7 @@
+     int thumb; // thumb mode for ARM
+     MemoryRegion **mapped_blocks;
+     uint32_t mapped_block_count;
++    uint32_t checked_ram_hint[128];
+     uint32_t mapped_block_cache_index;
+     void *qemu_thread_data; // to support cross compile to Windows
+                             // (qemu-thread-win32.c)
+@@ -521,6 +524,8 @@
+                                 length);
+ }
+
++uc_err uc_emu_start_resident_x86(uc_engine *uc, uint64_t rip);
++
+ /*
+  break translation loop:
+  This is done in two cases:
+--- /dev/null
++++ b/include/unicorn/x86-checked-guard.h
+@@ -0,0 +1,28 @@
++#ifndef UC_X86_CHECKED_GUARD_H
++#define UC_X86_CHECKED_GUARD_H
++#include "unicorn.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define UC_X86_CHECKED_INT3_EXIT 1
++
++/* Private experimental ABI. State must remain valid for the engine lifetime.
++ * Set before guest code is translated. One regular code hook owns this state. */
++typedef struct uc_x86_checked_guard {
++    uint64_t remaining, instruction_pc, checkpoint, service_stop, saved_start;
++    uint8_t cancelled, started;
++    /* Opt in before translating. The owner handles a marked bare INT3
++     * after uc_emu_start returns, in place of its sole interrupt hook.
++     * Clear int3_exit before each run. */
++    uint8_t direct_int3, int3_exit;
++    /* Translation-time decision for decoded bytes in one guest page.
++     * Return false for any encoding the regular hook may substitute. */
++    bool (*eligible)(const uint8_t *bytes, size_t length);
++} uc_x86_checked_guard;
++UNICORN_EXPORT uc_err uc_x86_set_checked_guard(uc_engine *uc,
++                                               uc_x86_checked_guard *guard);
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/include/unicorn/x86-checked-ret.h
+@@ -0,0 +1,20 @@
++#ifndef UC_X86_CHECKED_RET_H
++#define UC_X86_CHECKED_RET_H
++
++#include <unicorn/unicorn.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Update a paused native context after the caller proves the ordinary,
++ * non-aliasing C3 fetch, stack read, and exact executable destination. */
++UNICORN_EXPORT bool uc_x86_commit_checked_ret(uc_engine *uc, uc_context *context,
++                                               uint64_t pc, uint64_t rsp,
++                                               uint64_t target, uint64_t state[12]);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+--- /dev/null
++++ b/include/unicorn/x86-resident-dispatch.h
+@@ -0,0 +1,43 @@
++#ifndef UC_X86_RESIDENT_DISPATCH_H
++#define UC_X86_RESIDENT_DISPATCH_H
++
++#include <unicorn/unicorn.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define UC_X86_OWNED_CODE_RAM 1
++#define UC_X86_RESIDENT_RAX 1
++
++/* Enable direct code TLB RAM identity lookup for an x86-64 engine.
++ * All present and future RAM must be allocated by uc_mem_map, with no
++ * aliased host pointers or MMIO mappings. Call while paused. */
++UNICORN_EXPORT void uc_x86_enable_owned_code_ram(uc_engine *uc);
++
++/* The caller must exclusively own an initialized x86-64 engine which is
++ * paused outside uc_emu_start. Output order: RIP, RSP, FS_BASE, RAX, RDI,
++ * R11, RSI, RDX, RCX, R8, R9, RBP. */
++UNICORN_EXPORT void uc_x86_read_resident_dispatch_regs(uc_engine *uc, uint64_t state[12]);
++
++/* Run from the current RIP with no backend timeout or instruction budget.
++ * The caller supplies execution limits through its instruction guard. */
++UNICORN_EXPORT uc_err uc_x86_resume_resident_dispatch(uc_engine *uc);
++
++/* Write the host service result into a paused x86-64 resident context. */
++UNICORN_EXPORT void uc_x86_write_resident_rax(uc_engine *uc, uint64_t value);
++
++/* Read a fresh word from the current physical map. The caller must prove
++ * the full aligned span is readable ordinary RAM before calling. */
++UNICORN_EXPORT bool uc_x86_read_resident_stack_word(uc_engine *uc, uint64_t address, uint64_t *word);
++
++/* Same caller proofs as uc_x86_commit_checked_ret, with the paused engine
++ * supplying the current CPU context. False leaves the state untouched. */
++UNICORN_EXPORT bool uc_x86_commit_resident_checked_ret(
++    uc_engine *uc, uint64_t pc, uint64_t rsp, uint64_t target, uint64_t state[12]);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -800,6 +800,22 @@
+     env_tlb(env)->d[mmu_idx].large_page_mask = lp_mask;
+ }
+
++#if defined(PS5_EXPERIMENTAL_PAGE_HOOK_TLB) && defined(TARGET_I386) && defined(__aarch64__)
++static bool memory_hook_on_page(struct list_item *item, hwaddr page)
++{
++    const hwaddr last = page | (TARGET_PAGE_SIZE - 1);
++    for (; item; item = item->next) {
++        const struct hook *hook = item->data;
++        /* Unicorn's valid-memory callbacks use the physical start address. */
++        if (!hook->to_delete && (hook->begin > hook->end ||
++            (hook->begin <= last && hook->end >= page))) {
++            return true;
++        }
++    }
++    return false;
++}
++#endif
++
+ /* Add a new TLB entry. At most one entry for a given virtual address
+  * is permitted. Only a single TARGET_PAGE_SIZE region is mapped, the
+  * supplied size is only used by tlb_flush_page.
+@@ -963,6 +979,32 @@
+         }
+     }
+
++#if defined(PS5_EXPERIMENTAL_PAGE_HOOK_TLB) && defined(TARGET_I386) && defined(__aarch64__)
++    struct uc_struct *hook_engine = cpu->uc;
++    /* Deliberately use a miss flag: the helper still checks its original
++       permissions and invokes hooks normally after refilling. Never mark
++       the code comparison, which is independent of READ/WRITE hooks. */
++    const int rw = UC_PROT_READ | UC_PROT_WRITE;
++    if ((section->mr->perms & rw) != rw || hook_engine->snapshot_level ||
++        memory_hook_on_page(hook_engine->hook[UC_HOOK_MEM_READ_IDX].head, paddr_page) ||
++        memory_hook_on_page(hook_engine->hook[UC_HOOK_MEM_READ_AFTER_IDX].head, paddr_page) ||
++        memory_hook_on_page(hook_engine->hook[UC_HOOK_MEM_WRITE_IDX].head, paddr_page)) {
++        /* Keep the read and write comparison flags consistent for RMW. */
++        tn.addr_read |= TLB_INVALID_MASK;
++        tn.addr_write |= TLB_INVALID_MASK;
++#ifdef TARGET_X86_64
++    } else if (hook_engine->x86_checked_guard && is_ram &&
++               section->mr->perms == rw && !section->readonly &&
++               (prot & PAGE_WRITE) && tn.addr_write == (vaddr_page | TLB_NOTDIRTY)) {
++        /* The checked engine never promotes data to code. In this Unicorn
++           build the slow notdirty_write only invalidates translations on
++           executable RAM. No valid access hook, snapshot, MMIO, watchpoint,
++           short page or protection transition can be handled here. */
++        tn.addr_write = vaddr_page;
++#endif
++    }
++#endif
++
+     copy_tlb_helper_locked(te, &tn);
+     tlb_n_used_entries_inc(env, mmu_idx);
+ }
+@@ -1178,6 +1220,17 @@
+     if (hostp) {
+         *hostp = p;
+     }
++#ifdef TARGET_X86_64
++    if (uc->x86_owned_code_ram && (uintptr_t)p >= TARGET_PAGE_SIZE) {
++        // The fill path uses the RAMBlock offset plus region-relative
++        // xlat for RAM and a zero host-page base for non-RAM. The current
++        // IOTLB entry was filled or swapped with the same code TLB entry.
++        CPUIOTLBEntry *iotlb = &env_tlb(env)->d[mmu_idx].iotlb[index];
++        ram_addr_t offset = iotlb->addr + addr;
++        assert(offset == qemu_ram_addr_from_host_nofail(uc, p));
++        return offset;
++    }
++#endif
+     return qemu_ram_addr_from_host_nofail(env->uc, p);
+ }
+
+--- a/qemu/include/exec/tb-hash.h
++++ b/qemu/include/exec/tb-hash.h
+@@ -34,17 +34,26 @@
+
+ static inline unsigned int tb_jmp_cache_hash_page(struct uc_struct *uc, target_ulong pc)
+ {
++#if defined(PS5_EXPERIMENTAL_WIDE_TB_CACHE) && defined(TARGET_X86_64)
++    // Keep the page bucket independent of the offset. Fold in address
++    // bits above the first two chunks, including separately mapped code.
++    target_ulong page = pc >> TARGET_PAGE_BITS;
++    page ^= page >> (4 * TB_JMP_PAGE_BITS);
++    page ^= page >> (2 * TB_JMP_PAGE_BITS);
++    page ^= page >> TB_JMP_PAGE_BITS;
++    return (page << TB_JMP_PAGE_BITS) & TB_JMP_PAGE_MASK;
++#else
+     target_ulong tmp;
+     tmp = pc ^ (pc >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS));
+     return (tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK;
++#endif
+ }
+
+ static inline unsigned int tb_jmp_cache_hash_func(struct uc_struct *uc, target_ulong pc)
+ {
+     target_ulong tmp;
+     tmp = pc ^ (pc >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS));
+-    return (((tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK)
+-           | (tmp & TB_JMP_ADDR_MASK));
++    return tb_jmp_cache_hash_page(uc, pc) | (tmp & TB_JMP_ADDR_MASK);
+ }
+
+ static inline
+--- a/qemu/include/hw/core/cpu.h
++++ b/qemu/include/hw/core/cpu.h
+@@ -170,7 +170,11 @@
+     QTAILQ_ENTRY(CPUWatchpoint) entry;
+ };
+
++#ifdef PS5_EXPERIMENTAL_WIDE_TB_CACHE
++#define TB_JMP_CACHE_BITS 14
++#else
+ #define TB_JMP_CACHE_BITS 12
++#endif
+ #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
+
+ /* work queue */
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -552,6 +552,13 @@
+     /* Lifetime data of the operands.  */
+     unsigned life   : 16;       /* 32 */
+
++    /* Set only for a fully decoded, eligible x86 instruction hook.
++       Zeroed by tcg_op_alloc, including recycled ops. */
++    bool checked_code_hook;
++#if defined(__aarch64__) && defined(TARGET_X86_64) && defined(CONFIG_SOFTMMU)
++    bool checked_code_hook_sync_pc;
++#endif
++
+     /* Next and previous opcodes.  */
+     QTAILQ_ENTRY(TCGOp) link;
+
+@@ -628,6 +635,11 @@
+     uintptr_t *tb_jmp_target_addr; /* tb->jmp_target_arg if !direct_jump */
+
+     TCGRegSet reserved_regs;
++#if defined(__aarch64__) && defined(TARGET_X86_64) && defined(CONFIG_SOFTMMU)
++    bool checked_guard_regs;
++    const TranslationBlock *checked_guard_range;
++    struct TCGCheckedHookSlow *checked_hook_slow;
++#endif
+     uint32_t tb_cflags; /* cflags of the current TB */
+     intptr_t current_frame_offset;
+     intptr_t frame_start;
+--- a/qemu/target/i386/translate.c
++++ b/qemu/target/i386/translate.c
+@@ -4782,6 +4782,49 @@
+     tcg_gen_st_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env, offsetof(CPUX86State, eflags));
+ }
+
++#include "unicorn/x86-checked-guard.h"
++
++static void gen_checked_scalar_guard(TCGContext *tcg_ctx, uc_x86_checked_guard *guard,
++                                     target_ulong pc, TCGLabel *slow, TCGLabel *done)
++{
++    TCGv_ptr g = tcg_temp_local_new_ptr(tcg_ctx);
++    tcg_gen_movi_i64(tcg_ctx, (TCGv_i64)g, (intptr_t)guard);
++    TCGv_i64 left = tcg_temp_local_new_i64(tcg_ctx);
++    TCGv_i64 guard_pc = tcg_temp_new_i64(tcg_ctx);
++    TCGv_i32 bit = tcg_temp_new_i32(tcg_ctx);
++    TCGv_i64 current = tcg_temp_local_new_i64(tcg_ctx);
++    tcg_gen_movi_i64(tcg_ctx, current, pc);
++
++    if (pc) {
++        tcg_gen_ld_i64(tcg_ctx, guard_pc, g, offsetof(uc_x86_checked_guard, checkpoint));
++        tcg_gen_brcond_i64(tcg_ctx, TCG_COND_EQ, current, guard_pc, slow);
++        tcg_gen_ld_i64(tcg_ctx, guard_pc, g, offsetof(uc_x86_checked_guard, service_stop));
++        tcg_gen_brcond_i64(tcg_ctx, TCG_COND_EQ, current, guard_pc, slow);
++    }
++    tcg_gen_ld_i64(tcg_ctx, left, g, offsetof(uc_x86_checked_guard, remaining));
++    tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_LEU, left, 1, slow);
++    tcg_gen_ld8u_i32(tcg_ctx, bit, g, offsetof(uc_x86_checked_guard, cancelled));
++    tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_NE, bit, 0, slow);
++
++    TCGv_i64 adjusted = tcg_temp_local_new_i64(tcg_ctx);
++    tcg_gen_subi_i64(tcg_ctx, adjusted, left, 1);
++    tcg_gen_andi_i64(tcg_ctx, guard_pc, adjusted, 1023);
++    tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_EQ, guard_pc, 0, slow);
++    tcg_gen_st_i64(tcg_ctx, current, g, offsetof(uc_x86_checked_guard, instruction_pc));
++    tcg_gen_st_i64(tcg_ctx, adjusted, g, offsetof(uc_x86_checked_guard, remaining));
++    tcg_gen_st_i64(tcg_ctx, tcg_const_i64(tcg_ctx, UINT64_MAX),
++                   g, offsetof(uc_x86_checked_guard, saved_start));
++    tcg_gen_st8_i32(tcg_ctx, tcg_const_i32(tcg_ctx, 1),
++                    g, offsetof(uc_x86_checked_guard, started));
++    tcg_gen_br(tcg_ctx, done);
++    tcg_temp_free_i64(tcg_ctx, adjusted);
++    tcg_temp_free_i64(tcg_ctx, current);
++    tcg_temp_free_i64(tcg_ctx, left);
++    tcg_temp_free_i64(tcg_ctx, guard_pc);
++    tcg_temp_free_i32(tcg_ctx, bit);
++    tcg_temp_free_ptr(tcg_ctx, g);
++}
++
+ /* convert one instruction. s->base.is_jmp is set if the translation must
+    be stopped. Return the next pc value */
+ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -4797,6 +4840,10 @@
+     target_ulong pc_start = s->base.pc_next;
+     TCGOp *tcg_op, *prev_op = NULL;
+     bool insn_hook = false;
++    TCGOp *guard_select = NULL;
++#if defined(__aarch64__) && defined(TARGET_X86_64) && defined(CONFIG_SOFTMMU)
++    TCGOp *guard_sync_pc = NULL;
++#endif
+
+     s->pc_start = tcg_ctx->pc_start = s->pc = pc_start;
+     s->prefix = 0;
+@@ -4816,23 +4863,64 @@
+     // Unicorn: callback might need to access to EFLAGS,
+     // or want to stop emulation immediately
+     if (HOOK_EXISTS_BOUNDED(env->uc, UC_HOOK_CODE, pc_start)) {
+-        if (s->last_cc_op != s->cc_op) {
++        const bool use_checked_guard = TCG_TARGET_REG_BITS == 64 && CODE64(s) &&
++            env->uc->x86_checked_guard && env->uc->hooks_count[UC_HOOK_CODE_IDX] == 1;
++#if defined(__aarch64__)
++        const bool lazy_cc = use_checked_guard;
++#else
++        const bool lazy_cc = false;
++#endif
++        if (lazy_cc) {
++            // Publish the lazy operation before a callback. The register API
++            // reads flags from these fields and materializes them on demand.
++            gen_update_cc_op(s);
++        } else if (s->last_cc_op != s->cc_op) {
+             sync_eflags(s, tcg_ctx);
+             s->last_cc_op = s->cc_op;
+         }
+
+         // Sync PC in advance
+         gen_sync_pc(tcg_ctx, pc_start - s->cs_base);
++#if defined(__aarch64__) && defined(TARGET_X86_64) && defined(CONFIG_SOFTMMU)
++        if (lazy_cc && s->cs_base == 0) {
++            guard_sync_pc = tcg_last_op(tcg_ctx);
++        }
++#endif
++
++        TCGLabel *guard_done = NULL;
++        if (use_checked_guard && !lazy_cc) {
++            TCGLabel *guard_slow = gen_new_label(tcg_ctx);
++            guard_done = gen_new_label(tcg_ctx);
++            TCGv_i32 eligible = tcg_temp_new_i32(tcg_ctx);
++            tcg_gen_movi_i32(tcg_ctx, eligible, 0);
++            guard_select = tcg_last_op(tcg_ctx);
++            tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_EQ, eligible, 0, guard_slow);
++            tcg_temp_free_i32(tcg_ctx, eligible);
++            gen_checked_scalar_guard(tcg_ctx, env->uc->x86_checked_guard,
++                                     pc_start, guard_slow, guard_done);
++            gen_set_label(tcg_ctx, guard_slow);
++        }
+
+         // save the last operand
+         prev_op = tcg_last_op(tcg_ctx);
+         insn_hook = true;
+         gen_uc_tracecode(tcg_ctx, 0xf1f1f1f1, UC_HOOK_CODE_IDX, env->uc, pc_start);
+
++        if (lazy_cc && tcg_last_op(tcg_ctx)->opc == INDEX_op_call)
++            guard_select = tcg_last_op(tcg_ctx);
++        if (guard_done)
++            gen_set_label(tcg_ctx, guard_done);
+         check_exit_request(tcg_ctx);
+
+-        // Unicorn: Previous hook might change eflags to any state, let's sync it
+-        gen_compute_eflags(s);
++        if (lazy_cc) {
++            // The hook can update the runtime CC fields, or the native guard
++            // can leave them untouched. Keep them live at the merge so the
++            // following x86 operation consumes whichever state was published.
++            set_cc_op(s, CC_OP_DYNAMIC);
++        } else {
++            // Unicorn: Previous hook might change eflags to any state, let's sync it
++            gen_compute_eflags(s);
++        }
+     }
+
+     s->override = -1;
+@@ -4859,6 +4947,7 @@
+
+  next_byte:
+     b = x86_ldub_code(env, s);
++
+     /* Collect prefixes.  */
+     switch (b) {
+     case 0xf3:
+@@ -7746,6 +7835,37 @@
+         }
+         break;
+     case 0xcc: /* int3 */
++#ifdef TARGET_X86_64
++        if (insn_hook && s->pc - pc_start == 1 && CODE64(s) && !s->cs_base &&
++            !s->base.singlestep_enabled && !s->tf &&
++            !(s->flags & (HF_GUEST_MASK | HF_INHIBIT_IRQ_MASK | HF_SMM_MASK)) &&
++            env->uc->x86_checked_guard && env->uc->x86_checked_guard->direct_int3 &&
++            env->uc->hooks_count[UC_HOOK_CODE_IDX] == 1 &&
++            env->uc->hooks_count[UC_HOOK_INTR_IDX] == 1) {
++            // The regular instruction guard above has checked the stop,
++            // cancellation and instruction budget. Publish the same lazy
++            // flags and post-trap RIP as the standard interrupt path.
++            gen_update_cc_op(s);
++            gen_jmp_im(s, s->pc);
++            TCGv_i32 one = tcg_const_i32(tcg_ctx, 1);
++            TCGv_ptr guard = tcg_const_ptr(tcg_ctx, env->uc->x86_checked_guard);
++            TCGv_ptr engine = tcg_const_ptr(tcg_ctx, env->uc);
++            TCGv_ptr cpu_ptr = tcg_const_ptr(tcg_ctx, cpu);
++            tcg_gen_st8_i32(tcg_ctx, one, guard, offsetof(uc_x86_checked_guard, int3_exit));
++            tcg_gen_st8_i32(tcg_ctx, one, engine, offsetof(uc_engine, stop_request));
++            tcg_gen_st8_i32(tcg_ctx, one, cpu_ptr, offsetof(CPUState, exit_request));
++            tcg_temp_free_ptr(tcg_ctx, cpu_ptr);
++            tcg_temp_free_ptr(tcg_ctx, engine);
++            tcg_temp_free_ptr(tcg_ctx, guard);
++            tcg_temp_free_i32(tcg_ctx, one);
++
++            // End the current translated block normally. The execution loop
++            // observes exit_request before looking up another guest block.
++            tcg_gen_exit_tb(tcg_ctx, NULL, 0);
++            s->base.is_jmp = DISAS_NORETURN;
++            break;
++        }
++#endif
+         gen_interrupt(s, EXCP03_INT3, pc_start - s->cs_base, s->pc - s->cs_base);
+         break;
+     case 0xcd: /* int N */
+@@ -9181,6 +9301,28 @@
+             tcg_op = QTAILQ_FIRST(&tcg_ctx->ops);
+         }
+         tcg_op->args[1] = s->pc - pc_start;
++        const size_t length = s->pc - pc_start;
++        // The original hooks still run for unknown/invalid instructions,
++        // translations spanning pages, and encodings the wrapper corrects.
++        if (guard_select && length && length <= 15 &&
++            (pc_start & TARGET_PAGE_MASK) == ((s->pc - 1) & TARGET_PAGE_MASK)) {
++            uint8_t bytes[15];
++            for (size_t i = 0; i < length; ++i)
++                bytes[i] = cpu_ldub_code(env, pc_start + i);
++            if (env->uc->x86_checked_guard->eligible(bytes, length)) {
++                if (guard_select->opc == INDEX_op_call)
++                    guard_select->checked_code_hook = true;
++#if defined(__aarch64__) && defined(TARGET_X86_64) && defined(CONFIG_SOFTMMU)
++                    if (guard_sync_pc) {
++                        /* Use the same exact PC for the guard and CPU state. */
++                        tcg_op_remove(tcg_ctx, guard_sync_pc);
++                        guard_select->checked_code_hook_sync_pc = true;
++                    }
++#endif
++                else
++                    guard_select->args[1] = 1;
++            }
++        }
+     }
+
+     return s->pc;
+--- a/qemu/target/i386/unicorn.c
++++ b/qemu/target/i386/unicorn.c
+@@ -2087,3 +2087,112 @@
+ }
+
+ /* vim: set ts=4 sts=4 sw=4 et:  */
++#ifdef TARGET_X86_64
++#include <unicorn/x86-checked-ret.h>
++#include <unicorn/x86-resident-dispatch.h>
++
++void uc_x86_enable_owned_code_ram(uc_engine *uc)
++{
++    uc->x86_owned_code_ram = true;
++}
++
++static void read_dispatch_regs(const CPUX86State *env, uint64_t state[12])
++{
++    state[0] = env->eip;
++    state[1] = env->regs[R_ESP];
++    state[2] = env->segs[R_FS].base;
++    state[3] = env->regs[R_EAX];
++    state[4] = env->regs[R_EDI];
++    state[5] = env->regs[R_R11];
++    state[6] = env->regs[R_ESI];
++    state[7] = env->regs[R_EDX];
++    state[8] = env->regs[R_ECX];
++    state[9] = env->regs[R_R8];
++    state[10] = env->regs[R_R9];
++    state[11] = env->regs[R_EBP];
++}
++
++void uc_x86_read_resident_dispatch_regs(uc_engine *uc, uint64_t state[12])
++{
++    read_dispatch_regs(uc->cpu->env_ptr, state);
++}
++
++uc_err uc_x86_resume_resident_dispatch(uc_engine *uc)
++{
++    const CPUX86State *env = uc->cpu->env_ptr;
++    return uc_emu_start_resident_x86(uc, env->eip);
++}
++
++void uc_x86_write_resident_rax(uc_engine *uc, uint64_t value)
++{
++    CPUX86State *env = uc->cpu->env_ptr;
++    env->regs[R_EAX] = value;
++}
++
++bool uc_x86_read_resident_stack_word(uc_engine *uc, uint64_t address, uint64_t *word)
++{
++    const CPUX86State *env = uc->cpu->env_ptr;
++    if ((env->cr[0] & CR0_PG_MASK) || env->a20_mask != -1 || uc->snapshot_level ||
++        (uc->context_content & UC_CTL_CONTEXT_MEMORY)) {
++        return uc_mem_read(uc, address, word, sizeof(*word)) == UC_ERR_OK;
++    }
++    // The adapter has already proved an aligned word wholly in ordinary RAM.
++    // Use the same physical reader as uc_mem_read, which resolves the current
++    // memory map. Do not cache a host pointer or a previously read value.
++    return uc->read_mem(&uc->address_space_memory, address, (uint8_t *)word, sizeof(*word));
++}
++
++static bool commit_checked_ret(uc_engine *uc, CPUX86State *env, uint64_t pc,
++                               uint64_t rsp, uint64_t target, uint64_t state[12])
++{
++    const uint32_t required = HF_CS64_MASK | HF_LMA_MASK | HF_PE_MASK;
++    const uint32_t exceptional = HF_ADDSEG_MASK | HF_INHIBIT_IRQ_MASK |
++        HF_TF_MASK | HF_RF_MASK | HF_VM_MASK | HF_SMM_MASK | HF_SVME_MASK |
++        HF_GUEST_MASK | HF_MPX_EN_MASK | HF_MPX_IU_MASK;
++    if (uc->arch != UC_ARCH_X86 || uc->mode != UC_MODE_64 ||
++        !(uc->context_content & UC_CTL_CONTEXT_CPU) ||
++        (uc->context_content & UC_CTL_CONTEXT_MEMORY) ||
++        uc->snapshot_level || uc->nested_level ||
++        (uc->cpu->interrupt_request & ~CPU_INTERRUPT_EXITTB) ||
++        uc->cpu->exception_index != -1 || uc->cpu->singlestep_enabled ||
++        uc->cpu->halted) {
++        return false;
++    }
++    if (env->eip != pc || env->regs[R_ESP] != rsp ||
++        (env->hflags & required) != required || (env->hflags & exceptional) ||
++        (env->hflags2 & HF2_NPT_MASK) || !(env->efer & MSR_EFER_LMA) ||
++        env->segs[R_CS].base || env->segs[R_SS].base ||
++        (env->eflags & (TF_MASK | RF_MASK | VM_MASK)) ||
++        (env->cr[0] & (CR0_PE_MASK | CR0_PG_MASK)) != CR0_PE_MASK ||
++        env->a20_mask != -1 ||
++        (env->cr[4] & (1u << 23)) || /* CET, if supported by a later backend */
++        (env->dr[7] & (DR7_GLOBAL_BP_MASK | DR7_LOCAL_BP_MASK))) {
++        return false;
++    }
++
++    // In this mode an unprefixed near RET has no register/flag effects
++    // besides the 64-bit stack increment and the loaded canonical RIP.
++    env->regs[R_ESP] = rsp + 8;
++    env->eip = target;
++    read_dispatch_regs(env, state);
++    return true;
++}
++
++bool uc_x86_commit_checked_ret(uc_engine *uc, uc_context *context,
++                               uint64_t pc, uint64_t rsp, uint64_t target,
++                               uint64_t state[12])
++{
++    if (context->arch != UC_ARCH_X86 || context->mode != UC_MODE_64 ||
++        context->context_size != offsetof(CPUX86State, end_reset_fields)) {
++        return false;
++    }
++    return commit_checked_ret(uc, (CPUX86State *)context->data, pc, rsp, target, state);
++}
++
++bool uc_x86_commit_resident_checked_ret(uc_engine *uc, uint64_t pc,
++                                        uint64_t rsp, uint64_t target,
++                                        uint64_t state[12])
++{
++    return commit_checked_ret(uc, uc->cpu->env_ptr, pc, rsp, target, state);
++}
++#endif
+--- a/qemu/tcg/aarch64/tcg-target.inc.c
++++ b/qemu/tcg/aarch64/tcg-target.inc.c
+@@ -1544,6 +1544,55 @@
+     }
+ }
+
++#if defined(TARGET_X86_64) && defined(CONFIG_SOFTMMU)
++#include "unicorn/x86-checked-guard.h"
++
++#define TCG_REG_CHECKED_GUARD TCG_REG_X28
++#define TCG_REG_CHECKED_REMAINING TCG_REG_X27
++#define TCG_REG_CHECKED_NEEDS_CHECK TCG_REG_X26
++
++/* Hooks and other helpers can change the published count. Resync on every
++   returning call that might run one, including soft-MMU misses. */
++static void tcg_out_reload_checked_guard(TCGContext *s)
++{
++    if (s->checked_guard_regs) {
++        tcg_out_ld(s, TCG_TYPE_I64, TCG_REG_CHECKED_REMAINING,
++                   TCG_REG_CHECKED_GUARD,
++                   offsetof(uc_x86_checked_guard, remaining));
++    }
++    const TranslationBlock *tb = s->checked_guard_range;
++    if (tb) {
++        const TCGReg checkpoint = TCG_REG_X9, service = TCG_REG_X10;
++        const TCGReg base = TCG_REG_X11, length = TCG_REG_X12;
++        QEMU_BUILD_BUG_ON(offsetof(uc_x86_checked_guard, service_stop) !=
++                          offsetof(uc_x86_checked_guard, checkpoint) + 8);
++        tcg_out_insn(s, 3314, LDP, checkpoint, service, TCG_REG_CHECKED_GUARD,
++                     offsetof(uc_x86_checked_guard, checkpoint), 1, 0);
++        tcg_out_movi(s, TCG_TYPE_I64, base, tb->pc);
++        tcg_out_movi(s, TCG_TYPE_I64, length, tb->size);
++        tcg_out_insn(s, 3502, SUB, TCG_TYPE_I64, checkpoint, checkpoint, base);
++        tcg_out_insn(s, 3502, SUB, TCG_TYPE_I64, service, service, base);
++        tcg_out_cmp(s, TCG_TYPE_I64, checkpoint, length, false);
++        /* CCMP service, length, #0, HS. If checkpoint was already inside
++           the range, preserve the unsigned lower condition (C=0). */
++        tcg_out32(s, 0xfa402000u | (length << 16) | (service << 5));
++        /* CSET Wneeds_check, LO (alias of CSINC Wd, WZR, WZR, HS). */
++        tcg_out_insn_3506(s, I3506_CSINC, TCG_TYPE_I32,
++                           TCG_REG_CHECKED_NEEDS_CHECK, TCG_REG_XZR,
++                           TCG_REG_XZR, TCG_COND_GEU);
++        /* x86 enters each instruction boundary at most once within a TB.
++           Helpers that can change the count refresh this conservative test. */
++        tcg_out_insn(s, 3402, UBFM, TCG_TYPE_I32, checkpoint,
++                     TCG_REG_CHECKED_REMAINING, 0, 0, 9);
++        tcg_out_cmp(s, TCG_TYPE_I32, checkpoint, tb->icount, true);
++        tcg_out_insn_3506(s, I3506_CSINC, TCG_TYPE_I32, checkpoint,
++                           TCG_REG_XZR, TCG_REG_XZR, TCG_COND_GTU);
++        tcg_out_insn(s, 3510, ORR, TCG_TYPE_I32, TCG_REG_CHECKED_NEEDS_CHECK,
++                     TCG_REG_CHECKED_NEEDS_CHECK, checkpoint);
++    }
++}
++#endif
++
+ #ifdef CONFIG_SOFTMMU
+ #include "../tcg-ldst.inc.c"
+
+@@ -1581,13 +1630,24 @@
+     tcg_out_insn(s, 3406, ADR, rd, offset);
+ }
+
++static bool tcg_force_slowmem(TCGContext *s)
++{
++#if defined(PS5_EXPERIMENTAL_PAGE_HOOK_TLB) && defined(TARGET_I386)
++    /* Hooked physical pages get forced TLB misses at fill time. The branch
++       form must stay fixed for cached blocks across hook additions. */
++    return false;
++#else
++    return tcg_uc_has_hookmem(s);
++#endif
++}
++
+ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
+ {
+     TCGMemOpIdx oi = lb->oi;
+     MemOp opc = get_memop(oi);
+     MemOp size = opc & MO_SIZE;
+
+-    const int type = tcg_uc_has_hookmem(s) ? R_AARCH64_JUMP26 : R_AARCH64_CONDBR19;
++    const int type = tcg_force_slowmem(s) ? R_AARCH64_JUMP26 : R_AARCH64_CONDBR19;
+     if (!patch_reloc(lb->label_ptr[0], type, (intptr_t)s->code_ptr, 0)) {
+         return false;
+     }
+@@ -1597,6 +1657,9 @@
+     tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_X2, oi);
+     tcg_out_adr(s, TCG_REG_X3, lb->raddr);
+     tcg_out_call(s, qemu_ld_helpers[opc & (MO_BSWAP | MO_SIZE)]);
++#ifdef TARGET_X86_64
++    tcg_out_reload_checked_guard(s);
++#endif
+     if (opc & MO_SIGN) {
+         tcg_out_sxt(s, lb->type, size, lb->datalo_reg, TCG_REG_X0);
+     } else {
+@@ -1613,7 +1676,7 @@
+     MemOp opc = get_memop(oi);
+     MemOp size = opc & MO_SIZE;
+
+-    const int type = tcg_uc_has_hookmem(s) ? R_AARCH64_JUMP26 : R_AARCH64_CONDBR19;
++    const int type = tcg_force_slowmem(s) ? R_AARCH64_JUMP26 : R_AARCH64_CONDBR19;
+     if (!patch_reloc(lb->label_ptr[0], type, (intptr_t)s->code_ptr, 0)) {
+         return false;
+     }
+@@ -1624,6 +1687,9 @@
+     tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_X3, oi);
+     tcg_out_adr(s, TCG_REG_X4, lb->raddr);
+     tcg_out_call(s, qemu_st_helpers[opc & (MO_BSWAP | MO_SIZE)]);
++#ifdef TARGET_X86_64
++    tcg_out_reload_checked_guard(s);
++#endif
+     tcg_out_goto(s, lb->raddr);
+     return true;
+ }
+@@ -1714,7 +1780,7 @@
+     /* If not equal, we jump to the slow path. */
+     *label_ptr = s->code_ptr;
+     // Unicorn: fast path if hookmem is not enabled
+-    if (!tcg_uc_has_hookmem(s))
++    if (!tcg_force_slowmem(s))
+         tcg_out_insn(s, 3202, B_C, TCG_COND_NE, 0);
+     else
+         tcg_out_insn(s, 3206, B, 0);
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -292,6 +292,7 @@
+ }
+
+ #include "tcg-target.inc.c"
++#include "unicorn/x86-checked-guard.h"
+
+ /* compare a pointer @ptr and a tb_tc @s */
+ static int ptr_cmp_tb_tc(const void *ptr, const struct tb_tc *s)
+@@ -1444,6 +1445,13 @@
+
+     info = g_hash_table_lookup(tcg_ctx->helper_table, (gpointer)func);
+     flags = info->flags;
++#if defined(__aarch64__) && defined(TARGET_X86_64) && defined(CONFIG_SOFTMMU)
++    if (tcg_ctx->uc->x86_checked_guard && func == (void *)HELPER(check_exit_request)) {
++        /* The helper reads synchronized state if it exits. Every return
++           leaves the globals intact. */
++        flags |= TCG_CALL_NO_WRITE_GLOBALS;
++    }
++#endif
+     sizemask = info->sizemask;
+
+ #if defined(__sparc__) && !defined(__arch64__)
+@@ -3556,6 +3564,153 @@
+ #define STACK_DIR(x) (x)
+ #endif
+
++#if defined(__aarch64__) && defined(TARGET_X86_64) && defined(CONFIG_SOFTMMU)
++static void tcg_out_constant_call_args(TCGContext *s, TCGOp *op, int count)
++{
++    for (int i = 0; i < count; ++i) {
++        TCGTemp *ts = arg_temp(op->args[i]);
++        tcg_out_movi(s, ts->type, tcg_target_call_iarg_regs[i], ts->val);
++    }
++}
++
++/* The direct code callback consumes the guest PC explicitly. Keep the
++   check_exit_request helper inline so its return PC still maps to the
++   instruction in the TB restore table. */
++typedef struct TCGCheckedHookSlow {
++    struct TCGCheckedHookSlow *next;
++    tcg_insn_unit *callback;
++    tcg_insn_unit *resume;
++    tcg_insn_unit *reject[5];
++    size_t reject_count;
++    tcg_insn_unit *range_check;
++    tcg_insn_unit *range_resume;
++    tcg_target_long args[4];
++} TCGCheckedHookSlow;
++
++static void tcg_out_checked_comparisons(TCGContext *s,
++                                             TCGCheckedHookSlow *slow)
++{
++    const TCGReg pc = TCG_REG_X1, checkpoint = TCG_REG_X9, service = TCG_REG_X10;
++    const TCGReg left = TCG_REG_CHECKED_REMAINING;
++    tcg_out_cmp(s, TCG_TYPE_I64, left, 1, true);
++    slow->reject[slow->reject_count++] = s->code_ptr;
++    tcg_out_insn(s, 3202, B_C, TCG_COND_LEU, 0);
++    tcg_out_insn(s, 3402, UBFM, TCG_TYPE_I32, checkpoint, left, 0, 0, 9);
++    tcg_out_cmp(s, TCG_TYPE_I32, checkpoint, 1, true);
++    slow->reject[slow->reject_count++] = s->code_ptr;
++    tcg_out_insn(s, 3202, B_C, TCG_COND_EQ, 0);
++
++    QEMU_BUILD_BUG_ON(offsetof(uc_x86_checked_guard, service_stop) !=
++                      offsetof(uc_x86_checked_guard, checkpoint) + 8);
++    tcg_out_insn(s, 3314, LDP, checkpoint, service, TCG_REG_CHECKED_GUARD,
++                 offsetof(uc_x86_checked_guard, checkpoint), 1, 0);
++    tcg_out_cmp(s, TCG_TYPE_I64, pc, checkpoint, false);
++    slow->reject[slow->reject_count++] = s->code_ptr;
++    tcg_out_insn(s, 3202, B_C, TCG_COND_EQ, 0);
++    tcg_out_cmp(s, TCG_TYPE_I64, pc, service, false);
++    slow->reject[slow->reject_count++] = s->code_ptr;
++    tcg_out_insn(s, 3202, B_C, TCG_COND_EQ, 0);
++}
++
++static int tcg_out_finalize_checked_hooks(TCGContext *s)
++{
++    for (TCGCheckedHookSlow *slow = s->checked_hook_slow;
++         slow; slow = slow->next) {
++        if (slow->range_check) {
++            if (!reloc_pc19(slow->range_check, s->code_ptr)) {
++                return -2;
++            }
++            tcg_out_checked_comparisons(s, slow);
++            tcg_out_goto(s, slow->range_resume);
++        }
++        for (size_t i = 0; i < slow->reject_count; ++i) {
++            if (!reloc_pc19(slow->reject[i], s->code_ptr)) {
++                return -2;
++            }
++        }
++        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_X0, slow->args[0]);
++        tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_X1, slow->args[1]);
++        tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_X2, slow->args[2]);
++        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_X3, slow->args[3]);
++        tcg_out_call(s, slow->callback);
++        tcg_out_reload_checked_guard(s);
++        tcg_out_goto(s, slow->resume);
++        if (unlikely((void *)s->code_ptr > s->code_gen_highwater)) {
++            return -1;
++        }
++    }
++    return 0;
++}
++
++static void tcg_out_checked_code_hook(TCGContext *s, TCGOp *op,
++                                      tcg_insn_unit *func_addr)
++{
++    const TCGReg guard = TCG_REG_CHECKED_GUARD;
++    const TCGReg left = TCG_REG_CHECKED_REMAINING;
++    const TCGReg pc = TCG_REG_X1, tmp = TCG_REG_X9;
++    TCGCheckedHookSlow *slow = tcg_malloc(s, sizeof(*slow));
++    slow->next = s->checked_hook_slow;
++    slow->callback = func_addr;
++    slow->range_check = NULL;
++    slow->reject_count = 0;
++    for (int i = 0; i < ARRAY_SIZE(slow->args); ++i) {
++        slow->args[i] = arg_temp(op->args[i])->val;
++    }
++    s->checked_hook_slow = slow;
++
++    tcg_out_movi(s, TCG_TYPE_I64, pc, slow->args[1]);
++    if (op->checked_code_hook_sync_pc) {
++        tcg_out_st(s, TCG_TYPE_I64, pc, TCG_AREG0, offsetof(CPUX86State, eip));
++    }
++
++    /* Cancellation is checked for every instruction, independently of
++       the statically bounded budget and exact-PC checks. */
++    tcg_out_ldst(s, I3312_LDRB, tmp, guard,
++                 offsetof(uc_x86_checked_guard, cancelled), 0);
++    slow->reject[slow->reject_count++] = s->code_ptr;
++    tcg_out_insn(s, 3201, CBNZ, TCG_TYPE_I32, tmp, 0);
++
++    const TranslationBlock *tb = s->checked_guard_range;
++    if (tb && (target_ulong)slow->args[1] - tb->pc < tb->size) {
++        slow->range_check = s->code_ptr;
++        tcg_out_insn(s, 3201, CBNZ, TCG_TYPE_I32, TCG_REG_CHECKED_NEEDS_CHECK, 0);
++        slow->range_resume = s->code_ptr;
++    } else {
++        tcg_out_checked_comparisons(s, slow);
++    }
++
++    tcg_out_insn(s, 3401, SUBI, TCG_TYPE_I64, left, left, 1);
++    QEMU_BUILD_BUG_ON(offsetof(uc_x86_checked_guard, instruction_pc) !=
++                      offsetof(uc_x86_checked_guard, remaining) + 8);
++    tcg_out_insn(s, 3314, STP, left, pc, guard,
++                 offsetof(uc_x86_checked_guard, remaining), 1, 0);
++    tcg_out_movi(s, TCG_TYPE_I64, tmp, -1);
++    tcg_out_st(s, TCG_TYPE_I64, tmp, guard,
++               offsetof(uc_x86_checked_guard, saved_start));
++    tcg_out_movi(s, TCG_TYPE_I32, tmp, 1);
++    tcg_out_ldst(s, I3312_STRB, tmp, guard,
++                 offsetof(uc_x86_checked_guard, started), 0);
++
++    slow->resume = s->code_ptr;
++}
++
++static void tcg_out_checked_exit_request(TCGContext *s, TCGOp *op,
++                                         tcg_insn_unit *func_addr)
++{
++    const ptrdiff_t offset = offsetof(ArchCPU, neg.icount_decr.u32)
++                             - (ptrdiff_t)offsetof(ArchCPU, env);
++    tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_TMP, TCG_AREG0, offset);
++    tcg_insn_unit *skip = s->code_ptr;
++    tcg_out32(s, 0);
++    tcg_out_constant_call_args(s, op, 2);
++    tcg_out_call(s, func_addr);
++    const uint32_t distance = s->code_ptr - skip;
++    g_assert(distance < (1u << 13));
++    /* TBZ Wtmp, #31, after_call, matching cpu_loop_exit_requested(). */
++    *skip = 0x36000000u | (31u << 19) | (distance << 5) | TCG_REG_TMP;
++}
++#endif
++
+ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
+ {
+     const int nb_oargs = TCGOP_CALLO(op);
+@@ -3587,8 +3742,25 @@
+         nb_regs = nb_iargs;
+     }
+
++#if defined(__aarch64__) && defined(TARGET_X86_64) && defined(CONFIG_SOFTMMU)
++    bool checked_hook = s->checked_guard_regs && op->checked_code_hook &&
++                        nb_iargs == 4 && !nb_oargs;
++    bool checked_exit = s->uc->x86_checked_guard && nb_iargs == 2 &&
++                        !nb_oargs && func_addr == (void *)HELPER(check_exit_request);
++    bool defer_args = checked_hook || checked_exit;
++    for (i = 0; defer_args && i < nb_iargs; ++i) {
++        TCGTemp *arg = arg_temp(op->args[i]);
++        defer_args = arg && arg->val_type == TEMP_VAL_CONST;
++    }
++    if (defer_args) {
++        nb_regs = 0;
++    }
++#else
++    const bool defer_args = false;
++#endif
++
+     /* assign stack slots first */
+-    call_stack_size = (nb_iargs - nb_regs) * sizeof(tcg_target_long);
++    call_stack_size = defer_args ? 0 : (nb_iargs - nb_regs) * sizeof(tcg_target_long);
+     call_stack_size = (call_stack_size + TCG_TARGET_STACK_ALIGN - 1) &
+         ~(TCG_TARGET_STACK_ALIGN - 1);
+     allocate_args = (call_stack_size > TCG_STATIC_CALL_ARGS_SIZE);
+@@ -3599,7 +3771,7 @@
+     }
+
+     stack_offset = TCG_TARGET_CALL_STACK_OFFSET;
+-    for (i = nb_regs; i < nb_iargs; i++) {
++    for (i = nb_regs; !defer_args && i < nb_iargs; i++) {
+         arg = op->args[nb_oargs + i];
+ #ifdef TCG_TARGET_STACK_GROWSUP
+         stack_offset -= sizeof(tcg_target_long);
+@@ -3672,7 +3844,22 @@
+         save_globals(s, allocated_regs);
+     }
+
++#if defined(__aarch64__) && defined(TARGET_X86_64) && defined(CONFIG_SOFTMMU)
++    if (defer_args && checked_hook) {
++        tcg_out_checked_code_hook(s, op, func_addr);
++    } else if (defer_args && checked_exit) {
++        tcg_out_checked_exit_request(s, op, func_addr);
++    } else {
++        if (op->checked_code_hook_sync_pc) {
++            tcg_out_st(s, TCG_TYPE_I64, TCG_REG_X1, TCG_AREG0,
++                       offsetof(CPUX86State, eip));
++        }
++        tcg_out_call(s, func_addr);
++        tcg_out_reload_checked_guard(s);
++    }
++#else
+     tcg_out_call(s, func_addr);
++#endif
+
+     /* assign output registers and emit moves if needed */
+     for(i = 0; i < nb_oargs; i++) {
+@@ -3758,6 +3945,37 @@
+ #endif
+ #ifdef TCG_TARGET_NEED_POOL_LABELS
+     s->pool_labels = NULL;
++#endif
++
++#if defined(__aarch64__) && defined(TARGET_X86_64) && defined(CONFIG_SOFTMMU)
++    /* These host registers are callee-saved and reserved only for TBs
++       with inline guards. Each TB initializes them, including when linked. */
++    s->checked_hook_slow = NULL;
++    s->checked_guard_regs = false;
++    s->checked_guard_range = NULL;
++    if (s->uc->x86_checked_guard) {
++        unsigned checked_insns = 0;
++        QTAILQ_FOREACH(op, &s->ops, link) {
++            checked_insns += op->checked_code_hook;
++        }
++        s->checked_guard_regs = checked_insns != 0;
++        if (checked_insns >= 4) {
++            s->checked_guard_range = tb;
++        }
++    }
++    tcg_regset_reset_reg(s->reserved_regs, TCG_REG_CHECKED_GUARD);
++    tcg_regset_reset_reg(s->reserved_regs, TCG_REG_CHECKED_REMAINING);
++    tcg_regset_reset_reg(s->reserved_regs, TCG_REG_CHECKED_NEEDS_CHECK);
++    if (s->checked_guard_range) {
++        tcg_regset_set_reg(s->reserved_regs, TCG_REG_CHECKED_NEEDS_CHECK);
++    }
++    if (s->checked_guard_regs) {
++        tcg_regset_set_reg(s->reserved_regs, TCG_REG_CHECKED_GUARD);
++        tcg_regset_set_reg(s->reserved_regs, TCG_REG_CHECKED_REMAINING);
++        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_CHECKED_GUARD,
++                     (intptr_t)s->uc->x86_checked_guard);
++        tcg_out_reload_checked_guard(s);
++    }
+ #endif
+
+ #ifndef NDEBUG
+@@ -3842,6 +4060,12 @@
+     /* Generate TB finalization at the end of block */
+ #ifdef TCG_TARGET_NEED_LDST_LABELS
+     i = tcg_out_ldst_finalize(s);
++    if (i < 0) {
++        return i;
++    }
++#endif
++#if defined(__aarch64__) && defined(TARGET_X86_64) && defined(CONFIG_SOFTMMU)
++    i = tcg_out_finalize_checked_hooks(s);
+     if (i < 0) {
+         return i;
+     }
+--- a/uc.c
++++ b/uc.c
+@@ -909,14 +909,50 @@
+     return UC_ERR_OK;
+ }
+
++static int bsearch_mapped_blocks(const uc_engine *uc, uint64_t address);
++
++// Short-lived view, only for checked engine host copies. No pointer
++// survives a protection/mapping change. The guest operand API checks
++// permissions separately and ordinary host writes never target code here.
++static uint8_t *checked_ram(uc_engine *uc, uint64_t addr, uint64_t n, bool store)
++{
++    if (!uc->x86_checked_guard || !uc->init_done || !n || uc->snapshot_level || n > UINT64_MAX - addr)
++        return NULL;
++    // Cache an index only. Consult the current map and permission on
++    // every access, even after a split, unmap or array reallocation.
++    uint32_t *hint = &uc->checked_ram_hint[((addr >> 12) ^ (addr >> 19)) & 127];
++    uint32_t i = *hint;
++    if (i >= uc->mapped_block_count || addr < uc->mapped_blocks[i]->addr ||
++        addr >= uc->mapped_blocks[i]->end) {
++        i = bsearch_mapped_blocks(uc, addr);
++        if (i >= uc->mapped_block_count) return NULL;
++        *hint = i;
++    }
++    MemoryRegion *mr = uc->mapped_blocks[i];
++    if (!mr || !mr->ram || !mr->enabled || mr->subpage || mr->is_iommu ||
++        mr->container != uc->system_memory || addr < mr->addr || addr+n > mr->end ||
++        !QTAILQ_EMPTY(&mr->subregions) || !(mr->perms & UC_PROT_READ) ||
++        (store && (mr->readonly || mr->perms != (UC_PROT_READ | UC_PROT_WRITE))))
++        return NULL;
++    RAMBlock *block = mr->ram_block;
++    if (!block || !block->host || block->mr != mr || block->flags ||
++        addr+n-mr->addr > block->used_length)
++        return NULL;
++    return block->host + (addr - mr->addr);
++}
++
+ UNICORN_EXPORT
+ uc_err uc_mem_read(uc_engine *uc, uint64_t address, void *_bytes, uint64_t size)
+ {
+     uint64_t count = 0, len;
+     uint8_t *bytes = _bytes;
+
++    uint8_t *ram = checked_ram(uc, address, size, false);
++    if (ram) {
++        memmove(bytes, ram, size);
++        return UC_ERR_OK;
++    }
+     UC_INIT(uc);
+-
+     if (!check_mem_area(uc, address, size)) {
+         restore_jit_state(uc);
+         return UC_ERR_READ_UNMAPPED;
+@@ -955,8 +991,12 @@
+     uint64_t count = 0, len;
+     const uint8_t *bytes = _bytes;
+
++    uint8_t *ram = checked_ram(uc, address, size, true);
++    if (ram) {
++        memmove(ram, bytes, size);
++        return UC_ERR_OK;
++    }
+     UC_INIT(uc);
+-
+     if (!check_mem_area(uc, address, size)) {
+         restore_jit_state(uc);
+         return UC_ERR_WRITE_UNMAPPED;
+@@ -1072,9 +1112,8 @@
+     list_clear(&uc->hooks_to_del);
+ }
+
+-UNICORN_EXPORT
+-uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+-                    uint64_t timeout, size_t count)
++static uc_err emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
++                        uint64_t timeout, size_t count, bool keep_rip)
+ {
+     uc_err err;
+
+@@ -1127,7 +1166,9 @@
+             uc_reg_write(uc, UC_X86_REG_EIP, &begin_pc32);
+             break;
+         case UC_MODE_64:
+-            uc_reg_write(uc, UC_X86_REG_RIP, &begin);
++            if (!keep_rip) {
++                uc_reg_write(uc, UC_X86_REG_RIP, &begin);
++            }
+             break;
+         }
+         break;
+@@ -1254,6 +1295,23 @@
+ }
+
+ UNICORN_EXPORT
++uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
++                    uint64_t timeout, size_t count)
++{
++    return emu_start(uc, begin, until, timeout, count, false);
++}
++
++#ifdef UNICORN_HAS_X86
++uc_err uc_emu_start_resident_x86(uc_engine *uc, uint64_t rip)
++{
++    assert(uc->init_done && uc->arch == UC_ARCH_X86 && uc->mode == UC_MODE_64);
++    // The resident context already holds RIP. Do not request a quit and
++    // re-entry through the writable program-counter register API.
++    return emu_start(uc, rip, UINT64_MAX, 0, 0, true);
++}
++#endif
++
++UNICORN_EXPORT
+ uc_err uc_emu_stop(uc_engine *uc)
+ {
+     UC_INIT(uc);
+@@ -1912,6 +1970,15 @@
+     int i = 0;
+
+     UC_INIT(uc);
++
++#if defined(PS5_EXPERIMENTAL_PAGE_HOOK_TLB) && defined(__aarch64__)
++    /* Invalidate already classified entries, including the victim TLB.
++       Generated x86 blocks continue to use the same comparison branch. */
++    if (uc->arch == UC_ARCH_X86 &&
++        (type & (UC_HOOK_MEM_READ | UC_HOOK_MEM_READ_AFTER | UC_HOOK_MEM_WRITE))) {
++        uc->tcg_flush_tlb(uc);
++    }
++#endif
+
+     struct hook *hook = calloc(1, sizeof(struct hook));
+     if (hook == NULL) {
+@@ -2051,6 +2118,12 @@
+                                  uc);
+             g_hash_table_remove_all(hook->hooked_regions);
+             hook->to_delete = true;
++#if defined(PS5_EXPERIMENTAL_PAGE_HOOK_TLB) && defined(__aarch64__)
++            if (uc->arch == UC_ARCH_X86 && (i == UC_HOOK_MEM_READ_IDX ||
++                i == UC_HOOK_MEM_READ_AFTER_IDX || i == UC_HOOK_MEM_WRITE_IDX)) {
++                uc->tcg_flush_tlb(uc);
++            }
++#endif
+             uc->hooks_count[i]--;
+             hook_append(&uc->hooks_to_del, hook);
+         }
+@@ -3068,3 +3141,13 @@
+             (double)(end - tracer->starts[loc]) / (double)(1000));
+ }
+ #endif
++
++#include "unicorn/x86-checked-guard.h"
++UNICORN_EXPORT uc_err uc_x86_set_checked_guard(uc_engine *uc,
++                                               uc_x86_checked_guard *guard)
++{
++    if (!uc || uc->arch != UC_ARCH_X86 || !guard || !guard->eligible)
++        return UC_ERR_ARG;
++    uc->x86_checked_guard = guard;
++    return UC_ERR_OK;
++}

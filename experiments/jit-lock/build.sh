@@ -1,19 +1,24 @@
 #!/bin/bash
-# Use a private copy of the pinned recipe. Only read external dependencies.
+# Build only from the hash-pinned Unicorn 2.1.4 release archive.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-input=$(cd "${1:?pass the realtime-33ms directory}" && pwd)
+archive=${1:?pass unicorn-2.1.4.tar.gz}
 mode=${2:-opt}
-case "$mode" in opt|compare|counts) ;; *) echo "expected opt, compare or counts" >&2; exit 2;; esac
-mkdir -p "$here/../../build"
-work=$(mktemp -d "$here/../../build/jit-lock.XXXXXXXX")
+case "$mode" in opt|compare|counts|install) ;; *) echo "expected opt, compare, counts or install" >&2; exit 2;; esac
+if [[ $mode == install ]]; then
+    mkdir -p "${3:?pass an output directory}"
+    work=$(mktemp -d "$3/build.XXXXXXXX")
+else
+    mkdir -p "$here/../../build"
+    work=$(mktemp -d "$here/../../build/jit-lock.XXXXXXXX")
+fi
 work=$(cd "$work" && pwd)
 echo "Working in $work"
-cp "$input/prepare-cpu.sh" "$work/"
-for dir in patches deps; do ln -s "$input/$dir" "$work/$dir"; done
-bash "$work/prepare-cpu.sh" --source-only
-sources=("$work"/cpu-build.*/unicorn-2.1.4)
-src=${sources[0]}
+cp "$archive" "$work/source.tar.gz"
+(cd "$work" && echo "ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4  source.tar.gz" | shasum -a 256 -c -)
+tar -xzf "$work/source.tar.gz" -C "$work"
+src="$work/unicorn-2.1.4"
+patch -s -l -F0 -d "$src" -p1 < "$here/runtime.patch"
 probe_flags=(-O3 -Wall -arch arm64)
 if [[ $mode == counts ]]; then
     # Diagnostic builds only. Count actual calls in this thread, including
@@ -33,12 +38,17 @@ build_probe() {
     local prefix="$work/$1"
     cmake --build "$work/out" --parallel 2
     cmake --install "$work/out" --prefix "$prefix"
+    if [[ $mode == install ]]; then return; fi
     clang "${probe_flags[@]}" -I"$prefix/include" "$here/probe.c" \
         "$prefix/lib/libunicorn.a" -o "$prefix/probe"
     echo "Testing $1"
     "$prefix/probe" | tee "$prefix/results.txt"
 }
-if [[ $mode != opt ]]; then build_probe base; fi
-patch -s -d "$src" -p1 < "$here/dispatch.patch"
+if [[ $mode == compare || $mode == counts ]]; then build_probe base; fi
+patch -s -l -F0 -d "$src" -p1 < "$here/dispatch.patch"
 build_probe opt
 if [[ $mode != counts ]]; then echo "UNICORN_ROOT=$work/opt"; fi
+if [[ $mode == install ]]; then
+    printf '%s\n' "$work/opt" > "$work/prefix"
+    mv "$work/prefix" "$3/prefix"
+fi

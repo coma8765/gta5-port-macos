@@ -140,3 +140,14 @@ All six runs matched on four RGBA checkpoint hashes, frame order, dispatch
 counts and fast service returns. Only frames 963 and 964 reported nonblack
 pixels. This sequence measures opening and loading performance. Recheck on
 sustained gameplay before choosing defaults from these timings.
+
+## Gameplay comparisons
+
+Use the same build settings, input replay and instrumentation. Freeze a unique dispatch sequence from the baseline load, an offset from its first frame to steady gameplay and an expected dispatch range. For example, the following run uses a 23-frame sample starting nine frames after the marker.
+
+```sh
+python3 tools/cpu_bench.py control/live.log candidate/live.log \
+  --marker 88015,29619,27707 --skip 9 --frames 23 --dispatches 28000 31000
+```
+
+These values only describe that replay. Other recordings need their own marker. Compare frame order, captures and guest state separately. CPU elapsed time excludes rendering, shader preparation and presentation.

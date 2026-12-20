@@ -1,22 +1,18 @@
-# Optional Apple Silicon Unicorn dispatch patch
+# Checked Unicorn on Apple silicon
 
-Run from the checkout on a physical Apple Silicon Mac. Supply the directory
-containing the pinned prepare-cpu.sh, patches and deps.
+The default native Release recipe uses the source archive from the [build guide](../../README.md). CMake looks for an explicit PS5_UNICORN_ARCHIVE, then unicorn-2.1.4.tar.gz under UNICORN_ROOT and the build directory's deps folder. A missing archive leaves a prebuilt installation usable. Explicit bad archives fail verification. No dependency is downloaded at configure time.
+
+The patches apply to the [Unicorn 2.1.4 release](https://github.com/unicorn-engine/unicorn/tree/2.1.4) under the upstream GPLv2 license. runtime.patch combines the checked instruction guard, memory and TLB paths, register access and resident dispatch changes. dispatch.patch implements the protection policy below. The build creates a separate private prefix keyed by archive, script, patches and toolchain. Existing external installations stay untouched.
+
+For standalone probes, run these commands on a physical Apple silicon Mac.
 
 ```sh
-experiments/jit-lock/build.sh ../../realtime-33ms
-experiments/jit-lock/build.sh ../../realtime-33ms compare
-experiments/jit-lock/build.sh ../../realtime-33ms counts
+experiments/jit-lock/build.sh build/deps/unicorn-2.1.4.tar.gz
+experiments/jit-lock/build.sh build/deps/unicorn-2.1.4.tar.gz compare
+experiments/jit-lock/build.sh build/deps/unicorn-2.1.4.tar.gz counts
 ```
 
-The default builds and tests the candidate. Use the printed UNICORN_ROOT
-with the parent build.sh and relink the CPU consumer. Omit this override
-to use the stock experimental library again. Each invocation extracts a
-fresh copy under ignored build/, uses the recipe's archive check and patch
-order, then builds x86 in arm64 Release with two jobs. No default build
-target changes. Compare builds both versions. Counts adds a thread-local
-counter inside Unicorn's protection wrapper to both versions for diagnostics.
-Use the uninstrumented builds for timing and integration.
+The first command builds and tests the optimized library. Compare builds both dispatch policies. Counts instruments the wrapper for diagnostics only. Use the uninstrumented output for timing.
 
 ## Protection model
 
