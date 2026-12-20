@@ -17,7 +17,9 @@ inline constexpr std::string_view attr_init = "dQHWEsJtoE4", attr_type = "mDmgMO
     mutex_init = "ttHNfU+qDBU", mutex_lock = "7H0iTOciTLo", mutex_try = "K-jXhbt2gn4",
     mutex_unlock = "2Z+PpY6CaJg", mutex_destroy = "ltCfaGr2JGE",
     rw_init = "ytQULN-nhL4", rw_read = "iGjsr1WAtI0", rw_write = "sIlRvQqsN2Y",
-    rw_unlock = "EgmLo6EWgso", rw_destroy = "1471ajPzxh0";
+    rw_unlock = "EgmLo6EWgso", rw_destroy = "1471ajPzxh0",
+    cond_init = "0TyVk4MSLt0", cond_destroy = "RXXqi4CtF8w",
+    cond_signal = "2MOy+rUfuhQ", cond_broadcast = "mkx2fVhNMsg";
 
 // Same revision, data/stubs/by_library/libkernel.txt. These are separate
 // library exports even when the underlying operation is shared.
@@ -35,7 +37,7 @@ inline constexpr auto scoped_posix_nids = [] {
     using namespace scoped_posix;
     return std::array{attr_init, attr_type, attr_protocol, attr_destroy, mutex_init, mutex_lock,
                       mutex_try, mutex_unlock, mutex_destroy, rw_init, rw_read, rw_write, rw_unlock, rw_destroy,
-                      thread_self};
+                      thread_self, cond_init, cond_destroy, cond_signal, cond_broadcast};
 }();
 
 inline constexpr auto scoped_pthread_nids = [] {
@@ -44,12 +46,12 @@ inline constexpr auto scoped_pthread_nids = [] {
     return nids;
 }();
 
-// AnyPS5 7251c7a8, core/libs/prx/libkernel/Pthread/{Posix,src}/{Mutex,Rwlock}.cpp.
+// AnyPS5 7251c7a8, core/libs/prx/libkernel/Pthread/{Posix,src}/{Mutex,Rwlock,Cond}.cpp.
 // One instance per single-threaded startup. No host locks, guest pointers
 // interpreted as host addresses, or priority scheduling. The guest owns an
 // eight-byte slot. Its opaque token is valid only at its original address.
 class ScopedPosix {
-    enum class Kind { attribute, mutex, rwlock };
+    enum class Kind { attribute, mutex, rwlock, condition };
     enum Type : uint32_t { error_check = 1, recursive, normal, adaptive };
     enum Error : uint32_t { permission = 1, deadlock = 11, no_memory = 12, fault = 14,
                             busy = 16, invalid = 22, again = 35 };
@@ -103,8 +105,48 @@ class ScopedPosix {
     uint32_t operate(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r, bool kernel) {
         using namespace scoped_posix;
         const auto slot = r.rdi;
+        const bool condition = nid == cond_init || nid == cond_destroy ||
+                               nid == cond_signal || nid == cond_broadcast;
+        if (condition && !slot) return invalid;
+        if (nid == cond_init) {
+            if (slot % 8) return fault;
+            if (r.rsi) {
+                uint64_t handle{};
+                if (!read(memory, r.rsi, handle)) return fault;
+                if (handle) return invalid; // Only default condition attributes are modeled.
+            }
+            auto it = entries.find(slot);
+            if (it == entries.end()) return create(memory, slot, Kind::condition, {});
+            // The pinned initializer replaces an existing condition. Never
+            // replace another object's slot or retire a mismatched token.
+            if (it->second.kind != Kind::condition) return busy;
+            uint64_t current{};
+            if (!read(memory, slot, current)) return fault;
+            if (current != it->second.token) return invalid;
+            if (next > UINT64_MAX - 8) return no_memory;
+            if (!write(memory, slot, next)) return fault;
+            it->second.token = next;
+            next += 8;
+            return 0;
+        }
         uint64_t token{};
         if (!read(memory, slot, token)) return fault;
+        if (condition) {
+            auto it = entries.find(slot);
+            if (it == entries.end()) {
+                if (token) return invalid;
+                if (nid == cond_destroy) return 0;
+                return create(memory, slot, Kind::condition, {});
+            }
+            if (it->second.kind != Kind::condition || it->second.token != token) return invalid;
+            // No wait operations are registered in single-threaded startup.
+            // A notification with no waiters leaves no pending signal.
+            if (nid == cond_destroy) {
+                if (!write(memory, slot, 1)) return fault;
+                entries.erase(it);
+            }
+            return 0;
+        }
         if (nid == attr_init) return create(memory, slot, Kind::attribute, {});
         if (nid == mutex_init) {
             Attributes attr;

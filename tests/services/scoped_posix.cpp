@@ -103,6 +103,46 @@ int main() {
         require(std::string_view(e.what()) == "unsupported_scoped_posix", "wrong unsupported error");
     }
 
+    constexpr uint64_t cond = 120;
+    require(scoped_posix_nids[14] == thread_self && scoped_posix_nids.size() == 19 &&
+            scoped_posix_nids[15] == "0TyVk4MSLt0" && scoped_posix_nids[16] == "RXXqi4CtF8w" &&
+            scoped_posix_nids[17] == "2MOy+rUfuhQ" && scoped_posix_nids[18] == "mkx2fVhNMsg",
+            "condition NIDs must append to existing catalog");
+    for (auto nid : {cond_init, cond_destroy, cond_signal, cond_broadcast})
+        require(call(nid, 0) == 22 && call(nid, 121) == 14 && call(nid, 128) == 14,
+                "invalid condition slot");
+    memory.put(cond, 0);
+    memory.writable = false;
+    require(!call(cond_destroy, cond) && call(cond_signal, cond) == 14 &&
+            call(cond_init, cond) == 14 && !memory.word(cond), "static condition publication");
+    memory.writable = true;
+    require(!call(cond_broadcast, cond), "lazy broadcast");
+    const auto lazy = memory.word(cond);
+    require(lazy > 2 && !call(cond_signal, cond) && memory.word(cond) == lazy &&
+            call(mutex_lock, cond) == 22 && call(rw_destroy, cond) == 22 &&
+            call(attr_init, cond) == 16, "condition ownership");
+    memory.put(other, lazy);
+    require(call(cond_signal, other) == 22 && call(cond_destroy, other) == 22 &&
+            separate.dispatch(cond_broadcast, memory, {.rdi = cond}) == 22, "copied condition");
+    require(!call(attr_init, attr) && call(cond_init, attr) == 16 && call(cond_signal, attr) == 22 &&
+            call(cond_init, cond, attr) == 22 && call(cond_init, cond, 128) == 14 &&
+            !call(attr_destroy, attr), "attribute and condition kind isolation");
+    memory.writable = false;
+    require(call(cond_destroy, cond) == 14 && call(cond_init, cond) == 14 &&
+            !call(cond_broadcast, cond) && memory.word(cond) == lazy, "denied replacement or destroy");
+    memory.writable = true;
+    require(!call(cond_init, cond, attr) && memory.word(cond) != lazy, "default attribute replacement");
+    const auto replacement = memory.word(cond);
+    memory.put(cond, lazy);
+    require(call(cond_destroy, cond) == 22 && call(cond_init, cond) == 22, "stale condition");
+    memory.put(cond, replacement);
+    require(!call(cond_destroy, cond) && memory.word(cond) == 1 && call(cond_destroy, cond) == 22 &&
+            call(cond_signal, cond) == 22 && call(cond_broadcast, cond) == 22, "destroyed condition sentinel");
+    require(!call(cond_init, cond) && !call(cond_destroy, cond), "explicit condition reinit");
+    memory.put(cond, 0);
+    require(!call(cond_signal, cond) && memory.word(cond) > 2 && !call(cond_destroy, cond) &&
+            memory.bytes[cond - 1] == 0xa5, "lazy signal and exact slot width");
+
     for (auto nid : scoped_pthread_nids)
         require(nid.size() == 11 && nids.insert(nid).second, "duplicate pthread NID");
     constexpr uint64_t self = 104;
