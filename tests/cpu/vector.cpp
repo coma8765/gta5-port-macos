@@ -637,6 +637,10 @@ void scalar_multiply_rhs_alias() {
         check(read(*cpu, data) == std::bit_cast<Ymm>(lhs), "VMULSS changed lhs");
         check(std::bit_cast<Words>(read(*cpu, data + 64))[0] == (0x1f80 | flags), "VMULSS MXCSR");
     };
+    trial(0x7f800000, 0xc0000000, 0xff800000, 0); // infinity * -2
+    trial(0, 0xff800000, 0xffc00000, 1); // invalid operation
+    trial(0xffc12345, 0x7f800001, 0xffc12345, 1); // qNaN precedence, sNaN invalid
+    trial(0x3f800000, 0x7f812345, 0x7fc12345, 1); // quiet signaling payload
     trial(0x40400000, 0x40000000, 0x40c00000, 0); // 3 * 2 = 6
     trial(0, 0xc0000000, 0x80000000, 0); // +0 * -2 = -0
     trial(0x3f800001, 0x3f800001, 0x3f800002, 0x20); // rounded product

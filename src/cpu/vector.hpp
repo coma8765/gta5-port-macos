@@ -232,7 +232,14 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         // Fusing a zero of the product's sign gives one rounded multiply,
         // including negative zero, with the same checked MXCSR handling.
         const auto zero = (dst[0] ^ rhs[0]) & 0x80000000u;
-        if (!fused_scalar(dst[0], rhs[0], zero, mxcsr, accelerated)) return {0, {}, "unsupported_vmulss"};
+        if (!fused_scalar(dst[0], rhs[0], zero, mxcsr, accelerated)) {
+            // VMULSS selects the first source's NaN payload. Reuse the
+            // bitwise exceptional path with that source in first position.
+            if ((mxcsr & ~63u) != 0x1f80 ||
+                !fma213_nonfinite(rhs[0], dst[0], zero, mxcsr, 0u, 0u))
+                return {0, {}, "unsupported_vmulss"};
+            dst[0] = rhs[0];
+        }
         const int outputs[]{UC_X86_REG_MXCSR, UC_X86_REG_YMM0 + reg};
         void* values[]{&mxcsr, dst.data()};
         if (uc_reg_write_batch(uc, outputs, values, 2) != UC_ERR_OK) return {};
