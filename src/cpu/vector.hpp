@@ -10,6 +10,13 @@
 #include <type_traits>
 
 namespace ps5::cpu {
+#ifdef PS5_CPU_CLASSIC_MXCSR
+inline constexpr bool reuse_mxcsr = false;
+#else
+inline constexpr bool reuse_mxcsr = true;
+#endif
+
+
 // Checked VEX subset. A null detail with no result delegates unrelated
 // instructions to Unicorn. Never use privileged writes for guest operands.
 struct VectorStep {
@@ -222,6 +229,14 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         !pack_unsigned && !extract_lane && !shuffle_ps && !blend_ps && !broadcast_ps &&
         !shuffle_pd && !insert_ps && !insert_f128 && !mix_ps && !dup_high && !broadcast_q && !broadcast_d && !unpack_q && !widen_dwords && !logic &&
         !shuffle_bytes && !widen_words) return delegate;
+    // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
+    // Only sticky flags can change in these scalar corrections.
+    auto commit_scalar = [&](void* lanes, uint32_t mxcsr, uint32_t original) {
+        if (reuse_mxcsr && accelerated && mxcsr == original) return uc_reg_write(uc, UC_X86_REG_YMM0 + reg, lanes) == UC_ERR_OK;
+        const int outputs[]{UC_X86_REG_MXCSR, UC_X86_REG_YMM0 + reg};
+        void* values[]{&mxcsr, lanes};
+        return uc_reg_write_batch(uc, outputs, values, 2) == UC_ERR_OK;
+    };
     // Unicorn decodes two-byte VMULSS as destructive SSE. Read both
     // sources before writing, preserving XMM lanes 1..3 from VEX.vvvv.
     if (!vex3 && pp == 2 && !wide && direct && opcode == 0x59) {
@@ -232,6 +247,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         const int inputs[]{UC_X86_REG_XMM0 + lhs, UC_X86_REG_XMM0 + rm, UC_X86_REG_MXCSR};
         void* sources[]{dst.data(), rhs.data(), &mxcsr};
         if (uc_reg_read_batch(uc, inputs, sources, 3) != UC_ERR_OK) return {};
+        const auto original = mxcsr;
         // Fusing a zero of the product's sign gives one rounded multiply,
         // including negative zero, with the same checked MXCSR handling.
         const auto zero = (dst[0] ^ rhs[0]) & 0x80000000u;
@@ -243,9 +259,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                 return {0, {}, "unsupported_vmulss"};
             dst[0] = rhs[0];
         }
-        const int outputs[]{UC_X86_REG_MXCSR, UC_X86_REG_YMM0 + reg};
-        void* values[]{&mxcsr, dst.data()};
-        if (uc_reg_write_batch(uc, outputs, values, 2) != UC_ERR_OK) return {};
+        if (!commit_scalar(dst.data(), mxcsr, original)) return {};
         return {pc + 4};
     }
     // Register scalar FMA213 add/subtract and their negated-product forms.
@@ -261,6 +275,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                                UC_X86_REG_XMM0 + rm, UC_X86_REG_MXCSR};
             void* sources[]{dst.data(), a.data(), b.data(), &mxcsr};
             if (uc_reg_read_batch(uc, inputs, sources, 4) != UC_ERR_OK) return "fma_state_unreadable";
+            const auto original = mxcsr;
             if ((mxcsr & ~63u) != 0x1f80) return "unsupported_fma_mxcsr";
             constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
             const Word product_sign_flip = opcode & 4 ? sign : 0;
@@ -270,9 +285,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                 if (!fused_scalar(dst[0], a[0], b[0] ^ addend_sign_flip, mxcsr, accelerated))
                     return "fma_host_environment_failed";
             }
-            const int outputs[]{UC_X86_REG_MXCSR, UC_X86_REG_YMM0 + reg};
-            void* values[]{&mxcsr, dst.data()};
-            if (uc_reg_write_batch(uc, outputs, values, 2) != UC_ERR_OK) return "fma_state_write_failed";
+            if (!commit_scalar(dst.data(), mxcsr, original))
+                return "fma_state_write_failed";
             return nullptr;
         };
         if (const auto* reason = w ? apply(uint64_t{}) : apply(uint32_t{})) return {0, {}, reason};

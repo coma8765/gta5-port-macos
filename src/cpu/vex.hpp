@@ -11,7 +11,7 @@ namespace ps5::cpu {
 // Unicorn 2.1.4 executes two-byte VEX VDIVSS and VADDSS as SSE, ignoring
 // VEX.vvvv. Correct the register form at the instruction boundary. Guest
 // memory operands and other instruction lengths remain with the backend.
-inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t, 4>& op) {
+inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t, 4>& op, bool accelerated) {
     const int dst = ((op[3] >> 3) & 7) | ((~op[1] & 128) >> 4);
     const int lhs = (~op[1] & 120) >> 3;
     const int rhs = op[3] & 7;
@@ -45,15 +45,17 @@ inline bool correct_scalar(uc_engine* uc, uint64_t pc, const std::array<uint8_t,
             result[0] = std::bit_cast<float>(sum);
         } else {
             result[0] = a + b;
-            const bool first = std::abs(a) >= std::abs(b);
             if (std::isinf(result[0])) mxcsr |= 0x28; // overflow and precision
-            else if (double(result[0]) - (first ? a : b) != (first ? b : a)) mxcsr |= 0x20;
+            else if (!reuse_mxcsr || !accelerated || !(mxcsr & 0x20)) {
+                const bool first = std::abs(a) >= std::abs(b);
+                if (double(result[0]) - (first ? a : b) != (first ? b : a)) mxcsr |= 0x20;
+            }
         }
     } else {
         if ((!std::isnormal(a) && a != 0) || !std::isnormal(b)) return false;
         result[0] = a / b;
         if (a != 0 && !std::isnormal(result[0])) return false;
-        if (double(result[0]) * b != a) mxcsr |= 0x20;
+        if ((!reuse_mxcsr || !accelerated || !(mxcsr & 0x20)) && double(result[0]) * b != a) mxcsr |= 0x20;
     }
     auto next = pc + op.size();
     // Precision is sticky. Omit the MXCSR write if no flag changed.
@@ -90,7 +92,7 @@ inline VectorStep correct_vex(uc_engine* uc, auto& memory, uint64_t pc, uint32_t
     if (op[0] != 0xc5 && op[0] != 0xc4) return delegate;
     if (size == 4 && op[0] == 0xc5 && (op[1] & 7) == 2 && op[3] >= 0xc0 &&
         (op[2] == 0x5e || op[2] == 0x58)) {
-        if (!correct_scalar(uc, pc, op))
+        if (!correct_scalar(uc, pc, op, accelerated))
             return {0, {}, op[2] == 0x58 ? "unsupported_vaddss" : "unsupported_vdivss"};
         return delegate;
     }

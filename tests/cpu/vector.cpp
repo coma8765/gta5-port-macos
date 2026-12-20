@@ -577,33 +577,34 @@ void arithmetic(std::initializer_list<uint8_t> instruction, Words expected, cons
           message);
 }
 
-void scalar_add() {
-    auto trial = [](uint32_t lhs, uint32_t rhs, uint32_t expected, uint32_t status, bool dst_lhs = false,
-                    bool same_source = false) {
+void scalar_add_divide(bool guarded) {
+    auto trial = [guarded](uint32_t lhs, uint32_t rhs, uint32_t expected, uint32_t status, bool dst_lhs = false,
+                    bool same_source = false, uint32_t initial = 0x1f81, uint8_t opcode = 0x58) {
         auto cpu = program({
             0xc5, 0xfe, 0x6f, 0x07,       // vmovdqu (%rdi),%ymm0
             0xc5, 0xfe, 0x6f, 0x4f, 0x20, // vmovdqu 32(%rdi),%ymm1
             0x0f, 0xae, 0x57, 0x40,       // ldmxcsr 64(%rdi)
-            0xc5, 0xfa, 0x58, uint8_t((dst_lhs ? 0xc0 : 0xc8) | !same_source), // vaddss
+            0xc5, 0xfa, opcode, uint8_t((dst_lhs ? 0xc0 : 0xc8) | !same_source), // vaddss or vdivss
             0xc5, 0xfe, 0x7f, 0x07,       // vmovdqu %ymm0,(%rdi)
             0xc5, 0xfe, 0x7f, 0x4f, 0x20, // vmovdqu %ymm1,32(%rdi)
             0x0f, 0xae, 0x5f, 0x40, 0xcc, // stmxcsr 64(%rdi) then service
         });
+        if (guarded) enable_native_instruction_guard(*cpu);
         const Words first{lhs, 11, 12, 13, 14, 15, 16, 17};
         const Words second{rhs, 21, 22, 23, 24, 25, 26, 27};
         cpu->write(data, std::bit_cast<Ymm>(first));
         cpu->write(data + 32, std::bit_cast<Ymm>(second));
-        cpu->write(data + 64, std::bit_cast<Ymm>(Words{0x1f81})); // sticky invalid flag
+        cpu->write(data + 64, std::bit_cast<Ymm>(Words{initial}));
         const auto thread = cpu->create({.rip = code, .rdi = data});
         const auto step = run(*cpu, thread, 4);
-        check(step.reason == Reason::budget && step.state.rip == code + 17, "VADDSS budget");
-        check(run(*cpu, thread).reason == Reason::service, "VADDSS resume");
+        check(step.reason == Reason::budget && step.state.rip == code + 17, "VADDSS/VDIVSS budget");
+        check(run(*cpu, thread).reason == Reason::service, "VADDSS/VDIVSS resume");
         check(read(*cpu, dst_lhs ? data + 32 : data) == std::bit_cast<Ymm>(dst_lhs ? second : first),
-              "VADDSS changed non-destination source");
+              "VADDSS/VDIVSS changed non-destination source");
         const auto out = std::bit_cast<Words>(read(*cpu, dst_lhs ? data : data + 32));
-        check(out[0] == expected, "VADDSS ignored lhs");
-        check(out == Words{expected, 11, 12, 13}, "VADDSS source lanes or YMM upper clearing");
-        check(std::bit_cast<Words>(read(*cpu, data + 64))[0] == status, "VADDSS sticky flags");
+        check(out[0] == expected, "VADDSS/VDIVSS ignored lhs");
+        check(out == Words{expected, 11, 12, 13}, "VADDSS/VDIVSS source lanes or YMM upper clearing");
+        check(std::bit_cast<Words>(read(*cpu, data + 64))[0] == status, "VADDSS/VDIVSS sticky flags");
     };
     trial(0x7f800000, 0xff800000, 0xffc00000, 0x1f81);
     trial(0xff812345, 0x7fc54321, 0xffc12345, 0x1f81);
@@ -612,13 +613,17 @@ void scalar_add() {
     trial(0x40400000, 0x3f800000, 0x40800000, 0x1f81); // 3 + 1 = 4
     trial(0x40400000, 0x3f800000, 0x40800000, 0x1f81, true); // dirty YMM0, dst == lhs
     trial(0x3f800000, 0x0d800000, 0x3f800000, 0x1fa1); // 1 + 2^-100 rounds to 1
+    trial(0x3f800000, 0x0d800000, 0x3f800000, 0x1fa1, false, false, 0x1fa1); // already inexact
+    // 1 / 3 rounds upward. PE is set on the first trial and already sticky on the second.
+    for (uint32_t initial : {0x1f81u, 0x1fa1u})
+        trial(0x3f800000, 0x40400000, 0x3eaaaaab, 0x1fa1, false, false, initial, 0x5e);
     trial(0x3f800000, 0xbf800000, 0, 0x1f81); // exact cancellation
     trial(0x3f800000, 0x7fc00000, 0x40000000, 0x1f81, false, true); // xmm1 = xmm0 + xmm0
     trial(0x80000000, 0x3f800000, 0x80000000, 0x1f81, true, true); // all alias, negative zero
 }
 
-void scalar_multiply_rhs_alias() {
-    auto trial = [](uint32_t a, uint32_t b, uint32_t expected, uint32_t flags) {
+void scalar_multiply_rhs_alias(bool guarded) {
+    auto trial = [guarded](uint32_t a, uint32_t b, uint32_t expected, uint32_t flags) {
         auto cpu = program({
             0xc5, 0xfe, 0x6f, 0x0f,       // vmovdqu (%rdi),%ymm1
             0xc5, 0xfe, 0x6f, 0x57, 0x20, // vmovdqu 32(%rdi),%ymm2
@@ -627,6 +632,7 @@ void scalar_multiply_rhs_alias() {
             0xc5, 0xfe, 0x7f, 0x57, 0x20,
             0x0f, 0xae, 0x5f, 0x40, 0xcc, // stmxcsr 64(%rdi)
         });
+        if (guarded) enable_native_instruction_guard(*cpu);
         const Words lhs{a, 11, 12, 13, 14, 15, 16, 17};
         const Words rhs{b, 21, 22, 23, 24, 25, 26, 27};
         cpu->write(data, std::bit_cast<Ymm>(lhs));
@@ -651,8 +657,8 @@ void scalar_multiply_rhs_alias() {
     trial(0x00800001, 0x3f000000, 0x00400000, 0x30); // tiny and inexact
 }
 
-void scalar_fma() {
-    auto trial = [](uint32_t dst, uint32_t lhs, uint32_t rhs, uint32_t expected, uint32_t flags, uint32_t initial_flags = 0,
+void scalar_fma(bool guarded) {
+    auto trial = [guarded](uint32_t dst, uint32_t lhs, uint32_t rhs, uint32_t expected, uint32_t flags, uint32_t initial_flags = 0,
                     uint8_t opcode = 0xa9, uint8_t operands = 0xc2) {
         auto cpu = program({
             0xc5, 0xfe, 0x6f, 0x07,       // vmovdqu (%rdi),%ymm0
@@ -665,6 +671,7 @@ void scalar_fma() {
             0xc5, 0xfe, 0x7f, 0x57, 0x40,
             0x0f, 0xae, 0x5f, 0x60, 0xcc, // stmxcsr 96(%rdi) then service
         });
+        if (guarded) enable_native_instruction_guard(*cpu);
         const Words a{lhs, 11, 12, 13, 14, 15, 16, 17}, b{rhs, 21, 22, 23, 24, 25, 26, 27};
         cpu->write(data, std::bit_cast<Ymm>(Words{dst, 1, 2, 3, 4, 5, 6, 7}));
         cpu->write(data + 32, std::bit_cast<Ymm>(a));
@@ -720,9 +727,9 @@ void scalar_fma() {
     trial(0x40000000, 0x40400000, 0, 0xc0800000, 0, 4, 0xad, 0xc0);
 }
 
-void scalar_fma_double() {
+void scalar_fma_double(bool guarded) {
     using Lanes = std::array<uint64_t, 4>;
-    auto trial = [](double dst, double lhs, double rhs, double expected, uint32_t flags) {
+    auto trial = [guarded](double dst, double lhs, double rhs, double expected, uint32_t flags) {
         auto cpu = program({
             0xc5, 0xfe, 0x6f, 0x07,
             0xc5, 0xfe, 0x6f, 0x4f, 0x20,
@@ -734,6 +741,7 @@ void scalar_fma_double() {
             0xc5, 0xfe, 0x7f, 0x57, 0x40,
             0x0f, 0xae, 0x5f, 0x60, 0xcc,
         });
+        if (guarded) enable_native_instruction_guard(*cpu);
         const Lanes a{std::bit_cast<uint64_t>(lhs), 11, 12, 13}, b{std::bit_cast<uint64_t>(rhs), 21, 22, 23};
         cpu->write(data, std::bit_cast<Ymm>(a));
         cpu->write(data + 32, std::bit_cast<Ymm>(Lanes{std::bit_cast<uint64_t>(dst), 1, 2, 3}));
@@ -1792,10 +1800,12 @@ int main(int argc, char** argv) try {
     low_double_store();
     saved_double();
     scalar_moves();
-    scalar_add();
-    scalar_multiply_rhs_alias();
-    scalar_fma();
-    scalar_fma_double();
+    for (bool guarded : {false, true}) {
+        scalar_add_divide(guarded);
+        scalar_multiply_rhs_alias(guarded);
+        scalar_fma(guarded);
+        scalar_fma_double(guarded);
+    }
     integer_lanes();
     avx2_integer_moves();
     avx2_integer_registers();

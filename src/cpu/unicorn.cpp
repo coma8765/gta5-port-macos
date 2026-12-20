@@ -26,6 +26,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cstdlib>
 #include <iterator>
 #include <map>
 #include <sys/sysctl.h>
@@ -538,7 +539,7 @@ class Unicorn final : public Engine, private CheckedInstructionState {
     }
 
     static void execute_instruction(uc_engine* uc, Unicorn& self, uint64_t pc, uint32_t size) {
-        self.started = true;
+        self.mark_started();
         if (size == 2 && self.blocks && pc % 4096 <= 4094) {
             const auto* code = self.checked.immutable_text(uc,pc);
             if (!code) return;
@@ -584,7 +585,7 @@ class Unicorn final : public Engine, private CheckedInstructionState {
     static void instruction(uc_engine* uc, uint64_t pc, uint32_t size, void* arg) try {
         auto& self = *static_cast<Unicorn*>(arg);
         self.instruction_pc = pc;
-        self.saved_start = UINT64_MAX;
+        self.save_tail(0);
         if (self.at_stop(pc)) return self.halt(Reason::stopped);
         if (!self.remaining) return self.halt(Reason::budget);
         if (std::atomic_ref(self.cancelled).load(std::memory_order_relaxed)) return self.halt(Reason::cancelled, "cancelled");
@@ -709,19 +710,42 @@ public:
     std::array<uint8_t, 64> saved{};
     bool rejected_tail_write{};
 
+    // The paired guard publishes two zeros on entry. Keep the classic
+    // representation for external Unicorn builds and the comparison mode.
+    void mark_started() {
+#ifdef UC_X86_PAIRED_STORES
+        if (paired_stores) { pending = 0; return; }
+#endif
+        started = true;
+    }
+
+    void save_tail(uint64_t count) {
+#ifdef UC_X86_PAIRED_STORES
+        if (paired_stores) { saved_bytes = count; return; }
+#endif
+        saved_start = count ? tail_end - count : UINT64_MAX;
+    }
+
+    uint64_t saved_tail() const {
+#ifdef UC_X86_PAIRED_STORES
+        if (paired_stores) return saved_bytes;
+#endif
+        return saved_start == UINT64_MAX ? 0 : tail_end - saved_start;
+    }
+
     static void tail_access(uc_engine* uc, uc_mem_type type, uint64_t address, int width,
                             int64_t, void* arg) {
         auto& self = *static_cast<Unicorn*>(arg);
         // uc_emu_stop can finish the current store, including the valid
         // prefix of a rejected operand. Snapshot that prefix first.
-        if (type == UC_MEM_WRITE && address < self.tail_end && self.saved_start == UINT64_MAX) {
+        if (type == UC_MEM_WRITE && address < self.tail_end && !self.saved_tail()) {
             const auto count = self.tail_end - address;
             if (count > self.saved.size() ||
                 uc_mem_read(uc, address, self.saved.data(), count) != UC_ERR_OK) {
                 self.halt(Reason::fault, "tail_snapshot_failed");
                 return;
             }
-            self.saved_start = address;
+            self.save_tail(count);
         }
         if (address < self.tail_end && uint64_t(width) <= self.tail_end - address) return;
         if (type == UC_MEM_WRITE) self.rejected_tail_write = true;
@@ -999,8 +1023,8 @@ public:
         remaining = budget - 1;
         checkpoint = instruction_pc = stop;
         service_stop = 0;
-        saved_start = UINT64_MAX;
-        started = true;
+        save_tail(0);
+        mark_started();
         fault_address.reset();
         rejected_tail_write = false;
         reason = Reason::stopped;
@@ -1024,7 +1048,7 @@ public:
         t.at_service = false;
         reason = Reason::stopped;
         fault_address.reset();
-        saved_start = UINT64_MAX;
+        save_tail(0);
         rejected_tail_write = false;
         detail = "";
         uc_err result;
@@ -1049,7 +1073,7 @@ public:
                 if (!remaining) { reason = Reason::budget; result = UC_ERR_OK; break; }
                 --remaining;
                 instruction_pc = pc;
-                started = true;
+                mark_started();
             }
             if (std::atomic_ref(cancelled).load() || Clock::now() >= deadline) {
                 reason = Reason::cancelled;
@@ -1073,9 +1097,9 @@ public:
         }
         // A fetch fault can precede the next instruction hook. In that case
         // the saved bytes belong to a store that already completed.
-        if (saved_start != UINT64_MAX && (rejected_tail_write || result == UC_ERR_WRITE_UNMAPPED ||
+        if (saved_tail() && (rejected_tail_write || result == UC_ERR_WRITE_UNMAPPED ||
                             result == UC_ERR_WRITE_PROT))
-            write(saved_start, std::span(saved).first(tail_end - saved_start));
+            write(tail_end - saved_tail(), std::span(saved).first(saved_tail()));
         if (resident != context) check(uc_context_save(engine.get(), context));
         const auto regs = state();
 #ifdef PS5_TEST_DEADLINE_POLLS
@@ -1131,7 +1155,33 @@ public:
     void enable_native_instruction_guard() {
 #ifdef PS5_NATIVE_CHECKED_GUARD
         if (eligible) return;
+#if defined(UC_X86_PAIRED_STORES) && defined(__aarch64__)
+        const char* classic = std::getenv("PS5_CLASSIC_GUARD_STORES");
+        pending = !started;
+        paired_stores = !classic || std::string_view(classic) != "1";
+#endif
         eligible = blocks ? block_guard_eligible : native_guard_eligible;
+#ifdef UC_X86_CHECKED_REGISTER_REUSE
+        if (const char* value = std::getenv("PS5_TCG_REGISTER_REUSE");
+            !value || std::string_view(value) != "0") {
+            preserves_globals = [](CheckedInstructionState* state, uint64_t pc,
+                                    const uint8_t* bytes, size_t size) {
+                // Only unprefixed or REX register-register arithmetic and moves.
+                // No branch, REP, VEX or memory pattern in execute_instruction
+                // can match, even when a deadline poll takes the regular hook.
+                if (size != 2 && !(size == 3 && (bytes[0] & 0xf0) == 0x40)) return false;
+                if (bytes[size-1] < 0xc0) return false;
+                switch (bytes[size-2]) {
+                case 0x01: case 0x03: case 0x09: case 0x0b:
+                case 0x21: case 0x23: case 0x29: case 0x2b:
+                case 0x31: case 0x33: case 0x39: case 0x3b:
+                case 0x85: case 0x89: case 0x8b:
+                    return static_cast<Unicorn*>(state)->checked.immutable_exec_range(pc, size);
+                default: return false;
+                }
+            };
+        }
+#endif
 #ifdef PS5_NATIVE_RESIDENT_DISPATCH
         // Stops are checked in the adapter. An empty Unicorn exit set avoids
         // invalidating and resolving a dummy exit address after every run.
@@ -1141,7 +1191,11 @@ public:
 #endif
 #endif
         check(uc_ctl_flush_tb(engine.get()));
+#ifdef UC_X86_PAIRED_STORES
+        check(uc_x86_set_checked_guard_v3(engine.get(), this));
+#else
         check(uc_x86_set_checked_guard(engine.get(), this));
+#endif
 #ifdef PS5_NATIVE_RESIDENT_DISPATCH
 #ifdef UC_X86_OWNED_CODE_RAM
         uc_x86_enable_owned_code_ram(engine.get());
@@ -1151,7 +1205,12 @@ public:
 #endif
     }
 
-    bool began_execution() const override { return started; }
+    bool began_execution() const override {
+#ifdef UC_X86_PAIRED_STORES
+        if (paired_stores) return !pending;
+#endif
+        return started;
+    }
     void cancel() override { std::atomic_ref(cancelled).store(1); }
 };
 }

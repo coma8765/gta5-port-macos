@@ -28,7 +28,7 @@
   This is done in two cases:
 --- /dev/null
 +++ b/include/unicorn/x86-checked-guard.h
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,36 @@
 +#ifndef UC_X86_CHECKED_GUARD_H
 +#define UC_X86_CHECKED_GUARD_H
 +#include "unicorn.h"
@@ -37,6 +37,8 @@
 +#endif
 +
 +#define UC_X86_CHECKED_INT3_EXIT 1
++#define UC_X86_PAIRED_STORES 1
++#define UC_X86_CHECKED_REGISTER_REUSE 1
 +
 +/* Private experimental ABI. State must remain valid for the engine lifetime.
 + * Set before guest code is translated. One regular code hook owns this state. */
@@ -46,12 +48,18 @@
 +    /* Opt in before translating. The owner handles a marked bare INT3
 +     * after uc_emu_start returns, in place of its sole interrupt hook.
 +     * Clear int3_exit before each run. */
-+    uint8_t direct_int3, int3_exit;
++    uint8_t direct_int3, int3_exit, paired_stores;
 +    /* Translation-time decision for decoded bytes in one guest page.
 +     * Return false for any encoding the regular hook may substitute. */
 +    bool (*eligible)(const uint8_t *bytes, size_t length);
++    /* ARM64 opt-in. Zero both fields when an instruction begins.
++     * The owner initializes pending to one before first execution. */
++    uint64_t saved_bytes, pending;
++    /* Optional guarantee about the sole code callback, including slow exits. */
++    bool (*preserves_globals)(struct uc_x86_checked_guard *, uint64_t pc,
++                              const uint8_t *bytes, size_t length);
 +} uc_x86_checked_guard;
-+UNICORN_EXPORT uc_err uc_x86_set_checked_guard(uc_engine *uc,
++UNICORN_EXPORT uc_err uc_x86_set_checked_guard_v3(uc_engine *uc,
 +                                               uc_x86_checked_guard *guard);
 +#ifdef __cplusplus
 +}
@@ -452,7 +460,7 @@
          gen_interrupt(s, EXCP03_INT3, pc_start - s->cs_base, s->pc - s->cs_base);
          break;
      case 0xcd: /* int N */
-@@ -9181,6 +9301,28 @@
+@@ -9181,6 +9301,36 @@
              tcg_op = QTAILQ_FIRST(&tcg_ctx->ops);
          }
          tcg_op->args[1] = s->pc - pc_start;
@@ -465,16 +473,24 @@
 +            for (size_t i = 0; i < length; ++i)
 +                bytes[i] = cpu_ldub_code(env, pc_start + i);
 +            if (env->uc->x86_checked_guard->eligible(bytes, length)) {
-+                if (guard_select->opc == INDEX_op_call)
++                if (guard_select->opc == INDEX_op_call) {
 +                    guard_select->checked_code_hook = true;
 +#if defined(__aarch64__) && defined(TARGET_X86_64) && defined(CONFIG_SOFTMMU)
++                    uc_x86_checked_guard *g = env->uc->x86_checked_guard;
++                    if (g->preserves_globals &&
++                        g->preserves_globals(g, pc_start, bytes, length)) {
++                        /* Retain register assignments but still sync globals
++                           to memory before any possible callback or exit. */
++                        unsigned n = TCGOP_CALLI(guard_select) + TCGOP_CALLO(guard_select);
++                        guard_select->args[n + 1] |= TCG_CALL_NO_WRITE_GLOBALS;
++                    }
 +                    if (guard_sync_pc) {
 +                        /* Use the same exact PC for the guard and CPU state. */
 +                        tcg_op_remove(tcg_ctx, guard_sync_pc);
 +                        guard_select->checked_code_hook_sync_pc = true;
 +                    }
 +#endif
-+                else
++                } else
 +                    guard_select->args[1] = 1;
 +            }
 +        }
@@ -742,7 +758,7 @@
      sizemask = info->sizemask;
 
  #if defined(__sparc__) && !defined(__arch64__)
-@@ -3556,6 +3564,153 @@
+@@ -3556,6 +3564,160 @@
  #define STACK_DIR(x) (x)
  #endif
 
@@ -866,12 +882,19 @@
 +                      offsetof(uc_x86_checked_guard, remaining) + 8);
 +    tcg_out_insn(s, 3314, STP, left, pc, guard,
 +                 offsetof(uc_x86_checked_guard, remaining), 1, 0);
-+    tcg_out_movi(s, TCG_TYPE_I64, tmp, -1);
-+    tcg_out_st(s, TCG_TYPE_I64, tmp, guard,
-+               offsetof(uc_x86_checked_guard, saved_start));
-+    tcg_out_movi(s, TCG_TYPE_I32, tmp, 1);
-+    tcg_out_ldst(s, I3312_STRB, tmp, guard,
-+                 offsetof(uc_x86_checked_guard, started), 0);
++    if (s->uc->x86_checked_guard->paired_stores) {
++        QEMU_BUILD_BUG_ON(offsetof(uc_x86_checked_guard, pending) !=
++                          offsetof(uc_x86_checked_guard, saved_bytes) + 8);
++        tcg_out_insn(s, 3314, STP, TCG_REG_XZR, TCG_REG_XZR, guard,
++                     offsetof(uc_x86_checked_guard, saved_bytes), 1, 0);
++    } else {
++        tcg_out_movi(s, TCG_TYPE_I64, tmp, -1);
++        tcg_out_st(s, TCG_TYPE_I64, tmp, guard,
++                   offsetof(uc_x86_checked_guard, saved_start));
++        tcg_out_movi(s, TCG_TYPE_I32, tmp, 1);
++        tcg_out_ldst(s, I3312_STRB, tmp, guard,
++                     offsetof(uc_x86_checked_guard, started), 0);
++    }
 +
 +    slow->resume = s->code_ptr;
 +}
@@ -1156,7 +1179,7 @@
  #endif
 +
 +#include "unicorn/x86-checked-guard.h"
-+UNICORN_EXPORT uc_err uc_x86_set_checked_guard(uc_engine *uc,
++UNICORN_EXPORT uc_err uc_x86_set_checked_guard_v3(uc_engine *uc,
 +                                               uc_x86_checked_guard *guard)
 +{
 +    if (!uc || uc->arch != UC_ARCH_X86 || !guard || !guard->eligible)
