@@ -18,6 +18,13 @@ inline constexpr std::array<std::string_view, 5> fallback_file_nids{
     "1G3lF1Gg1k8", "Cg4srZ6TKbU", "+r3rMFwItV4", "oib76F-12fk", "UK2Tl2DWUns"
 };
 
+// libc.txt, same revision. AnyPS5 libc/src/FileAndHeap.cpp:709,1247,1356-1399.
+// Read-only FILE operations use opaque session tokens, never host pointers.
+inline constexpr std::array<std::string_view, 11> fallback_stdio_nids{
+    "xeYO4u7uyJ0", "uodLYyUip20", "lbB+UlZqVG0", "KdP-nULpuGw", "AEuF3F2f8TA",
+    "rQFVBXp-Cxg", "pkYiKw09PRA", "Qazy8LmXTvw", "5qP1iVQkdck", "LxcEU+ICu8U", "AHxyhN96dy4"
+};
+
 // AnyPS5 7251c7a8 core/libs/prx/libkernel/{KernelErrors.hpp,File/include/FileFlags.hpp,
 // File/src/Open.cpp,File/src/Stdio.cpp}. Only regular files under the borrowed
 // session tree are supported. Descriptors never refer to host handles.
@@ -26,6 +33,11 @@ class FallbackFiles {
         std::string path;
         uint64_t size, position{};
     };
+    struct Stream {
+        File file;
+        bool eof{}, failed{};
+    };
+    std::map<uint64_t, Stream> streams;
     const content::Tree& tree;
     std::map<uint32_t, File> files;
     uint32_t next_fd = 3;
@@ -56,7 +68,7 @@ class FallbackFiles {
         try { content::detail::validate(path); }
         catch (const std::runtime_error&) { return error(22); }
 
-        if (files.size() >= 64 || next_fd > INT32_MAX) return error(24);
+        if (files.size() + streams.size() >= 64 || next_fd > INT32_MAX) return error(24);
         try {
             const auto entry = tree.stat(path);
             if (!entry) return error(2);
@@ -78,10 +90,85 @@ class FallbackFiles {
         return file.position;
     }
 
+    uint64_t stdio(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
+        const auto& [open, close, read, line, get, seek1, seek2, tell, tell2, eof, error_id] = fallback_stdio_nids;
+        if (nid == open) {
+            std::string mode;
+            for (unsigned i = 0; i < 3; ++i) {
+                uint8_t c{};
+                if (!r.rsi || r.rsi > UINT64_MAX - i ||
+                    memory.read(r.rsi + i, {&c, 1}) != cpu::CopyResult::ok) return 0;
+                if (!c) break;
+                mode.push_back(char(c));
+            }
+            if (mode != "r" && mode != "rb") return 0;
+            const auto fd = open_file(memory, r.rdi, 0);
+            if (fd > INT32_MAX) return 0;
+            const auto token = 0x400000000000ull + 16ull * fd;
+            streams.emplace(token, Stream{std::move(files.at(fd))});
+            files.erase(fd);
+            return token;
+        }
+        const auto token = nid == read ? r.rcx : nid == line ? r.rdx : r.rdi;
+        const auto it = streams.find(token);
+        if (it == streams.end()) throw std::runtime_error("invalid_guest_stream");
+        if (nid == close) { streams.erase(it); return 0; }
+        auto& stream = it->second;
+        auto& file = stream.file;
+        if (nid == tell || nid == tell2) return file.position;
+        if (nid == error_id) return stream.failed;
+        if (nid == eof) return stream.eof;
+        if (nid == seek1 || nid == seek2) {
+            if (seek(file, r.rsi, uint32_t(r.rdx)) > INT64_MAX) return UINT32_MAX;
+            stream.eof = false;
+            return 0;
+        }
+        uint64_t requested = 1;
+        if (nid == read) {
+            if (!r.rsi || !r.rdx) return 0;
+            if (r.rdx > UINT64_MAX / r.rsi) { stream.failed = true; return 0; }
+            requested = r.rsi * r.rdx;
+        } else if (nid == line) {
+            if (int32_t(r.rsi) <= 0) return 0;
+            requested = uint32_t(r.rsi) - 1;
+        } else if (nid != get) throw std::runtime_error("unsupported_fallback_stream");
+        const auto count = std::min(requested, file.size - std::min(file.position, file.size));
+        if (count > (1u << 20)) throw std::runtime_error("fallback_stream_limit");
+        const uint64_t failure = nid == get ? UINT32_MAX : 0;
+        if (!count && requested) { stream.eof = true; return failure; }
+        content::Bytes data;
+        try { if (count) data = tree.read(file.path, file.position, count); }
+        catch (const std::runtime_error&) { stream.failed = true; return failure; }
+        if (data.size() != count) { stream.failed = true; return failure; }
+        if (nid == get) { ++file.position; return data.front(); }
+        auto consumed = count;
+        bool hit_eof = count < requested;
+        if (nid == line) {
+            const auto newline = std::ranges::find(data, uint8_t(10));
+            if (newline != data.end()) {
+                consumed = size_t(newline - data.begin()) + 1;
+                data.resize(consumed);
+                hit_eof = false;
+            }
+            data.push_back(0);
+        }
+        if (!r.rdi || data.size() - 1 > UINT64_MAX - r.rdi ||
+            memory.write(r.rdi, data) != cpu::CopyResult::ok) {
+            stream.failed = true;
+            return 0;
+        }
+        file.position += consumed;
+        stream.eof |= hit_eof;
+        return nid == line ? r.rdi : consumed / r.rsi;
+    }
+
 public:
+    bool owns_stream(uint64_t token) const { return streams.contains(token); }
+
     explicit FallbackFiles(const content::Tree& source) : tree(source) {}
 
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
+        if (std::ranges::count(fallback_stdio_nids, nid)) return stdio(nid, memory, r);
         const auto& [open_id, read_id, pread_id, seek_id, close_id] = fallback_file_nids;
         if (nid == open_id) return open_file(memory, r.rdi, uint32_t(r.rsi));
         const auto fd = uint32_t(r.rdi);

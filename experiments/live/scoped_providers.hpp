@@ -139,7 +139,8 @@ inline bool scoped_value(const loader::Binding& b, const services::NativeObjects
 }
 
 inline uint64_t dispatch_scoped(cpu::Engine& engine, services::NativeLibc& libc,
-                                const loader::Binding& b, uint64_t pc, const cpu::Registers& regs) {
+                                const loader::Binding& b, uint64_t pc, const cpu::Registers& regs,
+                                services::FallbackFiles* files = nullptr) {
     using namespace loader;
     constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
     if (b.decision != BindingDecision::bound || b.deferred || !b.selected ||
@@ -160,7 +161,14 @@ inline uint64_t dispatch_scoped(cpu::Engine& engine, services::NativeLibc& libc,
             b.required.module != id.module || b.required.identifier != id.identifier ||
             b.required.abi != id.abi || b.required.version != id.version || b.required.kind != id.kind)
             break;
-        if (call.dependency == "libc.prx") return libc.dispatch(call.nid, engine.memory(), regs);
+        if (call.dependency == "libc.prx") {
+            // Primary fread/ftell/fclose select the stream owner before I/O.
+            // Preopened streams retain their original NativeLibc implementation.
+            if (files && std::ranges::count(services::native_libc_nids, call.nid) &&
+                files->owns_stream(call.nid == services::fread_nid ? regs.rcx : regs.rdi))
+                return files->dispatch(call.nid, engine.memory(), regs);
+            return libc.dispatch(call.nid, engine.memory(), regs);
+        }
         for (size_t i = 0; i < services::native_web_nids.size(); ++i)
             if (call.nid == services::native_web_nids[i])
                 return services::native_web(engine, static_cast<services::NativeWeb>(i), regs);

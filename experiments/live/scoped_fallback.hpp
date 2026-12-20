@@ -16,7 +16,7 @@ struct FallbackOffer {
 };
 inline constexpr auto fallback_offers = [] {
     using namespace services;
-    std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + 1> out{};
+    std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + 1> out{};
     size_t i = 0;
     for (auto nid : fallback_libc_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : fallback_kernel_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
@@ -24,6 +24,7 @@ inline constexpr auto fallback_offers = [] {
     for (auto nid : fallback_math_nids) out[i++] = {"libc.prx", "libc", nid, false, true};
     for (auto nid : fallback_rtc_nids) out[i++] = {"libSceRtc.prx", "libSceRtc", nid};
     out[i++] = {"libc.prx", "libc", srand_nid};
+    for (auto nid : fallback_stdio_nids) out[i++] = {"libc.prx", "libc", nid, true};
     return out;
 }();
 inline constexpr uint64_t fallback_end = fallback_base + 2 * fallback_offers.size();
@@ -81,11 +82,11 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
         engine->set_scalar_result(thread, services::fallback_math(f.nid, engine->scalar_args(thread)[0]));
         return regs.rax;
     }
-    if (f.library == "libc") return services::fallback_libc(f.nid, memory, regs);
     if (f.file) {
         if (!files) throw std::runtime_error("missing_fallback_files");
         return files->dispatch(f.nid, memory, regs);
     }
+    if (f.library == "libc") return services::fallback_libc(f.nid, memory, regs);
     return kernel.dispatch(f.nid, memory, regs);
 }
 }

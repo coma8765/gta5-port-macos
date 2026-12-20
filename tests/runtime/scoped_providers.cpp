@@ -83,7 +83,7 @@ int main() try {
     excluded([](auto& d) { d.startup = NativeStartup::offline_lazy; });
     offer_missing_calls(options);
     offer_missing_calls(options);
-    check(dep.exports.size() == services::fallback_libc_nids.size() + services::fallback_math_nids.size() + 1 &&
+    check(dep.exports.size() == services::fallback_libc_nids.size() + services::fallback_math_nids.size() + services::fallback_stdio_nids.size() + 1 &&
           dep.exports[0].address == 0x1234 && dep.exports[1].address == 0x5678 &&
           dep.exports[1].kind == SymbolKind::data, "primary binding replaced");
     for (auto nid : services::fallback_math_nids)
@@ -159,6 +159,18 @@ int main() try {
         if (b.type == 6) check(startup.function_slots.at(b.target) == pc, "wrong GLOB_DAT slot");
     }
 
+    struct Tree final : content::Tree {
+        std::vector<content::Entry> list(std::string_view) const override { return {}; }
+        std::optional<content::Entry> stat(std::string_view path) const override {
+            check(path == "x", "stream path");
+            return content::Entry{"x", 2};
+        }
+        content::Bytes read(std::string_view path, uint64_t at, size_t n) const override {
+            check(path == "x" && !at && n == 2, "stream read range");
+            return {7, 8};
+        }
+    } tree;
+    services::FallbackFiles files(tree);
     services::NativeLibc libc;
     libc.preopen(token, {1, 2, 3, 4});
     auto binding = [&](std::string_view nid) -> const loader::Binding& {
@@ -168,7 +180,7 @@ int main() try {
     };
     auto call = [&](std::string_view nid, cpu::Registers regs) {
         const auto& b = binding(nid);
-        return dispatch_scoped(*engine, libc, b, b.value, regs);
+        return dispatch_scoped(*engine, libc, b, b.value, regs, &files);
     };
     const cpu::Registers read{.rdi = output, .rsi = 2, .rdx = 2, .rcx = token};
     auto tell = [&] { return call("Qazy8LmXTvw", {.rdi = token}); };
@@ -226,6 +238,11 @@ int main() try {
     check(call("449uAhTZ1oc", {.rdi = model}) == 0, "unexpected representative");
     engine->write(model + 0xc8, std::array<uint8_t, 1>{1});
     check(call("449uAhTZ1oc", {.rdi = model}) == 1, "missing representative");
+    engine->write(output, std::array<uint8_t, 11>{'/', 'a','p','p','0','/','x',0,'r','b',0});
+    const auto opened = files.dispatch("xeYO4u7uyJ0", engine->memory(), {.rdi = output, .rsi = output + 8});
+    check(opened && call(services::fread_nid, {.rdi = output, .rsi = 1, .rdx = 2, .rcx = opened}) == 2 &&
+          load<uint16_t>(*engine, output) == 0x0807 && call(services::ftell_nid, {.rdi = opened}) == 2 &&
+          call(services::fclose_nid, {.rdi = opened}) == 0 && !files.owns_stream(opened), "primary stream routing");
     check(!engine->began_execution(), "unexpected guest execution");
     return 0;
 } catch (const std::runtime_error& error) {

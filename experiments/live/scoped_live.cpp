@@ -225,7 +225,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         } else if (b.required.module == "libc.prx" && primary_scalar(engine, thread, pc, nid, regs))
             value = regs.rax;
         else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
-            value = dispatch_scoped(engine, libc, b, pc, regs);
+            value = dispatch_scoped(engine, libc, b, pc, regs, &files);
         else throw std::runtime_error("unsupported_scoped_service");
         check(engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok &&
               std::bit_cast<uint64_t>(bytes) == progress.caller, "changed_scoped_return");

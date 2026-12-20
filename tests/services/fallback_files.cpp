@@ -118,6 +118,22 @@ int main() {
     check(call(sk, fd, 0, 1) == INT64_MAX);
     check(call(sk, fd) == 0 && call(rd, fd, out, length) == (1u << 20));
     check(call(cl, fd) == 0 && call(cl, fd) == err + 9);
+    const auto& [fo, fc, fr, line, get, fs, fs2, ft, ft2, eof, failed] = services::fallback_stdio_nids;
+    memory.data[128] = 'w';
+    memory.data[129] = 0;
+    check(!call(fo, base, base + 128));
+    memory.data[128] = 'r';
+    const auto token = call(fo, base, base + 128);
+    check(token > UINT32_MAX && !call(ft, token));
+    check(call(line, out, 32, token) == out && call(ft2, token) == 11 && memory.data[4107] == 0);
+    check(call(get, token) == 11 && call(fr, out, 2, 4, token) == 4 && call(ft, token) == 20);
+    check(call(fs, token, -3, 2) == 0 && call(fr, out, 2, 2, token) == 1 && call(eof, token));
+    check(!call(fs2, token) && !call(eof, token));
+    check(!call(fr, out, UINT64_MAX, 2, token) && call(failed, token) && !call(ft, token));
+    check(!call(fc, token));
+    bool stale = false;
+    try { call(ft, token); } catch (const std::runtime_error&) { stale = true; }
+    check(stale);
     for (unsigned i = 0; i < 64; ++i) check(call(op, base) <= INT32_MAX);
     check(call(op, base) == err + 24);
     check(call(rd, fd, out, 1) == io + 9);
