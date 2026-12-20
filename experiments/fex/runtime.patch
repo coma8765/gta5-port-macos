@@ -1,7 +1,8 @@
 --- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
 +++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
-@@ -49,1 +49,11 @@
+@@ -49,1 +49,12 @@
 +#define FEXCORE_CHECKED_MOVE_V1 1
++#define FEXCORE_INLINE_MOVE_V2 1
 +// The table has 256 entries of {uint64_t page_tag, uint64_t host_base}.
 +// Host table address and recipes are immutable for the context lifetime.
 +struct CheckedMove {
@@ -12,82 +13,106 @@
 +};
 +
  class SyscallHandler;
-@@ -68,1 +78,3 @@
+@@ -68,1 +79,4 @@
++  virtual bool UsesInlineCheckedMoves() const { return false; }
 +  virtual const CheckedMove* QueryCheckedMove(uint64_t) { return nullptr; }
 +
    virtual void PreCompile() {}
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -370,1 +370,2 @@
++  bool CheckedMoveOp(OpcodeArgs);
+   void NOPOp(OpcodeArgs);
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-@@ -4919,2 +4919,72 @@
-   case 0x0B: // UD2
-+    // A private UD2 can request a checked terminal MOV. An absent
-+    // recipe retains the ordinary illegal-instruction path.
-+    if (Is64BitMode && Op->InstSize == 2 && CTX->SyscallHandler->GetOSABI() == HLE::SyscallOSABI::OS_GENERIC) {
-+      const auto* Move = CTX->SyscallHandler->QueryCheckedMove(Op->PC);
-+      if (Move && Move->Table && Move->Register < 16 && Move->Base <= 16 && Move->Index <= 16 &&
-+          Move->Scale <= 3 && (Move->Width == 4 || Move->Width == 8)) {
-+        constexpr auto Word = OpSize::i64Bit;
-+        const auto Size = Move->Width == 4 ? OpSize::i32Bit : Word;
-+        CalculateDeferredFlags();
-+        auto Address = [&]() -> Ref {
-+          Ref Addr = Constant(static_cast<uint64_t>(static_cast<int64_t>(Move->Displacement)));
-+          if (Move->Base < 16) {
-+            Addr = Add(Word, Addr, LoadGPRRegister(Move->Base));
-+          }
-+          if (Move->Index < 16) {
-+            Ref Idx = LoadGPRRegister(Move->Index);
-+            if (Move->Scale) {
-+              Idx = _Lshl(Word, Idx, Constant(Move->Scale));
-+            }
-+            Addr = Add(Word, Addr, Idx);
-+          }
-+          return Addr;
-+        };
-+        auto Slot = [&](Ref Addr) -> Ref {
-+          Ref Index = _Bfe(Word, 8, 12, Addr);
-+          return Add(Word, Constant(Move->Table), _Lshl(Word, Index, Constant(4)));
-+        };
-+        // Tag is page base | ELF permissions. Accept R or RW for a
-+        // load and only RW for a store. Natural alignment also proves
-+        // the 4/8 byte operand stays within this 4 KiB guest page.
-+        Ref Addr = Address();
-+        Ref Tag = _LoadMemGPR(Word, Slot(Addr), Word);
-+        Ref Page = _And(Word, Addr, Constant(~0xfffULL));
-+        Ref Required = _Or(Word, Page, Constant(Move->Store ? 6 : 4));
-+        if (!Move->Store) {
-+          Tag = _And(Word, Tag, Constant(~2ULL));
-+        }
-+        Ref Diff = _Xor(Word, Tag, Required);
-+        Ref Bad = _Or(Word, Diff, _And(Word, Addr, Constant(Move->Width - 1)));
-+        auto Miss = CreateNewCodeBlockAfter(GetCurrentBlock());
-+        auto Hit = CreateNewCodeBlockAfter(Miss);
-+        CondJump(Bad, Miss, Hit, CondClass::NEQ);
-+        SetCurrentCodeBlock(Miss);
-+        StartNewBlock();
-+        _StoreContextGPR(Word, GetRelocatedPC(Op, -Op->InstSize), offsetof(Core::CPUState, rip));
-+        Break({.ErrorRegister = 0, .Signal = Core::FAULT_SIGSEGV, .TrapNumber = X86State::X86_TRAPNO_PF, .si_code = 0});
-+        SetCurrentCodeBlock(Hit);
-+        StartNewBlock();
-+        // No SSA live-ins across this split. The host table is immutable
-+        // during execution, and no guest op intervenes here.
-+        Ref Checked = Address();
-+        Ref Host = _LoadMemGPR(Word, Add(Word, Slot(Checked), 8), Word);
-+        Ref Ptr = Add(Word, Host, _Bfe(Word, 12, 0, Checked));
-+        if (Move->Store) {
-+          _StoreMemGPRAutoTSO(Size, Ptr, LoadGPRRegister(Move->Register), Size);
-+        } else {
-+          Ref Value = _LoadMemGPRAutoTSO(Size, Ptr, Size);
-+          if (Move->Width == 4) {
-+            Value = _Bfe(Word, 32, 0, Value);
-+          }
-+          StoreGPRRegister(Move->Register, Value);
-+        }
-+        Reason.ErrorRegister = 0;
-+        Reason.Signal = Core::FAULT_SIGTRAP;
-+        Reason.TrapNumber = X86State::X86_TRAPNO_BP;
-+        Reason.si_code = 0x80;
-+        SetRIPToNext = true;
-+        break;
+@@ -171,3 +171,76 @@
+-void OpDispatchBuilder::NOPOp(OpcodeArgs) {}
+-
++void OpDispatchBuilder::NOPOp(OpcodeArgs) {
++  // Only the opt-in private stream reserves single-byte FWAIT.
++  // A missing recipe must never silently skip the guest operation.
++  if (Op->OP == 0x9B && Op->InstSize == 1 && CTX->SyscallHandler->UsesInlineCheckedMoves()) {
++    if (!CheckedMoveOp(Op)) {
++      InvalidOp(Op);
++    }
++  }
++}
++
++bool OpDispatchBuilder::CheckedMoveOp(OpcodeArgs) {
++  const auto* Move = CTX->SyscallHandler->QueryCheckedMove(Op->PC);
++  if (Move && Move->Table && Move->Register < 16 && Move->Base <= 16 && Move->Index <= 16 &&
++      Move->Scale <= 3 && (Move->Width == 4 || Move->Width == 8)) {
++    constexpr auto Word = OpSize::i64Bit;
++    const auto Size = Move->Width == 4 ? OpSize::i32Bit : Word;
++    CalculateDeferredFlags();
++    auto Address = [&]() -> Ref {
++      Ref Addr = Constant(static_cast<uint64_t>(static_cast<int64_t>(Move->Displacement)));
++      if (Move->Base < 16) {
++        Addr = Add(Word, Addr, LoadGPRRegister(Move->Base));
 +      }
++      if (Move->Index < 16) {
++        Ref Idx = LoadGPRRegister(Move->Index);
++        if (Move->Scale) {
++          Idx = _Lshl(Word, Idx, Constant(Move->Scale));
++        }
++        Addr = Add(Word, Addr, Idx);
++      }
++      return Addr;
++    };
++    auto Slot = [&](Ref Addr) -> Ref {
++      Ref Index = _Bfe(Word, 8, 12, Addr);
++      return Add(Word, Constant(Move->Table), _Lshl(Word, Index, Constant(4)));
++    };
++    // Tag is page base | ELF permissions. Accept R or RW for a
++    // load and only RW for a store. Natural alignment also proves
++    // the 4/8 byte operand stays within this 4 KiB guest page.
++    Ref Addr = Address();
++    Ref Tag = _LoadMemGPR(Word, Slot(Addr), Word);
++    Ref Page = _And(Word, Addr, Constant(~0xfffULL));
++    Ref Required = _Or(Word, Page, Constant(Move->Store ? 6 : 4));
++    if (!Move->Store) {
++      Tag = _And(Word, Tag, Constant(~2ULL));
++    }
++    Ref Diff = _Xor(Word, Tag, Required);
++    Ref Bad = _Or(Word, Diff, _And(Word, Addr, Constant(Move->Width - 1)));
++    auto Miss = CreateNewCodeBlockAfter(GetCurrentBlock());
++    auto Hit = CreateNewCodeBlockAfter(Miss);
++    CondJump(Bad, Miss, Hit, CondClass::NEQ);
++    SetCurrentCodeBlock(Miss);
++    StartNewBlock();
++    _StoreContextGPR(Word, GetRelocatedPC(Op, -Op->InstSize), offsetof(Core::CPUState, rip));
++    Break({.ErrorRegister = 0, .Signal = Core::FAULT_SIGSEGV, .TrapNumber = X86State::X86_TRAPNO_PF, .si_code = 0});
++    SetCurrentCodeBlock(Hit);
++    StartNewBlock();
++    // No SSA live-ins across this split. The host table is immutable
++    // during execution, and no guest op intervenes here.
++    Ref Checked = Address();
++    Ref Host = _LoadMemGPR(Word, Add(Word, Slot(Checked), 8), Word);
++    Ref Ptr = Add(Word, Host, _Bfe(Word, 12, 0, Checked));
++    if (Move->Store) {
++      _StoreMemGPRAutoTSO(Size, Ptr, LoadGPRRegister(Move->Register), Size);
++    } else {
++      Ref Value = _LoadMemGPRAutoTSO(Size, Ptr, Size);
++      if (Move->Width == 4) {
++        Value = _Bfe(Word, 32, 0, Value);
++      }
++      StoreGPRRegister(Move->Register, Value);
++    }
++    return true;
++  }
++  return false;
++}
++
+ void OpDispatchBuilder::RETOp(OpcodeArgs) {
+@@ -4919,2 +4992,11 @@
+   case 0x0B: // UD2
++    // Retain the original terminal marker ABI for older adapters.
++    if (Is64BitMode && Op->InstSize == 2 && CTX->SyscallHandler->GetOSABI() == HLE::SyscallOSABI::OS_GENERIC && CheckedMoveOp(Op)) {
++      Reason.ErrorRegister = 0;
++      Reason.Signal = Core::FAULT_SIGTRAP;
++      Reason.TrapNumber = X86State::X86_TRAPNO_BP;
++      Reason.si_code = 0x80;
++      SetRIPToNext = true;
++      break;
 +    }
      Reason.ErrorRegister = 0;
