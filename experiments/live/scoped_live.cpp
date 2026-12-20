@@ -14,6 +14,7 @@
 
 #include <iostream>
 #include <thread>
+#include <unordered_map>
 
 namespace ps5::runtime::live_profile {
 namespace {
@@ -28,6 +29,8 @@ struct Progress {
     uint64_t command_words{};
     std::string nid;
     bool executed{};
+    uint64_t busiest_return{}, busiest_count{}, window_end{};
+
     void print(std::string_view reason) const {
         constexpr std::string_view safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+-";
         if (reason.empty() || reason.size() > 96 || reason.find_first_not_of(safe) != reason.npos)
@@ -41,6 +44,8 @@ struct Progress {
                   << ",\"batches\":" << batches << ",\"batch_result\":" << batch_result
                   << ",\"map_prot\":" << map_prot << ",\"map_bytes\":" << map_bytes << ",\"map_result\":" << map_result
                   << ",\"fill_bytes\":" << fill_bytes
+                  << ",\"window_end\":" << window_end << ",\"busiest_return_pc\":" << busiest_return
+                  << ",\"busiest_count\":" << busiest_count
                   << ",\"guest_pc\":" << pc << ",\"trap_pc\":" << trap << ",\"return_pc\":" << caller
                   << ",\"fault_address\":" << fault << ",\"nid\":\""
                   << (nid.find_first_not_of(safe) == nid.npos ? nid : "") << "\""
@@ -120,8 +125,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     allowed.push_back({ScopedWorkers::return_trap, ScopedWorkers::return_trap + 1});
     const auto main_thread = engine.create(startup.entry);
     const std::array threads{main_thread};
-    Session session(engine, threads, 100000, 1000000,
-                    std::chrono::steady_clock::now() + std::chrono::seconds(60));
+    Session session(engine, threads, 100000, 3000000,
+                    std::chrono::steady_clock::now() + std::chrono::seconds(180));
     // Session::dispatch can execute many budget slices between services.
     std::jthread cancel([&](std::stop_token stop) {
         while (!stop.stop_requested() && !interrupted)
@@ -131,6 +136,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     const auto& image = plan.modules.front();
     ScopedSchedule schedule(session, kernel, {main_thread, scoped_fs, top - scoped_stack_size, top, false},
                             initial, scoped_errno_address);
+    // Retain only the busiest caller in the last completed 4096-call
+    // window. This bounds diagnostic storage regardless of session length.
+    std::unordered_map<uint64_t, unsigned> recent;
+    unsigned window = 0;
     while (!interrupted) {
         const auto event = schedule.next(allowed);
         const auto thread = event.thread;
@@ -165,6 +174,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
               engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok, "invalid_scoped_stack");
         progress.caller = std::bit_cast<uint64_t>(bytes);
         schedule.validate(progress.caller);
+        ++recent[progress.caller];
+        if (++window == 4096) {
+            const auto top_site = std::max_element(recent.begin(), recent.end(),
+                [](auto a, auto b) { return a.second < b.second || (a.second == b.second && a.first > b.first); });
+            progress.busiest_return = top_site->first;
+            progress.busiest_count = top_site->second;
+            progress.window_end += window;
+            window = 0;
+            recent.clear();
+        }
         const bool worker_tail = thread != main_thread && !bridge.active() &&
             regs.rsp == context.worker.top - 8 && progress.caller == ScopedWorkers::return_trap;
         check(worker_tail || bridge.accepts_tail(regs, progress.caller) || (bridge.accepts_nested_call(regs) &&
