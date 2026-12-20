@@ -1005,7 +1005,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             if (!a.op.lea) {
                 const bool capture = !i && b.prefix[0];
                 Decline failure{};
-                const auto* host = checked_pointer(a.op, address, capture || a.forwarded, failure);
+                const auto* host = checked_pointer(a.op, address, capture || a.forwarded || b.fp.length, failure);
                 if (!host) {
                     if (i && b.prefix[0]) {
                         // Commit just the captured MOV. A fallback at the
@@ -1082,9 +1082,8 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             if ((mxcsr & ~63u) != 0x1f80) return decline(Decline::fp_mode);
             if (b.nmem) {
                 // Only one preflighted, naturally aligned scalar input.
-                uint64_t loaded{};
-                std::memcpy(&loaded, reinterpret_cast<const void*>(values[0]), b.accesses[0].op.width);
-                std::atomic_thread_fence(std::memory_order_acquire);
+                const auto* host = reinterpret_cast<const uint8_t*>(values[0]);
+                const auto loaded = FexAddress::capture(host, b.accesses[0].op.width == 8);
                 if (!checked_scalar(b.fp, s.xmm.sse.data, mxcsr, loaded, b.count == 2))
                     return decline(Decline::fp_input);
                 ++x.loads;
