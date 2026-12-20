@@ -78,7 +78,7 @@ public:
     }
 
     bool contains(uint64_t start, uint64_t size) const {
-        if (!size || start % page || size % page) return false;
+        if (!size) return false;
         for (size_t i = 0; i < count; ++i)
             if (start >= ranges[i].start && start < ranges[i].end && size <= ranges[i].end - start)
                 return true;

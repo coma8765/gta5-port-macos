@@ -27,12 +27,19 @@ class ScopedMap {
 public:
     static constexpr uint64_t budget = 128ull << 20;
 
-    // The application heap can initialize an entire mapped slab. Prove
-    // single-mapping ownership before allocating the bounded fill buffer.
+    // One heap slab can span multiple adjacent physical allocations.
+    // map() forbids virtual overlap, so disjoint intersections must sum
+    // to the entire request. GuestMemory checks all permissions in one write.
     uint64_t fill(cpu::GuestMemory& memory, uint64_t start, uint64_t value, uint64_t size) const {
-        if (!size || size > budget || !std::ranges::any_of(mappings, [&](const Mapping& m) {
-                return start >= m.address && size <= m.size && start - m.address <= m.size - size;
-            })) throw std::runtime_error("unowned_direct_fill");
+        if (!size || size > budget || start > limit - size)
+            throw std::runtime_error("unowned_direct_fill");
+        uint64_t covered = 0;
+        for (const auto& m : mappings) {
+            const auto lo = std::max(start, m.address);
+            const auto hi = std::min(start + size, m.address + m.size);
+            if (lo < hi) covered += hi - lo;
+        }
+        if (covered != size) throw std::runtime_error("unowned_direct_fill");
         const std::vector<uint8_t> data(size, static_cast<uint8_t>(value));
         if (memory.write(start, data) != cpu::CopyResult::ok)
             throw std::runtime_error("memset_write_denied");

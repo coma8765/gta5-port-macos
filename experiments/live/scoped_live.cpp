@@ -13,6 +13,7 @@ namespace ps5::runtime::live_profile {
 namespace {
 struct Progress {
     uint64_t calls{}, pc{}, trap{}, caller{}, fault{};
+    uint64_t fill_bytes{};
     std::string nid;
     bool executed{};
     void print(std::string_view reason) const {
@@ -21,6 +22,7 @@ struct Progress {
             reason = "scoped_execution_error";
         std::cout << std::boolalpha << "{\"executed\":" << executed
                   << ",\"reason\":\"" << reason << "\",\"service_count\":" << calls
+                  << ",\"fill_bytes\":" << fill_bytes
                   << ",\"guest_pc\":" << pc << ",\"trap_pc\":" << trap << ",\"return_pc\":" << caller
                   << ",\"fault_address\":" << fault << ",\"nid\":\""
                   << (nid.find_first_not_of(safe) == nid.npos ? nid : "") << "\""
@@ -154,8 +156,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             value = cxx.dispatch(nid, engine.memory(), regs);
         else if (b.required.module == "libc.prx" && nid == services::memset_nid &&
                  regs.rdx > services::max_memset_bytes && mappings.overlaps_virtual(regs.rdi, regs.rdx))
+        {
+            progress.fill_bytes = regs.rdx;
+            check(vm.contains(regs.rdi, regs.rdx), "cross_reservation_fill");
             value = mappings.fill(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
-        else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_memory_nids, nid))
+            progress.fill_bytes = 0;
+        } else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_memory_nids, nid))
             value = services::scoped_memory(nid, heap, engine.memory(), regs);
         else if (b.required.module == "libc.prx" && nid == services::scoped_printf_nid)
             value = services::scoped_printf(engine.memory(), regs);

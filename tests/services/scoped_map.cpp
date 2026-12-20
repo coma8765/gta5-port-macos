@@ -88,7 +88,8 @@ int main() try {
         throw std::runtime_error("unexpected_fill");
     };
     reject_fill(base + 2 * page, page, "memset_write_denied");
-    reject_fill(base + page, page + 1, "unowned_direct_fill");
+    reject_fill(base + page, page + 1, "memset_write_denied");
+    check(memory.read(base + 2 * page - 1, byte) == cpu::CopyResult::ok && byte[0] == 123);
     reject_fill(base, UINT64_MAX, "unowned_direct_fill");
     regs.rsi = 128 * page;
     regs.rdx = 0xc2;
@@ -99,6 +100,16 @@ int main() try {
     const auto last = slab + regs.rsi - 1;
     reject_fill(slab + 1, regs.rsi, "unowned_direct_fill");
     check(memory.read(last, byte) == cpu::CopyResult::ok && byte[0] == 0xff);
+    regs.rsi = page;
+    regs.r8 = 160 * page;
+    engine->write(slot, std::bit_cast<std::array<uint8_t, 8>>(last + page + 1));
+    check(!mapper.map(*engine, regs, all, all));
+    reject_fill(last, page + 2, "unowned_direct_fill");
+    engine->write(slot, std::bit_cast<std::array<uint8_t, 8>>(last + 1));
+    regs.r8 += page;
+    check(!mapper.map(*engine, regs, all, all));
+    check(mapper.fill(memory, slab + 1, 23, last + page + 1 - slab) == slab + 1);
+    check(memory.read(last + page + 1, byte) == cpu::CopyResult::ok && byte[0] == 23);
     return 0;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;
