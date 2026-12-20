@@ -859,6 +859,15 @@ void avx2_integer_moves() {
     check(run(*indexed, ix, 4).trap_pc == code + 18 &&
           read(*indexed, data) == std::bit_cast<Ymm>(Words{9, 1, 7, 4}),
           "VPERMILPS indexed m128, VBLENDPS mask and upper lanes");
+    auto byte_mask = program({
+        0xc5, 0xfe, 0x6f, 0x17,
+        0xc5, 0xf9, 0xd7, 0xca, // vpmovmskb %xmm2, %ecx
+        0xcc,
+    });
+    byte_mask->write(data, std::bit_cast<Ymm>(Words{0x008000ff, 0, 0, 0x80000000, UINT32_MAX}));
+    auto bm = byte_mask->create({.rip = code, .rdi = data, .rcx = UINT64_MAX});
+    check(run(*byte_mask, bm, 3).state.rcx == 0x8005, "VPMOVMSKB XMM byte signs and zero extension");
+
     auto mask = program({
         0xc5, 0xfe, 0x6f, 0x17, // vmovdqu (%rdi), %ymm2
         0xc4, 0xe3, 0x79, 0x04, 0xd2, 0x60, // vpermilps $96, %xmm2, %xmm2
@@ -992,10 +1001,17 @@ void avx2_integer_registers() {
     trial({0xc5, 0xf5, 0x71, 0xf1, 16}, a, b, {}, "VPSLLW count at word width");
 
     using Shorts = std::array<int16_t, 16>;
+    trial({0xc4, 0xe2, 0x7d, 0x20, 0xc9}, a, Ymm{128, 255, 1, 127},
+          std::bit_cast<Ymm>(Shorts{-128, -1, 1, 127}), "VPMOVSXBW sign extension");
+    trial({0xc5, 0xf9, 0x64, 0xc9}, Ymm{127, 0, 255, 128}, Ymm{128, 255, 255, 127},
+          Ymm{255, 255}, "VPCMPGTB signed bytes");
+    trial({0xc5, 0xf1, 0x71, 0xf1, 7}, a, Ymm{1, 1}, Ymm{128, 128}, "VPSLLW XMM");
     const auto signed_a = std::bit_cast<Ymm>(Shorts{-1, 0, 1, 127, 128, 254, 255, 256,
                                                     11, 12, 13, 14, -32768, 32767, 300, 200});
     const auto signed_b = std::bit_cast<Ymm>(Shorts{21, 22, 23, 24, 25, 26, 27, 28,
                                                     -3, 42, 255, 256, 231, 232, 233, 234});
+    trial({0xc5, 0xf9, 0x63, 0xc9}, signed_a, signed_b,
+          Ymm{255, 0, 1, 127, 127, 127, 127, 127, 21, 22, 23, 24, 25, 26, 27, 28}, "VPACKSSWB XMM");
     Ymm packed{0, 0, 1, 127, 128, 254, 255, 255, 21, 22, 23, 24, 25, 26, 27, 28,
                11, 12, 13, 14, 0, 255, 255, 200, 0, 42, 255, 255, 231, 232, 233, 234};
     trial({0xc5, 0xfd, 0x67, 0xc9}, signed_a, signed_b, packed, "VPACKUSWB lane-local saturation");
