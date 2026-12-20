@@ -1498,7 +1498,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                     event.exit.detail = "cancelled";
                     return event;
                 }
-                // Only completed, verified work earns a fresh CPU slice.
+                // A verified submission starts a new slice. Pending GPU writes stay fenced.
                 // Keep the cumulative accounting, guest clock and context.
                 const auto next = frame_cpu_slice({frame_dispatches, frame_timeout},
                                                   extended_cpu_after_submission, returned_dcbs + 1);
@@ -1530,8 +1530,8 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 pending_boundary = true;
                 const PlatformCall suspend{Service::reset_queue, pc, ret, event.exit.state.rsp, 0};
                 // AnyPS5 enqueues an empty driver boundary to drain deferred
-                // work and reset graphics before the next submission. This
-                // synchronous path has already drained work and labels.
+                // work and reset graphics before the next submission. The
+                // engine drains fenced writes on access or before that submission.
                 if (!platform_call(suspend, agc_suspend_point_binding, [&](const auto&) { return 0; },
                                    "invalid_agc_suspend_call", "invalid_agc_suspend_return", thunk)) return event;
                 ++suspended_dcbs;
@@ -1734,7 +1734,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
             }
             if (suspended_dcbs && !dynamic_agc_active && frame_site != main.frame_calls.end()) {
-                // The preceding DCB has drained and retired. Start from the
+                // The preceding DCB has returned. Start from the
                 // regular frame-control callers, without first-frame pending
                 // shader, copy or resource checks surviving the boundary.
                 if (event.thread != main_thread || joining || !returned_user_service)

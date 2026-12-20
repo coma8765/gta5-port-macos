@@ -94,14 +94,14 @@ Prepare a current build before testing beyond the menu. Run these serially
 with the same executable and CPU selection.
 
 ```sh
-python3 tools/ssh_bench.py user@mac --backend native
+python3 tools/ssh_bench.py user@mac --backend native --custom-args="--experimental-frame-lag=0"
 python3 tools/ssh_bench.py user@mac --backend native --custom-args="--sync-gpu"
 ```
 
 On eligible frames, the default submits the initial compute and blit work
 before CPU draw preparation. A second command buffer on the same Metal queue
 contains the remaining work and readback. Frames without an initial fill group
-follow the original path. The guest resumes only after both buffers succeed.
+follow the original path. With zero frame lag the guest waits for both buffers.
 
 In each RT_FRAME record, `gpu_split` indicates an early submission.
 `prefix_encode_us` measures the time between commits and `gpu_overlap_us`
@@ -109,6 +109,52 @@ estimates the portion spent executing the first buffer during host encoding.
 These intervals overlap `encode_us`. GPU time counts the union of both GPU
 execution intervals and `wait_us` starts at the final commit. Compare total
 frame times to account for the cost of splitting command buffers.
+
+### Cross-frame execution
+
+The default is `--experimental-frame-lag=1`. Compare it with zero lag
+using the same executable, CPU backend and frame count.
+
+```sh
+python3 tools/ssh_bench.py user@mac --backend native --frames 1803
+python3 tools/ssh_bench.py user@mac --backend native --frames 1803 --custom-args="--experimental-frame-lag=0"
+```
+
+Both runs enable asynchronous fills and blits. The older `--cross-frame`
+flag selects lag 1. `--sync-gpu` selects lag 0 and disables the split.
+Explicit lag 1 conflicts with `--sync-gpu`. Duplicate lag settings are rejected.
+
+The worker renders an immutable snapshot. At submission N the previous
+submission has retired, with an empty slot at startup. Only an aligned,
+eight-byte guest load of the final release counter immediately before the
+registered rendering wait can see ticket N early. A subsequent full-width
+guest acknowledgement of the same word can advance too. At retirement,
+the engine restores the old counter, publishes completed writes and labels,
+then reapplies any newer acknowledgement before guest execution resumes.
+A virtual ticket
+means the guest can advance. It does not prove GPU success. If the worker
+fails, execution stops and speculative guest work cannot be rolled back.
+
+Reads of pending GPU output, partial counter accesses, host copies, other stores,
+permission changes, the next submission and shutdown wait for completion.
+The menu decision, interactive stepping after the menu and the final frame
+also wait. Real readbacks and observations keep their original sequence
+numbers. No placeholder pixels enter the image checks.
+
+`cross_frame_count` counts guest returns before the guest thread started
+waiting for the previous submission (`join_ns`). A return can precede the
+first Metal commit. To measure the time the GPU was in flight during the
+next guest slice, the scorer reports `cross_frame_in_flight`. It intersects
+`[guest_ret_ns, join_ns]` with `[gpu_commit_ns, gpu_complete_ns]`. This
+wall time can include idle gaps. `unicorn_us` includes waits triggered
+inside emulated memory accesses.
+
+In a paired 1,803-frame M1 Pro run of the 4K opening and scripted menu
+sequence, both modes used the same unprofiled Release build. After 30 warmup
+frames, lag 1 averaged 23.71 FPS versus 18.25 FPS for lag 0. Frame p95 fell
+from 65.86 to 51.82 ms. The mean overlap window was 12.83 ms. The four
+checkpoint hashes and per-frame nonblack pixel counts matched. This single
+comparison does not measure input latency or guarantee gains in other scenes.
 
 For runs beyond frame 963 the tool supplies `--benchmark-advance`. After
 the verified menu press, subsequent changes advance with neutral input
@@ -171,7 +217,8 @@ how much work the helper performed. Metal and the main process remain native.
 
 The scorer requires consecutive fresh GPU completions, monotonic checked guest
 returns, an unchanged image, the expected stop and matching checkpoint hashes.
-The deadline uses the gap between consecutive checked returns including pauses.
+The deadline uses consecutive completion times including pauses. Each frame
+completes at the later of its checked guest return and its retirement.
 FPS is the number of measured intervals divided by their elapsed wall time.
 The post-menu window starts at 965 when available. GPU execution overlaps
 host wait. Do not add their timings. This is an offscreen 4K opening and loading

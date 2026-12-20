@@ -4,6 +4,7 @@
 #include <chrono>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 
 using namespace ps5::cpu;
 using namespace std::chrono_literals;
@@ -66,6 +67,142 @@ void transitions() {
           memory.write(target, marker) == CopyResult::protected_access, "checked permission split");
 }
 
+void gpu_dependencies() {
+    auto cpu = unicorn();
+    cpu->map(code, page, 5);
+    // movzx eax, byte ptr [rdi]; int3; mov byte ptr [rdi], 42; int3
+    cpu->write(code, std::array<uint8_t, 11>{0x0f, 0xb6, 0x07, 0xcc, 0xc6, 0x07, 0x2a, 0xcc,
+                                             0x8b, 0x07, 0xcc}); // mov eax, [rdi]; int3
+    cpu->map(base, 4 * page, 6);
+    cpu->protect_data(base, 2 * page, 6);
+    cpu->protect_data(base + 2 * page, page, 4);
+    auto& memory = cpu->memory();
+    constexpr auto target = base + page;
+    constexpr std::array ranges{GpuWriteRange{target, page}};
+    const auto owner = std::this_thread::get_id();
+    unsigned retired = 0;
+    const auto publish = [&] {
+        check(std::this_thread::get_id() == owner, "GPU retirement off guest thread");
+        ++retired;
+        cpu->write(target, std::array<uint8_t, 1>{uint8_t(10 + retired)});
+    };
+    const auto arm = [&] {
+        const auto before = retired;
+        check(cpu->defer_gpu_writes(ranges, publish) && retired == before, "eager GPU retirement");
+    };
+    std::array<uint8_t, 1> value{};
+    cpu->write(base, std::array<uint8_t, 1>{9});
+    arm();
+    const auto independent = run(*cpu, code, base);
+    check(independent.reason == Reason::service && independent.state.rax == 9 && !retired,
+          "unrelated guest load waited");
+    check(memory.read(base, value) == CopyResult::ok && value[0] == 9 && !retired,
+          "unrelated host load waited");
+    const auto dependent = run(*cpu, code, target);
+    check(dependent.reason == Reason::service && dependent.state.rax == 11 && retired == 1,
+          "guest load missed GPU write");
+    arm();
+    check(run(*cpu, code + 4, target).reason == Reason::service && retired == 2,
+          "guest store did not retire GPU write");
+    check(memory.read(target, value) == CopyResult::ok && value[0] == 42, "guest store overwritten");
+    arm();
+    check(memory.read(target, value) == CopyResult::ok && value[0] == 13 && retired == 3,
+          "host load missed GPU write");
+    arm();
+    check(memory.write(target, std::array<uint8_t, 1>{77}) == CopyResult::ok && retired == 4 &&
+          memory.read(target, value) == CopyResult::ok && value[0] == 77, "host store overwritten");
+    arm();
+    cpu->finish_gpu_writes();
+    cpu->finish_gpu_writes();
+    check(retired == 5 && memory.read(target, value) == CopyResult::ok && value[0] == 15,
+          "explicit drain was not exactly once");
+
+    // Read-only GPU page, CPU-only page, unmapped page and wrapping interval.
+    for (auto invalid : {base + 2 * page, base + 3 * page, base + 4 * page, UINT64_MAX - page + 1}) {
+        const std::array mixed{ranges.front(), GpuWriteRange{invalid, page}};
+        check(!cpu->defer_gpu_writes(mixed, publish), "invalid GPU destination accepted");
+        const auto read = run(*cpu, code, target);
+        cpu->finish_gpu_writes();
+        check(read.reason == Reason::service && read.state.rax == 15 && retired == 5,
+              "invalid GPU range installed a partial dependency");
+    }
+    arm();
+    cpu->protect_data(target, page, 4);
+    check(retired == 6 && memory.read(target, value) == CopyResult::ok && value[0] == 16 &&
+          memory.write(target, value) == CopyResult::protected_access,
+          "protection change failed to drain pending GPU writes");
+
+    // Reuse the compiled load across a fence expansion and cross the first
+    // byte of the dependency with the final byte of an unaligned dword.
+    constexpr std::array narrow{GpuWriteRange{base + 128, 1}};
+    check(run(*cpu, code + 8, base + 125).state.rax == 0, "initial dword");
+    check(cpu->defer_gpu_writes(narrow, [&] {
+        cpu->write(base + 128, std::array<uint8_t, 1>{0x41});
+    }), "expanding hook");
+    check(!cpu->defer_gpu_writes(narrow, [] {}), "overwriting pending work");
+    check(run(*cpu, code + 8, base + 125).state.rax == 0x41000000, "crossing load missed write");
+
+    // Exact guest ticket polls can see one submitted frame ahead. Restore
+    // the actual counter before committing the output, then publish for real.
+    constexpr auto label = base + 256;
+    constexpr std::array frame{GpuWriteRange{label, 8, 2}, narrow.front()};
+    cpu->write(code + 32, std::array<uint8_t, 4>{0x48, 0x8b, 0x07, 0xcc});
+    unsigned joins = 0;
+    auto commit = [&] {
+        ++joins;
+        check(memory.read(label, value) == CopyResult::ok && value[0] == 0, "ticket leaked into retirement");
+        cpu->write(base + 128, std::array<uint8_t, 1>{77});
+        cpu->write(label, std::array<uint8_t, 1>{2});
+    };
+    check(cpu->defer_gpu_writes(frame, commit), "frame ticket declined");
+    for (int i = 0; i < 2; ++i)
+        check(run(*cpu, code + 32, label).state.rax == 2 && !joins, "ticket poll stalled");
+    check(run(*cpu, code, base + 128).state.rax == 77 && joins == 1, "dependent data read ran ahead");
+    for (unsigned kind = 0; kind < 4; ++kind) {
+        cpu->write(label, std::array<uint8_t, 1>{0});
+        check(cpu->defer_gpu_writes(frame, commit), "ticket rearm failed");
+        if (!kind) check(run(*cpu, code, label).state.rax == 2, "partial read");
+        if (kind == 1) check(memory.read(label, value) == CopyResult::ok && value[0] == 2, "host read");
+        if (kind == 2) check(run(*cpu, code + 4, label).reason == Reason::service, "ticket store");
+        if (kind == 3) cpu->finish_gpu_writes();
+        check(joins == kind + 2, "ticket access skipped retirement");
+    }
+    check(!cpu->defer_gpu_writes(std::array{frame.front(), GpuWriteRange{label+7, 1}}, commit) &&
+          !cpu->defer_gpu_writes(std::array{GpuWriteRange{label+1, 8, 2}}, commit) &&
+          !cpu->defer_gpu_writes(std::array{frame.front(), GpuWriteRange{label+8, 8, 3}}, commit),
+          "invalid ticket fence accepted");
+
+    // mov qword [rdi], 99; int3
+    cpu->write(code + 64, std::array<uint8_t, 8>{0x48, 0xc7, 0x07, 99, 0, 0, 0, 0xcc});
+    for (bool poll : {false, true}) {
+        cpu->write(label, std::array<uint8_t, 1>{0});
+        const auto before = joins;
+        check(cpu->defer_gpu_writes(frame, commit), "counter acknowledgement setup");
+        if (poll) check(run(*cpu, code + 32, label).state.rax == 2, "counter poll");
+        check(run(*cpu, code + 64, label).reason == Reason::service &&
+              joins == before + unsigned(!poll), "acknowledgement order");
+        check(run(*cpu, code + 32, label).state.rax == 99, "lost acknowledgement");
+        cpu->finish_gpu_writes();
+        check(joins == before + 1 && run(*cpu, code + 32, label).state.rax == 99,
+              "late GPU counter overwrote acknowledgement");
+    }
+
+    unsigned attempts = 0;
+    check(cpu->defer_gpu_writes(narrow, [&] {
+        ++attempts;
+        throw std::runtime_error("renderer_failed");
+    }), "failure fence");
+    for (unsigned i = 0; i != 2; ++i) {
+        try {
+            run(*cpu, code, base + 128);
+            throw std::runtime_error("failed GPU completion allowed execution");
+        } catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()) == "renderer_failed", "lost GPU failure");
+        }
+    }
+    check(attempts == 1, "failed GPU write retried");
+}
+
 void invalid_ranges() {
     auto cpu = unicorn();
     cpu->map(base, page, 6);
@@ -104,6 +241,7 @@ void invalid_ranges() {
 int main() try {
     transitions();
     invalid_ranges();
+    gpu_dependencies();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     throw;

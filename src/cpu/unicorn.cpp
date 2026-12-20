@@ -268,6 +268,26 @@ class Unicorn final : public Engine, private CheckedInstructionState {
     std::unique_ptr<rosetta::Worker> worker;
     bool batch_complement_copy{};
     std::unique_ptr<native_blocks::Cache> blocks;
+    std::vector<GpuWriteRange> fenced;
+    std::function<void()> retire;
+    std::exception_ptr gpu_failure;
+    std::optional<GpuWriteRange> ticket;
+    std::optional<uint64_t> prior_ticket;
+    bool ticket_rewritten{};
+
+    bool pending_access(uint64_t address, uint64_t size) const {
+        if (!retire || !size) return false;
+        for (const auto& range : fenced) {
+            if (range.address > address && range.address - address >= size) break;
+            if (address < range.address + range.size) return true;
+        }
+        return false;
+    }
+
+    void synchronize(uint64_t address, uint64_t size) {
+        if (gpu_failure || pending_access(address, size)) finish_gpu_writes();
+    }
+
     Clock::time_point deadline;
     std::optional<uint64_t> fault_address;
     Reason reason{};
@@ -555,7 +575,7 @@ class Unicorn final : public Engine, private CheckedInstructionState {
         execute_instruction(uc, self, pc, size);
     }
 
-    static void instruction(uc_engine* uc, uint64_t pc, uint32_t size, void* arg) {
+    static void instruction(uc_engine* uc, uint64_t pc, uint32_t size, void* arg) try {
         auto& self = *static_cast<Unicorn*>(arg);
         self.instruction_pc = pc;
         self.saved_start = UINT64_MAX;
@@ -564,6 +584,8 @@ class Unicorn final : public Engine, private CheckedInstructionState {
         if (std::atomic_ref(self.cancelled).load(std::memory_order_relaxed)) return self.halt(Reason::cancelled, "cancelled");
         if ((--self.remaining & 1023) == 0) return poll_and_execute(uc, self, pc, size);
         execute_instruction(uc, self, pc, size);
+    } catch (...) {
+        static_cast<Unicorn*>(arg)->halt(Reason::fault, "instruction_callback_failed");
     }
 
     void classify_interrupt(uc_engine* uc, uint32_t vector) {
@@ -595,6 +617,37 @@ class Unicorn final : public Engine, private CheckedInstructionState {
         static_cast<Unicorn*>(arg)->fault_address = address;
         return false; // Never map or retry an access from the fault handler.
     }
+
+    // A pre-access hook drains before Unicorn loads or stores the operand.
+    // Remapping a page from a fault hook can invalidate the active translation.
+    static void gpu_access(uc_engine* uc, uc_mem_type kind, uint64_t address, int width, int64_t, void* arg) {
+        auto& self = *static_cast<Unicorn*>(arg);
+        try {
+            // The previous frame has already retired (the initial slot is empty).
+            // Forward the current ticket only to an exact guest poll. The worker
+            // never accesses guest memory. Restore the word before real publication.
+            if (self.ticket && address == self.ticket->address && width == 8 && self.prior_ticket) {
+                // A guest acknowledgement after the poll belongs to the next
+                // generation. Its value supersedes the outstanding GPU store.
+                if (kind == UC_MEM_WRITE) self.ticket_rewritten = true;
+                return;
+            }
+            if (kind == UC_MEM_READ && self.ticket && address == self.ticket->address && width == 8) {
+                uint64_t previous{};
+                if (uc_mem_read(uc, address, &previous, 8) == UC_ERR_OK &&
+                    uc_mem_write(uc, address, &*self.ticket->virtual_ticket, 8) == UC_ERR_OK) {
+                    self.prior_ticket = previous;
+                    return;
+                }
+            }
+            self.synchronize(address, width);
+        } catch (...) {
+            self.halt(Reason::fault, "gpu_retirement_failed");
+        }
+    }
+
+    uc_hook gpu_hook{};
+    uint64_t hook_begin{}, hook_end{};
 
     Registers state() const {
 #ifdef PS5_NATIVE_RESIDENT_DISPATCH
@@ -690,7 +743,74 @@ public:
         checked.record(address, size, flags);
     }
 
+    bool defer_gpu_writes(std::span<const GpuWriteRange> ranges, std::function<void()> callback) override {
+        if (gpu_failure) std::rethrow_exception(gpu_failure);
+        if (retire || !callback || ranges.empty()) return false;
+        fenced.clear();
+        std::optional<GpuWriteRange> next_ticket;
+        for (const auto& range : ranges) {
+            if (range.virtual_ticket) {
+                if (next_ticket || range.size != 8 || range.address % 8) return false;
+                next_ticket = range;
+            }
+            if (!gpu_writable(range.address, range.size)) return false;
+            fenced.push_back(range);
+        }
+        if (next_ticket) {
+            const auto at = next_ticket->address;
+            for (const auto& range : fenced)
+                if (!range.virtual_ticket && range.address < at + 8 && at < range.address + range.size)
+                    return false;
+        }
+        std::sort(fenced.begin(), fenced.end(), [](auto a, auto b) { return a.address < b.address; });
+        // Hook ranges are inclusive and test the start of an operand. Include
+        // the preceding 63 bytes for a crossing 64-byte access.
+        uint64_t begin = fenced.front().address > 63 ? fenced.front().address - 63 : 0;
+        uint64_t end = 0;
+        for (auto range : fenced) end = std::max(end, range.address + range.size - 1);
+        if (!gpu_hook || begin < hook_begin || end > hook_end) {
+            if (gpu_hook) {
+                begin = std::min(begin, hook_begin);
+                end = std::max(end, hook_end);
+                check(uc_hook_del(engine.get(), gpu_hook));
+                gpu_hook = {};
+            }
+            check(uc_hook_add(engine.get(), &gpu_hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                              reinterpret_cast<void*>(gpu_access), this, begin, end));
+            hook_begin = begin;
+            hook_end = end;
+            check(uc_ctl_flush_tb(engine.get()));
+        }
+        ticket = next_ticket;
+        retire = std::move(callback);
+        return true;
+    }
+
+    void finish_gpu_writes() override {
+        if (gpu_failure) std::rethrow_exception(gpu_failure);
+        if (!retire) return;
+        std::function<void()> callback;
+        callback.swap(retire);
+        try {
+            fenced.clear();
+            const auto address = ticket ? ticket->address : 0;
+            const bool preserve = ticket_rewritten;
+            uint64_t acknowledged{};
+            if (preserve) check(uc_mem_read(engine.get(), address, &acknowledged, 8));
+            if (prior_ticket) check(uc_mem_write(engine.get(), address, &*prior_ticket, 8));
+            ticket_rewritten = false;
+            prior_ticket.reset();
+            ticket.reset();
+            callback();
+            if (preserve) check(uc_mem_write(engine.get(), address, &acknowledged, 8));
+        } catch (...) {
+            gpu_failure = std::current_exception();
+            throw;
+        }
+    }
+
     void protect_data(uint64_t address, uint64_t size, unsigned flags) override {
+        finish_gpu_writes();
         checked.protect_data(engine.get(), address, size, flags);
     }
 
@@ -704,6 +824,7 @@ public:
 
     void write(uint64_t address, std::span<const uint8_t> bytes) override {
         if (bytes.empty()) return;
+        synchronize(address, bytes.size());
         // Host writes can replace guest read-only instructions. Unicorn may
         // retain their old translation even when the byte cache is invalid.
         if (!threads.empty() && checked.overlaps_immutable_code(address, bytes.size()))
@@ -713,6 +834,7 @@ public:
     }
 
     void read(uint64_t address, std::span<uint8_t> bytes) override {
+        synchronize(address, bytes.size());
         if (!bytes.empty() && !checked.read_cached_text(address, bytes))
             check(uc_mem_read(engine.get(), address, bytes.data(), bytes.size()));
     }
@@ -826,7 +948,7 @@ public:
         if (tail_end && rsp >= (tail_end > saved.size() ? tail_end - saved.size() : 0) &&
             rsp <= (tail_end & ~uint64_t{4095}) + 4095)
             return std::nullopt;
-        if (!checked.ordinary_data(rsp, 8, false) ||
+        if (gpu_failure || pending_access(rsp, 8) || !checked.ordinary_data(rsp, 8, false) ||
             // Unicorn's next TB may translate ahead of its first stop hook.
             !checked.immutable_exec_range(stop, 4096 + 15))
             return std::nullopt;
@@ -871,6 +993,7 @@ public:
 #endif
 
     Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
+        if (gpu_failure) std::rethrow_exception(gpu_failure);
         auto& t = threads.at(thread);
         auto* context = t.saved.get();
         load_context(context);
@@ -895,6 +1018,7 @@ public:
             int3_exit = 0;
 #endif
             result = resume_execution(retry_pc);
+            if (gpu_failure) std::rethrow_exception(gpu_failure);
 #ifdef UC_X86_CHECKED_INT3_EXIT
             if (int3_exit && result == UC_ERR_OK) classify_interrupt(engine.get(), 3);
 #endif

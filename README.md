@@ -176,10 +176,12 @@ with instruction caching, register loops and string operations. Use
 [`--experimental-rosetta`](docs/rosetta-cpu.md) for the isolated helper.
 All modes use Unicorn for other guest code.
 
-By default, real-time Metal can start the leading fills and blits while the
-host prepares draws for the same frame. Use `--sync-gpu` after the shader
-library arguments for single-buffer execution. Both paths wait for successful
-GPU completion before publishing guest writes, release labels or a flip.
+Real-time Metal defaults to asynchronous fills and blits plus one frame of
+CPU lead (`--experimental-frame-lag=1`, also spelled `--cross-frame`).
+The guest can poll a virtual frame ticket before the GPU finishes. Access
+to pending data still waits. Use `--experimental-frame-lag=0` after the
+shader library arguments to wait for each frame while keeping asynchronous
+work within a frame. Use `--sync-gpu` to disable both optimizations.
 See the [SSH comparison instructions](docs/ssh-bench.md).
 
 ```sh

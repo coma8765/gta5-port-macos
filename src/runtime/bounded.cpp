@@ -526,6 +526,9 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
             if (limits.headless_audio) session.enable_headless_audio();
             session.stop_after_dcb_return = limits.stop_after_submission_return;
             session.on_dcb = [&](const Event& event, gpu::Word sequence) {
+                // Capture, display ownership and queue reuse cannot pass the
+                // preceding submission, even with disjoint guest accesses.
+                engine.finish_gpu_writes();
                 if (limits.profile_live_cpu) {
                     auto& timing = result.live_cpu_timing.emplace();
                     if (prior_completion) timing.guest_and_services_us = elapsed_microseconds(Clock::now() - *prior_completion);
@@ -581,6 +584,9 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
         } catch (const std::exception& error) {
             result.exit = {cpu::Reason::fault, {}, error.what()};
         }
+        // Also drain on cancellation, a guest fault or an early stop while
+        // the engine, input callbacks and renderer are still alive.
+        if (live_progression) engine.finish_gpu_writes();
         result.post_join = session.post_join_timing();
         if (result.post_join.joined.slices)
             result.post_join.finish(result.dispatches, session.ticks(), session.execution_slices());

@@ -118,21 +118,30 @@ struct RunTiming {
     std::optional<LiveCpuTiming> cpu;
     std::optional<RealtimeFrameTiming> frame;
     std::unique_ptr<RealtimeGameplay> gameplay;
-    const Result* pending_result{};
+    bool frame_lag{};
+    uint64_t checked_return{};
     ps5::cpu::Engine* pending_engine{};
     std::stop_token pending_stop;
 
-    void retired(const RealtimeFrameTiming& timing, std::span<const uint8_t> rgba) {
+    void retired(const RealtimeFrameTiming& timing, std::span<const uint8_t> rgba, const Result& result) {
         if (!sample_directory.empty() && sample_frame(timing.sequence)) {
             const auto path = sample_directory / (std::to_string(timing.sequence) + ".rgba");
             gpu::save_capture(path.c_str(), rgba);
         }
-        if (gameplay) gameplay->retired(*pending_result, *pending_engine, pending_stop, timing, rgba);
+        if (gameplay) gameplay->retired(result, *pending_engine, pending_stop, timing, rgba);
         frame = timing;
+        pending_engine = nullptr;
+        if (checked_return) emit(timing.sequence);
     }
 
     bool returned(gpu::Word sequence, unsigned limit) {
-        const auto after_ret = monotonic_ns();
+        checked_return = monotonic_ns();
+        if (frame) emit(sequence);
+        return sequence == limit || (gameplay && gameplay->finish);
+    }
+
+    void emit(gpu::Word sequence) {
+        const auto after_ret = checked_return;
         if (!frame || frame->sequence != sequence || !cpu)
             throw std::runtime_error("realtime_telemetry_mismatch");
         const auto& t = *frame;
@@ -144,6 +153,9 @@ struct RunTiming {
             << R"(,"flip_offset":)" << t.flip_offset
             << R"(,"resume_ns":)" << resume_ns << R"(,"submit_ns":)" << t.submit_ns
             << R"(,"retire_ns":)" << t.retire_ns << R"(,"guest_ret_ns":)" << after_ret
+            << R"(,"frame_lag":)" << unsigned(frame_lag)
+            << R"(,"join_ns":)" << t.join_ns
+            << R"(,"cross_frame":)" << (after_ret < t.join_ns ? "true" : "false")
             << R"(,"renderer_us":)" << t.renderer_us << R"(,"gpu_us":)" << t.gpu_us
             << R"(,"guest_writes_us":)" << t.guest_writes_us << R"(,"plan_us":)" << t.plan_us
             << R"(,"encode_us":)" << t.encode_us << R"(,"wait_us":)" << t.wait_us
@@ -170,8 +182,8 @@ struct RunTiming {
         std::clog.flush();
         frame.reset();
         cpu.reset();
-        resume_ns = monotonic_ns();
-        return sequence == limit || (gameplay && gameplay->finish);
+        resume_ns = after_ret;
+        checked_return = 0;
     }
 };
 }
@@ -185,6 +197,7 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
         throw std::runtime_error("realtime_sample_directory_create_failed");
 
     auto timing = std::make_shared<RunTiming>();
+    timing->frame_lag = options.frame_lag;
     timing->sample_directory = options.sample_directory;
     if (!options.gameplay_directory.empty()) {
         timing->gameplay = std::make_unique<RealtimeGameplay>(options.gameplay_directory, options.compact_readbacks,
@@ -208,23 +221,24 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
     if (!requests.empty()) gpu::create_shader_requests(requests);
     auto consumer = std::make_shared<RealtimeProgression>(
         [renderer](const RealtimeSubmission& input, auto stop) { return renderer->render(input, stop); },
-        [timing](const auto& frame, auto rgba) { timing->retired(frame, rgba); });
+        [timing](const auto& frame, auto rgba, const Result& result) { timing->retired(frame, rgba, result); });
     limits.optimize_guest_cpu = true;
     limits.fast_live_service_ret = true;
     limits.optimize_live_capture = true;
     limits.profile_live_cpu = true;
-    limits.continue_submission = [consumer, timing](const Result& result, auto& engine, auto stop) {
+    limits.continue_submission = [consumer, timing, cross = options.frame_lag, limit = options.frames](const Result& result, auto& engine, auto stop) {
         timing->cpu = result.live_cpu_timing;
-        timing->pending_result = &result;
         timing->pending_engine = &engine;
         timing->pending_stop = stop;
         try {
-            const auto disposition = consumer->submit(result, engine, stop);
-            timing->pending_result = nullptr;
-            timing->pending_engine = nullptr;
-            return disposition;
+            if (!result.submission_for_file()) throw std::runtime_error("realtime_missing_submission");
+            const auto seq = result.submission_for_file()->sequence;
+            // The menu controls input for the next guest slice. Interactive
+            // decisions and the frame limit must be resolved synchronously.
+            const bool defer = cross && seq < limit &&
+                (!timing->gameplay || timing->gameplay->can_defer(seq));
+            return consumer->submit(result, engine, stop, defer);
         } catch (const std::runtime_error& error) {
-            timing->pending_result = nullptr;
             timing->pending_engine = nullptr;
             if (timing->gameplay) timing->gameplay->failed(result, error.what());
             throw;

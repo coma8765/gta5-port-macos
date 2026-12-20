@@ -15,6 +15,9 @@ class AnimalWellBenchmark {
 public:
     AnimalWellBenchmark(bool advance, bool record) : advance(advance), record(record) {}
 
+    bool can_defer(gpu::Word sequence, bool compact) const {
+        return menu_seen ? advance && !record : sequence < 963 && !(compact && !advance);
+    }
     bool intro(const RealtimeFrameTiming& timing) const { return !menu_seen && timing.sequence < 963; }
     bool allow_compact() const { return menu_seen; }
 
