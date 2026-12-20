@@ -2,6 +2,7 @@
 
 import csv
 import json
+import os
 import tempfile
 from pathlib import Path
 import subprocess
@@ -60,6 +61,8 @@ class FallbackTests(unittest.TestCase):
                     self.assertGreater(int(ir["continued"]), 0)
                     self.assertGreater(int(ir["late_misses"]), 0)
                 if line.startswith("FEX_STATS "):
+                    if os.getenv("PS5_TEST_EXPECT_FEX_IR") == "1":
+                        self.assertEqual(sum(row.startswith("FEX_IR ") for row in start), 1)
                     backend = start[0].split()[1]
                     stats = bench.check_backend(start, backend)["fallback_reasons"]
                     for reason in ("memory_gpu", "memory_alignment", "memory_read", "memory_write",

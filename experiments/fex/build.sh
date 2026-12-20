@@ -29,15 +29,18 @@ git -C "$src" submodule update --init --depth 1 --jobs 4
     cd "$src"
     export GIT_INDEX_FILE="$prefix/expected-index"
     git read-tree "$revision"
-    for patch in "$here/runtime.patch" "$here/dispatch.patch"; do
-        # Each patch is disjoint and independently repeatable. A prefix
-        # with the previous checked-MOV patch can gain the dispatcher.
-        if git apply --check "$patch" 2>/dev/null; then
-            git apply "$patch"
-        fi
-        git apply --cached "$patch"
-    done
-    git diff --quiet || { echo "Unexpected FEX edits. Use a fresh prefix." >&2; exit 1; }
+    patches=("$here/runtime.patch" "$here/dispatch.patch")
+    git apply --cached "${patches[@]}"
+    if ! git diff --quiet; then
+        # Only patch a clean pinned checkout. In particular, reject stale
+        # SyscallHandler vtables before modifying any source or headers.
+        git diff --quiet "$revision" -- || {
+            echo "Unexpected FEX edits. Use a fresh prefix." >&2
+            exit 1
+        }
+        git apply "${patches[@]}"
+        git diff --quiet
+    fi
 )
 
 cmake -S "$src" -B "$build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
