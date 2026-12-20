@@ -597,6 +597,9 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
             }
         case Service::fill: {
             const auto ok = run(services::memset_binding, [&](const auto& args) {
+                if (on_dcb && returned_dcbs && returned_dcbs == suspended_dcbs &&
+                    event.thread == main_thread && !joining)
+                    return services::guest_owned_memset(engine.memory(), heap, args.rdi, args.rsi, args.rdx);
                 return services::guest_memset(engine.memory(), args.rdi, args.rsi, args.rdx);
             });
             return ok ? std::optional<bool>{true} : std::optional<bool>{false};
