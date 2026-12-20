@@ -82,12 +82,7 @@ DrawRequirements collect_geometry(const SubmissionCapture& capture, OnDispatch o
     auto add = [&](Address address, std::size_t size) {
         for (std::size_t i = 0; i < result.ranges.size(); ++i)
             if (result.ranges[i].address == address && result.ranges[i].size == size) return i;
-        bool captured = true;
-        try { resource_range(address, size, memory); }
-        catch (const Error& error) {
-            if (std::string_view(error.reason) != "missing_range") throw;
-            captured = false;
-        }
+        const bool captured = !find_resource_range(address, size, memory).empty();
         result.ranges.push_back({address, size, captured});
         return result.ranges.size() - 1;
     };
@@ -170,13 +165,7 @@ DrawRequirements collect(const SubmissionCapture& capture, OnDispatch on_dispatc
             const auto& range = result.ranges[i];
             if (range.address == address && range.size == size) return i;
         }
-        bool captured = true;
-        try {
-            resource_range(address, size, memory);
-        } catch (const Error& e) {
-            if (std::string_view(e.reason) != "missing_range") throw;
-            captured = false;
-        }
+        const bool captured = !find_resource_range(address, size, memory).empty();
         result.ranges.push_back({address, size, captured});
         return result.ranges.size() - 1;
     };

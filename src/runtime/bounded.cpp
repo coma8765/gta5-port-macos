@@ -142,18 +142,45 @@ void DrawInputRecording::stage(cpu::Engine& engine, const services::DirectMemory
     }
 }
 
+const gpu::FrameCommands* DynamicFrameCache::find(const gpu::SubmissionCapture& capture) const {
+    for (const auto& entry : entries) {
+        if (entry && entry->commands == capture.commands && entry->resources == capture.resources)
+            return &entry->frame;
+    }
+    return nullptr;
+}
+
+void DynamicFrameCache::remember(const gpu::SubmissionCapture& capture, const gpu::FrameCommands& frame) {
+    constexpr std::size_t max_key_bytes = 512 * 1024;
+    constexpr std::size_t max_cached_events = 256;
+    std::size_t bytes = capture.commands.words.size() * sizeof(gpu::Word);
+    if (bytes > max_key_bytes || frame.events.size() > max_cached_events) return;
+    for (const auto& resource : capture.resources) {
+        if (resource.bytes.size() > max_key_bytes - bytes) return;
+        bytes += resource.bytes.size();
+    }
+    try {
+        entries[next] = Entry{capture.commands, capture.resources, frame};
+        next = (next + 1) % entries.size();
+    } catch (const std::bad_alloc&) {
+        // Retaining the optimization is optional.
+    }
+}
+
 // Capture only the active guest DCB. A failed resource lookup leaves the
 // command words available for diagnosis. No command execution is implied.
 DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         const services::DirectMemory& direct_memory, const services::Shader& shaders,
         gpu::SubmissionCapture& capture, const DynamicAgcState& dynamic_agc_state,
         DrawInputRecording* recording, bool after_suspend,
-        std::optional<LinearTextureUpload> linear_upload, LiveCpuTiming* timing, bool optimize_capture) {
+        std::optional<LinearTextureUpload> linear_upload, LiveCpuTiming* timing, bool optimize_capture,
+        DynamicFrameCache* frame_cache) {
     DynamicCaptureStatus status{};
     // Reduction owns immutable register values from the captured DCB and
     // indirect tables. Later stages validate disjoint additions to that
     // snapshot. The phase-prefix substitution also excludes all DCB bytes.
-    // Use this proof only during this paused submission.
+    // The optional cache stores only the reduction, keyed by the complete
+    // immutable inputs captured again by provenance at this boundary.
     auto* paused_frame = optimize_capture ? &status.paused_frame : nullptr;
 #ifdef PS5_PRIVATE_SMEM_COLLECTOR
     const bool full_frame_capture = recording != nullptr;
@@ -177,8 +204,13 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
     try {
         auto geometry = [&] {
             CaptureTimer timer(timing, &LiveCpuTiming::geometry_us);
-            return capture_agc_geometry_inputs(engine, direct_memory, capture,
-                                               authority.top, authority, optimize_capture, paused_frame);
+            const auto* cached_frame = paused_frame && frame_cache ? frame_cache->find(capture) : nullptr;
+            if (cached_frame) *paused_frame = *cached_frame;
+            auto staged = capture_agc_geometry_inputs(engine, direct_memory, capture,
+                                                      authority.top, authority, optimize_capture, paused_frame);
+            if (paused_frame && *paused_frame && frame_cache && !cached_frame)
+                frame_cache->remember(capture, **paused_frame);
+            return staged;
         }();
         capture = std::move(geometry.capture);
         // Scalar enrichment is independent of primitive arithmetic. Preserve
@@ -307,7 +339,7 @@ DynamicCaptureStatus Session::capture_register_resources(gpu::SubmissionCapture&
         return capture_dynamic_draw_resources(engine, direct_memory, shaders, capture,
                                               dynamic_agc_state, recording,
                                               capture.sequence > 1 && prior_suspend() == capture.sequence - 1,
-                                              linear_upload, timing, optimize_capture);
+                                              linear_upload, timing, optimize_capture, &dynamic_frame_cache);
     PausedRegisterCapture{engine, command_buffer, command_base, published_draws, vertex_capture,
                           shaders, direct_memory}.append(capture, recording);
     return {};

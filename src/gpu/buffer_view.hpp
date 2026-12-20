@@ -20,7 +20,7 @@ inline void check_resource_range(Address base, Address size) {
 
 // A resource must resolve to one unambiguous allocation. Adjacent snapshots
 // do not establish allocation identity or ownership across their boundary.
-inline std::span<const uint8_t> resource_range(Address base, Address size,
+inline std::span<const uint8_t> find_resource_range(Address base, Address size,
                                                 std::span<const Snapshot> resources) {
     check_resource_range(base, size);
     // A complete view plus a partial alias would make the data dependent on
@@ -37,8 +37,14 @@ inline std::span<const uint8_t> resource_range(Address base, Address size,
         if (address <= base && last >= base + size - 1)
             bytes = data.subspan(base - address, size);
     }
+    if (!bytes.empty() && intersections > 1) throw Error{"overlapping_snapshot", 0, base, bytes.size(), "resource"};
+    return bytes;
+}
+
+inline std::span<const uint8_t> resource_range(Address base, Address size,
+                                                std::span<const Snapshot> resources) {
+    const auto bytes = find_resource_range(base, size, resources);
     if (bytes.empty()) throw Error{"missing_range", 0, base, std::size_t(size), "resource"};
-    if (intersections > 1) throw Error{"overlapping_snapshot", 0, base, bytes.size(), "resource"};
     return bytes;
 }
 

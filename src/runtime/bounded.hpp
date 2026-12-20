@@ -55,7 +55,7 @@ struct Limits {
     bool headless_audio{}; // Silent NGS2 continuation after a verified live suspend.
     bool optimize_guest_cpu{}; // Enable guarded loop batching after the first live submission.
     bool fast_live_service_ret{}; // Opt in only with the experimental realtime launch.
-    bool optimize_live_capture{}; // Reuse checks within one paused dynamic submission.
+    bool optimize_live_capture{}; // Reuse reduction of identical, freshly captured inputs.
     bool profile_live_cpu{}; // Collect phase timings in the synchronous submission callback.
     std::optional<gpu::Word> extended_cpu_after_submission; // One verified stepped continuation.
 };

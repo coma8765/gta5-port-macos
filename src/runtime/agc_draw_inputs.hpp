@@ -106,13 +106,25 @@ inline void validate_dynamic_fill_output(const services::DirectMemory& direct,
     auto validate_write = [&](const gpu::BufferExtent& output, std::size_t offset) {
         validate_dynamic_fill_output(direct, engine, bottom, dcb_top, output, offset);
     };
+    // The paused full-frame plan already proved every draw binding and
+    // resolved the scalar intervals. Validate the fill dispatches against
+    // this same snapshot, then stage using those exact plans once.
+    const bool reuse_full_plan = !geometry_only && policy == FramePolicy::generic && frame;
+    if (reuse_full_plan) {
+        for (const auto& event : frame->events) {
+            const auto* command = std::get_if<CommandEvent>(&event);
+            if (command && command->kind == CommandKind::dispatch)
+                draw_detail::append_fill_write(capture, *command, geometry_writes);
+        }
+    }
     auto staged = reuse_geometry_plan
         ? draw_detail::stage_draw_inputs(capture, plan, geometry_writes, read, validate_write)
+        : reuse_full_plan ? draw_detail::stage_draw_inputs(capture, plan, geometry_writes, read)
         : geometry_only ? capture_geometry_inputs(capture, read, validate_write)
                         : capture_draw_inputs(capture, read, policy, frame);
 
     if (policy == gpu::FramePolicy::generic) {
-        if (!reuse_geometry_plan)
+        if (!reuse_geometry_plan && !reuse_full_plan)
             geometry_writes = gpu::draw_detail::collect_geometry_fill_writes(
                 capture, paused_frame != nullptr, paused_frame);
         auto check_fill_alias = [&](gpu::Address address, std::size_t bytes) {
@@ -161,13 +173,9 @@ inline void validate_dynamic_fill_output(const services::DirectMemory& direct,
             if (!paused_frame || prior_descriptor == descriptor_reads.end()) {
                 const auto* data = reinterpret_cast<const uint8_t*>(words.data());
                 const auto descriptor_data = std::span(data, sizeof(words));
-                bool descriptor_existing = false;
-                try {
-                    const auto existing = gpu::resource_range(descriptor_address, sizeof(words), staged_snapshots);
-                    descriptor_existing = std::ranges::equal(existing, descriptor_data);
-                } catch (const gpu::Error& error) {
-                    if (std::string_view(error.reason) != "missing_range") throw;
-                }
+                const auto existing = gpu::find_resource_range(descriptor_address, sizeof(words),
+                                                               staged_snapshots);
+                const bool descriptor_existing = std::ranges::equal(existing, descriptor_data);
                 if (!descriptor_existing && prior_descriptor == descriptor_reads.end())
                     descriptor_reads.push_back({descriptor_address, sizeof(words),
                                                 {descriptor_data.begin(), descriptor_data.end()}, false});
@@ -176,13 +184,8 @@ inline void validate_dynamic_fill_output(const services::DirectMemory& direct,
                 return prior.address == range.selected_address && prior.bytes == range.selected_bytes;
             });
             if (paused_frame && known_vertex) continue;
-            bool vertex_existing = false;
-            try {
-                gpu::resource_range(range.selected_address, range.selected_bytes, staged_snapshots);
-                vertex_existing = true;
-            } catch (const gpu::Error& error) {
-                if (std::string_view(error.reason) != "missing_range") throw;
-            }
+            const bool vertex_existing = !gpu::find_resource_range(
+                range.selected_address, range.selected_bytes, staged_snapshots).empty();
             if (!known_vertex)
                 vertex_reads.push_back({range.selected_address, range.selected_bytes, {}, vertex_existing});
         }

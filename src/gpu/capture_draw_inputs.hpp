@@ -127,6 +127,22 @@ inline std::vector<FillWrite> collect_geometry_fill_writes(const SubmissionCaptu
     (void)plan_geometry_capture(capture, writes, reuse_shader_proof, paused_frame);
     return writes;
 }
+inline void append_fill_write(const SubmissionCapture& capture, const CommandEvent& cmd,
+                              std::vector<FillWrite>& writes) {
+    if (writes.size() == max_fill_steps) throw Error{"fill_batch_limit", cmd.offset};
+    const FillDispatch dispatch(cmd);
+    validate_fill_program(capture, dispatch, cmd.offset);
+    const auto dst = dispatch.destination();
+    // Repeated destinations still count toward the step limit.
+    for (const auto& prior : writes) {
+        const auto& other = prior.extent;
+        if (dst.address == other.address && dst.size == other.size) continue;
+        if (fill_overlaps(dst, other.address, other.size))
+            throw Error{"partial_fill_alias", cmd.offset};
+    }
+    writes.push_back({dst, cmd.offset});
+}
+
 }
 
 // Call synchronously while the submission and input allocations are frozen
@@ -140,20 +156,7 @@ SubmissionCapture capture_draw_inputs(const SubmissionCapture& capture, Provider
                                     const FrameCommands* paused_frame = nullptr) {
     std::vector<draw_detail::FillWrite> writes;
     const auto plan = draw_detail::collect(capture, [&](const CommandEvent& cmd) {
-        if (writes.size() == max_fill_steps) throw Error{"fill_batch_limit", cmd.offset};
-        const FillDispatch dispatch(cmd);
-        draw_detail::validate_fill_program(capture, dispatch, cmd.offset);
-        const auto dst = dispatch.destination();
-        // Apply the same full-overwrite rule across draws as within a
-        // prefix. Each dispatch counts toward the step limit, including
-        // repeats of the same destination with different fill values.
-        for (const auto& prior : writes) {
-            const auto& other = prior.extent;
-            if (dst.address == other.address && dst.size == other.size) continue;
-            if (fill_overlaps(dst, other.address, other.size))
-                throw Error{"partial_fill_alias", cmd.offset};
-        }
-        writes.push_back({dst, cmd.offset});
+        draw_detail::append_fill_write(capture, cmd, writes);
     }, policy, paused_frame);
 
     return draw_detail::stage_draw_inputs(capture, plan, writes, std::forward<Provider>(provider));

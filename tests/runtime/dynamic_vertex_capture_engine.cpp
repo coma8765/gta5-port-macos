@@ -958,6 +958,62 @@ void test_paused_frame_reuse() {
             "optimized shader proof accepted different draw input control");
 }
 
+void test_frame_cache_uses_fresh_authority_and_resources() {
+    Fixture f(true);
+    DynamicFrameCache cache;
+    auto run = [&](gpu::SubmissionCapture& capture, bool reuse) {
+        DrawInputRecording recording;
+        const auto status = capture_dynamic_draw_resources(f.engine, f.direct, f.shaders,
+            capture, f.state, &recording, false, {}, nullptr, true, reuse ? &cache : nullptr);
+        require(status.verified && status.paused_frame && recording.enriched,
+                recording.reason ? recording.reason : "fixture capture failed");
+        return *status.paused_frame;
+    };
+    auto last_draw = [](const gpu::FrameCommands& frame) -> const gpu::CommandEvent& {
+        return std::get<gpu::CommandEvent>(frame.events.back());
+    };
+
+    auto initial = f.capture;
+    const auto first = run(initial, true);
+    put(f.engine, f.vertex_data, uint32_t{0xdeadbeef});
+    auto fresh = f.capture;
+    ++fresh.sequence;
+    auto expected = fresh;
+    const auto warm = run(fresh, true);
+    run(expected, false);
+    require(last_draw(warm).state == last_draw(first).state && fresh == expected &&
+            fresh.resources != initial.resources, "cache hit did not capture current vertex bytes");
+
+    // Same command bytes, different indirect register contents.
+    put(f.engine, uc_table + 12, gpu::Word{1});
+    auto changed_table = f.capture;
+    const auto new_table = run(changed_table, true);
+    require(last_draw(new_table).state != last_draw(first).state &&
+            last_draw(new_table).first_vertex() == 1, "cache reused changed register table");
+
+    // The two common inputs can alternate without replacing each other.
+    put(f.engine, uc_table + 12, gpu::Word{0});
+    auto restored = f.capture;
+    require(last_draw(run(restored, true)).state == last_draw(first).state,
+            "cache evicted the other input early");
+
+    append_draw(f, std::array<gpu::Word, 3>{0xc0017600, 0x24, 42});
+    auto changed_command = f.capture;
+    const auto new_command = run(changed_command, true);
+    require(new_command.events.size() == first.events.size() + 1 &&
+            last_draw(new_command).get(0x2c24) == 42, "cache reused changed command words");
+
+    // An identical key must not bypass current input validation.
+    put(f.engine, f.selectors, std::array<gpu::Word, 2>{0, 0});
+    auto invalid = f.capture;
+    DrawInputRecording rejected;
+    const auto status = capture_dynamic_draw_resources(f.engine, f.direct, f.shaders,
+        invalid, f.state, &rejected, false, {}, nullptr, true, &cache);
+    require(!status.verified && !rejected.enriched && status.authority_reason &&
+            std::string_view(status.authority_reason) == "unsupported_primitive_selectors",
+            "cache bypassed current draw input validation");
+}
+
 #ifdef PS5_PRIVATE_SMEM_COLLECTOR
 void test_cached_collector_uses_current_draw_words() {
     Fixture f(true, true, 0x6010, true);
@@ -1077,6 +1133,7 @@ int main() {
         test_cached_collector_uses_current_draw_words();
 #endif
         test_paused_frame_reuse();
+        test_frame_cache_uses_fresh_authority_and_resources();
         test_first_draw_scalar_zero_dimensions_and_transactional_guards();
         test_first_draw_scalar_existing_ownership_guard();
         test_first_draw_scalar_resource_budget_guard();

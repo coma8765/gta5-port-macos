@@ -38,6 +38,21 @@
 #include <vector>
 
 namespace ps5::runtime {
+// Memoize only immutable command reduction. The key is the complete
+// preflight snapshot, compared again after fresh authority is established.
+class DynamicFrameCache {
+    struct Entry {
+        gpu::WordBuffer commands;
+        std::vector<gpu::Resource> resources;
+        gpu::FrameCommands frame;
+    };
+    std::array<std::optional<Entry>, 2> entries;
+    std::size_t next{};
+public:
+    const gpu::FrameCommands* find(const gpu::SubmissionCapture&) const;
+    void remember(const gpu::SubmissionCapture&, const gpu::FrameCommands&);
+};
+
 struct DynamicCaptureStatus {
     std::optional<gpu::FrameCommands> paused_frame;
     bool attempted{};
@@ -60,7 +75,8 @@ struct DrawInputRecording;
 DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine&, const services::DirectMemory&,
         const services::Shader&, gpu::SubmissionCapture&, const DynamicAgcState&, DrawInputRecording*,
         bool after_suspend = false, std::optional<LinearTextureUpload> linear_upload = {},
-        LiveCpuTiming* timing = nullptr, bool optimize_capture = false);
+        LiveCpuTiming* timing = nullptr, bool optimize_capture = false,
+        DynamicFrameCache* frame_cache = nullptr);
 struct AtexitSite;
 
 // Borrowed only while the guest is paused at the submission boundary.
@@ -113,6 +129,7 @@ class Session {
     uint64_t submitted_counter{}, next_frame_counter_delta{}, submission_backend_us{};
     std::optional<gpu::Capture> recording;
     std::optional<gpu::SubmissionCapture> latest_submission;
+    DynamicFrameCache dynamic_frame_cache;
     struct InitEnvSite { uint64_t pc, slot, return_pc; };
     std::optional<InitEnvSite> init_env;
     bool returned{};

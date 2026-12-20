@@ -320,6 +320,45 @@ class Unicorn final : public Engine, private CheckedInstructionState {
     enum class Correction { none, vex, rounds, paeth, fill, copy, complement };
 
 #ifdef PS5_NATIVE_CHECKED_GUARD
+    // Keep this conservative alongside correct_vex(), vector_step(), and
+    // bmi_step(). Only classify opcodes after Unicorn decoded their full
+    // prefix, opcode and ModRM. Operand-level rejections still use the hook.
+    static bool vex_may_need_hook(const uint8_t* op, size_t size) {
+        const bool vex3 = op[0] == 0xc4;
+        const size_t prefix = vex3 ? 3 : 2;
+        if (size < prefix + 2) return true;
+        const auto opcode = op[prefix];
+        if (vex3 && opcode == 0xf7) return true; // BMI2
+        const unsigned map = vex3 ? op[1] & 31 : 1;
+        switch (map) {
+        case 1:
+            switch (opcode) {
+            case 0x58: case 0x59: case 0x5e:
+                return !vex3 && size == 4 && (op[1] & 7) == 2 && op[3] >= 0xc0;
+            case 0x10: case 0x11: case 0x13:
+            case 0x57: case 0x62: case 0x6e: case 0x6f: case 0x70:
+            case 0x76: case 0x77:
+            case 0x7e: case 0x7f: case 0xd6: case 0xdb: case 0xdf:
+            case 0xef: case 0xfa: case 0xfe:
+                return true;
+            default:
+                return false;
+            }
+        case 2:
+            switch (opcode) {
+            case 0x18: case 0x31: case 0x3f: case 0x45: case 0x47: case 0x58:
+            case 0xa9: case 0xab: case 0xad: case 0xaf:
+                return true;
+            default:
+                return false;
+            }
+        case 3:
+            return opcode == 0x16 || opcode == 0x22 || opcode == 0x4a;
+        default:
+            return false;
+        }
+    }
+
     // Keep this paired with correction(). Use only decoded bytes inside
     // this instruction, conservatively declining any possible pattern.
     static bool native_guard_eligible(const uint8_t* op, size_t size) {
@@ -336,7 +375,7 @@ class Unicorn final : public Engine, private CheckedInstructionState {
             if (op[2] == 0x28 || op[2] == 0x29 || op[2] == 0x2a || op[2] == 0x2c)
                 return true;
         }
-        if ((op[0] & 0xfe) == 0xc4) return false;
+        if ((op[0] & 0xfe) == 0xc4) return !vex_may_need_hook(op, size);
         if (size == 3)
             return !((op[0] == 0x8b && op[1] == 0x45) ||
                      (op[0] == 0x8a && op[1] == 0x4d));
@@ -468,17 +507,25 @@ class Unicorn final : public Engine, private CheckedInstructionState {
         execute_instruction(uc, self, pc, size);
     }
 
-    static void interrupt(uc_engine* uc, uint32_t vector, void* arg) {
-        auto& self = *static_cast<Unicorn*>(arg);
+    void classify_interrupt(uc_engine* uc, uint32_t vector) {
         // INT $3 also raises vector 3. Only the single-byte INT3 is a service trap.
         if (vector == 3) {
             uint8_t opcode{};
-            const auto* cached = self.resident ? self.checked.cached_text(self.instruction_pc) : nullptr;
-            if ((cached || uc_mem_read(uc, self.instruction_pc, &opcode, 1) == UC_ERR_OK) &&
-                (cached ? *cached : opcode) == 0xcc)
-                return self.halt(Reason::service, "int3");
+            const auto* cached = resident ? checked.cached_text(instruction_pc) : nullptr;
+            if ((cached || uc_mem_read(uc, instruction_pc, &opcode, 1) == UC_ERR_OK) &&
+                (cached ? *cached : opcode) == 0xcc) {
+                reason = Reason::service;
+                detail = "int3";
+                return;
+            }
         }
-        self.halt(Reason::fault, "unsupported_interrupt");
+        reason = Reason::fault;
+        detail = "unsupported_interrupt";
+    }
+
+    static void interrupt(uc_engine* uc, uint32_t vector, void* arg) {
+        static_cast<Unicorn*>(arg)->classify_interrupt(uc, vector);
+        uc_emu_stop(uc);
     }
 
     static void syscall(uc_engine*, void* arg) {
@@ -658,7 +705,14 @@ public:
     }
 
     void set_rax(unsigned thread, uint64_t value) override {
-        write_register(threads.at(thread).saved.get(), UC_X86_REG_RAX, &value);
+        auto* context = threads.at(thread).saved.get();
+#ifdef UC_X86_RESIDENT_RAX
+        if (resident == context) {
+            uc_x86_write_resident_rax(engine.get(), value);
+            return;
+        }
+#endif
+        write_register(context, UC_X86_REG_RAX, &value);
     }
 
     std::array<float, 2> scalar_args(unsigned thread) override {
@@ -778,7 +832,13 @@ public:
         std::optional<uint64_t> retry_pc;
         for (;;) {
             instruction_pc = UINT64_MAX;
+#ifdef UC_X86_CHECKED_INT3_EXIT
+            int3_exit = 0;
+#endif
             result = resume_execution(retry_pc);
+#ifdef UC_X86_CHECKED_INT3_EXIT
+            if (int3_exit && result == UC_ERR_OK) classify_interrupt(engine.get(), 3);
+#endif
             if (result != UC_ERR_INSN_INVALID || reason != Reason::stopped) break;
             uint64_t pc{};
             check(uc_reg_read(engine.get(), UC_X86_REG_RIP, &pc));
@@ -845,6 +905,14 @@ public:
 #ifdef PS5_NATIVE_CHECKED_GUARD
         if (eligible) return;
         eligible = native_guard_eligible;
+#ifdef PS5_NATIVE_RESIDENT_DISPATCH
+        // Stops are checked in the adapter. An empty Unicorn exit set avoids
+        // invalidating and resolving a dummy exit address after every run.
+        check(uc_ctl_exits_enable(engine.get()));
+#ifdef UC_X86_CHECKED_INT3_EXIT
+        direct_int3 = 1;
+#endif
+#endif
         check(uc_ctl_flush_tb(engine.get()));
         check(uc_x86_set_checked_guard(engine.get(), this));
 #ifdef PS5_NATIVE_RESIDENT_DISPATCH
