@@ -57,6 +57,7 @@ struct Fragment {
     int32_t displacement{};
     bool entered{}, precompiled{}, conditional{}, call{}, ret{};
     FexFloat fp{};
+    uint16_t zero_high{};
     // Optional private chain of eight copies with a precise exit per copy.
     std::vector<uint8_t> loop;
     bool loop_entered{};
@@ -65,7 +66,7 @@ struct Fragment {
 // A positive length proves a complete instruction with no guest memory,
 // segment, trap, PC-relative or control-flow operand. Never pass unchecked
 // trailing bytes to FEX, including at the end of a guest page.
-unsigned decode(const uint8_t* p, FexRegs& r) {
+unsigned decode(const uint8_t* p, FexRegs& r, uint16_t* zero_high = nullptr) {
     unsigned i = 0;
     const bool vex = p[0] == 0xc4 || p[0] == 0xc5;
     unsigned ext = 0, control = 0;
@@ -101,7 +102,20 @@ unsigned decode(const uint8_t* p, FexRegs& r) {
         } else if ((control & 127) == 0x79 && op == 0x7e) {
             r.vread |= reg & ~r.vwrite;
             r.write |= rm;
-        } else return 0;
+        } else {
+            const unsigned dst = (op == 0x11 || op == 0x29 || op == 0x7f) ? rm : reg;
+            const auto move = vex_move(op, control, true, std::countr_zero(dst));
+            if (!move.width) return 0;
+            if (move.width < 32) {
+                // Unicorn may decode a narrow move as SSE and retain YMMH.
+                // Check the original destination before any side effects.
+                if (!zero_high || (r.vwrite & dst)) return 0;
+                *zero_high |= dst;
+                r.vread |= dst;
+            }
+            r.vread |= (move.store ? reg : rm) & ~r.vwrite;
+            r.vwrite |= dst;
+        }
     } else {
         if (op == 0x81 || op == 0x83 || op == 0xc7) {
             const auto sub = (modrm >> 3) & 7;
@@ -256,18 +270,23 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
             break;
         }
         auto regs = b.regs;
-        n = decode(p, regs);
+        auto zero_high = b.zero_high;
+        n = decode(p, regs, &zero_high);
         if (n) {
             if (n > left || ((regs.read | regs.write) & reserved)) break;
             std::memcpy(b.bytes + b.emitted, p, n);
             b.emitted += n;
             b.regs = regs;
+            b.zero_high = zero_high;
         } else if (auto m = decode_operand({p, left}); m.length) {
             // An address produced here must be checked after its producer
             // executes, never against stale inputs.
             const unsigned addresses = (1u << m.base) | (1u << m.index);
             if ((addresses & b.regs.write) || b.nmem == b.accesses.size()) break;
-            const unsigned occupied = m.inputs | (1u << m.reg);
+            const unsigned bit = 1u << m.reg;
+            const unsigned occupied = m.inputs | (m.vex ? 0 : bit);
+            const bool guard = m.vex && !m.store && m.width < 32;
+            if (guard && (b.regs.vwrite & bit)) break;
             if (occupied & reserved) break;
             // Exclude RSP/R12 (SIB) and RBP/R13 (displacement escape).
             const uint16_t free = 0xcfcf & ~(occupied | reserved | b.regs.read | b.regs.write);
@@ -276,7 +295,14 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
             reserved |= 1u << scratch;
             b.accesses[b.nmem++] = {m, b.size, scratch};
             b.regs.read |= m.inputs & ~b.regs.write;
-            if (!m.store && !m.compare) b.regs.write |= 1u << m.reg;
+            if (m.vex) {
+                if (guard) {
+                    b.zero_high |= bit;
+                    b.regs.vread |= bit;
+                }
+                if (m.store) b.regs.vread |= bit & ~b.regs.vwrite;
+                else b.regs.vwrite |= bit;
+            } else if (!m.store && !m.compare) b.regs.write |= bit;
             if (m.arithmetic) {
                 b.regs.flags = true;
                 b.regs.logical = m.opcode == 0x0b || m.opcode == 0x23 ||
@@ -284,9 +310,16 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
             }
             // Only this compiler-created ModRM can access host data.
             // LEA moves a guest value, never a host pointer.
-            b.bytes[b.emitted++] = 0x40 | (m.wide ? 8 : 0) |
-                                   ((m.reg & 8) >> 1) | (scratch >> 3);
-            if (m.extended) b.bytes[b.emitted++] = 0x0f;
+            if (m.vex) {
+                // Canonical C4 map 0F, inverted R/X/B, no SIB or displacement.
+                b.bytes[b.emitted++] = 0xc4;
+                b.bytes[b.emitted++] = 0xe1 ^ ((m.reg & 8) << 4) ^ ((scratch & 8) << 2);
+                b.bytes[b.emitted++] = m.vex;
+            } else {
+                b.bytes[b.emitted++] = 0x40 | (m.wide ? 8 : 0) |
+                                       ((m.reg & 8) >> 1) | (scratch >> 3);
+                if (m.extended) b.bytes[b.emitted++] = 0x0f;
+            }
             b.bytes[b.emitted++] = m.lea ? 0x8b : m.opcode;
             b.bytes[b.emitted++] = (m.lea ? 0xc0 : 0) | ((m.reg & 7) << 3) | (scratch & 7);
             n = m.length;
@@ -307,9 +340,9 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
     }
     if (!b.count) return false;
     std::memcpy(b.source, src, b.size);
-    if (aot && !b.nmem && !b.terminal && !b.fp.length) optimize(b);
+    if (aot && !b.zero_high && !b.nmem && !b.terminal && !b.fp.length) optimize(b);
     b.bytes[b.emitted] = 0xcc;
-    bool stable = b.conditional && b.displacement == -int(b.size) && b.count > 1;
+    bool stable = !b.zero_high && b.conditional && b.displacement == -int(b.size) && b.count > 1;
     for (unsigned i = 0; i < b.nmem; ++i) {
         const auto& m = b.accesses[i].op;
         if (((1u << m.base) | (1u << m.index)) & b.regs.write) stable = false;

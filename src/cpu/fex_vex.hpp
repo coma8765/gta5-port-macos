@@ -1,0 +1,41 @@
+#pragma once
+#include <cstdint>
+
+namespace ps5::cpu {
+struct FexMove {
+    unsigned width{};
+    bool store{}, unaligned{};
+};
+
+// Only map 0F. Validate the reserved VEX.vvvv field before rewriting.
+// Scalar register moves merge lanes from vvvv. The compatibility engine
+// may merge from the old destination instead, so require those to alias.
+inline FexMove vex_move(unsigned opcode, unsigned control, bool direct, unsigned dest = 0) {
+    const unsigned pp = control & 3, lhs = (~control >> 3) & 15;
+    const bool wide = control & 4;
+    const unsigned packed = wide ? 32 : 16;
+    if ((opcode == 0x10 || opcode == 0x11) && pp >= 2) {
+        if (wide || lhs != (direct ? dest : 0)) return {};
+        return {pp == 2 ? 4u : 8u, opcode == 0x11, true};
+    }
+    if (lhs) return {};
+    switch (opcode) {
+    case 0x10: case 0x11:
+        return {packed, opcode == 0x11, true};
+    case 0x28: case 0x29:
+        if (pp <= 1) return {packed, opcode == 0x29, false};
+        break;
+    case 0x6f: case 0x7f:
+        if (pp == 1 || pp == 2) return {packed, opcode == 0x7f, pp == 2};
+        break;
+    case 0x6e: case 0x7e:
+        if (!direct && !wide && pp == 1) return {control & 128 ? 8u : 4u, opcode == 0x7e, true};
+        if (!direct && !wide && pp == 2 && opcode == 0x7e) return {8, false, true};
+        break;
+    case 0xd6:
+        if (!direct && !wide && pp == 1) return {8, true, true};
+        break;
+    }
+    return {};
+}
+}
