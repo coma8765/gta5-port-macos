@@ -197,7 +197,7 @@ alongside `FEX_FRAME` and a final `FEX_FALLBACK total <json>` before
 `FEX_STATS`. Each `policy.reason` entry holds three integers in order,
 Unicorn resumes, charged guest instructions and elapsed nanoseconds.
 Absent keys have zero cost. The counters require no additional clock
-reads, per-instruction hooks or guest memory reads.
+reads, per-instruction hooks or additional guest address lookups.
 
 The reason identifies the FEX exit that initiated the resume. It covers
 all instructions executed during that resume, including compatible code
@@ -218,7 +218,8 @@ consume time with zero guest instructions.
 
 | Reason | First condition that prevented FEX execution |
 |---|---|
-| unsupported_vex, unsupported_0f, unsupported_lock, unsupported | No admitted instruction starting with C4/C5, 0F, F0 or another leading byte, including page-truncated forms |
+| vex_addss, vex_mulss, vex_divss, vex_fma213, vex_move, vex_xorps | Rejected VEX encoding families, including scalar FMA213 variants and common move opcodes |
+| unsupported_vex, unsupported_0f, unsupported_lock, unsupported | No admitted instruction starting with other C4/C5, 0F, F0 or another leading byte, including page-truncated forms |
 | code_fetch, mutable_code, changed_code | Missing executable span, writable code or failed source revalidation |
 | cache_full, single_step | Fragment capacity reached or guest trap flag set |
 | checkpoint, budget, poll | Block crosses a stop, remaining instruction budget or deadline poll |

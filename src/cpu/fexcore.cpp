@@ -360,7 +360,8 @@ struct FexExecutor::Impl {
         static constexpr const char* reasons[]{
             "unsupported", "unsupported_vex", "unsupported_0f", "unsupported_lock", "code_fetch",
             "mutable_code", "changed_code", "cache_full", "single_step", "checkpoint", "budget", "poll",
-            "memory_read", "memory_write", "memory_gpu", "memory_alignment", "fp_mode", "fp_input"};
+            "memory_read", "memory_write", "memory_gpu", "memory_alignment", "fp_mode", "fp_input",
+            "vex_addss", "vex_mulss", "vex_divss", "vex_fma213", "vex_move", "vex_xorps"};
         static_assert(std::size(policies) == size_t(Policy::count));
         static_assert(std::size(reasons) == size_t(Decline::count));
         std::string row;
@@ -381,6 +382,25 @@ struct FexExecutor::Impl {
         std::fprintf(stderr, "FEX_FALLBACK %s {%s}\n", label.c_str(), row.c_str());
     }
 
+    // Diagnostic encoding families only. Never use this to admit an instruction.
+    static Decline vex_reason(const uint8_t* src, unsigned span) {
+        const unsigned prefix = src[0] == 0xc4 ? 3 : 2;
+        if (span < prefix + 2) return Decline::unsupported_vex;
+        const unsigned map = prefix == 3 ? src[1] & 31 : 1;
+        const unsigned control = src[prefix - 1] & 7;
+        const unsigned op = src[prefix];
+        if (map == 2 && control == 1 && (op & 0xf9) == 0xa9) return Decline::vex_fma213;
+        if (map == 1) {
+            if (control == 2 && op == 0x58) return Decline::vex_addss;
+            if (control == 2 && op == 0x59) return Decline::vex_mulss;
+            if (control == 2 && op == 0x5e) return Decline::vex_divss;
+            if (!(control & 3) && op == 0x57) return Decline::vex_xorps;
+            if (op == 0x10 || op == 0x11 || op == 0x28 || op == 0x29 ||
+                op == 0x6e || op == 0x7e || op == 0x6f || op == 0x7f) return Decline::vex_move;
+        }
+        return Decline::unsupported_vex;
+    }
+
     Fragment* plan(uint64_t pc, Decline& decline) {
         Fragment* block{};
         Fragment b{};
@@ -393,7 +413,7 @@ struct FexExecutor::Impl {
         if (!translate(b, src, span, aot)) {
             // Classify the leading encoding only, without extra guest fetches.
             switch (*src) {
-            case 0xc4: case 0xc5: decline = Decline::unsupported_vex; break;
+            case 0xc4: case 0xc5: decline = vex_reason(src, span); break;
             case 0x0f: decline = Decline::unsupported_0f; break;
             case 0xf0: decline = Decline::unsupported_lock; break;
             default: decline = Decline::unsupported; break;
