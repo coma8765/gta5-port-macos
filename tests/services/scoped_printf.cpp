@@ -34,11 +34,13 @@ int main() {
         memory.bytes = text + '\0';
         return scoped_printf(memory, {.rdi = 1, .rsi = first, .rdx = second});
     };
-    if (count("") || count("%p %p", 0, UINT64_MAX) != 18 ||
+    if (count("") || count("%ld %ld %ld", 1ull << 63, UINT64_MAX) != 25 ||
+        count("%d%u", 0x1ffffffff, UINT64_MAX) != 12 ||
+        count("%lu%%", UINT64_MAX) != 21 || count("%p %p", 0, UINT64_MAX) != 18 ||
         count("%% %p %p\n", 15, 16) != 7 || count("%%%p", 0x1000) != 5 ||
         count(std::string(4095, 'a')) != 4095)
         throw std::logic_error("printf byte count");
-    for (auto text : {"%", "%s", "%n", "%08p", "%d", "%p%p%p", "%1$p", "%lp"})
+    for (auto text : {"%", "%s", "%n", "%08p", "%ll", "%p%p%p%p%p%p", "%1$p", "%lp"})
         rejects("unsupported_scoped_printf_format", [&] { count(text); });
     rejects("scoped_printf_unterminated", [&] { count(std::string(4096, 'a')); });
     memory.bytes = "abc";
