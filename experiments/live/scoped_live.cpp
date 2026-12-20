@@ -152,6 +152,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             value = posix.dispatch_kernel(nid, engine.memory(), regs, scoped_fs);
         else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_cxx_nids, nid))
             value = cxx.dispatch(nid, engine.memory(), regs);
+        else if (b.required.module == "libc.prx" && nid == services::memset_nid &&
+                 regs.rdx > services::max_memset_bytes && mappings.overlaps_virtual(regs.rdi, regs.rdx))
+            value = mappings.fill(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
         else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_memory_nids, nid))
             value = services::scoped_memory(nid, heap, engine.memory(), regs);
         else if (b.required.module == "libc.prx" && nid == services::scoped_printf_nid)

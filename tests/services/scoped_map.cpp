@@ -82,6 +82,23 @@ int main() try {
     auto all = [](uint64_t, uint64_t) { return true; };
     check(mapper.map(*engine, regs, all, all) == exhausted);
     check(!mapper.overlaps_virtual(base + 4 * page, page) && !engine->began_execution());
+    auto reject_fill = [&](uint64_t start, uint64_t size, std::string_view reason) {
+        try { mapper.fill(memory, start, 0, size); }
+        catch (const std::runtime_error& e) { check(e.what() == reason); return; }
+        throw std::runtime_error("unexpected_fill");
+    };
+    reject_fill(base + 2 * page, page, "memset_write_denied");
+    reject_fill(base + page, page + 1, "unowned_direct_fill");
+    reject_fill(base, UINT64_MAX, "unowned_direct_fill");
+    regs.rsi = 128 * page;
+    regs.rdx = 0xc2;
+    check(!mapper.map(*engine, regs, all, all));
+    const auto slab = base + 4 * page;
+    check(mapper.fill(memory, slab, 0x1ff, regs.rsi) == slab);
+    check(memory.read(slab, byte) == cpu::CopyResult::ok && byte[0] == 0xff);
+    const auto last = slab + regs.rsi - 1;
+    reject_fill(slab + 1, regs.rsi, "unowned_direct_fill");
+    check(memory.read(last, byte) == cpu::CopyResult::ok && byte[0] == 0xff);
     return 0;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;
