@@ -12,9 +12,9 @@
 namespace ps5::services {
 // libSceNet.txt PoolCreate/PoolDestroy, libSceSsl.txt Init/Term,
 // libSceHttp.txt Init/Term/CreateTemplate/DeleteTemplate.
-inline constexpr std::array<std::string_view, 8> scoped_web_nids{
+inline constexpr std::array<std::string_view, 10> scoped_web_nids{
     "dgJBaeJnGpo", "K7RlrTkI-mw", "hdpVEUDFW3s", "0K1yQ6Lv-Yc",
-    "A9cVMUtEp4Y", "Ik-KpLTlf7Q", "0gYjPTR-6cY", "4I8vEpuEhZ8"
+    "A9cVMUtEp4Y", "Ik-KpLTlf7Q", "0gYjPTR-6cY", "4I8vEpuEhZ8", "3JCe3lCbQ8A", "YiBUtz-pGkc"
 };
 
 // AnyPS5 7251c7a8 core/libs/prx/ Export.cpp references:
@@ -22,10 +22,10 @@ inline constexpr std::array<std::string_view, 8> scoped_web_nids{
 // Offline lifetime tracking only. No pool storage, transport or callbacks.
 class ScopedWeb {
     struct Parents { uint32_t pool, ssl; };
-    std::set<uint32_t> pools, ssl;
+    std::set<uint32_t> pools, ssl, http2;
     std::map<uint32_t, Parents> contexts;
     std::map<uint32_t, uint32_t> templates;
-    uint32_t next_pool = 1, next_ssl = 1, next_http = 1;
+    uint32_t next_pool = 1, next_ssl = 1, next_http = 1, next_http2 = 1;
 
     // Default NetPool limit is 32. Other limits are scoped host budgets.
     static constexpr size_t context_limit = 32, template_limit = 128;
@@ -48,7 +48,7 @@ public:
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory,
                       const cpu::Registers& r, uint64_t errno_address = 0) {
         static_assert(std::endian::native == std::endian::little);
-        const auto& [create, destroy, ssl_init, ssl_term, init, term, add, remove] = scoped_web_nids;
+        const auto& [create, destroy, ssl_init, ssl_term, init, term, add, remove, init2, term2] = scoped_web_nids;
         const auto id = uint32_t(r.rdi);
         auto net_error = [&](uint32_t code) {
             if (errno_address && (errno_address > UINT64_MAX - 3 ||
@@ -71,6 +71,17 @@ public:
             return next_ssl++;
         }
         if (nid == ssl_term) return ssl.erase(id) ? 0 : 0x8095f006;
+        // AnyPS5 7251c7a8 libSceHttp2/Export.cpp, sceHttp2Init/Term.
+        // Keep the HTTP/2 handle space independent. No request transport.
+        if (nid == init2) {
+            if (int32_t(r.rcx) <= 0) return 0x817b11fe;
+            if (!ssl.contains(uint32_t(r.rsi))) return 0x8095f006;
+            if (http2.size() >= context_limit || next_http2 > INT32_MAX)
+                throw std::runtime_error("scoped_http2_context_limit");
+            http2.insert(next_http2);
+            return next_http2++;
+        }
+        if (nid == term2) return http2.erase(id) ? 0 : 0x817b1100;
         if (nid == init) {
             // The scoped subset requires live parent IDs. Sizes are metadata
             // only, so a guest-supplied size can never drive host allocation.

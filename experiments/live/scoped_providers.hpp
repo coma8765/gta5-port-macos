@@ -65,9 +65,10 @@ inline constexpr auto scoped_calls = [] {
 }();
 
 // Offline handle management only. No connections or request operations.
-inline constexpr std::array<std::string_view, 8> web_modules{
+inline constexpr std::array<std::string_view, services::scoped_web_nids.size()> web_modules{
     "libSceNet.prx", "libSceNet.prx", "libSceSsl.prx", "libSceSsl.prx",
-    "libSceHttp.prx", "libSceHttp.prx", "libSceHttp.prx", "libSceHttp.prx"
+    "libSceHttp.prx", "libSceHttp.prx", "libSceHttp.prx", "libSceHttp.prx",
+    "libSceHttp2.prx", "libSceHttp2.prx"
 };
 inline constexpr uint64_t web_first = scoped_services + 0x480;
 inline bool scoped_web_call(uint64_t pc, std::string_view module, std::string_view nid) {

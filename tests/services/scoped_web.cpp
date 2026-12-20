@@ -24,11 +24,11 @@ struct Memory final : cpu::GuestMemory {
 }
 
 int main() {
-    constexpr std::array<std::string_view, 8> imports{
+    constexpr std::array<std::string_view, 10> imports{
         "dgJBaeJnGpo", "K7RlrTkI-mw", "hdpVEUDFW3s", "0K1yQ6Lv-Yc",
-        "A9cVMUtEp4Y", "Ik-KpLTlf7Q", "0gYjPTR-6cY", "4I8vEpuEhZ8"};
+        "A9cVMUtEp4Y", "Ik-KpLTlf7Q", "0gYjPTR-6cY", "4I8vEpuEhZ8", "3JCe3lCbQ8A", "YiBUtz-pGkc"};
     static_assert(imports == services::scoped_web_nids);
-    const auto& [create, destroy, ssl_init, ssl_term, init, term, add, remove] = imports;
+    const auto& [create, destroy, ssl_init, ssl_term, init, term, add, remove, init2, term2] = imports;
     constexpr uint32_t bad_id = 0x80431100, before = 0x80431001, bad_string = 0x804311fe;
     services::ScopedWeb web, other;
     Memory memory;
@@ -49,6 +49,11 @@ int main() {
     check(call(init, pool, 1, 4096) == bad_id);
     const auto ssl = call(ssl_init, 1ULL << 32);
     check(ssl == 1 && call(init, 2, ssl, 4096) == bad_id);
+    check(call(init2, pool, ssl) == 0x817b11fe);
+    check(web.dispatch(init2, memory, {.rsi = 2, .rcx = 1}) == 0x8095f006);
+    const auto h2 = web.dispatch(init2, memory, {.rdi = pool, .rsi = ssl, .rcx = 4});
+    check(h2 == 1 && other.dispatch(term2, memory, {.rdi = h2}) == 0x817b1100);
+    check(call(term2, h2) == 0 && call(term2, h2) == 0x817b1100);
     const auto context = call(init, pool | (1ULL << 32), ssl, 4096);
     check(context == 1 && call(add, 2, 64) == bad_id);
     check(call(add, context, UINT64_MAX) == bad_string && call(add, context, 256) == bad_string);
