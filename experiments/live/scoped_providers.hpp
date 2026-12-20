@@ -17,6 +17,7 @@
 #include "services/scoped_posix.hpp"
 #include "services/scoped_user.hpp"
 #include "services/scoped_web.hpp"
+#include "services/scoped_offline.hpp"
 #include "services/scoped_process.hpp"
 #include "services/native_libc.hpp"
 #include "services/native_objects.hpp"
@@ -118,6 +119,18 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             for (auto nid : services::scoped_wide_nids) install(nid);
             for (auto nid : services::ScopedProcess::operator_nids)
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
+        }
+        if (dep.dependency == "libSceShare.prx" && dep.library == "libSceShare" &&
+            dep.module == dep.library && dep.startup == NativeStartup::offline_lazy && dep.exports.empty()) {
+            dep.startup = NativeStartup::stateless;
+            install_group(services::scoped_share_nids, 0x4a0);
+        }
+        if (dep.dependency == "libSceSaveData.native.prx" && dep.library == "libSceSaveData_native") {
+            for (size_t i = 1; i < services::scoped_save_nids.size(); ++i) {
+                const auto nid = services::scoped_save_nids[i];
+                if (std::ranges::none_of(dep.exports, [&](const auto& e) { return e.nid == nid; }))
+                    dep.exports.push_back({std::string(nid), SymbolKind::function, scoped_services + 0x4b0 + 2 * i});
+            }
         }
         if (dep.startup == NativeStartup::offline_lazy && dep.module == dep.library &&
             dep.dependency == dep.module + ".prx" && dep.exports.empty()) {

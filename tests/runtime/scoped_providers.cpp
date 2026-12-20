@@ -105,6 +105,17 @@ int main() try {
               !scoped_web_call(it->address, "other.prx", nid) &&
               !scoped_web_call(it->address + 1, d->dependency, nid), "web export mismatch");
     }
+    services::ScopedOffline offline, other_offline;
+    stops("share_not_loaded", [&] { offline.share("nBDD66kiFW8"); });
+    check(!offline.load_share(), "load share");
+    for (auto nid : services::scoped_share_nids) check(!offline.share(nid), "share");
+    stops("unsupported_share_call", [&] { offline.share("unknown"); });
+    const auto& [save_init, transaction, save_term] = services::scoped_save_nids;
+    check(offline.save(transaction) == uint32_t(-2137063423) && !offline.save(save_init) &&
+          !offline.save(save_init) && offline.save(transaction) == 1 && !offline.save(save_term) &&
+          offline.save(transaction) == 2 && !offline.save(save_term) &&
+          offline.save(transaction) == uint32_t(-2137063423) && !other_offline.save(save_init) &&
+          other_offline.save(transaction) == 1, "session transaction IDs");
     const auto user_dep = std::ranges::find(actual.native_dependencies,
         "libSceUserService.prx", &NativeDependency::dependency);
     check(user_dep != actual.native_dependencies.end(), "missing UserService");

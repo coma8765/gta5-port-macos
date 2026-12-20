@@ -87,6 +87,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     ScopedVideo video;
     services::ScopedUser users;
     services::ScopedWeb web;
+    services::ScopedOffline offline;
     services::Agc agc;
     services::SystemStatus system;
     services::ScopedDialogs dialogs;
@@ -230,7 +231,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("scoped_submission_pending_execution");
         }
         try {
-            if (b.required.module && scoped_web_call(pc, *b.required.module, nid))
+            if (b.required.module == "libSceShare.prx" && std::ranges::count(services::scoped_share_nids, nid))
+                value = offline.share(nid);
+            else if (b.required.module == "libSceSaveData.native.prx" && std::ranges::count(services::scoped_save_nids, nid))
+                value = offline.save(nid);
+            else if (b.required.module && scoped_web_call(pc, *b.required.module, nid))
                 value = web.dispatch(nid, engine.memory(), regs, context.error_slot);
             else if (b.required.module == "libSceUserService.prx" && std::ranges::count(services::scoped_user_nids, nid))
                 value = users.dispatch(nid, engine.memory(), regs);
@@ -342,6 +347,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = dialogs.dispatch(nid, engine.memory(), regs.rdi);
             else if (b.required.module == "libSceSysmodule.prx" && nid == services::sysmodule_load_nid) {
                 switch (regs.rdi) {
+                case services::share_module_id: value = offline.load_share(); break;
                 case services::ScopedPlayGo::module_id: value = playgo.load(regs.rdi); break;
                 case services::ScopedAppContent::module_id: value = app.load(regs.rdi); break;
                 case services::ScopedDialogs::module_id: value = dialogs.load(); break;
