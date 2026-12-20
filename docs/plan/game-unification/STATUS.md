@@ -87,6 +87,8 @@ C++ mutex and condition handles have a separate session-local registry. A blocke
 
 Timed microsecond sleeps park only the caller. The scheduler waits for the earliest timer when no other guest can run and checks cancellation during idle waits. Named and unnamed POSIX workers run cooperatively with separate stacks, TLS, errno slots and callback state. The session supports up to 64 creations because CPU contexts cannot be reclaimed. Joins and contended locks park at the service trap until another thread progresses. An all-waiting session stops with `scoped_workers_blocked`. Live thread-key destructors and explicit worker affinity attributes remain unsupported.
 
+Scoped data protection requires a complete 16 KiB page range within one application data segment. Read-only segments cannot gain write access. Code, guards and runtime mappings are excluded.
+
 The scoped launcher uses the existing session-local GameIntent initializer. Its 40-byte parameter record must contain the size and zeroed reserved fields. The scoped `vsnprintf` provider reads a copy of the guest SysV argument cursor. It supports bounded string, integer, pointer and floating-point conversions, with a 4,096-byte result limit. Unsupported formats stop before any output write.
 
 The offline system-service subset releases the splash, reports foreground status and a full safe area, and acknowledges player dialogs without showing host UI. The native message dialog tracks initialization, completion and termination. Only single-button OK notices can complete without a UI. Choice and progress dialogs stop execution. Console output is discarded after checking the supported format and computing its length.

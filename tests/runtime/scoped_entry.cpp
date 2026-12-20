@@ -254,6 +254,39 @@ auto run_entry(cpu::Engine& engine, const Application& app, const runtime::Prepa
 
 int main() try {
     const auto objects = backing();
+    {
+        Application sample(objects);
+        auto& segments = sample.plan.modules.front().module.segments;
+        constexpr uint64_t region = 0x400000, size = 0x4000;
+        segments.push_back({0, region, 0, size, 6});
+        auto guest = cpu::unicorn();
+        guest->map(bias + region, 2 * size, 6);
+        auto protect = [&](uint64_t offset, uint64_t length, uint64_t prot) {
+            return scoped_detail::protect_image(*guest, sample.plan,
+                {.rdi = bias + offset, .rsi = length, .rdx = prot});
+        };
+        auto denied = [&](uint64_t offset, uint64_t length, uint64_t prot) {
+            try { protect(offset, length, prot); }
+            catch (const std::runtime_error& e) {
+                check(std::string_view(e.what()) == "invalid_image_protection", "wrong protection failure");
+                return;
+            }
+            throw std::runtime_error("accepted foreign image protection");
+        };
+        denied(region, size + 1, 0x12);
+        denied(region, UINT64_MAX, 0x12);
+        denied(region + size, 1, 0x11);
+        for (auto flags : {0u, 4u, 5u}) {
+            segments.back().flags = flags;
+            denied(region, 1, 0x12);
+        }
+        check(!guest->gpu_readable(bias + region, size), "failed protection changed mapping");
+        segments.back().flags = 6;
+        check(!protect(region, 1, 0x12) && guest->gpu_writable(bias + region, size), "image write");
+        segments.back().flags = 4;
+        check(!protect(region, size, 0x11) && guest->gpu_readable(bias + region, size) &&
+              !guest->gpu_writable(bias + region, size), "image read");
+    }
     for (bool internal : {false, true}) {
         const Application with_defaults(objects, internal ? services::agc_internal_nid : services::agc_defaults_nid);
         const auto& binding = with_defaults.plan.bindings.back();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scoped_providers.hpp"
+#include "services/protection.hpp"
 #include "loader/initializers.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/startup.hpp"
@@ -21,6 +22,21 @@ inline constexpr uint64_t json_allocator_vptr = callbacks + 0x20;
 namespace scoped_detail {
 inline void check(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
+}
+
+// Restrict the existing data-only protection service to one verified
+// application segment. The engine independently checks every rounded page.
+inline uint32_t protect_image(cpu::Engine& engine, const loader::Plan& plan, const cpu::Registers& r) {
+    constexpr uint64_t mask = 0x3fff;
+    const auto& image = plan.modules.front();
+    check(r.rdi >= image.bias && r.rsi && r.rsi <= UINT64_MAX - mask, "invalid_image_protection");
+    const auto address = r.rdi - image.bias;
+    const auto bytes = (r.rsi + mask) & ~mask;
+    check(std::ranges::any_of(image.module.segments, [&](const auto& s) {
+        return (s.flags == 6 || (s.flags == 4 && r.rdx == 0x11)) &&
+               address >= s.vaddr && bytes <= s.memsz && address - s.vaddr <= s.memsz - bytes;
+    }), "invalid_image_protection");
+    return services::protect_data(engine, r.rdi, r.rsi, r.rdx);
 }
 
 // A checked CRT subset. Both LEA and a GOT load can supply the second
