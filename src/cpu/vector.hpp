@@ -210,6 +210,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         ((pp == 1 && opcode == 0xdb) || (pp <= 1 && opcode == 0x54));
     const bool pack_unsigned_words = map == 2 && pp == 1 && opcode == 0x2b;
     const bool add_words = map == 1 && pp == 1 && opcode == 0xfd;
+    const bool add_qwords = map == 1 && pp == 1 && wide && opcode == 0xd4;
+    const bool wide_dwords = map == 1 && pp == 1 && wide &&
+        (opcode == 0xfe || opcode == 0xfa || opcode == 0x70);
     const bool pack_unsigned = map == 1 && pp == 1 && opcode == 0x67;
     // AnyPS5 7251c7a8 Avx2TwinLowering.cpp: VEX.256.66.0F3A.W0 39.
     const bool extract_lane = map == 3 && pp == 1 && wide && !w && opcode == 0x39;
@@ -226,14 +229,16 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool shuffle_ps = map == 3 && pp == 1 && !w && !lhs && opcode == 0x04;
     const bool shuffle_pd = map == 3 && pp == 1 && !w && !lhs && opcode == 0x05;
     const bool insert_ps = map == 3 && pp == 1 && !w && !wide && (opcode == 0x20 || opcode == 0x21);
-    const bool insert_f128 = map == 3 && pp == 1 && !w && wide && opcode == 0x18;
+    // VINSERTF128 and VINSERTI128 copy the same 128 bits without conversion.
+    const bool insert_half = map == 3 && pp == 1 && !w && wide && (opcode == 0x18 || opcode == 0x38);
     const bool mix_ps = map == 1 && pp == 0 && opcode == 0xc6;
     const bool dup_high = map == 1 && pp == 2 && !lhs && opcode == 0x16;
     const bool blend_ps = map == 3 && pp == 1 && !w && opcode == 0x0c;
     const bool broadcast_ps = map == 2 && pp == 1 && !w && wide && !direct && !lhs && opcode == 0x1a;
     if ((sib || extended_index) && !checked_move && !signed_bytes && !wide_and && !permute64 &&
         !pack_unsigned && !pack_unsigned_words && !add_words && !extract_lane && !shuffle_ps && !blend_ps && !broadcast_ps &&
-        !shuffle_pd && !insert_ps && !insert_f128 && !mix_ps && !dup_high && !broadcast_q && !broadcast_d && !unpack_q && !widen_dwords && !logic &&
+        !add_qwords && !wide_dwords && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
+        !dup_high && !broadcast_q && !broadcast_d && !unpack_q && !widen_dwords && !logic &&
         !shuffle_bytes && !widen_words && !compare_words && !extract_byte) return delegate;
     // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
     // Only sticky flags can change in these scalar corrections.
@@ -395,7 +400,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (insert_ps) {
         kind = Kind::insert_word;
         length = 4;
-    } else if (insert_f128) {
+    } else if (insert_half) {
         kind = Kind::insert_half;
         length = 16;
     } else if (mix_ps) {
@@ -406,12 +411,12 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::blend_immediate;
     } else if (shuffle_ps) {
         kind = Kind::shuffle; // VPERMILPS immediate, independent 128-bit lanes
-    } else if (map == 1 && pp == 1 && opcode == 0x70 && direct) {
+    } else if (map == 1 && pp == 1 && opcode == 0x70 && (wide || direct)) {
         if (lhs) return {};
         kind = Kind::shuffle;
     } else if (wide_and || (map == 1 && pp == 1 && opcode == 0xdb && (direct || relative))) {
         kind = Kind::bit_and;
-    } else if (map == 1 && pp == 1 && opcode == 0xfa && !wide && direct) {
+    } else if (map == 1 && pp == 1 && opcode == 0xfa && (wide || direct)) {
         kind = Kind::subtract;
     } else if (map == 1 && pp == 1 && opcode == 0x7e && direct) {
         if (lhs || wide) return {};
@@ -421,7 +426,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::xor_bits; // VXORPS/VXORPD register or VPXOR xmm/ymm, xmm/ymm, xmm/ymm/mem
     } else if (map == 1 && pp == 1 && opcode == 0x76 && direct) {
         kind = Kind::equal;
-    } else if (map == 1 && pp == 1 && opcode == 0xfe && (direct || (!wide && relative))) {
+    } else if (add_qwords || (map == 1 && pp == 1 && opcode == 0xfe && (wide || direct || relative))) {
         kind = Kind::add;
     } else if (map == 1 && pp == 1 && opcode == 0xdf && !wide && direct) {
         kind = Kind::and_not;
@@ -436,7 +441,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool immediate = extract_byte || kind == Kind::insert || kind == Kind::extract || kind == Kind::extract_lane128 ||
                            kind == Kind::shuffle || kind == Kind::blend || kind == Kind::blend_immediate ||
                            kind == Kind::permute_qwords || kind == Kind::shift_words ||
-                           shuffle_pd || insert_ps || insert_f128 || mix_ps;
+                           shuffle_pd || insert_ps || insert_half || mix_ps;
     const unsigned size = prefix + 2 + sib + displacement + immediate;
     // Invalid translations may first report just the prefix and opcode.
     // Let the invalid-instruction path fetch the full operand exactly once.
@@ -473,7 +478,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
 #if defined(__aarch64__) && defined(__ARM_NEON)
     // Snapshot both register inputs in one Unicorn call before writing even
     // when the destination aliases a source. Memory still uses checked reads.
-    if (direct && accelerated && detail::packed_binary(kind)) {
+    if (direct && accelerated && !add_qwords && detail::packed_binary(kind)) {
         alignas(uint64_t) Vector x{};
         const int base = wide ? UC_X86_REG_YMM0 : UC_X86_REG_XMM0;
         const int inputs[]{base + lhs, base + rm};
@@ -554,6 +559,15 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         } else {
             for (unsigned i = 0; i < 8; ++i) value[i] = static_cast<uint32_t>(bytes[i]);
         }
+    } else if (add_qwords) {
+        // Kind::add's packed fast path uses 32-bit lanes. Keep carries within
+        // each unsigned 64-bit lane, including for aliased register operands.
+        using Qwords = std::array<uint64_t, 4>;
+        Qwords left{};
+        if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
+        const auto right = std::bit_cast<Qwords>(rhs);
+        for (unsigned i = 0; i < left.size(); ++i) left[i] += right[i];
+        value = std::bit_cast<Vector>(left);
     } else if (kind == Kind::permute_qwords) {
         const auto src = std::bit_cast<std::array<uint64_t, 4>>(rhs);
         std::array<uint64_t, 4> out;

@@ -1,7 +1,10 @@
 #include "scoped_providers.hpp"
 #include "runtime/generated_startup.hpp"
+#include "services/scoped_json.hpp"
+#include "services/scoped_vsnprintf.hpp"
 
 #include <bit>
+#include <cstring>
 
 using namespace ps5;
 using namespace ps5::runtime::live_profile;
@@ -28,6 +31,493 @@ template<class T> T load(cpu::Engine& engine, uint64_t address) {
     std::array<uint8_t, sizeof(T)> bytes{};
     engine.read(address, bytes);
     return std::bit_cast<T>(bytes);
+}
+
+void json_lifecycle(cpu::Engine& engine) {
+    constexpr std::array<std::string_view, 9> expected{
+        "-hJRce8wn1U", "OcAgPxcq5Vk", "WSOuge5IsCg", "I2QC8PYhJWY", "Eu95jmqn5Rw",
+        "cK6bYHf-Q5E", "RujUxbr3haM", "IXW-z8pggfg", "PR5k1penBLM"};
+    check(services::scoped_json_nids == expected, "JSON export identity");
+    const auto& [alloc_ctor, alloc_dtor, params_ctor, set_alloc, set_size,
+                 ctor, dtor, init, term] = expected;
+    constexpr uint64_t allocator = slots + 0xb00, params = allocator + 16;
+    constexpr uint64_t self = params + 48, other = self + 1, vptr = slots + 0xc00;
+    constexpr uint64_t invalid = 0x80848120, already = 0x80848111, inactive = 0x80848110;
+    services::ScopedJson json;
+    auto call = [&](std::string_view id, uint64_t object, uint64_t a = 0, uint64_t b = 0) {
+        return json.dispatch(id, engine.memory(), {.rdi = object, .rsi = a, .rdx = b}, vptr);
+    };
+    using Page = std::array<uint8_t, 4096>;
+    const auto original = load<Page>(engine, slots);
+    std::array<uint8_t, 80> poison;
+    poison.fill(0xa5);
+    engine.write(allocator, poison);
+    check(!call(alloc_ctor, allocator) && load<uint64_t>(engine, allocator) == vptr &&
+          load<uint8_t>(engine, allocator + 8) == 0xa5, "JSON allocator guest vptr");
+    using Params = std::array<uint64_t, 5>;
+    check(!call(params_ctor, params) && load<Params>(engine, params) == Params{0,0,0,2,0} &&
+          load<uint8_t>(engine, params + 40) == 0xa5, "JSON parameter defaults");
+    check(!call(ctor, self) && !load<uint8_t>(engine, self) && load<uint8_t>(engine, other) == 0xa5 &&
+          !call(ctor, other) && call(term, self) == inactive, "JSON initializer byte");
+    check(call(init, self) == invalid && call(init, self, params) == invalid &&
+          !load<uint8_t>(engine, self), "JSON missing parameters or allocator");
+    engine.write(params + 24, std::array<uint8_t, 1>{3});
+    check(!call(set_alloc, params, allocator, token) && !call(set_size, params, token + 1) &&
+          load<Params>(engine, params) == Params{allocator,token,token+1,3,0} &&
+          call(init, self, params) == invalid, "JSON parameter setters and invalid format");
+    engine.write(params + 24, std::array<uint8_t, 1>{2});
+    engine.write(slots + 4096 - poison.size(), poison);
+    const auto before = load<Page>(engine, slots);
+    stops("invalid_json_memory", [&] { call(params_ctor, slots + 4096 - 32); });
+    stops("invalid_json_memory", [&] { call(init, text, params); });
+    stops("unsupported_json_call", [&] { call("qQZGdYkEytk", self); }); // D2 is outside this scope.
+    check(load<Page>(engine, slots) == before, "JSON rejected call mutated guest memory");
+    check(!call(init, self, params) && load<uint8_t>(engine, self) == 1 &&
+          call(init, self) == already && call(init, other, params) == already &&
+          !load<uint8_t>(engine, other) && call(term, other) == inactive,
+          "JSON duplicate initialization or wrong owner");
+    services::ScopedJson independent;
+    check(!independent.dispatch(init, engine.memory(), {.rdi = other, .rsi = params}, vptr) &&
+          !independent.dispatch(term, engine.memory(), {.rdi = other}, vptr) &&
+          !call(term, self) && !load<uint8_t>(engine, self) && call(term, self) == inactive,
+          "JSON session isolation and termination");
+    check(!call(init, other, params) && !call(dtor, other) && !load<uint8_t>(engine, other) &&
+          call(term, other) == inactive && !call(alloc_dtor, allocator) &&
+          load<uint64_t>(engine, allocator) == vptr, "JSON destructor cleanup");
+    engine.write(slots, original);
+}
+
+void np_manager_lifecycle(cpu::Engine& engine) {
+    constexpr std::array<std::string_view, 11> expected{
+        "3Zl8BePTh9Y", "GpLQDNKICac", "KfGZg2y73oM", "O80NrhUOPGY", "Oad3rvY-NJQ",
+        "P6piso307SE", "S7QTn72PrDw", "VgYczPGB5ss", "XDncXQIJUSk", "rbknaUjpqWo", "qQJfO8HAiaY"};
+    check(services::scoped_np_manager_nids == expected, "NP Manager export identity");
+    const auto& [poll, create, reach, premium, signup, notify, remove, user, online, account, registration] = expected;
+    constexpr uint32_t invalid = 0x80550003, offline = 0x80550006, missing = 0x80550014;
+    constexpr uint32_t first = 0x20000001;
+    constexpr uint64_t params = slots + 0xb00, result = params + 64;
+    const auto original = load<std::array<uint8_t, 4096>>(engine, slots);
+    services::ScopedNpManager manager, independent;
+    auto call = [&](std::string_view nid, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0) {
+        return manager.dispatch(nid, engine.memory(), {.rdi = a, .rsi = b, .rdx = c});
+    };
+    check(call(registration) == invalid && call(registration, text) == 0x8055001d, "offline callback slots");
+    stops("unsupported_np_manager_call", [&] { call("unknown", text); });
+    check(!call(poll) && call(reach, first, 1) == missing && call(create) == first &&
+          independent.dispatch(reach, engine.memory(), {.rdi = first, .rsi = 1}) == missing &&
+          call(reach, first, 1) == offline && call(reach, first, UINT32_MAX) == invalid &&
+          call(reach, 0, 1) == invalid && call(remove, UINT32_MAX) == invalid,
+          "NP Manager synchronous request isolation");
+    constexpr uint64_t sentinel = 0xdeadbeef12345678ULL;
+    engine.write(result, std::bit_cast<std::array<uint8_t, 8>>(sentinel));
+    for (auto nid : {online, account})
+        check(call(nid, 1, result) == offline && call(nid, UINT32_MAX, result) == invalid &&
+              call(nid, 1) == invalid, "NP Manager offline identity");
+    check(call(user, 1ULL << 32, result) == offline && call(user, 0, result) == invalid &&
+          call(user, 1) == invalid, "NP Manager account width");
+
+    using Premium = std::array<uint64_t, 7>;
+    auto write = [&](Premium fields) {
+        engine.write(params, std::bit_cast<std::array<uint8_t, 56>>(fields));
+    };
+    write({56, 1, 1});
+    check(!call(notify, params) && call(premium, first, params, result) == offline &&
+          call(premium, first, params) == invalid && call(premium, first + 1, params, result) == missing,
+          "NP Manager premium lookup");
+    write({56, 1, 1, 3});
+    check(!call(notify, params) && call(premium, first, params, result) == invalid,
+          "NP Manager notification properties");
+    for (Premium bad : {Premium{56, UINT32_MAX, 1}, Premium{56, 1, 2}, Premium{56, 1, 1, 4},
+                        Premium{56, 1, 1, 0, 0, 0, 1}}) {
+        write(bad);
+        check(call(notify, params) == invalid && call(premium, first, params, result) == invalid,
+              "NP Manager malformed premium fields");
+    }
+    write({55, 1, 1});
+    engine.write(slots + 4088, std::array<uint8_t, 8>{56});
+    check(call(notify, params) == 0x80550011 && call(premium, first, params, result) == 0x80550011 &&
+          call(notify, slots + 4088) == invalid && load<uint64_t>(engine, result) == sentinel,
+          "NP Manager premium extent or modified offline result");
+    check(call(signup, 1) == invalid && call(signup, 1, text) == invalid &&
+          !call(signup, 1, result) && load<uint64_t>(engine, result) == (sentinel & ~0xffULL),
+          "NP Manager signed-up bool width");
+    for (uint32_t i = 1; i < 32; ++i) check(call(create) == first + i, "NP Manager request ID");
+    check(call(create) == 0x80550013 && !call(remove, first + 31) &&
+          call(remove, first + 31) == missing && call(reach, first + 31, 1) == missing &&
+          call(create) == first + 31 && call(create) == 0x80550013, "NP Manager request slot reuse");
+    engine.write(slots, original);
+}
+
+void game_update_lifecycle(cpu::Engine& engine) {
+    constexpr std::array<std::string_view, 5> expected{
+        "YJtKLttI9fM", "NSH-C-OmoNI", "UvcvKaFvupA", "LYVV9z8+owM", "bcCyjHN5sn0"};
+    check(services::scoped_game_update_nids == expected, "GameUpdate export identity");
+    const auto& [init, term, create, query, remove] = expected;
+    constexpr uint32_t first = 0x20000000, inactive = 0x80412801, invalid = 0x80412803,
+                       bad_size = 0x80412804, missing = 0x80412805;
+    constexpr uint64_t params = slots + 0xb00, result = params + 64;
+    using Block = std::array<uint8_t, 48>;
+    const auto original = load<std::array<uint8_t, 128>>(engine, params);
+    services::ScopedGameUpdate updates, independent;
+    auto call = [&](std::string_view nid, uint64_t id = 0, uint64_t p = 0, uint64_t out = 0) {
+        return updates.dispatch(nid, engine.memory(), {.rdi = id, .rsi = p, .rdx = out});
+    };
+    Block input{48}, reply{48};
+    std::fill(reply.begin() + 10, reply.end(), 0xa5);
+    reply[8] = reply[9] = 1;
+    engine.write(params, input);
+    engine.write(result, reply);
+    check(call(term) == inactive && call(create) == inactive && call(remove, first) == inactive &&
+          call(query, 0) == missing && call(query, UINT32_MAX) == missing &&
+          call(query, first) == invalid && call(query, first, params, result) == inactive,
+          "GameUpdate request validation order");
+    check(!call(init) && call(init) == 0x80412802 && call(create) == first &&
+          independent.dispatch(create, engine.memory(), {}) == inactive, "GameUpdate session state");
+    stops("unsupported_game_update_call", [&] { call("d1CNGEOaK28", first); });
+    check(call(query, first, params) == invalid && call(query, first, slots + 4088, result) == invalid &&
+          call(query, first, params, slots + 4088) == invalid, "GameUpdate incomplete buffers");
+    for (size_t offset : {0u, 8u, 47u}) {
+        auto bad = input;
+        bad[offset] = 1;
+        engine.write(params, bad);
+        check(call(query, first, params, result) == (offset ? invalid : bad_size),
+              "GameUpdate size, option or reserved bytes");
+    }
+    engine.write(params, input);
+    check(load<Block>(engine, result) == reply, "GameUpdate rejected check mutated result");
+    reply[0] = 47;
+    engine.write(result, reply);
+    check(call(query, first, params, result) == bad_size && load<Block>(engine, result) == reply,
+          "GameUpdate malformed result size");
+    reply[0] = 48;
+    engine.write(result, reply);
+    reply[8] = reply[9] = 0;
+    check(!call(query, first, params, result) && load<Block>(engine, result) == reply &&
+          load<Block>(engine, params) == input, "GameUpdate only clears the two found flags");
+    for (uint32_t i = 1; i < 8; ++i) check(call(create) == first + i, "GameUpdate request ID");
+    check(call(create) == 0x80412806 && !call(remove, first) && call(remove, first) == missing &&
+          call(create) == first + 8 && call(query, first, params, result) == missing,
+          "GameUpdate stale ID after slot reuse");
+    check(!call(term) && !call(init) && call(remove, first + 8) == missing &&
+          call(create) == first + 9 && !call(term), "GameUpdate termination invalidates requests");
+    engine.write(params, original);
+}
+
+void trophy_lifecycle(cpu::Engine& engine) {
+    constexpr std::array<std::string_view, 7> expected{
+        "Bagshr7OQ6Q", "Gz1rmUZpROM", "bIDov3wBu5Q", "d8P11CI40KE",
+        "sUXGfNMalIo", "sysY2FHYff4", "wVqxM58sIKs"};
+    check(services::scoped_trophy_nids == expected, "Trophy2 export identity");
+    const auto& [context, handle, reg, free_handle, subscribe, free_context, unsubscribe] = expected;
+    services::ScopedTrophy trophy, independent;
+    auto call = [&](std::string_view nid, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0, uint64_t d = 0) {
+        return trophy.dispatch(nid, engine.memory(), {.rdi = a, .rsi = b, .rdx = c, .rcx = d});
+    };
+    constexpr uint64_t out = slots + 4096 - 16;
+    using Words = std::array<uint32_t, 4>;
+    const auto original = load<std::array<uint8_t, 16>>(engine, out);
+    constexpr Words poison{UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    engine.write(out, std::bit_cast<std::array<uint8_t, 16>>(poison));
+    for (auto nid : {context, handle}) {
+        for (auto address : std::array<uint64_t, 4>{0, text, out + 13, UINT64_MAX - 1})
+            stops("invalid_trophy_memory", [&] { call(nid, address); });
+    }
+    check(load<Words>(engine, out) == poison, "Trophy2 failed output modified guest memory");
+    check(!call(context, out, 1, 5, 7) && !call(handle, out + 12) &&
+          load<Words>(engine, out) == Words{1, UINT32_MAX, UINT32_MAX, 1},
+          "Trophy2 initial IDs or output width");
+    check(!call(reg, 1, 1) && !call(free_handle, 1) && !call(free_context, 1) &&
+          !call(reg, 1, UINT32_MAX, 1) && !call(free_context, 1), "Trophy2 offline registration");
+    check(!call(context, out + 4, 2, 6) && !call(handle, out + 8) &&
+          load<Words>(engine, out) == Words{1, 2, 1, 1}, "Trophy2 sequential contexts and fixed handle");
+    check(!independent.dispatch(context, engine.memory(), {.rdi = out + 4, .rsi = 2}) &&
+          load<uint32_t>(engine, out + 4) == 1, "Trophy2 session isolation");
+    check(!call(subscribe) && !call(subscribe, text, token) && !call(unsubscribe) &&
+          !engine.began_execution(), "Trophy2 offline callbacks");
+    stops("unsupported_trophy_call", [&] { call("4IzqhhUQ3nk"); }); // GetGameInfo
+    engine.write(out, original);
+}
+
+void pad_lifecycle(cpu::Engine& engine) {
+    constexpr std::array<std::string_view, 5> expected{
+        "6ncge5+l5Qs", "YndgXqQVV7c", "rIZnR6eSpvk", "2JgFB2n9oUM", "W2G-yoyMF5U"};
+    check(services::scoped_pad_nids == expected, "Pad export identity");
+    const auto& [close_pad, state, orient, trigger, mode] = expected;
+    constexpr uint32_t invalid = 0x80920001, bad_handle = 0x80920003, inactive = 0x80920005;
+    constexpr uint64_t user = 0x10000000, out = slots + 4096 - 120;
+    services::ScopedPad controller;
+    auto call = [&](std::string_view nid, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0) {
+        return controller.dispatch(nid, engine.memory(), {.rdi = a, .rsi = b, .rdx = c});
+    };
+    using Sample = std::array<uint8_t, 120>;
+    const auto original = load<Sample>(engine, out);
+    Sample neutral{};
+    std::fill_n(neutral.begin() + 4, 4, 128);
+    neutral[26] = neutral[34] = 0x80;
+    neutral[27] = neutral[35] = 0x3f; // orientation W and acceleration Y are 1.0f
+    check(call(state, 1, out) == inactive && load<Sample>(engine, out) == neutral &&
+          call(mode, 1, 1) == inactive, "Pad inactive state");
+    stops("pad_not_initialized", [&] { call(services::pad_open_nid, user); });
+    check(!call(services::pad_init_nid) && call(close_pad, 1) == bad_handle, "Pad initial handle");
+    stops("pad_already_initialized", [&] { call(services::pad_init_nid); });
+    stops("unsupported_pad_configuration", [&] { call(services::pad_open_nid, 1); });
+    check(call(services::pad_open_nid, user) == 1, "Pad virtual user");
+    stops("pad_already_open", [&] { call(services::pad_open_nid, user); });
+    check(call(state, 2, out) == bad_handle && load<Sample>(engine, out) == neutral &&
+          call(state, 1, out + 1) == invalid && call(state, 1, text) == invalid &&
+          load<Sample>(engine, out) == neutral, "Pad default state and checked copy");
+    neutral[76] = neutral[104] = 1;
+    check(!call(state, 1, out) && load<Sample>(engine, out) == neutral, "Pad connected state");
+    // Primary operations retain the existing offline Pad ABI, including the record count.
+    services::Pad reference;
+    reference.initialize();
+    reference.open(1, 0, 0, 0);
+    reference.read(engine.memory(), 1, out, 1);
+    const auto sample = load<Sample>(engine, out);
+    engine.write(out, Sample{});
+    check(call(services::pad_read_nid, 1, out, 64) == 1 && load<Sample>(engine, out) == sample,
+          "Pad read sample");
+    stops("unsupported_pad_count", [&] { call(services::pad_read_nid, 1, out, 65); });
+    reference.controller_information(engine.memory(), 1, out);
+    const auto info = load<std::array<uint8_t, 28>>(engine, out);
+    engine.write(out, Sample{});
+    check(!call(services::pad_controller_information_nid, 1, out) &&
+          load<std::array<uint8_t, 28>>(engine, out) == info, "Pad controller information");
+    check(!call(services::pad_set_light_bar_nid, 1, out + 117) &&
+          !call(services::pad_reset_light_bar_nid, 1) &&
+          !call(services::pad_set_vibration_nid, 1, out + 118), "Pad virtual outputs");
+    stops("pad_parameter_unreadable", [&] { call(services::pad_set_vibration_nid, 1, out + 119); });
+    auto effect = [&](uint32_t mask, uint32_t left, uint32_t right) {
+        std::array<uint32_t, 30> words{mask};
+        words[2] = left;
+        words[16] = right;
+        engine.write(out, std::bit_cast<Sample>(words));
+        return call(trigger, 1, out);
+    };
+    check(call(trigger, 2) == bad_handle && call(trigger, 1, out + 1) == invalid &&
+          !effect(3, 6, 6) && !effect(1, 1, 7) && !effect(2, 7, 1) &&
+          effect(3, 7, 0) == invalid && effect(3, 0, 256) == invalid && effect(4, 0, 0) == invalid,
+          "Pad trigger mask and mode widths");
+    check(call(mode, 2, 0) == invalid && call(mode, 2, 6) == bad_handle &&
+          !call(mode, 1, 1) && !call(mode, 1, 5) && call(mode, 1, 6) == invalid &&
+          call(orient, 2) == bad_handle && !call(orient, 1), "Pad vibration and orientation");
+    check(!call(close_pad, 1) && !call(close_pad, 1) && !call(orient, 1) &&
+          call(services::pad_open_nid, user) == 1, "Pad known handle and reopen");
+    stops("unsupported_pad_call", [&] { call("306mCg0ibh8"); });
+    engine.write(out, original);
+}
+
+void diagnostic_format(cpu::Engine& engine) {
+    static_assert(std::string_view(services::scoped_vsnprintf_nid) == "Q2V+iqvjgC0");
+    constexpr uint64_t dst = slots + 0xb00, fmt = dst + 96, label = fmt + 96;
+    constexpr uint64_t cursor = label + 32, save = cursor + 32, spill = save + 176;
+    struct Cursor { uint32_t gp, fp; uint64_t overflow, registers; };
+    static_assert(sizeof(Cursor) == 24);
+    const auto original = load<std::array<uint8_t, 512>>(engine, dst);
+    auto store = [&](uint64_t address, auto value) {
+        engine.write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    auto format = [&](const char* value) {
+        engine.write(fmt, {reinterpret_cast<const uint8_t*>(value), std::strlen(value) + 1});
+    };
+    auto call = [&](uint64_t address, uint64_t capacity, uint64_t pattern, uint64_t args) {
+        return services::scoped_vsnprintf(engine.memory(),
+            {.rdi = address, .rsi = capacity, .rdx = pattern, .rcx = args});
+    };
+    // Two GP slots remain. The integer and precision/string pair spill,
+    // but the floating point argument still comes from the XMM save area.
+    constexpr Cursor initial{32, 48, spill, save};
+    store(cursor, initial);
+    store(label, std::to_array("worker"));
+    store(save + 32, std::array<uint64_t, 2>{label, 0x12345678000000abULL});
+    store(save + 48, 1.25);
+    store(spill, std::array<uint64_t, 3>{UINT32_MAX, 3, label});
+    format("[%s] code=%08X rc=%d %.2f ms %.*s 100%%");
+    constexpr std::string_view line = "[worker] code=000000AB rc=-1 1.25 ms wor 100%";
+    using Buffer = std::array<uint8_t, 96>;
+    Buffer poison;
+    poison.fill(0xa5);
+    const auto arguments = load<std::array<uint8_t, 232>>(engine, cursor);
+    for (size_t capacity : std::array<size_t, 5>{0, 1, 12, line.size(), line.size() + 1}) {
+        engine.write(dst, poison);
+        check(call(capacity ? dst : 0, capacity, fmt, cursor) == line.size(),
+              "vsnprintf would-write count");
+        auto expected = poison;
+        if (capacity) {
+            std::copy_n(line.begin(), capacity - 1, expected.begin());
+            expected[capacity - 1] = 0;
+        }
+        check(load<Buffer>(engine, dst) == expected &&
+              load<std::array<uint8_t, 232>>(engine, cursor) == arguments,
+              "vsnprintf truncation or guest va_list mutation");
+    }
+    format("%llu %.1f");
+    store(cursor, Cursor{48, 176, spill, 0});
+    store(spill, std::array<uint64_t, 2>{1ULL << 32, std::bit_cast<uint64_t>(2.5)});
+    check(call(dst, 96, fmt, cursor) == 14 &&
+          load<std::array<char, 15>>(engine, dst) == std::to_array("4294967296 2.5"),
+          "vsnprintf overflow-only arguments");
+    constexpr auto tail = slots + 4096 - 3;
+    const auto saved_tail = load<std::array<uint8_t, 3>>(engine, tail);
+    engine.write(tail, std::array<uint8_t, 3>{'a', 'b', 'c'});
+    store(cursor, initial);
+    store(save + 32, tail);
+    format("%.3s");
+    check(call(dst, 4, fmt, cursor) == 3 && load<std::array<char, 4>>(engine, dst) == std::to_array("abc"),
+          "vsnprintf bounded string at mapping end");
+    engine.write(dst, poison);
+    auto reject = [&](std::string_view reason) {
+        stops(reason, [&] { call(dst, 96, fmt, cursor); });
+        check(load<Buffer>(engine, dst) == poison, "vsnprintf partial output");
+    };
+    format("%.4s");
+    reject("fallback_format_read_denied");
+    store(save + 32, label);
+    format("%4096d");
+    check(call(0, 0, fmt, cursor) == 4096, "vsnprintf exact cap");
+    format("%4096d!");
+    reject("fallback_format_limit");
+    format("%s");
+    stops("snprintf_overlap", [&] { call(label, 8, fmt, cursor); });
+    check(load<std::array<char, 7>>(engine, label) == std::to_array("worker"), "overlap changed source");
+    store(label, std::array<uint16_t, 4>{'A', 0xd83d, 0xde00, 0});
+    store(save + 40, uint64_t{0xabcdef});
+    format("%.4ls %p");
+    check(call(dst, 96, fmt, cursor) == 8 &&
+          load<std::array<char, 9>>(engine, dst) == std::to_array("A abcdef"), "split UTF-8 or pointer");
+    format("%.5ls");
+    check(call(dst, 96, fmt, cursor) == 5 &&
+          load<std::array<uint8_t, 6>>(engine, dst) == std::array<uint8_t, 6>{'A', 0xf0, 0x9f, 0x98, 0x80, 0},
+          "UTF-16 surrogate conversion");
+    engine.write(dst, poison);
+    store(label, std::to_array("worker"));
+    format("prefix %s%n");
+    reject("unsupported_vsnprintf_format");
+    format("%s");
+    store(cursor, Cursor{33, 48, spill, save});
+    reject("invalid_format_cursor");
+    store(cursor, Cursor{32, 48, spill, UINT64_MAX});
+    reject("fallback_format_read_denied");
+    store(cursor, Cursor{48, 48, slots + 4092, save});
+    reject("fallback_format_read_denied");
+    store(cursor, initial);
+    store(save + 32, UINT64_MAX);
+    reject("fallback_format_read_denied");
+    format("%.1f");
+    store(cursor, Cursor{32, 49, spill, save});
+    reject("invalid_format_fp_cursor");
+    store(cursor, initial);
+    stops("fallback_format_read_denied", [&] { call(dst, 96, fmt, slots + 4080); });
+    stops("fallback_format_read_denied", [&] { call(dst, 96, UINT64_MAX, cursor); });
+    format("message");
+    for (auto address : std::array<uint64_t, 4>{0, text, slots + 4092, UINT64_MAX - 1})
+        stops("fallback_format_write_denied", [&] { call(address, 8, fmt, cursor); });
+    check(load<Buffer>(engine, dst) == poison &&
+          load<std::array<uint8_t, 3>>(engine, tail) == std::array<uint8_t, 3>{'a', 'b', 'c'},
+          "vsnprintf failure changed destination");
+    engine.write(tail, saved_tail);
+    engine.write(dst, original);
+}
+
+void scoped_module_counts() {
+    using Modules = services::ScopedModules;
+    constexpr std::array<uint64_t, 17> ids{
+        0x06, 0x0b, 0x1b, 0x81, 0x88, 0x96, 0xa0, 0xa5,
+        0xa8, 0xa9, 0xab, 0xac, 0xcf, 0x10b, 0x10d, 0x110, 0x112};
+    static_assert(Modules::supports(0x112) && !Modules::supports(0x100000112ULL));
+    constexpr uint32_t unloaded = 0x805a1001;
+    Modules modules, independent;
+    auto reject = [&](uint64_t id) {
+        check(!Modules::supports(id), "unexpected scoped module");
+        stops("unsupported_sysmodule_id", [&] { modules.load(id); });
+        stops("unsupported_sysmodule_id", [&] { modules.unload(id); });
+        stops("unsupported_sysmodule_id", [&] { modules.loaded(id); });
+    };
+    for (auto id : ids) {
+        check(Modules::supports(id) && !modules.loaded(id) && modules.unload(id) == unloaded,
+              "scoped module initial state");
+        check(!modules.load(id) && !modules.load(id) && modules.loaded(id) && !independent.loaded(id),
+              "scoped module session isolation");
+        reject(id | 0x10000);
+        reject(id | 0x80000000);
+        reject(id | 0x100000000ULL);
+    }
+    // Dedicated providers own AppContent, PlayGo, GameUpdate, UDS and NP loads.
+    for (auto id : {0xb4u, 0x83u, 0xccu, 0x105u}) reject(id);
+    for (auto id : services::scoped_np_modules) reject(id);
+    reject(0);
+    reject(UINT64_MAX);
+    for (auto id : ids)
+        check(!modules.unload(id) && modules.loaded(id) && !modules.unload(id) &&
+              !modules.loaded(id) && modules.unload(id) == unloaded,
+              "scoped module unbalanced reference count");
+}
+
+void optional_lifecycle() {
+    auto engine = cpu::unicorn();
+    engine->map(slots, 8192, 6);
+    constexpr uint64_t end = slots + 8192, params = end - 40;
+    services::ScopedOptional service, independent;
+    auto call = [&](std::string_view nid, uint64_t arg = 0) {
+        return service.dispatch(nid, engine->memory(), {.rdi = arg});
+    };
+    auto voice = [&](uint64_t size, uint64_t type) {
+        return service.dispatch("U8IfNl6-Css", engine->memory(), {.rdi = slots, .rsi = size, .rdx = type});
+    };
+    check(call("ATRGkmbolVM") == 0x804e0901 && call("U8IfNl6-Css") == 0x804e0902 &&
+          voice(0x40000, 0) == 0x804e0902 && voice(1, 0x20000000) == 0x804e0902 &&
+          !voice(0x40000, 0x20000000) && voice(0, 0) == 0x804e0905, "voice init");
+    service.reset(0x1b);
+    check(!voice(0x40000, 0x10000000) && !call("ATRGkmbolVM"), "voice teardown");
+    constexpr std::array<std::string_view, 4> streaming{
+        "kvYEw2lBndk", "9yK6Fk8mKOQ", "OIIm19xu+NM", "lK8dLBNp9OE"};
+    constexpr std::array<std::string_view, 2> signaling{"ysmw6J-P8Ak", "CqJuNXo5yiM"};
+    constexpr std::string_view dialog = "I88KChlynSs";
+    check(services::scoped_stream_nids == streaming && services::scoped_signaling_nids == signaling &&
+          services::scoped_error_nids == std::array{dialog}, "optional export identity");
+    const auto& [start, stop, program, status] = streaming;
+    const auto& [signal_init, signal_term] = signaling;
+    constexpr uint32_t invalid = 0x80a00002, inactive = 0x80a00004;
+    check(call(stop) == inactive && call(program) == inactive && call(status) == inactive &&
+          call(start, 0x100004000ULL) == invalid && !call(start, 0x4000) &&
+          call(start) == invalid && call(start, 0x4000) == 0x80a00003, "streaming initialization");
+    using Image = std::array<uint8_t, 8192>;
+    Image expected;
+    expected.fill(0xa5);
+    engine->write(slots, expected);
+    check(call(program) == invalid && call(status) == invalid &&
+          call(program, end - 0x134c + 1) == invalid && call(status, end - 71) == invalid &&
+          load<Image>(*engine, slots) == expected, "streaming partial write");
+    std::fill_n(expected.begin() + 8, 0x134c, 0);
+    check(!call(program, slots + 8) && load<Image>(*engine, slots) == expected,
+          "streaming program info extent");
+    std::fill_n(expected.begin() + 0x1400, 4, 0xff);
+    std::fill_n(expected.begin() + 0x1404, 68, 0);
+    check(!call(status, slots + 0x1400) && load<Image>(*engine, slots) == expected,
+          "streaming offline user and status extent");
+
+    using Init = std::array<uint64_t, 5>;
+    engine->write(params, std::bit_cast<std::array<uint8_t, 40>>(Init{1, 0, 1}));
+    check(call(signal_term) == 0x80553301 && call(signal_init) == 0x80553303 &&
+          call(signal_init, params) == 0x80553303 && call(signal_init, params + 1) == 0x80553303,
+          "signaling requires a complete parameter and nonzero pool size");
+    constexpr Init valid{0, 1ULL << 32};
+    engine->write(params, std::bit_cast<std::array<uint8_t, 40>>(valid));
+    check(!call(signal_init, params) && call(signal_init) == 0x80553302 &&
+          load<Init>(*engine, params) == valid, "signaling full-width pool size");
+    check(!call(dialog) && call(dialog) == 0x80ed0002 &&
+          !independent.dispatch(dialog, engine->memory(), {}), "error dialog session isolation");
+    stops("unsupported_optional_call", [&] { call("unknown"); });
+    service.reset(0x81);
+    check(call(stop) == inactive && call(signal_init) == 0x80553302 && call(dialog) == 0x80ed0002 &&
+          !call(start, 0x4000), "streaming reset isolation");
+    service.reset(0x112);
+    check(call(signal_term) == 0x80553301 && !call(signal_init, params) && call(dialog) == 0x80ed0002,
+          "signaling reset isolation");
+    service.reset(0xac);
+    check(!call(dialog) && !call(stop) && call(stop) == inactive &&
+          !call(signal_term) && call(signal_term) == 0x80553301, "optional termination and reset");
+    check(!engine->began_execution(), "optional service executed guest code");
 }
 
 loader::Plan make_plan() {
@@ -59,6 +549,8 @@ loader::Plan make_plan() {
 }
 
 int main() try {
+    scoped_module_counts();
+    optional_lifecycle();
     // Only an absent function on a qualified pair can receive a fallback.
     using namespace loader;
     LinkOptions options;
@@ -140,6 +632,21 @@ int main() try {
     auto engine = cpu::unicorn();
     engine->map(text, 4096, 5);
     engine->map(slots, 4096, 6);
+    json_lifecycle(*engine);
+    np_manager_lifecycle(*engine);
+    {
+        ScopedUpdateModule update;
+        stops("game_update_not_loaded", [&] { update.dispatch("YJtKLttI9fM", engine->memory(), {}); });
+        stops("unsupported_sysmodule_id", [&] { update.unload(0x100cc); });
+        check(update.unload(0xcc) == 0x805a1001 && !update.load() && !update.load() &&
+              !update.unload(0xcc) && !update.dispatch("YJtKLttI9fM", engine->memory(), {}) &&
+              !update.unload(0xcc) && !update.load() &&
+              !update.dispatch("YJtKLttI9fM", engine->memory(), {}), "GameUpdate module reload");
+    }
+    game_update_lifecycle(*engine);
+    trophy_lifecycle(*engine);
+    pad_lifecycle(*engine);
+    diagnostic_format(*engine);
     {
         ScopedUds uds;
         auto call = [&](auto nid, uint64_t a, uint64_t b = 0) {
@@ -266,6 +773,14 @@ int main() try {
     services::FallbackKernel kernel;
     const auto libc_dep = std::ranges::find(actual.native_dependencies, "libc.prx", &NativeDependency::dependency);
     check(libc_dep != actual.native_dependencies.end(), "missing libc dependency");
+    const auto formatter = std::ranges::find(libc_dep->exports, services::scoped_vsnprintf_nid,
+                                              &NativeExport::nid);
+    check(formatter != libc_dep->exports.end() && formatter->kind == SymbolKind::function &&
+          std::ranges::count(libc_dep->exports, services::scoped_vsnprintf_nid, &NativeExport::nid) == 1 &&
+          formatter->address >= traps + 3 * page && formatter->address < traps + 4 * page &&
+          formatter->address % 16 == 0 &&
+          std::ranges::count(libc_dep->exports, formatter->address, &NativeExport::address) == 1,
+          "vsnprintf needs a unique primary libc slot");
     const auto seed_export = std::ranges::find(libc_dep->exports, services::srand_nid, &NativeExport::nid);
     check(seed_export != libc_dep->exports.end(), "missing srand offer");
     Binding seed;

@@ -20,6 +20,7 @@ class ScopedNp {
     uint64_t next = 1;
     static constexpr uint32_t invalid = 0x80553503, exhausted = 0x80553504;
 public:
+    bool json_loaded() const { return loads[2] != 0; }
     uint32_t load(uint64_t id) {
         const auto it = std::ranges::find(scoped_np_modules, id);
         if (it == scoped_np_modules.end()) throw std::runtime_error("unsupported_sysmodule_id");

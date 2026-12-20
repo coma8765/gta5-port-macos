@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scoped_fallback.hpp"
+#include "scoped_video.hpp"
 #include "offline_dependencies.hpp"
 #include "services/scoped_app_content.hpp"
 #include "services/scoped_playgo.hpp"
@@ -11,6 +12,7 @@
 #include "services/scoped_vm.hpp"
 #include "services/scoped_batch.hpp"
 #include "services/scoped_printf.hpp"
+#include "services/scoped_vsnprintf.hpp"
 #include "services/scoped_wide.hpp"
 #include "services/scoped_direct.hpp"
 #include "services/scoped_map.hpp"
@@ -19,6 +21,13 @@
 #include "services/scoped_web.hpp"
 #include "services/scoped_offline.hpp"
 #include "services/scoped_np.hpp"
+#include "services/scoped_pad.hpp"
+#include "services/scoped_json.hpp"
+#include "services/scoped_np_manager.hpp"
+#include "services/scoped_game_update.hpp"
+#include "services/scoped_modules.hpp"
+#include "services/scoped_optional.hpp"
+#include "services/scoped_trophy.hpp"
 #include "services/scoped_process.hpp"
 #include "services/native_libc.hpp"
 #include "services/native_objects.hpp"
@@ -98,6 +107,31 @@ public:
     }
 };
 
+// AnyPS5 7251c7a8 libSceSysmodule/ModuleTable.hpp and Export.cpp.
+struct ScopedUpdateModule {
+    static constexpr uint64_t id = 0xcc;
+    static constexpr std::string_view query_nid = "fMP5NHUOaMk";
+    static constexpr std::string_view unload_nid = "eR2bZFAAU0Q";
+    uint32_t count{};
+    services::ScopedGameUpdate update;
+
+    uint32_t load() {
+        if (count == UINT32_MAX) throw std::runtime_error("sysmodule_load_limit");
+        ++count;
+        return 0;
+    }
+    uint32_t unload(uint64_t module) {
+        if (module != id) throw std::runtime_error("unsupported_sysmodule_id");
+        if (!count) return 0x805a1001;
+        if (!--count) update = {};
+        return 0;
+    }
+    uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
+        if (!count) throw std::runtime_error("game_update_not_loaded");
+        return update.dispatch(nid, memory, r);
+    }
+};
+
 inline constexpr uint64_t web_first = scoped_services + 0x500;
 inline bool scoped_web_call(uint64_t pc, std::string_view module, std::string_view nid) {
     if (pc < web_first || (pc - web_first) % 2) return false;
@@ -149,6 +183,35 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             for (auto nid : services::scoped_wide_nids) install(nid);
             for (auto nid : services::ScopedProcess::operator_nids)
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
+            install(services::scoped_vsnprintf_nid);
+        }
+        if (dep.dependency == "libScePad.prx" && dep.module == "libScePad" &&
+            dep.library == "libScePad")
+            install_group(services::scoped_pad_nids, 0x620);
+        if (dep.dependency == "libSceVideoOut.prx" && dep.module == "libSceVideoOut" &&
+            dep.library == "libSceVideoOut")
+            install_group(scoped_video_nids, 0x600);
+        if (dep.dependency == "libSceSysmodule.prx" && dep.library == "libSceSysmodule")
+            install_group(std::array{ScopedUpdateModule::unload_nid, ScopedUpdateModule::query_nid}, 0x580);
+        if (dep.startup == NativeStartup::offline_lazy && dep.exports.empty() &&
+            dep.module == dep.library && dep.dependency == dep.module + ".prx") {
+            auto offline = [&](std::string_view library, const auto& nids, uint64_t offset) {
+                if (dep.library != library) return;
+                dep.startup = NativeStartup::stateless;
+                install_group(nids, offset);
+            };
+            offline("libSceVoiceQoS", services::scoped_voice_nids, 0x5f0);
+            offline("libSceGameUpdate", services::scoped_game_update_nids, 0x560);
+            offline("libSceNpManager", services::scoped_np_manager_nids, 0x590);
+            offline("libSceGameLiveStreaming", services::scoped_stream_nids, 0x5b0);
+            offline("libSceNpSessionSignaling", services::scoped_signaling_nids, 0x5c0);
+            offline("libSceErrorDialog", services::scoped_error_nids, 0x5d0);
+            offline("libSceNpTrophy2", services::scoped_trophy_nids, 0x5e0);
+        }
+        if (dep.dependency == "libSceJson2.prx" && dep.module == "libSceJson" &&
+            dep.library == "libSceJson2" && dep.startup == NativeStartup::offline_lazy && dep.exports.empty()) {
+            dep.startup = NativeStartup::stateless;
+            install_group(services::scoped_json_nids, 0x540);
         }
         if (dep.dependency == "libSceNpCppWebApi.prx" && dep.library == "libSceNpCppWebApi")
             install_group(services::scoped_np_nids, 0x4c0);
@@ -214,6 +277,14 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
 inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, std::string_view nid,
                            const cpu::Registers& regs) {
     using namespace services;
+    // Keep repeated sample generation on the same qualified primary adapter.
+    if (nid == sinf_nid) {
+        constexpr auto sine = std::ranges::find(adapters, sinf_nid, &Adapter::nid);
+        static_assert(sine != adapters.end() && sine->module == "libc");
+        if (pc != sine->trap) return false;
+        engine.set_scalar_result(thread, guest_sinf(engine.scalar_args(thread)[0]));
+        return true;
+    }
     auto adapter = std::ranges::find(adapters, pc, &Adapter::trap);
     if (adapter == adapters.end() || adapter->module != "libc" || adapter->nid != nid) return false;
     if (nid == ldexp_nid) {
@@ -232,7 +303,7 @@ inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, st
         return true;
     }
     auto op = std::ranges::find(float_math_imports, nid, &FloatMathImport::nid);
-    if (op == float_math_imports.end() && nid != sinf_nid && nid != cosf_nid &&
+    if (op == float_math_imports.end() && nid != cosf_nid &&
         nid != fmodf_nid && nid != remainderf_nid) return false;
     const auto [x, y] = engine.scalar_args(thread);
     if (nid == sincosf_nid) {
@@ -240,8 +311,7 @@ inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, st
         return true;
     }
     float result;
-    if (nid == sinf_nid) result = guest_sinf(x);
-    else if (nid == cosf_nid) result = guest_cosf(x);
+    if (nid == cosf_nid) result = guest_cosf(x);
     else if (nid == fmodf_nid) result = guest_fmodf(x, y);
     else if (nid == remainderf_nid) result = guest_remainderf(x, y);
     else if (nid == frexpf_nid) result = guest_frexpf(engine.memory(), x, regs.rdi);

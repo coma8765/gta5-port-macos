@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scoped_providers.hpp"
+#include "services/protection.hpp"
 #include "loader/initializers.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/startup.hpp"
@@ -13,9 +14,29 @@ namespace ps5::runtime::live_profile {
 inline constexpr uint64_t scoped_fs = 0x60000000;
 inline constexpr uint64_t scoped_stack_size = 8u << 20;
 
+// AnyPS5 7251c7a8 libSceJson2/Export.cpp JsonMemAllocatorVtable.
+// The first three callback bytes are reserved for startup and worker exit.
+inline constexpr uint64_t json_pure_virtual = callbacks + 3;
+inline constexpr uint64_t json_allocator_vptr = callbacks + 0x20;
+
 namespace scoped_detail {
 inline void check(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
+}
+
+// Restrict the existing data-only protection service to one verified
+// application segment. The engine independently checks every rounded page.
+inline uint32_t protect_image(cpu::Engine& engine, const loader::Plan& plan, const cpu::Registers& r) {
+    constexpr uint64_t mask = 0x3fff;
+    const auto& image = plan.modules.front();
+    check(r.rdi >= image.bias && r.rsi && r.rsi <= UINT64_MAX - mask, "invalid_image_protection");
+    const auto address = r.rdi - image.bias;
+    const auto bytes = (r.rsi + mask) & ~mask;
+    check(std::ranges::any_of(image.module.segments, [&](const auto& s) {
+        return (s.flags == 6 || (s.flags == 4 && r.rdx == 0x11)) &&
+               address >= s.vaddr && bytes <= s.memsz && address - s.vaddr <= s.memsz - bytes;
+    }), "invalid_image_protection");
+    return services::protect_data(engine, r.rdi, r.rsi, r.rdx);
 }
 
 // A checked CRT subset. Both LEA and a GOT load can supply the second
@@ -205,6 +226,13 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     }
     scoped_detail::entry_contract(plan, elf);
     const auto returns = scoped_detail::callable(plan, objects);
+    const bool needs_defaults = returns.contains(user_trap + 68) || returns.contains(user_trap + 70);
+    if (needs_defaults) {
+        // Defaults::map uses a descriptor, gap and five data/guard pairs.
+        constexpr uint64_t extent = 12 * 0x4000;
+        for (auto base : {services::Defaults::public_base, services::Defaults::internal_base})
+            reserve(base, base + extent);
+    }
     for (const auto& s : m.segments) {
         if (!s.flags || !s.memsz) continue;
         const auto start = image.bias + s.vaddr, end = start + s.memsz;
@@ -216,6 +244,7 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
 
     objects.map(engine);
     if (needs_locale) map_locale_tables(engine);
+    if (needs_defaults) services::Defaults::map(engine);
     engine.map(scoped_errno_address, page, 6);
     engine.write(scoped_errno_address, std::array<uint8_t, 4>{});
     std::array<uint8_t, 8> canary;
@@ -234,6 +263,10 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     }
     engine.map(callbacks, page, 5);
     engine.write(callbacks, std::array<uint8_t, 2>{0xcc, 0xcc});
+    engine.write(json_pure_virtual, std::array<uint8_t, 1>{0xcc});
+    std::array<uint64_t, 8> table{};
+    std::fill(table.begin() + 2, table.end(), json_pure_virtual);
+    engine.write(json_allocator_vptr - 16, std::bit_cast<std::array<uint8_t, sizeof(table)>>(table));
     engine.map(scoped_fs - tls_pages, tls_pages + page, 6);
     if (m.tls && m.tls->filesz) {
         std::vector<uint8_t> data(m.tls->filesz);

@@ -8,6 +8,7 @@
 #include "runtime/module_read.hpp"
 #include "runtime/session.hpp"
 #include "services/init_env.hpp"
+#include "services/game_intent.hpp"
 #include "services/save_stat.hpp"
 #include "services/scoped_stat.hpp"
 #include "services/scalar_math.hpp"
@@ -21,7 +22,7 @@ namespace {
 struct Progress {
     uint64_t workers_started{}, worker_create_errors{}, workers_exited{}, worker_calls{};
     uint64_t fallback_calls{}, calls{}, pc{}, trap{}, caller{}, fault{};
-    uint64_t map_prot{}, map_bytes{}, map_result{};
+    uint64_t map_prot{}, map_bytes{}, map_result{}, mapped_bytes{}, rejected_at_bytes{};
     uint64_t fill_bytes{}, batches{}, batch_result{};
     const char* capture_path{};
     const char* submission = "not_reached";
@@ -43,6 +44,7 @@ struct Progress {
                   << ",\"worker_calls\":" << worker_calls
                   << ",\"batches\":" << batches << ",\"batch_result\":" << batch_result
                   << ",\"map_prot\":" << map_prot << ",\"map_bytes\":" << map_bytes << ",\"map_result\":" << map_result
+                  << ",\"mapped_bytes\":" << mapped_bytes << ",\"rejected_at_bytes\":" << rejected_at_bytes
                   << ",\"fill_bytes\":" << fill_bytes
                   << ",\"window_end\":" << window_end << ",\"busiest_return_pc\":" << busiest_return
                   << ",\"busiest_count\":" << busiest_count
@@ -77,7 +79,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         const auto result = mappings.map(engine, args,
             [&](auto start, auto size) { return vm.contains(start, size); },
             [&](auto start, auto size) { return direct.contains(start, size); });
+        progress.mapped_bytes = mappings.mapped_bytes();
         if (result && !progress.map_result) {
+            progress.rejected_at_bytes = progress.mapped_bytes;
             progress.map_prot = uint32_t(args.rdx);
             progress.map_bytes = args.rsi;
             progress.map_result = result;
@@ -85,10 +89,18 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         return result;
     };
     ScopedVideo video;
+    services::ScopedPad pad;
     services::ScopedUser users;
     services::ScopedWeb web;
     services::ScopedOffline offline;
     services::ScopedNp np;
+    services::GameIntent intent;
+    services::ScopedJson json;
+    services::ScopedNpManager manager;
+    ScopedUpdateModule updates;
+    services::ScopedModules modules;
+    services::ScopedOptional optional;
+    services::ScopedTrophy trophy;
     ScopedUds uds;
     services::Agc agc;
     services::SystemStatus system;
@@ -112,6 +124,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     heap.enable_secondary_arena();
     services::NativeLibc libc;
     std::vector<Trap> allowed{{callbacks, callbacks + 1}, {callbacks + 1, callbacks + 2}};
+    allowed.push_back({json_pure_virtual, json_pure_virtual + 1});
     ScopedCallbacks initial;
     uint64_t init_trap{};
     for (const auto& [pc, binding] : startup.targets) {
@@ -129,8 +142,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     allowed.push_back({ScopedWorkers::return_trap, ScopedWorkers::return_trap + 1});
     const auto main_thread = engine.create(startup.entry);
     const std::array threads{main_thread};
-    Session session(engine, threads, 100000, 10000000,
-                    std::chrono::steady_clock::now() + std::chrono::seconds(180));
+    // Startup can generate sample buffers with tens of millions of scalar
+    // imports while workers run. Keep the independent wall-clock deadline.
+    Session session(engine, threads, 100000, 100'000'000,
+                    std::chrono::steady_clock::now() + std::chrono::seconds(240));
     // Session::dispatch can execute many budget slices between services.
     std::jthread cancel([&](std::stop_token stop) {
         while (!stop.stop_requested() && !interrupted)
@@ -165,6 +180,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             continue;
         }
         check(pc != callbacks && pc != callbacks + 1, "scoped_exit");
+        check(pc != json_pure_virtual, "json_allocator_pure_virtual");
         check(!objects.traps().contains(pc), "unsupported_virtual_call");
         if (bridge.finish(pc, regs, engine.memory())) {
             if (init_trap && pc == init_trap + 14)
@@ -233,7 +249,45 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("scoped_submission_pending_execution");
         }
         try {
-            if (b.required.module == "libSceNpCppWebApi.prx" && std::ranges::count(services::scoped_np_nids, nid))
+            if (b.required.module == "libc.prx" && nid == services::sinf_nid &&
+                primary_scalar(engine, thread, pc, nid, regs))
+                value = regs.rax;
+            else if (pc == intent_trap && b.required.module == "libSceNpGameIntent.prx" &&
+                     nid == services::game_intent_nid)
+                value = intent.initialize(engine.memory(), regs.rdi);
+            else if (b.required.module == "libSceGameUpdate.prx")
+                value = updates.dispatch(nid, engine.memory(), regs);
+            else if (b.required.module == "libSceNpManager.prx")
+                value = manager.dispatch(nid, engine.memory(), regs);
+            else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::query_nid) {
+                const bool loaded = regs.rdi == ScopedUpdateModule::id ? updates.count != 0 : modules.loaded(regs.rdi);
+                value = loaded ? 0 : 0x805a1001;
+            } else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::unload_nid) {
+                if (regs.rdi == ScopedUpdateModule::id) value = updates.unload(regs.rdi);
+                else {
+                    value = modules.unload(regs.rdi);
+                    if (!value && !modules.loaded(regs.rdi)) {
+                        optional.reset(regs.rdi);
+                        if (regs.rdi == 0x110) trophy = {};
+                    }
+                }
+            } else if (b.required.module == "libSceNpTrophy2.prx") {
+                check(modules.loaded(0x110), "trophy_module_not_loaded");
+                value = trophy.dispatch(nid, engine.memory(), regs);
+            } else if (b.required.module == "libSceVoiceQoS.prx") {
+                check(modules.loaded(0x1b), "voice_module_not_loaded");
+                value = optional.dispatch(nid, engine.memory(), regs);
+            } else if (b.required.module == "libSceGameLiveStreaming.prx" ||
+                       b.required.module == "libSceNpSessionSignaling.prx" ||
+                       b.required.module == "libSceErrorDialog.prx") {
+                const auto id = b.required.module == "libSceGameLiveStreaming.prx" ? 0x81 :
+                                b.required.module == "libSceNpSessionSignaling.prx" ? 0x112 : 0xac;
+                check(modules.loaded(id), "optional_module_not_loaded");
+                value = optional.dispatch(nid, engine.memory(), regs);
+            } else if (b.required.module == "libSceJson2.prx") {
+                check(np.json_loaded(), "json_module_not_loaded");
+                value = json.dispatch(nid, engine.memory(), regs, json_allocator_vptr);
+            } else if (b.required.module == "libSceNpCppWebApi.prx" && std::ranges::count(services::scoped_np_nids, nid))
                 value = np.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libSceShare.prx" && std::ranges::count(services::scoped_share_nids, nid))
                 value = offline.share(nid);
@@ -243,11 +297,20 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = uds.dispatch(nid, engine.memory(), regs);
             else if (b.required.module && scoped_web_call(pc, *b.required.module, nid))
                 value = web.dispatch(nid, engine.memory(), regs, context.error_slot);
+            else if (b.required.module == "libScePad.prx")
+                value = pad.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libSceUserService.prx" && std::ranges::count(services::scoped_user_nids, nid))
                 value = users.dispatch(nid, engine.memory(), regs);
+            else if (pc == user_trap + 64 && b.required.module == "libkernel.prx" && nid == services::mprotect_nid)
+                value = scoped_detail::protect_image(engine, plan, regs);
             else if (pc == user_trap + 66 && b.required.module == "libSceAgc.prx" && nid == services::agc_init_nid)
                 value = agc.initialize(engine.memory(), regs.rdi, regs.rsi);
-            else if (pc == user_trap + 72 && b.required.module == "libSceAgc.prx" && nid == services::agc_trinity_nid)
+            else if (b.required.module == "libSceAgc.prx" &&
+                     ((pc == user_trap + 68 && nid == services::agc_defaults_nid) ||
+                      (pc == user_trap + 70 && nid == services::agc_internal_nid))) {
+                check(agc.initialized(), "invalid_agc_setup");
+                value = services::Defaults::get(engine, regs.rdi, pc == user_trap + 70);
+            } else if (pc == user_trap + 72 && b.required.module == "libSceAgc.prx" && nid == services::agc_trinity_nid)
                 value = agc.trinity(engine.memory(), regs.rdi);
             else if (b.required.module == "libSceVideoOut.prx" && video.handles(pc, nid))
                 value = video.dispatch(engine, mappings, nid, regs);
@@ -335,6 +398,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = counter.frequency();
             else if (b.required.module == "libkernel.prx" && nid == services::counter_nid)
                 value = counter.read();
+            else if (b.required.module == "libc.prx" && nid == services::scoped_vsnprintf_nid)
+                value = services::scoped_vsnprintf(engine.memory(), regs);
             else if (b.required.module == "libc.prx" && nid == services::scoped_printf_nid)
                 value = services::scoped_printf(engine.memory(), regs);
             else if (b.required.module == "libc.prx" && nid == "1D0H2KNjshE") {
@@ -353,12 +418,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = dialogs.dispatch(nid, engine.memory(), regs.rdi);
             else if (b.required.module == "libSceSysmodule.prx" && nid == services::sysmodule_load_nid) {
                 switch (regs.rdi) {
+                case ScopedUpdateModule::id: value = updates.load(); break;
                 case services::uds_module_id: value = uds.load(regs.rdi); break;
                 case services::share_module_id: value = offline.load_share(); break;
                 case services::ScopedPlayGo::module_id: value = playgo.load(regs.rdi); break;
                 case services::ScopedAppContent::module_id: value = app.load(regs.rdi); break;
                 case services::ScopedDialogs::module_id: value = dialogs.load(); break;
-                default: value = np.load(regs.rdi); break;
+                default:
+                    value = modules.supports(regs.rdi) ? modules.load(regs.rdi) : np.load(regs.rdi);
+                    break;
                 }
             } else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
                 value = dispatch_scoped(engine, libc, b, pc, regs, &files, &app, &playgo, &dialogs);
