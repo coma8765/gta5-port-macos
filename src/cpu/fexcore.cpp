@@ -1084,8 +1084,21 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
                 // Only one preflighted, naturally aligned scalar input.
                 const auto* host = reinterpret_cast<const uint8_t*>(values[0]);
                 const auto loaded = FexAddress::capture(host, b.accesses[0].op.width == 8);
-                if (!checked_scalar(b.fp, s.xmm.sse.data, mxcsr, loaded, b.count == 2))
+                if (!checked_scalar(b.fp, s.xmm.sse.data, mxcsr, loaded, b.count == 2)) {
+                    if (b.count == 2) {
+                        // The preceding VMOV already read its source. Commit its
+                        // payload once, then hand off at the scalar instruction.
+                        auto& lane = s.xmm.sse.data[b.fp.rhs];
+                        lane[0] = loaded;
+                        lane[1] = 0;
+                        dirty.vwrite |= 1u << b.fp.rhs;
+                        ++x.loads;
+                        ++x.fp_insns;
+                        --r.remaining;
+                        r.pc += b.accesses[0].op.length;
+                    }
                     return decline(Decline::fp_input);
+                }
                 ++x.loads;
             } else if (!b.fp.execute(s.xmm.sse.data, mxcsr)) return decline(Decline::fp_input);
             std::memset(s.avx_high[b.fp.dest], 0, 16);
