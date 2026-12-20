@@ -771,6 +771,20 @@ void integer_lanes() {
 }
 
 void avx2_integer_moves() {
+    auto cmp = program({
+        0xc4, 0xe2, 0x7d, 0x19, 0x02, // vbroadcastsd (%rdx), %ymm0
+        0xc4, 0xe2, 0x7d, 0x35, 0x0f, // vpmovzxdq (%rdi), %ymm1
+        0xc5, 0xf5, 0x66, 0xd0, // vpcmpgtd %ymm0, %ymm1, %ymm2
+        0xc5, 0xed, 0xeb, 0xd1, // vpor %ymm1, %ymm2, %ymm2
+        0xc5, 0xfe, 0x7f, 0x17, 0xcc,
+    });
+    cmp->write(data, std::bit_cast<Ymm>(Words{0,1,2,0x80000000}));
+    cmp->write(data + page - 8, std::bit_cast<std::array<uint8_t, 8>>(uint64_t{0xffffffff00000001}));
+    auto ct = cmp->create({.rip = code, .rdi = data, .rdx = data + page - 8});
+    check(run(*cmp, ct, 6).reason == Reason::service &&
+          read(*cmp, data) == std::bit_cast<Ymm>(Words{0,UINT32_MAX,1,UINT32_MAX,UINT32_MAX,UINT32_MAX,0x80000000,UINT32_MAX}),
+          "VBROADCASTSD m64, VPMOVZXDQ, signed VPCMPGTD and VPOR");
+
     auto pairs = program({
         0xc5, 0xfe, 0x6f, 0x07, // vmovdqu (%rdi), %ymm0
         0xc4, 0xe2, 0x7d, 0x59, 0xc0, // vpbroadcastq %xmm0, %ymm0
