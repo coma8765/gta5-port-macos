@@ -27,6 +27,21 @@ inline constexpr uint64_t locale_base = guard + page;
 inline constexpr uint64_t scoped_errno_address = locale_base + page;
 inline constexpr std::string_view scoped_errno_nid = "9BcDykPmo1I";
 inline constexpr size_t locale_stride = 257 * 2;
+inline constexpr std::string_view scoped_setlocale_nid = "PtsB1Q9wsFA";
+inline constexpr uint64_t c_locale = locale_base + locale_stride * locale_nids.size();
+
+// AnyPS5 7251c7a8 libc/src/StdioExtras.cpp:95. Guest C locale only.
+// A query, an empty string or exactly "C" returns the same read-only name.
+inline uint64_t scoped_setlocale(cpu::GuestMemory& memory, uint64_t name) {
+    if (!name) return c_locale;
+    std::array<uint8_t, 1> ch{};
+    if (memory.read(name, ch) != cpu::CopyResult::ok) return 0;
+    if (!ch[0]) return c_locale;
+    if (ch[0] != 'C' || name == UINT64_MAX || memory.read(name + 1, ch) != cpu::CopyResult::ok)
+        return 0;
+    return ch[0] ? 0 : c_locale;
+}
+
 inline void map_locale_tables(cpu::Engine& engine) {
     std::array<uint16_t, 3 * 257> tables{};
     tables[257] = tables[514] = UINT16_MAX;
@@ -41,8 +56,9 @@ inline void map_locale_tables(cpu::Engine& engine) {
         tables[258 + c] = uint16_t(upper ? c + 32 : c);
         tables[515 + c] = uint16_t(lower ? c - 32 : c);
     }
-    static_assert(sizeof(tables) <= page);
+    static_assert(locale_base + sizeof(tables) == c_locale && sizeof(tables) + 2 <= page);
     engine.map(locale_base, page, 4);
+    engine.write(c_locale, std::array<uint8_t, 2>{'C', 0});
     engine.write(locale_base, std::bit_cast<std::array<uint8_t, sizeof(tables)>>(tables));
 }
 
@@ -81,7 +97,7 @@ struct FallbackOffer {
 inline constexpr auto fallback_offers = [] {
     using namespace services;
     std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + locale_nids.size() + scoped_fd_meta_nids.size() + scoped_position_nids.size() +
-        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + scoped_apr_submit_nids.size() + scoped_system_nids.size() + scoped_equeue_nids.size() + scoped_split_nids.size() + 7> out{};
+        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + scoped_apr_submit_nids.size() + scoped_system_nids.size() + scoped_equeue_nids.size() + scoped_split_nids.size() + 8> out{};
     size_t i = 0;
     for (auto nid : fallback_libc_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : fallback_kernel_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
@@ -107,6 +123,7 @@ inline constexpr auto fallback_offers = [] {
     for (auto nid : scoped_equeue_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
     for (auto nid : {wcstod_nid, wcstof_nid}) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : scoped_split_nids) out[i++] = {"libc.prx", "libc", nid};
+    out[i++] = {"libc.prx", "libc", scoped_setlocale_nid};
     return out;
 }();
 inline constexpr uint64_t fallback_end = fallback_base + 2 * fallback_offers.size();
@@ -178,6 +195,7 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
         return attrs->dispatch_kernel(f.nid, memory, regs);
     }
     if (f.library == "libSceRtc") return services::fallback_rtc(f.nid, memory, regs);
+    if (f.nid == scoped_setlocale_nid) return scoped_setlocale(memory, regs.rsi);
     if (const auto it = std::ranges::find(locale_nids, f.nid); it != locale_nids.end())
         return locale_base + size_t(it - locale_nids.begin()) * locale_stride + 2;
     if (std::ranges::count(services::scoped_console_nids, f.nid))

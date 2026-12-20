@@ -84,7 +84,7 @@ int main() try {
     offer_missing_calls(options);
     offer_missing_calls(options);
     check(dep.exports.size() == services::fallback_libc_nids.size() + services::fallback_math_nids.size() + services::fallback_stdio_nids.size() + locale_nids.size() + services::scoped_position_nids.size() +
-              services::scoped_console_nids.size() + services::scoped_numbers_nids.size() + services::scoped_split_nids.size() + 3 &&
+              services::scoped_console_nids.size() + services::scoped_numbers_nids.size() + services::scoped_split_nids.size() + 4 &&
           dep.exports[0].address == 0x1234 && dep.exports[1].address == 0x5678 &&
           dep.exports[1].kind == SymbolKind::data, "primary binding replaced");
     for (auto nid : services::fallback_math_nids)
@@ -189,6 +189,25 @@ int main() try {
                   engine->double_arg(math_thread) == -0.25 && load<double>(*engine, integral) == -5., "modf XMM0");
     }
     map_locale_tables(*engine);
+    {
+        auto b = seed;
+        const auto offer = std::ranges::find(libc_dep->exports, scoped_setlocale_nid, &NativeExport::nid);
+        check(offer != libc_dep->exports.end(), "setlocale export");
+        b.symbol = "PtsB1Q9wsFA#A#B";
+        b.required.identifier = b.selected->identity.identifier = b.symbol;
+        b.value = b.selected->address = offer->address;
+        auto select = [&](uint64_t name) {
+            return fallback_dispatch(kernel, engine->memory(), b.value, b, {.rdi = 6, .rsi = name});
+        };
+        constexpr auto last = slots + page - 1;
+        engine->write(last - 2, std::array<uint8_t, 3>{'C', 'x', 0});
+        check(select(0) == c_locale && select(c_locale) == c_locale && select(last) == c_locale &&
+              !select(last - 2) && !select(UINT64_MAX) && load<uint16_t>(*engine, c_locale) == 'C',
+              "bounded C locale");
+        engine->write(last, std::array<uint8_t, 1>{'C'});
+        check(!select(last) && engine->memory().write(c_locale, std::array<uint8_t, 1>{0}) !=
+              cpu::CopyResult::ok, "locale read boundary and immutable result");
+    }
     for (size_t i = 0; i < locale_nids.size(); ++i) {
         auto b = seed;
         b.symbol = std::string(locale_nids[i]) + "#A#B";
