@@ -1045,6 +1045,23 @@ void avx2_integer_registers() {
     std::fill(packed.begin() + 16, packed.end(), 0);
     trial({0xc5, 0xf9, 0x67, 0xc9}, signed_a, signed_b, packed, "VPACKUSWB XMM upper clearing");
 
+    const auto da = std::bit_cast<Ymm>(Words{0x80000000, 65535, 65536, 42, 9, 10, 11, 12});
+    const auto db = std::bit_cast<Ymm>(Words{1, UINT32_MAX, 32768, 65534, 0x7fffffff, 0, 13, 14});
+    const auto saturated = std::bit_cast<Ymm>(Shorts{0, -1, -1, 42, 1, 0, -32768, -2,
+                                                    9, 10, 11, 12, -1, 0, 13, 14});
+    trial({0xc4, 0xe2, 0x7d, 0x2b, 0xc9}, da, db, saturated, "VPACKUSDW YMM lane saturation");
+    trial({0xc4, 0xe2, 0x79, 0x2b, 0xc9}, da, db,
+          std::bit_cast<Ymm>(Shorts{0, -1, -1, 42, 1, 0, -32768, -2}), "VPACKUSDW XMM clearing");
+    trial({0xc5, 0xfd, 0xfd, 0xc9}, wa, wb, std::bit_cast<Ymm>(Shorts{1, 1, 16, -1, 0, 0, 0, 0, 3}),
+          "VPADDW YMM wrap without carry");
+    trial({0xc5, 0xf9, 0xfd, 0xc9}, wa, wb, std::bit_cast<Ymm>(Shorts{1, 1, 16, -1}),
+          "VPADDW XMM clearing");
+    trial({0xc5, 0xf5, 0x71, 0xd1, 15}, a, saturated,
+          std::bit_cast<Ymm>(Shorts{0, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1}), "VPSRLW YMM alias");
+    trial({0xc5, 0xf1, 0x71, 0xd0, 1}, wa, wb,
+          std::bit_cast<Ymm>(Shorts{32767, 0, 4, 16384}), "VPSRLW XMM vvvv destination");
+    trial({0xc5, 0xf5, 0x71, 0xd1, 16}, a, saturated, {}, "VPSRLW count at word width");
+
     trial({0xc4, 0xe3, 0x7d, 0x39, 0xc9, 1}, a, b,
           std::bit_cast<Ymm>(Words{5, 6, 7, 8}), "VEXTRACTI128 high half into aliased XMM");
     trial({0xc4, 0xe3, 0x7d, 0x39, 0xc1, 0}, a, b,
@@ -1060,6 +1077,50 @@ void avx2_integer_registers() {
           std::bit_cast<Ymm>(Shorts{21, 22, 23, 24, 25, 26, 27, 28, -32768, 32767, -1, 0, 4, 5, 6, 7}),
           Ymm{128, 128, 127, 127, 0, 1, 254, 3, 21, 22, 23, 24, 25, 26, 27, 28,
               9, 10, 11, 12, 13, 14, 15, 16, 128, 127, 255, 0, 4, 5, 6, 7}, "VPACKSSWB lane order");
+}
+
+void avx2_utf16_ascii_lowercase() {
+    // For each widened code unit, unsigned (c - 'A') <= 25 selects a +32 adjustment.
+    auto cpu = program({
+        0xc5, 0xfa, 0x6f, 0x07,           // vmovdqu xmm0, [rdi]
+        0xc4, 0xe2, 0x7d, 0x33, 0xc0,     // vpmovzxwd ymm0, xmm0
+        0xc4, 0xe3, 0x7d, 0x39, 0xc1, 1,  // vextracti128 xmm1, ymm0, 1
+        0xc4, 0xe2, 0x79, 0x2b, 0xd1,     // vpackusdw xmm2, xmm0, xmm1
+        0xc5, 0xfe, 0x6f, 0x1e,           // vmovdqu ymm3, [rsi]
+        0xc5, 0xfe, 0x6f, 0x66, 32,       // vmovdqu ymm4, [rsi+32]
+        0xc5, 0xfd, 0xfe, 0xc3,           // vpaddd ymm0, ymm0, ymm3
+        0xc4, 0xe2, 0x7d, 0x3b, 0xcc,     // vpminud ymm1, ymm0, ymm4
+        0xc5, 0xfd, 0x76, 0xc1,           // vpcmpeqd ymm0, ymm0, ymm1
+        0xc4, 0xe3, 0x7d, 0x39, 0xc1, 1,  // vextracti128 xmm1, ymm0, 1
+        0xc5, 0xf9, 0x6b, 0xc1,           // vpackssdw xmm0, xmm0, xmm1
+        0xc5, 0xf9, 0x71, 0xd0, 15,       // vpsrlw xmm0, xmm0, 15
+        0xc5, 0xf9, 0x71, 0xf0, 5,        // vpsllw xmm0, xmm0, 5
+        0xc5, 0xe9, 0xfd, 0xc0,           // vpaddw xmm0, xmm2, xmm0
+        0xc5, 0xfa, 0x7f, 0x07,           // vmovdqu [rdi], xmm0
+        0xcc,
+    });
+    Words bias{}, limit{};
+    bias.fill(0u - 'A');
+    limit.fill(25);
+    cpu->write(data + 64, std::bit_cast<Ymm>(bias));
+    cpu->write(data + 96, std::bit_cast<Ymm>(limit));
+    using Text = std::array<char16_t, 32>;
+    const Text input{u'@', u'A', u'Z', u'[', u'a', u'z', 0, 0xffff,
+                     u'B', u'C', u'D', u'E', u'F', u'G', u'H', u'I',
+                     u'J', u'K', u'L', u'M', u'N', u'O', u'P', u'Q',
+                     u'R', u'S', u'T', u'U', u'V', u'W', u'X', u'Y'};
+    using Bytes = std::array<uint8_t, sizeof(Text)>;
+    cpu->write(data, std::bit_cast<Bytes>(input));
+    for (unsigned i = 0; i < 64; i += 16) {
+        const auto id = cpu->create({.rip = code, .rdi = data + i, .rsi = data + 64});
+        check(run(*cpu, id).reason == Reason::service, "UTF-16 lowercase step");
+    }
+    auto expected = input;
+    for (auto& c : expected)
+        if (c >= u'A' && c <= u'Z') c += 32;
+    Bytes output{};
+    cpu->read(data, output);
+    check(std::bit_cast<Text>(output) == expected, "UTF-16 ASCII lowercase");
 }
 
 void avx2_indexed_memory() {
@@ -1828,6 +1889,7 @@ int main(int argc, char** argv) try {
     integer_lanes();
     avx2_integer_moves();
     avx2_integer_registers();
+    avx2_utf16_ascii_lowercase();
     avx2_indexed_memory();
     packed_xor();
     broadcast_indirect();

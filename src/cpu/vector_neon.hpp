@@ -13,7 +13,7 @@ enum class VectorKind { load, store, to_gpr, xor_bits, equal, add, maximum, shif
                       blend_immediate, broadcast_lane, broadcast_qword, duplicate_high, extract_lane128,
                       insert_half, insert_word, mask_to_gpr, mix, pack_unsigned_bytes,
                       shuffle_pairs, unpack_low_qword, widen_dwords, bit_or, greater_signed, widen_words, shuffle_bytes,
-                      max_words, equal_words, extract_byte };
+                      max_words, equal_words, extract_byte, pack_unsigned_words, add_words };
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
 inline bool packed_binary(VectorKind kind) {
