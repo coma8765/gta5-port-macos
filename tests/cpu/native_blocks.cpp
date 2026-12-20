@@ -44,6 +44,9 @@ struct Machine {
 };
 
 const Bytes arithmetic{0x01,0xd0,0x31,0xc2,0x83,0xe9,1,0x75,0xf7,0x9c,0x5f,0xcc};
+// ADD RAX,-3 / DEC RCX and ADD R8,RAX / XOR EAX,R8D / SUB RCX,1.
+const Bytes decrement{0x48,0x83,0xc0,0xfd,0x48,0xff,0xc9,0x75,0xf7,0x9c,0x5f,0xcc};
+const Bytes mixed{0x4c,0x03,0xc0,0x44,0x31,0xc0,0x48,0x83,0xe9,1,0x75,0xf4,0x9c,0x5f,0xcc};
 const Bytes copy{0xf3,0xa4,0xcc}, fill{0xf3,0xaa,0xcc};
 
 void decision_cache() {
@@ -99,6 +102,8 @@ void controls(bool guard) {
     };
     for (unsigned budget : {1,29,98,1023,1024,1025,4097,30000}) {
         compare(arithmetic,4096,data+4096,budget);
+        compare(decrement,4096,data+4096,budget);
+        compare(mixed,4096,data+4096,budget);
         compare(copy,4096,data+4096,budget);
         compare(fill,4096,data+4096,budget);
     }
@@ -129,14 +134,25 @@ void controls(bool guard) {
     }
     // Replace the continuation at a budget stop with PUSHFQ, POP RDI,
     // INT3 to compare the arithmetic flags left by the skipped iterations.
-    for (unsigned budget : {99,100,103,999,1023,2039,4003}) {
-        auto a=ref.prepare(arithmetic,3000,data+4096), b=fast.prepare(arithmetic,3000,data+4096);
-        auto x=ref.step(a,budget), y=fast.step(b,budget);
-        if (x!=y || x.reason!=Reason::budget) throw std::runtime_error("flag stop mismatch");
-        const Bytes capture{0x9c,0x5f,0xcc};
-        ref.cpu->write(x.regs[0],capture);
-        fast.cpu->write(x.regs[0],capture);
-        if (ref.step(a,10)!=fast.step(b,10)) throw std::runtime_error("flag mismatch");
+    for (const auto& program : {arithmetic,decrement,mixed}) {
+        for (unsigned budget : {99,100,103,999,1023,2039,4003}) {
+            auto a=ref.prepare(program,3000,data+4096), b=fast.prepare(program,3000,data+4096);
+            auto x=ref.step(a,budget), y=fast.step(b,budget);
+            if (x!=y || x.reason!=Reason::budget) throw std::runtime_error("flag stop mismatch");
+            const Bytes capture{0x9c,0x5f,0xcc};
+            ref.cpu->write(x.regs[0],capture);
+            fast.cpu->write(x.regs[0],capture);
+            if (ref.step(a,10)!=fast.step(b,10)) throw std::runtime_error("flag mismatch");
+        }
+    }
+    // Cross the low-word wrap without running the full 64-bit trip count.
+    {
+        const auto prior=native_block_stats(*fast.cpu).iterations;
+        auto a=ref.prepare(decrement,0x100000040ULL,data);
+        auto b=fast.prepare(decrement,0x100000040ULL,data);
+        auto x=ref.step(a,300), y=fast.step(b,300);
+        if (x!=y || x.reason!=Reason::budget || native_block_stats(*fast.cpu).iterations==prior)
+            throw std::runtime_error("wide counter mismatch");
     }
     // Require the intended path per case, even when both engines agree.
     enum class Path { scalar, loop, rep };
@@ -154,6 +170,20 @@ void controls(bool guard) {
     // EAX and EBX counters. Copy the final EBX into visible EDI.
     check(Path::loop,{0x89,0xc8,0x01,0xc2,0x83,0xe8,1,0x75,0xf9,0xcc},321,data);
     check(Path::loop,{0x89,0xcb,0x31,0xd8,0x83,0xeb,1,0x75,0xf9,0x89,0xdf,0xcc},321,data);
+    check(Path::loop,decrement,4096,data);
+    check(Path::loop,mixed,4096,data);
+    // R9D counter read in the body, DEC after MOV preserving STC.
+    check(Path::loop,{0x41,0x89,0xc9,0xf9,0x41,0x8b,0xc1,0x41,0xff,0xc9,
+                      0x75,0xf8,0x9c,0x5f,0xcc},321,data);
+    // A self-add is not invariant. Reverse SUB reads the changing counter.
+    check(Path::loop,{0x01,0xc0,0x83,0xe9,1,0x75,0xf9,0xcc},321,data);
+    check(Path::loop,{0x48,0x2b,0xc1,0x83,0xe9,1,0x75,0xf8,0xcc},321,data);
+    for (uint8_t modrm : {0xc0,0xc8,0xe0,0xe8,0xf0})
+        check(Path::loop,{0x83,modrm,0x81,0xff,0xc9,0x75,0xf9,0x9c,0x5f,0xcc},321,data);
+    // ADC, a memory source, and a counter write via the reverse direction.
+    check(Path::scalar,{0x83,0xd0,1,0xff,0xc9,0x75,0xf9,0xcc},321,data);
+    check(Path::scalar,{0x48,0x03,0x06,0xff,0xc9,0x75,0xf9,0xcc},321,data);
+    check(Path::scalar,{0x48,0x8b,0xc9,0xff,0xc9,0x75,0xf9,0xcc},321,data);
     // Same legal body with a near JNZ, then a counter write and unsupported opcodes.
     check(Path::scalar,{0x01,0xd0,0x83,0xe9,1,0x0f,0x85,0xf5,0xff,0xff,0xff,0xcc},321,data);
     check(Path::scalar,{0x89,0xc9,0x83,0xe9,1,0x75,0xf9,0xcc},321,data);
@@ -196,6 +226,8 @@ int main(int argc,char** argv) try {
     if (argc==2 && std::string_view(argv[1])=="--benchmark")
         for (bool fast : {false,true}) {
             bench("registers",arithmetic,4096,fast);
+            bench("add-dec",decrement,4096,fast);
+            bench("mixed",mixed,4096,fast);
             bench("movsb",copy,4096,fast);
             bench("stosb",fill,4096,fast);
         }

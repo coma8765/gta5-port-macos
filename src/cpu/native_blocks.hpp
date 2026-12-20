@@ -5,10 +5,11 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <type_traits>
 
 namespace ps5::cpu::native_blocks {
 // Enter at a taken short JNZ. Only a complete straight-line block ending in
-// SUB r32,1 qualifies. No memory, flags input, exceptions or interior edges.
+// SUB r,1 or DEC qualifies. No memory, exceptions or interior edges.
 // Keep the current JNZ for Unicorn so its ordinary branch/exit rules apply.
 struct Block {
     struct Op { uint8_t code, dst, src; };
@@ -16,31 +17,65 @@ struct Block {
     std::array<uint8_t, 32> text{};
     uint64_t pc{};
     unsigned length{}, visits{}, count{}, counter{}, used{};
+    // Keep the register mask in the low 16 bits of used.
+    static constexpr unsigned wide_counter = 1u << 16, dec = 1u << 17;
+    static constexpr unsigned extended_body = 1u << 18;
+    static constexpr uint8_t wide = 0x04, immediate = 0x40;
     bool decode() {
-        if (length < 5 || text[length-3] != 0x83 || text[length-1] != 1 ||
-            (text[length-2] & 0xfc) != 0xe8) return false;
-        counter = text[length-2] & 3;
-        used = 1u << counter;
-        for (unsigned i = 0; i < length-3;) {
-            if (count == ops.size() || i+2 > length-3) return false;
-            const auto code = text[i++], modrm = text[i++];
-            if ((modrm & 0xe4) != 0xc0) return false; // register-only EAX..EBX
-            uint8_t dst = modrm & 3, src = (modrm >> 3) & 3;
-            if (dst == counter) return false;
-            switch (code) {
-            case 0x01: case 0x29: case 0x31: case 0x89: case 0x21: case 0x09: break;
-            default: return false;
+        count = used = 0;
+        if (length > text.size()) return false;
+        unsigned written = 0;
+        for (unsigned i = 0; i < length;) {
+            uint8_t rex = 0;
+            if ((text[i] & 0xf0) == 0x40) rex = text[i++];
+            if (i+2 > length) return false;
+            auto code = text[i++];
+            const auto modrm = text[i++];
+            if (modrm < 0xc0) return false;
+            uint8_t dst = (modrm & 7) | ((rex & 1) << 3);
+            uint8_t src = (modrm >> 3) & 7;
+            if ((code == 0xff && src == 1 && i == length) ||
+                (code == 0x83 && src == 5 && i+1 == length && text[i] == 1)) {
+                if (!count || (written & (1u << dst))) return false;
+                counter = dst;
+                used |= 1u << dst;
+                if (rex & 8) used |= wide_counter;
+                if (code == 0xff) used |= dec;
+                return true;
             }
+            if (count == ops.size()) return false;
+            if (code == 0x83) {
+                if (i == length || src == 2 || src == 3 || src == 7) return false;
+                // Group 1 extensions match the corresponding ALU opcode bits.
+                code = immediate | (src << 3) | 1;
+                src = text[i++];
+            } else {
+                src |= (rex & 4) << 1;
+                if (code & 2) std::swap(dst,src);
+                code &= ~2;
+                switch (code) {
+                case 0x01: case 0x29: case 0x31: case 0x89: case 0x21: case 0x09: break;
+                default: return false;
+                }
+                used |= 1u << src;
+            }
+            if (rex & 8) code |= wide;
+            if (code & (wide | immediate)) used |= extended_body;
             ops[count++] = {code,dst,src};
-            used |= (1u << dst) | (1u << src);
+            written |= 1u << dst;
+            used |= 1u << dst;
         }
-        return true;
+        return false;
     }
 };
 
 class Cache {
     std::array<Block, 128> slots{};
-    static constexpr int ids[]{UC_X86_REG_RAX,UC_X86_REG_RCX,UC_X86_REG_RDX,UC_X86_REG_RBX};
+    static constexpr int ids[]{
+        UC_X86_REG_RAX,UC_X86_REG_RCX,UC_X86_REG_RDX,UC_X86_REG_RBX,
+        UC_X86_REG_RSP,UC_X86_REG_RBP,UC_X86_REG_RSI,UC_X86_REG_RDI,
+        UC_X86_REG_R8,UC_X86_REG_R9,UC_X86_REG_R10,UC_X86_REG_R11,
+        UC_X86_REG_R12,UC_X86_REG_R13,UC_X86_REG_R14,UC_X86_REG_R15};
     static bool read(uc_engine* uc, int reg, uint64_t& value) {
         return uc_reg_read(uc, reg, &value) == UC_ERR_OK;
     }
@@ -74,34 +109,70 @@ public:
         uint32_t flags{};
         if (n < 4 || uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags) != UC_ERR_OK ||
             (flags & 0x40140)) return true;
-        uint64_t r[4]{};
-        for (unsigned i=0; i<4; ++i)
-            if ((b.used & (1u<<i)) && !read(uc,ids[i],r[i])) return true;
-        const auto start = uint32_t(r[b.counter]);
-        if (start <= 4 || start > INT32_MAX) return true;
+        uint64_t r[16]{};
+        const unsigned regs = b.used & 0xffff;
+        for (auto mask=regs; mask; mask &= mask-1) {
+            const auto i = std::countr_zero(mask);
+            if (!read(uc,ids[i],r[i])) return true;
+        }
+        const bool wide = b.used & Block::wide_counter;
+        const auto start = wide ? r[b.counter] : uint32_t(r[b.counter]);
+        if (start <= 4 || start > (wide ? INT64_MAX : INT32_MAX)) return true;
         n = std::min<uint64_t>(n, start-1);
-        for (unsigned j=0; j<n; ++j) {
-            for (unsigned i=0; i<b.count; ++i) {
-                const auto [code,d,s] = b.ops[i];
-                const uint32_t x=r[d], y=r[s];
-                switch (code) {
-                case 0x01: r[d]=x+y; break;
-                case 0x29: r[d]=x-y; break;
-                case 0x31: r[d]=x^y; break;
-                case 0x89: r[d]=y; break;
-                case 0x21: r[d]=x&y; break;
-                case 0x09: r[d]=x|y; break;
+        // DEC preserves CF from the last non-MOV operation, or from entry
+        // when the entire body consists of moves.
+        bool carry = flags & 1;
+        unsigned first = 0;
+        // Fold an invariant source modulo the destination width. Leave
+        // the final iteration to the interpreter for exact carry and width.
+        if (b.count == 1) {
+            const auto [code,d,s] = b.ops[0];
+            const bool imm = code & Block::immediate;
+            if (imm || (s != d && s != b.counter)) {
+                const auto y = imm ? uint64_t(int8_t(s)) : r[s];
+                first = n-1;
+                switch (code & ~(Block::wide | Block::immediate)) {
+                case 0x01: r[d] += y*first; break;
+                case 0x29: r[d] -= y*first; break;
+                case 0x31: if (first & 1) r[d] ^= y; break;
+                // MOV, AND and OR are idempotent with a fixed source.
                 }
             }
-            r[b.counter] = start-j-1;
         }
-        // SUB of one, strictly positive result, no signed overflow or borrow.
+        // Keep ordinary 32-bit register loops free of per-op width,
+        // immediate and carry handling when SUB overwrites all flags.
+        auto execute = [&]<bool extended>() {
+            using Word = std::conditional_t<extended,uint64_t,uint32_t>;
+            for (unsigned j=first; j<n; ++j) {
+                for (unsigned i=0; i<b.count; ++i) {
+                    const auto [code,d,s] = b.ops[i];
+                    const Word mask = extended && (code & Block::wide) ? UINT64_MAX : uint64_t(UINT32_MAX);
+                    const Word x = r[d] & mask;
+                    const Word y = (extended && (code & Block::immediate) ? uint64_t(int8_t(s)) : r[s]) & mask;
+                    switch (extended ? code & ~(Block::wide | Block::immediate) : code) {
+                    case 0x01: r[d]=(x+y)&mask; if constexpr (extended) carry=r[d]<x; break;
+                    case 0x29: r[d]=(x-y)&mask; if constexpr (extended) carry=x<y; break;
+                    case 0x31: r[d]=x^y; if constexpr (extended) carry=false; break;
+                    case 0x89: r[d]=y; break;
+                    case 0x21: r[d]=x&y; if constexpr (extended) carry=false; break;
+                    case 0x09: r[d]=x|y; if constexpr (extended) carry=false; break;
+                    }
+                }
+                r[b.counter] = start-j-1;
+            }
+        };
+        if (b.used & (Block::extended_body | Block::dec)) execute.template operator()<true>();
+        else execute.template operator()<false>();
+        // Strictly positive result, no signed overflow or borrow.
         const auto last = uint32_t(r[b.counter]);
         flags &= ~0x8d5u;
+        if ((b.used & Block::dec) && carry) flags |= 1;
         if ((last & 15) == 15) flags |= 0x10;
         if (!(std::popcount(last & 255u) & 1)) flags |= 4;
-        for (unsigned i=0; i<4; ++i)
-            if ((b.used & (1u<<i)) && uc_reg_write(uc, ids[i], &r[i]) != UC_ERR_OK) return false;
+        for (auto mask=regs; mask; mask &= mask-1) {
+            const auto i = std::countr_zero(mask);
+            if (uc_reg_write(uc,ids[i],&r[i]) != UC_ERR_OK) return false;
+        }
         if (uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags) != UC_ERR_OK) return false;
         iterations += n;
         left -= n*cost;
