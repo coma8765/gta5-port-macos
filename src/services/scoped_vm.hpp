@@ -1,0 +1,99 @@
+#pragma once
+
+#include "ps5/cpu.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <string_view>
+
+namespace ps5::services {
+inline constexpr std::string_view reserve_virtual_range_nid = "7oxv3PPCumo";
+inline constexpr std::string_view munmap_nid = "cQke9UuBQOk";
+
+// AnyPS5 7251c7a8 core/libs/prx/libkernel/DirectMemory/Export.cpp:164-178,
+// 486-503,535-543 and DirectMemory.cpp:359-365,2107-2184. This subset
+// records unbacked reservations only. The session must keep this high arena
+// disjoint from all engine mappings. No range here grants guest access.
+class ScopedVm {
+public:
+    static constexpr uint64_t page = 0x4000;
+    // AnyPS5 7251c7a8 core/libs/prx/libc/src/GuestArena.cpp:61-63.
+    // Use only [SystemReservedEnd, ApplicationAreaEnd) in guest coordinates.
+    static constexpr uint64_t base = 0x1000000000ull;
+    static constexpr uint64_t end = 0xfc00000000ull;
+    static constexpr uint64_t capacity = end - base;
+    static constexpr size_t max_ranges = 256;
+
+    uint32_t reserve(cpu::GuestMemory& memory, uint64_t slot, uint64_t length,
+                     uint32_t flags, uint64_t alignment) {
+        static_assert(std::endian::native == std::endian::little);
+        using Word = std::array<uint8_t, 8>;
+        Word bytes{};
+        if (!slot || slot > UINT64_MAX - 7 || (slot < end && slot + 7 >= base) ||
+            memory.read(slot, bytes) != cpu::CopyResult::ok) return fault;
+        constexpr uint32_t fixed = 0x10, no_overwrite = 0x80, no_coalesce = 0x400000;
+        if (!alignment) alignment = page;
+        if (!length || length % page || alignment < page || !std::has_single_bit(alignment) ||
+            (flags & ~(fixed | no_overwrite | no_coalesce))) return invalid;
+        if (length > capacity || alignment > capacity || count == max_ranges) return exhausted;
+
+        const auto hint = std::bit_cast<uint64_t>(bytes);
+        // Fixed requests may take free space only. Never replace, refine or
+        // merge an existing reservation, even if the caller allows overwrite.
+        const bool exact = hint && (flags & fixed);
+        if (exact && (hint % alignment || hint > UINT64_MAX - length)) return invalid;
+        if (exact && (hint < base || hint >= end || length > end - hint)) return exhausted;
+
+        // GuestArena.cpp:129-133,457-476. Prefer space at or above the
+        // hint, falling back to the start of our arena for non-fixed requests.
+        auto align = [&](uint64_t at) { return (at + alignment - 1) & ~(alignment - 1); };
+        auto find = [&](uint64_t start) -> uint64_t {
+            if (start >= end) return 0;
+            auto cursor = align(std::max(start, base));
+            for (size_t i = 0; i < count; ++i) {
+                const auto& range = ranges[i];
+                if (cursor <= range.start && length <= range.start - cursor) return cursor;
+                if (cursor < range.end) cursor = align(range.end);
+            }
+            return cursor < end && length <= end - cursor ? cursor : 0;
+        };
+        auto address = find(hint);
+        if (exact && address != hint) return exhausted;
+        if (!address && hint > base) address = find(base);
+        if (!address) return exhausted;
+        auto first = ranges.begin();
+        auto last = first + count;
+        auto insertion = std::ranges::lower_bound(first, last, address, {}, &Range::start);
+
+        // The memory API checks the entire slot. No fallible operation may
+        // remain after publishing the guest pointer.
+        if (memory.write(slot, std::bit_cast<Word>(address)) != cpu::CopyResult::ok)
+            return fault;
+        std::move_backward(insertion, last, last + 1);
+        *insertion = {address, address + length};
+        ++count;
+        return 0;
+    }
+
+    // Only an exact live reservation can be removed. No unmapping of guest
+    // pages, partial releases, or releases spanning adjacent reservations.
+    uint32_t munmap(uint64_t address, uint64_t length) {
+        for (size_t i = 0; i < count; ++i) {
+            if (ranges[i].start != address || ranges[i].end - address != length) continue;
+            std::move(ranges.begin() + i + 1, ranges.begin() + count, ranges.begin() + i);
+            --count;
+            return 0;
+        }
+        return invalid;
+    }
+
+private:
+    // libkernel/KernelErrors.hpp (EINVAL, EFAULT, ENOMEM).
+    static constexpr uint32_t invalid = 0x80020016, fault = 0x8002000e, exhausted = 0x8002000c;
+    struct Range { uint64_t start, end; };
+    std::array<Range, max_ranges> ranges{};
+    size_t count{};
+};
+}
