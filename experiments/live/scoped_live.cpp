@@ -245,7 +245,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = updates.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libSceNpManager.prx")
                 value = manager.dispatch(nid, engine.memory(), regs);
-            else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::unload_nid) {
+            else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::query_nid) {
+                const bool loaded = regs.rdi == ScopedUpdateModule::id ? updates.count != 0 : modules.loaded(regs.rdi);
+                value = loaded ? 0 : 0x805a1001;
+            } else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::unload_nid) {
                 if (regs.rdi == ScopedUpdateModule::id) value = updates.unload(regs.rdi);
                 else {
                     value = modules.unload(regs.rdi);
@@ -257,6 +260,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             } else if (b.required.module == "libSceNpTrophy2.prx") {
                 check(modules.loaded(0x110), "trophy_module_not_loaded");
                 value = trophy.dispatch(nid, engine.memory(), regs);
+            } else if (b.required.module == "libSceVoiceQoS.prx") {
+                check(modules.loaded(0x1b), "voice_module_not_loaded");
+                value = optional.dispatch(nid, engine.memory(), regs);
             } else if (b.required.module == "libSceGameLiveStreaming.prx" ||
                        b.required.module == "libSceNpSessionSignaling.prx" ||
                        b.required.module == "libSceErrorDialog.prx") {

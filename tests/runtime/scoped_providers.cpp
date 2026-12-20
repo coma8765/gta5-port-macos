@@ -278,6 +278,14 @@ void optional_lifecycle() {
     auto call = [&](std::string_view nid, uint64_t arg = 0) {
         return service.dispatch(nid, engine->memory(), {.rdi = arg});
     };
+    auto voice = [&](uint64_t size, uint64_t type) {
+        return service.dispatch("U8IfNl6-Css", engine->memory(), {.rdi = slots, .rsi = size, .rdx = type});
+    };
+    check(call("ATRGkmbolVM") == 0x804e0901 && call("U8IfNl6-Css") == 0x804e0902 &&
+          voice(0x40000, 0) == 0x804e0902 && voice(1, 0x20000000) == 0x804e0902 &&
+          !voice(0x40000, 0x20000000) && voice(0, 0) == 0x804e0905, "voice init");
+    service.reset(0x1b);
+    check(!voice(0x40000, 0x10000000) && !call("ATRGkmbolVM"), "voice teardown");
     constexpr std::array<std::string_view, 4> streaming{
         "kvYEw2lBndk", "9yK6Fk8mKOQ", "OIIm19xu+NM", "lK8dLBNp9OE"};
     constexpr std::array<std::string_view, 2> signaling{"ysmw6J-P8Ak", "CqJuNXo5yiM"};

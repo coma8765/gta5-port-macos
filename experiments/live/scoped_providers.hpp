@@ -107,6 +107,7 @@ public:
 // AnyPS5 7251c7a8 libSceSysmodule/ModuleTable.hpp and Export.cpp.
 struct ScopedUpdateModule {
     static constexpr uint64_t id = 0xcc;
+    static constexpr std::string_view query_nid = "fMP5NHUOaMk";
     static constexpr std::string_view unload_nid = "eR2bZFAAU0Q";
     uint32_t count{};
     services::ScopedGameUpdate update;
@@ -181,7 +182,7 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
         }
         if (dep.dependency == "libSceSysmodule.prx" && dep.library == "libSceSysmodule")
-            install_group(std::array{ScopedUpdateModule::unload_nid}, 0x580);
+            install_group(std::array{ScopedUpdateModule::unload_nid, ScopedUpdateModule::query_nid}, 0x580);
         if (dep.startup == NativeStartup::offline_lazy && dep.exports.empty() &&
             dep.module == dep.library && dep.dependency == dep.module + ".prx") {
             auto offline = [&](std::string_view library, const auto& nids, uint64_t offset) {
@@ -189,6 +190,7 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
                 dep.startup = NativeStartup::stateless;
                 install_group(nids, offset);
             };
+            offline("libSceVoiceQoS", services::scoped_voice_nids, 0x5f0);
             offline("libSceGameUpdate", services::scoped_game_update_nids, 0x560);
             offline("libSceNpManager", services::scoped_np_manager_nids, 0x590);
             offline("libSceGameLiveStreaming", services::scoped_stream_nids, 0x5b0);
