@@ -15,10 +15,15 @@
 #include "services/scoped_direct.hpp"
 #include "services/scoped_map.hpp"
 #include "services/scoped_posix.hpp"
+#include "services/scoped_user.hpp"
+#include "services/scoped_web.hpp"
+#include "services/scoped_offline.hpp"
+#include "services/scoped_np.hpp"
 #include "services/scoped_process.hpp"
 #include "services/native_libc.hpp"
 #include "services/native_objects.hpp"
 #include "services/native_web.hpp"
+#include "services/scalar_math.hpp"
 
 namespace ps5::runtime::live_profile {
 // An independent catalog for applications with scoped module/library IDs.
@@ -36,6 +41,8 @@ struct ScopedCall {
 inline constexpr std::array<std::string_view, 4> scoped_worker_nids{
     "Jmi+9w9u0E4", "OxhIB8LB-PQ", "h9CcP3J0oVM", "FJrT5LuUBAU"
 };
+
+inline constexpr std::string_view scoped_usleep_nid = "1jfXLRVzisc";
 
 inline constexpr auto scoped_calls = [] {
     using namespace services;
@@ -56,6 +63,47 @@ inline constexpr auto scoped_calls = [] {
     for (auto nid : scoped_ampr_nids) add("libSceAmpr.prx", nid, false);
     return calls;
 }();
+
+// Offline handle management only. No connections or request operations.
+inline constexpr std::array<std::string_view, services::scoped_web_nids.size()> web_modules{
+    "libSceNet.prx", "libSceNet.prx", "libSceSsl.prx", "libSceSsl.prx",
+    "libSceHttp.prx", "libSceHttp.prx", "libSceHttp.prx", "libSceHttp.prx",
+    "libSceHttp2.prx", "libSceHttp2.prx",
+    "libSceNpWebApi2.prx", "libSceNpWebApi2.prx",
+    "libSceNpWebApi2.prx", "libSceNpWebApi2.prx",
+    "libSceNpWebApi2.prx", "libSceNpWebApi2.prx",
+    "libSceNpWebApi2.prx", "libSceNpWebApi2.prx",
+    "libSceNpWebApi2.prx", "libSceNpWebApi2.prx",
+    "libSceNpWebApi2.prx", "libSceNpWebApi2.prx",
+    "libSceNpWebApi2.prx", "libSceNpWebApi2.prx"
+};
+// Scoped live dispatch has already checked the primary module and trap.
+class ScopedUds {
+    services::Sysmodule modules;
+    services::Uds uds;
+public:
+    uint32_t load(uint64_t id) {
+        if (id != services::uds_module_id) throw std::runtime_error("unsupported_sysmodule_id");
+        return modules.load(id);
+    }
+    uint32_t dispatch(std::string_view nid, cpu::GuestMemory& mem, const cpu::Registers& r) {
+        if (!modules.uds_loaded()) throw std::runtime_error("uds_not_loaded");
+        if (nid == services::uds_initialize_nid)
+            return uds.initialize(mem, r.rdi, services::Uds::PoolPolicy::offline);
+        if (nid == services::uds_create_context_nid)
+            return uds.create_context(mem, r.rdi, r.rsi, r.rdx, r.rcx);
+        if (nid == services::uds_create_handle_nid) return uds.create_handle(mem, r.rdi);
+        if (nid == services::uds_register_context_nid) return uds.register_context(r.rdi, r.rsi, r.rdx);
+        throw std::runtime_error("unsupported_scoped_service");
+    }
+};
+
+inline constexpr uint64_t web_first = scoped_services + 0x500;
+inline bool scoped_web_call(uint64_t pc, std::string_view module, std::string_view nid) {
+    if (pc < web_first || (pc - web_first) % 2) return false;
+    const auto index = (pc - web_first) / 2;
+    return index < web_modules.size() && module == web_modules[index] && nid == services::scoped_web_nids[index];
+}
 
 inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects) {
     using namespace loader;
@@ -102,6 +150,38 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             for (auto nid : services::ScopedProcess::operator_nids)
                 if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
         }
+        if (dep.dependency == "libSceNpCppWebApi.prx" && dep.library == "libSceNpCppWebApi")
+            install_group(services::scoped_np_nids, 0x4c0);
+        if (dep.dependency == "libSceShare.prx" && dep.library == "libSceShare" &&
+            dep.module == dep.library && dep.startup == NativeStartup::offline_lazy && dep.exports.empty()) {
+            dep.startup = NativeStartup::stateless;
+            install_group(services::scoped_share_nids, 0x4a0);
+        }
+        if (dep.dependency == "libSceSaveData.native.prx" && dep.library == "libSceSaveData_native") {
+            for (size_t i = 1; i < services::scoped_save_nids.size(); ++i) {
+                const auto nid = services::scoped_save_nids[i];
+                if (std::ranges::none_of(dep.exports, [&](const auto& e) { return e.nid == nid; }))
+                    dep.exports.push_back({std::string(nid), SymbolKind::function, scoped_services + 0x4b0 + 2 * i});
+            }
+        }
+        if (dep.startup == NativeStartup::offline_lazy && dep.module == dep.library &&
+            dep.dependency == dep.module + ".prx" && dep.exports.empty()) {
+            for (size_t i = 0; i < web_modules.size(); ++i) {
+                if (dep.dependency != web_modules[i]) continue;
+                dep.startup = NativeStartup::stateless;
+                dep.exports.push_back({std::string(services::scoped_web_nids[i]),
+                                       SymbolKind::function, web_first + 2 * i});
+            }
+        }
+        if (dep.library == "libSceUserService" && dep.dependency == "libSceUserService.prx") {
+            // Keep the primary initialization and initial-user traps.
+            uint64_t offset = 0x440;
+            for (auto nid : services::scoped_user_nids) {
+                if (std::ranges::none_of(dep.exports, [&](const auto& e) { return e.nid == nid; }))
+                    dep.exports.push_back({std::string(nid), SymbolKind::function, scoped_services + offset});
+                offset += 2;
+            }
+        }
         if (dep.library == "libScePosix") {
             install_group(services::scoped_posix_nids, 0x200);
             install_group(services::scoped_posix_attr_nids, 0x240);
@@ -109,9 +189,11 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             install_group(scoped_worker_nids, 0x2a0);
             install_group(services::scoped_posix_sched_nids, 0x2b0);
             install_group(services::scoped_scheduler_nids, 0x2c0);
+            install_group(std::array{services::scoped_gettimeofday_nid}, 0x2d0);
         }
         if (dep.library == "libkernel") {
             install_group(services::scoped_pthread_nids, 0x300);
+            install_group(std::array{scoped_usleep_nid}, 0x320);
             install_group(services::scoped_direct_nids, 0x400);
             install_group(std::array{services::scoped_map_nid, services::scoped_batch_nid}, 0x410);
             dep.exports.push_back({std::string(services::reserve_virtual_range_nid),
@@ -134,6 +216,21 @@ inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, st
     using namespace services;
     auto adapter = std::ranges::find(adapters, pc, &Adapter::trap);
     if (adapter == adapters.end() || adapter->module != "libc" || adapter->nid != nid) return false;
+    if (nid == ldexp_nid) {
+        engine.set_double_result(thread, guest_ldexp(engine.double_arg(thread), regs.rdi));
+        return true;
+    }
+    constexpr std::array doubles{
+        std::pair{log_nid, MathOp::log}, std::pair{exp_nid, MathOp::exp},
+        std::pair{pow_nid, MathOp::pow}, std::pair{cos_nid, MathOp::cos},
+        std::pair{sin_nid, MathOp::sin}
+    };
+    for (auto [id, operation] : doubles) {
+        if (nid != id) continue;
+        const auto exponent = operation == MathOp::pow ? engine.double_arg(thread, 1) : 0.;
+        engine.set_double_result(thread, guest_math(operation, engine.double_arg(thread), exponent));
+        return true;
+    }
     auto op = std::ranges::find(float_math_imports, nid, &FloatMathImport::nid);
     if (op == float_math_imports.end() && nid != sinf_nid && nid != cosf_nid &&
         nid != fmodf_nid && nid != remainderf_nid) return false;

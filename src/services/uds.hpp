@@ -55,14 +55,20 @@ public:
     bool handle_created() const { return state_ && state_->handle.has_value(); }
     bool registered() const { return handle_created() && state_->handle->context.has_value(); }
 
-    uint32_t initialize(cpu::GuestMemory& memory, uint64_t parameter) {
+    enum class PoolPolicy { profiled, offline };
+    uint32_t initialize(cpu::GuestMemory& memory, uint64_t parameter,
+                        PoolPolicy policy = PoolPolicy::profiled) {
         if (initialized()) throw std::runtime_error("uds_already_initialized");
         std::array<uint8_t, 16> bytes{};
         if (!parameter || memory.read(parameter, bytes) != cpu::CopyResult::ok)
             throw std::runtime_error("uds_parameters_unreadable");
         static_assert(std::endian::native == std::endian::little);
         using Parameters = std::array<uint64_t, 2>;
-        if (std::bit_cast<Parameters>(bytes) != Parameters{bytes.size(), pool_size})
+        // AnyPS5 7251c7a8 libSceNpUniversalDataSystem/src/System.cpp
+        // accepts any nonzero pool hint. Offline state retains fixed local
+        // storage and never scales the host allocation to a guest value.
+        const auto [size, hint] = std::bit_cast<Parameters>(bytes);
+        if (size != bytes.size() || !hint || (policy == PoolPolicy::profiled && hint != pool_size))
             throw std::runtime_error("unsupported_uds_parameters");
         state_ = std::make_unique<State>();
         return 0;

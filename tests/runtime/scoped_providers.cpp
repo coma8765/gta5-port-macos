@@ -84,7 +84,9 @@ int main() try {
     offer_missing_calls(options);
     offer_missing_calls(options);
     check(dep.exports.size() == services::fallback_libc_nids.size() + services::fallback_math_nids.size() + services::fallback_stdio_nids.size() + locale_nids.size() + services::scoped_position_nids.size() +
-              services::scoped_console_nids.size() + services::scoped_numbers_nids.size() + services::scoped_split_nids.size() + 4 &&
+              services::scoped_console_nids.size() + services::scoped_numbers_nids.size() + services::scoped_split_nids.size() +
+              services::scoped_math_nids.size() + services::scoped_atomic_nids.size() +
+              services::scoped_time_nids.size() + services::scoped_integer_nids.size() + scoped_double_nids.size() + 4 &&
           dep.exports[0].address == 0x1234 && dep.exports[1].address == 0x5678 &&
           dep.exports[1].kind == SymbolKind::data, "primary binding replaced");
     for (auto nid : services::fallback_math_nids)
@@ -93,6 +95,37 @@ int main() try {
           services::fallback_math("Q+xU11-h0xQ", 9.f) == 3.f, "scalar result");
     stops("unsupported_float_math_arguments", [] { services::fallback_math("RQXLbdT2lc4", 0.f); });
     const auto actual = scoped_profile(nullptr);
+    for (size_t i = 0; i < web_modules.size(); ++i) {
+        const auto d = std::ranges::find(actual.native_dependencies, web_modules[i], &NativeDependency::dependency);
+        check(d != actual.native_dependencies.end() && d->startup == NativeStartup::stateless &&
+              d->exports.size() == std::ranges::count(web_modules, web_modules[i]), "offline web dependency");
+        const auto nid = services::scoped_web_nids[i];
+        const auto it = std::ranges::find_if(d->exports, [&](const auto& e) { return e.nid == nid; });
+        check(it != d->exports.end() && scoped_web_call(it->address, d->dependency, nid) &&
+              !scoped_web_call(it->address, "other.prx", nid) &&
+              !scoped_web_call(it->address + 1, d->dependency, nid), "web export mismatch");
+    }
+    services::ScopedOffline offline, other_offline;
+    stops("share_not_loaded", [&] { offline.share("nBDD66kiFW8"); });
+    check(!offline.load_share(), "load share");
+    for (auto nid : services::scoped_share_nids) check(!offline.share(nid), "share");
+    stops("unsupported_share_call", [&] { offline.share("unknown"); });
+    const auto& [save_init, transaction, save_term] = services::scoped_save_nids;
+    check(offline.save(transaction) == uint32_t(-2137063423) && !offline.save(save_init) &&
+          !offline.save(save_init) && offline.save(transaction) == 1 && !offline.save(save_term) &&
+          offline.save(transaction) == 2 && !offline.save(save_term) &&
+          offline.save(transaction) == uint32_t(-2137063423) && !other_offline.save(save_init) &&
+          other_offline.save(transaction) == 1, "session transaction IDs");
+    const auto user_dep = std::ranges::find(actual.native_dependencies,
+        "libSceUserService.prx", &NativeDependency::dependency);
+    check(user_dep != actual.native_dependencies.end(), "missing UserService");
+    for (auto nid : services::scoped_user_nids) {
+        auto matches = [&](const auto& e) { return e.nid == nid; };
+        check(std::ranges::count_if(user_dep->exports, matches) == 1, "UserService binding");
+        const auto pc = std::ranges::find_if(user_dep->exports, matches)->address;
+        if (nid == services::user_service_initialize_nid) check(pc == user_trap, "user init displaced");
+        if (nid == services::initial_user_nid) check(pc == user_trap + 4, "initial user displaced");
+    }
     const auto content_dep = std::ranges::find(actual.native_dependencies,
         "libSceAppContent.prx", &NativeDependency::dependency);
     check(content_dep != actual.native_dependencies.end() &&
@@ -107,6 +140,52 @@ int main() try {
     auto engine = cpu::unicorn();
     engine->map(text, 4096, 5);
     engine->map(slots, 4096, 6);
+    {
+        ScopedUds uds;
+        auto call = [&](auto nid, uint64_t a, uint64_t b = 0) {
+            return uds.dispatch(nid, engine->memory(), {.rdi = a, .rsi = b});
+        };
+        constexpr auto params = output + 128;
+        engine->write(params, std::bit_cast<std::array<uint8_t, 16>>(
+            std::array<uint64_t, 2>{16, services::Uds::pool_size}));
+        stops("uds_not_loaded", [&] { call(services::uds_initialize_nid, params); });
+        stops("unsupported_sysmodule_id", [&] { uds.load(0x10105); });
+        check(!uds.load(0x105), "UDS module");
+        for (auto pair : {std::array<uint64_t, 2>{16, 0}, std::array<uint64_t, 2>{8, 1}}) {
+            engine->write(params, std::bit_cast<std::array<uint8_t, 16>>(pair));
+            stops("unsupported_uds_parameters", [&] { call(services::uds_initialize_nid, params); });
+        }
+        engine->write(params, std::bit_cast<std::array<uint8_t, 16>>(
+            std::array<uint64_t, 2>{16, UINT64_MAX}));
+        services::Uds profiled;
+        stops("unsupported_uds_parameters", [&] { profiled.initialize(engine->memory(), params); });
+        check(!call(services::uds_initialize_nid, params) &&
+              !call(services::uds_create_context_nid, params + 16, 1) &&
+              !call(services::uds_create_handle_nid, params + 20) &&
+              !call(services::uds_register_context_nid, load<uint32_t>(*engine, params + 16),
+                    load<uint32_t>(*engine, params + 20)), "scoped UDS lifecycle");
+        stops("unsupported_scoped_service", [&] { call("unknown", 0); });
+    }
+    {
+        services::ScopedNp np;
+        const auto& [params, destroy, context, init, term] = services::scoped_np_nids;
+        auto call = [&](auto id, uint64_t a, uint64_t b = 0) {
+            return np.dispatch(id, engine->memory(), {.rdi = a, .rsi = b});
+        };
+        stops("np_web_not_loaded", [&] { call(params, output); });
+        stops("unsupported_sysmodule_id", [&] { np.load(0x10115); });
+        for (auto module : services::scoped_np_modules) check(!np.load(module), "offline module");
+        constexpr auto ctx = output + 48;
+        engine->write(output + 20, std::array<uint8_t,4>{7});
+        check(!call(params, output) && load<uint32_t>(*engine, output+16) == 700 &&
+              load<uint32_t>(*engine, output+20) == 7 && load<uint64_t>(*engine, output+24) == 32768 &&
+              load<uint32_t>(*engine, output+32) == 524288, "NP params layout");
+        check(!call(context, ctx) && !load<uint64_t>(*engine, ctx) &&
+              call(init, output, text) == 0x80553503 && !call(init, output, ctx) &&
+              load<uint64_t>(*engine, ctx) && call(init, output, ctx) == 0x80553511 &&
+              !call(destroy, output) && !call(term, ctx) && !load<uint64_t>(*engine, ctx) &&
+              call(term, ctx) == 0x80553502, "offline NP context");
+    }
     const auto math_thread = engine->create({.rip = text});
     unsigned primary_count = 0;
     for (const auto& d : actual.native_dependencies) {
@@ -129,6 +208,49 @@ int main() try {
         }
     }
     check(primary_count == 8, "primary math coverage");
+    // Only this isolated engine runs instructions to seed XMM1.
+    auto math_cpu = cpu::unicorn();
+    math_cpu->map(text, 4096, 5);
+    math_cpu->map(slots, 4096, 6);
+    {
+        using namespace services;
+        // Seed a nonzero exponent in XMM1 independently of XMM0 and EDI.
+        math_cpu->write(text, std::array<uint8_t, 5>{0xf2, 0x0f, 0x10, 0x0f, 0xcc}); // movsd xmm1,[rdi]
+        math_cpu->write(slots + 3968, std::bit_cast<std::array<uint8_t, 8>>(3.0));
+        const auto thread = math_cpu->create({.rip = text, .rdi = slots + 3968});
+        check(math_cpu->run(thread, 4, std::chrono::steady_clock::now() + std::chrono::seconds(1), 0).reason ==
+              cpu::Reason::service && math_cpu->double_arg(thread, 1) == 3., "primary exponent seed");
+        struct Case { std::string_view nid; double input, expected; };
+        constexpr std::array cases{
+            Case{ldexp_nid, 0x1.0000000000001p0, 0x1.0000000000001p-2},
+            Case{log_nid, 1., 0.}, Case{exp_nid, 0., 1.}, Case{pow_nid, 2., 8.},
+            Case{cos_nid, 0., 1.}, Case{sin_nid, -0., -0.}
+        };
+        const auto libc_dep = std::ranges::find(actual.native_dependencies, "libc.prx", &NativeDependency::dependency);
+        check(libc_dep != actual.native_dependencies.end(), "missing primary libc");
+        for (auto [nid, input, expected] : cases) {
+            const auto e = std::ranges::find_if(libc_dep->exports, [&](const auto& entry) { return entry.nid == nid; });
+            check(e != libc_dep->exports.end() && (e->address < fallback_base || e->address >= fallback_end),
+                  "primary double shadowed");
+            math_cpu->set_double_result(thread, input);
+            check(!primary_scalar(*math_cpu, thread, e->address + 1, nid, {}) &&
+                  !primary_scalar(*math_cpu, thread, e->address, sinf_nid, {}) &&
+                  math_cpu->double_arg(thread) == input, "wrong primary double identity");
+            check(primary_scalar(*math_cpu, thread, e->address, nid, {.rdi = 0x12345678fffffffeull}) &&
+                  std::bit_cast<uint64_t>(math_cpu->double_arg(thread)) == std::bit_cast<uint64_t>(expected) &&
+                  math_cpu->double_arg(thread, 1) == 3., "primary double ABI");
+            if (nid == log_nid) {
+                math_cpu->set_double_result(thread, -1.);
+                stops("unsupported_math_argument", [&] { primary_scalar(*math_cpu, thread, e->address, nid, {}); });
+                check(math_cpu->double_arg(thread) == -1., "primary double error clobber");
+            }
+        }
+    }
+    check(!scoped_system_param(engine->memory(), 400, output) && load<uint32_t>(*engine, output) == 1, "locale");
+    check(scoped_system_param(engine->memory(), 1000, output) == 0x80a10003 &&
+          load<uint32_t>(*engine, output) == 1, "PS4 setting mutated output");
+    check(!scoped_system_param(engine->memory(), 4, output) && !load<uint32_t>(*engine, output), "UTC");
+    check(scoped_system_param(engine->memory(), 5, text) == 0x80a10003, "readonly parameter");
     const auto& [area, receive, init_dialog, launch] = scoped_system_nids;
     check(scoped_system(area, engine->memory(), {.rdi = slots+4096-132}) == 0 &&
           load<float>(*engine, slots+4096-132) == 1.f && !load<uint32_t>(*engine, slots+4092), "safe area");
@@ -187,6 +309,31 @@ int main() try {
               {.rax = 19, .rdi = integral}, nullptr, engine.get(), math_thread) == 19, "modf ABI");
         check(i ? engine->scalar_args(math_thread)[0] == -0.25f && load<float>(*engine, integral) == -5.f :
                   engine->double_arg(math_thread) == -0.25 && load<double>(*engine, integral) == -5., "modf XMM0");
+    }
+    for (auto nid : scoped_double_nids) {
+        auto b = seed;
+        const auto offer = std::ranges::find(libc_dep->exports, nid, &NativeExport::nid);
+        check(offer != libc_dep->exports.end(), "double export");
+        b.symbol = std::string(nid) + "#A#B";
+        b.required.identifier = b.selected->identity.identifier = b.symbol;
+        b.value = b.selected->address = offer->address;
+        const auto thread = math_cpu->create({.rip = text});
+        math_cpu->set_double_result(thread, -2.5);
+        auto invoke = [&] { return fallback_dispatch(kernel, math_cpu->memory(), b.value, b,
+                                    {.rax = 7}, nullptr, math_cpu.get(), thread); };
+        if (nid == scoped_double_nids[0]) {
+            stops("unsupported_double_arguments", invoke);
+            math_cpu->write(slots + 3968, std::bit_cast<std::array<uint8_t, 8>>(2.0));
+            const auto seeded = math_cpu->create({.rip = text, .rdi = slots + 3968});
+            check(math_cpu->run(seeded, 4, std::chrono::steady_clock::now() + std::chrono::seconds(1), 0).reason ==
+                  cpu::Reason::service, "fmod denominator");
+            math_cpu->set_double_result(seeded, -2.5);
+            check(fallback_dispatch(kernel, math_cpu->memory(), b.value, b, {}, nullptr,
+                                    math_cpu.get(), seeded) == 0 && math_cpu->double_arg(seeded) == -0.5,
+                  "fmod ABI");
+        }
+        else check(invoke() == 7 && math_cpu->double_arg(thread) ==
+                   (nid == scoped_double_nids[1] ? std::atan2(-2.5, 0.) : -3.), "double ABI");
     }
     map_locale_tables(*engine);
     {

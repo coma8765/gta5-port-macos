@@ -36,7 +36,7 @@ struct Memory final : cpu::GuestMemory {
 
 int main() {
     const auto& [signal, destroy_mutex, destroy_cond, init_cond, broadcast,
-                 init_mutex, unlock, lock, init_named, wait] = scoped_cxx_sync_nids;
+                 init_mutex, unlock, lock, init_named, wait, sys_lock, sys_unlock] = scoped_cxx_sync_nids;
     ScopedCxxSync sync;
     Memory m;
     constexpr uint64_t mutex = 8, cond = 16;
@@ -51,6 +51,20 @@ int main() {
     expect("invalid_scoped_cxx_write", [&] { call(init_mutex, 0, mutex, 1); });
     m.writable = true;
     check(!call(init_mutex, 0, mutex, 1) && !call(init_cond, 0, cond));
+    check(sys_lock == "kALvdgEv5ME" && sys_unlock == "9nf8joUTSaQ");
+    const auto slots = m.words;
+    m.writable = false;
+    check(call(sys_lock, 0, UINT64_MAX) == 77 && call(sys_lock, 0, 0) == 77);
+    check(ScopedCxxSync{}.dispatch(sys_lock, m, {.rax = 99}, 1) == 99);
+    expect("invalid_scoped_syslock_unlock", [&] { call(sys_unlock, 1, mutex); });
+    expect("scoped_lock_wait", [&] { call(sys_lock, 1, 0); });
+    expect("changed_cxx_sync_wait", [&] { call(lock, 1, mutex); });
+    check(call(sys_unlock, 0, UINT64_MAX) == 77);
+    expect("scoped_lock_wait", [&] { call(sys_lock, 1, 0); });
+    check(call(sys_unlock, 0, 0) == 77 && call(sys_lock, 1, 0) == 77);
+    check(call(sys_unlock, 1, 0) == 77 && m.words == slots);
+    expect("invalid_scoped_syslock_unlock", [&] { call(sys_unlock, 1, 0); });
+    m.writable = true;
     check(!call(unlock, 0, mutex)); // already unlocked
     check(!call(lock, 0, mutex) && call(lock, 0, mutex) == 3);
     check(!call(unlock, 2, mutex) && !call(wait, 2, cond, mutex));

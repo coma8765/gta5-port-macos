@@ -148,6 +148,29 @@ int main() {
     check(call(copy, a + 4096, a) == a + 4096 && !bytes.back());
     rejects("fallback_libc_limit", [&] { call(cat, a, a + 4096); });
 
+    constexpr auto sub = "viiwFMaNamA", icmp = "AV6ipCNa4Rw", icmp_n = "pXvbDfchu6k", cat_n = "kHg45qPC6f0";
+    rejects("fallback_libc_limit", [&] { call(cat_n, a, a + 4096, 1); });
+    bytes.fill(0);
+    bytes[0] = 'a'; bytes[1] = 'A'; bytes[2] = 'z'; bytes[3] = 'A'; bytes[4] = 'z';
+    bytes[16] = 'A'; bytes[17] = 'z';
+    check(call(sub, a, b) == a + 1 && !call(sub, b, a) && call(sub, a, last) == a);
+    check(!call(icmp, a + 3, b) && call(icmp, a, b) == UINT32_MAX && call(icmp, b, a) == 1);
+    check(!call(icmp_n, a, b, 1) && call(icmp_n, a, b, 2) == UINT32_MAX && !call(icmp_n, 0, 0, 0));
+    bytes.back() = 'a';
+    check(!call(icmp_n, last, b, 1));
+    rejects("fallback_libc_read_denied", [&] { call(icmp, last, b); });
+    rejects("fallback_libc_read_denied", [&] { call(sub, a, last); });
+    bytes.back() = 0xff;
+    check(call(icmp, last, b) == 1 && call(cat_n, b, 0, 0) == b);
+    check(call(cat_n, b, last, 1) == b && bytes[18] == 0xff && !bytes[19]);
+    check(call(cat_n, b, a, UINT64_MAX) == b && bytes[19] == 'a' && bytes[23] == 'z' && !bytes[24]);
+    rejects("fallback_libc_overlap", [&] { call(cat_n, a, a + 1, 1); });
+    rejects("fallback_libc_overlap", [&] { call(cat_n, a + 1, a, 2); });
+    rejects("fallback_libc_read_denied", [&] { call(cat_n, b, last, 2); });
+    memory.writable = false;
+    rejects("fallback_libc_write_denied", [&] { call(cat_n, b, a, 1); });
+    memory.writable = true;
+
     // AnyPS5 7251c7a8 FormattingWide.cpp:440-460 uses UTF-16 code units.
     constexpr std::string_view vsw = "u0XOsuOmOzc";
     check(names.contains(vsw));

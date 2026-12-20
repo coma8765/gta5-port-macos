@@ -3,6 +3,10 @@
 #include "scoped_workers.hpp"
 #include "runtime/session.hpp"
 #include "services/fallback_kernel.hpp"
+#include "services/scoped_equeue.hpp"
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <deque>
 #include <map>
 
@@ -22,7 +26,9 @@ class ScopedSchedule {
     Session& session;
     services::FallbackKernel& kernel;
     std::map<unsigned, Context> contexts;
-    std::deque<Pending> waiting;
+    std::deque<Pending> waiting, sleeping, queue_waits;
+    using Clock = std::chrono::steady_clock;
+    std::multimap<Clock::time_point, Pending> timers;
     size_t retries{};
     std::optional<uint64_t> saved_caller;
 public:
@@ -47,8 +53,32 @@ public:
         kernel.select_thread(c.worker.fs);
         return c;
     }
-    Event next(std::span<const Trap> traps) {
+    // AnyPS5 7251c7a8 libkernel/Time/Time.cpp:534. Resume the saved
+    // service after the interval so the live binding and return are rechecked.
+    bool delay(const Event& event, uint64_t caller, uint32_t micros) {
+        if (!micros || saved_caller) return false;
+        session.retire(event.thread);
+        timers.emplace(Clock::now() + std::chrono::microseconds(micros), Pending{event, caller});
+        return true;
+    }
+    Event next(std::span<const Trap> traps, const std::atomic_bool* interrupted = nullptr) {
         saved_caller.reset();
+        while (!timers.empty()) {
+            if (interrupted && *interrupted) throw std::runtime_error("cancelled");
+            const auto now = Clock::now();
+            if (now >= session.current_deadline()) throw std::runtime_error("deadline");
+            const auto first = timers.begin();
+            if (first->first <= now) {
+                auto pending = std::move(first->second);
+                timers.erase(first);
+                session.enqueue(pending.event.thread);
+                saved_caller = pending.caller;
+                return std::move(pending.event);
+            }
+            if (retries || session.has_runnable()) break;
+            std::this_thread::sleep_until(std::min({first->first, session.current_deadline(),
+                                                    now + std::chrono::milliseconds(10)}));
+        }
         if (!retries) {
             if (!session.has_runnable()) throw std::runtime_error("scoped_workers_blocked");
             return session.dispatch(traps);
@@ -66,6 +96,47 @@ public:
     void park(const Event& e, uint64_t caller) {
         session.retire(e.thread);
         waiting.push_back({e, caller});
+    }
+    // An unsignalled condition cannot progress on an unrelated service.
+    // After notification, normal retries still revalidate the saved return,
+    // guest tokens and mutex ownership before resuming the thread.
+    void sleep_on_condition(const Event& e, uint64_t caller,
+                            std::optional<Clock::time_point> deadline = {}) {
+        session.retire(e.thread);
+        if (deadline) timers.emplace(*deadline, Pending{e, caller});
+        else sleeping.push_back({e, caller});
+    }
+    void notify_conditions(const services::ScopedPosix& posix) {
+        for (auto it = timers.begin(); it != timers.end();) {
+            if (!posix.condition_signalled(it->second.event.exit.state.fs)) {
+                ++it;
+                continue;
+            }
+            waiting.push_back(std::move(it->second));
+            it = timers.erase(it);
+        }
+        for (auto it = sleeping.begin(); it != sleeping.end();) {
+            if (!posix.condition_signalled(it->event.exit.state.fs)) {
+                ++it;
+                continue;
+            }
+            waiting.push_back(std::move(*it));
+            it = sleeping.erase(it);
+        }
+    }
+    void sleep_on_queue(const Event& e, uint64_t caller) {
+        session.retire(e.thread);
+        queue_waits.push_back({e, caller});
+    }
+    void notify_queues(const services::ScopedEqueue& queues) {
+        for (auto it = queue_waits.begin(); it != queue_waits.end();) {
+            if (!queues.can_resume(it->event.exit.state.rdi)) {
+                ++it;
+                continue;
+            }
+            waiting.push_back(std::move(*it));
+            it = queue_waits.erase(it);
+        }
     }
     void wake() { retries = waiting.size(); }
     void finish(unsigned thread, uint64_t value) {

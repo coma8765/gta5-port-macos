@@ -117,6 +117,19 @@ int main() try {
     const auto pending = schedule.next(traps);
     check(pending.thread == parent && pending.exit.trap_pc == parent_pc, "parent did not enter");
     schedule.select(pending);
+    check(!schedule.delay(pending, 33, 0), "zero sleep parked");
+    const auto before_sleep = std::chrono::steady_clock::now();
+    check(schedule.delay(pending, 33, 1000) && !session.has_runnable(), "timer did not park");
+    std::atomic_bool stop{true};
+    bool cancelled = false;
+    try { schedule.next(traps, &stop); }
+    catch (const std::runtime_error& e) { cancelled = std::string_view(e.what()) == "cancelled"; }
+    check(cancelled, "sleep ignored cancellation");
+    const auto timer = schedule.next(traps);
+    check(timer.thread == parent && timer.exit.trap_pc == parent_pc &&
+          std::chrono::steady_clock::now() - before_sleep >= std::chrono::microseconds(1000) &&
+          !schedule.delay(timer, 33, 1000), "timer resume");
+    schedule.validate(33);
     ScopedWorkers::Worker third{};
     r.rsi = 0;
     r.rcx = data + 384;
@@ -167,6 +180,41 @@ int main() try {
     check(schedule.join(memory, parent_fs, fourth.fs, text) == 14 &&
           schedule.join(memory, parent_fs, fourth.fs, result) == 3 &&
           read(result) == child_arg, "failed copyout allowed another join");
+    services::ScopedPosix conditions;
+    constexpr auto lock_slot = data + 416, cond_slot = data + 424;
+    auto sync = [&](std::string_view nid) {
+        const bool lock = nid == services::scoped_posix::mutex_lock;
+        return conditions.dispatch(nid, memory, {.rdi = lock ? lock_slot : cond_slot, .rsi = lock_slot}, parent_fs);
+    };
+    using namespace services::scoped_posix;
+    check(!sync(mutex_lock), "lock before wait");
+    expect([&] { sync(cond_wait); }, "scoped_cond_release");
+    schedule.sleep_on_condition(resumed, 43);
+    schedule.notify_conditions(conditions);
+    schedule.wake();
+    expect([&] { schedule.next(traps); }, "scoped_workers_blocked");
+    check(!conditions.dispatch(cond_signal, memory, {.rdi = cond_slot}, third.fs), "signal parked worker");
+    schedule.notify_conditions(conditions);
+    schedule.wake();
+    const auto notified = schedule.next(traps);
+    schedule.validate(43);
+    check(notified.thread == parent && !sync(cond_wait), "notified worker did not reacquire");
+    services::ScopedEqueue queues;
+    const auto& ops = services::scoped_equeue_nids;
+    check(!queues.dispatch(ops[0], memory, {.rdi = data + 432, .rsi = data + 440}), "create queue");
+    auto idle = resumed;
+    idle.exit.state.rdi = read(data + 432);
+    const auto handle = idle.exit.state.rdi;
+    check(!queues.dispatch(ops[3], memory, {.rdi = handle, .rsi = 9}), "register user event");
+    schedule.sleep_on_queue(idle, 44);
+    schedule.notify_queues(queues);
+    schedule.wake();
+    expect([&] { schedule.next(traps); }, "scoped_workers_blocked");
+    check(!queues.dispatch(ops[4], memory, {.rdi = handle, .rsi = 9}), "trigger event");
+    schedule.notify_queues(queues);
+    schedule.wake();
+    check(schedule.next(traps).thread == parent, "missing event wake");
+    schedule.validate(44);
     schedule.park(resumed, 43);
     expect([&] { schedule.next(traps); }, "scoped_workers_blocked");
     for (unsigned i = 4; i < ScopedWorkers::max_workers; ++i)

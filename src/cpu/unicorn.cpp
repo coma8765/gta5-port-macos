@@ -388,6 +388,8 @@ private:
         switch (map) {
         case 1:
             switch (opcode) {
+            case 0x54:
+                return (op[prefix - 1] & 6) == 4; // VANDPS/PD YMM
             case 0x58: case 0x59: case 0x5e:
                 return !vex3 && size == 4 && (op[1] & 7) == 2 && op[3] >= 0xc0;
             case 0x10: case 0x11: case 0x13: case 0x16: case 0x28: case 0x29:

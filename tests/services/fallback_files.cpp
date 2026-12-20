@@ -82,6 +82,8 @@ int main() {
     for (auto flags : {1, 2, 8, 0x200, 0x400})
         check(open_path("/app0/dir/data", flags) == err + 30);
     check(open_path("/app0/dir/data", 0x10000) == err + 22);
+    for (auto nid : services::readonly_mutation_nids)
+        check(call(nid, base, base) == err + 30);
     check(tree.stats == 0);
     check(open_path("/app0/a/") == err + 2);
     check(open_path("/app0/dir/data/") == err + 20);

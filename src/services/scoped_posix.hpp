@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <bit>
+#include <ctime>
+#include <chrono>
+#include <optional>
 #include <map>
 #include <vector>
 #include <string_view>
@@ -21,7 +24,8 @@ inline constexpr std::string_view attr_init = "dQHWEsJtoE4", attr_type = "mDmgMO
     rw_init = "ytQULN-nhL4", rw_read = "iGjsr1WAtI0", rw_write = "sIlRvQqsN2Y",
     rw_unlock = "EgmLo6EWgso", rw_destroy = "1471ajPzxh0",
     cond_init = "0TyVk4MSLt0", cond_destroy = "RXXqi4CtF8w",
-    cond_signal = "2MOy+rUfuhQ", cond_broadcast = "mkx2fVhNMsg", cond_wait = "Op8TBGY5KHg";
+    cond_signal = "2MOy+rUfuhQ", cond_broadcast = "mkx2fVhNMsg", cond_wait = "Op8TBGY5KHg",
+    cond_timedwait = "27bAgiJmOh0";
 
 // Same revision, data/stubs/by_library/libkernel.txt. These are separate
 // library exports even when the underlying operation is shared.
@@ -39,7 +43,7 @@ inline constexpr auto scoped_posix_nids = [] {
     using namespace scoped_posix;
     return std::array{attr_init, attr_type, attr_protocol, attr_destroy, mutex_init, mutex_lock,
                       mutex_try, mutex_unlock, mutex_destroy, rw_init, rw_read, rw_write, rw_unlock, rw_destroy,
-                      thread_self, cond_init, cond_destroy, cond_signal, cond_broadcast, cond_wait};
+                      thread_self, cond_init, cond_destroy, cond_signal, cond_broadcast, cond_wait, cond_timedwait};
 }();
 
 inline constexpr auto scoped_pthread_nids = [] {
@@ -47,6 +51,25 @@ inline constexpr auto scoped_pthread_nids = [] {
     for (size_t i = 0; i < nids.size(); ++i) nids[i] = scoped_posix::aliases[i].kernel;
     return nids;
 }();
+
+// ps5rs libScePosix + AnyPS5 7251c7a8 libkernel/Time/Time.cpp:931.
+// Publish timeval before the optional timezone, including on a late EFAULT.
+inline constexpr std::string_view scoped_gettimeofday_nid = "n88vx3C5nW8";
+inline uint32_t scoped_gettimeofday(cpu::GuestMemory& memory, uint64_t tv,
+                                    uint64_t zone, uint64_t error_slot) {
+    timespec now{};
+    if (::clock_gettime(CLOCK_REALTIME, &now)) return UINT32_MAX;
+    const std::array<int64_t, 2> time{now.tv_sec, now.tv_nsec / 1000};
+    if ((tv && (tv > UINT64_MAX - 15 ||
+                memory.write(tv, std::bit_cast<std::array<uint8_t, 16>>(time)) != cpu::CopyResult::ok)) ||
+        (zone && (zone > UINT64_MAX - 7 ||
+                  memory.write(zone, std::array<uint8_t, 8>{}) != cpu::CopyResult::ok))) {
+        if (!error_slot || memory.write(error_slot, std::array<uint8_t, 4>{14}) != cpu::CopyResult::ok)
+            throw std::runtime_error("invalid_scoped_errno");
+        return UINT32_MAX;
+    }
+    return 0;
+}
 
 // AnyPS5 7251c7a8 System/src/Process.cpp and Pthread/Posix/Thread.cpp.
 // Each service trap already yields to the next runnable guest.
@@ -87,10 +110,13 @@ class ScopedPosix {
         std::map<uint64_t, uint32_t> readers{};
     };
     std::map<uint64_t, Entry> entries;
+    using Clock = std::chrono::steady_clock;
     struct Waiter {
         uint64_t self, condition, mutex;
         uint32_t depth;
         bool signalled{};
+        std::optional<Clock::time_point> deadline{};
+        bool expired() const { return !signalled && deadline && Clock::now() >= *deadline; }
     };
     std::vector<Waiter> waits;
     bool in_use(uint64_t slot) const {
@@ -136,9 +162,11 @@ class ScopedPosix {
                      bool kernel, uint64_t self) {
         using namespace scoped_posix;
         const auto slot = r.rdi;
+        const bool wait = nid == cond_wait || nid == cond_timedwait;
+        std::optional<Clock::time_point> deadline;
         const bool condition = nid == cond_init || nid == cond_destroy ||
-                               nid == cond_signal || nid == cond_broadcast || nid == cond_wait;
-        if (nid == cond_wait) {
+                               nid == cond_signal || nid == cond_broadcast || wait;
+        if (wait) {
             const auto w = std::ranges::find(waits, self, &Waiter::self);
             if (w != waits.end()) {
                 uint64_t token{};
@@ -147,11 +175,29 @@ class ScopedPosix {
                     !read(memory, r.rsi, token) || token != entries.at(r.rsi).token)
                     throw std::runtime_error("changed_condition_wait");
                 auto& lock = entries.at(r.rsi);
-                if (!w->signalled || lock.depth) throw std::runtime_error("scoped_lock_wait");
+                const bool expired = w->expired();
+                if ((!w->signalled && !expired) || lock.depth) throw std::runtime_error("scoped_lock_wait");
                 lock.owner = self;
                 lock.depth = w->depth;
                 waits.erase(w);
-                return 0;
+                return expired ? 60 : 0; // Guest ETIMEDOUT, with mutex reacquired.
+            }
+            if (nid == cond_timedwait) {
+                // AnyPS5 7251c7a8 libkernel/Pthread/Posix/Cond.cpp, absolute
+                // realtime timespec copied once, before releasing the mutex.
+                std::array<uint8_t, 16> bytes{};
+                if (!slot || !r.rsi || !r.rdx || r.rdx > UINT64_MAX - 15 ||
+                    memory.read(r.rdx, bytes) != cpu::CopyResult::ok) return invalid;
+                const auto [sec, ns] = std::bit_cast<std::array<int64_t, 2>>(bytes);
+                timespec now{};
+                if (sec < 0 || ns < 0 || ns >= 1000000000 || clock_gettime(CLOCK_REALTIME, &now))
+                    return invalid;
+                const auto start = Clock::now();
+                // The session deadline is much shorter than one day.
+                if (sec > now.tv_sec + 86400) deadline = Clock::time_point::max();
+                else if (sec < now.tv_sec) deadline = start;
+                else deadline = start + std::chrono::seconds(sec - now.tv_sec) +
+                                std::chrono::nanoseconds(ns - now.tv_nsec);
             }
         }
         if (condition && !slot) return invalid;
@@ -188,7 +234,7 @@ class ScopedPosix {
                 token = it->second.token;
             }
             if (it->second.kind != Kind::condition || it->second.token != token) return invalid;
-            if (nid == cond_wait) {
+            if (wait) {
                 uint64_t handle{};
                 if (!r.rsi) return invalid;
                 if (!read(memory, r.rsi, handle)) return fault;
@@ -199,14 +245,14 @@ class ScopedPosix {
                 if (!lock.depth || lock.owner != self) return permission;
                 if (waits.size() >= scoped_worker_limit + 1) return again;
                 // Serialized execution makes waiter insertion and unlock atomic.
-                waits.push_back({self, slot, r.rsi, lock.depth});
+                waits.push_back({self, slot, r.rsi, lock.depth, false, deadline});
                 lock.depth = 0;
                 lock.owner = 0;
                 throw std::runtime_error("scoped_cond_release");
             }
             if (nid == cond_signal || nid == cond_broadcast) {
                 for (auto& w : waits) {
-                    if (w.condition != slot || w.signalled) continue;
+                    if (w.condition != slot || w.signalled || w.expired()) continue;
                     w.signalled = true;
                     if (nid == cond_signal) break;
                 }
@@ -312,6 +358,16 @@ class ScopedPosix {
     }
 
 public:
+    std::optional<Clock::time_point> condition_deadline(uint64_t self) const {
+        const auto it = std::ranges::find(waits, self, &Waiter::self);
+        return it == waits.end() ? std::nullopt : it->deadline;
+    }
+
+    bool condition_signalled(uint64_t self) const {
+        const auto it = std::ranges::find(waits, self, &Waiter::self);
+        return it != waits.end() && it->signalled;
+    }
+
     // The caller qualifies the full binding before dispatch. pthread calls
     // report positive errors, while scePthread calls return kernel error bits.
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r,

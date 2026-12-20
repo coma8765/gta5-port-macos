@@ -1,5 +1,6 @@
 #include "scoped_live.hpp"
 #include "scoped_submit.hpp"
+#include "scoped_video.hpp"
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
 #include "services/scoped_batch.hpp"
@@ -13,6 +14,7 @@
 
 #include <iostream>
 #include <thread>
+#include <unordered_map>
 
 namespace ps5::runtime::live_profile {
 namespace {
@@ -27,6 +29,8 @@ struct Progress {
     uint64_t command_words{};
     std::string nid;
     bool executed{};
+    uint64_t busiest_return{}, busiest_count{}, window_end{};
+
     void print(std::string_view reason) const {
         constexpr std::string_view safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+-";
         if (reason.empty() || reason.size() > 96 || reason.find_first_not_of(safe) != reason.npos)
@@ -40,6 +44,8 @@ struct Progress {
                   << ",\"batches\":" << batches << ",\"batch_result\":" << batch_result
                   << ",\"map_prot\":" << map_prot << ",\"map_bytes\":" << map_bytes << ",\"map_result\":" << map_result
                   << ",\"fill_bytes\":" << fill_bytes
+                  << ",\"window_end\":" << window_end << ",\"busiest_return_pc\":" << busiest_return
+                  << ",\"busiest_count\":" << busiest_count
                   << ",\"guest_pc\":" << pc << ",\"trap_pc\":" << trap << ",\"return_pc\":" << caller
                   << ",\"fault_address\":" << fault << ",\"nid\":\""
                   << (nid.find_first_not_of(safe) == nid.npos ? nid : "") << "\""
@@ -78,6 +84,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         return result;
     };
+    ScopedVideo video;
+    services::ScopedUser users;
+    services::ScopedWeb web;
+    services::ScopedOffline offline;
+    services::ScopedNp np;
+    ScopedUds uds;
+    services::Agc agc;
     services::SystemStatus system;
     services::ScopedDialogs dialogs;
     services::ScopedPosix posix;
@@ -116,8 +129,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     allowed.push_back({ScopedWorkers::return_trap, ScopedWorkers::return_trap + 1});
     const auto main_thread = engine.create(startup.entry);
     const std::array threads{main_thread};
-    Session session(engine, threads, 100000, 1000000,
-                    std::chrono::steady_clock::now() + std::chrono::seconds(60));
+    Session session(engine, threads, 100000, 10000000,
+                    std::chrono::steady_clock::now() + std::chrono::seconds(180));
     // Session::dispatch can execute many budget slices between services.
     std::jthread cancel([&](std::stop_token stop) {
         while (!stop.stop_requested() && !interrupted)
@@ -127,8 +140,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     const auto& image = plan.modules.front();
     ScopedSchedule schedule(session, kernel, {main_thread, scoped_fs, top - scoped_stack_size, top, false},
                             initial, scoped_errno_address);
+    // Retain only the busiest caller in the last completed 4096-call
+    // window. This bounds diagnostic storage regardless of session length.
+    std::unordered_map<uint64_t, unsigned> recent;
+    unsigned window = 0;
     while (!interrupted) {
-        const auto event = schedule.next(allowed);
+        const auto event = schedule.next(allowed, &interrupted);
         const auto thread = event.thread;
         const auto& exit = event.exit;
         const auto& regs = exit.state;
@@ -161,6 +178,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
               engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok, "invalid_scoped_stack");
         progress.caller = std::bit_cast<uint64_t>(bytes);
         schedule.validate(progress.caller);
+        ++recent[progress.caller];
+        if (++window == 4096) {
+            const auto top_site = std::max_element(recent.begin(), recent.end(),
+                [](auto a, auto b) { return a.second < b.second || (a.second == b.second && a.first > b.first); });
+            progress.busiest_return = top_site->first;
+            progress.busiest_count = top_site->second;
+            progress.window_end += window;
+            window = 0;
+            recent.clear();
+        }
         const bool worker_tail = thread != main_thread && !bridge.active() &&
             regs.rsp == context.worker.top - 8 && progress.caller == ScopedWorkers::return_trap;
         check(worker_tail || bridge.accepts_tail(regs, progress.caller) || (bridge.accepts_nested_call(regs) &&
@@ -206,7 +233,28 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("scoped_submission_pending_execution");
         }
         try {
-            if (b.required.module == "libkernel.prx" && std::ranges::count(scoped_worker_nids, nid)) {
+            if (b.required.module == "libSceNpCppWebApi.prx" && std::ranges::count(services::scoped_np_nids, nid))
+                value = np.dispatch(nid, engine.memory(), regs);
+            else if (b.required.module == "libSceShare.prx" && std::ranges::count(services::scoped_share_nids, nid))
+                value = offline.share(nid);
+            else if (b.required.module == "libSceSaveData.native.prx" && std::ranges::count(services::scoped_save_nids, nid))
+                value = offline.save(nid);
+            else if (b.required.module == "libSceNpUniversalDataSystem.prx")
+                value = uds.dispatch(nid, engine.memory(), regs);
+            else if (b.required.module && scoped_web_call(pc, *b.required.module, nid))
+                value = web.dispatch(nid, engine.memory(), regs, context.error_slot);
+            else if (b.required.module == "libSceUserService.prx" && std::ranges::count(services::scoped_user_nids, nid))
+                value = users.dispatch(nid, engine.memory(), regs);
+            else if (pc == user_trap + 66 && b.required.module == "libSceAgc.prx" && nid == services::agc_init_nid)
+                value = agc.initialize(engine.memory(), regs.rdi, regs.rsi);
+            else if (pc == user_trap + 72 && b.required.module == "libSceAgc.prx" && nid == services::agc_trinity_nid)
+                value = agc.trinity(engine.memory(), regs.rdi);
+            else if (b.required.module == "libSceVideoOut.prx" && video.handles(pc, nid))
+                value = video.dispatch(engine, mappings, nid, regs);
+            else if (b.required.module == "libkernel.prx" && nid == scoped_usleep_nid) {
+                if (schedule.delay(event, progress.caller, uint32_t(regs.rdi))) continue;
+                value = 0;
+            } else if (b.required.module == "libkernel.prx" && std::ranges::count(scoped_worker_nids, nid)) {
                 if (nid == scoped_worker_nids[3]) {
                     check(thread != main_thread, "scoped_main_exit");
                     schedule.finish(thread, regs.rdi);
@@ -227,6 +275,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 }
             } else if (pc >= fallback_base && pc < fallback_end) {
                 value = fallback_dispatch(kernel, engine.memory(), pc, b, regs, &files, &engine, thread, &random, stdout_address, &attrs, &apr, &queues, context.error_slot);
+                // Both AMPR completions and user events originate in the fallback providers.
+                schedule.notify_queues(queues);
                 ++progress.fallback_calls;
             } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_kernel_attr_nids, nid))
                 value = attrs.dispatch_kernel(nid, engine.memory(), regs);
@@ -236,6 +286,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = kernel.posix_key(nid, engine.memory(), regs);
             else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_sched_nids, nid))
                 value = kernel.posix_sched(nid, engine.memory(), regs);
+            else if (b.required.module == "libkernel.prx" && nid == services::scoped_gettimeofday_nid)
+                value = services::scoped_gettimeofday(engine.memory(), regs.rdi, regs.rsi, context.error_slot);
             else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_scheduler_nids, nid))
                 value = services::scoped_scheduler(nid, engine.memory(), uint32_t(regs.rdi), context.error_slot);
             else if (b.required.module == "libkernel.prx" && nid == services::kernel_stat_nid)
@@ -254,9 +306,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     mappings.overlaps_physical(regs.rdi, regs.rsi))
                     value = 0x80020010u; // EBUSY, active mapping
                 else value = direct.dispatch(nid, engine.memory(), regs);
-            } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_nids, nid))
+            } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_posix_nids, nid)) {
                 value = posix.dispatch(nid, engine.memory(), regs, regs.fs);
-            else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_pthread_nids, nid))
+                if (!value && (nid == services::scoped_posix::cond_signal ||
+                               nid == services::scoped_posix::cond_broadcast))
+                    schedule.notify_conditions(posix);
+            } else if (b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_pthread_nids, nid))
                 value = posix.dispatch_kernel(nid, engine.memory(), regs, regs.fs);
             else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_cxx_nids, nid))
                 value = cxx.dispatch(nid, engine.memory(), regs);
@@ -293,18 +348,17 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else if (b.required.module == "libSceSystemService.prx" && nid == services::system_status_nid)
                 value = system.get(engine.memory(), regs.rdi);
             else if (b.required.module == "libSceSystemService.prx" && nid == services::system_param_nid) {
-                const auto id = uint32_t(regs.rdi);
-                // The modern PS5 contract rejects the PS4-only button setting.
-                if (!regs.rsi || id == 1000) value = 0x80a10003;
-                else value = system.language(engine.memory(), id == 400 ? 1 : id, regs.rsi);
+                value = scoped_system_param(engine.memory(), uint32_t(regs.rdi), regs.rsi);
             } else if (b.required.module == "libSceCommonDialog.prx" && nid == services::common_dialog_initialize_nid)
                 value = dialogs.dispatch(nid, engine.memory(), regs.rdi);
             else if (b.required.module == "libSceSysmodule.prx" && nid == services::sysmodule_load_nid) {
                 switch (regs.rdi) {
+                case services::uds_module_id: value = uds.load(regs.rdi); break;
+                case services::share_module_id: value = offline.load_share(); break;
                 case services::ScopedPlayGo::module_id: value = playgo.load(regs.rdi); break;
                 case services::ScopedAppContent::module_id: value = app.load(regs.rdi); break;
                 case services::ScopedDialogs::module_id: value = dialogs.load(); break;
-                default: throw std::runtime_error("unsupported_sysmodule_id");
+                default: value = np.load(regs.rdi); break;
                 }
             } else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
                 value = dispatch_scoped(engine, libc, b, pc, regs, &files, &app, &playgo, &dialogs);
@@ -314,7 +368,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             if (reason == "scoped_cond_release") schedule.wake();
             else if (reason != "scoped_lock_wait" && reason != "scoped_join_wait" &&
                 reason != "equeue_would_block") throw;
-            schedule.park(event, progress.caller);
+            if (reason == "scoped_cond_release" &&
+                (nid == services::scoped_posix::cond_wait || nid == services::scoped_posix::cond_timedwait))
+                schedule.sleep_on_condition(event, progress.caller, posix.condition_deadline(regs.fs));
+            else if (reason == "equeue_would_block" && !regs.r8)
+                schedule.sleep_on_queue(event, progress.caller);
+            else schedule.park(event, progress.caller);
             continue;
         }
         check(engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok &&
