@@ -1,5 +1,6 @@
 #include "scoped_entry.hpp"
 #include "runtime/session.hpp"
+#include "services/defaults.hpp"
 #include "services/init_env.hpp"
 
 #include <iostream>
@@ -116,7 +117,7 @@ constexpr uint64_t bias = 0x800000, data = 0x4000, entry = 0x1100, hle = traps +
 struct Application {
     Elf elf{0xfe10};
     loader::Plan plan;
-    Application(const services::NativeObjects& objects) {
+    Application(const services::NativeObjects& objects, std::string_view defaults_nid = {}) {
         using namespace loader;
         elf.put(24, entry);
         elf.segment(1, 1, 0x1000, 4096, 4096);
@@ -160,16 +161,17 @@ struct Application {
         m.relative = {{data, 0x1300}, {0x5078, 0x1200}};
         m.relocation_counts[8] = 2;
         m.symbols.emplace_back();
-        auto bind = [&](std::string nid, uint64_t pc, SymbolKind kind, int64_t addend = 0) {
+        auto bind = [&](std::string nid, uint64_t pc, SymbolKind kind, int64_t addend = 0,
+                        bool agc = false) {
             auto& b = plan.bindings.emplace_back();
             b.module = image.name;
-            b.symbol = nid + "#a#B";
+            b.symbol = nid + (agc ? "#C#D" : "#a#B");
             b.symbol_index = uint32_t(m.symbols.size());
             b.offset = data + b.symbol_index * 8;
             b.target = bias + b.offset;
             b.addend = addend;
-            b.type = !pc || nid == "bzQExy189ZI" ? 7 : 1;
-            b.required = {"libc.prx", 0x209, "257/1", kind, b.symbol};
+            b.type = agc || !pc || nid == "bzQExy189ZI" ? 7 : 1;
+            b.required = {agc ? "libSceAgc.prx" : "libc.prx", 0x209, "257/1", kind, b.symbol};
             b.deferred = !pc;
             if (pc) b.selected = Provider{b.required, ProviderSource::runtime, pc};
             b.decision = pc ? BindingDecision::bound : BindingDecision::deferred;
@@ -192,6 +194,15 @@ struct Application {
         bind(fallback->nid, fallback->address, SymbolKind::function);
         const auto stop = std::ranges::find(scoped_calls, true, &ScopedCall::terminal);
         bind(std::string(stop->nid), stop->pc, SymbolKind::function);
+        if (!defaults_nid.empty()) {
+            const auto agc = std::ranges::find(catalog.native_dependencies, "libSceAgc.prx",
+                                               &NativeDependency::dependency);
+            check(agc != catalog.native_dependencies.end(), "missing AGC dependency");
+            const auto offer = std::ranges::find(agc->exports, defaults_nid, &NativeExport::nid);
+            check(offer != agc->exports.end(), "missing AGC defaults provider");
+            plan.stateless_dependencies.insert(agc->dependency);
+            bind(offer->nid, offer->address, SymbolKind::function, 0, true);
+        }
     }
 };
 
@@ -243,6 +254,34 @@ auto run_entry(cpu::Engine& engine, const Application& app, const runtime::Prepa
 
 int main() try {
     const auto objects = backing();
+    for (bool internal : {false, true}) {
+        const Application with_defaults(objects, internal ? services::agc_internal_nid : services::agc_defaults_nid);
+        const auto& binding = with_defaults.plan.bindings.back();
+        const auto trap = user_trap + (internal ? 70 : 68);
+        check(internal ? services::agc_internal_binding(binding, trap) :
+                         services::agc_defaults_binding(binding, trap), "wrong AGC import identity");
+        auto guest = cpu::unicorn();
+        const auto prepared = prepare_scoped_entry(*guest, with_defaults.plan, with_defaults.elf.bytes, objects);
+        std::array<uint8_t, 8> slot{};
+        std::array<uint8_t, 2> stub{};
+        guest->read(binding.target, slot);
+        guest->read(trap, stub);
+        check(!guest->began_execution() && prepared.targets.at(trap) == &binding &&
+              std::bit_cast<uint64_t>(slot) == trap && stub == std::array<uint8_t, 2>{0xcc, 0xc3},
+              "wrong AGC defaults relocation or trap");
+        auto& memory = guest->memory();
+        std::array<uint8_t, 1> marker{0xa5};
+        for (bool local : {false, true}) {
+            const auto base = services::Defaults::get(*guest, 13, local);
+            check(base == (local ? 0x51200000 : 0x51000000) &&
+                  memory.write(base, marker) == cpu::CopyResult::protected_access &&
+                  memory.write(base + 0xbfff, marker) == cpu::CopyResult::protected_access,
+                  "unsafe AGC defaults mapping");
+            for (uint64_t offset = 0xc000; offset < 0x10000; offset += 4096)
+                check(memory.read(base + offset, marker) == cpu::CopyResult::unmapped,
+                      "AGC defaults guard mapped");
+        }
+    }
     Application app(objects);
     auto reject = [&](auto mutate, std::string_view reason) {
         auto bad = app;
@@ -306,6 +345,8 @@ int main() try {
           "missing tail or object relocation");
     std::array<uint8_t, 1> byte{};
     auto& mem = engine->memory();
+    for (auto base : {services::Defaults::public_base, services::Defaults::internal_base})
+        check(mem.read(base, byte) == cpu::CopyResult::unmapped, "unrequested AGC defaults mapped");
     check(mem.read(bias + 0x5080, byte) != cpu::CopyResult::ok &&
           mem.write(guard, byte) == cpu::CopyResult::protected_access &&
           mem.read(top - scoped_stack_size - 1, byte) == cpu::CopyResult::unmapped, "unsafe permissions");

@@ -210,6 +210,13 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     }
     scoped_detail::entry_contract(plan, elf);
     const auto returns = scoped_detail::callable(plan, objects);
+    const bool needs_defaults = returns.contains(user_trap + 68) || returns.contains(user_trap + 70);
+    if (needs_defaults) {
+        // Defaults::map uses a descriptor, gap and five data/guard pairs.
+        constexpr uint64_t extent = 12 * 0x4000;
+        for (auto base : {services::Defaults::public_base, services::Defaults::internal_base})
+            reserve(base, base + extent);
+    }
     for (const auto& s : m.segments) {
         if (!s.flags || !s.memsz) continue;
         const auto start = image.bias + s.vaddr, end = start + s.memsz;
@@ -221,6 +228,7 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
 
     objects.map(engine);
     if (needs_locale) map_locale_tables(engine);
+    if (needs_defaults) services::Defaults::map(engine);
     engine.map(scoped_errno_address, page, 6);
     engine.write(scoped_errno_address, std::array<uint8_t, 4>{});
     std::array<uint8_t, 8> canary;

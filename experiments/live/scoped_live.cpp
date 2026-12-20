@@ -287,7 +287,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = users.dispatch(nid, engine.memory(), regs);
             else if (pc == user_trap + 66 && b.required.module == "libSceAgc.prx" && nid == services::agc_init_nid)
                 value = agc.initialize(engine.memory(), regs.rdi, regs.rsi);
-            else if (pc == user_trap + 72 && b.required.module == "libSceAgc.prx" && nid == services::agc_trinity_nid)
+            else if (b.required.module == "libSceAgc.prx" &&
+                     ((pc == user_trap + 68 && nid == services::agc_defaults_nid) ||
+                      (pc == user_trap + 70 && nid == services::agc_internal_nid))) {
+                check(agc.initialized(), "invalid_agc_setup");
+                value = services::Defaults::get(engine, regs.rdi, pc == user_trap + 70);
+            } else if (pc == user_trap + 72 && b.required.module == "libSceAgc.prx" && nid == services::agc_trinity_nid)
                 value = agc.trinity(engine.memory(), regs.rdi);
             else if (b.required.module == "libSceVideoOut.prx" && video.handles(pc, nid))
                 value = video.dispatch(engine, mappings, nid, regs);
