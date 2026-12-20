@@ -375,7 +375,21 @@ static void partial_page(uint64_t size) {
     }
 }
 
+static void replace_translated_text() {
+    auto cpu = unicorn();
+    cpu->map(code, 4096, 5);
+    cpu->write(code, std::array<uint8_t, 4>{0xff, 0xc0, 0xeb, 0xfc}); // inc eax, loop
+    auto id = cpu->create({.rip = code});
+    auto warm = cpu->run(id, 4, Clock::now() + 1s);
+    expect(warm.reason == Reason::budget && warm.state.rax == 2, "text_warmup");
+    cpu->write(code + 2, std::array<uint8_t, 1>{0xcc});
+    auto next = cpu->run(id, 4, Clock::now() + 1s);
+    expect(next.reason == Reason::service && next.trap_pc == code + 2 &&
+           next.state.rip == code + 3 && next.state.rax == 3, "stale_translation");
+}
+
 int main() try {
+    replace_translated_text();
     vectors();
     partial_page(32);
     partial_page(31);

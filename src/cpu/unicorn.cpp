@@ -33,6 +33,7 @@ class CheckedMemory final : public GuestMemory {
     struct Mapping { uint64_t start; unsigned flags; bool gpu{}; };
     // Keyed by exclusive end. Unicorn rejects overlapping mappings.
     std::map<uint64_t, Mapping> mappings;
+    uint64_t immutable_end{};
     // Engine-local, direct-mapped instruction bytes. Keep tags contiguous
     // so invalidating every slot never touches the 64 KiB of text.
     static constexpr size_t page_size = 4096, slots = 16;
@@ -91,7 +92,17 @@ public:
         return bytes.data() + (pc - base);
     }
 
+    bool overlaps_immutable_code(uint64_t address, size_t size) const {
+        if (address >= immutable_end) return false;
+        for (auto it = mappings.upper_bound(address); it != mappings.end(); ++it) {
+            if (it->second.start > address && it->second.start - address >= size) break;
+            if ((it->second.flags & 3) == 1) return true;
+        }
+        return false;
+    }
+
     void record(uint64_t address, uint64_t size, unsigned flags) {
+        if ((flags & 3) == 1) immutable_end = std::max(immutable_end, address + size);
         invalidate_text();
         mappings.emplace(address + size, Mapping{address, flags});
     }
@@ -412,6 +423,10 @@ public:
 
     void write(uint64_t address, std::span<const uint8_t> bytes) override {
         if (bytes.empty()) return;
+        // Host writes can replace guest read-only instructions. Unicorn may
+        // retain their old translation even when the byte cache is invalid.
+        if (!threads.empty() && checked.overlaps_immutable_code(address, bytes.size()))
+            check(uc_ctl_flush_tb(engine.get()));
         checked.invalidate_write(address, bytes.size());
         check(uc_mem_write(engine.get(), address, bytes.data(), bytes.size()));
     }
