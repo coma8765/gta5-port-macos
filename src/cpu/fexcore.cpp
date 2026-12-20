@@ -153,7 +153,7 @@ unsigned decode(const uint8_t* p, FexRegs& r, uint16_t* zero_high = nullptr) {
             r.logical = family == 0x0c || family == 0x24 || family == 0x34 || family == 0xa8;
             return i + (!(op & 1) ? 1 : word ? 2 : 4);
         default:
-            if (word) return 0; // No other operand-size overrides admitted.
+            if (word && ((ext & 8) || (op != 0x89 && op != 0x8b))) return 0;
         }
     }
     if (!vex && op >= 0xb8 && op <= 0xbf) {
@@ -206,7 +206,8 @@ unsigned decode(const uint8_t* p, FexRegs& r, uint16_t* zero_high = nullptr) {
         }
         switch (op) {
         case 0x89: case 0x8b:
-            r.read |= (op == 0x89 ? reg : rm) & ~r.write;
+            // A word move merges the low 16 bits with the old destination.
+            r.read |= (word ? (reg | rm) : (op == 0x89 ? reg : rm)) & ~r.write;
             r.write |= op == 0x89 ? rm : reg;
             break;
         case 0x01: case 0x03: case 0x09: case 0x0b: case 0x21: case 0x23:
@@ -421,7 +422,8 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
             if (dependencies) {
                 if (!b.nmem) break;
                 const auto& prior = b.accesses[b.nmem - 1];
-                if (!FexAddress::can_forward(prior.op, prior.offset, b.size, dependencies)) break;
+                // The capture path only reads full 32/64-bit MOV results.
+                if (prior.op.word_move || !FexAddress::can_forward(prior.op, prior.offset, b.size, dependencies)) break;
             }
             const unsigned bit = 1u << m.reg;
             const unsigned occupied = m.inputs | (m.vex ? 0 : bit);
@@ -440,6 +442,8 @@ bool translate(Fragment& b, const uint8_t* src, unsigned span, bool aot) {
                 std::memcpy(b.prefix, b.bytes, 3);
                 b.prefix[3] = 0xcc;
             }
+            // Keep output pointing at REX for linked scratch relocation.
+            if (m.word_move) b.bytes[b.emitted++] = 0x66;
             b.accesses[b.nmem++] = {m, b.size, scratch, dependencies != 0, b.emitted};
             b.regs.read |= m.inputs & ~b.regs.write;
             if (m.vex) {
@@ -618,12 +622,16 @@ struct FexExecutor::Impl {
     static constexpr uint32_t high_guard = 1u << 23, unhandled_move = 1u << 22;
     static uint32_t leading_key(const uint8_t* src, unsigned span) {
         const unsigned end = std::min(span, 15u);
+        unsigned mov_map = 1;
         for (unsigned i = 0; i < end; ++i) {
             const unsigned op = src[i];
             if ((op & 0xf0) == 0x40) continue;
             switch (op) {
-            case 0x26: case 0x2e: case 0x36: case 0x3e: case 0x64: case 0x65:
-            case 0x66: case 0x67: case 0xf0: case 0xf2: case 0xf3: continue;
+            case 0x64: mov_map = 5; continue;
+            case 0x65: mov_map = 6; continue;
+            case 0x66: if (mov_map == 1) mov_map = 7; continue;
+            case 0x89: case 0x8b: return (mov_map << 8) | op;
+            case 0x26: case 0x2e: case 0x36: case 0x3e: case 0x67: case 0xf0: case 0xf2: case 0xf3: continue;
             case 0xc4: case 0xc5: return vex_key(src + i, end - i);
             case 0x0f:
                 if (++i == end) return 0;
@@ -673,7 +681,7 @@ struct FexExecutor::Impl {
                     (key >> 14) & 31, (key >> 6) & 255, (key >> 3) & 3,
                     (key >> 2) & 1, (key >> 5) & 1, forms[key & 3]);
             else if (key & 0xfff) {
-                static constexpr const char* maps[]{"", "", "0f", "0f38", "0f3a"};
+                static constexpr const char* maps[]{"", "", "0f", "0f38", "0f3a", "64", "65", "66"};
                 std::snprintf(encoding, sizeof(encoding), "op%s%02x", maps[(key >> 8) & 7], key & 255);
             }
             if (!row.empty()) row += ',';

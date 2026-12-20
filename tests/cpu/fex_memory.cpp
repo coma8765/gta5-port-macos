@@ -1,5 +1,6 @@
 #include "../../src/cpu/fex_memory.hpp"
 #include "../../src/cpu/fex_code.hpp"
+#include "../../src/cpu/fex_operand.hpp"
 
 #include <array>
 #include <chrono>
@@ -107,6 +108,59 @@ void backing() {
     check(rejected && !m.lookup(2 * page, 1, 4), "tail mapping published");
 }
 
+void word_moves() {
+    constexpr uint64_t code = 0x100000, end = base + 4 * page;
+    constexpr uint8_t program[]{
+        0x66,0x8b,0x07,             // mov ax,[rdi] (last two mapped bytes)
+        0x66,0x8b,0x10,             // mov dx,[rax] (depends on full merged RAX)
+        0x66,0x44,0x8b,0xc2,        // mov r8w,dx
+        0x66,0x45,0x89,0xc1,        // mov r9w,r8w
+        0x66,0x44,0x89,0x4f,0xfc,   // mov [rdi-4],r9w
+        0xcc
+    };
+    auto load = decode_operand(program);
+    check(load.length == 3 && load.width == 2 && load.word_move && load.inputs == 0x81,
+          "missing word destination input");
+    for (unsigned n = 0; n < load.length; ++n)
+        check(!decode_operand({program, n}).length, "truncated word load");
+    for (uint8_t prefix : {0x64, 0x65, 0x67, 0x48})
+        check(!decode_operand(std::array<uint8_t, 4>{0x66,prefix,0x8b,0x07}).length,
+              "mixed prefix admitted");
+
+    auto control = unicorn(), trial = fexcore();
+    auto run = [&](Engine& cpu) {
+        auto thread = cpu.create({.rip = code, .rax = base + 0xffff, .rdi = end - 2,
+                                  .rdx = 0x123456789abcdef0, .r8 = 0xabcdefff, .r9 = 0x9876543210000000});
+        return cpu.run(thread, 16, std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    };
+    for (auto* cpu : {control.get(), trial.get()}) {
+        cpu->map(code, page, 5);
+        cpu->map(base, 4 * page, 6);
+        cpu->write(code, program);
+        cpu->write(base + 8, std::array<uint8_t, 2>{0x34,0x12});
+        cpu->write(end - 6, std::array<uint8_t, 6>{0,0,0xaa,0xbb,8,0});
+    }
+    for (bool protect : {false, true}) {
+        if (protect) {
+            for (auto* cpu : {control.get(), trial.get()}) {
+                cpu->write(end - 6, std::array<uint8_t, 2>{0,0});
+                cpu->protect_data(base, 4 * page, 4);
+            }
+        }
+        auto x = run(*control), y = run(*trial);
+        check(x.reason == (protect ? Reason::fault : Reason::service) && x.reason == y.reason &&
+              x.fault_address == y.fault_address && x.detail == y.detail && x.state.rip == y.state.rip &&
+              x.state.rax == base + 8 && x.state.rax == y.state.rax && x.state.rdx == y.state.rdx &&
+              x.state.r8 == y.state.r8 && x.state.r9 == y.state.r9 && y.state.r9 == 0x9876543210001234,
+              "word move state mismatch");
+        std::array<uint8_t, 6> left{}, right{};
+        control->read(end - 6, left);
+        trial->read(end - 6, right);
+        check(left == right && left[0] == (protect ? 0 : 0x34) && left[2] == 0xaa && left[3] == 0xbb,
+              "word store extent mismatch");
+    }
+}
+
 void guest_store() {
     FexMemory m;
     auto cpu = shared_unicorn(m);
@@ -134,6 +188,7 @@ int main() try {
     translations();
     backing();
     guest_store();
+    word_moves();
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
     throw;

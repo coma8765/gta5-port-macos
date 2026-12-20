@@ -11,7 +11,7 @@ struct FexOperand {
     unsigned length{}, reg{}, width{};
     bool store{}, lea{}, wide{}, extended{}, arithmetic{}, compare{};
     uint8_t opcode{}, vex{};
-    bool unaligned{};
+    bool unaligned{}, word_move{};
     uint16_t inputs{};
     static constexpr uint8_t none = 16;
     uint8_t base{none}, index{none}, shift{};
@@ -42,7 +42,7 @@ inline FexOperand decode_address(std::span<const uint8_t> bytes, unsigned i, uns
     if (mod == 3) return {};
 
     op.reg = ((modrm >> 3) & 7) | ((rex & 4) << 1);
-    if (op.arithmetic || (op.store && !op.vex)) op.inputs |= 1u << op.reg;
+    if (op.arithmetic || op.word_move || (op.store && !op.vex)) op.inputs |= 1u << op.reg;
 
     unsigned base = modrm & 7;
     const bool sib = base == 4;
@@ -88,12 +88,20 @@ inline FexOperand decode_operand(std::span<const uint8_t> bytes) {
         i = bytes[0] == 0xc4 ? 3 : 2;
         if (i == 3 && (bytes[1] & 31) != 1) return {};
         rex = (~bytes[1] >> 5) & (i == 3 ? 7 : 4);
-    } else if ((bytes[0] & 0xf0) == 0x40) rex = bytes[i++];
+    } else {
+        if (bytes[0] == 0x66) ++i;
+        if ((bytes[i] & 0xf0) == 0x40) rex = bytes[i++];
+    }
     if (bytes.size() < i + 2) return {};
     FexOperand op;
     op.wide = rex & 8;
     op.width = op.wide ? 8 : 4;
     op.opcode = bytes[i++];
+    if (bytes[0] == 0x66) {
+        if (op.wide || (op.opcode != 0x8b && op.opcode != 0x89)) return {};
+        op.word_move = true;
+        op.width = 2;
+    }
     if (vex) {
         // C5 carries R in bit 7, while its implied W is zero.
         op.vex = bytes[i - 2] & (i == 3 ? 0x7f : 0xff);
