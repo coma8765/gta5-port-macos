@@ -1,0 +1,64 @@
+#!/bin/bash
+# Build only the embedded MIT-licensed FEXCore. No guest loader or Linux runtime.
+set -euo pipefail
+if [[ "$(uname -sm)" != "Darwin arm64" || $# != 1 ]]; then
+    echo "Usage on Apple Silicon: $0 /path/to/private-fex-prefix" >&2
+    exit 2
+fi
+here=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$1"
+prefix=$(cd "$1" && pwd)
+src="$prefix/source"
+build="$prefix/build"
+revision=f11af159d180c7f906b43c4fa3fd660f493ee18f
+if [[ ! -e "$src" ]]; then
+    git init -q "$src"
+    git -C "$src" remote add origin https://github.com/JackTYM/FEX.git
+    git -C "$src" fetch --depth 1 origin "$revision"
+    git -C "$src" checkout -q --detach "$revision"
+fi
+if [[ $(git -C "$src" rev-parse HEAD) != "$revision" ]]; then
+    echo "Unexpected FEX revision. Use a new prefix." >&2
+    exit 1
+fi
+# Gitlinks in the pinned tree select the exact dependency commits.
+git -C "$src" submodule update --init --depth 1 --jobs 4
+# Require the pinned source plus exactly our local changes on repeated builds.
+# Assemble the expected tree in a private index without staging changes for the user.
+(
+    cd "$src"
+    export GIT_INDEX_FILE="$prefix/expected-index"
+    git read-tree "$revision"
+    if [[ -f "$here/runtime.patch" ]]; then
+        if git diff --quiet; then
+            git apply "$here/runtime.patch"
+        fi
+        git apply --cached "$here/runtime.patch"
+    fi
+    git diff --quiet || { echo "Unexpected FEX edits. Use a fresh prefix." >&2; exit 1; }
+)
+
+cmake -S "$src" -B "$build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DENABLE_CCACHE=OFF -DENABLE_LTO=OFF -DBUILD_TESTING=OFF \
+    -DBUILD_FEXCONFIG=OFF -DBUILD_FEX_LINUX_TESTS=OFF -DBUILD_THUNKS=OFF \
+    -DENABLE_FEX_ALLOCATOR=OFF -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF -DENABLE_OFFLINE_TELEMETRY=OFF \
+    -DCMAKE_DISABLE_FIND_PACKAGE_fmt=ON -DCMAKE_DISABLE_FIND_PACKAGE_range-v3=ON \
+    -DCMAKE_DISABLE_FIND_PACKAGE_unordered_dense=ON -DCMAKE_DISABLE_FIND_PACKAGE_xxhash=ON
+cmake --build "$build" --target FEXCore JemallocLibs --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
+
+# Keep source and generated headers separate, mirroring FEX's include paths.
+mkdir -p "$prefix/include" "$prefix/lib"
+cd "$prefix"
+ln -sfn ../source/FEXCore/include/FEXCore include/FEXCore
+ln -sfn ../source/External/fmt/include/fmt include/fmt
+ln -sfn ../source/External/unordered_dense/include/ankerl include/ankerl
+ln -sfn build/include generated
+# Standalone static linkage preserves hardened runtime library validation with
+# the project's ad-hoc signatures. Fold in the pinned transitive archives.
+xcrun libtool -static -o lib/libFEXCore.a \
+    build/FEXCore/Source/{libFEXCore,libFEXCore_Base,libJemallocLibs}.a \
+    build/External/{fmt/libfmt,cephes/libcephes_128bit}.a \
+    build/External/xxhash/cmake_unofficial/libxxhash.a \
+    build/External/SoftFloat-3e/libsoftfloat_3e.a
+lipo lib/libFEXCore.a -verify_arch arm64
+printf 'FEXCore revision %s ready in %s\n' "$revision" "$prefix"

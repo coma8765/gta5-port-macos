@@ -1,0 +1,136 @@
+#include "ps5/cpu.hpp"
+
+#include <array>
+#include <chrono>
+#include <iostream>
+#include <stdexcept>
+#include <string_view>
+#include <tuple>
+#include <vector>
+
+using namespace ps5::cpu;
+using namespace std::chrono_literals;
+
+namespace {
+constexpr uint64_t code = 0x100000, page = 4096, data = code + page;
+using Bytes = std::vector<uint8_t>;
+
+void check(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+auto registers(const Registers& r) {
+    return std::tie(r.rip, r.rsp, r.fs, r.rax, r.rdi, r.r11, r.rsi, r.rdx, r.rcx, r.r8, r.r9, r.rbp);
+}
+
+void compare(Engine& reference, Engine& candidate, Registers start, uint64_t budget,
+             Reason expected, uint64_t stop = 0) {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    auto a = reference.create(start);
+    auto b = candidate.create(start);
+    auto step = [&](uint64_t count, uint64_t breakpoint, Reason reason) {
+        auto x = reference.run(a, count, deadline, breakpoint);
+        auto y = candidate.run(b, count, deadline, breakpoint);
+        check(x.reason == reason && x.reason == y.reason, "exit reason");
+        check(x.detail == y.detail && x.trap_pc == y.trap_pc && x.fault_address == y.fault_address,
+              "trap or fault mismatch");
+        if (registers(x.state) != registers(y.state)) {
+            std::array<uint8_t, 8> bytes{};
+            reference.read(start.rip, bytes);
+            std::cerr << std::hex << "entry=" << start.rip << " bytes=";
+            for (auto byte : bytes) std::cerr << ' ' << unsigned(byte);
+            auto print = [](const auto&... values) {
+                ((std::cerr << ' ' << values), ...);
+            };
+            std::cerr << "\nunicorn";
+            std::apply(print, registers(x.state));
+            std::cerr << "\nfexcore";
+            std::apply(print, registers(y.state));
+            std::cerr << std::dec << '\n';
+            throw std::runtime_error("register mismatch");
+        }
+        check(reference.began_execution() == candidate.began_execution(), "dispatch mismatch");
+        std::array<uint8_t, page> left{}, right{};
+        reference.read(data, left);
+        candidate.read(data, right);
+        check(left == right, "vector lanes or saved flags differ");
+    };
+    step(budget, stop, expected);
+    if (expected == Reason::budget || expected == Reason::stopped) step(64, 0, Reason::service);
+}
+
+void differential(bool aot) {
+    auto reference = unicorn();
+    auto candidate = fexcore(aot);
+    Bytes program{
+        0xc5,0xfe,0x6f,0x07,       // vmovdqu ymm0,[rdi]
+        0xc5,0xfe,0x6f,0x4f,0x20,  // vmovdqu ymm1,[rdi+32]
+        0xc5,0xf0,0x57,0xc0,       // vxorps xmm0,xmm1,xmm0 (source aliases destination)
+        0xc5,0xf9,0x6e,0xc8,       // vmovd xmm1,eax
+        0xc4,0xe1,0xf9,0x6e,0xd2,  // vmovq xmm2,rdx
+        0xc5,0xf9,0x7e,0xc9,       // vmovd ecx,xmm1
+        0xc4,0xc1,0xf9,0x7e,0xd0,  // vmovq r8,xmm2
+        0xc5,0xfe,0x7f,0x47,0x40,  // save all 256 bits to catch stale upper lanes
+        0xc5,0xfe,0x7f,0x4f,0x60,
+        0xc5,0xfe,0x7f,0x97,0x80,0,0,0,
+        0xcc,
+    };
+    const auto arithmetic = code + program.size();
+    for (uint8_t op : {0x89, 0x01, 0x29, 0x31, 0x09, 0x21, 0x39, 0x85}) {
+        program.insert(program.end(), {
+            0x49,0x89,0xc1, // mov r9,rax
+            0x49,op,0xd1,   // op r9,rdx
+            0x9c,0x59,      // pushfq, pop rcx
+            0xcc,
+        });
+    }
+    const auto fault = code + program.size();
+    program.insert(program.end(), {0x48,0x01,0xd0, 0x48,0x89,0xc1, 0x48,0x8b,0x00}); // load [rax]
+    const auto overwrite = code + program.size();
+    program.insert(program.end(), {
+        0x48,0x89,0xd0, 0x48,0x89,0xc8, // two writes to rax
+        0x48,0x39,0xc8, 0x48,0x85,0xd2, // only the last flags survive
+        0xc5,0xf8,0x57,0xc0, 0x9c,0x59,0xcc,
+    });
+    std::array<uint8_t, 64> seed{};
+    for (unsigned i = 0; i < seed.size(); ++i) seed[i] = 3 + 7 * i;
+    for (auto* engine : {reference.get(), candidate.get()}) {
+        engine->map(code, page, 1);
+        engine->map(data, page, 6);
+        engine->write(code, program);
+        engine->write(data, seed);
+    }
+    Registers start{.rip = code, .rsp = data + page, .rax = 0x7fffffffffffffff,
+                    .rdi = data, .rdx = 0xfedcba9876543210, .rcx = UINT64_MAX};
+    for (unsigned i = 0; i < 8; ++i) compare(*reference, *candidate, start, 32, Reason::service);
+    for (unsigned n = 1; n <= 10; ++n) compare(*reference, *candidate, start, n, Reason::budget);
+    compare(*reference, *candidate, start, 32, Reason::stopped, code + 17);
+    for (start.rip = arithmetic; start.rip < fault; start.rip += 9) {
+        for (unsigned i = 0; i < 8; ++i) {
+            start.rdx = i & 1 ? 1 : UINT64_MAX;
+            compare(*reference, *candidate, start, 16, Reason::service);
+        }
+        compare(*reference, *candidate, start, 1, Reason::budget);
+        compare(*reference, *candidate, start, 16, Reason::stopped, start.rip + 3);
+    }
+    start.rip = overwrite;
+    compare(*reference, *candidate, start, 32, Reason::service);
+    compare(*reference, *candidate, start, 1, Reason::budget);
+    compare(*reference, *candidate, start, 32, Reason::stopped, overwrite + 3);
+    // Privileged replacement must invalidate any previously selected plan.
+    for (auto* engine : {reference.get(), candidate.get()})
+        engine->write(overwrite + 5, Bytes{0xd0});
+    compare(*reference, *candidate, start, 32, Reason::service);
+    start.rip = fault;
+    start.rax = 0x200000;
+    for (unsigned i = 0; i < 8; ++i) compare(*reference, *candidate, start, 16, Reason::fault);
+}
+}
+
+int main() try {
+    differential(false);
+    differential(true);
+} catch (const std::runtime_error& error) {
+    if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
+    throw;
+}

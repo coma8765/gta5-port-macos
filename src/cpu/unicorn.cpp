@@ -1,4 +1,8 @@
 #include "ps5/cpu.hpp"
+#ifdef PS5_FEXCORE
+#include "fex_memory.hpp"
+#include "fexcore.hpp"
+#endif
 #include "vex.hpp"
 #include "aes_rounds.hpp"
 #include "forward_copy.hpp"
@@ -252,9 +256,16 @@ struct CheckedInstructionState {
 #endif
 
 // One owner runs and mutates the engine. Only cancel() may be called concurrently.
-class Unicorn final : public Engine, private CheckedInstructionState {
+class Unicorn : public Engine, private CheckedInstructionState {
     std::unique_ptr<uc_engine, decltype(&uc_close)> engine{nullptr, uc_close};
     CheckedMemory checked{*this};
+#ifdef PS5_FEXCORE
+    FexMemory* shared_memory{};
+protected:
+    FexExecutor* executor{};
+    uint64_t unspent() const { return remaining; }
+private:
+#endif
     Context initial{nullptr, uc_context_free};
     struct Thread {
         Context saved;
@@ -541,6 +552,9 @@ class Unicorn final : public Engine, private CheckedInstructionState {
 
     static void execute_instruction(uc_engine* uc, Unicorn& self, uint64_t pc, uint32_t size) {
         self.mark_started();
+#ifdef PS5_FEXCORE
+        if (self.executor && self.executor->execute(uc, pc, self.remaining, self.checkpoint, self.service_stop)) return;
+#endif
         if (size == 2 && self.blocks && pc % 4096 <= 4094) {
             const auto* code = self.checked.immutable_text(uc,pc);
             if (!code) return;
@@ -702,6 +716,10 @@ public:
         initial = snapshot();
     }
 
+#ifdef PS5_FEXCORE
+    explicit Unicorn(FexMemory& memory) : Unicorn() { shared_memory = &memory; }
+#endif
+
     GuestMemory& memory() override { return checked; }
 
     // Check the original access before MMIO-style alignment or splitting.
@@ -770,7 +788,19 @@ public:
         if (!size || ((address | size) & 4095) || size > UINT64_MAX - address || flags > 7)
             throw std::invalid_argument("invalid_mapping");
         unsigned prot = ((flags & 4) >> 2) | (flags & 2) | ((flags & 1) << 2);
-        check(uc_mem_map(engine.get(), address, size, prot));
+#ifdef PS5_FEXCORE
+        if (shared_memory) {
+            auto* bytes = shared_memory->map(address, size, flags);
+            auto result = uc_mem_map_ptr(engine.get(), address, size, prot, bytes);
+            if (result != UC_ERR_OK) {
+                shared_memory->discard_unpublished(address, size);
+                check(result);
+            }
+        } else
+#endif
+        {
+            check(uc_mem_map(engine.get(), address, size, prot));
+        }
         checked.record(address, size, flags);
     }
 
@@ -854,6 +884,9 @@ public:
     void protect_data(uint64_t address, uint64_t size, unsigned flags) override {
         finish_gpu_writes();
         checked.protect_data(engine.get(), address, size, flags);
+#ifdef PS5_FEXCORE
+        if (shared_memory) shared_memory->protect(address, size, flags);
+#endif
     }
 
     bool gpu_readable(uint64_t address, uint64_t size) const override {
@@ -1039,11 +1072,17 @@ public:
         auto& t = threads.at(thread);
         auto* context = t.saved.get();
         load_context(context);
+        remaining = budget;
         if (std::atomic_ref(cancelled).load()) return {Reason::cancelled, state(), "cancelled"};
         if (Clock::now() >= limit) return {Reason::cancelled, state(), "deadline"};
         if (!budget) return {Reason::budget, state(), {}};
+#ifdef PS5_FEXCORE
+        if (executor && executor->prepare(cancelled, limit)) {
+            if (std::atomic_ref(cancelled).load()) return {Reason::cancelled, state(), "cancelled"};
+            if (Clock::now() >= limit) return {Reason::cancelled, state(), "deadline"};
+        }
+#endif
         deadline = limit;
-        remaining = budget;
         checkpoint = stop;
         service_stop = t.service_stop;
         t.at_service = false;
@@ -1183,6 +1222,9 @@ public:
             };
         }
 #endif
+#if defined(PS5_FEXCORE) && defined(UC_X86_CHECKED_REGISTER_REUSE)
+        if (executor) preserves_globals = nullptr;
+#endif
 #ifdef PS5_NATIVE_RESIDENT_DISPATCH
         // Stops are checked in the adapter. An empty Unicorn exit set avoids
         // invalidating and resolving a dummy exit address after every run.
@@ -1214,7 +1256,37 @@ public:
     }
     void cancel() override { std::atomic_ref(cancelled).store(1); }
 };
+#ifdef PS5_FEXCORE
+// The backing must outlive uc_close. Keep one architectural context per
+// guest thread and one scratch FEX frame per single-owner engine.
+struct Backing { FexMemory pages; };
+class FexEngine final : private Backing, public Unicorn {
+    FexExecutor native;
+public:
+    void profile_frame(uint64_t sequence) override { native.frame(sequence); }
+    explicit FexEngine(bool aot) : Unicorn(pages), native(pages, aot) {
+        executor = &native;
+        enable_batches(rosetta::Backend::arm64);
+        enable_native_blocks();
+        std::fprintf(stderr, "CPU_BACKEND %s\n", aot ? "fexcore-aot" : "fexcore");
+    }
+    Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
+        native.begin();
+        auto result = Unicorn::run(thread, budget, limit, stop);
+        native.end(budget - unspent(), result.reason == Reason::budget);
+        return result;
+    }
+};
+#endif
 }
+
+#ifdef PS5_FEXCORE
+bool fexcore_available() { return true; }
+std::unique_ptr<Engine> fexcore(bool aot) { return std::make_unique<FexEngine>(aot); }
+#else
+bool fexcore_available() { return false; }
+std::unique_ptr<Engine> fexcore(bool) { throw std::runtime_error("fexcore_unavailable"); }
+#endif
 
 void enable_rosetta(Engine& engine) {
     dynamic_cast<Unicorn&>(engine).enable_batches(rosetta::Backend::rosetta);
@@ -1240,5 +1312,8 @@ void enable_native_instruction_guard(Engine& engine) {
     if (auto* backend = dynamic_cast<Unicorn*>(&engine)) backend->enable_native_instruction_guard();
 }
 
+#ifdef PS5_FEXCORE
+std::unique_ptr<Engine> shared_unicorn(FexMemory& memory) { return std::make_unique<Unicorn>(memory); }
+#endif
 std::unique_ptr<Engine> unicorn() { return std::make_unique<Unicorn>(); }
 }

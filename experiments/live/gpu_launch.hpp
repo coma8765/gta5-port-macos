@@ -9,6 +9,8 @@ namespace ps5::runtime::live_profile {
 struct GpuLaunch {
     bool realtime{};
     bool legacy{};
+    bool fexcore{};
+    bool fexcore_aot{};
     bool rosetta{};
     bool arm64_batches{};
     bool native_blocks{};
@@ -34,13 +36,19 @@ inline GpuLaunch gpu_launch(int argc, const char* const* argv, const std::filesy
 
 // The CPU selector precedes the GPU mode, including the legacy and stepped protocols.
 inline GpuLaunch select_launch(int& argc, char** argv, const std::filesystem::path& build) {
-    auto selector = [](std::string_view arg) {
-        return arg == "--experimental-rosetta" || arg == "--experimental-arm64-batching" ||
+    auto fexcore = [](std::string_view arg) {
+        return arg == "--experimental-fexcore" || arg == "--experimental-fexcore-aot";
+    };
+    auto selector = [fexcore](std::string_view arg) {
+        return fexcore(arg) || arg == "--experimental-rosetta" ||
+               arg == "--experimental-arm64-batching" ||
                arg == "--unset-experimental-arm64-batching" || arg == "--experimental-native-blocks";
     };
     const bool execute = argc > 2 && std::string_view(argv[2]) == "--execute-launch";
     const std::string_view cpu = argc > 3 ? argv[3] : "";
     if (selector(cpu)) {
+        if (!execute && fexcore(cpu))
+            throw std::invalid_argument("fexcore_requires_execute_launch");
         if (!execute)
             throw std::invalid_argument(cpu == "--experimental-rosetta"
                 ? "rosetta_requires_execute_launch" : "arm64_batches_require_execute_launch");
@@ -50,9 +58,12 @@ inline GpuLaunch select_launch(int& argc, char** argv, const std::filesystem::pa
         --argc;
     }
     auto launch = gpu_launch(argc, argv, build);
+    launch.fexcore = fexcore(cpu);
+    launch.fexcore_aot = cpu == "--experimental-fexcore-aot";
     launch.rosetta = cpu == "--experimental-rosetta";
     launch.native_blocks = cpu == "--experimental-native-blocks" || (launch.realtime && !selector(cpu));
-    launch.arm64_batches = execute && !launch.rosetta && cpu != "--unset-experimental-arm64-batching";
+    launch.arm64_batches = execute && !launch.fexcore && !launch.rosetta &&
+                           cpu != "--unset-experimental-arm64-batching";
     return launch;
 }
 }

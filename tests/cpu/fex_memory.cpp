@@ -1,0 +1,85 @@
+#include "../../src/cpu/fex_memory.hpp"
+
+#include <array>
+#include <chrono>
+#include <stdexcept>
+#include <string_view>
+
+using namespace ps5::cpu;
+
+namespace {
+void check(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+constexpr uint64_t page = 4096;
+constexpr uint64_t base = 0x1000020000;
+
+void backing() {
+    FexMemory m;
+    auto cpu = shared_unicorn(m);
+    cpu->map(base, 8 * page, 6);
+    auto* bytes = m.lookup(base, 8 * page, 6);
+    check(bytes && !m.immutable(base, 1), "missing writable backing");
+    check(!m.lookup(base - 1, 2, 4) && !m.lookup(base + 8 * page - 1, 2, 4), "mapping overrun");
+    check(!m.lookup(UINT64_MAX, 2, 4) && !m.lookup(base, 0, 4), "invalid range accepted");
+    check(!m.lookup(base, 1, 0) && !m.lookup(base, 1, 1), "invalid permission accepted");
+    check(!m.lookup(reinterpret_cast<uintptr_t>(bytes), 1, 4), "host pointer accepted");
+
+    bytes[5 * page] = 19;
+    cpu->protect_data(base + 4 * page, 4 * page, 4);
+    const auto crossing = base + 4 * page - 1;
+    check(!m.lookup(crossing, 2, 2) && m.lookup(crossing, 2, 4), "mixed protection range");
+    std::array<uint8_t, 1> data{};
+    check(cpu->memory().read(base + 5 * page, data) == CopyResult::ok && data[0] == 19,
+          "split lost native write");
+    cpu->protect_data(base + 4 * page, 4 * page, 6);
+    check(m.lookup(base + 5 * page, 1, 6) == bytes + 5 * page, "stale protection");
+    check(cpu->memory().write(base + 5 * page, std::array<uint8_t, 1>{11}) == CopyResult::ok &&
+          bytes[5 * page] == 11, "service write lost");
+
+    cpu->map(0, page, 1);
+    cpu->map(page, page, 7);
+    check(m.immutable(0, 1) && !m.lookup(0, 1, 4), "execute-only permissions");
+    check(!m.immutable(page, 1) && !m.lookup(page, 1, 2) && !m.lookup(page, 1, 7),
+          "native writable text");
+    check(!m.lookup(page - 1, 2, 1), "adjacent allocations joined");
+    cpu->map_tail(2 * page, 3);
+    bool rejected = false;
+    try {
+        cpu->map(2 * page, page, 6);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    check(rejected && !m.lookup(2 * page, 1, 4), "tail mapping published");
+}
+
+void guest_store() {
+    FexMemory m;
+    auto cpu = shared_unicorn(m);
+    constexpr uint64_t code = 0x100000;
+    cpu->map(code, page, 5);
+    cpu->map(base, 4 * page, 6);
+    cpu->write(code, std::array<uint8_t, 4>{0xc6, 0x07, 42, 0xcc}); // mov byte [rdi],42; int3
+    auto* bytes = m.lookup(base, 1, 6);
+    check(bytes && !*bytes, "nonzero fresh mapping");
+    auto run = [&] {
+        auto thread = cpu->create({.rip = code, .rdi = base});
+        return cpu->run(thread, 4, std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    };
+    check(run().reason == Reason::service && *bytes == 42, "fallback write not shared");
+    *bytes = 1;
+    cpu->protect_data(base, 4 * page, 4);
+    auto fault = run();
+    check(fault.reason == Reason::fault && fault.detail == "write_protected" &&
+          fault.fault_address == base && *bytes == 1 && !m.lookup(base, 1, 2), "write protection lost");
+}
+}
+
+int main() try {
+    backing();
+    guest_store();
+} catch (const std::runtime_error& error) {
+    if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
+    throw;
+}

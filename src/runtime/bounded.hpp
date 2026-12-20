@@ -53,6 +53,8 @@ struct Limits {
     std::function<void(const Result&)> record_submission_attempt{};
     bool record_draw_inputs{}; // Explicit live PS5S file requests only.
     bool dynamic_agc{}; // Opt-in ABI-level AGC dispatch; standard mode is unchanged.
+    bool experimental_fexcore{};
+    bool experimental_fexcore_aot{};
     bool experimental_rosetta{};
     bool experimental_arm64_batches{};
     bool experimental_native_blocks{};

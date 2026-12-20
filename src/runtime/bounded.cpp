@@ -530,6 +530,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
                 // preceding submission, even with disjoint guest accesses.
                 engine.finish_gpu_writes();
                 if (limits.profile_live_cpu) {
+                    engine.profile_frame(sequence);
                     auto& timing = result.live_cpu_timing.emplace();
                     if (prior_completion) timing.guest_and_services_us = elapsed_microseconds(Clock::now() - *prior_completion);
                     timing.unicorn_us = elapsed_microseconds(engine_time);

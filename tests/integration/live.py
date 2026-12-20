@@ -140,6 +140,17 @@ else:
             raise ValueError("missing mode accepted")
         if b"--no-worker-optimizations" not in usage.stderr:
             raise ValueError("worker optimization switch missing from usage")
+        for selector in ("--experimental-fexcore", "--experimental-fexcore-aot"):
+            if selector.encode() + b" |" not in usage.stderr:
+                raise ValueError("FEXCore selector missing from usage")
+            # Disabled builds must reject the selector before qualification. Enabled
+            # builds must consume it and reach the deliberate invalid frame limit.
+            probe = subprocess.run([sys.argv[1], path, "--execute-launch", selector,
+                                    "--experimental-realtime", scratch, "--experimental-frame-lag=0",
+                                    "--realtime-frames", "0"], stderr=subprocess.PIPE, timeout=5)
+            expected = {b"reason=fexcore_unavailable", b"reason=invalid_realtime_frame_limit"}
+            if probe.returncode != 2 or expected.isdisjoint(probe.stderr.splitlines()):
+                raise ValueError("FEXCore selector was not handled before execution")
         # Trigger the post-parse gameplay check without starting the GPU or guest.
         for flags in (["--no-worker-optimizations", "--experimental-frame-lag=0"],
                       ["--experimental-frame-lag=1", "--no-worker-optimizations"]):
