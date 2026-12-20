@@ -2,10 +2,10 @@
 #import <CommonCrypto/CommonDigest.h>
 
 #include "realtime_shader_cache.hpp"
+#include "realtime_shader_cache_entries.hpp"
 
 #include <fstream>
 #include <map>
-#include <unordered_map>
 #include <unordered_set>
 
 namespace ps5::gpu {
@@ -60,7 +60,7 @@ using LibraryDigest = std::array<unsigned char, CC_SHA256_DIGEST_LENGTH>;
 }
 
 struct RealtimeShaderCache::State {
-    std::unordered_map<std::string, OrderedReplayArtifact> entries;
+    RealtimeShaderCacheEntries entries;
 };
 
 RealtimeShaderCache::RealtimeShaderCache(const std::filesystem::path& directory)
@@ -112,13 +112,13 @@ RealtimeShaderCache::RealtimeShaderCache(const std::filesystem::path& directory)
                 if (!inserted && *existing->second != library)
                     fail("conflicting_realtime_shader_library", draw->offset);
                 artifact.library = existing->second;
-                if (state->entries.size() >= 1024) fail("realtime_shader_index_entry_limit");
-                if (!state->entries.try_emplace(key, std::move(artifact)).second)
+                if (state->entries.size() >= RealtimeShaderCacheEntries::limit) fail("realtime_shader_index_entry_limit");
+                if (!state->entries.seed(key, std::move(artifact)))
                     fail("duplicate_realtime_shader_index_key", draw->offset);
             }
             if (ordinal != artifacts.size() || !pending.empty()) fail("realtime_shader_index_coverage");
         }
-        if (state->entries.empty()) fail("empty_realtime_shader_index");
+        if (state->entries.size() == 0) fail("empty_realtime_shader_index");
     }
 }
 
@@ -126,9 +126,8 @@ RealtimeShaderCache::~RealtimeShaderCache() = default;
 
 void RealtimeShaderCache::remember(const SubmissionCapture& capture, const CommandEvent& event,
                                    const OrderedReplayArtifact& artifact) {
-    if (state->entries.size() >= 1024) return;
     const auto snapshots = resources(capture);
-    state->entries.try_emplace(realtime_shader_key(capture, event, snapshots), artifact);
+    state->entries.remember(realtime_shader_key(capture, event, snapshots), artifact);
 }
 
 RealtimeShaderCache::Frame::Frame(const RealtimeShaderCache& cache, const SubmissionCapture& capture)
@@ -136,10 +135,10 @@ RealtimeShaderCache::Frame::Frame(const RealtimeShaderCache& cache, const Submis
 
 OrderedReplayArtifact RealtimeShaderCache::Frame::bind(const CommandEvent& event) {
     const auto key = keys.key(event);
-    const auto found = cache.state->entries.find(key);
-    if (found == cache.state->entries.end()) fail("realtime_shader_cache_miss", event.offset);
+    const auto* found = cache.state->entries.lookup(key);
+    if (!found) fail("realtime_shader_cache_miss", event.offset);
 
-    auto result = found->second;
+    auto result = *found;
     result.draw.queue = capture.queue_id;
     result.draw.sequence = capture.sequence;
     result.draw.packet_word_offset = event.offset;

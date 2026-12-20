@@ -36,6 +36,29 @@ inline constexpr std::array math_bindings{
     std::pair{services::MathOp::cos, services::cos_binding},
     std::pair{services::MathOp::sin, services::sin_binding}
 };
+
+struct ScalarImport {
+    Service service;
+    uint64_t operation{};
+};
+
+// Keep cached live dispatch and per-call continuation on the same ABI table.
+// Each caller must still establish the active frame, slot, call and return.
+inline std::optional<ScalarImport> scalar_import(const loader::Binding& binding, uint64_t pc) {
+    for (const auto& [op, matches] : math_bindings)
+        if (matches(binding, pc)) return ScalarImport{Service::scalar_math, uint64_t(op)};
+    for (size_t i = 0; i < services::float_math_imports.size(); ++i)
+        if (services::float_math_imports[i].matches(binding, pc))
+            return ScalarImport{Service::float_math, i};
+    if (services::ldexp_binding(binding, pc)) return ScalarImport{Service::ldexp};
+    if (services::powf_binding(binding, pc)) return ScalarImport{Service::powf};
+    if (services::sinf_binding(binding, pc)) return ScalarImport{Service::sinf};
+    if (services::cosf_binding(binding, pc)) return ScalarImport{Service::cosf};
+    if (services::fmodf_binding(binding, pc)) return ScalarImport{Service::fmodf};
+    if (services::remainderf_binding(binding, pc)) return ScalarImport{Service::remainderf};
+    return std::nullopt;
+}
+
 // The profiled update copies cross between a live persistent allocation
 // and a by-value stack record. Neither endpoint may come from temporary storage.
 inline bool matches_update_copy(const PlatformCall& site, const cpu::Registers& r,
@@ -87,26 +110,9 @@ inline std::optional<PlatformCall> next_libc_call(const LibcContinuation& ranges
         return PlatformCall{Service::thread_id, pc, ret, r.rsp, 0};
     // Pure scalar operation. The dispatcher verifies the direct call,
     // PLT binding, active frame and guest RET at every caller.
-    if (ret >= ranges.image_begin && ret < ranges.image_end) {
-        for (const auto& [op, matches] : math_bindings)
-            if (matches(binding, pc))
-                return PlatformCall{Service::scalar_math, pc, ret, r.rsp, static_cast<uint64_t>(op)};
-        for (size_t i = 0; i < services::float_math_imports.size(); ++i)
-            if (services::float_math_imports[i].matches(binding, pc))
-                return PlatformCall{Service::float_math, pc, ret, r.rsp, i};
-    }
-    if (services::ldexp_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
-        return PlatformCall{Service::ldexp, pc, ret, r.rsp, 0};
-    if (services::powf_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
-        return PlatformCall{Service::powf, pc, ret, r.rsp, 0};
-    if (services::sinf_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
-        return PlatformCall{Service::sinf, pc, ret, r.rsp, 0};
-    if (services::cosf_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
-        return PlatformCall{Service::cosf, pc, ret, r.rsp, 0};
-    if (services::fmodf_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
-        return PlatformCall{Service::fmodf, pc, ret, r.rsp, 0};
-    if (services::remainderf_binding(binding, pc) && ret >= ranges.image_begin && ret < ranges.image_end)
-        return PlatformCall{Service::remainderf, pc, ret, r.rsp, 0};
+    if (ret >= ranges.image_begin && ret < ranges.image_end)
+        if (const auto scalar = scalar_import(binding, pc))
+            return PlatformCall{scalar->service, pc, ret, r.rsp, scalar->operation};
     if (services::malloc_binding(binding, pc) && r.rdi && r.rdi <= services::Heap::capacity)
         return PlatformCall{Service::allocate, pc, ret, r.rsp, 0, 0, r.rdi};
     if (services::realloc_binding(binding, pc) && r.rsi && r.rsi <= services::Heap::capacity) {
