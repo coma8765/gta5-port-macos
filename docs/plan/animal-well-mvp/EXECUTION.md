@@ -44,6 +44,53 @@ service, connected handle and typed payload. They leave the pad input sample
 untouched and perform no host peripheral I/O. The report counts their verified
 returns under `pad_feedback_calls`.
 
+### In-process Metal experiment
+
+Use a signed Release build with the private SMEM collector configured. Build
+`ps5_live` and `realtime_shader_keys`. Prepare a local shader index from accepted
+capture directories with verified shader packs. Keep the source directories
+available while launching. The runtime selects a translation using the current
+draw's shader code and inputs, then supplies current guest resource bytes to
+Metal. An unknown shader variant stops the run.
+
+```sh
+python3 -B tools/anyps5/realtime_shader_index.py \
+  --keys BUILD/experiments/gpu/realtime_shader_keys --output CACHE ACCEPTED_DIRS...
+BUILD/ps5_live IMAGE --execute-launch --experimental-realtime CACHE \
+  --headless-audio --realtime-frames 150
+```
+
+The experiment emits an `RT_FRAME` JSON record on stderr after each Metal
+completion, guest resource and label write, and checked submission return.
+Use flips 1–30 for warm-up and 31–150 for the throughput measurement.
+`--realtime-samples NEW_DIR` saves packed RGBA readbacks for flips 1, 21, 962,
+and 963 when reached. These are headless readbacks. Keep sample and source
+files private.
+
+### Stepping a headless gameplay session
+
+With the real-time option and silent audio enabled, add
+`--realtime-gameplay NEW_DIR --realtime-frames N` for the experimental
+menu and input test. This mode requires a fresh directory, a matching
+menu readback at submission 963, and the local shader export service
+for new shader variants. It sends Cross at the verified menu. Each
+subsequent changed nonblack image emits `RT_DECISION N` on stderr.
+Write `NEW_DIR/N/step-control` atomically within ten minutes. Its two
+newline-terminated lines contain the action and the lowercase SHA-256
+of that frame's `registration.json`, including the final newline.
+
+Use `advance`, `stop`, `cross`, `right`, or `jump-right`. Cross lasts one
+pad sample. Right holds D-pad right and full positive left-stick X for
+24 retired frames, including repeated and black frames. The combined
+action starts both together. The next decision follows the hold.
+`PAD_RELEASE` reports the sample count. These inputs do not prove visible
+movement.
+
+Add `--compact-readbacks` to store changed images after the menu as
+zlib-compressed RGBA8 in `pixels.z`, with the uncompressed SHA-256 in
+`hash`. This omits full submission and tiled copies for these images.
+The menu and shader requests keep their normal capture formats.
+
 ## E2. Record comparable runs
 
 Create a private manifest per run. The fields below are a proposed reporting format. Instrumentation that does not yet exist must report unavailable measurements explicitly.

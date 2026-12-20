@@ -62,6 +62,11 @@ struct Engine {
     virtual void set_r11(unsigned thread, uint64_t value) = 0;
     virtual Exit run(unsigned thread, uint64_t budget,
                      std::chrono::steady_clock::time_point deadline, uint64_t stop = 0) = 0;
+    // Optional exact C3 at a paused, verified service trap. A declining
+    // engine leaves the context untouched for the ordinary dispatch.
+    virtual std::optional<Exit> try_checked_service_ret(
+            unsigned, uint64_t, std::chrono::steady_clock::time_point,
+            uint64_t, const Exit&) { return std::nullopt; }
     // True once an instruction passed the dispatch guards, even if it faulted.
     virtual bool began_execution() const = 0;
     virtual void cancel() = 0;
@@ -69,4 +74,5 @@ struct Engine {
 std::unique_ptr<Engine> unicorn();
 void enable_rosetta(Engine&);
 void enable_loop_batching(Engine&);
+void enable_native_instruction_guard(Engine&);
 }

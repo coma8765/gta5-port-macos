@@ -42,21 +42,22 @@ void check_binding(std::string symbol, auto accept, auto other) {
 struct Memory final : cpu::GuestMemory {
     std::vector<uint8_t> bytes = std::vector<uint8_t>(64);
     size_t writable_end = 56;
+    uint64_t base{};
     unsigned reads{}, writes{};
 
     cpu::CopyResult read(uint64_t address, std::span<uint8_t> out) override {
         ++reads;
-        if (address > bytes.size() || out.size() > bytes.size() - address)
+        if (address < base || address - base > bytes.size() || out.size() > bytes.size() - (address - base))
             return cpu::CopyResult::unmapped;
-        std::copy_n(bytes.data() + address, out.size(), out.data());
+        std::copy_n(bytes.data() + (address - base), out.size(), out.data());
         return cpu::CopyResult::ok;
     }
 
     cpu::CopyResult write(uint64_t address, std::span<const uint8_t> in) override {
         ++writes;
-        if (address > writable_end || in.size() > writable_end - address)
+        if (address < base || address - base > writable_end || in.size() > writable_end - (address - base))
             return cpu::CopyResult::protected_access;
-        std::copy(in.begin(), in.end(), bytes.data() + address);
+        std::copy(in.begin(), in.end(), bytes.data() + (address - base));
         return cpu::CopyResult::ok;
     }
 };
@@ -201,6 +202,44 @@ void check_memset() {
     reject(49, 0, 8, "memset_write_denied");
     reject(UINT64_MAX - 2, 0, 8, "memset_write_denied");
 }
+
+void check_owned_memset() {
+    constexpr uint64_t length = 1'700'688;
+    Heap heap;
+    const auto block = heap.malloc(length + 1);
+    const auto next = heap.malloc(length);
+    require(block == Heap::base && next, "invalid heap fixture");
+    Memory memory;
+    memory.base = block;
+    memory.bytes.assign(2 * length + Heap::alignment * 2, 0xa5);
+    memory.writable_end = memory.bytes.size();
+    auto reject = [&](uint64_t addr, uint64_t value, std::string_view reason) {
+        const auto before = memory.bytes;
+        try {
+            guest_owned_memset(memory, heap, addr, value, length);
+        } catch (const std::runtime_error& e) {
+            if (e.what() != reason) throw;
+            require(memory.bytes == before, "partial checked bulk zero");
+            return;
+        }
+        throw std::runtime_error("unexpected checked bulk zero success");
+    };
+    reject(block + 1, 1, "memset_limit");
+    reject(block + 2, 0, "memset_limit"); // End enters allocator padding.
+    heap.free(next);
+    reject(next, 0, "memset_limit");
+    require(!memory.writes, "access before heap validation");
+    memory.writable_end = length;
+    reject(block + 1, 0, "memset_write_denied");
+    memory.writable_end = memory.bytes.size();
+    memory.writes = 0;
+    require(guest_owned_memset(memory, heap, block + 1, 0, length) == block + 1,
+            "checked bulk zero returned wrong destination");
+    require(memory.bytes.front() == 0xa5 && memory.bytes[length + 1] == 0xa5 &&
+            std::all_of(memory.bytes.begin() + 1, memory.bytes.begin() + 1 + length,
+                        [](uint8_t value) { return value == 0; }) &&
+            memory.writes == 1, "checked bulk zero changed guards or used multiple writes");
+}
 }
 
 int main() {
@@ -214,4 +253,5 @@ int main() {
     check_bulk_zero(4'634'048);
     check_bulk_zero(8 * 1024 * 1024);
     check_memset();
+    check_owned_memset();
 }

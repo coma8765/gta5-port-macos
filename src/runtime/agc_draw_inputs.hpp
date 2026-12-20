@@ -40,7 +40,7 @@ inline void validate_dynamic_fill_output(const services::DirectMemory& direct,
         const gpu::SubmissionCapture& capture, uint64_t dcb_top,
         gpu::FramePolicy policy = gpu::FramePolicy::profiled,
         const DynamicVertexAuthority* authority = nullptr, bool geometry_only = false,
-        GeometryCaptureResult* geometry_result = nullptr) {
+        GeometryCaptureResult* geometry_result = nullptr, bool reuse_geometry_plan = false) {
     using namespace gpu;
     if (capture.origin != Origin::live) throw Error{"expected_live_submission", 8};
 
@@ -70,7 +70,10 @@ inline void validate_dynamic_fill_output(const services::DirectMemory& direct,
 
     // Resolve registered programs and exact scalar intervals before
     // authorizing any reads. This includes already captured inputs.
-    const auto plan = geometry_only ? draw_detail::collect_geometry(capture) : draw_requirements(capture, policy);
+    std::vector<draw_detail::FillWrite> geometry_writes;
+    const auto plan = reuse_geometry_plan
+        ? draw_detail::plan_geometry_capture(capture, geometry_writes, true)
+        : geometry_only ? draw_detail::collect_geometry(capture) : draw_requirements(capture, policy);
     for (std::size_t i = 0; i < plan.ranges.size(); ++i) {
         const auto& [address, size, captured] = plan.ranges[i];
         // The DCB includes its inactive gap and every tail slot. An
@@ -97,17 +100,19 @@ inline void validate_dynamic_fill_output(const services::DirectMemory& direct,
             throw Error{"unreadable_draw_input", index, address, size, "resource"};
         return result;
     };
-    auto staged = geometry_only ? capture_geometry_inputs(capture, read,
-        [&](const gpu::BufferExtent& output, std::size_t offset) {
-            validate_dynamic_fill_output(direct, engine, bottom, dcb_top, output, offset);
-        })
-                                : capture_draw_inputs(capture, read, policy);
+    auto validate_write = [&](const gpu::BufferExtent& output, std::size_t offset) {
+        validate_dynamic_fill_output(direct, engine, bottom, dcb_top, output, offset);
+    };
+    auto staged = reuse_geometry_plan
+        ? draw_detail::stage_draw_inputs(capture, plan, geometry_writes, read, validate_write)
+        : geometry_only ? capture_geometry_inputs(capture, read, validate_write)
+                        : capture_draw_inputs(capture, read, policy);
 
     if (policy == gpu::FramePolicy::generic) {
-        const auto fill_writes = gpu::draw_detail::collect_geometry_fill_writes(capture);
+        if (!reuse_geometry_plan) geometry_writes = gpu::draw_detail::collect_geometry_fill_writes(capture);
         auto check_fill_alias = [&](gpu::Address address, std::size_t bytes) {
             const gpu::BufferExtent input{address, 1, 1, bytes};
-            for (const auto& write : fill_writes)
+            for (const auto& write : geometry_writes)
                 if (gpu::fill_overlaps(write.extent, input.address, input.size))
                     throw Error{"fill_resource_alias", write.offset, address, bytes, "resource"};
         };
@@ -146,7 +151,7 @@ inline void validate_dynamic_fill_output(const services::DirectMemory& direct,
                 (range.selected_address < dcb_top && bottom < range.selected_address + range.selected_bytes))
                 throw Error{"unowned_vertex_data", draw.offset, range.selected_address,
                             range.selected_bytes, "resource"};
-            const auto descriptor_data = std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(words.data()),
+            auto descriptor_data = std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(words.data()),
                                                                reinterpret_cast<const uint8_t*>(words.data()) + sizeof(words));
             bool descriptor_existing = false;
             try {
@@ -159,7 +164,7 @@ inline void validate_dynamic_fill_output(const services::DirectMemory& direct,
             if (!descriptor_existing && std::ranges::none_of(descriptor_reads, [&](const auto& prior) {
                     return prior.address == descriptor_address && prior.bytes == 32;
                 }))
-                descriptor_reads.push_back({descriptor_address, 32, descriptor_data, false});
+                descriptor_reads.push_back({descriptor_address, 32, std::move(descriptor_data), false});
             bool vertex_existing = false;
             try {
                 gpu::resource_range(range.selected_address, range.selected_bytes, staged_snapshots);
@@ -222,7 +227,7 @@ inline void validate_dynamic_fill_output(const services::DirectMemory& direct,
         }
         for (auto& read_range : descriptor_reads) {
             if (read_range.existing) continue;
-            gpu::Resource resource{read_range.address, read_range.data};
+            gpu::Resource resource{read_range.address, std::move(read_range.data)};
             staged.resources.push_back(std::move(resource));
         }
         for (auto& read_range : vertex_reads) {
@@ -282,11 +287,11 @@ inline void validate_dynamic_fill_output(const services::DirectMemory& direct,
 [[nodiscard]] inline GeometryCaptureResult capture_agc_geometry_inputs(
         cpu::Engine& engine, const services::DirectMemory& direct,
         const gpu::SubmissionCapture& capture, uint64_t dcb_top,
-        const DynamicVertexAuthority& authority) {
-    GeometryCaptureResult result{capture, std::nullopt};
+        const DynamicVertexAuthority& authority, bool reuse_geometry_plan = false) {
+    GeometryCaptureResult result{};
     result.capture = capture_agc_draw_inputs_impl(engine, direct, capture, dcb_top,
                                                   gpu::FramePolicy::generic, &authority, true,
-                                                  &result);
+                                                  &result, reuse_geometry_plan);
     return result;
 }
 }

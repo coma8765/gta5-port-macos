@@ -1,0 +1,75 @@
+#pragma once
+
+#include "runtime/bounded.hpp"
+#include "runtime/submission_registration.hpp"
+
+#include <memory>
+
+namespace ps5::runtime::live_profile {
+
+struct RealtimeSubmission {
+    const gpu::SubmissionCapture& capture;
+    const services::VideoBuffers::Registration& registration;
+    const gpu::FrameCommands& frame;
+    const RegisteredAttachment& attachment;
+    std::span<const LinearSampledBacking> sampled_backings;
+    bool after_suspend;
+    const Result& result;
+};
+
+struct RealtimeResource {
+    gpu::Address address;
+    std::span<const uint8_t> bytes; // Guest layout, including tiled padding.
+    std::size_t writer_offset, version;
+    bool last_draw;
+};
+
+struct RealtimeLabel {
+    gpu::Address address;
+    std::size_t offset, bytes;
+    uint64_t value;
+    bool operator==(const RealtimeLabel&) const = default;
+};
+
+struct RealtimeCompletion {
+    gpu::Word queue{}, sequence{}, flip_handle{}, flip_slot{};
+    std::size_t flip_offset{}, attachment_writer_offset{};
+    gpu::TiledSurface surface{};
+    std::vector<RealtimeResource> resources;
+    std::vector<RealtimeLabel> labels;
+    std::span<const uint8_t> rgba; // Actual packed Metal readback of surface.
+    // Keeps resource and pixel spans valid through retirement and observation.
+    std::shared_ptr<const void> byte_storage;
+    uint64_t plan_us{}, encode_us{}, wait_us{}, readback_us{};
+    uint64_t gpu_us{}; // Command-buffer execution time when available.
+    uint64_t gpu_commit_ns{}, gpu_complete_ns{}; // Host steady clock.
+};
+
+// Called on a serial worker. The submission and its bytes remain valid until
+// this function returns. Return only after Metal has completed successfully.
+using RealtimeRender = std::function<RealtimeCompletion(const RealtimeSubmission&, std::stop_token)>;
+
+struct RealtimeFrameTiming {
+    gpu::Word queue, sequence, slot;
+    std::size_t flip_offset;
+    uint64_t ticket, submit_ns, retire_ns;
+    uint64_t renderer_us, gpu_us, guest_writes_us;
+    uint64_t plan_us, encode_us, wait_us, readback_us;
+    uint64_t gpu_commit_ns, gpu_complete_ns;
+    uint64_t display_ticket, render_wait_ticket;
+};
+using RealtimeFrameObserver = std::function<void(const RealtimeFrameTiming&, std::span<const uint8_t>)>;
+
+// Called only by the paused guest's execution thread. One submission and one
+// completion can occupy the channel, and each flip retires before guest resume.
+class RealtimeProgression {
+    struct State;
+    std::unique_ptr<State> state;
+
+public:
+    explicit RealtimeProgression(RealtimeRender, RealtimeFrameObserver = {});
+    ~RealtimeProgression();
+    SubmissionDisposition submit(const Result&, cpu::Engine&, std::stop_token);
+};
+
+}

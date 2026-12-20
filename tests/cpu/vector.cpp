@@ -467,13 +467,14 @@ void scalar_multiply_rhs_alias() {
 }
 
 void scalar_fma() {
-    auto trial = [](uint32_t dst, uint32_t lhs, uint32_t rhs, uint32_t expected, uint32_t flags, uint32_t initial_flags = 0) {
+    auto trial = [](uint32_t dst, uint32_t lhs, uint32_t rhs, uint32_t expected, uint32_t flags, uint32_t initial_flags = 0,
+                    uint8_t opcode = 0xa9, uint8_t operands = 0xc2) {
         auto cpu = program({
             0xc5, 0xfe, 0x6f, 0x07,       // vmovdqu (%rdi),%ymm0
             0xc5, 0xfe, 0x6f, 0x4f, 0x20, // vmovdqu 32(%rdi),%ymm1
             0xc5, 0xfe, 0x6f, 0x57, 0x40, // vmovdqu 64(%rdi),%ymm2
             0x0f, 0xae, 0x57, 0x60,       // ldmxcsr 96(%rdi)
-            0xc4, 0xe2, 0x71, 0xa9, 0xc2, // vfmadd213ss %xmm2,%xmm1,%xmm0
+            0xc4, 0xe2, 0x71, opcode, operands, // scalar FMA213 with lhs in xmm1
             0xc5, 0xfe, 0x7f, 0x07,
             0xc5, 0xfe, 0x7f, 0x4f, 0x20,
             0xc5, 0xfe, 0x7f, 0x57, 0x40,
@@ -489,16 +490,16 @@ void scalar_fma() {
         check(!std::fegetenv(&saved) && !std::fesetround(FE_UPWARD) &&
               !std::feraiseexcept(FE_DIVBYZERO), "host FP setup");
         const auto before = run(*cpu, thread, 4);
-        check(before.reason == Reason::budget && before.state.rip == code + 18, "VFMADD213SS stop before instruction");
+        check(before.reason == Reason::budget && before.state.rip == code + 18, "scalar FMA213SS stop before instruction");
         const auto step = run(*cpu, thread, 1);
         const bool preserved = std::fegetround() == FE_UPWARD && std::fetestexcept(FE_DIVBYZERO);
-        check(!std::fesetenv(&saved) && preserved, "VFMADD213SS host environment");
-        check(step.reason == Reason::budget && step.state.rip == code + 23, "VFMADD213SS budget");
-        check(run(*cpu, thread).reason == Reason::service, "VFMADD213SS resume");
-        check(read(*cpu, data) == std::bit_cast<Ymm>(Words{expected, 1, 2, 3}), "VFMADD213SS lanes");
+        check(!std::fesetenv(&saved) && preserved, "scalar FMA213SS host environment");
+        check(step.reason == Reason::budget && step.state.rip == code + 23, "scalar FMA213SS budget");
+        check(run(*cpu, thread).reason == Reason::service, "scalar FMA213SS resume");
+        check(read(*cpu, data) == std::bit_cast<Ymm>(Words{expected, 1, 2, 3}), "scalar FMA213SS lanes");
         check(read(*cpu, data + 32) == std::bit_cast<Ymm>(a) &&
-              read(*cpu, data + 64) == std::bit_cast<Ymm>(b), "VFMADD213SS sources");
-        check(std::bit_cast<Words>(read(*cpu, data + 96))[0] == (0x1f80 | flags | initial_flags), "VFMADD213SS MXCSR");
+              read(*cpu, data + 64) == std::bit_cast<Ymm>(b), "scalar FMA213SS sources");
+        check(std::bit_cast<Words>(read(*cpu, data + 96))[0] == (0x1f80 | flags | initial_flags), "scalar FMA213SS MXCSR");
     };
     trial(0x40000000, 0x40400000, 0x40a00000, 0x41300000, 0, 1); // 2 * 3 + 5 = 11
     // (1 + 2^-23) * (1 - 2^-23) - 1 = -2^-46. Separate MUL + ADD would yield zero.
@@ -519,6 +520,19 @@ void scalar_fma() {
     trial(0x7f800000, 1, 0xff800000, 0xffc00000, 1); // opposite infinities
     trial(0x7f800000, 1, 0x3f800000, 0x7f800000, 2); // denormal multiplicand
     trial(0x3f800000, 0xbf800000, 0xff800000, 0xff800000, 0); // infinite addend
+    // Alternate signs are part of the fused operation, including for
+    // zero, infinity and NaN processing. The fixtures use native x86 results.
+    trial(0x40000000, 0x40400000, 0x40a00000, 0x3f800000, 0, 4, 0xab);
+    trial(0x40000000, 0x40400000, 0x40a00000, 0xbf800000, 0, 4, 0xad);
+    trial(0x40000000, 0x40400000, 0x40a00000, 0xc1300000, 0, 4, 0xaf);
+    trial(0x3f800001, 0x3f7ffffe, 0x3f800000, 0x28800000, 0, 4, 0xad);
+    trial(0, 0x40000000, 0x80000000, 0x80000000, 0, 4, 0xad);
+    trial(0x00800001, 0x3f000000, 0, 0x80400000, 0x30, 4, 0xad);
+    trial(0x7fc00011, 0xff800055, 0x7fc00033, 0xffc00055, 1, 4, 0xad);
+    trial(0x7f800000, 1, 0x7f800000, 0xffc00000, 1, 4, 0xad);
+    trial(0x7f800000, 1, 0x7f800000, 0xff800000, 2, 4, 0xaf);
+    trial(0x3f800000, 0xbf800000, 0xff800000, 0x7f800000, 0, 4, 0xab);
+    trial(0x40000000, 0x40400000, 0, 0xc0800000, 0, 4, 0xad, 0xc0);
 }
 
 void scalar_fma_double() {
@@ -713,6 +727,9 @@ void rewritten_prefix(bool guest_write) {
     // The first non-VEX instruction primes the immutable page, including
     // the as-yet untranslated NOP. The next thread must see its replacement.
     check(run(*cpu, writer, 2).reason == Reason::service, "prefix priming");
+    std::array<uint8_t, 4> text{};
+    cpu->read(patch, text);
+    check(text == std::array<uint8_t, 4>{0x0f, 0x1f, 0x40, 0x00}, "primed text read");
     if (guest_write) {
         check(run(*cpu, writer, 8).reason == Reason::service, "guest code rewrite");
     } else {
@@ -722,6 +739,8 @@ void rewritten_prefix(bool guest_write) {
               cpu->memory().write(patch, divide) == CopyResult::protected_access,
               "execute-only guest permissions changed");
     }
+    cpu->read(patch, text);
+    check(text == divide, "privileged text read after rewrite");
     const auto result = run(*cpu, reader, 2);
     check(result.reason == Reason::budget && result.state.rip == patch + 4,
           "rewritten VEX instruction budget");

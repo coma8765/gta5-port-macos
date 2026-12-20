@@ -6,6 +6,15 @@
 #include "paeth.hpp"
 #include "vector.hpp"
 #include <unicorn/unicorn.h>
+#if __has_include(<unicorn/x86-checked-guard.h>)
+#include <unicorn/x86-checked-guard.h>
+#define PS5_NATIVE_CHECKED_GUARD 1
+#endif
+
+#if __has_include(<unicorn/x86-checked-ret.h>)
+#include <unicorn/x86-checked-ret.h>
+#define PS5_NATIVE_CHECKED_RET 1
+#endif
 
 #include <algorithm>
 #include <array>
@@ -73,6 +82,20 @@ public:
         return it != mappings.end() && it->first % page_size == 0 &&
                it->second.start <= address && size <= it->first - address &&
                (it->second.flags == 6 || (!writable && it->second.flags == 4));
+    }
+
+#ifdef PS5_NATIVE_CHECKED_RET
+    bool immutable_exec_range(uint64_t pc, uint64_t bytes) const {
+        const auto it = mappings.upper_bound(pc);
+        return it != mappings.end() && it->second.start <= pc &&
+               bytes <= it->first - pc && (it->second.flags & 3) == 1;
+    }
+#endif
+
+    const uint8_t* cached_text(uint64_t pc) const {
+        const auto slot = (pc / page_size) % slots;
+        return text_bases[slot] == (pc & ~uint64_t{page_size - 1})
+            ? text_pages[slot].data() + pc % page_size : nullptr;
     }
 
     // Only whole executable pages without guest write permission qualify.
@@ -167,17 +190,20 @@ public:
         mappings.merge(replacement);
     }
 
+    // The tag certifies a whole nonwritable text page. Crossing its end
+    // always falls back to the ordinary access path.
+    bool read_cached_text(uint64_t address, std::span<uint8_t> bytes) const {
+        const auto offset = address % page_size;
+        const auto slot = (address / page_size) % slots;
+        if (bytes.size() > page_size - offset || text_bases[slot] != address - offset) return false;
+        std::copy_n(text_pages[slot].data() + offset, bytes.size(), bytes.data());
+        return true;
+    }
+
     // Fetch instruction bytes from executable mappings, including execute-only
     // guest text. Data operands still go through read() and write().
     CopyResult fetch(uint64_t address, std::span<uint8_t> bytes) {
-        // The tag certifies execute permission for the entire page. Keep
-        // cross-page instructions on the checked path for both mappings.
-        const auto offset = address % page_size;
-        const auto slot = (address / page_size) % slots;
-        if (bytes.size() <= page_size - offset && text_bases[slot] == address - offset) {
-            std::copy_n(text_pages[slot].data() + offset, bytes.size(), bytes.data());
-            return CopyResult::ok;
-        }
+        if (read_cached_text(address, bytes)) return CopyResult::ok;
         auto result = validate(address, bytes.size(), 1);
         if (result == CopyResult::ok) engine.read(address, bytes);
         return result;
@@ -196,8 +222,17 @@ public:
     }
 };
 
+#ifdef PS5_NATIVE_CHECKED_GUARD
+using CheckedInstructionState = uc_x86_checked_guard;
+#else
+struct CheckedInstructionState {
+    uint64_t remaining, instruction_pc, checkpoint, service_stop, saved_start;
+    uint8_t cancelled, started;
+};
+#endif
+
 // One owner runs and mutates the engine. Only cancel() may be called concurrently.
-class Unicorn final : public Engine {
+class Unicorn final : public Engine, private CheckedInstructionState {
     std::unique_ptr<uc_engine, decltype(&uc_close)> engine{nullptr, uc_close};
     CheckedMemory checked{*this};
     Context initial{nullptr, uc_context_free};
@@ -209,13 +244,11 @@ class Unicorn final : public Engine {
     std::vector<Thread> threads;
     std::unique_ptr<rosetta::Worker> worker;
     bool batch_complement_copy{};
-    std::atomic<bool> cancelled{};
-    bool started{};
     Clock::time_point deadline;
-    uint64_t remaining{}, instruction_pc{};
     std::optional<uint64_t> fault_address;
     Reason reason{};
     const char* detail = "";
+
 
     Context snapshot() {
         uc_context* raw{};
@@ -240,80 +273,112 @@ class Unicorn final : public Engine {
 
     // A new stop can lie inside a block cached on an earlier dispatch.
     // Unicorn's translation-time end address alone misses those stops.
-    uint64_t checkpoint{}, service_stop{};
     bool at_stop(uint64_t pc) const {
         return pc && (pc == checkpoint || pc == service_stop);
     }
-    static void instruction(uc_engine* uc, uint64_t pc, uint32_t size, void* arg) {
-        auto& self = *static_cast<Unicorn*>(arg);
-        self.instruction_pc = pc;
-        self.saved_start.reset();
-        if (self.at_stop(pc)) self.halt(Reason::stopped);
-        else if (!self.remaining) self.halt(Reason::budget);
-        else if (self.cancelled.load(std::memory_order_relaxed))
-            self.halt(Reason::cancelled, "cancelled");
-        else if ((--self.remaining & 1023) == 0 && self.deadline_expired())
-            self.halt(Reason::cancelled, "deadline");
-        else {
-            self.started = true;
-            if (size < 3 || size > 9 || size == 7) return;
-            if (const auto* op = self.checked.immutable_text(uc, pc)) {
-                if (self.batch_complement_copy && !self.service_stop && size == 5 &&
-                    pc % 4096 <= 4096 - complement_copy::update_width &&
-                    complement_copy::bytes(op, {0x48,0x63,0x44,0x24})) {
-#ifdef PS5_TEST_DEADLINE_POLLS
-                    const auto before = self.remaining;
+    enum class Correction { none, vex, rounds, paeth, fill, copy, complement };
+
+#ifdef PS5_NATIVE_CHECKED_GUARD
+    // Keep this paired with correction(). Use only decoded bytes inside
+    // this instruction, conservatively declining any possible pattern.
+    static bool native_guard_eligible(const uint8_t* op, size_t size) {
+        if (size < 3 || size > 9 || size == 7) return true;
+        if ((op[0] & 0xfe) == 0xc4) return false;
+        if (size == 3)
+            return !((op[0] == 0x8b && op[1] == 0x45) ||
+                     (op[0] == 0x8a && op[1] == 0x4d));
+        if (size == 4)
+            return !((op[0] == 0x83 && op[1] == 0x7d && op[3] == 10) ||
+                     (op[0] == 0x48 && op[1] == 0x8b && op[2] == 0x45));
+        if (size == 5)
+            return !complement_copy::bytes(op, {0x48,0x63,0x44,0x24});
+        return true;
+    }
 #endif
-                    auto cancelled = [&] { return self.cancelled.load(std::memory_order_relaxed); };
-                    auto poll = [&] { return !self.deadline_expired(); };
-                    if (!complement_copy::batch<false>(uc, self.checked, op, pc, self.checkpoint, self.remaining, self.worker.get(), poll, cancelled) ||
-                        !complement_copy::batch<true>(uc, self.checked, op, pc, self.checkpoint, self.remaining, self.worker.get(), poll, cancelled))
-                        self.halt(Reason::fault, self.worker ? "rosetta_batch_failed" : "complement_copy_commit_failed");
-#ifdef PS5_TEST_DEADLINE_POLLS
-                    if (self.remaining < before) ++complement_batches;
-#endif
-                    return;
-                }
+
+    static Correction correction(const Unicorn& self, uint64_t pc, uint32_t size, const uint8_t* op) {
+        if (!op || (op[0] & 0xfe) == 0xc4) return Correction::vex;
+        if (self.service_stop) return Correction::none;
+        const auto offset = pc % 4096;
+        if (size == 3) {
+            if (op[0] == 0x8b && offset <= 4096 - 123 && op[1] == 0x45 && op[3] == 0x3b && op[4] == 0x45)
+                return Correction::paeth;
+            if (op[0] == 0x8a && offset <= 4096 - forward_copy::fill_width &&
+                op[1] == 0x4d && self.checkpoint - pc >= forward_copy::fill_width)
+                return Correction::fill;
+        } else if (size == 4) {
 #ifdef __ARM_FEATURE_AES
-                if (!self.service_stop && size == 4 && op[0] == 0x83 && pc % 4096 <= 4096 - aes_rounds::width &&
-                    op[1] == 0x7d && op[3] == 10) {
+            if (op[0] == 0x83 && offset <= 4096 - aes_rounds::width && op[1] == 0x7d && op[3] == 10)
+                return Correction::rounds;
+#endif
+            if (op[0] == 0x48 && offset <= 4096 - forward_copy::width &&
+                op[1] == 0x8b && op[2] == 0x45 && self.checkpoint - pc >= forward_copy::width)
+                return Correction::copy;
+        } else if (size == 5 && self.batch_complement_copy &&
+                   offset <= 4096 - complement_copy::update_width &&
+                   complement_copy::bytes(op, {0x48,0x63,0x44,0x24})) {
+            return Correction::complement;
+        }
+        return Correction::none;
+    }
+
+    [[gnu::noinline]] static void apply_correction(
+            uc_engine* uc, Unicorn& self, uint64_t pc, uint32_t size, const uint8_t* op, Correction kind) {
+        if (!op) {
+            op = self.checked.immutable_text(uc, pc);
+            kind = correction(self, pc, size, op);
+        }
+        switch (kind) {
+        case Correction::none: return;
+#ifdef __ARM_FEATURE_AES
+        case Correction::rounds: {
 #ifdef PS5_TEST_DEADLINE_POLLS
-                    const auto before = self.remaining;
+            const auto before = self.remaining;
 #endif
-                    if (!aes_rounds::batch(uc, self.checked, op, pc, self.checkpoint, self.remaining))
-                        self.halt(Reason::fault, "aes_round_commit_failed");
+            if (!aes_rounds::batch(uc, self.checked, op, pc, self.checkpoint, self.remaining))
+                self.halt(Reason::fault, "aes_round_commit_failed");
 #ifdef PS5_TEST_DEADLINE_POLLS
-                    if (self.remaining < before) ++round_batches;
+            if (self.remaining < before) ++round_batches;
 #endif
-                    return;
-                }
+            return;
+        }
+#else
+        case Correction::rounds: return;
 #endif
-                if (!self.service_stop && size == 3 && op[0] == 0x8b && pc % 4096 <= 4096 - 123 &&
-                    op[1] == 0x45 && op[3] == 0x3b && op[4] == 0x45) {
-                    if (!paeth::batch(uc, self.checked, op, pc, self.checkpoint, self.remaining))
-                        self.halt(Reason::fault, "paeth_commit_failed");
-                    return;
-                }
-                if (!self.service_stop && size == 3 && op[0] == 0x8a && pc % 4096 <= 4096 - forward_copy::fill_width &&
-                    op[1] == 0x4d && self.checkpoint - pc >= forward_copy::fill_width) {
+        case Correction::paeth:
+            if (!paeth::batch(uc, self.checked, op, pc, self.checkpoint, self.remaining))
+                self.halt(Reason::fault, "paeth_commit_failed");
+            return;
+        case Correction::fill: {
 #ifdef PS5_TEST_DEADLINE_POLLS
-                    const auto before = self.remaining;
+            const auto before = self.remaining;
 #endif
-                    if (!forward_copy::batch<true>(uc, self.checked, op, self.remaining))
-                        self.halt(Reason::fault, "fill_commit_failed");
+            if (!forward_copy::batch<true>(uc, self.checked, op, self.remaining))
+                self.halt(Reason::fault, "fill_commit_failed");
 #ifdef PS5_TEST_DEADLINE_POLLS
-                    if (self.remaining < before) ++fill_batches;
+            if (self.remaining < before) ++fill_batches;
 #endif
-                    return;
-                }
-                if (!self.service_stop && size == 4 && op[0] == 0x48 && pc % 4096 <= 4096 - forward_copy::width &&
-                    op[1] == 0x8b && op[2] == 0x45 && self.checkpoint - pc >= forward_copy::width) {
-                    if (!forward_copy::batch(uc, self.checked, op, self.remaining))
-                        self.halt(Reason::fault, "copy_commit_failed");
-                    return;
-                }
-                if ((op[0] & 0xfe) != 0xc4) return;
-            }
+            return;
+        }
+        case Correction::copy:
+            if (!forward_copy::batch(uc, self.checked, op, self.remaining))
+                self.halt(Reason::fault, "copy_commit_failed");
+            return;
+        case Correction::complement: {
+#ifdef PS5_TEST_DEADLINE_POLLS
+            const auto before = self.remaining;
+#endif
+            auto cancelled = [&] { return std::atomic_ref(self.cancelled).load(std::memory_order_relaxed); };
+            auto poll = [&] { return !self.deadline_expired(); };
+            if (!complement_copy::batch<false>(uc, self.checked, op, pc, self.checkpoint, self.remaining, self.worker.get(), poll, cancelled) ||
+                !complement_copy::batch<true>(uc, self.checked, op, pc, self.checkpoint, self.remaining, self.worker.get(), poll, cancelled))
+                self.halt(Reason::fault, self.worker ? "rosetta_batch_failed" : "complement_copy_commit_failed");
+#ifdef PS5_TEST_DEADLINE_POLLS
+            if (self.remaining < before) ++complement_batches;
+#endif
+            return;
+        }
+        case Correction::vex:
             const auto step = correct_vex(uc, self.checked, pc, size);
             if (step.next) {
                 if (uc_reg_write(uc, UC_X86_REG_RIP, &step.next) != UC_ERR_OK)
@@ -322,7 +387,34 @@ class Unicorn final : public Engine {
                 self.fault_address = step.fault;
                 self.halt(Reason::fault, step.detail);
             }
+            return;
         }
+    }
+
+    static void execute_instruction(uc_engine* uc, Unicorn& self, uint64_t pc, uint32_t size) {
+        self.started = true;
+        if (size < 3 || size > 9 || size == 7) return;
+        const auto* op = self.checked.cached_text(pc);
+        const auto kind = correction(self, pc, size, op);
+        // Keep the common instruction callback a leaf. An unclassified page
+        // or an instruction needing correction takes the outlined path.
+        if (kind != Correction::none) apply_correction(uc, self, pc, size, op, kind);
+    }
+
+    [[gnu::noinline]] static void poll_and_execute(uc_engine* uc, Unicorn& self, uint64_t pc, uint32_t size) {
+        if (self.deadline_expired()) return self.halt(Reason::cancelled, "deadline");
+        execute_instruction(uc, self, pc, size);
+    }
+
+    static void instruction(uc_engine* uc, uint64_t pc, uint32_t size, void* arg) {
+        auto& self = *static_cast<Unicorn*>(arg);
+        self.instruction_pc = pc;
+        self.saved_start = UINT64_MAX;
+        if (self.at_stop(pc)) return self.halt(Reason::stopped);
+        if (!self.remaining) return self.halt(Reason::budget);
+        if (std::atomic_ref(self.cancelled).load(std::memory_order_relaxed)) return self.halt(Reason::cancelled, "cancelled");
+        if ((--self.remaining & 1023) == 0) return poll_and_execute(uc, self, pc, size);
+        execute_instruction(uc, self, pc, size);
     }
 
     static void interrupt(uc_engine* uc, uint32_t vector, void* arg) {
@@ -345,19 +437,22 @@ class Unicorn final : public Engine {
     }
 
     Registers state() const {
-        auto read = [&](int id) {
-            uint64_t value{};
-            check(uc_reg_read(engine.get(), id, &value));
-            return value;
+        static constexpr std::array<int, 12> registers{
+            UC_X86_REG_RIP, UC_X86_REG_RSP, UC_X86_REG_FS_BASE, UC_X86_REG_RAX,
+            UC_X86_REG_RDI, UC_X86_REG_R11, UC_X86_REG_RSI, UC_X86_REG_RDX,
+            UC_X86_REG_RCX, UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RBP,
         };
-        return {read(UC_X86_REG_RIP), read(UC_X86_REG_RSP), read(UC_X86_REG_FS_BASE),
-                read(UC_X86_REG_RAX), read(UC_X86_REG_RDI), read(UC_X86_REG_R11), read(UC_X86_REG_RSI),
-                read(UC_X86_REG_RDX), read(UC_X86_REG_RCX), read(UC_X86_REG_R8), read(UC_X86_REG_R9),
-                read(UC_X86_REG_RBP)};
+        Registers state{};
+        std::array<void*, registers.size()> values{
+            &state.rip, &state.rsp, &state.fs, &state.rax, &state.rdi, &state.r11,
+            &state.rsi, &state.rdx, &state.rcx, &state.r8, &state.r9, &state.rbp,
+        };
+        check(uc_reg_read_batch(engine.get(), registers.data(), values.data(), values.size()));
+        return state;
     }
 
 public:
-    Unicorn() {
+    Unicorn() : CheckedInstructionState{} {
         // Unicorn's arm64 code generator can trap during initialization
         // if a host sandbox prevents discovery of the cache line size.
         uint64_t line{};
@@ -386,7 +481,6 @@ public:
     // up to one 64-byte operand across fragments of the same instruction.
     uint64_t tail_end{};
     std::array<uint8_t, 64> saved{};
-    std::optional<uint64_t> saved_start;
     bool rejected_tail_write{};
 
     static void tail_access(uc_engine* uc, uc_mem_type type, uint64_t address, int width,
@@ -394,7 +488,7 @@ public:
         auto& self = *static_cast<Unicorn*>(arg);
         // uc_emu_stop can finish the current store, including the valid
         // prefix of a rejected operand. Snapshot that prefix first.
-        if (type == UC_MEM_WRITE && address < self.tail_end && !self.saved_start) {
+        if (type == UC_MEM_WRITE && address < self.tail_end && self.saved_start == UINT64_MAX) {
             const auto count = self.tail_end - address;
             if (count > self.saved.size() ||
                 uc_mem_read(uc, address, self.saved.data(), count) != UC_ERR_OK) {
@@ -452,7 +546,8 @@ public:
     }
 
     void read(uint64_t address, std::span<uint8_t> bytes) override {
-        if (!bytes.empty()) check(uc_mem_read(engine.get(), address, bytes.data(), bytes.size()));
+        if (!bytes.empty() && !checked.read_cached_text(address, bytes))
+            check(uc_mem_read(engine.get(), address, bytes.data(), bytes.size()));
     }
 
     unsigned create(Registers regs) override {
@@ -539,14 +634,61 @@ public:
         check(uc_context_reg_write(threads.at(thread).saved.get(), UC_X86_REG_R11, &value));
     }
 
+#ifdef PS5_NATIVE_CHECKED_RET
+    std::optional<Exit> try_checked_service_ret(unsigned thread, uint64_t budget, Clock::time_point limit,
+                                                uint64_t stop, const Exit& trap) override {
+        const auto& t = threads.at(thread);
+        const auto pc = trap.state.rip;
+        const auto rsp = trap.state.rsp;
+        constexpr auto low_canonical_end = uint64_t{1} << 47;
+        if (trap.reason != Reason::service || trap.detail != "int3" ||
+            !pc || trap.trap_pc != pc - 1 || pc >= low_canonical_end ||
+            !stop || stop == pc || stop == trap.trap_pc || stop >= low_canonical_end - 4111 ||
+            !rsp || (rsp & 7) || rsp >= low_canonical_end - 8 ||
+            !budget || t.service_stop || t.at_service ||
+            std::atomic_ref(cancelled).load(std::memory_order_relaxed))
+            return std::nullopt;
+        if (tail_end && rsp >= (tail_end > saved.size() ? tail_end - saved.size() : 0) &&
+            rsp <= (tail_end & ~uint64_t{4095}) + 4095)
+            return std::nullopt;
+        if (!checked.ordinary_data(rsp, 8, false) ||
+            // Unicorn's next TB may translate ahead of its first stop hook.
+            !checked.immutable_exec_range(stop, 4096 + 15))
+            return std::nullopt;
+        const auto* opcode = checked.immutable_text(engine.get(), pc);
+        if (!opcode || *opcode != 0xc3) return std::nullopt;
+        uint64_t word{};
+        if (uc_mem_read(engine.get(), rsp, &word, sizeof(word)) != UC_ERR_OK || word != stop ||
+            std::atomic_ref(cancelled).load(std::memory_order_relaxed) || Clock::now() >= limit)
+            return std::nullopt;
+
+        // Match the one-instruction guard and its polling/accounting cadence.
+        deadline = limit;
+        if (((budget - 1) & 1023) == 0 && deadline_expired()) return std::nullopt;
+        std::array<uint64_t, 12> result{};
+        if (!uc_x86_commit_checked_ret(engine.get(), t.saved.get(), pc, rsp, stop, result.data()))
+            return std::nullopt;
+        remaining = budget - 1;
+        checkpoint = instruction_pc = stop;
+        service_stop = 0;
+        saved_start = UINT64_MAX;
+        started = true;
+        fault_address.reset();
+        rejected_tail_write = false;
+        reason = Reason::stopped;
+        detail = "";
+        return Exit{Reason::stopped, {result[0], result[1], result[2], result[3],
+            result[4], result[5], result[6], result[7], result[8], result[9], result[10], result[11]}, {}};
+    }
+#endif
+
     Exit run(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop) override {
         auto& t = threads.at(thread);
         auto* context = t.saved.get();
         check(uc_context_restore(engine.get(), context));
-        auto regs = state();
-        if (cancelled.load()) return {Reason::cancelled, regs, "cancelled"};
-        if (Clock::now() >= limit) return {Reason::cancelled, regs, "deadline"};
-        if (!budget) return {Reason::budget, regs, {}};
+        if (std::atomic_ref(cancelled).load()) return {Reason::cancelled, state(), "cancelled"};
+        if (Clock::now() >= limit) return {Reason::cancelled, state(), "deadline"};
+        if (!budget) return {Reason::budget, state(), {}};
         deadline = limit;
         remaining = budget;
         checkpoint = stop;
@@ -554,11 +696,12 @@ public:
         t.at_service = false;
         reason = Reason::stopped;
         fault_address.reset();
-        saved_start.reset();
+        saved_start = UINT64_MAX;
         rejected_tail_write = false;
         detail = "";
         uc_err result;
-        auto resume = regs.rip;
+        uint64_t resume{};
+        check(uc_reg_read(engine.get(), UC_X86_REG_RIP, &resume));
         for (;;) {
             instruction_pc = UINT64_MAX;
             result = uc_emu_start(engine.get(), resume, UINT64_MAX, 0, 0);
@@ -574,9 +717,9 @@ public:
                 instruction_pc = pc;
                 started = true;
             }
-            if (cancelled.load() || Clock::now() >= deadline) {
+            if (std::atomic_ref(cancelled).load() || Clock::now() >= deadline) {
                 reason = Reason::cancelled;
-                detail = cancelled.load() ? "cancelled" : "deadline";
+                detail = std::atomic_ref(cancelled).load() ? "cancelled" : "deadline";
                 result = UC_ERR_OK;
                 break;
             }
@@ -596,11 +739,11 @@ public:
         }
         // A fetch fault can precede the next instruction hook. In that case
         // the saved bytes belong to a store that already completed.
-        if (saved_start && (rejected_tail_write || result == UC_ERR_WRITE_UNMAPPED ||
+        if (saved_start != UINT64_MAX && (rejected_tail_write || result == UC_ERR_WRITE_UNMAPPED ||
                             result == UC_ERR_WRITE_PROT))
-            write(*saved_start, std::span(saved).first(tail_end - *saved_start));
+            write(saved_start, std::span(saved).first(tail_end - saved_start));
         check(uc_context_save(engine.get(), context));
-        regs = state();
+        const auto regs = state();
 #ifdef PS5_TEST_DEADLINE_POLLS
         check(uc_reg_read(engine.get(), UC_X86_REG_EFLAGS, &observed_flags));
 #endif
@@ -629,8 +772,17 @@ public:
 
     void enable_loop_batching() { batch_complement_copy = true; }
 
+    void enable_native_instruction_guard() {
+#ifdef PS5_NATIVE_CHECKED_GUARD
+        if (eligible) return;
+        eligible = native_guard_eligible;
+        check(uc_ctl_flush_tb(engine.get()));
+        check(uc_x86_set_checked_guard(engine.get(), this));
+#endif
+    }
+
     bool began_execution() const override { return started; }
-    void cancel() override { cancelled.store(true); }
+    void cancel() override { std::atomic_ref(cancelled).store(1); }
 };
 }
 
@@ -640,6 +792,10 @@ void enable_rosetta(Engine& engine) {
 
 void enable_loop_batching(Engine& engine) {
     if (auto* backend = dynamic_cast<Unicorn*>(&engine)) backend->enable_loop_batching();
+}
+
+void enable_native_instruction_guard(Engine& engine) {
+    if (auto* backend = dynamic_cast<Unicorn*>(&engine)) backend->enable_native_instruction_guard();
 }
 
 std::unique_ptr<Engine> unicorn() { return std::make_unique<Unicorn>(); }

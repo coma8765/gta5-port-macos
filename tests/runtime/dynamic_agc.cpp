@@ -37,7 +37,7 @@ void exercise_dynamic_lists() {
     DynamicAgcState state;
     const cpu::Registers start{.rdi = dcb, .rsi = table, .rdx = 0};
     auto& list = state.indirect(*engine, start, Header);
-    require(list.count == 0 && list.table == table && list.packet == dcb + 0x100,
+    require(list.count == 0 && list.capacity == 512 && list.table == table && list.packet == dcb + 0x100,
             "dynamic indirect state");
 
     const cpu::Registers copy{.rdi = table, .rsi = source, .rdx = sizeof(values)};
@@ -72,6 +72,19 @@ void exercise_dynamic_lists() {
                                       cpu::Registers{.rdi = nonzero_list.packet, .rsi = table + 0x100}, Header);
     require(addressed.count == 2 && addressed.table == table + 0x100,
             "dynamic address changed published count");
+    const auto last_entry = table + page - 8;
+    bool rejected_short_table = false;
+    try {
+        nonzero.address(*engine, cpu::Registers{.rdi = addressed.packet, .rsi = last_entry}, Header);
+    } catch (const std::runtime_error& error) {
+        rejected_short_table = std::string_view(error.what()) == "dynamic_agc_invalid_table";
+    }
+    require(rejected_short_table && addressed.table == table + 0x100,
+            "dynamic address accepted a table crossing into a non-GPU mapping");
+    const auto short_table = last_entry - 8;
+    nonzero.address(*engine, cpu::Registers{.rdi = addressed.packet, .rsi = short_table}, Header);
+    require(addressed.capacity == 2 && addressed.count == 2 && addressed.table == short_table,
+            "dynamic address lost a short readable prefix");
     if constexpr (Header == indirect::cx) {
         require(agc_cx_address(*engine, cpu::Registers{.rdi = nonzero_list.packet, .rsi = table + 0x100}) == 0,
                 "dynamic address ABI return");

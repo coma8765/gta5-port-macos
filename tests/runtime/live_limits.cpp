@@ -1,10 +1,26 @@
 #include "live.hpp"
 #include "profile.hpp"
+#include "progression_input.hpp"
 #include <algorithm>
 #include <iostream>
 #include <sstream>
+#include <tuple>
 
 using namespace ps5::runtime;
+
+void stepped_frame_limits() {
+    using namespace std::chrono_literals;
+    constexpr FrameCpuSlice regular{65536, 8s};
+    constexpr ps5::gpu::Word transition = 1803;
+    for (auto sequence : {transition - 1, transition, transition + 1}) {
+        const auto ordinary = frame_cpu_slice(regular, {}, sequence);
+        const auto configured = frame_cpu_slice(regular, transition, sequence);
+        if (ordinary.dispatches != regular.dispatches || ordinary.timeout != regular.timeout ||
+            configured.dispatches != (sequence == transition ? 2'000'000u : regular.dispatches) ||
+            configured.timeout != (sequence == transition ? 120s : regular.timeout))
+            throw std::logic_error("extended slice applied outside the selected submission");
+    }
+}
 
 void upload_slices() {
     using namespace std::chrono_literals;
@@ -211,6 +227,26 @@ static void post_join_timing() {
 }
 
 int main() {
+    stepped_frame_limits();
+    using namespace ps5::runtime::live_profile;
+    RightHold hold;
+    if (hold.active() || hold.retire()) return 1;
+    hold.start();
+    for (int i = 0; i < 24; ++i)
+        if (!hold.active() || hold.retire() != (i == 23)) return 1;
+    if (hold.active() || hold.retire()) return 1;
+    if (step_control("right\nreceipt\n", "receipt") != StepControl::right ||
+        step_control("jump-right\nreceipt\n", "receipt") != StepControl::jump_right ||
+        step_control("right\nstale\n", "receipt") != StepControl::invalid) return 1;
+    if (step_control("cross\nreceipt\n", "receipt") != StepControl::cross ||
+        step_control("advance\nreceipt\n", "receipt") != StepControl::advance ||
+        step_control("stop\nreceipt\n", "receipt") != StepControl::stop ||
+        step_control("cross\nstale\n", "receipt") != StepControl::invalid ||
+        step_control("cross\n", "receipt") != StepControl::invalid ||
+        step_control("cross\nreceipt\nextra\n", "receipt") != StepControl::invalid) return 1;
+    auto pulse = CrossPulse::press;
+    if (next_cross_sample(pulse) != CrossPulse::press || next_cross_sample(pulse) != CrossPulse::release ||
+        next_cross_sample(pulse) != CrossPulse::idle || next_cross_sample(pulse) != CrossPulse::idle) return 1;
     LiveReport event_report;
     event_report.result.reason = "invalid_event_caller";
     std::ostringstream event_json;
@@ -320,6 +356,25 @@ int main() {
         !std::signbit(guest_fmodf(-4, 2))) return 1;
     for (float bad : {0.0f, -0.0f, INFINITY, NAN}) {
         try { guest_fmodf(1, bad); return 1; } catch (const std::runtime_error&) {}
+    }
+    using ps5::services::guest_remainderf;
+    if (guest_remainderf(5, 2) != 1 || guest_remainderf(7, 2) != -1 ||
+        guest_remainderf(-7, -2) != 1 || !std::signbit(guest_remainderf(-4, 2))) return 1;
+    for (float bad : {0.0f, -0.0f, INFINITY, NAN}) {
+        try { guest_remainderf(1, bad); return 1; } catch (const std::runtime_error&) {}
+    }
+    using ps5::services::FloatMathOp;
+    using ps5::services::guest_float_math;
+    if (guest_float_math(FloatMathOp::log2, 8, NAN, 0) != 3 ||
+        guest_float_math(FloatMathOp::exp2, -3, NAN, 0) != 0.125f ||
+        guest_float_math(FloatMathOp::ldexp, 2, NAN, 0xa5a5a5a5fffffffeull) != 0.5f ||
+        std::abs(guest_float_math(FloatMathOp::atan2, 1, -1, 0) - 2.35619449f) > 1e-7f ||
+        !std::signbit(guest_float_math(FloatMathOp::asin, -0.f, NAN, 0)) ||
+        std::abs(guest_float_math(FloatMathOp::atan, 1, NAN, 0) - 0.78539816f) > 1e-7f) return 1;
+    for (const auto& [op, value, second] : {
+             std::tuple{FloatMathOp::log2, 0.f, 0.f}, std::tuple{FloatMathOp::asin, 2.f, 0.f},
+             std::tuple{FloatMathOp::atan2, 1.f, INFINITY}, std::tuple{FloatMathOp::exp2, 256.f, 0.f}}) {
+        try { guest_float_math(op, value, second, 0); return 1; } catch (const std::runtime_error&) {}
     }
     using namespace live_profile;
     // Launch shares one mode across imports. The activation key is

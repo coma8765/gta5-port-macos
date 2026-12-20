@@ -1,4 +1,5 @@
 #include "services/memory.hpp"
+#include "services/scalar_math.hpp"
 
 #include <algorithm>
 #include <array>
@@ -80,6 +81,26 @@ void test_engine_memset() {
             "zero-length memset changed memory");
     require_error([&] { guest_memset(engine.memory(), destination, 0, 1024 * 1024 + 1); },
                   "memset_limit", "oversized memset accepted");
+
+    constexpr uint64_t exponent = destination + length + 16;
+    require(guest_frexpf(engine.memory(), -0.25f, exponent) == -0.5f &&
+                std::bit_cast<int32_t>(read<std::array<uint8_t, 4>>(engine, exponent)) == -1 &&
+                read<std::array<uint8_t, 1>>(engine, exponent + 4)[0] == 0xa5,
+            "frexpf exponent or fraction differs");
+    const auto prior = read<std::array<uint8_t, 4>>(engine, protected_page - 2);
+    require_error([&] { guest_frexpf(engine.memory(), 8, protected_page - 2); },
+                  "frexpf_write_denied", "protected frexpf exponent write accepted");
+    require(read<std::array<uint8_t, 4>>(engine, protected_page - 2) == prior,
+            "frexpf partially published its exponent");
+
+    guest_sincosf(engine.memory(), -0.f, exponent + 4, exponent);
+    const auto pair = std::bit_cast<std::array<float, 2>>(read<std::array<uint8_t, 8>>(engine, exponent));
+    require(pair[0] == 1 && pair[1] == 0 && std::signbit(pair[1]), "sincosf reordered the two outputs");
+    const auto before_sincos = read<std::array<uint8_t, 8>>(engine, protected_page - 4);
+    require_error([&] { guest_sincosf(engine.memory(), 1, protected_page - 4, protected_page); },
+                  "sincosf_write_denied", "protected sincosf output pair accepted");
+    require(read<std::array<uint8_t, 8>>(engine, protected_page - 4) == before_sincos,
+            "sincosf partially published a pair");
 }
 }
 

@@ -90,7 +90,7 @@ SubmissionCapture stage_draw_inputs(const SubmissionCapture& capture, const Draw
         if (!resource) throw Error{"missing_draw_input", i, input.address, input.size, "resource"};
         if (resource->address != input.address || resource->bytes.size() != input.size)
             throw Error{"wrong_draw_input", i, input.address, input.size, "resource"};
-        staged.resources.push_back(*resource);
+        staged.resources.push_back(std::move(*resource));
     }
     return staged;
 }
@@ -102,9 +102,10 @@ SubmissionCapture stage_draw_inputs(const SubmissionCapture& capture, const Draw
                              [](const BufferExtent&, std::size_t) {});
 }
 
-inline std::vector<FillWrite> collect_geometry_fill_writes(const SubmissionCapture& capture) {
-    std::vector<FillWrite> writes;
-    (void)collect_geometry(capture, [&](const CommandEvent& cmd) {
+inline DrawRequirements plan_geometry_capture(const SubmissionCapture& capture,
+                                              std::vector<FillWrite>& writes,
+                                              bool reuse_shader_proof) {
+    return collect_geometry(capture, [&](const CommandEvent& cmd) {
         if (writes.size() == max_fill_steps) throw Error{"fill_batch_limit", cmd.offset};
         const auto footprint = decode_fill_footprint(cmd);
         validate_fill_program(capture, footprint, cmd.offset);
@@ -115,7 +116,13 @@ inline std::vector<FillWrite> collect_geometry_fill_writes(const SubmissionCaptu
                 throw Error{"partial_fill_alias", cmd.offset};
         }
         writes.push_back({dst, cmd.offset});
-    });
+    }, FramePolicy::generic, reuse_shader_proof);
+}
+
+inline std::vector<FillWrite> collect_geometry_fill_writes(const SubmissionCapture& capture,
+                                                         bool reuse_shader_proof = false) {
+    std::vector<FillWrite> writes;
+    (void)plan_geometry_capture(capture, writes, reuse_shader_proof);
     return writes;
 }
 }
