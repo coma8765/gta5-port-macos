@@ -15,15 +15,16 @@ class AnimalWellBenchmark {
 public:
     AnimalWellBenchmark(bool advance, bool record) : advance(advance), record(record) {}
 
+    bool intro(const RealtimeFrameTiming& timing) const { return !menu_seen && timing.sequence < 963; }
     bool allow_compact() const { return menu_seen; }
 
     template<class Digest>
-    bool observe(const RealtimeFrameTiming& timing, size_t nonblack_pixels, Digest digest) {
+    bool observe(const RealtimeFrameTiming& timing, size_t nonblack_pixels, Digest digest, bool compact = false) {
         if (menu_seen) return !advance || record;
         if (timing.sequence == 962) intro_digest = digest();
         if (timing.sequence == 963 && !nonblack_pixels)
             throw std::runtime_error("realtime_expected_menu_black");
-        return timing.sequence >= 963;
+        return !intro(timing) || (compact && !advance);
     }
 
     // No scripted action means wait for a receipt-bound step command.

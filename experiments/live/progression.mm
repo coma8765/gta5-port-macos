@@ -672,16 +672,17 @@ void RealtimeGameplay::failed(const Result& result, std::string_view reason) {
 
 void RealtimeGameplay::retired(const Result& result, cpu::Engine& engine, std::stop_token cancel,
                                const RealtimeFrameTiming& timing, std::span<const uint8_t> rgba) {
-    if (right.retire())
-        std::clog << "PAD_RELEASE " << timing.sequence << " samples=" << right_samples << std::endl;
+    if (hold.retire())
+        std::clog << "PAD_RELEASE " << timing.sequence << " samples=" << hold_samples << std::endl;
     if (!observe(timing, rgba, [&] { return sha256(rgba); })) return;
+    const bool intro = benchmark->intro(timing);
     if (!nonblack_pixels) {
         last_color.clear();
         return;
     }
 
     const auto digest = sha256(rgba);
-    if (digest == last_color) return;
+    if (digest == last_color && (intro || benchmark->allow_compact())) return;
     const auto frame = directory / std::to_string(timing.sequence);
     const auto& capture = *result.submission_for_file();
     const auto decoded = decode_dynamic_frame_metadata(capture);
@@ -690,7 +691,7 @@ void RealtimeGameplay::retired(const Result& result, cpu::Engine& engine, std::s
     const auto attachment = match_registered_attachment(*decoded.frame, *result.submission_registration);
     const auto& surface = attachment.surface;
     std::string receipt_digest;
-    if (compact && benchmark->allow_compact()) {
+    if (compact && (intro || benchmark->allow_compact())) {
         require(mkdir(frame.c_str(), 0700) == 0, "progression_frame_directory_failed");
         uLongf size = compressBound(rgba.size());
         std::vector<uint8_t> compressed(size);
@@ -719,7 +720,7 @@ void RealtimeGameplay::retired(const Result& result, cpu::Engine& engine, std::s
         save(frame / "flip-lifecycle.json", lifecycle.str());
         save(frame / "accepted", "nonblack\n");
     }
-    if (right.active()) {
+    if (intro || hold.active()) {
         last_color = digest;
         return;
     }
@@ -752,19 +753,27 @@ void RealtimeGameplay::retired(const Result& result, cpu::Engine& engine, std::s
         cross_frame = frame;
         cross_pulse = CrossPulse::press;
     }
-    if (action == StepControl::right || action == StepControl::jump_right) {
-        right.start();
-        right_samples = 0;
-        std::clog << "PAD_RIGHT " << timing.sequence << std::endl;
+    if (action == StepControl::right || action == StepControl::jump_right ||
+        action == StepControl::left || action == StepControl::hold_cross) {
+        hold.start(action);
+        hold_samples = 0;
+        const auto label = action == StepControl::left ? "PAD_LEFT " :
+                           action == StepControl::hold_cross ? "PAD_CROSS " : "PAD_RIGHT ";
+        std::clog << label << timing.sequence << std::endl;
     }
 }
 
 services::Pad::Input RealtimeGameplay::sample_script() {
     services::Pad::Input input{};
-    if (right.active()) {
-        ++right_samples;
-        input.buttons = 0x20;
-        input.left_x = 255;
+    if (hold.active()) {
+        ++hold_samples;
+        if (hold.action == StepControl::hold_cross) {
+            input.buttons = 0x4000;
+        } else {
+            const bool left = hold.action == StepControl::left;
+            input.buttons = left ? 0x80 : 0x20;
+            input.left_x = left ? 0 : 255;
+        }
     }
     switch (next_cross_sample(cross_pulse)) {
     case CrossPulse::press:

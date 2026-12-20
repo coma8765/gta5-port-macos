@@ -37,8 +37,8 @@ class RealtimeGameplay {
     services::Pad::Source source;
     std::stop_token stop;
     bool compact{};
-    RightHold right;
-    unsigned right_samples{};
+    PadHold hold;
+    unsigned hold_samples{};
 public:
     bool finish{};
     size_t nonblack_pixels{};
@@ -55,7 +55,7 @@ public:
     // True only when the benchmark needs further processing of this frame.
     bool observe(const RealtimeFrameTiming& timing, std::span<const uint8_t> rgba, auto digest) {
         nonblack_pixels = count_rgb(rgba);
-        return benchmark && benchmark->observe(timing, nonblack_pixels, digest);
+        return benchmark && benchmark->observe(timing, nonblack_pixels, digest, compact);
     }
     void retired(const Result&, cpu::Engine&, std::stop_token, const RealtimeFrameTiming&,
                  std::span<const uint8_t>);

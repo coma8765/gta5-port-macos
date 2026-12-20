@@ -339,7 +339,10 @@ void gameplay_policies() {
         frame.sequence = 962;
         auto intro = [&] { return intros[device]; };
         if (script.observe(frame, 1, intro)) throw std::logic_error("captured intro");
+        if (!script.intro(frame) || script.observe(frame, 1, intro, true) != !advance)
+            throw std::logic_error("wrong compact intro policy");
         frame.sequence = 963;
+        if (script.intro(frame)) throw std::logic_error("menu classified as intro");
         try {
             script.observe(frame, 0, intro);
             throw std::logic_error("accepted black menu");
@@ -368,13 +371,15 @@ int main() {
     cpu_gpu_selection();
     stepped_frame_limits();
     using namespace ps5::runtime::live_profile;
-    RightHold hold;
+    PadHold hold;
     if (hold.active() || hold.retire()) return 1;
-    hold.start();
+    hold.start(StepControl::right);
     for (int i = 0; i < 24; ++i)
         if (!hold.active() || hold.retire() != (i == 23)) return 1;
     if (hold.active() || hold.retire()) return 1;
     if (step_control("right\nreceipt\n", "receipt") != StepControl::right ||
+        step_control("hold-cross\nreceipt\n", "receipt") != StepControl::hold_cross ||
+        step_control("left\nreceipt\n", "receipt") != StepControl::left ||
         step_control("jump-right\nreceipt\n", "receipt") != StepControl::jump_right ||
         step_control("right\nstale\n", "receipt") != StepControl::invalid) return 1;
     if (step_control("cross\nreceipt\n", "receipt") != StepControl::cross ||
