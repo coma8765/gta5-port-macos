@@ -43,9 +43,9 @@ This static check selects the existing exact catalog for its original dependency
 | Entry | Profile | Eager data | Eager functions | Terminal traps | Unresolved eager | Matched eager slots | Deferred slots | Dependencies awaiting qualification |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | Animal Well | exact | 2 | 2 | 0 | 0 | 5 | 270 | 0 |
-| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,393 | 0 |
+| The Pathless | scoped | 21 | 7 | 4 | 0 | 6,629 | 1,386 | 0 |
 
-Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 243 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
+Eager symbols have at least one use outside a lazy PLT jump slot. The table counts each symbol index once and reports repeated relocation slots separately. Terminal traps have known addresses but stop on first call. The Pathless has 701,575 additional compact relative writes and 250 bound PLT slots. The original `--compare` profile still reports 30 eager gaps for this input. It deliberately measures the existing launcher.
 
 ### Adaptation and limits
 
@@ -71,7 +71,7 @@ For PlayGo the scoped catalog uses module version 256 and library version 1. The
 
 The scoped AppContent provider supports the modern initialization contract and one empty guest-only temporary mount. Path metadata for its root is available after mounting. No host directory is created.
 
-Scoped file adapters accept regular files under `/app0/` for reading only. The libc stream adapter accepts `r` and `rb` and limits individual transfers to 1 MiB. The primary `fread`, `ftell` and `fclose` handlers select the stream owner before I/O. The guest receives an opaque token and no host file pointer. Writes and guest errno propagation are outside this subset.
+Scoped file adapters accept regular files under `/app0/` for reading only. The libc stream adapter accepts `r` and `rb` and limits individual transfers to 1 MiB. The primary `fread`, `ftell` and `fclose` handlers select the stream owner before I/O. The guest receives an opaque token and no host file pointer. Writes remain unsupported. APR path resolution shares file metadata with ordinary stat calls. It returns stable per-session IDs for regular files under `/app0/` and reports failures through a guest errno slot. Other file adapters do not yet propagate errno. APR command submission remains unsupported.
 
 The scoped thread attribute services retain validated requests within a session. The kernel and POSIX interfaces share attribute and thread-key state. Condition variables support setup, notification without waiters, and destruction. Guest workers and blocking waits remain unsupported in this path. Console output is discarded after checking the supported format and computing its length.
 

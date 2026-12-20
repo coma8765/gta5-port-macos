@@ -6,6 +6,7 @@
 #include "services/fallback_rtc.hpp"
 #include "services/fallback_math.hpp"
 #include "services/fallback_kernel.hpp"
+#include "services/scoped_apr.hpp"
 #include "services/scoped_thread_attrs.hpp"
 #include "services/fallback_files.hpp"
 #include "services/fallback_libc.hpp"
@@ -20,6 +21,10 @@ inline constexpr std::array<std::string_view, 3> locale_nids{
     "sUP1hBaouOw", "1uJgoVq3bQU", "rcQCUr0EaRU"
 };
 inline constexpr uint64_t locale_base = guard + page;
+// One writable errno slot for this single-threaded guest session.
+// libkernel __error, ps5rs 6122a08e.
+inline constexpr uint64_t scoped_errno_address = locale_base + page;
+inline constexpr std::string_view scoped_errno_nid = "9BcDykPmo1I";
 inline constexpr size_t locale_stride = 257 * 2;
 inline void map_locale_tables(cpu::Engine& engine) {
     std::array<uint16_t, 3 * 257> tables{};
@@ -47,7 +52,7 @@ struct FallbackOffer {
 inline constexpr auto fallback_offers = [] {
     using namespace services;
     std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + locale_nids.size() + scoped_fd_meta_nids.size() + scoped_position_nids.size() +
-        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + 2> out{};
+        scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + 3> out{};
     size_t i = 0;
     for (auto nid : fallback_libc_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : fallback_kernel_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
@@ -64,6 +69,8 @@ inline constexpr auto fallback_offers = [] {
     out[i++] = {"libkernel.prx", "libkernel", scoped_tid_nid};
     for (auto nid : scoped_kernel_attr_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
     for (auto nid : scoped_aio_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
+    for (auto nid : scoped_apr_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
+    out[i++] = {"libkernel.prx", "libkernel", scoped_errno_nid};
     return out;
 }();
 inline constexpr uint64_t fallback_end = fallback_base + 2 * fallback_offers.size();
@@ -96,7 +103,8 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
                                   services::FallbackFiles* files = nullptr,
                                   cpu::Engine* engine = nullptr, unsigned thread = 0,
                                   services::Random* random = nullptr, uint64_t stdout_address = 0,
-                                  services::ScopedThreadAttrs* attrs = nullptr) {
+                                  services::ScopedThreadAttrs* attrs = nullptr,
+                                  services::ScopedApr* apr = nullptr) {
     using namespace loader;
     if (pc < fallback_base || pc >= fallback_end || (pc & 1))
         throw std::runtime_error("invalid_fallback_trap");
@@ -113,6 +121,15 @@ inline uint64_t fallback_dispatch(services::FallbackKernel& kernel, cpu::GuestMe
     if (provider.identifier != id.identifier || provider.module != id.module ||
         provider.kind != id.kind || provider.version != id.version || provider.abi != id.abi)
         throw std::runtime_error("invalid_fallback_binding");
+    if (f.nid == scoped_errno_nid) return scoped_errno_address;
+    if (std::ranges::count(services::scoped_apr_nids, f.nid)) {
+        if (!apr) throw std::runtime_error("missing_fallback_context");
+        const auto result = apr->dispatch(f.nid, memory, regs);
+        if (result == UINT32_MAX && memory.write(scoped_errno_address,
+            std::bit_cast<std::array<uint8_t, 4>>(apr->last_error())) != cpu::CopyResult::ok)
+            throw std::runtime_error("scoped_errno_write_denied");
+        return result;
+    }
     if (std::ranges::count(services::scoped_kernel_attr_nids, f.nid)) {
         if (!attrs) throw std::runtime_error("missing_fallback_context");
         return attrs->dispatch_kernel(f.nid, memory, regs);

@@ -192,6 +192,25 @@ int main() try {
         }
     } tree;
     services::FallbackFiles files(tree);
+    services::ScopedApr apr(tree, files.metadata);
+    engine->map(scoped_errno_address, page, 6);
+    auto apr_call = [&](std::string_view nid, cpu::Registers regs) {
+        auto b = seed;
+        b.symbol = std::string(nid) + "#A#B";
+        b.required = {"libkernel.prx", 0x209, "257/1", SymbolKind::function, b.symbol};
+        const auto it = std::ranges::find(fallback_offers, nid, &FallbackOffer::nid);
+        check(it != fallback_offers.end(), "missing APR offer");
+        b.value = fallback_base + 2 * (it - fallback_offers.begin());
+        b.selected = Provider{b.required, ProviderSource::runtime, b.value};
+        return fallback_dispatch(kernel, engine->memory(), b.value, b, regs, &files, engine.get(),
+                                 0, nullptr, 0, nullptr, &apr);
+    };
+    const auto err = apr_call("9BcDykPmo1I", {});
+    check(err == scoped_errno_address && !load<uint32_t>(*engine, err), "initial errno");
+    check(apr_call("WvEu7yl3Ivg", {.rdi = 7, .rsi = output}) == UINT32_MAX &&
+          load<uint32_t>(*engine, err) == 45, "APR errno");
+    check(!apr_call("WT-5NKy42fw", {.rdi = slots, .rdx = output}) &&
+          load<uint32_t>(*engine, err) == 45, "success cleared errno");
     services::NativeLibc libc;
     libc.preopen(token, {1, 2, 3, 4});
     auto binding = [&](std::string_view nid) -> const loader::Binding& {
