@@ -63,12 +63,16 @@ void packed_differential() {
         std::array<uint8_t, 10> bytes{};
         Words operand{};
         bool denied{};
+        uint64_t expected_address = code + 9;
+        size_t expected_width = 16;
+        unsigned reads{};
         CopyResult fetch(uint64_t, std::span<uint8_t> out) {
             std::copy_n(bytes.begin(), out.size(), out.begin());
             return CopyResult::ok;
         }
         CopyResult read(uint64_t address, std::span<uint8_t> out) {
-            check(address == code + 9 && out.size() == 16, "packed RIP operand");
+            check(address == expected_address && out.size() == expected_width, "packed RIP operand");
+            ++reads;
             if (denied) return CopyResult::protected_access;
             std::copy_n(std::bit_cast<Ymm>(operand).begin(), out.size(), out.begin());
             return CopyResult::ok;
@@ -96,9 +100,10 @@ void packed_differential() {
             uint32_t flags = 0xad7, mxcsr = 0x9fc5;
             check(uc_reg_write(raw, UC_X86_REG_EFLAGS, &flags) == UC_ERR_OK &&
                   uc_reg_write(raw, UC_X86_REG_MXCSR, &mxcsr) == UC_ERR_OK, "packed flags seed");
+            memory.reads = 0;
             const auto result = vector_step(raw, memory, code, size, accelerated);
             if (memory.denied) {
-                check(!result.next && result.fault == code + size && result.detail &&
+                check(!result.next && result.fault == memory.expected_address && result.detail &&
                       std::string_view(result.detail) == "read_protected", "packed fault");
             } else check(result.next == code + size && !result.fault, "packed step");
             check(uc_reg_read(raw, UC_X86_REG_EFLAGS, &flags) == UC_ERR_OK && flags == 0xad7 &&
@@ -136,6 +141,69 @@ void packed_differential() {
                 memory.denied = false;
             }
         }
+        if (trial != 0) continue;
+        // Distinguish carry within a qword from wrapping each dword independently.
+        constexpr auto m = UINT32_MAX;
+        initial[1] = {m, m, 0, 1, 1, 0, m, 0x80000000};
+        memory.operand = initial[2] = {1, 0, 1, 2, m, m, 1, 0x80000000};
+        auto wide = [&](std::initializer_list<uint8_t> prefix, int imm, size_t width,
+                        Words expected, const char* name) {
+            for (unsigned dst = 0; dst < 3; ++dst) {
+                for (bool relative : {false, true}) {
+                    auto out = std::copy(prefix.begin(), prefix.end(), memory.bytes.begin());
+                    *out++ = uint8_t((relative ? 5 : 0xc2) | (dst << 3));
+                    if (relative) {
+                        // disp32 = -37, relative to the end including any imm8.
+                        *out++ = 0xdb;
+                        for (int i = 0; i < 3; ++i) *out++ = 0xff;
+                    }
+                    if (imm >= 0) *out++ = uint8_t(imm);
+                    const auto size = unsigned(out - memory.bytes.begin());
+                    memory.expected_address = code + size - 37;
+                    memory.expected_width = width;
+                    for (bool accelerated : {false, true}) {
+                        check(execute(accelerated, dst, size) == expected &&
+                              memory.reads == unsigned(relative), name);
+                        if (relative) {
+                            memory.denied = true;
+                            execute(accelerated, dst, size);
+                            check(memory.reads == 1, "packed fault read count");
+                            memory.denied = false;
+                        }
+                    }
+                }
+            }
+        };
+        wide({0xc5, 0xf5, 0xd4}, -1, 32, {0, 0, 1, 3, 0, 0, 0, 1}, "VPADDQ carry");
+        wide({0xc5, 0xf5, 0xfe}, -1, 32, {0, m, 1, 3, 0, m, 0, 0}, "VPADDD wrap");
+        wide({0xc5, 0xf5, 0xfa}, -1, 32, {m - 1, m, m, m, 2, 1, m - 1, 0}, "VPSUBD wrap");
+        wide({0xc5, 0xfd, 0x70}, 0x1b, 32, {2, 1, 0, 1, 0x80000000, 1, m, m}, "VPSHUFD lanes");
+        wide({0xc4, 0xe3, 0xfd, 0x00}, 0x1b, 32, {1, 0x80000000, m, m, 1, 2, 1, 0}, "VPERMQ lanes");
+        wide({0xc4, 0xe3, 0x75, 0x38}, 0xfe, 16, {1, 0, 1, 2, 1, 0, m, 0x80000000}, "VINSERTI128 low");
+        wide({0xc4, 0xe3, 0x75, 0x38}, 0xff, 16, {m, m, 0, 1, 1, 0, 1, 2}, "VINSERTI128 high");
+        memory.expected_address = code + 9;
+        memory.expected_width = 16;
+    }
+}
+
+void add_qwords_relative() {
+    using Quads = std::array<uint64_t, 4>;
+    for (bool guarded : {false, true}) {
+        auto cpu = program({
+            0xc5, 0xfe, 0x6f, 0x0f,                         // vmovdqu (%rdi), %ymm1
+            0xc5, 0xf5, 0xd4, 0x0d, 0xd4, 0x1f, 0x00, 0x00, // vpaddq 0x1fd4(%rip), %ymm1, %ymm1
+            0xc5, 0xfe, 0x7f, 0x0f, 0xcc,
+        });
+        if (guarded) enable_native_instruction_guard(*cpu);
+        const auto rhs = std::bit_cast<Ymm>(Quads{1, 1, UINT64_MAX, 2});
+        cpu->write(data, std::bit_cast<Ymm>(Quads{UINT64_MAX, UINT32_MAX, 1, UINT64_MAX}));
+        cpu->write(data + page - 32, rhs);
+        auto thread = cpu->create({.rip = code, .rdi = data});
+        const auto step = run(*cpu, thread, 2);
+        check(step.reason == Reason::budget && step.state.rip == code + 12, "VPADDQ RIP boundary");
+        check(run(*cpu, thread).reason == Reason::service &&
+              read(*cpu, data) == std::bit_cast<Ymm>(Quads{0, 1ULL << 32, 0, 1}) &&
+              read(*cpu, data + page - 32) == rhs, "VPADDQ RIP result");
     }
 }
 
@@ -1906,6 +1974,7 @@ int main(int argc, char** argv) try {
     if (argc != 1) return 2;
     service_stops();
     packed_differential();
+    add_qwords_relative();
     rounds_tests();
     paeth_tests();
     expand_bytes();
