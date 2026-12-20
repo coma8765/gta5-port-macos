@@ -266,6 +266,43 @@ void memory_traces(Pair& p) {
     p.step(10, Reason::stopped, entry + 18);
     check(p.step(3, Reason::service).state.r8 == 85, "vector tail checkpoint");
 }
+void dynamic_moves(Pair& p) {
+    constexpr auto entry = code + 1152;
+    constexpr uint8_t program[]{
+        0x48,0x01,0xf8,              // add rax,rdi
+        0x4c,0x8b,0x00,              // mov r8,[rax]
+        0x48,0x89,0xf9,              // mov rcx,rdi
+        0x4c,0x89,0x41,0x08,         // mov [rcx+8],r8
+        0x49,0x89,0xf9,              // mov r9,rdi
+        0x45,0x8b,0x4c,0x51,0xf8,    // mov r9d,[r9+rdx*2-8]
+        0x75,0x03,                   // jnz service (preserve ADD flags)
+        0x4d,0x31,0xc9,0xcc,
+    };
+    for (auto* e : {p.control.get(), p.trial.get()}) {
+        e->write(entry, program);
+        e->write(data, std::array<uint8_t, 8>{1,2,3,4,5,6,7,8});
+    }
+    constexpr Registers initial{.rip = entry, .rdi = data, .rdx = 8};
+    for (unsigned split = 0; split < 8; ++split) {
+        p.start(initial);
+        if (split) p.step(split, Reason::budget);
+        auto ok = p.step(8 - split, Reason::service);
+        check(ok.state.r8 == 0x0807060504030201 && ok.state.r9 == 0x04030201, "dependent MOV result");
+    }
+    p.start({.rip = entry, .rax = extent, .rdi = data, .r8 = 124});
+    auto fault = p.step(8, Reason::fault);
+    check(fault.state.rip == entry + 3 && fault.state.rax == data + extent &&
+          fault.state.r8 == 124 && fault.fault_address == data + extent, "load fault replayed prefix");
+    for (auto* e : {p.control.get(), p.trial.get()}) e->protect_data(data, extent, 4);
+    p.start(initial);
+    auto denied = p.step(8, Reason::fault);
+    check(denied.state.rip == entry + 9 && denied.fault_address == data + 8 &&
+          denied.detail == "write_protected", "dependent store bypassed protection");
+    for (auto* e : {p.control.get(), p.trial.get()}) e->protect_data(data, extent, 6);
+    p.step(5, Reason::service);
+    p.start({.rip = entry, .rax = 4093, .rdi = data, .rdx = 8});
+    p.step(8, Reason::service);
+}
 
 void regions(bool aot) {
     Pair p(aot);
@@ -274,6 +311,7 @@ void regions(bool aot) {
     memory_traces(p);
     dependent_lea(p);
     dependent_load(p);
+    dynamic_moves(p);
     // Exercise hot backedges, then split on every instruction of the same loop.
     for (unsigned split = 0; split <= 20; ++split) {
         for (auto* e : {p.control.get(), p.trial.get()})
