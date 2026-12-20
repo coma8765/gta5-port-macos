@@ -491,7 +491,7 @@ struct FexExecutor::Impl {
         const auto& tail = *next.block;
         // No indirect, stack or helper exits. A register-only successor
         // cannot introduce another fault or require speculative data access.
-        if (!head.terminal || head.call || head.ret || !head.loop.empty() ||
+        if (head.zero_high || tail.zero_high || !head.terminal || head.call || head.ret || !head.loop.empty() ||
             tail.nmem || tail.fp.length || !tail.emitted || !tail.loop.empty()) return;
         for (unsigned i = 0; i < head.nmem; ++i)
             if ((tail.regs.read | tail.regs.write) & (1u << head.accesses[i].scratch)) return;
@@ -751,6 +751,12 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             throw std::runtime_error("fex_import");
         live.read |= need.read;
         live.vread |= need.vread;
+        // A compatibility SSE decode may retain YMMH. Only enter a
+        // clearing VEX move when both interpretations have the same result.
+        for (unsigned bits = b.zero_high; bits; bits &= bits - 1) {
+            const auto& high = s.avx_high[std::countr_zero(bits)];
+            if (high[0] || high[1]) return decline(Decline::vex_move);
+        }
         uint64_t values[4], saved[4];
         for (unsigned i = 0; i < b.nmem; ++i) {
             auto& a = b.accesses[i];
@@ -758,7 +764,10 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r) {
             values[i] = address;
             if (!a.op.lea) {
                 auto* host = x.memory.lookup(address, a.op.width, a.op.store ? 2 : 4);
-                if (!host || r.gpu_pending || (address & (a.op.width - 1))) {
+                // Scalar TSO lowering may use LDAR/STLR, which require
+                // natural alignment. Packed unaligned moves use SIMD loads/stores.
+                const bool aligned = !(address & (a.op.width - 1));
+                if (!host || r.gpu_pending || (!aligned && !(a.op.unaligned && a.op.width >= 16))) {
                     ++x.refused;
                     if (!host) return decline(a.op.store ? Decline::memory_write : Decline::memory_read);
                     return decline(r.gpu_pending ? Decline::memory_gpu : Decline::memory_alignment);
