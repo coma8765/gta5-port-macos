@@ -5,6 +5,7 @@
 #include "services/scoped_cxx.hpp"
 #include "services/scoped_memory.hpp"
 #include "services/scoped_vm.hpp"
+#include "services/scoped_process.hpp"
 #include "services/native_libc.hpp"
 #include "services/native_objects.hpp"
 #include "services/native_web.hpp"
@@ -60,6 +61,8 @@ inline loader::LinkOptions scoped_profile(const services::NativeObjects* objects
             };
             for (auto nid : services::scoped_memory_nids) install(nid);
             for (auto nid : services::scoped_cxx_nids) install(nid);
+            for (auto nid : services::ScopedProcess::operator_nids)
+                if (!std::ranges::count(services::scoped_memory_nids, nid)) install(nid);
         }
         if (dep.dependency == "libkernel.prx") {
             dep.exports.push_back({std::string(services::reserve_virtual_range_nid),

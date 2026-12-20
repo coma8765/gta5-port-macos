@@ -1,5 +1,6 @@
 #include "scoped_live.hpp"
 #include "scoped_entry.hpp"
+#include "scoped_callback.hpp"
 #include "runtime/module_read.hpp"
 #include "runtime/session.hpp"
 #include "services/init_env.hpp"
@@ -26,8 +27,20 @@ struct Progress {
     }
 };
 
+uint64_t replacement(const services::ScopedProcess& p, std::string_view nid) {
+    if (nid == "bzQExy189ZI") return p.initialize;
+    constexpr std::array<std::string_view, 4> heap_nids{
+        services::malloc_nid, services::free_nid, services::calloc_nid, services::realloc_nid};
+    for (size_t i = 0; i < heap_nids.size(); ++i)
+        if (nid == heap_nids[i]) return p.allocator[i];
+    for (size_t i = 0; i < p.operator_nids.size(); ++i)
+        if (nid == p.operator_nids[i]) return p.operators[i];
+    return 0;
+}
+
 void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartup& startup,
-             const services::NativeObjects& objects, services::ScopedCxx& cxx, Progress& progress,
+             const services::NativeObjects& objects, services::ScopedCxx& cxx,
+             const services::ScopedProcess& process, Progress& progress,
              const volatile std::sig_atomic_t& interrupted) {
     using scoped_detail::check;
     services::ScopedVm vm;
@@ -37,7 +50,18 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     heap.enable_secondary_arena();
     services::NativeLibc libc;
     std::vector<Trap> allowed{{callbacks, callbacks + 1}, {callbacks + 1, callbacks + 2}};
-    for (const auto& [pc, binding] : startup.targets) allowed.push_back({pc, pc + 1});
+    ScopedCallbacks bridge;
+    uint64_t init_trap{};
+    for (const auto& [pc, binding] : startup.targets) {
+        allowed.push_back({pc, pc + 1});
+        if (binding->deferred || binding->required.module != "libc.prx") continue;
+        const auto nid = std::string_view(binding->symbol).substr(0, 11);
+        if (const auto target = replacement(process, nid)) {
+            bridge.install(engine, pc, target);
+            allowed.push_back({pc + 14, pc + 15});
+            if (nid == "bzQExy189ZI") init_trap = pc;
+        }
+    }
     for (const auto& [pc, object] : objects.traps()) allowed.push_back({pc, pc + 1});
     const auto thread = engine.create(startup.entry);
     const std::array threads{thread};
@@ -57,6 +81,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (exit.reason != cpu::Reason::service) throw std::runtime_error(exit.detail);
         check(pc != callbacks && pc != callbacks + 1, "scoped_exit");
         check(!objects.traps().contains(pc), "unsupported_virtual_call");
+        if (bridge.finish(pc, regs, engine.memory())) {
+            if (init_trap && pc == init_trap + 14)
+                cxx.complete_initializer(process.initialize);
+            continue;
+        }
         const auto& b = *startup.targets.at(pc);
         progress.nid = b.symbol.substr(0, 11);
         std::array<uint8_t, 8> bytes{};
@@ -76,8 +105,17 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         const auto& nid = progress.nid;
         if (!progress.calls)
             check(b.required.module == "libc.prx" && nid == "bzQExy189ZI" &&
-                  services::init_env(engine.memory(), regs, b.target, startup.entry.rip + 25),
+                  progress.caller == startup.entry.rip + 25 &&
+                  (pc == init_trap || services::init_env(engine.memory(), regs, b.target, progress.caller)),
                   "invalid_scoped_init_env");
+        if (bridge.installed(pc)) {
+            if (pc == init_trap)
+                check(!progress.calls && cxx.begin_initializer(engine.memory()) == process.initialize &&
+                      cxx.allocator_callbacks() == process.allocator, "invalid_scoped_heap_initializer");
+            bridge.enter(pc, regs, progress.caller);
+            ++progress.calls;
+            continue;
+        }
         uint64_t value;
         if (b.required.module == "libkernel.prx" && nid == services::reserve_virtual_range_nid)
             value = vm.reserve(engine.memory(), regs.rdi, regs.rsi, uint32_t(regs.rdx), regs.rcx);
@@ -120,8 +158,15 @@ int run_scoped_live(const char* source, const volatile std::sig_atomic_t& interr
         }, scoped_profile(&objects));
         engine = cpu::unicorn();
         const auto startup = prepare_scoped_entry(*engine, plan, *image, objects);
-        services::ScopedCxx cxx(plan, *libc, callbacks + 1);
-        execute(*engine, plan, startup, objects, cxx, progress, interrupted);
+        services::ScopedProcess process;
+        try {
+            process = services::scoped_process(plan, *image, &engine->memory());
+        } catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) != "missing_scoped_process") throw;
+        }
+        auto cxx = process.parameters ? services::ScopedCxx(plan, process.parameters, callbacks + 1)
+                                      : services::ScopedCxx(plan, *libc, callbacks + 1);
+        execute(*engine, plan, startup, objects, cxx, process, progress, interrupted);
     } catch (const std::exception& error) {
         progress.executed = engine && engine->began_execution();
         progress.print(error.what());

@@ -93,9 +93,14 @@ public:
     }
 
     // Void services preserve the incoming RAX. No trap consumes a guest RET.
+    uint64_t begin_initializer(cpu::GuestMemory& memory) {
+        if (!single_ret && !initialized && !pending) initialize(memory);
+        return pending;
+    }
+
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         if (nid == "bzQExy189ZI") {
-            if (!single_ret && !initialized) initialize(memory);
+            if (begin_initializer(memory)) throw std::runtime_error("scoped_heap_initializer_required");
             return r.rax;
         }
         if (nid == "8G2LB+A3rzg" || nid == "tsvEmnenz48") {
@@ -165,8 +170,7 @@ private:
         std::copy_n(table.begin() + 4, 10, heap_api.begin());
         heap_finalize = table[3];
         pending = table[2];
-        if (pending) throw std::runtime_error("scoped_heap_initializer_required");
-        initialized = true;
+        initialized = !pending;
     }
 
     // exception/GuardSupport.cpp:12-49. Keep the other six bytes intact.
