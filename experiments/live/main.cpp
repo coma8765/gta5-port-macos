@@ -75,6 +75,8 @@ ps5::runtime::live_profile::RealtimeOptions realtime_options(
         const std::string_view option{argv[index]};
         if (option == "--headless-audio" && !options.headless_audio) {
             options.headless_audio = true;
+        } else if (option == "--sync-gpu" && options.async_gpu) {
+            options.async_gpu = false;
         } else if (option == "--pad-stdin" && !options.pad_stdin) {
             options.pad_stdin = true;
         } else if (option == "--realtime-frames" && !frame_limit_set && index + 1 < argc) {
@@ -88,6 +90,10 @@ ps5::runtime::live_profile::RealtimeOptions realtime_options(
                    index + 1 < argc && *argv[index + 1] &&
                    !std::string_view(argv[index + 1]).starts_with("--")) {
             options.sample_directory = argv[++index];
+        } else if ((option == "--benchmark-advance" || option == "--benchmark-record") &&
+                   !options.benchmark_advance) {
+            options.benchmark_advance = true;
+            options.benchmark_record = option == "--benchmark-record";
         } else if (option == "--compact-readbacks" && !options.compact_readbacks) {
             options.compact_readbacks = true;
         } else if (option == "--realtime-gameplay" && options.gameplay_directory.empty() &&
@@ -106,7 +112,7 @@ ps5::runtime::live_profile::RealtimeOptions realtime_options(
         }
     }
     if ((!options.gameplay_directory.empty() && (!options.headless_audio || options.pad_stdin)) ||
-        ((options.extended_after || options.compact_readbacks) && options.gameplay_directory.empty()))
+        ((options.extended_after || options.compact_readbacks || options.benchmark_advance) && options.gameplay_directory.empty()))
         throw std::invalid_argument("invalid_realtime_gameplay_configuration");
     return options;
 }
@@ -406,10 +412,10 @@ int main(int argc, char** argv) {
     using ps5::runtime::live_profile::options;
     const auto option = std::ranges::find(options, flag, &ps5::runtime::LiveOption::flag);
     if (option == std::end(options) || (extended_after && !step_input)) {
-        std::cerr << "usage: ps5_live IMAGE MODE [--experimental-rosetta | --experimental-arm64-batching] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
-        std::cerr << "  --execute-launch [--experimental-rosetta | --experimental-arm64-batching] [--shader-library DIR | --experimental-realtime DIR] [--realtime-frames N] [--realtime-samples NEW_DIR] [--headless-audio] [--pad-stdin]\n";
-        std::cerr << "    --headless-audio --realtime-gameplay NEW_DIR [--compact-readbacks] [--long-frame-after SEQUENCE]\n";
-        std::cerr << "  --execute-launch [--experimental-rosetta | --experimental-arm64-batching] --legacy-gpu-support [original launch options]\n";
+        std::cerr << "usage: ps5_live IMAGE MODE [--experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
+        std::cerr << "  --execute-launch [--experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] [--shader-library DIR | --experimental-realtime DIR] [--realtime-frames N] [--realtime-samples NEW_DIR] [--sync-gpu] [--headless-audio] [--pad-stdin]\n";
+        std::cerr << "    --headless-audio --realtime-gameplay NEW_DIR [--compact-readbacks] [--benchmark-advance | --benchmark-record] [--long-frame-after SEQUENCE]\n";
+        std::cerr << "  --execute-launch [--experimental-rosetta | --experimental-arm64-batching | --unset-experimental-arm64-batching | --experimental-native-blocks] --legacy-gpu-support [original launch options]\n";
         for (const auto& item : options) std::cerr << "  " << item.flag << '\n';
         return 2;
     }
@@ -420,6 +426,7 @@ int main(int argc, char** argv) {
     ps5::runtime::Limits limits;
     limits.experimental_rosetta = launch.rosetta;
     limits.experimental_arm64_batches = launch.arm64_batches;
+    limits.experimental_native_blocks = launch.native_blocks;
     std::shared_ptr<ps5::macos::RuntimeChannel> channel;
     if (pad || runtime) {
         if (mode != LiveMode::launch) return 2;

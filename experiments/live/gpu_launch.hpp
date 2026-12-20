@@ -11,6 +11,7 @@ struct GpuLaunch {
     bool legacy{};
     bool rosetta{};
     bool arm64_batches{};
+    bool native_blocks{};
     int first_option{3};
     std::filesystem::path library;
 };
@@ -33,21 +34,25 @@ inline GpuLaunch gpu_launch(int argc, const char* const* argv, const std::filesy
 
 // The CPU selector precedes the GPU mode, including the legacy and stepped protocols.
 inline GpuLaunch select_launch(int& argc, char** argv, const std::filesystem::path& build) {
-    const bool rosetta = argc > 3 && std::string_view(argv[3]) == "--experimental-rosetta";
-    const bool arm64_batches = argc > 3 && std::string_view(argv[3]) == "--experimental-arm64-batching";
-    if (rosetta || arm64_batches) {
-        if (std::string_view(argv[2]) != "--execute-launch")
-            throw std::invalid_argument(rosetta ? "rosetta_requires_execute_launch" :
-                                                   "arm64_batches_require_execute_launch");
-        if (argc > 4 && (std::string_view(argv[4]) == "--experimental-arm64-batching" ||
-                         std::string_view(argv[4]) == "--experimental-rosetta"))
+    auto selector = [](std::string_view arg) {
+        return arg == "--experimental-rosetta" || arg == "--experimental-arm64-batching" ||
+               arg == "--unset-experimental-arm64-batching" || arg == "--experimental-native-blocks";
+    };
+    const bool execute = argc > 2 && std::string_view(argv[2]) == "--execute-launch";
+    const std::string_view cpu = argc > 3 ? argv[3] : "";
+    if (selector(cpu)) {
+        if (!execute)
+            throw std::invalid_argument(cpu == "--experimental-rosetta"
+                ? "rosetta_requires_execute_launch" : "arm64_batches_require_execute_launch");
+        if (argc > 4 && selector(argv[4]))
             throw std::invalid_argument("multiple_cpu_selectors");
         std::move(argv + 4, argv + argc + 1, argv + 3);
         --argc;
     }
     auto launch = gpu_launch(argc, argv, build);
-    launch.rosetta = rosetta;
-    launch.arm64_batches = arm64_batches;
+    launch.rosetta = cpu == "--experimental-rosetta";
+    launch.native_blocks = cpu == "--experimental-native-blocks" || (launch.realtime && !selector(cpu));
+    launch.arm64_batches = execute && !launch.rosetta && cpu != "--unset-experimental-arm64-batching";
     return launch;
 }
 }

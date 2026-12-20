@@ -1,0 +1,205 @@
+#include "ps5/cpu.hpp"
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdio>
+#include <string_view>
+#include <vector>
+
+using namespace ps5::cpu;
+using Clock = std::chrono::steady_clock;
+constexpr uint64_t code = 0x100000, data = 0x200000;
+using Bytes = std::vector<uint8_t>;
+
+struct Result {
+    Reason reason;
+    std::array<uint64_t,12> regs;
+    std::optional<uint64_t> fault;
+    std::array<uint8_t,8192> memory;
+    bool operator==(const Result&) const = default;
+};
+
+struct Machine {
+    std::unique_ptr<Engine> cpu = unicorn();
+    explicit Machine(bool fast, bool guard) {
+        cpu->map(code,4096,1);
+        cpu->map(data,8192,6);
+        if (guard) enable_native_instruction_guard(*cpu);
+        if (fast) enable_native_blocks(*cpu);
+    }
+    unsigned prepare(const Bytes& program, uint64_t count, uint64_t dst) {
+        cpu->write(code,program);
+        std::array<uint8_t,8192> seed{};
+        for (unsigned i=0; i<seed.size(); ++i) seed[i] = uint8_t(i*13+17);
+        cpu->write(data,seed);
+        return cpu->create({.rip=code,.rsp=data+8000,.rax=0x123456789ULL,.rdi=dst,
+                            .rsi=data,.rdx=0xfeedface12345678ULL,.rcx=count});
+    }
+    Result step(unsigned thread, unsigned budget, uint64_t stop=0) {
+        auto e=cpu->run(thread,budget,Clock::now()+std::chrono::seconds(5),stop);
+        Result r{e.reason,std::bit_cast<std::array<uint64_t,12>>(e.state),e.fault_address,{}};
+        cpu->read(data,r.memory);
+        return r;
+    }
+};
+
+const Bytes arithmetic{0x01,0xd0,0x31,0xc2,0x83,0xe9,1,0x75,0xf7,0x9c,0x5f,0xcc};
+const Bytes copy{0xf3,0xa4,0xcc}, fill{0xf3,0xaa,0xcc};
+
+void decision_cache() {
+    Machine m(true,false);
+    const Bytes add{0x83,0xc0,1,0xcc};
+    auto run = [&](unsigned id, uint64_t expect, uint64_t hits) {
+        auto r=m.step(id,10);
+        if (r.reason!=Reason::service || r.regs[3]!=expect ||
+            native_block_stats(*m.cpu).plain_hits!=hits)
+            throw std::runtime_error("stale instruction decision");
+    };
+    auto next = [&]{return m.cpu->create({.rip=code,.rax=2});};
+    run(m.prepare(add,1,data),0x2345678a,0);
+    run(next(),3,0); // First cached classification after cold text acquisition.
+    run(next(),3,1);
+    auto id=next();
+    if (m.step(id,10,code).reason!=Reason::stopped) throw std::runtime_error("cached checkpoint");
+    run(id,3,2);
+    m.cpu->write(code,Bytes{0x83,0xe8,1,0xcc});
+    run(next(),1,2);
+    run(next(),1,2);
+    run(next(),1,3);
+    if (m.step(next(),10,code+100).reason!=Reason::service ||
+        native_block_stats(*m.cpu).plain_hits!=4)
+        throw std::runtime_error("distant checkpoint prevented cache reuse");
+    if (m.step(next(),10,code+3).reason!=Reason::stopped ||
+        native_block_stats(*m.cpu).plain_hits!=4)
+        throw std::runtime_error("near checkpoint was cached");
+}
+
+void controls(bool guard) {
+    Machine ref(false,guard), fast(true,guard);
+    auto compare = [&](const Bytes& prog,unsigned count,uint64_t dest,unsigned budget,
+                       uint64_t stop=0, bool fault=false) {
+        auto a=ref.prepare(prog,count,dest), b=fast.prepare(prog,count,dest);
+        for (unsigned pass=0; pass<3; ++pass) {
+            auto x=ref.step(a,budget,stop), y=fast.step(b,budget,stop);
+            if (!(x==y)) {
+                std::fprintf(stderr,"op=%x count=%u pass=%u budget=%u rip=%llx/%llx rcx=%llu/%llu\n",
+                             prog[0],count,pass,budget,x.regs[0],y.regs[0],x.regs[8],y.regs[8]);
+                throw std::runtime_error("native execution diverged");
+            }
+            if (x.reason==Reason::service || (fault && x.reason==Reason::fault)) {
+                if (fault != (x.reason==Reason::fault)) throw std::runtime_error("unexpected termination");
+                return;
+            }
+            if (x.reason!=Reason::budget && x.reason!=Reason::stopped)
+                throw std::runtime_error("unexpected stop");
+            stop=0;
+            budget=50000;
+        }
+        throw std::runtime_error("did not complete");
+    };
+    for (unsigned budget : {1,29,98,1023,1024,1025,4097,30000}) {
+        compare(arithmetic,4096,data+4096,budget);
+        compare(copy,4096,data+4096,budget);
+        compare(fill,4096,data+4096,budget);
+    }
+    auto before=native_block_stats(*fast.cpu);
+    if (!before.iterations || !before.bytes) throw std::runtime_error("accelerator never used");
+    // Same PC and length, changed register operations.
+    for (uint8_t op : {0x09,0x21,0x29,0x89,0x31}) {
+        auto program=arithmetic;
+        program[0]=op;
+        compare(program,1111,data+4096,1057);
+    }
+    // Vary the counter register and operands, including a read of the
+    // counter before decrement, and verify the live register results.
+    compare({0x01,0xc8,0x31,0xc2,0x83,0xe9,1,0x75,0xf7,0xcc},3000,data+4096,1067);
+    compare({0x89,0xca,0x01,0xd0,0x83,0xea,1,0x75,0xf9,0xcc},3000,data+4096,2009);
+    compare(arithmetic,500,data+4096,30000,code+2);
+    // Resume with newly installed stops inside an already hot block.
+    for (bool service : {false,true}) {
+        auto a=ref.prepare(arithmetic,3000,data+4096), b=fast.prepare(arithmetic,3000,data+4096);
+        if (ref.step(a,1023)!=fast.step(b,1023)) throw std::runtime_error("pre-stop mismatch");
+        if (service) {
+            ref.cpu->set_service_stop(a,code+2);
+            fast.cpu->set_service_stop(b,code+2);
+        }
+        const auto x=ref.step(a,10000,service ? 0 : code+2);
+        const auto y=fast.step(b,10000,service ? 0 : code+2);
+        if (x!=y || x.regs[0]!=code+2) throw std::runtime_error("missed interior stop");
+    }
+    // Replace the continuation at a budget stop with PUSHFQ, POP RDI,
+    // INT3 to compare the arithmetic flags left by the skipped iterations.
+    for (unsigned budget : {99,100,103,999,1023,2039,4003}) {
+        auto a=ref.prepare(arithmetic,3000,data+4096), b=fast.prepare(arithmetic,3000,data+4096);
+        auto x=ref.step(a,budget), y=fast.step(b,budget);
+        if (x!=y || x.reason!=Reason::budget) throw std::runtime_error("flag stop mismatch");
+        const Bytes capture{0x9c,0x5f,0xcc};
+        ref.cpu->write(x.regs[0],capture);
+        fast.cpu->write(x.regs[0],capture);
+        if (ref.step(a,10)!=fast.step(b,10)) throw std::runtime_error("flag mismatch");
+    }
+    // Require the intended path per case, even when both engines agree.
+    enum class Path { scalar, loop, rep };
+    auto check = [&](Path path, const Bytes& prog, unsigned count, uint64_t dst,
+                     unsigned budget=30000, bool fault=false) {
+        const auto prior=native_block_stats(*fast.cpu);
+        compare(prog,count,dst,budget,0,fault);
+        const auto after=native_block_stats(*fast.cpu);
+        if ((after.iterations!=prior.iterations)!=(path==Path::loop) ||
+            (after.bytes!=prior.bytes)!=(path==Path::rep)) {
+            std::fprintf(stderr,"path mismatch op=%x %x count=%u guard=%d\n",prog[0],prog[1],count,guard);
+            throw std::runtime_error("unexpected native block path");
+        }
+    };
+    // EAX and EBX counters. Copy the final EBX into visible EDI.
+    check(Path::loop,{0x89,0xc8,0x01,0xc2,0x83,0xe8,1,0x75,0xf9,0xcc},321,data);
+    check(Path::loop,{0x89,0xcb,0x31,0xd8,0x83,0xeb,1,0x75,0xf9,0x89,0xdf,0xcc},321,data);
+    // Same legal body with a near JNZ, then a counter write and unsupported opcodes.
+    check(Path::scalar,{0x01,0xd0,0x83,0xe9,1,0x0f,0x85,0xf5,0xff,0xff,0xff,0xcc},321,data);
+    check(Path::scalar,{0x89,0xc9,0x83,0xe9,1,0x75,0xf9,0xcc},321,data);
+    check(Path::scalar,{0x90,0x90,0x83,0xe9,1,0x75,0xf9,0xcc},321,data+4096,2000);
+    // Exactly at the chunk threshold and mapping end. Forward overlap is
+    // safe when the destination precedes the source, hazardous in reverse.
+    check(Path::rep,fill,17,data+8192-17);
+    check(Path::scalar,fill,16,data+8192-16);
+    check(Path::rep,{0x48,0x83,0xc6,3,0xf3,0xa4,0xcc},250,data);
+    check(Path::scalar,copy,250,data+3);
+    check(Path::scalar,copy,0,data+4096,10);
+    check(Path::scalar,fill,500,data+8190,1000,true);
+    // Batch a valid prefix before the next poll, then fault at the mapping end.
+    check(Path::rep,fill,500,data+8192-350,30000,true);
+    check(Path::scalar,{0x48,0x81,0xc6,0xf0,0x1f,0,0,0xf3,0xa4,0xcc},64,data,1000,true);
+    check(Path::scalar,{0xfd,0xf3,0xaa,0xfc,0xcc},64,data+4096,500);
+}
+
+void bench(const char* name, const Bytes& program, unsigned count, bool fast) {
+    Machine m(fast,true);
+    auto id=m.prepare(program,count,data+4096);
+    std::vector<long long> ns;
+    for (int i=0; i<111; ++i) {
+        if (i) id=m.cpu->create({.rip=code,.rsp=data+8000,.rax=123,.rdi=data+4096,
+                                  .rsi=data,.rdx=456,.rcx=count});
+        auto start=Clock::now();
+        auto e=m.cpu->run(id,50000,start+std::chrono::seconds(2));
+        auto spent=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
+        if (e.reason!=Reason::service) throw std::runtime_error("benchmark incomplete");
+        if (i>=10) ns.push_back(spent);
+    }
+    std::sort(ns.begin(),ns.end());
+    std::printf("%s fast=%d median_ns=%lld p95_ns=%lld\n",name,fast,ns[50],ns[95]);
+}
+
+int main(int argc,char** argv) try {
+    decision_cache();
+    controls(false);
+    controls(true);
+    if (argc==2 && std::string_view(argv[1])=="--benchmark")
+        for (bool fast : {false,true}) {
+            bench("registers",arithmetic,4096,fast);
+            bench("movsb",copy,4096,fast);
+            bench("stosb",fill,4096,fast);
+        }
+} catch (const std::runtime_error& e) {
+    if (std::string_view(e.what())=="unicorn_host_cache_unavailable") return 77;
+    throw;
+}

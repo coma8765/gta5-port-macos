@@ -234,6 +234,7 @@ int groups() {
             if (int rc = encoder.prepare(renderer, commands, batch)) return rc;
             check(encoder.prepare(renderer, commands, batch) != 0);
             check(encoder.group(0, 3) && encoder.group(1, 1) && encoder.group(0, 0));
+            id<MTLCommandBuffer> prefix = nil;
             std::array<Outputs, 3> snapshots;
             size_t first_step = 0;
             for (auto& snapshot : snapshots) {
@@ -250,11 +251,26 @@ int groups() {
                 }
                 [blit endEncoding];
                 first_step += count;
+                if (warm && first_step == 2) {
+                    auto tail = [queue commandBuffer];
+                    check(!encoder.continue_on(tail));
+                    prefix = commands;
+                    [prefix commit];
+                    check(!encoder.continue_on(nil));
+                    check(!encoder.continue_on([[device newCommandQueue] commandBuffer]));
+                    check(!encoder.continue_on(prefix));
+                    check(encoder.continue_on(tail));
+                    commands = tail;
+                }
             }
             check(encoder.group(4, 1) && encoder.group(5, 1));
             [commands commit];
             [commands waitUntilCompleted];
             check(commands.status == MTLCommandBufferStatusCompleted);
+            if (warm) {
+                [prefix waitUntilCompleted];
+                check(prefix.status == MTLCommandBufferStatusCompleted);
+            }
             verify(snapshots[0], 2, warm);
             verify(snapshots[1], 4, warm);
             verify(snapshots[2], 5, warm);

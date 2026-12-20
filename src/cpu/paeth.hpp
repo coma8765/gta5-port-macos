@@ -26,8 +26,18 @@ inline bool batch(uc_engine* uc, auto& memory, const uint8_t* op, uint64_t pc,
     const auto slot = int8_t(op[2]);
     if (available < 68 || slot < -88 || slot > -64 || stop - pc < 123) return true;
     const auto delta = load<int32_t>(op + after_call - 4);
-    const auto loop = scanline(slot, delta, load<int32_t>(op + 8));
-    if (std::memcmp(op, loop.code.data(), loop.code.size())) return true;
+    // The exit and call displacements are the two variable fields. Compare
+    // every other byte against a template compiled once per stack layout.
+    static constexpr auto templates = [] {
+        std::array<std::array<uint8_t, 123>, 25> table{};
+        for (int i = 0; i < 25; ++i) table[i] = scanline(i - 88, 0, 0).code;
+        return table;
+    }();
+    const auto& expected = templates[slot + 88];
+    if (std::memcmp(op, expected.data(), 8) ||
+        std::memcmp(op + 12, expected.data() + 12, after_call - 4 - 12) ||
+        std::memcmp(op + after_call, expected.data() + after_call, expected.size() - after_call))
+        return true;
     const uint64_t ret = pc + after_call, target = ret + delta;
     static constexpr auto helper = predictor().code;
     if (stop - target < helper.size() || target % 4096 > 4096 - helper.size()) return true;

@@ -43,6 +43,8 @@ struct RealtimeCompletion {
     uint64_t plan_us{}, encode_us{}, wait_us{}, readback_us{};
     uint64_t gpu_us{}; // Command-buffer execution time when available.
     uint64_t gpu_commit_ns{}, gpu_complete_ns{}; // Host steady clock.
+    uint64_t prefix_encode_us{}, gpu_overlap_us{};
+    bool split{};
 };
 
 // Called on a serial worker. The submission and its bytes remain valid until
@@ -57,6 +59,8 @@ struct RealtimeFrameTiming {
     uint64_t plan_us, encode_us, wait_us, readback_us;
     uint64_t gpu_commit_ns, gpu_complete_ns;
     uint64_t display_ticket, render_wait_ticket;
+    uint64_t prefix_encode_us{}, gpu_overlap_us{};
+    bool split{};
 };
 using RealtimeFrameObserver = std::function<void(const RealtimeFrameTiming&, std::span<const uint8_t>)>;
 

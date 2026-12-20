@@ -14,6 +14,8 @@ struct RealtimeOptions {
     bool headless_audio{};
     bool pad_stdin{};
     bool compact_readbacks{};
+    bool async_gpu{true};
+    bool benchmark_advance{}, benchmark_record{};
 };
 
 void bind_realtime(Limits&, const RealtimeOptions&);

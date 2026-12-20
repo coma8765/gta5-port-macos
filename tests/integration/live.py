@@ -137,7 +137,11 @@ else:
         prepare(path, False, "--prepare-launch")
         if subprocess.run([sys.argv[1], path], timeout=5).returncode != 2:
             raise ValueError("missing mode accepted")
-        for args in (["--prepare-launch", "--experimental-arm64-batching"],
+        for args in (["--prepare-launch", "--unset-experimental-arm64-batching"],
+                     ["--prepare-launch", "--experimental-native-blocks"],
+                     ["--execute-launch", "--experimental-native-blocks", "--experimental-rosetta"],
+                     ["--execute-launch", "--unset-experimental-arm64-batching", "--experimental-arm64-batching"],
+                     ["--prepare-launch", "--experimental-arm64-batching"],
                      ["--execute-launch", "--experimental-arm64-batching", "--experimental-rosetta"],
                      ["--execute-launch", "--experimental-rosetta", "--experimental-arm64-batching"],
                      ["--execute-launch", "--experimental-arm64-batching", "--experimental-arm64-batching"],
@@ -164,6 +168,9 @@ else:
             ("--execute-launch", ["--legacy-gpu-support", "--realtime-frames", "5"]),
             ("--execute-launch", ["--legacy-gpu-support", "--legacy-gpu-support"]),
             ("--execute-launch", ["--shader-library"]),
+            ("--execute-launch", ["--benchmark-advance"]),
+            ("--execute-launch", ["--benchmark-record"]),
+            ("--execute-launch", ["--sync-gpu", "--sync-gpu"]),
             ("--execute-launch", ["--realtime-frames", "0"]),
             ("--execute-launch", ["--experimental-realtime"]),
             ("--execute-launch", ["--experimental-realtime", scratch, "--realtime-frames", "0"]),

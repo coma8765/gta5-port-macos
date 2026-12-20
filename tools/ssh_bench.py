@@ -24,6 +24,19 @@ BLACK = "875500e4445f5bd9ff4efe7d2d4b74b116cb61964f6b7304fafe72471c925f58"
 MENU = "b26ecc68fba0feed8bad83bd3b2f6c31c45cd8412a11d0a8a1724197443ce0c1"
 INTRO = "c72266a65420a67ee58f197832f55e5bf7401fc79661d8b2fd5a6bbc53073e91"
 CHECKPOINTS = {1: BLACK, 21: BLACK, 962: INTRO, 963: MENU}
+# The M1 Pro produces a second exact RGBA pair. Do not mix reference sets.
+M1_INTRO = "3c356e1178cb630a942c19b21b6be7467a431f6edafc8df54f253d3cef4ce2c2"
+M1_MENU = "e8dc4f9f81c7d11b68b7a8e125368738007dd92ac174870a1d125e83f4a105ad"
+
+
+def check_samples(actual):
+    expected = {k: CHECKPOINTS[k] for k in actual}
+    if actual.get(962) == M1_INTRO:
+        expected[962] = M1_INTRO
+        if 963 in expected:
+            expected[963] = M1_MENU
+    for seq, value in expected.items():
+        require(actual[seq] == value, f"frame {seq} differs")
 
 
 def require(ok, message):
@@ -218,10 +231,14 @@ def score(run, mode, args):
     require(terminal["executed"] is True and terminal["source_unchanged"] is True
             and terminal["submissions_returned"] == args.frames
             and terminal["reason"] == "live_frame_limit", "incomplete live execution")
-    frames, helpers = [], []
+    frames, helpers, batches, blocks = [], [], [], []
     for line in (run / "stderr.log").read_text().splitlines():
         if line.startswith("RT_FRAME "):
             frames.append(json.loads(line[9:]))
+        if line.startswith("arm64_batches="):
+            batches.append({k: int(v) for k, v in re.findall(r"(arm64_\w+)=(\d+)", line)})
+        if line.startswith("native_block_iterations="):
+            blocks.append({k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)})
         if line.startswith("rosetta_translated="):
             helpers.append(dict((k, int(v)) for k, v in re.findall(r"(rosetta_\w+)=(\d+)", line)))
     require(len(frames) == args.frames, "wrong frame count")
@@ -230,6 +247,29 @@ def score(run, mode, args):
                                 for h in helpers), "unverified Rosetta helper")
     else:
         require(not helpers, "unexpected Rosetta helper")
+    # A legacy native runner can predate batching counters. Explicit
+    # feature comparisons must prove which acceleration paths were enabled.
+    if blocks:
+        require(bool(batches), "native blocks without ARM64 batching")
+        required = {"native_block_iterations", "native_string_bytes", "plain_instruction_hits"}
+        require(all(required <= b.keys() for b in blocks), "incomplete native block counters")
+    if mode in ("unbatched", "rosetta"):
+        require(not batches and not blocks, "unexpected ARM64 acceleration")
+    if mode in ("batched", "blocks") or batches:
+        required = {"arm64_hits", "arm64_misses", "arm64_blocks", "arm64_bytes", "arm64_instructions"}
+        require(batches and all(b.get("arm64_batches") == 1 and required <= b.keys() for b in batches),
+                "missing ARM64 batching marker")
+        if mode != "native":
+            require(bool(blocks) == (mode == "blocks"), "wrong native block mode")
+    synchronous = "--sync-gpu" in getattr(args, "custom_args", ())
+    has_split_metrics = any("gpu_split" in f for f in frames)
+    if synchronous or has_split_metrics:
+        for f in frames:
+            split = f.get("gpu_split")
+            overlap, prefix = f.get("gpu_overlap_us", -1), f.get("prefix_encode_us", -1)
+            require(type(split) is bool and 0 <= overlap <= prefix <= f["encode_us"]
+                    and (split or prefix == 0) and not (synchronous and split),
+                    "inconsistent asynchronous GPU timing")
     previous, ticket = 0, 0
     for seq, f in enumerate(frames, 1):
         require(f["sequence"] == seq and f["queue"] == frames[0]["queue"] > 0
@@ -240,14 +280,15 @@ def score(run, mode, args):
                 <= f["gpu_commit_ns"] < f["gpu_complete_ns"] <= f["retire_ns"] <= f["guest_ret_ns"],
                 f"unverified frame {seq}")
         previous, ticket = f["guest_ret_ns"], f["ticket"]
-    for seq, expected in CHECKPOINTS.items():
-        if seq <= args.frames:
-            require(digest(run / "samples" / f"{seq}.rgba") == expected, f"frame {seq} differs")
+    samples = {seq: digest(run / "samples" / f"{seq}.rgba") for seq in CHECKPOINTS if seq <= args.frames}
+    check_samples(samples)
     windows = {"warm": window(frames, args.warmup + 1, len(frames), args.within_ms)}
     if len(frames) >= 965:
         windows["post_menu"] = window(frames, 965, len(frames), args.within_ms)
-    result = dict(mode=mode, windows=windows, helpers=helpers,
+    result = dict(mode=mode, windows=windows, samples=samples, helpers=helpers, batches=batches, blocks=blocks,
                   nonblack=sum(f["nonblack_pixels"] > 0 for f in frames))
+    if has_split_metrics:
+        result["gpu_split_frames"] = sum(f["gpu_split"] for f in frames)
     if args.capture_unique:
         result["unique_images"] = unique_pngs(run)
     save(run / "summary.json", result)
@@ -255,7 +296,8 @@ def score(run, mode, args):
 
 
 def modes(backend, runs):
-    order = ["native", "rosetta"] if backend == "both" else [backend]
+    order = {"both": ["native", "rosetta"],
+             "features": ["unbatched", "batched", "blocks"]}.get(backend, [backend])
     for i in range(runs):
         yield from (order if i % 2 == 0 else reversed(order))
 
@@ -270,15 +312,26 @@ def preflight():
         raise SystemExit(BUSY)
 
 
-def measure(root, build, run, mode, args, lock):
-    preflight()
-    run.mkdir()
+def live_command(root, build, run, mode, args):
     cmd = [build / "ps5_live", root / "input.ffpfsc", "--execute-launch"]
-    if mode == "rosetta":
-        cmd.append("--experimental-rosetta")
+    options = {"rosetta": "--experimental-rosetta",
+               "batched": "--experimental-arm64-batching",
+               "unbatched": "--unset-experimental-arm64-batching",
+               "blocks": "--experimental-native-blocks"}
+    if mode in options:
+        cmd.append(options[mode])
     cmd += ["--shader-library", root / "shaders", "--headless-audio",
             "--realtime-gameplay", run / "observations", "--realtime-frames", str(args.frames),
             "--realtime-samples", run / "samples"]
+    if args.frames > 963:
+        cmd.append("--benchmark-record" if args.capture_unique else "--benchmark-advance")
+    return cmd + args.custom_args
+
+
+def measure(root, build, run, mode, args, lock):
+    preflight()
+    run.mkdir()
+    cmd = live_command(root, build, run, mode, args)
     save(run / "context.json", dict(command=list(map(str, cmd)), power=output("pmset", "-g"),
                                     thermal=output("pmset", "-g", "therm")))
     with (run / "stdout.log").open("w") as out, (run / "stderr.log").open("w") as err, \
@@ -322,7 +375,7 @@ def execute(root, folder, args, lock):
     record = dict(cpu=output("sysctl", "-n", "machdep.cpu.brand_string"), os=output("sw_vers"),
                   runner=digest(build / "ps5_live"), image=digest(root / "input.ffpfsc"),
                   shaders=digest(root / "shaders/index.json"), results=[])
-    if args.backend != "native":
+    if args.backend in ("both", "rosetta"):
         record["helper"] = digest(build / "ps5_rosetta_helper")
         require(output("arch", "-x86_64", "/usr/sbin/sysctl", "-n", "sysctl.proc_translated") == "1",
                 "Rosetta 2 required on the server")
@@ -333,6 +386,11 @@ def execute(root, folder, args, lock):
         record["results"].append(result)
         save(folder / "results.json", record)
         for key, w in result["windows"].items():
+            for phase in ("unicorn", "gpu"):
+                if phase in w["phases"]:
+                    stats = w["phases"][phase]
+                    label = "CPU" if phase == "unicorn" else "GPU"
+                    print(f"{name} {key} {label} mean {stats['mean_ms']:.3f} ms, p95 {stats['p95_ms']:.3f} ms")
             print(f"{name} {key} {w['fps']:.2f} FPS, mean {w['mean_ms']:.2f} ms, "
                   f"p95 {w['p95_ms']:.2f} ms, {w['within_count']}/{w['frames']} "
                   f"within {args.within_ms:g} ms", flush=True)
@@ -395,10 +453,14 @@ def parse(argv):
     p.add_argument("-p", "--port", type=int)
     p.add_argument("--root", default="awbench", help="private directory name under remote home")
     p.add_argument("--prepare", type=Path, metavar="BUILD", help="install a portable Release build")
+    p.add_argument("--custom-args", type=shlex.split, default=[], metavar="ARGS",
+                   help="extra ps5_live runtime arguments for every mode")
+    p.add_argument("--custom-build-args", type=shlex.split, metavar="ARGS",
+                   help="configure and build --prepare locally, separating CMake configure and build options with --")
     p.add_argument("--image", type=Path, help="seed an absent remote game image")
     p.add_argument("--shaders", type=Path, help="seed a v2 shader library")
     p.add_argument("--prepare-only", action="store_true")
-    p.add_argument("--backend", choices=["both", "native", "rosetta"], default="both")
+    p.add_argument("--backend", choices=["both", "native", "rosetta", "features", "unbatched", "batched", "blocks"], default="both")
     p.add_argument("--runs", type=int, default=1, help="repetitions per backend, alternating order")
     p.add_argument("--frames", type=int, default=1803)
     p.add_argument("--warmup", type=int, default=30)
@@ -416,14 +478,34 @@ def parse(argv):
         p.error("require 1 <= warmup < frames <= 1803, positive runs and finite positive deadline")
     if a.prepare_only and not (a.prepare or a.image or a.shaders):
         p.error("specify --prepare, --image or --shaders")
+    if a.custom_build_args is not None and not a.prepare:
+        p.error("--custom-build-args requires --prepare BUILD")
+    reserved = {"--benchmark-record", "--benchmark-advance", "--execute-launch", "--shader-library", "--experimental-realtime", "--headless-audio",
+                "--realtime-gameplay", "--realtime-frames", "--realtime-samples",
+                "--experimental-rosetta", "--experimental-arm64-batching",
+                "--unset-experimental-arm64-batching", "--experimental-native-blocks"}
+    for arg in a.custom_args:
+        if arg.split("=", 1)[0] in reserved:
+            p.error(f"{arg} is managed by the benchmark, use --backend or --frames for overrides")
     return a
+
+
+def build_local(build, options):
+    split = options.index("--") if "--" in options else len(options)
+    src = Path(__file__).resolve().parents[1]
+    subprocess.run(["cmake", "-S", src, "-B", build, "-DCMAKE_BUILD_TYPE=Release",
+                    "-DPS5_CPU=ON", "-DPS5_SSH_BENCH=ON", *options[:split]], check=True)
+    subprocess.run(["cmake", "--build", build, "--target", "ps5_live", *options[split+1:]], check=True)
 
 
 def client(argv):
     args = parse(argv)
+    if args.custom_build_args is not None:
+        build_local(args.prepare, args.custom_build_args)
     source = Path(__file__).read_bytes()
     # Keep payload paths local. Only send flags denoting which inputs are present.
     remote_args = dict(vars(args), prepare=bool(args.prepare), image=bool(args.image), shaders=bool(args.shaders))
+    remote_args.pop("custom_build_args")
     bootstrap = (f"import sys; source=sys.stdin.buffer.read({len(source)}); "
                  "exec(compile(source,'ssh_bench.py','exec'))")
     ssh = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes"]

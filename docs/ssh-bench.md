@@ -35,6 +35,94 @@ different private directory under the remote account's home.
   Requests sharing the directory use the same lock. A running ps5_live
   outside that directory is also checked before starting a measurement.
 
+## Compare native CPU features
+
+On a prepared host, install a matching portable build and run three modes
+serially with the same executable, image and shader index.
+
+```sh
+python3 tools/ssh_bench.py user@mac --prepare build-ssh --backend features --frames 1803
+```
+
+| Mode | CPU option | Verification |
+|---|---|---|
+| `unbatched` | `--unset-experimental-arm64-batching` | No batch, block or Rosetta counters |
+| `batched` | `--experimental-arm64-batching` | ARM64 counters present, no block counters |
+| `blocks` | `--experimental-native-blocks` | ARM64 and block counters present |
+
+Select a single row with `--backend MODE`. The unbatched control retains
+Unicorn's small batches. A counter of zero means the path did no work.
+The `native` option runs the installed default. Current real-time builds
+use the same CPU paths as `blocks`. Older builds may predate batching. The `both` option still compares native and Rosetta.
+Use separate builds to compare compiler profiles. Runtime switches cannot
+disable compiler optimizations.
+
+CPU time uses the engine's `unicorn_us` interval and includes native work.
+GPU time uses `gpu_us`. The console and results report per-frame means and
+nearest-rank p95 in milliseconds. Compare the same frame window and check
+the CPU, image and shader hashes before comparing two archived reports.
+
+## Custom runtime and build options
+
+Pass extra realtime options to every run with `--custom-args`. The benchmark
+manages the backend, frame count, shader library, headless audio and output
+paths. Select CPU modes with `--backend` and the frame limit with `--frames`.
+
+```sh
+python3 tools/ssh_bench.py user@mac --backend features --custom-args="--compact-readbacks"
+```
+
+With `--prepare BUILD`, add `--custom-build-args` to configure and build
+`ps5_live` locally before upload. Put CMake configure options first, then
+an optional standalone `--` and options for `cmake --build`. This example
+reuses a build directory with dependencies configured as described below.
+
+```sh
+python3 tools/ssh_bench.py user@mac --prepare build-ssh --backend native \
+  --custom-build-args="-DPS5_CPU_PROFILE_USE= -- --parallel 4" \
+  --custom-args="--compact-readbacks"
+```
+
+Both options use shell-style quoting to split arguments without evaluating
+shell commands. Quote paths containing spaces inside the argument string.
+Runtime options appear in remote logs. Build options stay local. Omit
+`--custom-build-args` to reuse an existing executable without rebuilding.
+
+## Compare asynchronous and synchronous Metal execution
+
+Prepare a current build before testing beyond the menu. Run these serially
+with the same executable and CPU selection.
+
+```sh
+python3 tools/ssh_bench.py user@mac --backend native
+python3 tools/ssh_bench.py user@mac --backend native --custom-args="--sync-gpu"
+```
+
+On eligible frames, the default submits the initial compute and blit work
+before CPU draw preparation. A second command buffer on the same Metal queue
+contains the remaining work and readback. Frames without an initial fill group
+follow the original path. The guest resumes only after both buffers succeed.
+
+In each RT_FRAME record, `gpu_split` indicates an early submission.
+`prefix_encode_us` measures the time between commits and `gpu_overlap_us`
+estimates the portion spent executing the first buffer during host encoding.
+These intervals overlap `encode_us`. GPU time counts the union of both GPU
+execution intervals and `wait_us` starts at the final commit. Compare total
+frame times to account for the cost of splitting command buffers.
+
+For runs beyond frame 963 the tool supplies `--benchmark-advance`. After
+the verified menu press, subsequent changes advance with neutral input
+without waiting for an interactive decision or writing every changed frame.
+With `--capture-unique`, it uses `--benchmark-record` instead to retain the
+changed frames. Allow extra disk space and compare like recording modes.
+Without either option the interactive launcher still waits for decisions.
+
+The live input gate and benchmark require one complete pair of known intro
+and menu hashes. On the M1 Pro the intro and menu differed from the original
+references by one level in 61 and 73 RGB channels respectively. The check
+accepts the exact second pair without permitting arbitrary pixel differences.
+The output JSON includes the sample hashes and number of split frames.
+
 ## Prepare a new server
 
 Use a trusted private Mac on AC power with low power mode disabled, enough

@@ -1,6 +1,10 @@
 # Native ARM64 batching and caching
 
-Place the CPU option immediately after `--execute-launch`. Unicorn remains the default.
+The live launcher enables native ARM64 loop batching by default. Real-time
+launches also enable the extended paths described below. Use
+`--experimental-arm64-batching` for the two byte loops alone. Set at most
+one CPU selector immediately after `--execute-launch`. Preparation modes do not
+enable batching. The low-level engine API still requires explicit activation.
 
 ```sh
 BUILD/ps5_live "$IMAGE" --execute-launch --experimental-arm64-batching \
@@ -8,7 +12,7 @@ BUILD/ps5_live "$IMAGE" --execute-launch --experimental-arm64-batching \
   --realtime-frames 963 --realtime-samples "$NEW_DIRECTORY"
 ```
 
-Omit `--experimental-arm64-batching` for the control. The ARM64 option is mutually exclusive with `--experimental-rosetta`. Both use the same preflight, 4 KiB windows, engine-local 32-entry cache, operand equality checks, guest scheduling boundaries and commit rules. The ARM64 path computes the results from checked snapshots in the parent process. It creates no helper, socket or guest executable mapping. The Release object contains vectorized 16-byte complement and comparison instructions. Unicorn executes all other guest code. Metal stays on the host.
+Use `--unset-experimental-arm64-batching` for the original Unicorn control. The ARM64 option is mutually exclusive with `--experimental-rosetta`. Both use the same preflight, 4 KiB windows, engine-local 32-entry cache, operand equality checks, guest scheduling boundaries and commit rules. The ARM64 path computes the results from checked snapshots in the parent process. It creates no helper, socket or guest executable mapping. The Release object contains vectorized 16-byte complement and comparison instructions. Unicorn executes all other guest code. Metal stays on the host.
 
 ## Offscreen measurements
 
@@ -37,3 +41,102 @@ Run `ctest --test-dir BUILD -R 'cpu\.(arm64_batches|complement_copy|rosetta)$'` 
 |Copy|Changing|2241.51|61.97|94.88|33.22|
 |Conditional update|Stable|3027.11|395.44|31.31|23.65|
 |Conditional update|Changing|3136.48|326.01|132.28|31.08|
+
+## Experimental platform paths
+
+Real-time mode enables the following operations on immutable guest code.
+Use `--experimental-native-blocks` to select them explicitly, including in legacy mode.
+
+* The engine profiles short backward JNZ edges. After eight visits it decodes
+  a register-only body of up to twelve 32-bit operations ending in SUB by one.
+  Supported operations are MOV, ADD, SUB, XOR, OR and AND on EAX through EBX.
+  The counter must be positive and the body may read it but cannot write it.
+  A 128-entry local cache checks the PC, length and exact bytes before reuse.
+  Every batch stays inside the instruction budget and deadline polling interval.
+  Interior checkpoints and service stops prevent batching.
+* REP MOVSB and REP STOSB can operate on checked forward data ranges. Unsafe
+  overlap, direction flag, protected memory and partial mappings take the ordinary
+  path. Unicorn executes the last byte and the zero-count termination.
+* The native instruction guard routes candidate instructions to the adapter.
+  Unsupported blocks stay on Unicorn. A static C++ executor consumes the decoded
+  operations. No writable executable memory is created by this adapter.
+* For immutable instructions that need no correction, the adapter remembers
+  the instruction length and batching mode in the text cache. It bypasses the
+  lookup for a service stop or a checkpoint inside the longest copy or fill pattern. Replacing code invalidates
+  the text slot and its decisions. Failed runtime attempts are never cached.
+
+The launcher prints `native_block_iterations`, `native_string_bytes` and
+`plain_instruction_hits` at teardown.
+A zero count means the corresponding path did no work for that workload.
+
+## Profile-guided compilation
+
+Use Apple Clang and a configured Release build. Keep the training directory
+private and fresh. The following trains on generated inputs. To include a
+representative workload, also run the instrumented launcher with a separate
+profile path using `%p` for the process ID. Merge only the launcher profile
+and the generated workload below. CPU qualification runs child processes
+whose profiles can otherwise dominate the training data.
+
+```sh
+profiles=$(mktemp -d)
+cmake -S . -B BUILD -DPS5_CPU_PROFILE_GENERATE=ON -DPS5_CPU_PROFILE_USE=""
+cmake --build BUILD --target native_blocks_test ps5_live
+LLVM_PROFILE_FILE="$profiles/%m-%p.profraw" BUILD/native_blocks_test --benchmark
+xcrun llvm-profdata merge -o "$profiles/cpu.profdata" "$profiles"/*.profraw
+cmake -S . -B BUILD -DPS5_CPU_PROFILE_GENERATE=OFF -DPS5_CPU_PROFILE_USE="$profiles/cpu.profdata"
+cmake --build BUILD --target native_blocks_test ps5_live
+BUILD/native_blocks_test --benchmark
+```
+
+PGO specializes the host CPU adapter at build time. It does not compile guest
+binaries ahead of time. Clear both options to return to a standard build.
+
+### Generated CPU measurements
+
+Each row uses a generated 4,096-iteration loop or a 4,096-byte string operation
+with Unicorn's native instruction guard enabled. Each cell is the median of
+three run medians, in microseconds per invocation. Each run omits ten warm-ups
+and measures 101 invocations. Engine creation and thread setup are outside the
+timer. The PGO training data includes these workloads, so this measures the
+trained cases only.
+
+| Operation | Release control | Release blocks | PGO control | PGO blocks |
+|---|---:|---:|---:|---:|
+| Register ADD/XOR loop | 26.000 | 17.292 | 26.000 | 10.125 |
+| REP MOVSB | 9.250 | 0.792 | 9.084 | 0.750 |
+| REP STOSB | 8.833 | 0.667 | 8.833 | 0.667 |
+
+The 150-frame live training input used neither the new register executor nor
+the REP batches. It did reuse 463,284,205 immutable instruction decisions.
+Classification calls fell from 488,465,924 to 25,181,719. These are adapter
+counts over the full launch. Concurrent host work and training instrumentation
+limit timing comparisons. The SSH results below use separate, non-instrumented builds.
+
+### SSH comparison on Apple M1 Pro
+
+Measured with tools/ssh_bench.py on macOS 26.3.1 using the same game image,
+shader index, offscreen Metal output and headless audio. Each configuration
+ran once for 1,803 frames. The table excludes frames 1–30. CPU measures the
+engine interval including native work. CPU and GPU timings are milliseconds
+per frame. The previous rows use archived measurements from the same host.
+
+| Configuration | FPS | CPU mean | CPU p95 | GPU mean | GPU p95 |
+|---|---:|---:|---:|---:|---:|
+| Previous native | 19.120 | 17.678 | 18.723 | 12.568 | 20.114 |
+| Previous Rosetta | 18.175 | 20.618 | 21.948 | 12.582 | 18.610 |
+| Release, batching off | 18.103 | 20.688 | 21.969 | 12.558 | 19.222 |
+| PGO, batching off | 19.335 | 17.239 | 18.256 | 12.561 | 20.918 |
+| PGO, default batching | 18.414 | 19.772 | 21.056 | 12.566 | 19.394 |
+| PGO, batching and experimental blocks | 19.637 | 16.349 | 17.345 | 12.788 | 19.886 |
+
+The three PGO rows use the same executable with backend features. Default
+batching alone regressed CPU p95 by 15.3% versus PGO with batching disabled.
+The extended mode reduced CPU p95 by 5.0% versus that same control. It
+recorded 567,993,233 instruction decision cache hits over the full launch,
+zero native register loop iterations and zero native string bytes.
+
+All six runs matched on four RGBA checkpoint hashes, frame order, dispatch
+counts and fast service returns. Only frames 963 and 964 reported nonblack
+pixels. This sequence measures opening and loading performance. Recheck on
+sustained gameplay before choosing defaults from these timings.

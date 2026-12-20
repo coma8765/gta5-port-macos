@@ -47,6 +47,7 @@ struct OrderedReplayInput {
     bool after_suspend{};
     std::span<const OrderedReplayBacking> sampled_backings;
     std::span<const OrderedReplayAttachment> initial_attachments;
+    bool async_gpu{};
 };
 
 struct OrderedReplayResource {
@@ -73,6 +74,8 @@ struct OrderedReplayCompletion {
     std::shared_ptr<const void> byte_storage;
     uint64_t plan_us{}, encode_us{}, wait_us{}, gpu_us{}, readback_us{};
     uint64_t gpu_commit_ns{}, gpu_complete_ns{};
+    uint64_t prefix_encode_us{}, gpu_overlap_us{};
+    bool split{};
 };
 
 // Serial, synchronous replay. Each call verifies and executes the current

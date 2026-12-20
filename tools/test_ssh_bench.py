@@ -26,6 +26,9 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(list(bench.modes("native", 2)), ["native"] * 2)
         self.assertEqual(list(bench.modes("rosetta", 2)), ["rosetta"] * 2)
 
+        order = ["unbatched", "batched", "blocks"]
+        self.assertEqual(list(bench.modes("features", 2)), order + order[::-1])
+
     def test_arguments(self):
         args = bench.parse(["user@host", "--runs", "2", "--within-ms", "16.67", "--port", "2222"])
         self.assertEqual((args.runs, args.within_ms, args.port), (2, 16.67, 2222))
@@ -34,6 +37,51 @@ class BenchTests(unittest.TestCase):
                      ["host", "--port", "66000"], ["host", "--frames", "1804"]):
             with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 bench.parse(argv)
+
+    def test_custom_runtime_argv(self):
+        args = bench.parse(["host", "--backend", "features",
+                            "--custom-args=--compact-readbacks --flag 'a b; $(literal)'"])
+        for mode in bench.modes(args.backend, 1):
+            cmd = bench.live_command(self.root, self.root, self.root, mode, args)
+            self.assertEqual(cmd[-3:], ["--compact-readbacks", "--flag", "a b; $(literal)"])
+            self.assertEqual(cmd.count("--realtime-frames"), 1)
+            self.assertEqual("--experimental-native-blocks" in cmd, mode == "blocks")
+            self.assertEqual("--experimental-arm64-batching" in cmd, mode == "batched")
+
+    def test_benchmark_controls(self):
+        for flags, expected in [([], "--benchmark-advance"), (["--capture-unique"], "--benchmark-record"),
+                                (["--frames", "963"], None)]:
+            args = bench.parse(["host", *flags])
+            cmd = bench.live_command(self.root, self.root, self.root, "native", args)
+            self.assertEqual([x for x in cmd if str(x).startswith("--benchmark-")],
+                             [expected] if expected else [])
+
+    def test_exact_checkpoint_pairs(self):
+        bench.check_samples(bench.CHECKPOINTS)
+        bench.check_samples({962: bench.M1_INTRO, 963: bench.M1_MENU})
+        for a, b in [(bench.M1_INTRO, bench.MENU), (bench.INTRO, bench.M1_MENU),
+                     (bench.BLACK, bench.MENU), (bench.INTRO, bench.BLACK)]:
+            with self.assertRaises(ValueError):
+                bench.check_samples({962: a, 963: b})
+
+    def test_custom_local_build(self):
+        args = bench.parse(["host", "--prepare", "build path",
+                            "--custom-build-args=-DPROFILE='a b' -- --parallel 4"])
+        with patch.object(bench.subprocess, "run") as run:
+            bench.build_local(args.prepare, args.custom_build_args)
+        configure, build = run.call_args_list
+        self.assertEqual(configure.args[0][-1], "-DPROFILE=a b")
+        self.assertEqual(build.args[0], ["cmake", "--build", Path("build path"), "--target",
+                                         "ps5_live", "--parallel", "4"])
+        self.assertEqual(configure.kwargs, {"check": True})
+        self.assertEqual(build.kwargs, {"check": True})
+        self.assertIsNone(bench.parse(["host", "--prepare", "build"]).custom_build_args)
+
+    def test_invalid_custom_options(self):
+        for option in ["--custom-build-args=-DTEST=ON", "--custom-args=--realtime-frames 3",
+                       "--custom-args=--experimental-native-blocks", "--custom-args=--flag 'open"]:
+            with self.subTest(option=option), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                bench.parse(["host", option])
 
     def test_busy(self):
         with bench.acquire(self.root) as lock:
@@ -126,7 +174,7 @@ class BenchTests(unittest.TestCase):
         frames = []
         for i, ms in enumerate([1, 21, 61], 1):
             t = ms * 1_000_000
-            frames.append(dict(sequence=i, ticket=i, slot=i % 2, queue=1, gpu_us=1, origin="live",
+            frames.append(dict(sequence=i, ticket=i, slot=i % 2, queue=1, gpu_us=100*i, unicorn_us=200*i, origin="live",
                                backend="metal", status="gpu_completed", output_reused=False, clock="monotonic",
                                resume_ns=t-2000, submit_ns=t-1800, gpu_commit_ns=t-1500, gpu_complete_ns=t-500,
                                retire_ns=t-100, guest_ret_ns=t, nonblack_pixels=0))
@@ -144,6 +192,20 @@ class BenchTests(unittest.TestCase):
             w = score()["windows"]["warm"]
             self.assertEqual((w["mean_ms"], w["p95_ms"], w["within_count"]), (30, 40, 1))
             self.assertAlmostEqual(w["fps"], 1000 / 30)
+            self.assertEqual(w["phases"]["unicorn"]["p95_ms"], 0.6)
+            self.assertEqual(w["phases"]["gpu"]["p95_ms"], 0.3)
+            marker = ("arm64_batches=1 arm64_hits=42 arm64_misses=1 arm64_blocks=43 "
+                      "arm64_bytes=2048 arm64_instructions=3000")
+            both = marker + "\nnative_block_iterations=0 native_string_bytes=0 plain_instruction_hits=123"
+            score("unbatched")
+            score("native", both)
+            self.assertEqual(score("batched", marker)["batches"][0]["arm64_hits"], 42)
+            self.assertEqual(score("blocks", both)["blocks"][0]["plain_instruction_hits"], 123)
+            for mode, text in [("unbatched", marker), ("batched", ""), ("batched", both),
+                               ("blocks", marker), ("rosetta", both), ("native", both.splitlines()[1]),
+                               ("blocks", marker+"\nnative_block_iterations="), ("batched", "arm64_batches=1")]:
+                with self.assertRaises(ValueError):
+                    score(mode, text)
             with self.assertRaises(ValueError):
                 score("rosetta")
             score("rosetta", "rosetta_translated=1 rosetta_failures=0")
@@ -155,6 +217,19 @@ class BenchTests(unittest.TestCase):
                 with self.subTest(key=key), self.assertRaises(ValueError):
                     score()
                 frames[1][key] = original
+            for f in frames:
+                f.update(gpu_split=True, prefix_encode_us=30, gpu_overlap_us=20, encode_us=40)
+            self.assertEqual(score()["gpu_split_frames"], 3)
+            frames[1]["gpu_overlap_us"] = 31
+            with self.assertRaisesRegex(ValueError, "asynchronous"):
+                score()
+            frames[1]["gpu_overlap_us"] = 20
+            args.custom_args = ["--sync-gpu"]
+            with self.assertRaisesRegex(ValueError, "asynchronous"):
+                score()
+            for f in frames:
+                f.update(gpu_split=False, prefix_encode_us=0, gpu_overlap_us=0)
+            self.assertEqual(score()["gpu_split_frames"], 0)
             (self.root / "samples/1.rgba").write_bytes(b"wrong")
             with self.assertRaises(ValueError):
                 score()
