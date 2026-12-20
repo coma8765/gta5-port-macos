@@ -117,6 +117,23 @@ void gpu_dependencies() {
     check(retired == 5 && memory.read(target, value) == CopyResult::ok && value[0] == 15,
           "explicit drain was not exactly once");
 
+    // Unsorted, nested and touching writes form two islands. An interior
+    // hole must stay accessible, including its last byte.
+    constexpr std::array islands{GpuWriteRange{base + 160, 16}, GpuWriteRange{base + 100, 32},
+                                 GpuWriteRange{base + 104, 2}, GpuWriteRange{base + 132, 4},
+                                 GpuWriteRange{base + 126, 8}, GpuWriteRange{base + 100, 32}};
+    unsigned drains = 0;
+    for (auto at : {base + 100, base + 131, base + 135, base + 160, base + 175}) {
+        const auto prior = drains;
+        check(cpu->defer_gpu_writes(islands, [&] { ++drains; }), "index setup");
+        for (auto gap : {base + 99, base + 136, base + 159, base + 176})
+            check(memory.read(gap, value) == CopyResult::ok && drains == prior, "gap fenced");
+        check(memory.read(at, value) == CopyResult::ok && drains == prior + 1, "write missed");
+    }
+    check(cpu->defer_gpu_writes(islands, [&] { ++drains; }), "crossing setup");
+    std::array<uint8_t, 2> crossing{};
+    check(memory.read(base + 159, crossing) == CopyResult::ok && drains == 6, "crossing missed");
+
     // Read-only GPU page, CPU-only page, unmapped page and wrapping interval.
     for (auto invalid : {base + 2 * page, base + 3 * page, base + 4 * page, UINT64_MAX - page + 1}) {
         const std::array mixed{ranges.front(), GpuWriteRange{invalid, page}};
