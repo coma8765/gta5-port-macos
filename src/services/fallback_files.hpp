@@ -2,6 +2,7 @@
 
 #include "content/internal.hpp"
 #include "ps5/cpu.hpp"
+#include "services/scoped_file_meta.hpp"
 
 #include <algorithm>
 #include <array>
@@ -163,11 +164,17 @@ class FallbackFiles {
     }
 
 public:
+    ScopedFileMeta metadata;
+
     bool owns_stream(uint64_t token) const { return streams.contains(token); }
 
     explicit FallbackFiles(const content::Tree& source) : tree(source) {}
 
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
+        if (std::ranges::count(scoped_fd_meta_nids, nid))
+            return metadata.descriptor(nid, memory, r, files);
+        if (std::ranges::count(scoped_position_nids, nid))
+            return ScopedFileMeta::position(nid, memory, r, streams);
         if (std::ranges::count(fallback_stdio_nids, nid)) return stdio(nid, memory, r);
         const auto& [open_id, read_id, pread_id, seek_id, close_id] = fallback_file_nids;
         if (nid == open_id) return open_file(memory, r.rdi, uint32_t(r.rsi));
