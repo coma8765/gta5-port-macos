@@ -1,5 +1,6 @@
 #pragma once
 #include "ps5/cpu.hpp"
+#include "vector_neon.hpp"
 #include <unicorn/unicorn.h>
 #include <algorithm>
 #include <bit>
@@ -247,9 +248,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                           UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
                           UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
                           UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
-    enum class Kind { load, store, to_gpr, xor_bits, equal, add, maximum, shift_left, shift_right, and_not,
-                      broadcast, blend, from_gpr, insert, extract, shuffle, bit_and, subtract, unpack_low, expand_bytes,
-                      sign_extend, permute_qwords, minimum, pack_dwords, pack_words, shift_words, add_bytes };
+    using Kind = detail::VectorKind;
     Kind kind;
     unsigned length = wide ? 32 : 16;
     if (move) {
@@ -341,7 +340,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     if (decoded_size && size != decoded_size) return delegate;
     if ((sib || displacement || immediate) && !fetch(size)) return {};
     const auto next = pc + size;
-    Vector value{}, rhs{};
+    alignas(uint64_t) Vector value{}, rhs{};
     const unsigned selector = immediate ? op[size - 1] : 0;
     if (kind == Kind::from_gpr || kind == Kind::insert) {
         uint64_t source{};
@@ -357,6 +356,20 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!read(UC_X86_REG_XMM0 + reg, value) || !write(bases[rm], uint64_t(value[selector & 3]))) return {};
         return {next};
     }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // Snapshot both register inputs in one Unicorn call before writing even
+    // when the destination aliases a source. Memory still uses checked reads.
+    if (direct && accelerated && detail::packed_binary(kind)) {
+        alignas(uint64_t) Vector x{};
+        const int base = wide ? UC_X86_REG_YMM0 : UC_X86_REG_XMM0;
+        const int inputs[]{base + lhs, base + rm};
+        void* sources[]{x.data(), rhs.data()};
+        if (uc_reg_read_batch(uc, inputs, sources, 2) != UC_ERR_OK ||
+            !detail::packed_neon(kind, value, x, rhs, wide) ||
+            !write(UC_X86_REG_YMM0 + reg, value)) return {};
+        return {next};
+    }
+#endif
     if (direct) {
         if (kind == Kind::store) {
             if (!read(UC_X86_REG_YMM0 + reg, rhs) || !write(UC_X86_REG_YMM0 + rm, rhs)) return {};
@@ -452,6 +465,12 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     else {
         Vector x{};
         if (!read(UC_X86_REG_YMM0 + lhs, x)) return {};
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (accelerated && detail::packed_neon(kind, value, x, rhs, wide)) {
+            if (!write(UC_X86_REG_YMM0 + reg, value)) return {};
+            return {next};
+        }
+#endif
         for (unsigned i = 0; i < length / 4; ++i) {
             switch (kind) {
             case Kind::unpack_low: value[i] = (i & 1 ? rhs : x)[i / 2]; break;

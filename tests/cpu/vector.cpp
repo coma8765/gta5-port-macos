@@ -1,6 +1,8 @@
 #include "ps5/cpu.hpp"
 #include "../../src/cpu/aes_pattern.hpp"
 #include "../../src/cpu/paeth_pattern.hpp"
+#include "../../src/cpu/vector.hpp"
+#include <random>
 #include <cstdlib>
 
 #include <algorithm>
@@ -52,6 +54,89 @@ auto program(std::initializer_list<uint8_t> bytes) {
 
 Exit run(Engine& cpu, unsigned thread, uint64_t budget = 32, uint64_t stop = 0) {
     return cpu.run(thread, budget, std::chrono::steady_clock::now() + 1s, stop);
+}
+
+// Exercise the same decoded bytes through the portable and resident paths.
+void packed_differential() {
+    using Words = std::array<uint32_t, 8>;
+    struct Memory {
+        std::array<uint8_t, 10> bytes{};
+        Words operand{};
+        bool denied{};
+        CopyResult fetch(uint64_t, std::span<uint8_t> out) {
+            std::copy_n(bytes.begin(), out.size(), out.begin());
+            return CopyResult::ok;
+        }
+        CopyResult read(uint64_t address, std::span<uint8_t> out) {
+            check(address == code + 9 && out.size() == 16, "packed RIP operand");
+            if (denied) return CopyResult::protected_access;
+            std::copy_n(std::bit_cast<Ymm>(operand).begin(), out.size(), out.begin());
+            return CopyResult::ok;
+        }
+        CopyResult write(uint64_t, std::span<const uint8_t>) {
+            throw std::runtime_error("unexpected packed store");
+        }
+    } memory;
+    uc_engine* raw{};
+    check(uc_open(UC_ARCH_X86, UC_MODE_64, &raw) == UC_ERR_OK, "packed engine");
+    std::unique_ptr<uc_engine, decltype(&uc_close)> engine(raw, uc_close);
+    std::mt19937 random(42);
+    for (unsigned trial = 0; trial < 64; ++trial) {
+        std::array<Words, 3> initial;
+        for (auto& words : initial)
+            for (auto& word : words) word = random();
+        if (!trial) initial[1] = {0, 1, UINT32_MAX, 0x80000000, 4, 5, 6, 7};
+        initial[2][trial % 8] = initial[1][trial % 8];
+        memory.operand = initial[2];
+        if (trial == 0) memory.operand = {0, 1, 31, 32};
+        if (trial == 1) memory.operand = {33, 255, 256, UINT32_MAX};
+        auto execute = [&](bool accelerated, unsigned dst, unsigned size) {
+            for (int i = 0; i < 3; ++i)
+                check(uc_reg_write(raw, UC_X86_REG_YMM0 + i, initial[i].data()) == UC_ERR_OK, "packed seed");
+            uint32_t flags = 0xad7, mxcsr = 0x9fc5;
+            check(uc_reg_write(raw, UC_X86_REG_EFLAGS, &flags) == UC_ERR_OK &&
+                  uc_reg_write(raw, UC_X86_REG_MXCSR, &mxcsr) == UC_ERR_OK, "packed flags seed");
+            const auto result = vector_step(raw, memory, code, size, accelerated);
+            if (memory.denied) {
+                check(!result.next && result.fault == code + size && result.detail &&
+                      std::string_view(result.detail) == "read_protected", "packed fault");
+            } else check(result.next == code + size && !result.fault, "packed step");
+            check(uc_reg_read(raw, UC_X86_REG_EFLAGS, &flags) == UC_ERR_OK && flags == 0xad7 &&
+                  uc_reg_read(raw, UC_X86_REG_MXCSR, &mxcsr) == UC_ERR_OK && mxcsr == 0x9fc5, "packed flags");
+            Words output{};
+            for (unsigned i = 0; i < 3; ++i) {
+                Words words{};
+                check(uc_reg_read(raw, UC_X86_REG_YMM0 + i, words.data()) == UC_ERR_OK, "packed read");
+                if (i != dst || memory.denied) check(words == initial[i], "packed clobber");
+                if (i == dst) output = words;
+            }
+            return output;
+        };
+        auto compare = [&](unsigned dst, unsigned size) {
+            const auto reference = execute(false, dst, size);
+            check(execute(true, dst, size) == reference, "packed result");
+        };
+        // VEX.vvvv = 1, r/m = 2. Cover both source aliases and a distinct destination.
+        for (unsigned dst = 0; dst < 3; ++dst) {
+            const auto modrm = uint8_t(0xc2 | dst << 3);
+            for (uint8_t opcode : {0x62, 0xef, 0x76, 0xfe, 0xdb, 0xfa, 0xdf}) {
+                memory.bytes = {0xc5, 0xf1, opcode, modrm};
+                compare(dst, 4);
+                if (opcode == 0x62 || opcode == 0xfa || opcode == 0xdf) continue;
+                memory.bytes[1] |= 4;
+                compare(dst, 4);
+            }
+            memory.bytes = {0xc4, 0xe2, 0x75, 0x3b, modrm};
+            compare(dst, 5);
+            for (uint8_t opcode : {0x3f, 0x47, 0x45}) {
+                memory.bytes = {0xc4, 0xe2, 0x71, opcode, uint8_t(5 | dst << 3)};
+                compare(dst, 9);
+                memory.denied = true;
+                compare(dst, 9);
+                memory.denied = false;
+            }
+        }
+    }
 }
 
 void service_stops() {
@@ -395,6 +480,28 @@ void boundary(bool store, unsigned suffix) {
         check(std::bit_cast<uint32_t>(cpu->scalar_args(id)[0]) == 0, "partial load changed XMM0");
 }
 
+void low_double_store() {
+    for (bool guarded : {false, true}) {
+        auto cpu = program({
+            0xc5,0xfe,0x6f,0x07,        // vmovdqu (%rdi), %ymm0
+            0xc5,0xf9,0x13,0x47,0x21,   // vmovlpd %xmm0, 33(%rdi)
+            0xcc,
+        });
+        auto input = pattern(71), expected = pattern(3);
+        cpu->write(data, input);
+        cpu->write(data+32, expected);
+        if (guarded) enable_native_instruction_guard(*cpu);
+        auto t = cpu->create({.rip=code,.rdi=data});
+        auto exit = run(*cpu,t,1);
+        check(exit.reason==Reason::budget && exit.state.rip==code+4 &&
+              read(*cpu,data+32)==expected, "VMOVLPD ran before its budget");
+        std::copy_n(input.begin(),8,expected.begin()+1);
+        exit = run(*cpu,t,1);
+        check(exit.reason==Reason::budget && exit.state.rip==code+9 &&
+              read(*cpu,data+32)==expected, "VMOVLPD store extent");
+    }
+}
+
 void saved_double() {
     auto cpu = program({
         0xc5, 0xfe, 0x6f, 0x4f, 0x40, // vmovdqu 64(%rdi), %ymm1
@@ -471,12 +578,13 @@ void arithmetic(std::initializer_list<uint8_t> instruction, Words expected, cons
 }
 
 void scalar_add() {
-    auto trial = [](uint32_t lhs, uint32_t rhs, uint32_t expected, uint32_t status, bool dst_lhs = false) {
+    auto trial = [](uint32_t lhs, uint32_t rhs, uint32_t expected, uint32_t status, bool dst_lhs = false,
+                    bool same_source = false) {
         auto cpu = program({
             0xc5, 0xfe, 0x6f, 0x07,       // vmovdqu (%rdi),%ymm0
             0xc5, 0xfe, 0x6f, 0x4f, 0x20, // vmovdqu 32(%rdi),%ymm1
             0x0f, 0xae, 0x57, 0x40,       // ldmxcsr 64(%rdi)
-            0xc5, 0xfa, 0x58, uint8_t(dst_lhs ? 0xc1 : 0xc9), // vaddss %xmm1,%xmm0,dst
+            0xc5, 0xfa, 0x58, uint8_t((dst_lhs ? 0xc0 : 0xc8) | !same_source), // vaddss
             0xc5, 0xfe, 0x7f, 0x07,       // vmovdqu %ymm0,(%rdi)
             0xc5, 0xfe, 0x7f, 0x4f, 0x20, // vmovdqu %ymm1,32(%rdi)
             0x0f, 0xae, 0x5f, 0x40, 0xcc, // stmxcsr 64(%rdi) then service
@@ -501,6 +609,8 @@ void scalar_add() {
     trial(0x40400000, 0x3f800000, 0x40800000, 0x1f81, true); // dirty YMM0, dst == lhs
     trial(0x3f800000, 0x0d800000, 0x3f800000, 0x1fa1); // 1 + 2^-100 rounds to 1
     trial(0x3f800000, 0xbf800000, 0, 0x1f81); // exact cancellation
+    trial(0x3f800000, 0x7fc00000, 0x40000000, 0x1f81, false, true); // xmm1 = xmm0 + xmm0
+    trial(0x80000000, 0x3f800000, 0x80000000, 0x1f81, true, true); // all alias, negative zero
 }
 
 void scalar_multiply_rhs_alias() {
@@ -758,6 +868,8 @@ void packed_xor() {
     const Words wide{UINT32_MAX, 0x8000001e, 0, 42, 4, 4, 4, 12};
     arithmetic({0xc5, 0xf9, 0xef, 0xd1}, narrow, "VPXOR XMM upper clearing");
     arithmetic({0xc5, 0xf5, 0xef, 0xd0}, wide, "VPXOR YMM register");
+    arithmetic({0xc5, 0xf8, 0x57, 0xd0}, {}, "VXORPS identical sources, dirty destination");
+    arithmetic({0xc5, 0xf5, 0x57, 0xd1}, {}, "VXORPD identical sources, dirty destination");
     arithmetic({0xc5, 0xed, 0xef, 0xd2}, {}, "VPXOR YMM self");
     arithmetic({0xc5, 0xf9, 0xef, 0x15, 0x0a, 0x10, 0, 0}, narrow, "VPXOR relative");
     arithmetic({0xc4, 0xe1, 0x7d, 0xef, 0x52, 0x20}, wide, "VPXOR base and displacement");
@@ -1420,6 +1532,7 @@ int main(int argc, char** argv) try {
     }
     if (argc != 1) return 2;
     service_stops();
+    packed_differential();
     rounds_tests();
     paeth_tests();
     expand_bytes();
@@ -1436,6 +1549,7 @@ int main(int argc, char** argv) try {
         boundary(store, 0);
         boundary(store, store ? 4 : 2);
     }
+    low_double_store();
     saved_double();
     scalar_moves();
     scalar_add();

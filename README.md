@@ -8,10 +8,16 @@ Use an Apple silicon Mac with Rosetta, Xcode 26.5 (Apple Clang 21.0.0 build 2100
 
 ```sh
 python3 -m pip install --target build/deps unicorn==2.1.4
+curl -fL https://codeload.github.com/unicorn-engine/unicorn/tar.gz/refs/tags/2.1.4 \
+  -o build/deps/unicorn-2.1.4.tar.gz
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
+
+The Python package supplies the independent synthetic startup test. On Apple silicon, the Release setup above builds the [checked Unicorn backend](experiments/jit-lock/README.md) from the pinned archive. It trains the ARM64 adapter on four generated CPU controls during the first build. Real-time execution selects native blocks, batching and the checked vector paths automatically. No extra runtime flags are required. Supply `-DPS5_UNICORN_ARCHIVE=/absolute/path/to/unicorn-2.1.4.tar.gz` for an existing archive. A build that only has prebuilt Unicorn headers and a library keeps using that external dependency.
+
+To disable automatic training use `-DPS5_CPU_AUTO_PGO=OFF`. To compare an externally installed Unicorn, use `-DPS5_OPTIMIZED_UNICORN=OFF -DUNICORN_ROOT=/path/to/prefix`. Check the selected library path in the CMake output. See [CPU profiling](docs/cpu-pgo.md) for manual training and [gameplay timing](docs/native-arm64-batching.md#gameplay-comparisons) for workload selection.
 
 With the prerequisites installed, the default suite needs no network, game files or public captures. For an existing wheel installation set `-DUNICORN_ROOT=/path/to/site-packages/unicorn`. Use `-DPS5_CPU=OFF` for static inspection and GPU tests alone. A missing Unicorn package omits its tests. Check the configure output and CTest test list before interpreting a run.
 

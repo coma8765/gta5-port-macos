@@ -1,0 +1,58 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+namespace ps5::cpu::detail {
+enum class VectorKind { load, store, to_gpr, xor_bits, equal, add, maximum, shift_left, shift_right, and_not,
+                      broadcast, blend, from_gpr, insert, extract, shuffle, bit_and, subtract, unpack_low, expand_bytes,
+                      sign_extend, permute_qwords, minimum, pack_dwords, pack_words, shift_words, add_bytes };
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+inline bool packed_binary(VectorKind kind) {
+    using enum VectorKind;
+    switch (kind) {
+    case unpack_low: case xor_bits: case equal: case add: case minimum: case maximum:
+    case shift_right: case shift_left: case subtract: case bit_and: case and_not:
+        return true;
+    default: return false;
+    }
+}
+
+using Packed = std::array<uint32_t, 8>;
+
+// Inputs are snapshots. The caller zero-initializes the unused upper YMM half.
+// Dispatch once for both 128-bit halves, using only non-saturating integer
+// operations so neither FPSR.QC nor floating-point exception flags change.
+inline bool packed_neon(VectorKind kind, Packed& dst, const Packed& left, const Packed& right, bool wide) {
+    using enum VectorKind;
+    auto apply = [&](auto operation) {
+        for (unsigned i = 0; i < (wide ? 8u : 4u); i += 4)
+            vst1q_u32(dst.data() + i, operation(vld1q_u32(left.data() + i), vld1q_u32(right.data() + i)));
+        return true;
+    };
+    // USHL interprets only the low signed byte. Clamp the full unsigned
+    // count first so every overshift (even 0x100) yields zero.
+    auto counts = [](uint32x4_t b) {
+        return vreinterpretq_s32_u32(vminq_u32(b, vdupq_n_u32(32)));
+    };
+    switch (kind) {
+    case unpack_low: return apply([](auto a, auto b) { return vzip1q_u32(a, b); });
+    case xor_bits:   return apply([](auto a, auto b) { return veorq_u32(a, b); });
+    case equal:      return apply([](auto a, auto b) { return vceqq_u32(a, b); });
+    case add:        return apply([](auto a, auto b) { return vaddq_u32(a, b); });
+    case minimum:    return apply([](auto a, auto b) { return vminq_u32(a, b); });
+    case maximum:    return apply([](auto a, auto b) { return vmaxq_u32(a, b); });
+    case shift_right: return apply([&](auto a, auto b) { return vshlq_u32(a, vnegq_s32(counts(b))); });
+    case shift_left: return apply([&](auto a, auto b) { return vshlq_u32(a, counts(b)); });
+    case subtract:   return apply([](auto a, auto b) { return vsubq_u32(a, b); });
+    case bit_and:    return apply([](auto a, auto b) { return vandq_u32(a, b); });
+    case and_not:    return apply([](auto a, auto b) { return vbicq_u32(b, a); });
+    default: return false;
+    }
+}
+#endif
+}

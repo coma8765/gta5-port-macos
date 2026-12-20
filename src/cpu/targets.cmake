@@ -40,6 +40,7 @@ function(ps5_sign_cpu target)
             "${PROJECT_SOURCE_DIR}/experiments/cpu/entitlements.plist"
             "$<TARGET_FILE:${target}>" VERBATIM)
 endfunction()
+include("${CMAKE_CURRENT_LIST_DIR}/train.cmake")
 
 if(BUILD_TESTING)
     add_executable(native_blocks_test tests/cpu/native_blocks.cpp)

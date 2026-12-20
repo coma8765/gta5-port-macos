@@ -401,7 +401,7 @@ class Unicorn final : public Engine, private CheckedInstructionState {
     // Keep this paired with correction(). Use only decoded bytes inside
     // this instruction, conservatively declining any possible pattern.
     static bool block_guard_eligible(const uint8_t* op, size_t size) {
-        if (size == 2 && ((op[0] == 0x75 && op[1] >= 222 && op[1] <= 249) ||
+        if (size == 2 && ((op[0] == 0x75 && op[1] >= 222 && op[1] <= 250) ||
                           (op[0] == 0xf3 && (op[1] == 0xa4 || op[1] == 0xaa))))
             return false;
         return native_guard_eligible(op, size);
@@ -412,6 +412,10 @@ class Unicorn final : public Engine, private CheckedInstructionState {
         // Wide moves, including stack SIB operands, need checked 32-byte
         // transfers even when Unicorn reports a complete SSE translation.
         if (op[0] == 0xc5 && size >= 4) {
+            // VMOVLPD m64,xmm already delegates to Unicorn. Only qualify
+            // the reserved vvvv=1111, L=0 memory encoding. VMOVLPS (pp=0)
+            // still needs the checked store in vector_step.
+            if (op[2] == 0x13 && (op[1] & 0x7f) == 0x79 && op[3] < 0xc0) return true;
             if (op[2] == 0x10 || op[2] == 0x11) {
                 const auto pp = op[1] & 3;
                 return pp >= 2 || (!(op[1] & 4) && (pp == 1 || (op[1] & 0x78) == 0x78));

@@ -9,8 +9,11 @@ foreach(component IN ITEMS content loader)
 endforeach()
 add_test(NAME truncated_wrapper COMMAND ps5_startup "${FIXTURE_DIR}/bad")
 set_tests_properties(truncated_wrapper PROPERTIES PASS_REGULAR_EXPRESSION "invalid_test_wrapper")
-if(TARGET ps5_unicorn AND EXISTS "${UNICORN_ROOT}/__init__.py")
-    get_filename_component(unicorn_path "${UNICORN_ROOT}" DIRECTORY)
+# The optimized native library has no Python module. Keep the originally
+# configured wheel available to the independent Python startup test.
+set(wheel_root "$CACHE{UNICORN_ROOT}")
+if(TARGET ps5_unicorn AND EXISTS "${wheel_root}/__init__.py")
+    get_filename_component(unicorn_path "${wheel_root}" DIRECTORY)
     add_test(NAME synthetic_startup COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/startup.py" "$<TARGET_FILE:ps5_startup>"
         "${FIXTURE_DIR}" "${FIXTURE_LLVM}/llvm-readobj" "$<TARGET_FILE:ps5_unicorn>")

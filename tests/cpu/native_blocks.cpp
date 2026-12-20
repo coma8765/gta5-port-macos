@@ -1,4 +1,5 @@
 #include "ps5/cpu.hpp"
+#include "../../src/cpu/hot_block_cache.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -44,7 +45,85 @@ struct Machine {
 };
 
 const Bytes arithmetic{0x01,0xd0,0x31,0xc2,0x83,0xe9,1,0x75,0xf7,0x9c,0x5f,0xcc};
+// ADD RAX,-3 / DEC RCX and ADD R8,RAX / XOR EAX,R8D / SUB RCX,1.
+const Bytes decrement{0x48,0x83,0xc0,0xfd,0x48,0xff,0xc9,0x75,0xf7,0x9c,0x5f,0xcc};
+const Bytes mixed{0x4c,0x03,0xc0,0x44,0x31,0xc0,0x48,0x83,0xe9,1,0x75,0xf4,0x9c,0x5f,0xcc};
 const Bytes copy{0xf3,0xa4,0xcc}, fill{0xf3,0xaa,0xcc};
+
+void profile_policy() {
+    struct Probe {
+        uint64_t pc{};
+        unsigned visits{}, length{}, count{};
+        std::array<uint8_t, 4> text{};
+        bool decode() {
+            ++count; // Even failed decoders may have emitted partial operations.
+            ++calls();
+            return text[0] != 0;
+        }
+        static unsigned& calls() { static unsigned n{}; return n; }
+    };
+    native_blocks::HotBlockCache<Probe,1,2> cache;
+    const Bytes valid{1}, invalid{0}, longer{1,2};
+    auto expect = [&](unsigned pc, const Bytes& bytes, bool hot, unsigned calls) {
+        const auto* b = cache.lookup(pc,bytes);
+        if (bool(b)!=hot || Probe::calls()!=calls || (b && b->count!=1))
+            throw std::runtime_error("unexpected block admission or re-decode");
+    };
+    expect(0,valid,false,0);
+    expect(1,valid,false,0);
+    expect(0,valid,true,1);
+    expect(1,valid,true,2);
+    expect(0,valid,true,2);
+    expect(2,invalid,false,2);
+    expect(2,invalid,false,3);
+    expect(2,invalid,false,3);
+    expect(3,valid,false,3);
+    expect(0,valid,true,3);
+    expect(0,invalid,false,3);
+    expect(0,invalid,false,4);
+    expect(0,valid,false,4);
+    expect(0,valid,true,5);
+    expect(0,longer,false,5);
+    expect(0,longer,true,6);
+    decltype(cache) independent;
+    if (independent.lookup(0,longer)) throw std::runtime_error("shared block profile");
+}
+
+// Branch offsets 7 and 134 collide in the original direct-mapped table.
+// Each invocation is too short to batch until a prior visit has trained it.
+constexpr unsigned alias_offset = 127;
+Bytes aliases() {
+    Bytes program = arithmetic;
+    program.resize(alias_offset,0x90);
+    program.insert(program.end(),arithmetic.begin(),arithmetic.end());
+    return program;
+}
+
+void warm_loops() {
+    Machine ref(false,true), fast(true,true);
+    const auto program = aliases();
+    auto run = [&](unsigned offset, unsigned budget, bool accelerated) {
+        auto a=ref.cpu->create({.rip=code+offset,.rsp=data+8000,.rax=123,.rdx=456,.rcx=10});
+        auto b=fast.cpu->create({.rip=code+offset,.rsp=data+8000,.rax=123,.rdx=456,.rcx=10});
+        auto before=native_block_stats(*fast.cpu).iterations;
+        if (ref.step(a,budget)!=fast.step(b,budget) ||
+            (native_block_stats(*fast.cpu).iterations>before)!=accelerated)
+            throw std::runtime_error("unexpected warm loop behavior");
+    };
+    ref.cpu->write(code,program);
+    fast.cpu->write(code,program);
+    run(0,100,false);
+    run(alias_offset,100,false);
+    run(0,16,false);
+    run(0,100,true);
+    run(alias_offset,100,true);
+    auto changed=arithmetic;
+    changed[0]=0x29;
+    ref.cpu->write(code,changed);
+    fast.cpu->write(code,changed);
+    run(0,100,false);
+    run(0,100,true);
+}
 
 void decision_cache() {
     Machine m(true,false);
@@ -99,6 +178,8 @@ void controls(bool guard) {
     };
     for (unsigned budget : {1,29,98,1023,1024,1025,4097,30000}) {
         compare(arithmetic,4096,data+4096,budget);
+        compare(decrement,4096,data+4096,budget);
+        compare(mixed,4096,data+4096,budget);
         compare(copy,4096,data+4096,budget);
         compare(fill,4096,data+4096,budget);
     }
@@ -129,14 +210,25 @@ void controls(bool guard) {
     }
     // Replace the continuation at a budget stop with PUSHFQ, POP RDI,
     // INT3 to compare the arithmetic flags left by the skipped iterations.
-    for (unsigned budget : {99,100,103,999,1023,2039,4003}) {
-        auto a=ref.prepare(arithmetic,3000,data+4096), b=fast.prepare(arithmetic,3000,data+4096);
-        auto x=ref.step(a,budget), y=fast.step(b,budget);
-        if (x!=y || x.reason!=Reason::budget) throw std::runtime_error("flag stop mismatch");
-        const Bytes capture{0x9c,0x5f,0xcc};
-        ref.cpu->write(x.regs[0],capture);
-        fast.cpu->write(x.regs[0],capture);
-        if (ref.step(a,10)!=fast.step(b,10)) throw std::runtime_error("flag mismatch");
+    for (const auto& program : {arithmetic,decrement,mixed}) {
+        for (unsigned budget : {99,100,103,999,1023,2039,4003}) {
+            auto a=ref.prepare(program,3000,data+4096), b=fast.prepare(program,3000,data+4096);
+            auto x=ref.step(a,budget), y=fast.step(b,budget);
+            if (x!=y || x.reason!=Reason::budget) throw std::runtime_error("flag stop mismatch");
+            const Bytes capture{0x9c,0x5f,0xcc};
+            ref.cpu->write(x.regs[0],capture);
+            fast.cpu->write(x.regs[0],capture);
+            if (ref.step(a,10)!=fast.step(b,10)) throw std::runtime_error("flag mismatch");
+        }
+    }
+    // Cross the low-word wrap without running the full 64-bit trip count.
+    {
+        const auto prior=native_block_stats(*fast.cpu).iterations;
+        auto a=ref.prepare(decrement,0x100000040ULL,data);
+        auto b=fast.prepare(decrement,0x100000040ULL,data);
+        auto x=ref.step(a,300), y=fast.step(b,300);
+        if (x!=y || x.reason!=Reason::budget || native_block_stats(*fast.cpu).iterations==prior)
+            throw std::runtime_error("wide counter mismatch");
     }
     // Require the intended path per case, even when both engines agree.
     enum class Path { scalar, loop, rep };
@@ -154,6 +246,22 @@ void controls(bool guard) {
     // EAX and EBX counters. Copy the final EBX into visible EDI.
     check(Path::loop,{0x89,0xc8,0x01,0xc2,0x83,0xe8,1,0x75,0xf9,0xcc},321,data);
     check(Path::loop,{0x89,0xcb,0x31,0xd8,0x83,0xeb,1,0x75,0xf9,0x89,0xdf,0xcc},321,data);
+    // Two-byte register operation and DEC ecx have a four-byte body.
+    check(Path::loop,{0x01,0xd0,0xff,0xc9,0x75,0xfa,0x9c,0x5f,0xcc},321,data);
+    check(Path::loop,decrement,4096,data);
+    check(Path::loop,mixed,4096,data);
+    // R9D counter read in the body, DEC after MOV preserving STC.
+    check(Path::loop,{0x41,0x89,0xc9,0xf9,0x41,0x8b,0xc1,0x41,0xff,0xc9,
+                      0x75,0xf8,0x9c,0x5f,0xcc},321,data);
+    // A self-add is not invariant. Reverse SUB reads the changing counter.
+    check(Path::loop,{0x01,0xc0,0x83,0xe9,1,0x75,0xf9,0xcc},321,data);
+    check(Path::loop,{0x48,0x2b,0xc1,0x83,0xe9,1,0x75,0xf8,0xcc},321,data);
+    for (uint8_t modrm : {0xc0,0xc8,0xe0,0xe8,0xf0})
+        check(Path::loop,{0x83,modrm,0x81,0xff,0xc9,0x75,0xf9,0x9c,0x5f,0xcc},321,data);
+    // ADC, a memory source, and a counter write via the reverse direction.
+    check(Path::scalar,{0x83,0xd0,1,0xff,0xc9,0x75,0xf9,0xcc},321,data);
+    check(Path::scalar,{0x48,0x03,0x06,0xff,0xc9,0x75,0xf9,0xcc},321,data);
+    check(Path::scalar,{0x48,0x8b,0xc9,0xff,0xc9,0x75,0xf9,0xcc},321,data);
     // Same legal body with a near JNZ, then a counter write and unsupported opcodes.
     check(Path::scalar,{0x01,0xd0,0x83,0xe9,1,0x0f,0x85,0xf5,0xff,0xff,0xff,0xcc},321,data);
     check(Path::scalar,{0x89,0xc9,0x83,0xe9,1,0x75,0xf9,0xcc},321,data);
@@ -172,12 +280,12 @@ void controls(bool guard) {
     check(Path::scalar,{0xfd,0xf3,0xaa,0xfc,0xcc},64,data+4096,500);
 }
 
-void bench(const char* name, const Bytes& program, unsigned count, bool fast) {
+void bench(const char* name, const Bytes& program, unsigned count, bool fast, unsigned alternate=0) {
     Machine m(fast,true);
     auto id=m.prepare(program,count,data+4096);
     std::vector<long long> ns;
     for (int i=0; i<111; ++i) {
-        if (i) id=m.cpu->create({.rip=code,.rsp=data+8000,.rax=123,.rdi=data+4096,
+        if (i) id=m.cpu->create({.rip=code+(i%2 ? alternate : 0),.rsp=data+8000,.rax=123,.rdi=data+4096,
                                   .rsi=data,.rdx=456,.rcx=count});
         auto start=Clock::now();
         auto e=m.cpu->run(id,50000,start+std::chrono::seconds(2));
@@ -190,12 +298,17 @@ void bench(const char* name, const Bytes& program, unsigned count, bool fast) {
 }
 
 int main(int argc,char** argv) try {
+    profile_policy();
+    warm_loops();
     decision_cache();
     controls(false);
     controls(true);
     if (argc==2 && std::string_view(argv[1])=="--benchmark")
         for (bool fast : {false,true}) {
+            bench("aliases",aliases(),10,fast,alias_offset);
             bench("registers",arithmetic,4096,fast);
+            bench("add-dec",decrement,4096,fast);
+            bench("mixed",mixed,4096,fast);
             bench("movsb",copy,4096,fast);
             bench("stosb",fill,4096,fast);
         }
