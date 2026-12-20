@@ -44,7 +44,8 @@ struct OrderedReplayInput {
 };
 
 struct OrderedReplayResource {
-    Resource resource;
+    Address address;
+    std::span<const uint8_t> bytes;
     SurfaceState writer;
 };
 
@@ -61,13 +62,15 @@ struct OrderedReplayCompletion {
     SurfaceState writer{};
     std::vector<OrderedReplayResource> resources;
     std::vector<OrderedReplayLabel> labels;
-    std::vector<uint8_t> rgba;
+    std::span<const uint8_t> rgba;
+    // Owns RGBA and guest resource bytes for as long as they can be observed.
+    std::shared_ptr<const void> byte_storage;
     uint64_t plan_us{}, encode_us{}, wait_us{}, gpu_us{}, readback_us{};
     uint64_t gpu_commit_ns{}, gpu_complete_ns{};
 };
 
 // Serial, synchronous replay. Each call verifies and executes the current
-// submission and owns every byte returned after successful Metal completion.
+// submission and leases its bytes after successful Metal completion.
 class PersistentOrderedReplay {
     struct State;
     std::unique_ptr<State> state;

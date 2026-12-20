@@ -338,6 +338,11 @@ uint64_t elapsed_us(ReplayClock::time_point since) {
     return std::chrono::duration_cast<std::chrono::microseconds>(ReplayClock::now() - since).count();
 }
 
+struct CompletionBytes {
+    id<MTLBuffer> packed;
+    std::vector<std::vector<uint8_t>> resources;
+};
+
 struct ReplayCache {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue = [device newCommandQueue];
@@ -346,7 +351,7 @@ struct ReplayCache {
     std::map<CompiledSampler, id<MTLSamplerState>> samplers;
     std::map<Address, id<MTLTexture>> textures;
     Address previous_flip{};
-    id<MTLBuffer> readback;
+    std::shared_ptr<CompletionBytes> completion_bytes;
 
     using PipelineKey = std::tuple<MTLPixelFormat, size_t, Word, Word>;
     struct Program {
@@ -1398,9 +1403,14 @@ struct OrderedReadback {
             offsets.emplace(address, bytes);
             bytes += size_t(surface.row_bytes()) * surface.height;
         }
-        if (!cache.readback || cache.readback.length < bytes)
-            cache.readback = [cache.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-        buffer = cache.readback;
+        // The consumer may still hold an earlier completion. Never modify
+        // its published bytes, even if replay is invoked again before release.
+        if (cache.completion_bytes.use_count() != 1)
+            cache.completion_bytes = std::make_shared<CompletionBytes>();
+        auto& packed = cache.completion_bytes->packed;
+        if (!packed || packed.length < bytes)
+            packed = [cache.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        buffer = packed;
         auto blit = [commands blitCommandEncoder];
         if (!buffer || !blit) throw Error{"compiled_metal_readback_allocation", 0, 0, 0, "renderer"};
         for (const auto& [address, offset] : offsets) {
@@ -1421,7 +1431,7 @@ struct OrderedReadback {
 };
 
 int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture& capture,
-                         std::span<const OrderedArtifact> artifacts, std::vector<uint8_t>& rgba,
+                         std::span<const OrderedArtifact> artifacts, std::vector<uint8_t>* rgba,
                          const char* completion_dir, NSString* capture_hash, NSString* manifest_hash,
                          NSString* receipt_hash, bool after_suspend, const LinearImages& linear_images,
                          ReplayCache* retained = nullptr, OrderedReplayCompletion* completion = nullptr) {
@@ -1591,9 +1601,10 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     const auto& output = plan.flip_target;
     cache.previous_flip = output.address;
     if (completion) {
-        const auto packed = readback.pixels(output);
-        rgba.assign(packed.begin(), packed.end());
-        completion->resources.reserve(encoder.destinations().size());
+        completion->rgba = readback.pixels(output);
+        auto& payloads = cache.completion_bytes->resources;
+        payloads.resize(encoder.destinations().size());
+        completion->resources.reserve(payloads.size());
         for (size_t i = 0; i < encoder.destinations().size(); ++i) {
             const auto& destination = encoder.destinations()[i];
             const auto extent = plan.fills.extent(i);
@@ -1601,20 +1612,23 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             if (!bytes || destination.address != extent.address || destination.buffer.length != extent.size)
                 throw reject("ordered_completion_extent_mismatch");
             const auto writer = plan.final_writers.at(extent.address);
-            Resource resource{extent.address, {bytes, bytes + extent.size}};
+            auto& payload = payloads[i];
+            if (payload.size() != extent.size) payload = std::vector<uint8_t>(extent.size);
             if (writer.writer == SurfaceWriter::draw) {
                 const auto& surface = plan.textures.at(extent.address);
-                const auto active = readback.pixels(surface);
-                write_realtime_guest_surface(surface, active, resource.bytes);
+                write_realtime_guest_surface(surface, readback.pixels(surface), payload, {bytes, extent.size});
+            } else {
+                std::memcpy(payload.data(), bytes, extent.size);
             }
-            completion->resources.push_back({std::move(resource), writer});
+            completion->resources.push_back({extent.address, payload, writer});
         }
+        completion->byte_storage = cache.completion_bytes;
         completion->labels = std::move(labels);
         completion->readback_us = elapsed_us(readback_start);
     }
-    if (!completion) {
-        rgba.resize(size_t(output.width) * output.height * 4);
-        [textures.at(output.address) getBytes:rgba.data() bytesPerRow:output.width * 4
+    if (rgba) {
+        rgba->resize(size_t(output.width) * output.height * 4);
+        [textures.at(output.address) getBytes:rgba->data() bytesPerRow:output.width * 4
               fromRegion:MTLRegionMake2D(0,0,output.width,output.height) mipmapLevel:0];
     }
     if (completion_dir)
@@ -1828,7 +1842,7 @@ int replay_ordered_frame(const SubmissionCapture& capture, std::span<const uint8
             BatchRenderer renderer;
             rc = batch.run_target(renderer, plan.flip_target.address, rgba);
         } else {
-            rc = run_ordered_compiled(plan, capture, artifacts, rgba, completion_dir,
+            rc = run_ordered_compiled(plan, capture, artifacts, &rgba, completion_dir,
                                       capture_hash, manifest_hash, digest(receipt_bytes), after_suspend, linear_images);
         }
         if (rc) {
@@ -1944,7 +1958,7 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
         output.surface = plan.flip_target;
         output.writer = plan.flip_writer;
         output.plan_us = elapsed_us(start);
-        const int rc = run_ordered_compiled(plan, capture, artifacts, output.rgba, nullptr, nil, nil, nil,
+        const int rc = run_ordered_compiled(plan, capture, artifacts, nullptr, nullptr, nil, nil, nil,
                                             after_suspend, linear, &state->cache, &output);
         if (rc) throw Error{rc == 77 ? "metal_unavailable" : "ordered_execution_failed", 0, 0, 0, "renderer"};
         return output;

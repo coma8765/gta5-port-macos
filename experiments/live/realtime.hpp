@@ -17,7 +17,8 @@ struct RealtimeSubmission {
 };
 
 struct RealtimeResource {
-    gpu::Resource resource; // Guest layout, including tiled padding.
+    gpu::Address address;
+    std::span<const uint8_t> bytes; // Guest layout, including tiled padding.
     std::size_t writer_offset, version;
     bool last_draw;
 };
@@ -35,7 +36,9 @@ struct RealtimeCompletion {
     gpu::TiledSurface surface{};
     std::vector<RealtimeResource> resources;
     std::vector<RealtimeLabel> labels;
-    std::vector<uint8_t> rgba; // Actual packed Metal readback of surface.
+    std::span<const uint8_t> rgba; // Actual packed Metal readback of surface.
+    // Keeps resource and pixel spans valid through retirement and observation.
+    std::shared_ptr<const void> byte_storage;
     uint64_t plan_us{}, encode_us{}, wait_us{}, readback_us{};
     uint64_t gpu_us{}; // Command-buffer execution time when available.
     uint64_t gpu_commit_ns{}, gpu_complete_ns{}; // Host steady clock.

@@ -46,13 +46,14 @@ public:
         result.attachment_writer_offset = frame.writer.offset;
         result.surface = frame.surface;
         result.resources.reserve(frame.resources.size());
-        for (auto& resource : frame.resources)
-            result.resources.push_back({std::move(resource.resource), resource.writer.offset,
+        for (const auto& resource : frame.resources)
+            result.resources.push_back({resource.address, resource.bytes, resource.writer.offset,
                                         resource.writer.version, resource.writer.writer == gpu::SurfaceWriter::draw});
         result.labels.reserve(frame.labels.size());
         for (const auto& label : frame.labels)
             result.labels.push_back({label.address, label.offset, label.bytes, label.value});
-        result.rgba = std::move(frame.rgba);
+        result.rgba = frame.rgba;
+        result.byte_storage = std::move(frame.byte_storage);
         result.plan_us = frame.plan_us;
         result.encode_us = frame.encode_us;
         result.wait_us = frame.wait_us;

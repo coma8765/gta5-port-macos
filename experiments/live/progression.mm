@@ -429,15 +429,15 @@ void validate_completion(const RealtimeCompletion& completed, const RealtimeSubm
     require(completed.queue == capture.queue_id && completed.sequence == capture.sequence &&
             completed.flip_handle == frame.flip.handle && completed.flip_slot == frame.flip.buffer &&
             completed.flip_offset == frame.flip.offset && completed.attachment_writer_offset == attachment.draw_offset &&
-            completed.surface == surface && completed.rgba.size() == size_t(surface.row_bytes()) * surface.height,
+            completed.surface == surface && completed.byte_storage && completed.rgba.size() == size_t(surface.row_bytes()) * surface.height,
             "realtime_completion_identity");
     require(completed.labels == expected.labels && completed.resources.size() == expected.resources.size(),
             "realtime_completion_effects");
     for (const auto& output : completed.resources) {
-        const auto entry = expected.resources.find(output.resource.address);
+        const auto entry = expected.resources.find(output.address);
         require(entry != expected.resources.end(), "realtime_completion_resource");
         const auto& effect = entry->second;
-        require(output.resource.bytes.size() == effect.bytes && output.writer_offset == effect.offset &&
+        require(output.bytes.size() == effect.bytes && output.writer_offset == effect.offset &&
                 output.version == effect.version && output.last_draw == effect.last_draw,
                 "realtime_completion_writer");
         expected.resources.erase(entry);
@@ -581,7 +581,7 @@ SubmissionDisposition RealtimeProgression::submit(const Result& result, cpu::Eng
         require(engine.memory().write(address, bytes) == cpu::CopyResult::ok, "completion_guest_write_failed");
     };
     for (const auto& output : work.completion.resources)
-        write(output.resource.address, output.resource.bytes);
+        write(output.address, output.bytes);
     // Release labels publish the writes to the guest. The guest is still
     // paused, so a failure at either stage prevents it from using the frame.
     for (const auto& label : work.completion.labels) {
