@@ -277,11 +277,14 @@ class Unicorn final : public Engine, private CheckedInstructionState {
 
     bool pending_access(uint64_t address, uint64_t size) const {
         if (!retire || !size) return false;
-        for (const auto& range : fenced) {
-            if (range.address > address && range.address - address >= size) break;
-            if (address < range.address + range.size) return true;
-        }
-        return false;
+        // Coalesced half-open intervals have strictly increasing ends.
+        // Find the first end beyond this access's start, without adding
+        // size to a possibly untrusted address.
+        if (address >= fenced.back().address + fenced.back().size) return false;
+        auto it = std::partition_point(fenced.begin(), fenced.end(), [address](const auto& range) {
+            return range.address + range.size <= address;
+        });
+        return it->address <= address || it->address - address < size;
     }
 
     void synchronize(uint64_t address, uint64_t size) {
@@ -763,11 +766,22 @@ public:
                     return false;
         }
         std::sort(fenced.begin(), fenced.end(), [](auto a, auto b) { return a.address < b.address; });
+        // Keep ticket identity separately. Only the union of validated
+        // byte ranges matters for ordinary guest and host memory hazards.
+        size_t used = 0;
+        for (const auto& range : fenced) {
+            if (used && range.address <= fenced[used - 1].address + fenced[used - 1].size) {
+                auto& last = fenced[used - 1];
+                last.size = std::max(last.size, range.address + range.size - last.address);
+            } else {
+                fenced[used++] = range;
+            }
+        }
+        fenced.resize(used);
         // Hook ranges are inclusive and test the start of an operand. Include
         // the preceding 63 bytes for a crossing 64-byte access.
         uint64_t begin = fenced.front().address > 63 ? fenced.front().address - 63 : 0;
-        uint64_t end = 0;
-        for (auto range : fenced) end = std::max(end, range.address + range.size - 1);
+        uint64_t end = fenced.back().address + fenced.back().size - 1;
         if (!gpu_hook || begin < hook_begin || end > hook_end) {
             if (gpu_hook) {
                 begin = std::min(begin, hook_begin);
