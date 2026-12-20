@@ -330,7 +330,10 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     prep.check();
     engine->map(callbacks, page, 5);
     engine->write(callbacks, std::array<uint8_t, 2>{0xcc, 0xcc});
-    const auto stack_size = (initialize ? 64 : 2) * page;
+    // Continuing gameplay enters nested guest functions with large by-value
+    // stack frames. Keep entry addresses fixed and reserve more room below them.
+    constexpr size_t continuing_stack_size = 1024 * 1024;
+    const auto stack_size = progression ? continuing_stack_size : (initialize ? 64 : 2) * page;
     engine->map(top - stack_size, stack_size, 6);
     auto fs = native_tls(*engine, plan, 0x60000000);
     startup.entry = native_entry(*engine, plan, file, std::array{result.module}, top,
@@ -1232,6 +1235,13 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
                                                  inner_frame - 328, image.bias + 0x21f13f2, image.bias + 0x21f3efe},
                                     PlatformCall{Service::copy, user_trap + 10, image.bias + 0x1cfa5,
                                                  inner_frame + 56, 0, 0, 65536}};
+                                const auto& writable_bss = image.module.segments.at(3);
+                                if (writable_bss.flags == 6) {
+                                    auto& continuing = *startup.main_call->continuation;
+                                    continuing.static_storage_begin = image.bias + writable_bss.vaddr + writable_bss.filesz;
+                                    continuing.static_storage_end = image.bias + std::min(
+                                        writable_bss.vaddr + writable_bss.memsz, image.module.segments.back().vaddr);
+                                }
                             }
                         }
                     }

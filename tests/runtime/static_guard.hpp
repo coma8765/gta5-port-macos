@@ -53,4 +53,19 @@ inline void test_static_guard() {
     reject(acquire);
     if (services::StaticGuard{}.acquire(memory, slot) != 1)
         throw std::runtime_error("guard state leaked across sessions");
+
+    services::ContinuingStaticGuards continuing;
+    const auto first = slot + 16, second = slot + 24;
+    auto invoke = [&](uint64_t address, bool enter) {
+        return continuing.call(memory, address, enter, first, second + 8);
+    };
+    reject([&] { invoke(slot, true); });
+    reject([&] { invoke(second + 8, true); });
+    reject([&] { invoke(first, false); });
+    if (invoke(first, true) != 1 || invoke(second, true) != 1)
+        throw std::runtime_error("distinct nested guards refused");
+    reject([&] { invoke(first, true); });
+    if (invoke(second, false) || invoke(first, false) || invoke(second, true) || invoke(first, true))
+        throw std::runtime_error("continuing guard completion");
+    reject([&] { invoke(first, false); });
 }

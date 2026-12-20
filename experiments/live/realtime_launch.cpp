@@ -61,10 +61,13 @@ public:
         backings.reserve(input.sampled_backings.size());
         for (const auto& backing : input.sampled_backings)
             backings.push_back({backing.descriptor, backing.resource.bytes});
+        std::vector<gpu::OrderedReplayAttachment> initial;
+        for (const auto& backing : input.result.draw_inputs->initial_attachments)
+            initial.push_back({backing.surface, backing.bytes});
         gpu::RealtimeShaderCache::Frame shader_frame(shaders, input.capture);
         std::vector<gpu::OrderedReplayArtifact> fresh;
         auto frame = replay.run(input.capture,
-            {registration, flip.offset, input.attachment.draw_offset, input.after_suspend, backings},
+            {registration, flip.offset, input.attachment.draw_offset, input.after_suspend, backings, initial},
             [&](const gpu::CommandEvent& draw, size_t ordinal) {
                 try {
                     return shader_frame.bind(draw);
@@ -179,10 +182,20 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
     auto timing = std::make_shared<RunTiming>();
     timing->sample_directory = options.sample_directory;
     if (!options.gameplay_directory.empty()) {
-        timing->gameplay = std::make_unique<RealtimeGameplay>(options.gameplay_directory);
+        timing->gameplay = std::make_unique<RealtimeGameplay>(options.gameplay_directory, options.compact_readbacks);
         if (mkdir((options.gameplay_directory / "shader-requests").c_str(), 0700) != 0)
             throw std::runtime_error("realtime_shader_request_directory_create_failed");
         limits.pad_input = [timing] { return timing->gameplay->sample_pad(); };
+        limits.record_submission_attempt = [directory = options.gameplay_directory](const Result& result) {
+            const auto& frame = result.dynamic_frame;
+            if (!frame || !frame->decoded || frame->frame_descriptor_reason || frame->first_draw_scalar_reason ||
+                frame->fragment_phase_prefix_reason || !result.submission_registration) {
+                const auto rejected = directory / "rejected";
+                if (mkdir(rejected.c_str(), 0700) != 0)
+                    throw std::runtime_error("realtime_rejected_directory_create_failed");
+                record_live_submission(rejected, result);
+            }
+        };
     }
     auto consumer = std::make_shared<RealtimeProgression>(
         [renderer](const RealtimeSubmission& input, auto stop) { return renderer->render(input, stop); },

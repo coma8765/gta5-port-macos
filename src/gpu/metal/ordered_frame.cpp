@@ -5,12 +5,13 @@
 namespace ps5::gpu::metal {
 
 OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayRegistration registration,
-                                       const SampleResolver& sampled_at, size_t diagnostic_prefix)
-    : OrderedFrameReplay(capture, registration, sampled_at, diagnostic_prefix, {}) {}
+                                       const SampleResolver& sampled_at, size_t diagnostic_prefix,
+                                       std::span<const TiledSurface> initial)
+    : OrderedFrameReplay(capture, registration, sampled_at, diagnostic_prefix, initial, {}) {}
 
 OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayRegistration registration,
                                        const SampleResolver& sampled_at, size_t diagnostic_prefix,
-                                       FrameCommands frame)
+                                       std::span<const TiledSurface> initial, FrameCommands frame)
     : fills(capture, FillScope::ordered_frame, FramePolicy::generic, &frame) {
     std::vector<Snapshot> memory;
     for (const auto& resource : capture.resources) memory.push_back({resource.address, resource.bytes});
@@ -24,6 +25,11 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
         throw Error{"ordered_flip_pitch_unsupported", flip.offset, 0, 0, "packet"};
 
     SurfaceHistory history;
+    for (const auto& surface : initial) history.initial(surface);
+    const auto write_offset = [](const SurfaceState& state) -> std::optional<size_t> {
+        if (state.writer == SurfaceWriter::initial) return {};
+        return state.offset;
+    };
     size_t next_fill = 0;
     std::optional<size_t> checked_input_offset;
     bool acquired = false;
@@ -97,11 +103,11 @@ OrderedFrameReplay::OrderedFrameReplay(const SubmissionCapture& capture, ReplayR
                 }
             }();
             const auto versions = history.draw_slots(sampled, target, packet.offset, continue_attachment);
-            writes.require_unchanged(target.address, target.size, packet.offset, versions.before.offset);
+            writes.require_unchanged(target.address, target.size, packet.offset, write_offset(versions.before));
             for (size_t i = 0; i < sampled.size(); ++i)
                 if (sampled[i])
                     writes.require_unchanged(sampled[i]->address, sampled[i]->size,
-                                             packet.offset, versions.sampled[i]->offset);
+                                             packet.offset, write_offset(*versions.sampled[i]));
             texture(target, packet.offset);
             for (const auto& sample : sampled) if (sample) texture(*sample, packet.offset);
             final_writers[target.address] = versions.after;

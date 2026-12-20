@@ -13,6 +13,7 @@ struct RealtimeOptions {
     std::optional<gpu::Word> extended_after;
     bool headless_audio{};
     bool pad_stdin{};
+    bool compact_readbacks{};
 };
 
 void bind_realtime(Limits&, const RealtimeOptions&);

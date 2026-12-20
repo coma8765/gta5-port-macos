@@ -91,7 +91,8 @@ DEFERRED = {
     "--prepare-texture-layout": 342,
     "--prepare-texture-map": 342,
     "--prepare-texture-upload": 342,
-    "--prepare-launch": 287,
+    # Launch binds the submission adapter, remainderf and eight float math imports.
+    "--prepare-launch": 287 - 1 - 1 - 8,
 }
 
 
@@ -115,9 +116,6 @@ def prepare(path, valid, mode="--prepare", before=None):
     if valid:
         expected = dict(last_stage="ready", reason="prepared", relative=2812, eager=5,
                         plt=406, deferred=DEFERRED[mode], module="eboot.bin")
-        # The submission adapter binds one additional driver import at Launch.
-        if mode == "--prepare-launch":
-            expected["deferred"] -= 1
         if any(report[k] != v for k, v in expected.items()):
             raise ValueError(f"unexpected startup plan for {mode}")
     elif report["reason"] != "unsupported_source":
@@ -152,6 +150,9 @@ else:
                               stdin=subprocess.DEVNULL, timeout=5).returncode != 2:
                 raise ValueError("runtime channel accepted without a valid mapping")
         for mode, flags in (
+            ("--execute-launch", ["--experimental-realtime", scratch, "--compact-readbacks"]),
+            ("--execute-launch", ["--experimental-realtime", scratch, "--realtime-gameplay", scratch]),
+            ("--execute-launch", ["--experimental-rosetta", "--experimental-realtime"]),
             ("--prepare-launch", ["--experimental-realtime", scratch]),
             ("--prepare-launch", ["--legacy-gpu-support"]),
             ("--execute-launch", ["--legacy-gpu-support", "--experimental-realtime", scratch]),

@@ -2,9 +2,10 @@
 #include "runtime/generated_startup.hpp"
 #include "runtime/session.hpp"
 #include "runtime/agc_buffers.hpp"
+#include "runtime/agc_attachment_capture.hpp"
 #include "runtime/agc_draw_inputs.hpp"
 #include "runtime/agc_first_draw_inputs.hpp"
-#include "runtime/agc_fragment_pairs.hpp"
+#include "runtime/agc_fragment_storage.hpp"
 #include "runtime/startup.hpp"
 #include "runtime/agc_linear_upload_capture.hpp"
 #include "services/mount.hpp"
@@ -292,8 +293,12 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
                 capture, paused_frame ? &**paused_frame : nullptr);
             if (!frame.frame) throw gpu::Error{"missing_linear_upload_frame", 0};
             if (after_suspend) {
+                if (optimize_capture)
+                    recording->initial_attachments = capture_tiled_attachment_loads(
+                        engine, direct_memory, capture, *frame.frame, authority);
                 recording->sampled_backings = capture_linear_sampled_backings(
-                    engine, direct_memory, capture, *frame.frame, linear_upload);
+                    engine, direct_memory, capture, *frame.frame, linear_upload,
+                    {authority.bottom, authority.top - authority.bottom});
             } else if (linear_upload) {
                 auto initial = capture_linear_upload(engine, direct_memory, capture, *frame.frame, *linear_upload);
                 if (initial) recording->sampled_backings.push_back(std::move(*initial));
@@ -302,7 +307,24 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
             status.verified = false;
             status.authority_reason = error.reason;
             recording->reason = error.reason;
+            recording->backing_error = error;
             return status;
+        }
+        if (status.first_draw_scalar_reason &&
+            std::string_view(status.first_draw_scalar_reason) == "unsupported_tiled_image" &&
+            !recording->sampled_backings.empty()) {
+            std::vector<gpu::CapturedLinearImage> images;
+            for (const auto& backing : recording->sampled_backings)
+                images.push_back({backing.descriptor, {backing.resource.address, backing.resource.bytes.size()}});
+            auto first = capture_agc_first_draw_inputs(engine, direct_memory, capture, authority.top,
+                dynamic_agc_state, authority, full_frame_capture,
+                after_suspend ? gpu::WindowOffset::verified_reset_zero : gpu::WindowOffset::unknown,
+                optimize_capture, paused_frame, images);
+            if (!first.failure) {
+                capture = std::move(first.capture);
+                status.first_draw_scalar_reason = nullptr;
+                status.fragment_phase_prefix_reason = first.prefix_failure ? first.prefix_failure->reason : nullptr;
+            } else status.first_draw_scalar_reason = first.failure->reason;
         }
     }
     if (recording && !geometry_arithmetic_unavailable) {
@@ -319,13 +341,13 @@ DynamicCaptureStatus capture_dynamic_draw_resources(cpu::Engine& engine,
         }
         if (!recording->enriched && full_frame_capture) {
             try {
-                recording->enriched = capture_fragment_parameter_pairs(
+                recording->enriched = capture_fragment_storage_prefixes(
                     engine, direct_memory, capture, dynamic_agc_state, authority);
                 if (recording->enriched) recording->reason = nullptr;
             } catch (const gpu::Error& error) {
                 recording->reason = error.reason;
             } catch (...) {
-                recording->reason = "fragment_pair_capture_failed";
+                recording->reason = "fragment_storage_capture_failed";
             }
         }
     }

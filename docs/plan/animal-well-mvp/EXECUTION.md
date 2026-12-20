@@ -78,6 +78,30 @@ Use flips 1–30 for warm-up and 31–150 for the throughput measurement.
 and 963 when reached. These are headless readbacks. Keep sample and source
 files private.
 
+### Stepping a headless gameplay session
+
+With the real-time option and silent audio enabled, add
+`--realtime-gameplay NEW_DIR --realtime-frames N` for the experimental
+menu and input test. This mode requires a fresh directory, a matching
+menu readback at submission 963, and the local shader export service
+for new shader variants. It sends Cross at the verified menu. Each
+subsequent changed nonblack image emits `RT_DECISION N` on stderr.
+Write `NEW_DIR/N/step-control` atomically within ten minutes. Its two
+newline-terminated lines contain the action and the lowercase SHA-256
+of that frame's `registration.json`, including the final newline.
+
+Use `advance`, `stop`, `cross`, `right`, or `jump-right`. Cross lasts one
+pad sample. Right holds D-pad right and full positive left-stick X for
+24 retired frames, including repeated and black frames. The combined
+action starts both together. The next decision follows the hold.
+`PAD_RELEASE` reports the sample count. These inputs do not prove visible
+movement.
+
+Add `--compact-readbacks` to store changed images after the menu as
+zlib-compressed RGBA8 in `pixels.z`, with the uncompressed SHA-256 in
+`hash`. This omits full submission and tiled copies for these images.
+The menu and shader requests keep their normal capture formats.
+
 ## E2. Record comparable runs
 
 Create a private manifest per run. The fields below are a proposed reporting format. Instrumentation that does not yet exist must report unavailable measurements explicitly.

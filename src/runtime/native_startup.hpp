@@ -115,6 +115,7 @@ struct LibcContinuation {
     std::optional<PlatformCall> allocator{}, resize{}, stack_fill_run{};
     uint64_t nested_decoder_depth{};
     std::optional<PlatformCall> section_name{}, buffer_copy{};
+    uint64_t static_storage_begin{}, static_storage_end{};
 };
 struct SampleDecoder {
     uint64_t entry, ret, caller, source_begin, source_end;

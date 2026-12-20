@@ -3,7 +3,7 @@
 #include "gpu/tiled.hpp"
 
 namespace ps5::gpu {
-enum class SurfaceWriter { clear, draw };
+enum class SurfaceWriter { clear, draw, initial };
 
 struct SurfaceState {
     Address address;
@@ -65,6 +65,16 @@ class SurfaceHistory {
     }
 
 public:
+    void initial(TiledSurface surface) {
+        if (previous || surface != color_tiles(surface.address, surface.width, surface.height, surface.format) ||
+            std::ranges::any_of(entries, [&](const Entry& entry) {
+                return fill_overlaps(entry.extent, surface.address, surface.size);
+            }))
+            throw Error{"invalid_initial_attachment", 0, surface.address, surface.size, "resource"};
+        entries.push_back({{surface.address, 0, 0, surface.size}, {},
+                           {surface.address, 0, SurfaceWriter::initial, 0}, surface, false});
+    }
+
     SurfaceState clear(BufferExtent extent, std::array<Word,4> expected, std::size_t offset) try {
         ordered(offset);
         check_resource_range(extent.address, extent.size);

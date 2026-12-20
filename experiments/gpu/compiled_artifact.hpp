@@ -36,11 +36,17 @@ struct OrderedReplayBacking {
     std::span<const uint8_t> bytes;
 };
 
+struct OrderedReplayAttachment {
+    TiledSurface surface;
+    std::span<const uint8_t> bytes;
+};
+
 struct OrderedReplayInput {
     metal::ReplayRegistration registration;
     size_t flip_offset, writer_offset;
     bool after_suspend{};
     std::span<const OrderedReplayBacking> sampled_backings;
+    std::span<const OrderedReplayAttachment> initial_attachments;
 };
 
 struct OrderedReplayResource {

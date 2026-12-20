@@ -76,6 +76,8 @@ ps5::runtime::live_profile::RealtimeOptions realtime_options(
                    index + 1 < argc && *argv[index + 1] &&
                    !std::string_view(argv[index + 1]).starts_with("--")) {
             options.sample_directory = argv[++index];
+        } else if (option == "--compact-readbacks" && !options.compact_readbacks) {
+            options.compact_readbacks = true;
         } else if (option == "--realtime-gameplay" && options.gameplay_directory.empty() &&
                    index + 1 < argc && *argv[index + 1] &&
                    !std::string_view(argv[index + 1]).starts_with("--")) {
@@ -92,7 +94,7 @@ ps5::runtime::live_profile::RealtimeOptions realtime_options(
         }
     }
     if ((!options.gameplay_directory.empty() && (!options.headless_audio || options.pad_stdin)) ||
-        (options.extended_after && options.gameplay_directory.empty()))
+        ((options.extended_after || options.compact_readbacks) && options.gameplay_directory.empty()))
         throw std::invalid_argument("invalid_realtime_gameplay_configuration");
     return options;
 }
@@ -109,6 +111,7 @@ std::string registration_receipt(const ps5::runtime::Result& result, std::span<c
     try {
         const auto& capture = *result.submission_for_file();
         const auto decoded = ps5::runtime::decode_dynamic_frame_metadata(capture);
+        if (!decoded.frame) return R"({"status":"frame_not_decoded"})";
         const auto& frame = *decoded.frame;
         const auto attachment = ps5::runtime::match_registered_attachment(frame, *registration);
         std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> digest{};
@@ -313,6 +316,11 @@ void print(const ps5::runtime::LiveReport& report, const char* file_status = "no
             std::cout << R"(,"draw_input_reason":)" << std::quoted(inputs.reason);
         if (inputs.enriched)
             std::cout << R"(,"capture_resource_count":)" << inputs.enriched->resources.size();
+        if (inputs.backing_error) {
+            std::cout << R"(,"sampled_backing_error":{"mode":"runtime")";
+            ps5::gpu::diagnostic_fields(std::cout, *inputs.backing_error);
+            std::cout << "}";
+        }
     }
     if (r.submission) {
         const auto& capture = *r.submission;
@@ -388,7 +396,7 @@ int main(int argc, char** argv) {
     if (option == std::end(options) || (extended_after && !step_input)) {
         std::cerr << "usage: ps5_live IMAGE MODE [--experimental-rosetta] [--capture-submission NEW_FILE | --dynamic-agc --continue-submissions NEW_DIR [--headless-audio [--step-input [--long-frame-after SEQUENCE]]] | --pad-stdin | --runtime-stdin | --dynamic-agc]\nAvailable modes\n";
         std::cerr << "  --execute-launch [--experimental-rosetta] [--shader-library DIR | --experimental-realtime DIR] [--realtime-frames N] [--realtime-samples NEW_DIR] [--headless-audio] [--pad-stdin]\n";
-        std::cerr << "    --headless-audio --realtime-gameplay NEW_DIR [--long-frame-after SEQUENCE]\n";
+        std::cerr << "    --headless-audio --realtime-gameplay NEW_DIR [--compact-readbacks] [--long-frame-after SEQUENCE]\n";
         std::cerr << "  --execute-launch [--experimental-rosetta] --legacy-gpu-support [original launch options]\n";
         for (const auto& item : options) std::cerr << "  " << item.flag << '\n';
         return 2;

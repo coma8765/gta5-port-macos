@@ -7,6 +7,7 @@
 #include "services/pad.hpp"
 #include "services/video_buffers.hpp"
 #include "gpu/submission.hpp"
+#include "gpu/tiled.hpp"
 #include "ps5/loader.hpp"
 
 #include <array>
@@ -73,9 +74,16 @@ struct LinearSampledBacking {
     gpu::Resource resource;
 };
 
+struct TiledAttachmentBacking {
+    gpu::TiledSurface surface;
+    std::vector<uint8_t> bytes;
+};
+
 struct DrawInputRecording {
     std::vector<LinearSampledBacking> sampled_backings;
+    std::vector<TiledAttachmentBacking> initial_attachments;
     std::optional<gpu::SubmissionCapture> enriched;
+    std::optional<gpu::Error> backing_error;
     const char* reason{"unverified_dcb"};
     void stage(cpu::Engine&, const services::DirectMemory&, const gpu::SubmissionCapture&,
                uint64_t dcb_top, bool registered) noexcept;

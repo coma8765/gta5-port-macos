@@ -1511,6 +1511,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                          std::span<const OrderedArtifact> artifacts, std::vector<uint8_t>* rgba,
                          const char* completion_dir, NSString* capture_hash, NSString* manifest_hash,
                          NSString* receipt_hash, bool after_suspend, const LinearImages& linear_images,
+                         std::span<const OrderedReplayAttachment> initial_attachments = {},
                          ReplayCache* retained = nullptr, OrderedReplayCompletion* completion = nullptr) {
     const auto reject = [](const char* reason, size_t offset = 0) {
         return Error{reason, offset, 0, 0, "renderer"};
@@ -1595,6 +1596,29 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     if (!cache.zero_texture) throw reject("compiled_metal_texture_allocation");
     auto commands = [cache.queue commandBuffer];
     if (!commands) throw reject("compiled_metal_command_buffer_failed");
+    if (!initial_attachments.empty()) {
+        auto blit = [commands blitCommandEncoder];
+        if (!blit) throw reject("compiled_metal_blit_failed");
+        for (const auto& backing : initial_attachments) {
+            const auto& surface = backing.surface;
+            const auto pitch = surface.row_bytes();
+            const size_t size = size_t(pitch) * surface.height;
+            if (pitch % 256) throw reject("unsupported_initial_attachment_pitch");
+            auto staging = [device newBufferWithLength:size options:MTLResourceStorageModeShared];
+            if (!staging) throw reject("compiled_initial_attachment_allocation_failed");
+            auto* linear = static_cast<uint8_t*>(staging.contents);
+            const auto pixel = surface.pixel_bytes();
+            for (Word y = 0; y < surface.height; ++y)
+                for (Word x = 0; x < surface.width; ++x)
+                    std::memcpy(linear + size_t(y) * pitch + size_t(x) * pixel,
+                                backing.bytes.data() + guest_surface_offset(surface, x, y), pixel);
+            [blit copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:pitch
+                  sourceBytesPerImage:size sourceSize:MTLSizeMake(surface.width, surface.height, 1)
+                  toTexture:textures.at(surface.address) destinationSlice:0 destinationLevel:0
+                  destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+        [blit endEncoding];
+    }
     FillEncoder encoder;
     if (plan.fills.dispatches() && encoder.prepare(cache.fills, commands, plan.fills, completion != nullptr))
         throw reject("compiled_ordered_fill_failed");
@@ -1680,7 +1704,15 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
     if (completion) {
         completion->rgba = readback.pixels(output);
         auto& payloads = cache.completion_bytes->resources;
-        payloads.resize(encoder.destinations().size());
+        std::vector<const OrderedReplayAttachment*> drawn_without_fill;
+        for (const auto& backing : initial_attachments) {
+            const auto address = backing.surface.address;
+            if (std::ranges::none_of(encoder.destinations(), [&](const FillEncoder::Destination& item) {
+                    return item.address == address;
+                }))
+                drawn_without_fill.push_back(&backing);
+        }
+        payloads.resize(encoder.destinations().size() + drawn_without_fill.size());
         completion->resources.reserve(payloads.size());
         std::vector<RealtimeSurfaceWrite> tiled_writes;
         tiled_writes.reserve(payloads.size());
@@ -1700,6 +1732,13 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                 std::memcpy(payload.data(), bytes, extent.size);
             }
             completion->resources.push_back({extent.address, payload, writer});
+        }
+        for (const auto* backing : drawn_without_fill) {
+            const auto& surface = backing->surface;
+            auto& payload = payloads.at(completion->resources.size());
+            payload.resize(surface.size);
+            tiled_writes.push_back({surface, readback.pixels(surface), payload, backing->bytes});
+            completion->resources.push_back({surface.address, payload, plan.final_writers.at(surface.address)});
         }
         write_realtime_guest_surfaces(tiled_writes);
         completion->byte_storage = cache.completion_bytes;
@@ -1987,6 +2026,17 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
         std::vector<Snapshot> snapshots;
         snapshots.reserve(capture.resources.size());
         for (const auto& resource : capture.resources) snapshots.push_back({resource.address, resource.bytes});
+        std::vector<TiledSurface> initial;
+        size_t initial_budget = 8u * 1024 * 1024;
+        if (input.initial_attachments.size() > 8 || (!input.after_suspend && !input.initial_attachments.empty()))
+            fail("invalid_initial_attachments");
+        for (const auto& backing : input.initial_attachments) {
+            const auto& surface = backing.surface;
+            if (backing.bytes.size() != surface.size || surface.size > initial_budget)
+                fail("invalid_initial_attachment_extent");
+            initial_budget -= surface.size;
+            initial.push_back(surface);
+        }
         CompiledDrawBindings bindings(capture);
         std::vector<OrderedArtifact> artifacts;
         std::set<Address> used;
@@ -2022,7 +2072,13 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
                 for (const auto address : sampled.linear)
                     if (address) used.insert(address);
                 return sampled.images;
-            });
+            }, 0, initial);
+        for (const auto& surface : initial) {
+            const auto actual = plan.textures.find(surface.address);
+            const auto writer = plan.final_writers.find(surface.address);
+            if (actual == plan.textures.end() || actual->second != surface || writer == plan.final_writers.end())
+                fail("unused_initial_attachment");
+        }
         const bool after_suspend = plan.reset_state == no_frame_reset_packet && input.after_suspend;
         if (plan.reset_state == no_frame_reset_packet && !after_suspend)
             fail("ordered_frame_missing_reset_provenance");
@@ -2040,7 +2096,7 @@ OrderedReplayCompletion PersistentOrderedReplay::run(const SubmissionCapture& ca
         output.writer = plan.flip_writer;
         output.plan_us = elapsed_us(start);
         const int rc = run_ordered_compiled(plan, capture, artifacts, nullptr, nullptr, nil, nil, nil,
-                                            after_suspend, linear, &state->cache, &output);
+                                            after_suspend, linear, input.initial_attachments, &state->cache, &output);
         if (rc) throw Error{rc == 77 ? "metal_unavailable" : "ordered_execution_failed", 0, 0, 0, "renderer"};
         return output;
     }

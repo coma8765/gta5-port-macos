@@ -1,6 +1,7 @@
 #pragma once
 #include "ps5/cpu.hpp"
 #include "services/libc_binding.hpp"
+#include <map>
 
 namespace ps5::services {
 // https://github.com/zecoxao/sce_symbols/blob/2883963a0a514ba6e77407a08ef4730a65e88254/aerolib.csv
@@ -55,6 +56,38 @@ public:
             throw std::runtime_error("static_guard_unwritable");
         active_ = false;
         return 0;
+    }
+};
+
+// A joined, single-threaded guest can initialize different statics nested
+// within one another. Track only outstanding guards within its writable BSS.
+class ContinuingStaticGuards {
+    std::map<uint64_t, StaticGuard> pending;
+
+public:
+    uint64_t call(cpu::GuestMemory& memory, uint64_t address, bool acquire,
+                  uint64_t storage_begin, uint64_t storage_end) {
+        if (!storage_begin || address < storage_begin || address >= storage_end ||
+            storage_end - address < 8 || address % 8)
+            throw std::runtime_error("invalid_continuing_static_guard_slot");
+        if (!acquire) {
+            const auto it = pending.find(address);
+            if (it == pending.end()) throw std::runtime_error("invalid_continuing_static_guard_release");
+            const auto result = it->second.release(memory, address);
+            pending.erase(it);
+            return result;
+        }
+        if (pending.contains(address)) throw std::runtime_error("recursive_static_guard");
+        if (pending.size() == 64) throw std::runtime_error("continuing_static_guard_limit");
+        const auto it = pending.try_emplace(address).first;
+        try {
+            const auto result = it->second.acquire(memory, address);
+            if (!result) pending.erase(it);
+            return result;
+        } catch (...) {
+            pending.erase(it);
+            throw;
+        }
     }
 };
 }

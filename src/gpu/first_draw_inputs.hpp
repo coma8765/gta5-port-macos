@@ -45,6 +45,11 @@ struct FirstDrawInputs {
     std::optional<BufferRange> fragment_phase_prefix;
 };
 
+struct CapturedLinearImage {
+    std::array<Word, 8> descriptor;
+    BufferRange range;
+};
+
 namespace first_draw_detail {
 inline bool overlaps(Address left, std::size_t left_bytes, Address right, std::size_t right_bytes) {
     return left_bytes && right_bytes && left <= UINT64_MAX - left_bytes &&
@@ -67,6 +72,7 @@ struct FillProducer {
 inline FirstDrawInputs first_draw_inputs(const SubmissionCapture& capture,
                                         bool full_fragment_phase_view = false,
                                         WindowOffset initial_window_offset = WindowOffset::unknown,
+                                        std::span<const CapturedLinearImage> captured_linear = {},
                                         const FrameCommands* paused_frame = nullptr) {
     validate_submission(capture, runtime_layout(capture.origin));
 
@@ -167,7 +173,15 @@ inline FirstDrawInputs first_draw_inputs(const SubmissionCapture& capture,
         add(FirstDrawDependencyKind::fragment_filter_step,
             phase_buffer(*draw).load_address<1>(FilterProgram::step().byte_offset), sizeof(Word));
 
-    const auto surfaces = draw_surfaces(*draw, fragment.profile);
+    std::array<std::optional<BufferRange>, 3> linear_slots;
+    const auto surfaces = draw_surfaces(*draw, fragment.profile, [&](Word slot, const Error& error) {
+        if (std::string_view(error.reason) != "unsupported_tiled_image" || captured_linear.empty()) throw error;
+        std::array<Word, 8> descriptor;
+        for (Word i = 0; i < descriptor.size(); ++i) descriptor[i] = draw->require(0x2c0c + 8 * slot + i);
+        const auto backing = std::ranges::find(captured_linear, descriptor, &CapturedLinearImage::descriptor);
+        if (backing == captured_linear.end()) throw error;
+        linear_slots[slot] = backing->range;
+    });
     std::vector<first_draw_detail::FillProducer> producers;
     SurfaceHistory history;
     for (const auto& event : frame.events) {
@@ -265,6 +279,10 @@ inline FirstDrawInputs first_draw_inputs(const SubmissionCapture& capture,
     }
     const auto surface_count = draw_surface_count(fragment.profile);
     for (std::size_t slot = 0; slot < surface_count; ++slot) {
+        if (const auto& linear = linear_slots[slot]) {
+            add(FirstDrawDependencyKind::sampled_image, linear->address, linear->bytes);
+            continue;
+        }
         const auto& surface = surfaces[slot];
         if (!surface) throw Error{"missing_sampled_image", draw->offset};
         const auto* latest = latest_producer(surface->address, surface->size);

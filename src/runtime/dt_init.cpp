@@ -973,6 +973,40 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         }
         return ok;
     };
+    services::ContinuingStaticGuards continuing_guards;
+    auto continuing_guard_call = [&](const loader::Binding& binding) -> std::optional<bool> {
+        if (!suspended_dcbs) return {};
+        const auto pc = event.exit.trap_pc;
+        const bool enter = services::guard_acquire_binding(binding, pc);
+        const auto matches = enter ? services::guard_acquire_binding : services::guard_release_binding;
+        if (!enter && !matches(binding, pc)) return {};
+        if (!main.continuation || !on_dcb || returned_dcbs != suspended_dcbs ||
+            event.thread != main_thread || joining || joined_workers != parked.size() ||
+            lookup != main.launch_calls.end())
+            throw std::runtime_error("invalid_continuing_guard_state");
+        const auto& range = *main.continuation;
+        const auto sp = event.exit.state.rsp;
+        if (!continuation_stack_contains(range, sp, 8))
+            throw std::runtime_error("invalid_continuing_guard_stack");
+        const auto ret = stack_word(engine, sp);
+        if (std::ranges::any_of(main.update_calls, [&](const PlatformCall& site) {
+                return site.trap_pc == pc && site.return_pc == ret;
+            }))
+            return {};
+        const auto target = direct_call_return_target(init, ret,
+            [&](uint64_t at, auto& bytes) { engine.read(at, bytes); });
+        if (!target) throw std::runtime_error("invalid_continuing_guard_call");
+        std::array<uint8_t, 1> opcode{};
+        engine.read(*target, opcode);
+        const PlatformCall call{enter ? Service::guard_acquire : Service::guard_release, pc, ret, sp, 0};
+        pending_boundary = true;
+        const auto ok = platform_call(call, matches, [&](const auto& args) {
+            return continuing_guards.call(engine.memory(), args.rdi, enter,
+                                          range.static_storage_begin, range.static_storage_end);
+        }, "invalid_continuing_guard_call", "invalid_continuing_guard_return", opcode[0] == 0xe9 ? *target : 0);
+        if (ok) ++continued_calls;
+        return ok;
+    };
     bool update_active = false;
     services::StaticGuard update_guard;
     uint64_t update_voice{}, update_gain_sp{};
@@ -1555,6 +1589,10 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
                 }
                 ++platform_calls;
                 continue;
+            }
+            if (const auto handled = continuing_guard_call(binding); handled) {
+                if (*handled) continue;
+                return event;
             }
             if (const auto handled = continuing_device_call(binding); handled) {
                 if (*handled) continue;

@@ -98,6 +98,23 @@ void coverage() {
     check(!draw.sampled[0] && draw.before == valid.after);
 }
 
+void initial_attachments() {
+    SurfaceHistory history;
+    history.initial(left);
+    reject("invalid_initial_attachment", 0, [&]{ history.initial(rgba_tiles(a + 65536, 320, 180)); });
+    reject("missing_batch_acquire", 1, [&]{ history.draw({}, left, 1); });
+    history.acquire({SyncOp::acquire_global, 1, a, size - 1});
+    reject("missing_batch_acquire", 2, [&]{ history.draw({}, left, 2); });
+    history.acquire({SyncOp::acquire_global, 2, a, size});
+    const auto first = history.draw({}, left, 3);
+    check(first.before == SurfaceState{a, 0, SurfaceWriter::initial, 0});
+    check(first.after == SurfaceState{a, 1, SurfaceWriter::draw, 3});
+    reject("invalid_initial_attachment", 0, [&]{ history.initial(right); });
+    history.acquire({SyncOp::acquire_global, 4, a, size});
+    const auto second = history.draw({}, left, 5);
+    check(second.before == first.after && second.after.version == 2);
+}
+
 void three_sources() {
     SurfaceHistory history;
     const auto third = rgba_tiles(c, 320, 180);
@@ -188,6 +205,7 @@ void reduced() {
 int main() try {
     ping_pong();
     coverage();
+    initial_attachments();
     three_sources();
     clears();
     reduced();
