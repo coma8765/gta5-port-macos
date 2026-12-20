@@ -1,4 +1,5 @@
 #include "ps5/loader.hpp"
+#include "../../experiments/live/offline_dependencies.hpp"
 #include "loader/relocation_inventory.hpp"
 
 #include <algorithm>
@@ -599,6 +600,69 @@ static void check_scoped_native(const fs::path& root) {
     check(build(files, empty).blockers.at(0) == "eboot.bin:missing_dependency:audio.prx");
 }
 
+static void check_offline(const fs::path& root) {
+    LinkOptions options;
+    options.scoped_native = true;
+    ps5::runtime::live_profile::add_offline_dependencies(options);
+    std::set<std::string> names, unused;
+    for (const auto& dep : options.native_dependencies) {
+        check(names.insert(dep.dependency).second && dep.exports.empty());
+        check(dep.abi == 0x209 && dep.library_bits == 1);
+        if (dep.startup == NativeStartup::offline_unused) unused.insert(dep.dependency);
+        else check(dep.startup == NativeStartup::offline_lazy);
+    }
+    check(names.size() == 33);
+    check(unused == std::set<std::string>{"libSceIme.prx", "libSceRandom.prx", "libSceContentExport.prx"});
+    Files files{{"eboot.bin", load(root / "offline")}};
+    auto plan = build(files, options);
+    unused.insert("libSceSsl.prx");
+    check(plan.blockers.empty() && plan.stateless_dependencies == unused && plan.bindings.size() == 2);
+    for (const auto& b : plan.bindings) {
+        check(b.required.module == "libSceSsl.prx" && b.required.version == "513/1");
+        check(b.type == 7 && b.deferred && b.decision == BindingDecision::deferred &&
+              !b.selected && !b.value && b.reason == "unresolved_symbol");
+    }
+    auto reject = [&](const char* name, std::string_view reason) {
+        auto bad = build({{"eboot.bin", load(root / name)}}, options);
+        check(bad.blockers.at(0) == reason && bad.stateless_dependencies.empty());
+    };
+    reject("offline-now", "unsupported_native_startup");
+    reject("offline-unused-call", "unsupported_native_startup");
+    reject("offline-cross", "module_mismatch");
+    reject("offline-wrong-version", "version_mismatch");
+    reject("offline-duplicate", "invalid_native_tags");
+    auto change = [&](auto edit, std::string_view reason) {
+        auto trial = options;
+        auto& catalog = trial.native_dependencies;
+        auto ssl = std::ranges::find(catalog, "libSceSsl.prx", &NativeDependency::dependency);
+        check(ssl != catalog.end());
+        edit(catalog, ssl);
+        check(build(files, trial).blockers.at(0) == reason);
+    };
+    change([](auto& c, auto it) { c.erase(it); }, "eboot.bin:missing_dependency:libSceSsl.prx");
+    change([](auto& c, auto it) { c.push_back(*it); }, "ambiguous_dependency");
+    change([](auto&, auto it) { ++it->abi; }, "abi_mismatch");
+    change([](auto&, auto it) { ++it->module_bits; }, "version_mismatch");
+    change([](auto&, auto it) { it->module = "unknown"; }, "module_mismatch");
+    change([](auto&, auto it) {
+        it->exports.push_back({"MissingCall", SymbolKind::function, 0x70000000});
+    }, "invalid_offline_exports");
+
+    auto swapped = options;
+    for (auto& dep : swapped.native_dependencies)
+        if (dep.module == "libSceIme") dep.library = "libSceRandom";
+    check(build(files, swapped).blockers.at(0) == "module_mismatch");
+
+    auto& guest = files["sce_module/libSceSsl.prx"];
+    guest = load(root / "libSceSsl.prx");
+    guest[7] = 9;
+    guest[8] = 2;
+    check(build(files, options).blockers.at(0) == "ambiguous_dependency");
+    guest[16] = 0x18;
+    guest[17] = 0xfe;
+    check(build(files, options).blockers.at(0) == "ambiguous_dependency");
+}
+
 static void check_console_lazy(const fs::path& root) {
     Files files{{"eboot.bin", load(root/"calls/lazy")},
                 {"libfixture.so", load(root/"calls/libfixture.so")}};
@@ -813,6 +877,7 @@ int main(int argc, char** argv) {
     check_typed_data(extra);
     check_native_profile(extra);
     check_scoped_native(extra);
+    check_offline(extra);
     check_console_lazy(extra);
     check_console_imports(extra);
     check_calls(extra/"calls");

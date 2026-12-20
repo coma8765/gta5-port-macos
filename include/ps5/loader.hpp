@@ -35,7 +35,12 @@ struct Provider {
 // Explicit replacement modules for a bounded native start. They supply no
 // guest TLS or constructors. Missing functions may only stop at a lazy PLT
 // boundary. Data storage and function traps are provided by the runtime.
-enum class NativeStartup { unknown, stateless };
+enum class NativeStartup {
+    unknown, stateless,
+    // Scoped only, no exports. Require exclusively lazy function slots
+    // or, for offline_unused, no references to either ID.
+    offline_lazy, offline_unused
+};
 struct NativeExport {
     std::string nid;
     SymbolKind kind{SymbolKind::unknown};
