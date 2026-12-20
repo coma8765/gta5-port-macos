@@ -74,3 +74,21 @@ Use `--execute-scoped --capture-submission NEW_FILE` to save the first verified 
 Ordinary tables above 65,536 entries use sorted relative targets. Combined ordinary and PLT scans are limited to 1,048,576 records per image. The same limit applies to compact targets across all images. Individual metadata still has a 262,144-record budget. Generated startup checks target spans and conflicts, snapshots original compact bytes and restores committed compact batches if a compact store fails.
 
 Keep all local paths, game data, shader artifacts, captures and logs outside the repository.
+
+### Scoped startup replay
+
+The reproducible boundary currently precedes execution. Build a fresh engine,
+relocate the verified modules, restore the initial TLS template and stack, then
+create fresh session providers. The generated scoped entry test compares the
+initial registers, binding identities, memory isolation, initializer trap, guest
+return and next deferred call across two engines. The canary stays random.
+This check still replays guest initialization.
+
+A later checkpoint must include the full CPU context (including vector and
+floating-point state), page contents and permissions, TLS, direct allocation
+and mapping identities, heap callbacks, thread keys, stream offsets, file
+identities, timer state and pending returns. Host pointers into a loader plan
+cannot be serialized as guest state. Validate identity and reconstruct references
+before resuming. Compare the resumed service sequence and effects against a
+fresh execution before using it to shorten startup. The qualification cache
+does not contain guest state.

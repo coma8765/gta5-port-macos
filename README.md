@@ -109,7 +109,7 @@ Try `build/fixtures/A` and press **Check** to see the static launch blockers.
 With the CPU and tests enabled, **Prepare** checks a selected image without
 dispatch. Leave **Automatic** selected and press **Launch** to follow the
 supported guest path until an unsupported operation, fault or budget stop.
-The worker runs CPU qualification on each attempt. A verified diagnostic
+The worker checks CPU qualification on each attempt. A verified diagnostic
 boundary does not mean a frame has been displayed.
 
 For an earlier diagnostic stop, select **5C · First import**. Choose the first 5D
@@ -218,13 +218,23 @@ build/ps5_live "$SOURCE" --execute-user-service
 ```
 
 Preparation checks the source digest, provider set, entry instructions, mappings,
-relocation bytes, TLS and call traps without dispatch. All execution modes run
+relocation bytes, TLS and call traps without dispatch. All execution modes require
 generated CPU qualification before starting the guest. Run each without concurrent
 builds or tests. Ctrl-C cancels the attempt. Each guest execution slice has five seconds and at
 most 16 dispatches for the early stops or 65,536 for constructor or main execution. Exit 0 requires successful preparation or the verified
 boundary for the selected mode. Exit 1 indicates a failed check or earlier stop and 2 means
 invalid arguments. Qualification goes to stderr and the local JSON report to
 stdout. Neither CTest nor the static CLI starts the private guest.
+
+A local Release launcher can reuse a successful CPU qualification for up to
+24 hours. It checks the linked build ID and fingerprints the exact runner,
+worker, controls, non-system libraries, test definitions, fixtures, tools and
+host configuration. A change requires fresh qualification. The private receipt
+in `build/.cpu-qualification/success` contains no guest inputs or timing samples.
+A hit reports `qualification_cache` as `hit` on stderr. To measure CPU timing
+afresh, run `python3 tests/cpu/serialized.py build`. Standalone diagnostics and
+SSH benchmark packages always run the controls. Guest startup still runs from
+the beginning on every launch.
 
 The 5C mode `--execute` stops before the first service. The opt-in
 [5D mode](docs/plan/ps5-macos-platform/STEP5D.md) `--execute-init-env`
